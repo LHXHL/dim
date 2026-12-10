@@ -1,12 +1,3 @@
-//! `dimcode ocr`: one `ocr.recognize` host task whose text is printed inline
-//! when it fits (Modality A.5, D2).
-//!
-//! A short text needs no file: the command prints it and writes nothing. The
-//! result set is written when the text is longer than the inline rule, when
-//! `--output-mode layout` asked for the page images, or when `--out` named a
-//! directory — and then only when no target exists, as every Modality
-//! command writes.
-
 use super::Modality;
 use super::media::{file_name, input};
 use super::task::{self, Output};
@@ -18,17 +9,11 @@ use serde_json::{Map, Value, json};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-/// A text up to this many bytes…
 const INLINE_BYTES: u64 = 64 * 1024;
-/// …and up to this many UTF-16 units prints inline (A.5).
 const INLINE_UNITS: usize = 30_000;
-/// How much of a longer text is printed before the file that holds it.
 const PREVIEW_CHARS: usize = 2_000;
-/// Enough bytes for [`PREVIEW_CHARS`] characters, each at most four bytes.
 const PREVIEW_BYTES: usize = 8 * 1024;
 
-/// `dimcode ocr FILE [--output-mode text|layout] [--out DIR]`: submit
-/// `ocr.recognize`, then print or write its text (A.5).
 pub(crate) async fn run(
     client: &mut Client,
     file: &Path,
@@ -57,13 +42,11 @@ pub(crate) async fn run(
     };
     let state = record["task"]["state"].as_str().unwrap_or_default();
     if state != "succeeded" {
-        // Every other terminal state reads the way a submission's does.
         return task::finish(&mut modality, record, None, output).await;
     }
     succeed(&mut modality, &record, options, output).await
 }
 
-/// The succeeded task: print its text, write its result set, or both.
 async fn succeed(
     modality: &mut Modality<'_>,
     record: &Value,
@@ -86,8 +69,6 @@ async fn succeed(
         .flatten()
         .any(|file| file["name"] == "text.txt");
     if mode != "layout" && options.modality.out.is_none() {
-        // Text mode without `--out`: a text that fits is the whole answer,
-        // and nothing is written (D2).
         match inline_text(modality, id, task).await? {
             Inline::Stopped => return task::stopped_transfer(output, id),
             Inline::Fits(text) => {
@@ -101,8 +82,6 @@ async fn succeed(
             Inline::DoesNotFit => {}
         }
     }
-    // The result set is written when the text did not fit, when `--out`
-    // asked for a copy, or when layout mode wants the page images.
     let written = match task::write_results(modality, task, id, &out).await? {
         task::Written::Stopped => return task::stopped_transfer(output, id),
         task::Written::Files(paths) => paths,
@@ -132,15 +111,12 @@ async fn succeed(
     Ok(0)
 }
 
-/// Whether the task's `text.txt` fits the inline rule, read from the daemon.
 enum Inline {
     Fits(String),
     DoesNotFit,
-    /// The first Ctrl+C stopped the read.
     Stopped,
 }
 
-/// The task's `text.txt` when it fits the inline rule, read from the daemon.
 async fn inline_text(modality: &mut Modality<'_>, id: &str, task: &Value) -> Result<Inline> {
     let Some(file) = task["result"]["files"]
         .as_array()
@@ -162,8 +138,6 @@ async fn inline_text(modality: &mut Modality<'_>, id: &str, task: &Value) -> Res
     }
 }
 
-/// The written `text.txt` when it fits the inline rule. The read stops one
-/// byte past the inline limit, so a file above it is never read whole.
 fn inline_text_written(path: &Path) -> Result<Option<String>> {
     let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut bytes = Vec::new();
@@ -176,7 +150,6 @@ fn inline_text_written(path: &Path) -> Result<Option<String>> {
     Ok(fitting(&bytes))
 }
 
-/// The text when it is within both inline limits (A.5).
 pub(super) fn fitting(bytes: &[u8]) -> Option<String> {
     if bytes.len() as u64 > INLINE_BYTES {
         return None;
@@ -185,9 +158,6 @@ pub(super) fn fitting(bytes: &[u8]) -> Option<String> {
     (text.encode_utf16().count() <= INLINE_UNITS).then_some(text)
 }
 
-/// The text with terminal controls removed, with a final newline of its own.
-/// Only the printed form is cleaned: the written `text.txt` and the `--json`
-/// record keep the exact bytes.
 fn print_text(output: &mut Output<'_>, text: &str) -> Result<()> {
     let text = safe(text);
     write!(output.out, "{text}")?;
@@ -204,7 +174,6 @@ fn print_paths(output: &mut Output<'_>, written: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// The first [`PREVIEW_CHARS`] characters of a written `text.txt`.
 fn preview(path: &Path) -> Result<String> {
     let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut bytes = Vec::new();
@@ -217,8 +186,6 @@ fn preview(path: &Path) -> Result<String> {
         .collect())
 }
 
-/// The `modality.task.submit` params of `dimcode ocr` (A.3): one input file,
-/// and the output mode only when the command line named one.
 fn request(file: &Path, output_mode: Option<&str>) -> Result<Value> {
     let name = file_name(file)?;
     let metadata =

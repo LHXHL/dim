@@ -1,6 +1,3 @@
-//! `/update`: the terminal UI checks this build's channel and sends nothing to
-//! the model. A build from source has no channel, so it says how to update by
-//! hand and installs nothing (cli-commands.md, Update dialog).
 use super::*;
 
 #[test]

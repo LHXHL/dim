@@ -1,8 +1,3 @@
-//! Questions through the Agent runtime (design Appendix D): a scripted model
-//! calls `ask_user`, a client answers through `sessionMethods`
-//! `session.question` and the answer is the call's tool result, committed by
-//! ToolExecutor. Interrupt, reload, close and branches settle through the
-//! existing tool-call lifecycle.
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, MockTools},
@@ -11,7 +6,7 @@ use dim_agent_capabilities::{
     host::*,
     methods::{RpcError, SessionMethods},
     session_broadcast::{SessionBroadcast, SessionBroadcastEvent, session_channel},
-    tool_registry::{ToolContribution, ToolRegistry},
+    tool_registry::{AdoptionId, ClaimCalls, ReleaseClaims, RunCall, ToolError, ToolRegistry},
 };
 use dim_agent_runtime::testing::branch_events;
 use dim_agent_runtime::{testing::MinimalHost, *};
@@ -30,7 +25,6 @@ use tokio_util::sync::CancellationToken;
 const CANCELLED: &str = "The question was cancelled before the user answered.";
 const RELOADED: &str = "Tool execution cancelled: capability reloading";
 
-/// Replies with queued tool batches, then with text; keeps every request.
 #[derive(Default)]
 struct Script {
     batches: Mutex<VecDeque<Vec<ToolCall>>>,
@@ -91,7 +85,6 @@ impl ModelDriver for Script {
     }
 }
 
-/// One `step/tool-call` of a Session channel, as a client reads it.
 #[derive(Clone)]
 struct ChannelCall {
     branch_id: String,
@@ -99,14 +92,12 @@ struct ChannelCall {
     call_id: String,
 }
 
-/// What a client sees: the Session channel an Rpc attachment listens on.
 struct Channel {
     calls: Arc<Mutex<Vec<ChannelCall>>>,
     wake: Arc<tokio::sync::Notify>,
     _disposer: rutis::Disposer,
 }
 impl Channel {
-    /// Listens on `session`'s channel from `root`, as an attachment does.
     fn attach(root: &Ctx, session: &str) -> Self {
         let calls = Arc::new(Mutex::new(Vec::<ChannelCall>::new()));
         let recorded = calls.clone();
@@ -137,9 +128,6 @@ impl Channel {
             _disposer: disposer,
         }
     }
-    /// Waits until the channel delivered an `ask_user` call `call`. The
-    /// listener keeps one permit, so a delivery between the check and the wait
-    /// is not lost.
     async fn call(&self, call: &str) -> ChannelCall {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -160,15 +148,19 @@ impl Channel {
     }
 }
 
-/// Reaches the `ask_user` registration of the latest Session, to call the
-/// tool contract directly where no model output can (a duplicate call id).
+type ProbeSlot = Arc<Mutex<Option<(Arc<ToolRegistry>, Ctx)>>>;
+
 #[derive(Clone, Default)]
-struct Probe(Arc<Mutex<Option<Arc<ToolRegistry>>>>);
+struct Probe(ProbeSlot);
 impl Probe {
-    fn tool(&self) -> Arc<ToolContribution> {
-        let registry = self.0.lock().unwrap().clone().unwrap();
-        registry.snapshot();
-        registry.contributed("ask_user").unwrap()
+    fn adopt(&self) -> (Arc<ToolRegistry>, Ctx, AdoptionId) {
+        let (registry, ctx) = self.0.lock().unwrap().clone().unwrap();
+        let declarations = registry.declarations();
+        let adoption = registry
+            .adopt(&ctx, declarations.tools, declarations.sources)
+            .unwrap()
+            .adoption;
+        (registry, ctx, adoption)
     }
 }
 struct ProbePlugin {
@@ -185,13 +177,12 @@ impl DynPlugin for ProbePlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
-            *self.probe.0.lock().unwrap() = Some(registry);
+            *self.probe.0.lock().unwrap() = Some((registry, ctx.clone()));
             Ok(Effect::Done)
         })
     }
 }
 
-/// Holds the first dispatch of its event key, then releases it.
 struct Gate {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -208,8 +199,6 @@ impl Default for Gate {
         }
     }
 }
-/// A branch part that loads after the Dispatcher and holds its first `event`
-/// dispatch until released, so a fact can be committed without being consumed.
 struct Hold {
     gate: Arc<Gate>,
     event: &'static str,
@@ -243,16 +232,21 @@ impl DynPlugin for Hold {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             *self.gate.timeline.lock().unwrap() = Some((*timeline).clone());
             let gate = self.gate.clone();
-            dispatcher.subscribe(ctx, "test.questions-hold", &[self.event], move |_| {
-                let gate = gate.clone();
-                Box::pin(async move {
-                    if !gate.once.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                        gate.entered.notify_one();
-                        gate.release.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.questions-hold".to_owned(),
+                vec![self.event.to_owned()],
+                Arc::new(move |_| {
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        if !gate.once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -267,8 +261,6 @@ impl Fixture {
     async fn new() -> Self {
         Self::build(None).await
     }
-    /// A fixture whose Dispatcher holds the first `held` dispatch, so a fact is
-    /// committed without being consumed.
     async fn holding(held: &'static str) -> (Self, Arc<Gate>) {
         let gate = Arc::new(Gate::default());
         (Self::build(Some((held, gate.clone()))).await, gate)
@@ -331,7 +323,6 @@ impl Fixture {
             .await
             .unwrap()
     }
-    /// Restarts the named plugin alone.
     async fn restart(&self, diagnostics: rutis::host::diagnostics::RuntimeDiagnostics, name: &str) {
         let id = diagnostics
             .plugins
@@ -359,14 +350,10 @@ fn today() -> Value {
         "options":[{"label":"Yes"},{"label":"No"}]})
 }
 
-/// Calls `session.question.respond` as Rpc does, through the Session.
 async fn respond(session: &Session, params: Value) -> Result<Value, RpcError> {
-    let methods = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.question.respond")
-        .unwrap();
-    let accepted = methods.accept(
+    let methods = session.session_service::<SessionMethods>().unwrap();
+    let accepted = SessionMethods::call(
+        &methods,
         "session.question.respond".into(),
         params,
         None,
@@ -399,21 +386,17 @@ async fn pending_questions_are_selected_at_a_fixed_cut_without_unrelated_tool_ar
             .await
             .unwrap();
     }
-    let provider = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.question.pending")
-        .unwrap();
+    let methods = session.session_service::<SessionMethods>().unwrap();
     let read = |through: Option<u64>| {
-        provider
-            .accept(
-                "session.question.pending".into(),
-                json!({"sessionId":session.id(),"branchId":"main","through":through}),
-                None,
-                CancellationToken::new(),
-                |_| {},
-            )
-            .unwrap()
+        SessionMethods::call(
+            &methods,
+            "session.question.pending".into(),
+            json!({"sessionId":session.id(),"branchId":"main","through":through}),
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap()
     };
     let first = read(None).reply.await.unwrap().unwrap();
     let through = first["through"].as_u64().unwrap();
@@ -448,8 +431,6 @@ async fn pending_questions_are_selected_at_a_fixed_cut_without_unrelated_tool_ar
     );
     fixture.agent.close().await.unwrap();
 }
-/// A call as a client names it: its branch, the `request_id` of its
-/// `step/tool-call` and its call id.
 type Asked = (String, String, String);
 fn params(session: &Session, (branch, request, call): &Asked, answers: Value) -> Value {
     json!({"sessionId":session.id(),"branchId":branch,"requestId":request,"callId":call,"answers":answers})
@@ -461,8 +442,6 @@ fn code(error: &RpcError) -> &str {
     &error.data.as_ref().unwrap().app_error
 }
 
-/// Whether `asked` waits: an empty answer list is refused as invalid only
-/// while it does, and as not pending otherwise.
 async fn waits(session: &Session, asked: &Asked) -> bool {
     match respond(session, params(session, asked, json!([]))).await {
         Err(error) if code(&error) == "invalid_params" => true,
@@ -470,8 +449,6 @@ async fn waits(session: &Session, asked: &Asked) -> bool {
         other => panic!("{asked:?}: {other:?}"),
     }
 }
-/// Names the latest call `call` of `branch` as a client does, from the
-/// `step/tool-call` that holds it.
 fn named(events: &[Arc<AgentEvent>], branch: &str, call: &str) -> Option<Asked> {
     events.iter().rev().find_map(|event| match &event.kind {
         EventKind::ToolCall(data) if data.calls.iter().any(|c| c.id == call) => {
@@ -480,10 +457,6 @@ fn named(events: &[Arc<AgentEvent>], branch: &str, call: &str) -> Option<Asked> 
         _ => None,
     })
 }
-/// Waits until the latest call `call` of `branch` waits, and names it. The
-/// `step/tool-call` fact is published before the tool registers its question,
-/// and the pending map has no push path, so the registration is only visible
-/// through the answer probe; the loop keeps its bounded retry.
 async fn waiting(session: &Session, branch: &str, call: &str) -> Asked {
     for _ in 0..2000 {
         let events = branch_events(session, branch, ..).await.unwrap();
@@ -535,9 +508,6 @@ async fn turn(session: &Session, branch: &str) -> Vec<Arc<AgentEvent>> {
     branch_events(session, branch, ..).await.unwrap()
 }
 
-/// Acceptance 1, 4 and 8: answers and a decline become the result the model
-/// reads; rejected answers keep the call waiting; the first of two answers
-/// wins; the Timeline holds no Questions event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn answers_and_declines_become_the_results_the_model_reads() {
     let fixture = Fixture::new().await;
@@ -696,9 +666,6 @@ async fn answers_and_declines_become_the_results_the_model_reads() {
     fixture.shutdown().await;
 }
 
-/// Acceptance 2 and Appendix C: invalid input is an error result that
-/// registers nothing; a non-interactive Session declares the same tools and
-/// answers at once; a second waiting call with the same id is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invalid_input_non_interactive_sessions_and_duplicate_ids_never_wait() {
     let fixture = Fixture::new().await;
@@ -771,7 +738,7 @@ async fn invalid_input_non_interactive_sessions_and_duplicate_ids_never_wait() {
     }
     let interactive_tools = fixture.model.last_request().tools.clone();
 
-    let tool = fixture.probe.tool();
+    let (registry, _, adoption) = fixture.probe.adopt();
     let call = ToolCall {
         id: "dup".into(),
         name: "ask_user".into(),
@@ -783,11 +750,22 @@ async fn invalid_input_non_interactive_sessions_and_duplicate_ids_never_wait() {
         branch_id: "main".into(),
     };
     let dup: Asked = ("main".into(), "r".into(), "dup".into());
-    let (handler, first_call, first_context) =
-        (tool.handler.clone(), call.clone(), context.clone());
+    let (first_registry, first_adoption, first_call, first_context) = (
+        registry.clone(),
+        adoption.clone(),
+        call.clone(),
+        context.clone(),
+    );
     let first = tokio::spawn(async move {
-        handler
-            .execute(first_call, first_context, CancellationToken::new())
+        first_registry
+            .run(
+                RunCall {
+                    adoption: first_adoption,
+                    call: first_call,
+                    caller: first_context,
+                },
+                cancelled_on(&CancellationToken::new()),
+            )
             .await
     });
     let mut registered = false;
@@ -801,8 +779,14 @@ async fn invalid_input_non_interactive_sessions_and_duplicate_ids_never_wait() {
     assert!(registered, "dup never waited");
     let duplicate = tokio::time::timeout(
         Duration::from_secs(10),
-        tool.handler
-            .execute(call.clone(), context.clone(), CancellationToken::new()),
+        registry.run(
+            RunCall {
+                adoption: adoption.clone(),
+                call: call.clone(),
+                caller: context.clone(),
+            },
+            cancelled_on(&CancellationToken::new()),
+        ),
     )
     .await
     .expect("a duplicate never waits")
@@ -814,8 +798,18 @@ async fn invalid_input_non_interactive_sessions_and_duplicate_ids_never_wait() {
     );
     let fired = CancellationToken::new();
     fired.cancel();
-    match tool.handler.execute(call, context, fired).await {
-        Err(HostError::Cancelled(reason)) => assert_eq!(reason, CANCELLED),
+    match registry
+        .run(
+            RunCall {
+                adoption,
+                call,
+                caller: context,
+            },
+            cancelled_on(&fired),
+        )
+        .await
+    {
+        Err(ToolError::Cancelled { message }) => assert_eq!(message, CANCELLED),
         other => panic!("{other:?}"),
     }
     assert!(waits(&session, &dup).await);
@@ -849,11 +843,6 @@ async fn invalid_input_non_interactive_sessions_and_duplicate_ids_never_wait() {
     fixture.shutdown().await;
 }
 
-/// Acceptance 3 and 6, §4.2: a stop cancels a waiting call and a later answer
-/// finds nothing; an answer given before the stop is kept; a Questions or
-/// ToolExecutor reload reload-settles the batch and a Session close
-/// interrupts it, both through ToolExecutor, and nothing is asked again. After
-/// a Questions reload the next request asks through the new generation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupt_reload_and_close_settle_a_waiting_call() {
     let fixture = Fixture::new().await;
@@ -908,7 +897,7 @@ async fn interrupt_reload_and_close_settle_a_waiting_call() {
         .await
         .unwrap();
     let c3 = waiting(&session, "main", "c3").await;
-    let unloaded = fixture.probe.tool();
+    let (unloaded_registry, _, unloaded_adoption) = fixture.probe.adopt();
     fixture
         .restart(session.diagnostics().unwrap(), "Questions")
         .await;
@@ -935,18 +924,21 @@ async fn interrupt_reload_and_close_settle_a_waiting_call() {
     };
     let closed = tokio::time::timeout(
         Duration::from_secs(10),
-        unloaded
-            .handler
-            .execute(late, context, CancellationToken::new()),
+        unloaded_registry.run(
+            RunCall {
+                adoption: unloaded_adoption,
+                call: late,
+                caller: context,
+            },
+            cancelled_on(&CancellationToken::new()),
+        ),
     )
     .await
     .expect("the unloaded generation never waits");
     match closed {
-        Err(HostError::Cancelled(reason)) => assert_eq!(reason, CAPABILITY_RELOADING),
+        Err(ToolError::Reloading { message }) => assert_eq!(message, CAPABILITY_RELOADING),
         other => panic!("{other:?}"),
     }
-    // ToolRegistry follows the new generation (#241): the next request asks
-    // through it, and the call waits for its own answer.
     fixture.model.push(&[("ask_user", "c3b", ask())]);
     session
         .submit("after reload".into(), InputMode::Queue, "main")
@@ -1014,8 +1006,6 @@ async fn interrupt_reload_and_close_settle_a_waiting_call() {
     fixture.shutdown().await;
 }
 
-/// §4.3: each branch's questions are answered with that branch's id, and the
-/// same call id on two branches names two independent waiting calls.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn branches_answer_their_own_questions_by_branch_id() {
     let fixture = Fixture::new().await;
@@ -1086,10 +1076,6 @@ async fn branches_answer_their_own_questions_by_branch_id() {
     fixture.shutdown().await;
 }
 
-/// §4.3 and acceptance 10: call ids may repeat across model requests. Client
-/// A answers turn 1's `c1`; turn 2 asks another question, also as `c1`.
-/// Client B's late answer and late decline to turn 1's call find nothing and
-/// leave turn 2's call waiting; its own answer is the result the model reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_answer_never_reaches_a_later_call_that_reuses_its_id() {
     let fixture = Fixture::new().await;
@@ -1173,9 +1159,6 @@ async fn a_late_answer_never_reaches_a_later_call_that_reuses_its_id() {
     fixture.shutdown().await;
 }
 
-/// A client that draws a question from the published `step/tool-call` must be
-/// able to answer it: the answer arrives on the Session channel alone, with no
-/// read of the Timeline and no retry, and reaches the next model request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_from_the_published_call_alone_reaches_the_next_request() {
     let fixture = Fixture::new().await;
@@ -1244,7 +1227,7 @@ async fn an_answer_from_the_published_call_alone_reaches_the_next_request() {
 async fn a_dropped_claim_unregisters_the_call() {
     let fixture = Fixture::new().await;
     let session = fixture.session(true).await;
-    let tool = fixture.probe.tool();
+    let (registry, ctx, adoption) = fixture.probe.adopt();
     let call = ToolCall {
         id: "c1".into(),
         name: "ask_user".into(),
@@ -1256,18 +1239,29 @@ async fn a_dropped_claim_unregisters_the_call() {
         branch_id: "main".into(),
     };
     let asked: Asked = ("main".into(), "r".into(), "c1".into());
-    let claim = tool
-        .handler
-        .claim(&call, &context)
+    let claimed = registry
+        .claim(
+            &ctx,
+            ClaimCalls {
+                adoption,
+                calls: vec![call],
+                context: context.clone(),
+            },
+        )
         .expect("ask_user claims a call it can wait for");
+    assert_eq!(claimed.claimed, vec!["c1".to_owned()]);
     assert!(
         waits(&session, &asked).await,
         "the claim registers the call before it is dispatched"
     );
-    drop(claim);
+    registry.release_claims(ReleaseClaims {
+        branch_id: context.branch_id,
+        request_id: context.request_id,
+        call_ids: vec!["c1".into()],
+    });
     assert!(
         !waits(&session, &asked).await,
-        "dropping the claim unregisters the call"
+        "releasing the claim unregisters the call"
     );
     assert_eq!(
         code(
@@ -1291,7 +1285,7 @@ async fn a_dropped_claim_unregisters_the_call() {
 async fn an_execute_without_a_claim_waits_for_its_answer() {
     let fixture = Fixture::new().await;
     let session = fixture.session(true).await;
-    let tool = fixture.probe.tool();
+    let (registry, _, adoption) = fixture.probe.adopt();
     let call = ToolCall {
         id: "c1".into(),
         name: "ask_user".into(),
@@ -1303,11 +1297,17 @@ async fn an_execute_without_a_claim_waits_for_its_answer() {
         branch_id: "main".into(),
     };
     let asked: Asked = ("main".into(), "r".into(), "c1".into());
-    let handler = tool.handler.clone();
     let (executed_call, executed_context) = (call.clone(), context.clone());
     let executed = tokio::spawn(async move {
-        handler
-            .execute(executed_call, executed_context, CancellationToken::new())
+        registry
+            .run(
+                RunCall {
+                    adoption,
+                    call: executed_call,
+                    caller: executed_context,
+                },
+                cancelled_on(&CancellationToken::new()),
+            )
             .await
     });
     let mut registered = false;

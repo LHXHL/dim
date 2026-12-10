@@ -1,11 +1,3 @@
-//! Run operations of the script Workflow owner: start, submit, control and
-//! status.
-//!
-//! Every operation reads and writes the run archive; only the run's own task
-//! writes an executing run's record. The owner's in-memory run table holds one
-//! control per executing run, so a control request reaches the runtime that is
-//! running it and never a second one.
-
 use crate::run_archive::{
     ActivityRecord, ActivityState, ArchiveError, CallerRef, MAX_ACTIVE_RUNS, ReportTarget,
     RunArchive, RunIndexEntry, RunRecord, RunSource, RunState, ScriptSnapshot, StartedBy, now,
@@ -23,16 +15,11 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// The activity page and recent-run limit bound of one request.
 pub const MAX_LIMIT: u32 = 50;
-/// The default page size of one status read.
 pub const DEFAULT_LIMIT: u32 = 50;
-/// The result preview a status read carries.
 pub const RESULT_PREVIEW_BYTES: usize = 4 * 1024;
-/// The stage output preview an activity page carries.
 pub const OUTPUT_PREVIEW_BYTES: usize = 2 * 1024;
 
-/// The caller identity a management-started run records: no Session started it.
 const MANAGEMENT_CALLER: &str = "management";
 
 pub(crate) struct StartRun {
@@ -43,10 +30,7 @@ pub(crate) struct StartRun {
     pub report_to: Option<ReportTarget>,
     pub caller: CallerRef,
     pub started_by: StartedBy,
-    /// The policy a management-started run runs under, read before its record
-    /// exists; a tool-started run records the policy of its first launch.
     pub policy_cap: Option<PermissionPolicy>,
-    /// Cancelled while the call is still pending: the run is not created.
     pub cancel: Option<CancellationToken>,
 }
 
@@ -57,17 +41,10 @@ pub(crate) struct SubmitRun {
     pub report_to: Option<ReportTarget>,
     pub caller: CallerRef,
     pub started_by: StartedBy,
-    /// The policy a management-started run runs under, read before its record
-    /// exists; a tool-started run records the policy of its first launch.
     pub policy_cap: Option<PermissionPolicy>,
-    /// Cancelled while the call is still pending: the run is not created.
     pub cancel: Option<CancellationToken>,
 }
 
-/// Whether `caller` may read and control `run`.
-///
-/// A run started by a tool belongs to the Session that started it; any run
-/// whose report target is the caller's Session is visible to that Session.
 pub(crate) fn visible(run: &RunRecord, session_id: &str) -> bool {
     (matches!(run.started_by, StartedBy::Tool) && run.caller.session_id == session_id)
         || run
@@ -76,7 +53,6 @@ pub(crate) fn visible(run: &RunRecord, session_id: &str) -> bool {
             .is_some_and(|to| to.session_id == session_id)
 }
 
-/// Starts one saved script.
 pub(crate) async fn start(
     shared: &Arc<Shared>,
     request: StartRun,
@@ -111,7 +87,6 @@ pub(crate) async fn start(
     .await
 }
 
-/// Starts one submitted script.
 pub(crate) async fn submit(
     shared: &Arc<Shared>,
     request: SubmitRun,
@@ -165,7 +140,7 @@ async fn create_and_run(
     shared.archive.create_run(&run, script, args)?;
     let _ = shared.archive.update_index(&run);
     shared.events.track(&run);
-    if !spawn(shared, &run.run_id, Arc::new(RunControl::new())) {
+    if !spawn(shared, &run.run_id, Arc::new(RunControl::new())).await {
         let mut failed = run.clone();
         failed.state = RunState::Failed;
         failed.error = Some(crate::run_archive::Failure {
@@ -181,8 +156,19 @@ async fn create_and_run(
     Ok(run)
 }
 
-/// Starts one run's task and registers its control.
-fn spawn(shared: &Arc<Shared>, run_id: &str, control: Arc<RunControl>) -> bool {
+async fn spawn(shared: &Arc<Shared>, run_id: &str, control: Arc<RunControl>) -> bool {
+    let Some(slot) = shared.reserve_spawn().await else {
+        return false;
+    };
+    dispatch_reserved(shared, run_id, control, slot)
+}
+
+fn dispatch_reserved(
+    shared: &Arc<Shared>,
+    run_id: &str,
+    control: Arc<RunControl>,
+    slot: tokio::sync::oneshot::Sender<rutis::host::BoxFuture<'static, ()>>,
+) -> bool {
     shared
         .runs
         .lock()
@@ -190,36 +176,33 @@ fn spawn(shared: &Arc<Shared>, run_id: &str, control: Arc<RunControl>) -> bool {
         .insert(run_id.to_string(), control.clone());
     let owner = shared.clone();
     let id = run_id.to_string();
-    let spawned = shared.spawn(async move {
-        let outcome = owner.engine.execute(&id, &control).await;
-        retire(&owner.archive, &owner.events, &owner.runs, &id);
-        match outcome {
-            Ok(RunOutcome::Completed { .. }) | Ok(RunOutcome::Failed { .. }) => {
-                if !owner.closing.is_cancelled() {
-                    owner.reports.schedule(&id);
+    let sent = slot
+        .send(Box::pin(async move {
+            let outcome = owner.engine.execute(&id, &control).await;
+            retire(&owner.archive, &owner.events, &owner.runs, &id);
+            match outcome {
+                Ok(RunOutcome::Completed { .. }) | Ok(RunOutcome::Failed { .. }) => {
+                    if !owner.closing.is_cancelled() {
+                        owner.reports.schedule(&id);
+                    }
+                }
+                Ok(_) => {}
+                Err(EngineError::RunNotActive { .. }) => {}
+                Err(error) => {
+                    tracing::warn!(run = %id, %error, "the workflow run did not execute");
                 }
             }
-            Ok(_) => {}
-            Err(EngineError::RunNotActive { .. }) => {}
-            Err(error) => {
-                tracing::warn!(run = %id, %error, "the workflow run did not execute");
+            if !owner.closing.is_cancelled() {
+                delete_stage_sessions(&owner.archive, owner.sessions.as_ref(), &id).await;
             }
-        }
-        if !owner.closing.is_cancelled() {
-            delete_stage_sessions(&owner.archive, owner.sessions.as_ref(), &id).await;
-        }
-    });
-    if !spawned {
+        }))
+        .is_ok();
+    if !sent {
         shared.runs.lock().expect("workflow runs").remove(run_id);
     }
-    spawned
+    sent
 }
 
-/// Retires one run's control once its task has settled.
-///
-/// A Stop accepted after the engine's final write, but before this point, saw
-/// the control and left the terminal write to this task. The run's own lock
-/// decides that write here, so the run never stays `stopping`.
 fn retire(archive: &RunArchive, events: &Events, runs: &RunControls, run_id: &str) {
     archive.with_run_lock(run_id, || {
         runs.lock().expect("workflow runs").remove(run_id);
@@ -238,7 +221,6 @@ fn retire(archive: &RunArchive, events: &Events, runs: &RunControls, run_id: &st
     });
 }
 
-/// The number of runs that count against admission.
 fn active_runs(archive: &RunArchive, runs: &RunControls) -> Result<usize, WorkflowError> {
     let index = archive.read_index()?;
     let mut active: BTreeSet<String> = index
@@ -253,7 +235,6 @@ fn active_runs(archive: &RunArchive, runs: &RunControls) -> Result<usize, Workfl
     Ok(active.len())
 }
 
-/// The control actions a run accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Control {
     Pause,
@@ -261,11 +242,6 @@ pub(crate) enum Control {
     Stop,
 }
 
-/// Applies one control action and answers the run after it.
-///
-/// The record is read once for visibility and the state the caller saw, then
-/// re-read under the run's lock: a control that lost the race to the run's own
-/// write is refused instead of overwriting the newer record.
 pub(crate) async fn control(
     shared: &Arc<Shared>,
     run_id: &str,
@@ -279,8 +255,6 @@ pub(crate) async fn control(
     {
         return Err(WorkflowError::run_not_found());
     }
-    // Resume admits a new executing run, so admission is held across the
-    // record's own lock.
     let _admission = match action {
         Control::Resume => Some(shared.admission.lock().await),
         _ => None,
@@ -288,6 +262,16 @@ pub(crate) async fn control(
     if action == Control::Resume && shared.closing.is_cancelled() {
         return Err(WorkflowError::service_reloading());
     }
+    let mut reserved = if action == Control::Resume {
+        Some(
+            shared
+                .reserve_spawn()
+                .await
+                .ok_or_else(WorkflowError::service_reloading)?,
+        )
+    } else {
+        None
+    };
     let run = shared.archive.with_run_lock(run_id, || {
         let run = apply(
             &shared.archive,
@@ -297,23 +281,19 @@ pub(crate) async fn control(
             seen.state,
             action,
         )?;
-        if action == Control::Resume && !spawn(shared, run_id, Arc::new(RunControl::new())) {
+        if let Some(slot) = reserved.take()
+            && !dispatch_reserved(shared, run_id, Arc::new(RunControl::new()), slot)
+        {
             return Err(WorkflowError::service_reloading());
         }
         Ok(run)
     })?;
-    // A stop of a run this process does not execute writes its terminal record
-    // here, so its stage Sessions are removed without a run task.
     if run.state.is_terminal() && !shared.closing.is_cancelled() {
         delete_stage_sessions(&shared.archive, shared.sessions.as_ref(), run_id).await;
     }
     Ok(run)
 }
 
-/// Applies one control action to the current record, holding its lock.
-///
-/// The record is re-read here, so a control that lost the race to the run's own
-/// write is refused instead of overwriting the newer record.
 fn apply(
     archive: &RunArchive,
     events: &Events,
@@ -423,10 +403,6 @@ fn write(archive: &RunArchive, events: &Events, run: &RunRecord) -> Result<(), W
     Ok(())
 }
 
-/// One run's summary and one page of its activities.
-///
-/// The event sequence is captured before the record is read, so a change that
-/// lands during the read cannot stamp the state that preceded it.
 pub(crate) fn status(
     archive: &RunArchive,
     events: &Events,
@@ -449,10 +425,6 @@ pub(crate) fn status(
     }))
 }
 
-/// The recent runs a status read without a run id answers.
-///
-/// A read with no Session reads the index summaries only. A Session-scoped
-/// read opens each record because visibility depends on who started the run.
 pub(crate) fn recent(
     archive: &RunArchive,
     events: &Events,
@@ -489,7 +461,6 @@ pub(crate) fn recent(
     }))
 }
 
-/// The saved scripts of one workspace.
 pub(crate) fn listing(shared: &Shared, cwd: &str) -> Result<Value, WorkflowError> {
     let workspace = workspace(cwd)?;
     let scripts: Vec<ScriptEntry> =
@@ -507,7 +478,6 @@ pub(crate) fn listing(shared: &Shared, cwd: &str) -> Result<Value, WorkflowError
     Ok(json!({"scripts": scripts, "invalid": invalid, "ignored": ignored}))
 }
 
-/// One run's summary, without its activities, stamped with `sequence`.
 pub(crate) fn summary(archive: &RunArchive, run: &RunRecord, sequence: u64) -> Value {
     json!({
         "run_id": run.run_id,
@@ -524,7 +494,6 @@ pub(crate) fn summary(archive: &RunArchive, run: &RunRecord, sequence: u64) -> V
     })
 }
 
-/// One run's index summary, for a read that must not open run records.
 fn index_summary(entry: &RunIndexEntry) -> Value {
     json!({
         "run_id": entry.run_id,
@@ -649,7 +618,6 @@ fn run_id() -> String {
     format!("run-{}", uuid::Uuid::new_v4())
 }
 
-/// The caller identity of a run that no Session started.
 pub(crate) fn management_caller() -> CallerRef {
     CallerRef {
         session_id: MANAGEMENT_CALLER.into(),
@@ -844,9 +812,6 @@ mod tests {
         assert!(refused.message.contains("paused"), "{}", refused.message);
     }
 
-    /// The engine has written its final `paused` record and released the run
-    /// lock, but its worker has not retired the control yet. A Stop accepted in
-    /// that interval writes `stopping`; retiring the worker settles it.
     #[test]
     fn a_stop_after_the_paused_write_settles_as_stopped() {
         let product = tempfile::tempdir().unwrap();
@@ -887,7 +852,6 @@ mod tests {
         assert!(stored.ended_at.is_some());
     }
 
-    /// Opens `fifo` for writing once the status read has it open for reading.
     #[cfg(unix)]
     fn wait_for_reader(fifo: &Path) -> std::fs::File {
         let fifo = fifo.to_path_buf();
@@ -901,8 +865,6 @@ mod tests {
             .expect("the activity file opens for writing")
     }
 
-    /// A completion that lands while a status read lists its activities must
-    /// not stamp the state read before it with the completion's sequence.
     #[cfg(unix)]
     #[test]
     fn a_status_read_never_stamps_older_state_with_a_newer_sequence() {

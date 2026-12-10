@@ -1,5 +1,3 @@
-//! Exercise Landlock through existing process handles; this is not a product policy.
-
 #[cfg(target_os = "linux")]
 mod linux {
     use dim_agent_capabilities::host_platform::{
@@ -23,7 +21,6 @@ mod linux {
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const LIMIT: Duration = Duration::from_secs(5);
     const READ_EXEC: u64 = (1 << 0) | (1 << 2) | (1 << 3);
-    // ABI 4: filesystem rights through TRUNCATE, and TCP bind/connect.
     const FILESYSTEM: u64 = (1 << 15) - 1;
 
     #[repr(C)]

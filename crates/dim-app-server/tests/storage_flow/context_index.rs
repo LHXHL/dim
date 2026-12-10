@@ -86,8 +86,6 @@ async fn parity(
     }
 }
 
-/// The context read of the HistoryRenderer keeps every event its switch
-/// predicate admits, including both records of a merged streamed output row.
 #[tokio::test]
 async fn context_switch_filters_keep_their_results() {
     let database = Database::new();
@@ -233,9 +231,6 @@ async fn context_switch_filters_keep_their_results() {
     db.close().await.unwrap();
 }
 
-/// The projection's switch predicate must reach the partial index that exists
-/// for exactly that predicate. The 12,000-row table is the measured shape: on
-/// smaller tables SQLite can prefer the primary key for either form.
 #[tokio::test]
 async fn history_renderer_context_read_uses_the_partial_index() {
     let database = Database::new();

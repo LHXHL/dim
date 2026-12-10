@@ -1,14 +1,9 @@
-//! `dimcode settings ...`: the declared Settings documents of the user scope
-//! through `settings.sources`, `settings.read` and `settings.update`
-//! (cli-commands.md "Settings documents", #2235 PR 2).
 use super::*;
 
 fn hello(wire: &mut Wire) {
     wire.hello(&["settings.sources", "settings.read", "settings.update"]);
 }
 
-/// The compaction schema's shape: every property whose `default` fills a
-/// missing member, which the server's fill and the client agree on.
 fn compaction_schema() -> Value {
     json!({
         "type": "object",
@@ -73,8 +68,6 @@ fn drains(wire: &mut Wire) {
     }
 }
 
-/// Reads requests until the client leaves, failing on a write: a flow the
-/// server refuses, or one with nothing to write, sends none.
 fn drains_without_saving(wire: &mut Wire) {
     let mut line = String::new();
     while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
@@ -86,7 +79,6 @@ fn drains_without_saving(wire: &mut Wire) {
     }
 }
 
-/// Reads requests until the client leaves, failing on any settings method.
 fn drains_without_settings(wire: &mut Wire) {
     let mut line = String::new();
     while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
@@ -136,14 +128,6 @@ fn set_stdin(home: &Home, source: &str, input: &[u8]) -> Output {
     child.wait_with_output().unwrap()
 }
 
-/// Runs `settings set SOURCE -` on `input` piped through a writer process,
-/// returning the output and whether the writer ever finished: it writes the
-/// completion mark only when the reader drains the pipe, and `input` is far
-/// larger than a pipe holds. A refusal that reads nothing blocks the writer
-/// mid-write, the child's exit kills it, and the mark never appears — so the
-/// mark distinguishes a preflight refusal from input that is actually fed
-/// to the command. `Home` cleans the input and mark up with the rest of the
-/// temporary home.
 fn fed_stdin(home: &Home, source: &str, input: &[u8]) -> (Output, bool) {
     let content = home.0.join("pipe-input");
     fs::write(&content, input).unwrap();
@@ -172,8 +156,6 @@ fn fed_stdin(home: &Home, source: &str, input: &[u8]) -> (Output, bool) {
     (output, mark.exists())
 }
 
-/// The file an error keeps the input in, or none when the error names no
-/// draft: `kept` reads what `Your text is kept in PATH.` leaves on stderr.
 fn kept_path(stderr: &str) -> Option<PathBuf> {
     stderr
         .split("Your text is kept in ")
@@ -181,9 +163,6 @@ fn kept_path(stderr: &str) -> Option<PathBuf> {
         .map(|kept| PathBuf::from(kept.trim_end_matches(['.', '\n'])))
 }
 
-/// The home's top level holds no draft `<source>` would redirect outside
-/// `<home>/edit`: a name with `..` or a separator must not move the private
-/// draft next to the home's own files.
 fn escape_drafts(home: &Home, name: &str) -> Vec<PathBuf> {
     fs::read_dir(&home.0)
         .unwrap()
@@ -196,10 +175,6 @@ fn escape_drafts(home: &Home, name: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `--help` states the boundary the command family promises (#2235 §3.7):
-/// `dimcode settings` manages server-shared configuration, while
-/// `<home>/config.json` holds dimcode-TUI visual preferences only. The help
-/// prints before anything connects, so no daemon answers here.
 #[test]
 fn settings_help_states_the_config_json_boundary() {
     let home = Home::new();
@@ -495,8 +470,6 @@ fn settings_set_what_is_stored_writes_nothing() {
         drains_without_saving(wire);
     });
     let file = home.0.join("same.json");
-    // The input omits the member the schema default fills; written back it
-    // is no change.
     fs::write(&file, r#"{"models":{}}"#).unwrap();
     let output = command(&home)
         .args(["settings", "set", "compaction", file.to_str().unwrap()])
@@ -578,11 +551,6 @@ fn settings_set_reports_the_conflict_and_keeps_stdins_text() {
     );
 }
 
-/// A source whose name is not `[a-z0-9_-]` is not a name the store can hold,
-/// so the command refuses it locally before asking the daemon anything. The
-/// refusal reads no input: the writer never finishes its pipe filling, and
-/// nothing outside `<home>/edit` is created — neither a draft inside it nor
-/// the file `../escape` would redirect next to the home (#2235).
 #[test]
 fn settings_set_refuses_a_malformed_source_without_reading_stdin() {
     let input = vec![b'x'; 1 << 20];
@@ -610,9 +578,6 @@ fn settings_set_refuses_a_malformed_source_without_reading_stdin() {
     }
 }
 
-/// An undeclared source passes the local character check but fails the
-/// declaration lookup: the same preflight refusal, so again no input is read
-/// and no draft exists anywhere (#2235).
 #[test]
 fn settings_set_refuses_an_undeclared_source_without_reading_stdin() {
     let home = Home::new();
@@ -642,10 +607,6 @@ fn settings_set_refuses_an_undeclared_source_without_reading_stdin() {
     assert!(no_drafts(&home), "no draft is created");
 }
 
-/// The private edit directory cannot always be created or written — here it
-/// is a plain file, which even root cannot open as a directory. The failure
-/// surfaces with the path it struck, and because the draft is opened before
-/// any input is read, a creation failure reads none of it (#2235).
 #[test]
 fn settings_set_reports_an_unusable_draft_directory_without_reading_stdin() {
     let home = Home::new();
@@ -671,10 +632,6 @@ fn settings_set_reports_an_unusable_draft_directory_without_reading_stdin() {
     assert!(!piped, "the failure reads no input");
 }
 
-/// The copy into the draft can fail before the draft is complete — here the
-/// input is a directory, whose every read fails at once. A partial draft is
-/// not the text the user piped, so the error names no file and the draft is
-/// removed; only failures after the draft is complete keep it (#2378).
 #[test]
 fn settings_set_drops_the_partial_draft_a_copy_failure_leaves() {
     let home = Home::new();
@@ -710,12 +667,6 @@ fn settings_set_drops_the_partial_draft_a_copy_failure_leaves() {
     assert!(no_drafts(&home), "the partial draft is removed");
 }
 
-/// A preflight refusal ends before any input is read, so the command exits
-/// even while its standard input stays open: the holder never writes, and
-/// its piped standard input has a write end this process holds open until
-/// the writer is dropped after the command settles, so `read end` blocks
-/// and end of file never arrives. `wait` fails the test unless the child
-/// settles (#2378).
 #[test]
 fn settings_set_refuses_a_malformed_source_with_stdin_still_open() {
     let home = Home::new();
@@ -750,9 +701,6 @@ fn settings_set_refuses_a_malformed_source_with_stdin_still_open() {
     assert!(no_drafts(&home), "no draft is created");
 }
 
-/// Input that is not UTF-8 cannot name a settings document, but the user
-/// still typed it: the raw bytes are in the draft the error names, exactly
-/// as piped (#2235).
 #[test]
 fn settings_set_keeps_stdin_bytes_that_are_not_utf8() {
     let home = Home::new();
@@ -779,8 +727,6 @@ fn settings_set_keeps_stdin_bytes_that_are_not_utf8() {
     );
 }
 
-/// Valid UTF-8 that is not JSON is refused the same way: the error names
-/// the draft, whose bytes are the input exactly (#2235).
 #[test]
 fn settings_set_keeps_stdin_bytes_that_are_not_json() {
     let home = Home::new();
@@ -807,9 +753,6 @@ fn settings_set_keeps_stdin_bytes_that_are_not_json() {
     );
 }
 
-/// `settings.read` fails after the input is consumed: the refusal reports
-/// the daemon's error and names the draft, which keeps the input byte for
-/// byte, as the conflict refusal does (#2235).
 #[test]
 fn settings_set_keeps_stdin_when_the_document_cannot_be_read() {
     let home = Home::new();
@@ -1108,10 +1051,6 @@ fn settings_reset_reports_a_document_already_at_defaults() {
     );
 }
 
-/// The end-to-end flow the mock exchange cannot pin (#2235): the embedded
-/// daemon serializes `settings.sources`, its compaction owner rejects a
-/// window its strict decoder cannot read, and the first import of
-/// `<home>/compaction.json` makes the command warn about the dead file.
 #[test]
 fn settings_commands_round_trip_through_the_real_app_server() {
     let home = Home::new();

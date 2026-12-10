@@ -1,12 +1,8 @@
-//! Design §7's escaping and reserved names (#2051): producer text cannot open
-//! or close a marker tag, and the runtime's own attribute names are refused.
 use crate::support::*;
 
 use serde_json::json;
 use std::sync::Arc;
 
-/// Design §7: every attribute value, the title and the body are escaped, so no
-/// producer text can open or close a tag.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_event_marker_escapes_its_attributes_and_text() {
     let home = home();
@@ -15,7 +11,7 @@ async fn an_event_marker_escapes_its_attributes_and_text() {
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path()).await;
     producer.declare(im_declaration("")).await.unwrap();
-    subscribe(&mut client, &session, vec!["im.*"], None).await;
+    subscribe(&server, &session, vec!["im.*"], None).await;
 
     let mut event = im_event("id&<>\"'");
     event.title = Some("Title & <tag> \"q\" 'a'".into());
@@ -51,8 +47,6 @@ async fn an_event_marker_escapes_its_attributes_and_text() {
     server.join().await.unwrap();
 }
 
-/// Design §7: the runtime's own attribute names answer `invalid_event`, so a
-/// producer cannot forge the fields the marker's reader trusts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reserved_attribute_name_is_an_invalid_event() {
     let home = home();
@@ -61,7 +55,7 @@ async fn a_reserved_attribute_name_is_an_invalid_event() {
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path()).await;
     producer.declare(im_declaration("")).await.unwrap();
-    subscribe(&mut client, &session, vec!["im.*"], None).await;
+    subscribe(&server, &session, vec!["im.*"], None).await;
 
     for name in ["source", "type", "id", "file", "bytes", "truncated"] {
         let mut event = im_event("reserved");
@@ -69,7 +63,7 @@ async fn a_reserved_attribute_name_is_an_invalid_event() {
             .into_iter()
             .collect();
         let error = producer.publish(event).await.unwrap_err();
-        assert_eq!(error.code, "invalid_event", "{name}: {error}");
+        assert_eq!(error.code(), "invalid_event", "{name}: {error}");
     }
     let events = history(&mut client, &session).await;
     assert!(
@@ -82,8 +76,6 @@ async fn a_reserved_attribute_name_is_an_invalid_event() {
     server.join().await.unwrap();
 }
 
-/// Design §7: the `file` path of an overflowed body is escaped too, so a
-/// directory name cannot close the marker's attribute.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_overflow_marker_escapes_the_file_path() {
     use dim_agent_types::markup::escaped;
@@ -98,7 +90,7 @@ async fn an_overflow_marker_escapes_the_file_path() {
     let mut client = connect(&server).await;
     let session = create_session(&mut client, &home).await;
     producer.declare(im_declaration("")).await.unwrap();
-    subscribe(&mut client, &session, vec!["im.*"], None).await;
+    subscribe(&server, &session, vec!["im.*"], None).await;
 
     let body = format!("start & <body> \"q\" 'a' {}", "x".repeat(6000));
     let mut event = im_event("big");

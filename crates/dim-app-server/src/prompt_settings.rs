@@ -1,16 +1,9 @@
-//! The `prompts` Settings source: user overrides of the built-in model-facing
-//! policy texts ([prompt overrides](../../../docs/design/appserver/prompt-overrides.md)).
-//!
-//! The App Server owns the document because it owns Settings; each capability
-//! owns its text and reads only its field through the host port it declares.
-//! The factory configuration of every owner outranks this setting, so a
-//! candidate assembly keeps the text it was built with.
-use crate::settings::{Settings, SettingsScope, SourceDeclaration};
+use crate::settings::{
+    ReadSettings, Settings, SettingsFaceError, SettingsScope, SourceDeclaration, SourceId,
+};
 use dim_agent_capabilities::{
-    host::{HostError, HostFuture},
-    prompt_sources::{BasePromptSettings, BasePromptSettingsHost},
-    skills::{SkillsInstructionsSettings, SkillsInstructionsSettingsHost},
-    summary_strategy::{SummaryPromptSettings, SummaryPromptSettingsHost},
+    host::{HostError, HostFuture, cancelled_on},
+    prompt_settings::{PromptSettings, PromptSettingsRead},
 };
 use dim_agent_runtime::Names;
 use rutis::Ctx;
@@ -22,8 +15,6 @@ use tokio_util::sync::CancellationToken;
 
 pub const SOURCE: &str = "prompts";
 
-/// The user document. Its fields are independent: a missing one keeps that
-/// text's built-in value.
 #[derive(Debug, Default, Deserialize)]
 struct PromptDocument {
     #[serde(default)]
@@ -36,35 +27,43 @@ struct PromptDocument {
 
 struct Storage {
     settings: Arc<Settings>,
+    source: SourceId,
 }
 
 impl Storage {
     async fn read(&self, cancel: &CancellationToken) -> Result<PromptDocument, HostError> {
-        let snapshot = self
+        let document = self
             .settings
-            .read(SOURCE, SettingsScope::User, cancel)
+            .read(
+                ReadSettings {
+                    source: self.source.clone(),
+                    scope: SettingsScope::User,
+                },
+                cancelled_on(cancel),
+            )
             .await
-            .map_err(|error| HostError::failed(format!("prompts settings: {error}")))?;
-        serde_json::from_value(snapshot.document)
+            .map_err(|error| match error {
+                SettingsFaceError::Cancelled => {
+                    HostError::Cancelled(format!("prompts settings: {error}"))
+                }
+                error => HostError::failed(format!("prompts settings: {error}")),
+            })?;
+        serde_json::from_value(document)
             .map_err(|error| HostError::failed(format!("prompts settings: {error}")))
     }
 }
 
-impl BasePromptSettings for Storage {
-    fn base(&self, cancel: CancellationToken) -> HostFuture<'_, Option<Arc<str>>> {
-        Box::pin(async move { Ok(self.read(&cancel).await?.base.map(Arc::from)) })
+impl PromptSettingsRead for Storage {
+    fn base(&self, cancel: CancellationToken) -> HostFuture<'_, Option<String>> {
+        Box::pin(async move { Ok(self.read(&cancel).await?.base) })
     }
-}
 
-impl SkillsInstructionsSettings for Storage {
-    fn instructions(&self, cancel: CancellationToken) -> HostFuture<'_, Option<Arc<str>>> {
-        Box::pin(async move { Ok(self.read(&cancel).await?.skills.map(Arc::from)) })
+    fn summary(&self, cancel: CancellationToken) -> HostFuture<'_, Option<String>> {
+        Box::pin(async move { Ok(self.read(&cancel).await?.summary) })
     }
-}
 
-impl SummaryPromptSettings for Storage {
-    fn system_prompt(&self, cancel: CancellationToken) -> HostFuture<'_, Option<Arc<str>>> {
-        Box::pin(async move { Ok(self.read(&cancel).await?.summary.map(Arc::from)) })
+    fn skills(&self, cancel: CancellationToken) -> HostFuture<'_, Option<String>> {
+        Box::pin(async move { Ok(self.read(&cancel).await?.skills) })
     }
 }
 
@@ -90,7 +89,7 @@ impl DynPlugin for PromptSettingsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
-            settings.register(
+            let source = settings.register(
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),
@@ -123,28 +122,8 @@ impl DynPlugin for PromptSettingsPlugin {
                     user_only: vec!["/base".into(), "/summary".into(), "/skills".into()],
                 },
             )?;
-            let storage = Arc::new(Storage { settings });
-            let base: Arc<dyn BasePromptSettings> = storage.clone();
-            let instructions: Arc<dyn SkillsInstructionsSettings> = storage.clone();
-            let summary: Arc<dyn SummaryPromptSettings> = storage;
-            let base = Arc::new(BasePromptSettingsHost(base));
-            ctx.provide_as::<BasePromptSettingsHost>(base.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("basePromptSettingsHost"),
-                base,
-            )?;
-            let instructions = Arc::new(SkillsInstructionsSettingsHost(instructions));
-            ctx.provide_as::<SkillsInstructionsSettingsHost>(instructions.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("skillsInstructionsSettingsHost"),
-                instructions,
-            )?;
-            let summary = Arc::new(SummaryPromptSettingsHost(summary));
-            ctx.provide_as::<SummaryPromptSettingsHost>(summary.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("summaryPromptSettingsHost"),
-                summary,
-            )?;
+            let storage = Arc::new(Storage { settings, source });
+            ctx.provide_as::<PromptSettings>(Arc::new(PromptSettings::new(storage)))?;
             Ok(Effect::Done)
         })
     }

@@ -6,7 +6,6 @@ static STORED_PAYLOADS: AtomicUsize = AtomicUsize::new(0);
 static CATALOG_PROJECTIONS: AtomicUsize = AtomicUsize::new(0);
 static MANAGEMENT_PROJECTIONS: AtomicUsize = AtomicUsize::new(0);
 
-/// Process-wide diagnostic counters; compare in an isolated flow-test process.
 pub fn source_payloads() -> usize {
     SOURCE_PAYLOADS.load(Ordering::Relaxed)
 }
@@ -31,7 +30,6 @@ pub(crate) fn management_projection() {
     MANAGEMENT_PROJECTIONS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Clears every process-wide counter for an isolated measurement.
 pub fn reset_counters() {
     SOURCE_PAYLOADS.store(0, Ordering::Relaxed);
     STORED_PAYLOADS.store(0, Ordering::Relaxed);

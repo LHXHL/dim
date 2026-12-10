@@ -1,10 +1,5 @@
-//! Prompt suggestions in the terminal client: the request follows a completed
-//! turn the interface witnessed, the offer is drawn in the empty composer of
-//! both layouts, and the keys take it, dismiss it or leave it alone
-//! ([PromptSuggestion §11](../../../../docs/design/plugins/PromptSuggestion.md)).
 use super::*;
 
-/// The `session.notice` that offers `text` for `turn`.
 fn offer(wire: &mut Wire, turn: &str, text: &str) {
     wire.notice(
         "session.notice",
@@ -13,22 +8,16 @@ fn offer(wire: &mut Wire, turn: &str, text: &str) {
     );
 }
 
-/// The startup a terminal keeps: a resumed and attached Session holding
-/// `history`, and the reads the interface makes after attaching.
 fn opened(wire: &mut Wire, features: &[&str], history: Vec<Value>) {
     opened_with_methods(wire, features, history, true);
 }
 
-/// [`opened`] with a method table that lists the suggestion methods, or
-/// without them.
 fn opened_with_methods(wire: &mut Wire, features: &[&str], history: Vec<Value>, listed: bool) {
     let mut features = features.to_vec();
     features.push("session.methods");
     wire.hello(&features);
     let attach = wire.read("session.attach");
     wire.reply(&attach, attach_record(&attach));
-    // The interface reads the method table once per Session, before
-    // anything can ask for an offer or probe the settings source.
     methods(wire, listed);
     let page = wire.read("session.history");
     wire.reply(
@@ -60,8 +49,6 @@ fn opened_with_methods(wire: &mut Wire, features: &[&str], history: Vec<Value>, 
     wire.2 = true;
 }
 
-/// Answers the Session's method table, listing the suggestion methods when
-/// `listed` and no methods otherwise.
 fn methods(wire: &mut Wire, listed: bool) {
     let request = wire.read("session.methods");
     let mut methods = if listed {
@@ -83,12 +70,10 @@ fn methods(wire: &mut Wire, listed: bool) {
     wire.2 = true;
 }
 
-/// A turn that ended `Completed` on `main`.
 fn completed(wire: &mut Wire, turn: &str) {
     wire.end(json!({"turn_id":turn,"status":"completed","reason":"done"}));
 }
 
-/// Waits for the request of `turn` and answers that it was accepted.
 fn accepts(wire: &mut Wire, turn: &str) {
     let request = wire.read("session.suggestion.request");
     assert_eq!(
@@ -98,7 +83,6 @@ fn accepts(wire: &mut Wire, turn: &str) {
     wire.reply(&request, json!({"accepted":true}));
 }
 
-/// Waits for the offer's reply and answers it.
 fn responds(wire: &mut Wire, turn: &str, action: &str) {
     let request = wire.read("session.suggestion.respond");
     assert_eq!(
@@ -307,8 +291,6 @@ fn right_takes_the_offer_into_the_draft_without_sending() {
     daemon.join().unwrap();
 }
 
-/// Tab takes the offer in scrollback; in fullscreen it keeps the focus in the
-/// composer, so only Right takes it.
 #[test]
 #[ignore = "TUI E2E runs in the local tmux suite"]
 fn tab_keeps_the_fullscreen_focus_and_right_still_takes_the_offer() {
@@ -321,7 +303,6 @@ fn tab_keeps_the_fullscreen_focus_and_right_still_takes_the_offer() {
             accepts(wire, "turn-1");
             offer(wire, "turn-1", "run the tests");
             if fullscreen {
-                // Tab moves the composer's focus, so nothing answers the offer.
                 wire.quiet(Duration::from_millis(300));
                 settled.send(()).unwrap();
             }
@@ -425,8 +406,6 @@ fn a_narrow_terminal_truncates_the_offer() {
     daemon.join().unwrap();
 }
 
-/// A `throttled` refusal is said once per Session: the second completed turn
-/// asks again and its refusal stays quiet.
 #[test]
 fn the_pause_is_announced_once_per_session() {
     let home = Home::new();
@@ -459,9 +438,6 @@ fn the_pause_is_announced_once_per_session() {
     );
 }
 
-/// A daemon that does not list the suggestion methods opens `/settings`
-/// with no read of the source and no error notice, and the panel has no
-/// Prompt suggestion switch.
 #[test]
 fn settings_shows_no_suggestion_row_without_the_methods() {
     let home = Home::new();
@@ -470,16 +446,12 @@ fn settings_shows_no_suggestion_row_without_the_methods() {
     let daemon = home.daemon(move |wire| {
         opened_with_methods(wire, &["settings.read", "settings.update"], vec![], false);
         ready.recv_timeout(PATIENCE).unwrap();
-        // The settings panel reads the compaction and prompt sources too;
-        // this test is about the absent suggestion source.
         let compaction = wire.read("settings.read");
         assert_eq!(compaction["params"]["source"], "compaction");
         wire.reply(
             &compaction,
             json!({"revision":"r1","document":{"default":"auto"}}),
         );
-        // The capacity probe the compaction row's read resolves with
-        // (#2235 PR 1b r4): the usage fact answers unknown on this daemon.
         let usage = wire.read("session.context.usage");
         wire.send(json!({"jsonrpc":"2.0","id":usage["id"],"error":{
             "code":-32601,"message":"Unknown method",
@@ -527,20 +499,16 @@ fn settings_toggles_the_switch_through_the_daemon() {
             &read,
             json!({"revision":"r1","document":{"enabled":false,"maxChars":80}}),
         );
-        // `/settings` reads the compaction source before the prompt texts.
         let compaction = wire.read("settings.read");
         assert_eq!(compaction["params"]["source"], "compaction");
         wire.reply(
             &compaction,
             json!({"revision":"r1","document":{"default":"auto"}}),
         );
-        // The capacity probe the compaction row's read resolves with
-        // (#2235 PR 1b r4): the usage fact answers unknown on this daemon.
         let usage = wire.read("session.context.usage");
         wire.send(json!({"jsonrpc":"2.0","id":usage["id"],"error":{
             "code":-32601,"message":"Unknown method",
             "data":{"appError":"unknown_method"}}}));
-        // `/settings` also reads the prompt texts when it opens.
         let prompts = wire.read("settings.read");
         assert_eq!(prompts["params"]["source"], "prompts");
         wire.reply(&prompts, json!({"revision":"r2","document":{}}));
@@ -562,8 +530,6 @@ fn settings_toggles_the_switch_through_the_daemon() {
     let mut terminal = Terminal::resume_tui(command);
     terminal.until("test / model");
     terminal.write(b"/settings\r");
-    // The row shows the value the daemon reported; pressing before it is
-    // applied makes the client read the source again.
     terminal.until_row("Prompt suggestion", "off");
     for _ in 0..9 {
         terminal.raw(b"\x1b[B");

@@ -1,23 +1,3 @@
-//! #2204: a new Session id admitted through `CreateSessionOptions::prepare`,
-//! `createOwnedSession`, a fork's target or the low-level store creation the
-//! `SqliteStorage.createSession` face dispatches to is lowercase ASCII — one
-//! to sixty-four characters of `[a-z0-9_-]`, and never a Windows reserved
-//! device name — and is rejected with InvalidInput before anything is
-//! written. The
-//! store refuses a write whose id differs from a stored one only by case,
-//! and a write whose id would share an output directory with a stored one
-//! under a supported filesystem's identity rules — Unicode folding pairs,
-//! default-ignorable code points, the Windows separators, trailing dots and
-//! spaces and Unicode mappings, the 8.3 short names, and the relative
-//! segments either platform resolves before it accesses the directory. Ids
-//! resolving at or outside the output root refuse nothing. Both refusals are
-//! InvalidInput, while a byte-identical duplicate keeps its Storage error. A
-//! fork refused before its copy starts writes nothing and drops nothing, so
-//! it cannot delete the rows of the Session it conflicted with. Ids already
-//! stored keep their bytes: restoration reads them as written, deletion plus
-//! use as a fork source are unchanged, and deleting the stored row unblocks
-//! the id it conflicted with.
-
 use super::*;
 
 fn seed_owner(connection: &Connection) {
@@ -36,8 +16,6 @@ fn seed_owner(connection: &Connection) {
         .unwrap();
 }
 
-/// A stored record written around every validation, the way a pre-#2204 or
-/// external writer could leave it: uppercase letters and all.
 fn seed_stored_session(connection: &Connection, session_id: &str) {
     let config = serde_json::to_string(&SessionConfig::default()).unwrap();
     connection
@@ -205,11 +183,6 @@ async fn owned_creation_admits_only_lowercase_ascii_ids() {
     root.shutdown().await.unwrap();
 }
 
-/// The low-level creation the `SqliteStorage.createSession` plugin face and
-/// the `timelineStore.createSession` process face both dispatch to, and the
-/// plain `Agent::create_session` writes through: a caller-selected id admits
-/// the same shape rule as the entries above, at the store's shared insertion
-/// boundary. Every refusal is InvalidInput before anything is written.
 #[tokio::test]
 async fn store_creation_admits_only_lowercase_ascii_ids() {
     let database = Database::new();
@@ -255,9 +228,6 @@ async fn store_creation_admits_only_lowercase_ascii_ids() {
     db.close().await.unwrap();
 }
 
-/// The shared insertion boundary keeps the collision semantics the creation
-/// entries pin: a case-only variant of a stored id is InvalidInput, while a
-/// byte-identical duplicate keeps its Storage error.
 #[tokio::test]
 async fn store_creation_rejects_case_variants_and_keeps_storage_error_for_byte_duplicates() {
     let database = Database::new();
@@ -338,10 +308,6 @@ async fn owned_creation_rejects_case_variants_and_keeps_storage_error_for_byte_d
         matches!(variant, Err(AgentError::InvalidInput(_))),
         "an id differing only by case must be InvalidInput, got {variant:?}"
     );
-    // A byte-identical duplicate is only reachable under the admission rule
-    // when the stored id is itself conforming: the uppercase id above would
-    // already fail admission. The colliding write keeps the duplicate's
-    // Storage error; only the case variant is InvalidInput.
     let duplicate = sessions
         .create_owned_session(
             "stored-1",
@@ -446,11 +412,6 @@ async fn fork_target_outside_the_admission_rule_or_in_case_collision_writes_noth
     root.shutdown().await.unwrap();
 }
 
-/// #2204's worst case: a fork whose target is byte-identical to a stored
-/// Session. The copy's final insert cannot succeed, and the copy's cleanup
-/// drops every row of the id — including the Session that already owned it,
-/// before the fix. The refusal must happen before the first copy chunk, so
-/// nothing is written and no cleanup runs.
 #[tokio::test]
 async fn fork_with_a_byte_identical_target_is_refused_without_touching_the_existing_session() {
     let database = Database::new();
@@ -512,11 +473,6 @@ async fn fork_with_a_byte_identical_target_is_refused_without_touching_the_exist
     root.shutdown().await.unwrap();
 }
 
-/// Ids stored before the admission rule are neither migrated nor rewritten:
-/// restoration reads them as written, an uppercase source forks into
-/// a conforming target, and deletion removes it as before. The rows are
-/// seeded around the creation boundary the way a pre-#2204 daemon wrote them.
-/// This pins behavior the change must not alter.
 #[tokio::test]
 async fn stored_uppercase_ids_remain_operable() {
     let database = Database::new();
@@ -582,9 +538,6 @@ async fn stored_uppercase_ids_remain_operable() {
     root.shutdown().await.unwrap();
 }
 
-/// The collision check is the indexed lookup the maintainer decision requires:
-/// the query the write entries run resolves through the covering derived
-/// index instead of scanning the table.
 #[tokio::test]
 async fn case_collision_check_uses_the_derived_index() {
     let database = Database::new();
@@ -609,15 +562,6 @@ async fn case_collision_check_uses_the_derived_index() {
     db.close().await.unwrap();
 }
 
-/// Legacy ids stored before the admission rule can share an output directory
-/// with a newly admitted lowercase id under a supported filesystem's identity
-/// rules even though they differ byte-for-byte and under ASCII case folding:
-/// Unicode folding pairs (Kelvin sign, long s, ß/ẞ, ligatures), Unicode
-/// default-ignorable code points (casefold volumes), and the Windows shapes —
-/// backslash and alternate-stream separators, trailing dots and spaces,
-/// Unicode mappings — plus the 8.3 short names, both plain and hashed. The
-/// write entries must refuse such a candidate with InvalidInput before
-/// anything is published, while the stored row keeps its bytes.
 async fn assert_directory_shape_rejected(stored: &str, candidate: &str, why: &str) {
     let database = Database::new();
     let directory = database.0.parent().unwrap().canonicalize().unwrap();
@@ -642,9 +586,6 @@ async fn assert_directory_shape_rejected(stored: &str, candidate: &str, why: &st
         .await
         .unwrap()
         .unwrap();
-    // A shape resolving onto the output root or its ancestor refuses every
-    // creation, so its row is seeded only once the fork source exists; the
-    // row predates every admission check the candidate runs either way.
     seed_stored_session(&connection, stored);
 
     let created = sessions
@@ -680,7 +621,6 @@ async fn assert_directory_shape_rejected(stored: &str, candidate: &str, why: &st
     root.shutdown().await.unwrap();
 }
 
-/// One regression per output-directory-sharing shape (stored, candidate).
 macro_rules! directory_shape {
     ($name:ident, $stored:expr, $candidate:expr, $why:expr) => {
         #[tokio::test]
@@ -890,12 +830,6 @@ directory_shape!(
     "POSIX reads c:/../abc as a relative path whose parent segment resolves it into the output root"
 );
 
-/// A trailing-space parent segment keeps both of its readings: the Windows
-/// resolution it normalizes into and the literal name that reading leaves
-/// behind. `abc\.. \def` resolves onto the sibling `def`, which the
-/// candidate `abc` does not cover, but its literal branch passes through
-/// `abc` as a directory, so that candidate is refused on the literal branch
-/// while an unrelated one is admitted on both.
 #[tokio::test]
 async fn trailing_space_parent_segment_keeps_its_literal_branch() {
     assert_directory_shape_rejected(
@@ -912,8 +846,6 @@ async fn trailing_space_parent_segment_keeps_its_literal_branch() {
     .await;
 }
 
-/// The normal components of a canonical output root, the names a Windows or
-/// POSIX path spelling of that root carries.
 fn normal_names(root: &std::path::Path) -> Vec<String> {
     root.components()
         .filter_map(|component| match component {
@@ -923,9 +855,6 @@ fn normal_names(root: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-/// The drive letter of a canonical Windows output root, `c` where the root
-/// names no letter: on a POSIX store every letter is undecidable alike, so
-/// the fallback exercises the same refusal.
 fn root_drive_letter(root: &std::path::Path) -> char {
     let text = root.to_string_lossy();
     let bytes = text.as_bytes();
@@ -936,12 +865,6 @@ fn root_drive_letter(root: &std::path::Path) -> char {
     }
 }
 
-/// A legacy id computed from the test's own output root, refused by its
-/// resolved destination on both the creation and the fork entry. The
-/// resolution forms the comparison judges — volume anchor, rooted form,
-/// canonical spelling — only exist relative to the root the store writes
-/// under, so the stored id derives from it instead of hardcoding a letter or
-/// a layout.
 async fn assert_computed_shape_rejected(
     stored: impl Fn(&std::path::Path) -> String,
     candidate: &str,
@@ -1061,14 +984,6 @@ root_shape!(
     "a POSIX-absolute id resolving back inside the output root overlaps the candidate's directory"
 );
 
-/// #2204: the comparison's output root is the one the store was opened with,
-/// not `<database directory>/command-output` by construction. A host whose
-/// command-output layout moves away from the database — the CLI's split home
-/// is one — opens the store with that root, and the admission judges ids
-/// against it. The root is opened through its literal spelling while its
-/// canonical spelling differs wherever a prefix of the temporary directory
-/// is a symlink, so a rooted id spelling the canonical form must refuse
-/// too: it names the same directory.
 #[tokio::test]
 async fn the_opened_output_root_is_the_one_the_admission_compares_against() {
     let database = Database::new();
@@ -1100,11 +1015,6 @@ async fn the_opened_output_root_is_the_one_the_admission_compares_against() {
         .await
         .unwrap()
         .unwrap();
-    // Only the canonical spelling is seeded: it names the same directory as
-    // the literal root the store was opened with, so the refusal exists only
-    // when the comparison canonicalizes the root's longest existing prefix.
-    // Where the temporary directory already spells its canonical form the two
-    // ids are one row.
     seed_stored_session(&connection, &canonical_id);
 
     let created = sessions
@@ -1141,9 +1051,6 @@ async fn the_opened_output_root_is_the_one_the_admission_compares_against() {
     let _ = std::fs::remove_dir_all(output_root.parent().unwrap());
 }
 
-/// #2204: the refusal follows the stored row, not the shape. Once the row of
-/// an id resolving onto the output root is deleted, candidates the id blocked
-/// are admitted again.
 #[tokio::test]
 async fn deleting_the_row_of_a_root_wide_shape_unblocks_the_candidates() {
     let database = Database::new();
@@ -1214,12 +1121,6 @@ async fn deleting_the_row_of_a_root_wide_shape_unblocks_the_candidates() {
     root.shutdown().await.unwrap();
 }
 
-/// A legacy id whose resolved output directory never covers a candidate's:
-/// its path climbs out of the output root without re-entering it, lands on
-/// the root itself, leaves the root sideways, or the join replaces the root.
-/// Refusing candidates over these would lock ids that share nothing. Creation
-/// and the fork admission each run in a fresh store, since the admitted id is
-/// written by then.
 async fn assert_directory_shape_admitted(stored: &str, candidate: &str, why: &str) {
     for fork_only in [false, true] {
         let database = Database::new();
@@ -1317,13 +1218,6 @@ directory_shape_admitted!(
     "x\\abc resolves two components deep, below x rather than inside abc"
 );
 
-/// A trigger that stands in for another connection committing a Session of
-/// `winner` the moment the copy writes its first `into` row for `fork` — the
-/// timing a concurrent creation would have. Its rows ride the copy's own
-/// transaction, so the interleaving is deterministic: `branches` makes the
-/// commit land with the copy's first chunk, `events` with a chunk after it.
-/// `INSERT OR IGNORE` keeps the copies of a later row from failing the
-/// statement once the commit already happened.
 fn commit_winner_when_copy_writes(connection: &Connection, into: &str, fork: &str, winner: &str) {
     connection
         .execute_batch(&format!(
@@ -1336,15 +1230,13 @@ fn commit_winner_when_copy_writes(connection: &Connection, into: &str, fork: &st
                      VALUES ('{winner}', 1, 'winner-preview', '/winner');
                  INSERT OR IGNORE INTO session_metadata (session_id, revision, title, title_source)
                      VALUES ('{winner}', 1, 'winner-title', 'manual');
-                 INSERT OR IGNORE INTO timeline_events (session_id, branch_id, sequence, last_sequence, kind, body, event_id)
-                     VALUES ('{winner}', 'main', 99, 99, 'winner-kind', '{{\"winner\":true}}', 'winner-marker');
+                 INSERT OR IGNORE INTO timeline_events (session_id, branch_id, sequence, last_sequence, batch_end, kind, body, uuid_id, event_id)
+                     VALUES ('{winner}', 'main', 99, 99, 99, 'winner-kind', '{{\"winner\":true}}', 0, CAST('winner-marker' AS BLOB));
              END;"
         ))
         .unwrap();
 }
 
-/// The concurrent winner's own rows, asserted field by field: the copy's
-/// cleanup must never reach a Session another connection committed.
 fn assert_winner_intact(connection: &Connection, winner: &str) {
     let row: Option<(String, String)> = connection
         .query_row(
@@ -1405,10 +1297,6 @@ fn assert_winner_intact(connection: &Connection, winner: &str) {
     );
 }
 
-/// #2204: another connection commits the fork's target byte-identically while
-/// the copy's first chunk writes. The fork is refused and the winning Session
-/// keeps every row it committed; the cleanup may only remove rows the fork
-/// itself wrote.
 #[tokio::test]
 async fn a_concurrent_creation_during_the_first_copy_write_is_refused_and_the_winner_survives() {
     let database = Database::new();
@@ -1460,10 +1348,6 @@ async fn a_concurrent_creation_during_the_first_copy_write_is_refused_and_the_wi
     root.shutdown().await.unwrap();
 }
 
-/// #2204: the concurrent creation commits after the copy's first chunks, so
-/// only the final transaction's re-check can see it. The refusal must be the
-/// re-check's, and the cleanup after it must still leave the winning Session
-/// intact.
 #[tokio::test]
 async fn a_concurrent_creation_caught_by_the_final_recheck_keeps_the_winner_intact() {
     let database = Database::new();
@@ -1510,10 +1394,6 @@ async fn a_concurrent_creation_caught_by_the_final_recheck_keeps_the_winner_inta
     root.shutdown().await.unwrap();
 }
 
-/// The final transaction's re-check tells a case-only variant apart from a
-/// byte-identical duplicate: the concurrent creation commits `Fork-Target`
-/// while the copy targets `fork-target`, so the refusal is InvalidInput and
-/// the variant's rows stay untouched.
 #[tokio::test]
 async fn the_final_recheck_rejects_a_case_variant_with_invalid_input() {
     let database = Database::new();
@@ -1560,9 +1440,6 @@ async fn the_final_recheck_rejects_a_case_variant_with_invalid_input() {
     root.shutdown().await.unwrap();
 }
 
-/// The conflict lookup is per stored row, not a frozen key set: once the
-/// legacy row is deleted, the id it blocked is admitted again, on both the
-/// creation and the fork entry.
 #[tokio::test]
 async fn deleting_the_legacy_row_unblocks_the_shape_it_conflicted_with() {
     let database = Database::new();
@@ -1654,9 +1531,6 @@ async fn deleting_the_legacy_row_unblocks_the_shape_it_conflicted_with() {
     root.shutdown().await.unwrap();
 }
 
-/// #2204: the directory-shape lookup the write entries run must resolve
-/// through the covering partial derived index — verbatim as the index defines
-/// it — instead of scanning `agent_sessions`.
 #[tokio::test]
 async fn directory_shape_check_uses_the_derived_index() {
     let database = Database::new();
@@ -1681,10 +1555,6 @@ async fn directory_shape_check_uses_the_derived_index() {
     db.close().await.unwrap();
 }
 
-/// A write ledger for one fork target: every row the copy inserts or deletes
-/// under the fork's id in the tables the copy touches is recorded, including
-/// the cleanup's deletions. A fork refused before its first write must leave
-/// the ledger empty — zero writes, zero cleanup.
 fn ledger_fork_writes(connection: &Connection, fork: &str) {
     connection
         .execute_batch(&format!(
@@ -1727,10 +1597,6 @@ fn ledger_entries(connection: &Connection) -> Vec<String> {
         .unwrap()
 }
 
-/// A fork refused by a conflict that precedes the copy writes nothing and
-/// runs no cleanup: the ledger proves not one row of the fork's id was ever
-/// inserted or deleted, and the stored Session it conflicted with is
-/// untouched. Shared by the case-collision and the directory-shape refusal.
 async fn assert_refused_fork_never_writes(seed: &str, fork: &str, error: &str) {
     let database = Database::new();
     let directory = database.0.parent().unwrap().canonicalize().unwrap();
@@ -1790,16 +1656,11 @@ async fn assert_refused_fork_never_writes(seed: &str, fork: &str, error: &str) {
     root.shutdown().await.unwrap();
 }
 
-/// #2204 (decision Q2 c (1)): a stored Session differing from the fork target
-/// only by case refuses the fork inside the first chunk transaction, before
-/// its first write — zero inserts, zero cleanup.
 #[tokio::test]
 async fn a_fork_conflicting_by_case_is_refused_with_zero_writes_and_zero_cleanup() {
     assert_refused_fork_never_writes("Fork-Case", "fork-case", "invalid").await;
 }
 
-/// #2204: the same zero-write guarantee covers the directory-shape check in
-/// the first chunk transaction — the conflict the NOCASE lookup cannot see.
 #[tokio::test]
 async fn a_fork_conflicting_by_directory_shape_is_refused_with_zero_writes_and_zero_cleanup() {
     assert_refused_fork_never_writes("fork-shape\u{212A}", "fork-shapek", "invalid").await;
@@ -1819,9 +1680,6 @@ directory_shape!(
     "the Mongolian free variation selector four U+180F is a default-ignorable a casefold volume strips"
 );
 
-/// A stored id whose 8.3 stem is empty — the volume never generates such a
-/// short name — must not collide with any long candidate, including the
-/// ordinary UUID-shaped creation ids.
 #[tokio::test]
 async fn an_empty_8_3_stem_blocks_no_long_candidate() {
     let database = Database::new();
@@ -1882,10 +1740,6 @@ async fn an_empty_8_3_stem_blocks_no_long_candidate() {
     root.shutdown().await.unwrap();
 }
 
-/// A store predating #2204 can hold a byte-identical duplicate and a
-/// conflicting variant of the candidate at once. The duplicate's error takes
-/// precedence on both write entries: it is the existing Session's protection,
-/// while the variant's InvalidInput is only the admission refusal.
 async fn assert_byte_identical_precedence(variant: &str, of: &str) {
     let database = Database::new();
     let directory = database.0.parent().unwrap().canonicalize().unwrap();
@@ -1949,28 +1803,16 @@ async fn assert_byte_identical_precedence(variant: &str, of: &str) {
     root.shutdown().await.unwrap();
 }
 
-/// #2204 (decision Q2 c (2)): a legacy store holding `abc` beside its
-/// uppercase variant reports the byte-identical duplicate as Storage, not the
-/// variant's InvalidInput.
 #[tokio::test]
 async fn a_byte_identical_duplicate_beats_a_case_variant_on_both_write_entries() {
     assert_byte_identical_precedence("ABC", "a case variant").await;
 }
 
-/// #2204 (decision Q2 c (2)): the precedence also covers a variant that
-/// collides only through the directory-shape rules, so creation must not
-/// report InvalidInput for a duplicate the fork entry already reports as
-/// Storage.
 #[tokio::test]
 async fn a_byte_identical_duplicate_beats_a_directory_shape_variant_on_both_write_entries() {
     assert_byte_identical_precedence("abc.", "a directory-shape variant").await;
 }
 
-/// #2204: a fork refused inside the first chunk transaction — before its copy
-/// committed anything — runs no cleanup at all. Rows already present under
-/// the fork's id, written around every validation the way an external writer
-/// or a crashed earlier copy could leave them, must survive the refusal; the
-/// ledger records neither an insert nor a delete.
 #[tokio::test]
 async fn a_fork_refused_before_its_first_write_deletes_no_preexisting_rows() {
     let database = Database::new();
@@ -1995,9 +1837,6 @@ async fn a_fork_refused_before_its_first_write_deletes_no_preexisting_rows() {
     .unwrap();
     let connection = Connection::open(&database.0).unwrap();
     seed_stored_session(&connection, "Fork-Keep");
-    // The row stands in for what an external writer or a crashed copy leaves
-    // under an id no Session owns: it cannot satisfy the branch foreign key,
-    // so it is written with the checks off, the way such rows exist.
     connection
         .execute_batch(
             "PRAGMA foreign_keys = OFF;
@@ -2044,14 +1883,6 @@ async fn a_fork_refused_before_its_first_write_deletes_no_preexisting_rows() {
     root.shutdown().await.unwrap();
 }
 
-/// #2204: a legacy id whose Windows resolution forks past the state cap —
-/// every `.. ` segment doubles the comparison's states — cannot establish its
-/// destination, so it is undecidable rather than disjoint: creation and the
-/// fork refuse before either publishes anything, while the stored row keeps
-/// its bytes, its reads and POSIX deletion are unchanged, and deleting the
-/// row unblocks the candidates. Forking *from* the row while it is stored is
-/// refused too: the target cannot prove its directory disjoint from a
-/// destination no bounded comparison can place.
 #[tokio::test]
 async fn windows_state_cap_is_undecidable_and_refuses_create_and_fork() {
     const CAPPED: &str = "abc\\.. \\.. \\.. \\.. \\.. \\.. \\.. \\.. \\.. \\def";
@@ -2166,19 +1997,10 @@ async fn windows_state_cap_is_undecidable_and_refuses_create_and_fork() {
     root.shutdown().await.unwrap();
 }
 
-/// The test store's output root: the directory the admission comparison
-/// resolves, spelled exactly as `SqliteStorage::open` derives it, so a watch
-/// registered for it matches.
 fn output_root(database: &Database) -> std::path::PathBuf {
     database.0.parent().unwrap().join("command-output")
 }
 
-/// #2204: the indexed admission is constant-time for a store without legacy
-/// rows — and for one whose only non-conforming rows are pure ASCII, which
-/// the covering partial index never lists. Neither opening the store nor any
-/// creation or fork entry may resolve the output root: no filesystem probe
-/// rides on the write path at all. A case-colliding candidate is refused by
-/// the case lookup before the directory comparison is even needed.
 #[tokio::test]
 async fn the_indexed_admission_never_resolves_the_output_root() {
     use dim_app_server::storage::timeline_testing;
@@ -2271,13 +2093,6 @@ async fn the_indexed_admission_never_resolves_the_output_root() {
     root.shutdown().await.unwrap();
 }
 
-/// #2204: resolving the output root probes the filesystem, so the two-phase
-/// admission runs it after the first transaction rolled back — outside the
-/// SQLite write lock and the connection mutex. With a legacy row stored, the
-/// resolution is held at its entry: a second connection can begin and commit
-/// an IMMEDIATE transaction in that interval, which the write lock would make
-/// impossible, and once the resolution is released the conflict is still
-/// refused before anything is written.
 #[tokio::test]
 async fn root_resolution_happens_outside_the_write_lock() {
     use dim_app_server::storage::timeline_testing;
@@ -2321,9 +2136,6 @@ async fn root_resolution_happens_outside_the_write_lock() {
     db.close().await.unwrap();
 }
 
-/// A retained source that lost its root row has nothing to fork: the refusal
-/// happens in the first chunk, before anything commits, so no fork row is
-/// left behind; a deleted source keeps its `Closed` answer (#1978 review).
 #[tokio::test]
 async fn a_source_without_its_root_refuses_the_fork_before_anything_commits() {
     let database = Database::new();
@@ -2348,7 +2160,6 @@ async fn a_source_without_its_root_refuses_the_fork_before_anything_commits() {
         .unwrap()
         .unwrap();
     let connection = Connection::open(&database.0).unwrap();
-    // A damaged store, written around the rows that reference the directory.
     connection.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
     connection
         .execute(

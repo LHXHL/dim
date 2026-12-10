@@ -1,24 +1,3 @@
-//! The management panel: one type draws every management area, on the list
-//! every panel shares (cli-commands.md "Management surfaces").
-//!
-//! ```text
-//! ╭─ Skills ──────────────────────────────────────╮
-//! │ >                                             │
-//! │                                               │
-//! │   user                                        │
-//! │ › commit      enabled                         │
-//! │   review      disabled  shadowed by commit    │
-//! │   project                                     │
-//! │   deploy      enabled                         │
-//! │   Issues                                      │
-//! │     /w/.agents/skills/old/SKILL.md: no name   │
-//! ╰─ Enter use · Tab toggle · Ctrl+R reload · Esc close ─╯
-//! ```
-//!
-//! The hint shows the available actions. In Skills, Enter inserts the selected
-//! enabled Skill into the draft and Tab toggles it. A remove asks before it sends; an
-//! inspect shows the adapter's detail in place of the list.
-
 use std::cell::Cell;
 
 use crate::management;
@@ -41,31 +20,16 @@ pub struct ManagementPanel {
     area: Area,
     list: ListPanel,
     view: Option<ManagementView>,
-    /// The row a remove waits to confirm.
     confirming: Option<Confirming>,
-    /// A detail the adapter reported, shown in place of the list.
     detail: Option<ShownDetail>,
-    /// A request is in flight: only Esc answers.
     busy: bool,
-    /// What the last request came to.
     message: Option<Result<String, String>>,
-    /// The line the panel was opened with: it stands until the user's first
-    /// key here, whatever the opening read answers.
     opening: Option<String>,
-    /// Why the read that follows an applied action failed: the action was
-    /// done, and the area is not reported.
     read_error: Option<String>,
-    /// The panel opens in its create editor: its first view opens the
-    /// editor on the area's create document, as Ctrl+N would, and any other
-    /// reply drops the step.
     creating: bool,
-    /// The editor the panel asked for without a key, for the event loop.
     effect: Option<Effect>,
 }
 
-/// The row a remove waits to confirm: what the question names and what the
-/// answer sends. It is kept here rather than looked up again, because a
-/// view can hold two rows of one id.
 struct Confirming {
     id: String,
     source: Option<String>,
@@ -73,13 +37,10 @@ struct Confirming {
     verb: RemoveVerb,
 }
 
-/// A detail in place of the list, with the rows it starts at.
 struct ShownDetail {
     title: String,
     lines: Vec<String>,
-    /// The first line drawn, kept between frames and clamped to the content.
     top: Cell<usize>,
-    /// Lines the window shows; set from the screen height while rendering.
     page: Cell<usize>,
 }
 
@@ -95,10 +56,6 @@ impl ShownDetail {
 }
 
 impl ManagementPanel {
-    /// The panel of `area`, opened holding `opening`.
-    ///
-    /// The line stands where the answers stand, but the opening read does
-    /// not replace it: only the user's first key here does.
     pub fn new(area: Area, opening: Option<String>) -> Self {
         let title = title(&area);
         let initial_hint = hint(&area, &[]);
@@ -124,15 +81,12 @@ impl ManagementPanel {
         }
     }
 
-    /// A panel a command opened in its create editor, as `/workflow:save`
-    /// opens it: the first view opens the editor on the create document.
     pub fn opening_create(area: Area) -> Self {
         let mut panel = Self::new(area, None);
         panel.creating = true;
         panel
     }
 
-    /// The reply to this panel's request.
     pub fn set_result(&mut self, reply: &ManagementReply) {
         if reply.request.area != self.area {
             return;
@@ -140,16 +94,12 @@ impl ManagementPanel {
         self.busy = false;
         self.confirming = None;
         self.read_error = None;
-        // The create step is spent on the first view, and any other reply
-        // drops it.
         let opening = self.view.is_none();
         let creating = std::mem::take(&mut self.creating);
         match &reply.result {
             ManagementResult::View { view, note } => {
                 let view = &**view;
                 let name = entry_name(Some(view), self.view.as_ref(), &reply.request.action);
-                // The read that opens a panel says nothing; every later
-                // answer names what it did.
                 self.message = match (&reply.request.action, self.view.is_some()) {
                     (ManagementAction::List, false) => None,
                     (ManagementAction::List, true) => Some(Ok(t("Reloaded.").to_owned())),
@@ -168,8 +118,6 @@ impl ManagementPanel {
                 self.message = None;
             }
             ManagementResult::Applied { note, read_error } => {
-                // The action was done, so its own line stands; what failed is
-                // the read, which the footer reports once, wrapped.
                 let name = entry_name(self.view.as_ref(), None, &reply.request.action);
                 self.message = Some(Ok(note.clone().unwrap_or_else(|| {
                     management::applied_line(&reply.request.action, name.as_deref())
@@ -179,15 +127,10 @@ impl ManagementPanel {
             ManagementResult::Refused(ManagementRefusal::Refused(error)) => {
                 self.message = Some(Err(error.clone()));
                 if self.view.is_none() {
-                    // Nothing was shown yet: the list says why instead of
-                    // keeping "Loading...".
                     self.list.set_items(Err(error.clone()), None);
                 }
             }
             ManagementResult::Refused(ManagementRefusal::Conflict { message, view }) => {
-                // The owner wrote nothing. A read that failed leaves no view,
-                // so the next read retries the area; the link to the stale
-                // revision is dropped on every conflict either way.
                 self.message = Some(Err(message.clone()));
                 match view {
                     Ok(view) => self.set_view((**view).clone()),
@@ -198,8 +141,6 @@ impl ManagementPanel {
         self.refresh_hint();
     }
 
-    /// Opens the create editor now that the first view is here: what Ctrl+N
-    /// produces, or the kind's sentence when the view offers no add.
     fn open_create(&mut self) {
         if !self.offers(ActionKind::Add) {
             self.message = Some(Err(crate::management::unsupported(
@@ -214,15 +155,10 @@ impl ManagementPanel {
         }
     }
 
-    /// The editor the panel asked for without a key, for the event loop to
-    /// run now that the reply which asked is applied.
     pub fn take_effect(&mut self) -> Option<Effect> {
         self.effect.take()
     }
 
-    /// The area is not shown until the next read: the reply that could not
-    /// report it says why, and Ctrl+R reads again. The view goes, so nothing
-    /// stale is acted on.
     fn lost_view(&mut self, error: &str) {
         self.view = None;
         self.read_error = Some(error.to_owned());
@@ -245,7 +181,6 @@ impl ManagementPanel {
         self.refresh_hint();
     }
 
-    /// The entry the row key `key` names.
     fn entry(&self, key: &str) -> Option<&ManagementEntry> {
         self.view
             .as_ref()?
@@ -255,7 +190,6 @@ impl ManagementPanel {
             .find(|entry| row_key(entry) == key)
     }
 
-    /// The entry `(id, source)` names: two sources may list one id.
     fn entry_at(&self, id: &str, source: Option<&str>) -> Option<&ManagementEntry> {
         self.view
             .as_ref()?
@@ -265,14 +199,10 @@ impl ManagementPanel {
             .find(|entry| entry.id == id && entry.source.as_deref() == source)
     }
 
-    /// The label of the entry `action` names, from the view the panel shows:
-    /// what a surface names the entry by once the panel is gone.
     pub fn label_of(&self, action: &ManagementAction) -> Option<String> {
         entry_name(self.view.as_ref(), None, action)
     }
 
-    /// The area the panel manages: a reply for another area belongs to the
-    /// surface, not here.
     pub fn area(&self) -> &Area {
         &self.area
     }
@@ -281,7 +211,6 @@ impl ManagementPanel {
         self.entry(&self.list.selected_id()?)
     }
 
-    /// Whether the area or the selected entry offers `kind`.
     fn offers(&self, kind: ActionKind) -> bool {
         self.view
             .as_ref()
@@ -291,7 +220,6 @@ impl ManagementPanel {
                 .is_some_and(|entry| entry.actions.contains(&kind))
     }
 
-    /// Whether the selected entry offers `kind`.
     fn entry_offers(&self, kind: ActionKind) -> bool {
         self.selected()
             .is_some_and(|entry| entry.actions.contains(&kind))
@@ -317,7 +245,6 @@ impl ManagementPanel {
         }
         let mut kinds = match &self.view {
             Some(view) => view.actions.clone(),
-            // Nothing is shown yet: Ctrl+R repeats the read.
             None => vec![ActionKind::Reload],
         };
         if let Some(entry) = self.selected() {
@@ -326,21 +253,17 @@ impl ManagementPanel {
         self.list.set_hint(hint(&self.area, &kinds));
     }
 
-    /// The editor has the terminal: the panel takes no key until the draft
-    /// comes back.
     pub fn saving(&mut self) {
         self.busy = true;
         self.message = Some(Ok(t("Working...").to_owned()));
         self.read_error = None;
     }
 
-    /// The edit could not go on: say why, and let the keys through again.
     pub fn failed(&mut self, error: String) {
         self.busy = false;
         self.message = Some(Err(error));
     }
 
-    /// The document `target` names, which a draft is compared with.
     pub fn document(&self, target: &WriteTarget) -> Option<&serde_json::Value> {
         match target {
             WriteTarget::Create => self.view.as_ref()?.create.as_ref(),
@@ -350,20 +273,15 @@ impl ManagementPanel {
                 .document
                 .as_ref()
                 .map(|document| &document.document),
-            // A run document is the operation's input itself: it is always
-            // sent, even when the text did not change.
             WriteTarget::Run { .. } => None,
         }
     }
 
-    /// The editor left the text as it was, so nothing is written.
     pub fn unchanged(&mut self) {
         self.busy = false;
         self.message = Some(Ok(t("No change.").to_owned()));
     }
 
-    /// A draft was written but the owner kept the stored document: the
-    /// message names where the user's text still is.
     pub fn kept(&mut self, area: &Area, path: &str) {
         if area != &self.area {
             return;
@@ -371,8 +289,6 @@ impl ManagementPanel {
         self.keep_text(path, &[]);
     }
 
-    /// A conflict kept the user's text: the message names what the next
-    /// attempt does with it and where the text is.
     pub fn conflicted(&mut self, area: &Area, creating: bool, path: &str) {
         if area != &self.area {
             return;
@@ -385,8 +301,6 @@ impl ManagementPanel {
         self.keep_text(path, &[next]);
     }
 
-    /// Adds `sentences`, then where the text is, to the message the reply
-    /// left, which stands first.
     fn keep_text(&mut self, path: &str, sentences: &[&str]) {
         let kept = tf("Your text is kept in {path}.", &[("path", path)]);
         let mut tail = sentences.join(" ");
@@ -401,14 +315,10 @@ impl ManagementPanel {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Effect {
-        // The line the panel was opened with belongs to the panel, not to
-        // the user: any key here takes it away.
         self.opening = None;
         if self.detail.is_some() {
             return self.detail_key(key);
         }
-        // The confirmation takes every key: Enter removes the row it names,
-        // anything else cancels and changes nothing.
         if let Some(confirming) = self.confirming.take() {
             self.refresh_hint();
             if key.code != KeyCode::Enter {
@@ -436,9 +346,6 @@ impl ManagementPanel {
             return Effect::None;
         }
         if key.code == KeyCode::Char('r') && key.mods.contains(Modifiers::CTRL) {
-            // With a view the key is the area's reload, when it has one;
-            // with none it repeats the read that failed, without asking the
-            // owner to rescan anything.
             let action = if self.view.is_some() {
                 if !self.offers(ActionKind::Reload) {
                     return Effect::None;
@@ -453,8 +360,6 @@ impl ManagementPanel {
                 action,
             });
         }
-        // Ctrl holds the actions off the filter, which takes every plain
-        // letter.
         if key.code == KeyCode::Char('e') && key.mods.contains(Modifiers::CTRL) {
             return self.edit();
         }
@@ -479,7 +384,6 @@ impl ManagementPanel {
                 _ => key,
             }
         } else if key.code == KeyCode::Tab {
-            // Tab moves the list in other panels; here it opens the entry.
             if !self.entry_offers(ActionKind::Inspect) {
                 return Effect::None;
             }
@@ -503,7 +407,6 @@ impl ManagementPanel {
         if !entry.actions.contains(&ActionKind::Toggle) {
             return Effect::None;
         }
-        // An entry that has no on/off state has nothing to toggle.
         let Some(enabled) = entry.enabled else {
             return Effect::None;
         };
@@ -519,8 +422,6 @@ impl ManagementPanel {
         Effect::Management(request)
     }
 
-    /// The key an open detail takes: the arrows and PageUp/PageDown scroll
-    /// it, Esc returns to the list with the selection kept.
     fn detail_key(&mut self, key: KeyEvent) -> Effect {
         let Some(detail) = &self.detail else {
             return Effect::None;
@@ -542,9 +443,6 @@ impl ManagementPanel {
         Effect::None
     }
 
-    /// The area's operation on the selected entry. An entry that carries the
-    /// operation's input document opens the editor on it first; otherwise
-    /// the operation is sent at once.
     fn run(&mut self) -> Effect {
         let Some(entry) = self.selected() else {
             return Effect::None;
@@ -578,8 +476,6 @@ impl ManagementPanel {
         }
     }
 
-    /// Asks for the selected entry's detail, which the adapter answers in
-    /// place of the list.
     fn send_entry(
         &mut self,
         kind: ActionKind,
@@ -599,7 +495,6 @@ impl ManagementPanel {
         Effect::Management(request)
     }
 
-    /// Waits for the confirmation the next key answers.
     fn remove(&mut self) -> Effect {
         let Some(entry) = self.selected() else {
             return Effect::None;
@@ -617,7 +512,6 @@ impl ManagementPanel {
         Effect::None
     }
 
-    /// A new entry, from the document the adapter supplies.
     fn add(&mut self) -> Effect {
         if !self.offers(ActionKind::Add) {
             return Effect::None;
@@ -628,8 +522,6 @@ impl ManagementPanel {
         self.open_editor(WriteTarget::Create, &document)
     }
 
-    /// The selected entry's document for the external editor, or the area's,
-    /// with the revision this panel read it at.
     fn edit(&mut self) -> Effect {
         if !self.offers(ActionKind::Edit) {
             return Effect::None;
@@ -666,8 +558,6 @@ impl ManagementPanel {
             return Effect::None;
         };
         self.busy = true;
-        // A run's document is the seed its later edits are measured
-        // against; the other targets have nothing to measure.
         let seed = matches!(target, WriteTarget::Run { .. }).then(|| document.clone());
         Effect::EditManagement {
             area: self.area.clone(),
@@ -718,7 +608,6 @@ impl ManagementPanel {
     }
 }
 
-/// A detail in place of the list: its title in the border, its lines below.
 fn render_detail(detail: &ShownDetail, width: usize, rows: usize, p: &Palette) -> Vec<String> {
     let inner = width.saturating_sub(4).max(1);
     let mut lines = Vec::new();
@@ -745,17 +634,12 @@ fn render_detail(detail: &ShownDetail, width: usize, rows: usize, p: &Palette) -
     )
 }
 
-/// What a reload with no panel reports: the area's size, then what its owner
-/// could not use.
 pub fn reloaded(area: &Area, view: &ManagementView) -> String {
     let entries: Vec<&ManagementEntry> = view
         .groups
         .iter()
         .flat_map(|group| &group.entries)
         .collect();
-    // The disabled count says what an on/off state is, so only an area whose
-    // entries report one has it: an area of values, or an empty one, does
-    // not claim every entry is enabled.
     let count = entries.len().to_string();
     let size = if entries.iter().any(|entry| entry.enabled.is_some()) {
         let disabled = entries
@@ -781,8 +665,6 @@ pub fn reloaded(area: &Area, view: &ManagementView) -> String {
     lines.join("\n")
 }
 
-/// The panel title of `area`, in English: the list translates it as it
-/// draws.
 fn title(area: &Area) -> &'static str {
     match area {
         Area::Skills => "Skills",
@@ -795,8 +677,6 @@ fn title(area: &Area) -> &'static str {
     }
 }
 
-/// One label per kind, in the actions table's order; an area that names its
-/// run kind's operation uses that word instead of `run`.
 fn label(area: &Area, kind: ActionKind) -> &'static str {
     match kind {
         ActionKind::UseSkill => "Enter use",
@@ -812,7 +692,6 @@ fn label(area: &Area, kind: ActionKind) -> &'static str {
     }
 }
 
-/// The keys the area and the selected entry offer, as one hint.
 fn hint(area: &Area, kinds: &[ActionKind]) -> String {
     let mut parts: Vec<&str> = [
         ActionKind::UseSkill,
@@ -832,10 +711,6 @@ fn hint(area: &Area, kinds: &[ActionKind]) -> String {
     parts.join(" · ")
 }
 
-/// The list key of one row: its id and, when the owner reports one, its
-/// source. Two sources' entries of one id are two rows, each selected and
-/// acted on on its own; an area whose ids are unique on their own keys a row
-/// by its id, as it always has.
 fn row_key(entry: &ManagementEntry) -> String {
     match &entry.source {
         Some(source) => format!("{source}\u{1f}{}", entry.id),
@@ -843,23 +718,16 @@ fn row_key(entry: &ManagementEntry) -> String {
     }
 }
 
-/// The rows: each group's heading, its entries, then what the owner could
-/// not use.
 fn items(view: &ManagementView) -> Vec<Item> {
     let mut items = Vec::new();
     for group in &view.groups {
         items.push(Item::heading(safe_line(&group.heading)));
         for entry in &group.entries {
-            // The owner's text is drawn on one line, so it is made safe and
-            // kept on that line before it is stored: an escape sequence, a
-            // newline or a tab in a name cannot reach or break the screen.
             let mut item = Item::new(
                 row_key(entry),
                 safe_line(&entry.label),
                 safe_line(&states(entry).join("  ")),
             );
-            // The source is not drawn beside the row, since its group is the
-            // source; filtering still finds a row by it.
             item.search = match &entry.source {
                 Some(source) => format!("{} {} {}", entry.id, source, entry.detail.join(" ")),
                 None => format!("{} {}", entry.id, entry.detail.join(" ")),
@@ -874,8 +742,6 @@ fn items(view: &ManagementView) -> Vec<Item> {
     items
 }
 
-/// An entry's states: on or off, when it has one, then the ones its owner
-/// adds.
 fn states(entry: &ManagementEntry) -> Vec<String> {
     let mut states = Vec::new();
     match entry.enabled {
@@ -894,10 +760,6 @@ fn states(entry: &ManagementEntry) -> Vec<String> {
     states
 }
 
-/// The label of the entry `action` names, from the views the panel holds:
-/// the one the reply brought, then the one it showed before the write. An
-/// entry an action removed is gone from the fresh view, so the older one
-/// names it.
 fn entry_name(
     view: Option<&ManagementView>,
     previous: Option<&ManagementView>,
@@ -1107,11 +969,8 @@ mod tests {
             Effect::Management(request) => assert_eq!(request.action, ManagementAction::Reload),
             _ => panic!("expected a reload"),
         }
-        // A reload keeps the entry the user was on.
         panel.set_result(&view_reply(Area::Skills, ManagementAction::Reload, view()));
         assert!(shown(&panel, 72, 20).join("\n").contains("Reloaded."));
-        // An entry that offers no toggle ignores Enter and says so by its
-        // hint.
         let mut panel = opened();
         panel.handle_key(key(KeyCode::Down));
         panel.handle_key(key(KeyCode::Down));
@@ -1126,8 +985,6 @@ mod tests {
         ));
     }
 
-    /// A line the panel was opened with stands through the opening read,
-    /// however it turns out, and the user's first key takes it away.
     #[test]
     fn the_line_a_panel_was_opened_with_stands_until_the_first_key() {
         let opening = "Use the line prompt or dimcode permissions.";
@@ -1153,8 +1010,6 @@ mod tests {
         assert!(!text.contains(opening), "{text}");
     }
 
-    /// The Command rules area is titled for what it lists, and its hint
-    /// names the kinds it has.
     #[test]
     fn the_command_rules_area_names_its_title_and_kinds() {
         let mut panel = ManagementPanel::new(Area::Permissions, None);
@@ -1191,7 +1046,6 @@ mod tests {
             text.contains("Ctrl+R reload · Ctrl+N add · Ctrl+X remove · Esc close"),
             "{text}"
         );
-        // A rule has a decision, not an on/off state.
         let row = text
             .lines()
             .find(|line| line.contains("deny prefix git push"))
@@ -1202,8 +1056,6 @@ mod tests {
         );
     }
 
-    /// A panel with nothing to show says so, and a failed read keeps the
-    /// error rather than an empty list.
     #[test]
     fn an_empty_area_and_a_failed_read_say_so() {
         let mut panel = ManagementPanel::new(Area::Skills, None);
@@ -1229,8 +1081,6 @@ mod tests {
         );
     }
 
-    /// A hooks view: the user document can be edited, a plugin's source is
-    /// read-only, and an unreadable source says it is invalid.
     fn hooks_view() -> ManagementView {
         ManagementView {
             title: None,
@@ -1281,8 +1131,6 @@ mod tests {
         panel
     }
 
-    /// Ctrl+E opens the document it read, with the revision it read it at;
-    /// a read-only source offers no write at all.
     #[test]
     fn edit_offers_the_document_and_a_read_only_source_offers_no_write() {
         let mut panel = opened_hooks();
@@ -1310,8 +1158,6 @@ mod tests {
             }
             _ => panic!("expected an edit"),
         }
-        // The editor has the terminal: no key reaches the area until it is
-        // back.
         assert!(matches!(
             panel.handle_key(key(KeyCode::Enter)),
             Effect::None
@@ -1324,7 +1170,6 @@ mod tests {
             text.contains("Your text is kept in /home/u/edit/hooks.json."),
             "{text}"
         );
-        // A read-only source ignores Enter and Ctrl+E.
         let mut panel = opened_hooks();
         panel.handle_key(key(KeyCode::End));
         let text = shown(&panel, 72, 20).join("\n");
@@ -1336,8 +1181,6 @@ mod tests {
         assert!(matches!(panel.handle_key(ctrl('e')), Effect::None));
     }
 
-    /// An area whose daemon reports no document offers no edit, and a
-    /// reload without a panel names the area's size in its own title.
     #[test]
     fn an_area_without_a_document_offers_no_edit() {
         let mut view = hooks_view();
@@ -1353,11 +1196,8 @@ mod tests {
         );
     }
 
-    /// The reload summary counts disabled entries only for an area whose
-    /// entries report a state, and names the area as its panel does.
     #[test]
     fn a_reload_summary_fits_the_area() {
-        // A rule has a decision, not a state: nothing is off.
         let rules = ManagementView {
             groups: vec![ManagementGroup {
                 heading: "user".into(),
@@ -1375,15 +1215,12 @@ mod tests {
             reloaded(&Area::Permissions, &rules),
             "Reloaded Command rules: 1 entries."
         );
-        // An empty area has no entry that could be on or off either.
         assert_eq!(
             reloaded(&Area::Skills, &ManagementView::default()),
             "Reloaded Skills: 0 entries."
         );
     }
 
-    /// Reload belongs to the area: it works on an empty area where no entry
-    /// is selected to offer it, and after a failed read Ctrl+R reads again.
     #[test]
     fn reload_works_on_an_empty_area_and_after_a_failed_read() {
         let mut panel = ManagementPanel::new(Area::Skills, None);
@@ -1405,7 +1242,6 @@ mod tests {
             }
             _ => panic!("expected a reload"),
         }
-        // A read that failed leaves nothing to select; Ctrl+R reads again.
         let mut panel = ManagementPanel::new(Area::Skills, None);
         panel.set_result(&reply(
             Area::Skills,
@@ -1423,8 +1259,6 @@ mod tests {
         }
     }
 
-    /// A conflict writes nothing, drops the entry's link to the stale
-    /// revision and shows the area as its owner now reports it.
     #[test]
     fn a_conflict_shows_the_newer_document() {
         let mut panel = opened_hooks();
@@ -1464,8 +1298,6 @@ mod tests {
         );
     }
 
-    /// A conflict kept the user's text: the panel says what the next attempt
-    /// does with it, by kind, and where the text is.
     #[test]
     fn a_conflict_names_what_the_next_attempt_does_with_the_kept_text() {
         for (creating, sentence) in [
@@ -1495,7 +1327,6 @@ mod tests {
         }
     }
 
-    /// Filtering keeps the entry's keys: the hint follows the new selection.
     #[test]
     fn a_filter_narrows_the_list_and_keeps_the_keys_of_its_selection() {
         let mut panel = opened();
@@ -1509,7 +1340,6 @@ mod tests {
         assert!(!text.contains("Enter toggle"), "{text}");
     }
 
-    /// An area whose entries offer every kind, as the Scheduler's jobs do.
     fn catalogue() -> ManagementView {
         ManagementView {
             title: None,
@@ -1572,8 +1402,6 @@ mod tests {
         panel
     }
 
-    /// A remove asks in the hint first: Enter sends the delete, any other
-    /// key cancels and changes nothing.
     #[test]
     fn remove_asks_in_the_hint_and_the_next_key_answers_it() {
         let mut panel = opened_catalogue();
@@ -1585,7 +1413,6 @@ mod tests {
             text.contains("Remove nightly? Enter confirm · Esc cancel"),
             "{text}"
         );
-        // Any other key cancels: the panel keeps its list and its filter.
         assert!(matches!(
             panel.handle_key(key(KeyCode::Char('q'))),
             Effect::None
@@ -1596,7 +1423,6 @@ mod tests {
             text.contains("release"),
             "the keys reached no filter: {text}"
         );
-        // Enter confirms the one the panel asked about.
         panel.handle_key(ctrl('x'));
         match panel.handle_key(key(KeyCode::Enter)) {
             Effect::Management(request) => assert_eq!(
@@ -1610,8 +1436,6 @@ mod tests {
         }
     }
 
-    /// A remove asks with the verb its entry reports, and its outcome says
-    /// the same; either verb sends one remove request.
     #[test]
     fn a_remove_says_reset_when_the_entry_reports_reset() {
         let mut view = catalogue();
@@ -1641,9 +1465,6 @@ mod tests {
         }
         let mut after = view;
         after.groups[0].entries.retain(|entry| entry.id != "job-1");
-        // The adapter answers the reset's own line, from the read the write
-        // was made at: it put the catalog entry back rather than removing
-        // anything. The panel reports the owner's answer as it stands.
         panel.set_result(&reply(
             Area::Skills,
             ManagementAction::Remove {
@@ -1663,7 +1484,6 @@ mod tests {
         assert!(!text.contains("Removed nightly."), "{text}");
     }
 
-    /// A row whose owner reports it unavailable says so beside its state.
     #[test]
     fn an_entry_whose_owner_reports_it_unavailable_says_so() {
         let mut view = catalogue();
@@ -1676,8 +1496,6 @@ mod tests {
         assert!(text.contains("enabled  unavailable"), "{text}");
     }
 
-    /// Tab and Ctrl+X are the panel's even while the filter holds text: the
-    /// filter takes every plain letter, not those keys.
     #[test]
     fn tab_and_ctrl_x_reach_the_panel_past_the_filter() {
         let mut panel = opened_catalogue();
@@ -1700,8 +1518,6 @@ mod tests {
         }
     }
 
-    /// Tab asks for the entry's detail and shows it in place of the list;
-    /// the first Esc returns to the list, the second closes the panel.
     #[test]
     fn inspect_shows_the_detail_and_the_first_esc_returns_to_the_list() {
         let mut panel = opened_catalogue();
@@ -1737,8 +1553,6 @@ mod tests {
             "the detail replaces the list: {text}"
         );
         assert!(text.contains("↑↓ scroll · Esc back"), "{text}");
-        // Esc returns to the list, with the selection kept. The wrapped hint
-        // takes two rows of the list here, so the panel is drawn two taller.
         assert!(matches!(panel.handle_key(key(KeyCode::Esc)), Effect::None));
         let text = shown(&panel, 60, 14).join("\n");
         assert!(
@@ -1748,7 +1562,6 @@ mod tests {
         assert!(matches!(panel.handle_key(key(KeyCode::Esc)), Effect::Close));
     }
 
-    /// A long detail scrolls with the arrows and PageUp/PageDown.
     #[test]
     fn a_long_detail_scrolls() {
         let mut panel = opened_catalogue();
@@ -1784,8 +1597,6 @@ mod tests {
         );
     }
 
-    /// Add belongs to the area: it needs no selection, so it works on an
-    /// empty area and opens the document the adapter supplied.
     #[test]
     fn add_needs_no_selection_and_opens_the_adapters_document() {
         let mut panel = ManagementPanel::new(Area::Skills, None);
@@ -1821,7 +1632,6 @@ mod tests {
             }
             _ => panic!("expected an editor draft"),
         }
-        // An area with no create document offers no add.
         let mut panel = ManagementPanel::new(Area::Skills, None);
         panel.set_result(&view_reply(
             Area::Skills,
@@ -1834,8 +1644,6 @@ mod tests {
         assert!(matches!(panel.handle_key(ctrl('n')), Effect::None));
     }
 
-    /// An entry's own document is what Ctrl+E edits, with the entry's id and
-    /// the revision it was read at.
     #[test]
     fn edit_offers_an_entrys_own_document() {
         let mut panel = opened_catalogue();
@@ -1863,8 +1671,6 @@ mod tests {
         );
     }
 
-    /// Run sends the area's operation for the selected entry, and the
-    /// adapter's note is the message the panel shows.
     #[test]
     fn run_sends_the_entrys_operation_and_shows_what_the_owner_answered() {
         let mut panel = opened_catalogue();
@@ -1899,8 +1705,6 @@ mod tests {
         assert!(text.contains("Run nightly: skipped (overlap)."), "{text}");
     }
 
-    /// An entry that carries its operation's input document opens the editor
-    /// on it first, with the entry's id as the run target.
     #[test]
     fn run_opens_the_editor_on_an_entrys_input_document() {
         let mut view = catalogue();
@@ -1936,7 +1740,6 @@ mod tests {
         }
     }
 
-    /// A remove names the entry the area no longer reports.
     #[test]
     fn a_remove_names_the_entry_it_removed() {
         let mut panel = opened_catalogue();
@@ -1957,8 +1760,6 @@ mod tests {
         assert!(!text.contains("Removed job-1."), "{text}");
     }
 
-    /// An applied action always carries its line, even when the read-back
-    /// failed, and the panel draws it with the read error once.
     #[test]
     fn an_applied_remove_shows_its_line_and_draws_the_read_error_once() {
         let mut panel = opened_catalogue();
@@ -1985,8 +1786,6 @@ mod tests {
         );
     }
 
-    /// A toggle whose read-back failed names the entry by the label the
-    /// panel holds, not by the id the action was sent with.
     #[test]
     fn an_applied_toggle_names_the_entrys_label() {
         let mut panel = opened_catalogue();
@@ -2008,8 +1807,6 @@ mod tests {
         assert!(!text.contains("Disabled job-1."), "{text}");
     }
 
-    /// A run whose read-back fails keeps the owner's answer, and the read
-    /// error is drawn once, in the footer.
     #[test]
     fn an_applied_run_keeps_the_owners_answer_and_draws_the_read_error_once() {
         let mut panel = opened_catalogue();
@@ -2036,9 +1833,6 @@ mod tests {
         );
     }
 
-    /// Owner text is made safe before the panel draws it: a heading, a name,
-    /// a detail line, an issue, the note and an inspect's detail cannot carry
-    /// an escape sequence to the screen.
     #[test]
     fn owner_text_is_sanitized_before_it_is_drawn() {
         let mut view = catalogue();
@@ -2063,7 +1857,6 @@ mod tests {
         let text = panel.render(100, 20, &palette()).join("\n");
         assert!(!text.contains("[2J"), "{text}");
         assert!(text.contains("nightly"), "{text}");
-        // The detail's title and lines are made safe the same way.
         panel.set_result(&reply(
             Area::Skills,
             ManagementAction::Inspect {
@@ -2080,8 +1873,6 @@ mod tests {
         assert!(text.contains("Recent runs of nightly"), "{text}");
     }
 
-    /// The MCP panel is titled by its area name and names the run kind's
-    /// operation, `test`, in the hint; the run key still sends a run.
     #[test]
     fn the_mcp_panel_names_its_run_kind_test() {
         let view = ManagementView {
@@ -2127,8 +1918,6 @@ mod tests {
         }
     }
 
-    /// The catalog of the reviewer's scenario: a valid user entry and a
-    /// broken project entry of one id, as two rows.
     fn two_sources() -> ManagementView {
         let mut user = entry(
             "docs",
@@ -2167,9 +1956,6 @@ mod tests {
         }
     }
 
-    /// Two sources' entries of one id are two rows: selecting the second
-    /// shows that row, and every action on it names its own source, so the
-    /// other source's entry is never the one acted on.
     #[test]
     fn rows_keep_two_sources_of_one_id_apart() {
         let mut panel = ManagementPanel::new(Area::Mcp, None);
@@ -2184,17 +1970,13 @@ mod tests {
                 .contains("Executable: npx"),
             "the user row is selected first"
         );
-        // The project row is its own row: the selection reaches it and its
-        // detail says so.
         panel.handle_key(key(KeyCode::Down));
         let text = shown(&panel, 100, 20).join("\n");
         assert!(text.contains("must be http or sse"), "{text}");
-        // A broken entry offers no toggle, so Enter sends nothing.
         assert!(matches!(
             panel.handle_key(key(KeyCode::Enter)),
             Effect::None
         ));
-        // Removing that row names the project entry, not the user one.
         assert!(matches!(panel.handle_key(ctrl('x')), Effect::None));
         assert!(
             shown(&panel, 100, 20)
@@ -2211,7 +1993,6 @@ mod tests {
             ),
             _ => panic!("expected a remove"),
         }
-        // The user row still removes the user entry.
         let mut panel = ManagementPanel::new(Area::Mcp, None);
         panel.set_result(&view_reply(
             Area::Mcp,
@@ -2231,8 +2012,6 @@ mod tests {
         }
     }
 
-    /// Two broken rows of one id: the row the user selected is the source
-    /// the remove names.
     #[test]
     fn a_remove_names_the_source_of_the_broken_row_it_came_from() {
         let broken = |source: &str, error: &str| {
@@ -2283,7 +2062,6 @@ mod tests {
         }
     }
 
-    /// A toggle and an inspect carry the selected row's source beside its id.
     #[test]
     fn a_toggle_and_an_inspect_carry_the_rows_source() {
         let listed = |source: &str| {

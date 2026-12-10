@@ -8,8 +8,6 @@ use dim_import::SessionImport;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-/// Mount the process service only in this disposable host. Both real runtimes must resolve
-/// the catalog name and return the Rust service's preview of the same transcript.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE, DIM_TEST_JS_RUNTIME and DIM_TEST_PYTHON"]
 async fn typescript_and_python_rows_preview_an_import_by_name() {

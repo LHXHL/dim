@@ -1,7 +1,6 @@
 mod allocation;
 mod app_server;
 mod catalog;
-mod plugin_docs;
 mod plugins;
 mod prompt_eval;
 mod retired;
@@ -57,15 +56,11 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Some("migrate-prompt-references") => migrate_prompt_references().await?,
         Some("summary-eval") => summary_eval::run().await?,
         Some("scenario-eval") => scenario_eval::run().await?,
-        // The hidden serve entry of an isolated scenario run: `run_once`
-        // starts its own binary with this subcommand and a params file, and
-        // the child serves the run, drives it over its socket and judges it.
         Some("scenario-eval-serve") => scenario_eval::serve_entry(std::env::args().nth(2)).await?,
         Some("prompt-eval") => prompt_eval::run().await?,
         Some("check") => {
             xtask_check::check_all(&root())?;
             catalog::collect().await?;
-            plugin_docs::check(&root(), &plugins::local_graph().await?)?;
             retired::check(&root())?;
         }
         Some("types") => xtask_check::types::write(&root())?,
@@ -132,7 +127,6 @@ fn root() -> PathBuf {
         .unwrap()
         .to_path_buf()
 }
-/// Instance identities are allocated per process; the graph names their scope instead.
 fn diagnostics(mut d: RuntimeDiagnostics, scopes: &[(rutis::host::InstanceId, &str)]) -> Value {
     let describe = |key: &rutis::host::TypeKey| {
         let text = key.describe();
@@ -163,8 +157,6 @@ fn diagnostics(mut d: RuntimeDiagnostics, scopes: &[(rutis::host::InstanceId, &s
         "reads":p.accesses.into_iter().map(|r|json!({"service":describe(&r.key),"provider":r.provider.map(|id|id.0),"declared":r.declared,"external":r.external})).collect::<Vec<_>>()
     })).collect::<Vec<_>>(),"bindings":d.bindings.into_iter().map(|b|json!({"service":describe(&b.key),"provider":b.provider.0,"generation":b.generation,"removing":b.removing})).collect::<Vec<_>>()})
 }
-/// The Agent the graphs and measurements run on, in a minimal host, its
-/// Session configuration, and whether it runs native models.
 async fn configured_agent()
 -> std::result::Result<(MinimalHost, SessionConfig, bool), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(2);
@@ -199,7 +191,7 @@ async fn configured_agent()
         builder
             .session_value(Arc::new(HistoryRenderer::default()))
             .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
-            .session_value(Arc::new(ToolHost(Arc::new(MockTools))));
+            .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))));
         dim_agent_aimux::install(&mut builder);
         builder.plugin(|_| Ok(Box::new(AimuxPlugin::default())));
         builder.plugin(move |_| Ok(Box::new(ConfiguredModelsPlugin(models.clone()))));
@@ -222,8 +214,6 @@ async fn configured_agent()
     };
     Ok((agent, config, native))
 }
-/// The host's process plugins in `root`'s snapshot: the root's own children
-/// and the loader's rows that provide a service, without the part registry.
 fn process_rows(root: &rutis::Ctx) -> RuntimeDiagnostics {
     let mut snapshot = root.diagnostics();
     let id = root.root_view().expect("process root").id;
@@ -250,7 +240,6 @@ fn process_rows(root: &rutis::Ctx) -> RuntimeDiagnostics {
         .retain(|binding| members.contains(&binding.provider));
     snapshot
 }
-/// One tree: branch capabilities resolve Session services across the subgraphs.
 fn mermaid(graphs: &BTreeMap<&str, Value>) -> String {
     let mut mermaid =
         String::from("%% Generated from live rutis diagnostics; do not edit.\nflowchart LR\n");
@@ -468,8 +457,6 @@ async fn measure() -> std::result::Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Opt-in baseline: 100 turns of 10k characters through the mock model, no
-/// compaction. Run with `cargo run --release -p xtask -- context-replay`.
 async fn context_replay() -> std::result::Result<(), Box<dyn std::error::Error>> {
     const TURNS: usize = 100;
     const CHARS_PER_TURN: usize = 10_000;
@@ -569,9 +556,6 @@ async fn context_replay() -> std::result::Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-/// Measures the four context stages of one stored branch: read, project,
-/// messages, request. Run with
-/// `cargo run --release -p xtask -- context-breakdown DB SESSION`.
 async fn context_breakdown() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(2).collect();
     let (database, session_id) = match args.as_slice() {
@@ -683,9 +667,6 @@ async fn context_breakdown() -> std::result::Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-/// Restores one stored Session from a prepared SQLite copy and runs one mock
-/// turn, so the real event/tool shape is replayed without the provider.
-/// Run with `cargo run --release -p xtask -- restore-replay DB SESSION`.
 async fn restore_replay() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(2).collect();
     let (database, session_id) = match args.as_slice() {
@@ -840,10 +821,12 @@ fn instances(
         };
         let status = session.state(&branch.id)?;
         let phase = session
-            .get::<LoopSnapshot>(&branch.id)?
-            .map_or(LoopPhase::Idle, |s| s.phase);
+            .line(&branch.id)
+            .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
+            .map_or(LoopPhase::Idle, |agent| agent.state().phase);
         let queued = session
-            .get::<InputSnapshot>(&branch.id)?
+            .line(&branch.id)
+            .map(|owner| owner.get::<InputSnapshot>())?
             .map_or(0, |s| s.queued);
         let parent = branch
             .parent

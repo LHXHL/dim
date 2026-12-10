@@ -1,18 +1,13 @@
-//! The Apple Vision engine end to end: a checked-in image, a mixed PDF whose
-//! first page has its own text layer and whose second page does not, and a
-//! scanned PDF whose two pages are images.
 use dim_ocr::{Document, helper_main, helper_main_with_budget, read_pages};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// The checked-in fixtures beside this test.
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name)
 }
 
-/// A fresh artifact directory.
 fn artifacts() -> PathBuf {
     let path =
         std::env::temp_dir().join(format!("dim-ocr-engine-{}", uuid::Uuid::new_v4().simple()));
@@ -20,7 +15,6 @@ fn artifacts() -> PathBuf {
     path
 }
 
-/// Runs the helper in-process and returns its exit code and stdout.
 fn run(input: &Path, artifacts: &Path, mode: &str) -> (i32, String) {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -39,7 +33,6 @@ fn run(input: &Path, artifacts: &Path, mode: &str) -> (i32, String) {
     (code, String::from_utf8(stdout).unwrap())
 }
 
-/// Runs the helper under a caller-supplied artifact bound.
 fn run_with_limit(input: &Path, artifacts: &Path, mode: &str, limit: u64) -> (i32, String) {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -59,7 +52,6 @@ fn run_with_limit(input: &Path, artifacts: &Path, mode: &str, limit: u64) -> (i3
     (code, String::from_utf8(stdout).unwrap())
 }
 
-/// The parsed result document of one call.
 fn document(artifacts: &Path) -> Document {
     serde_json::from_slice(&std::fs::read(artifacts.join("result.json")).unwrap()).unwrap()
 }
@@ -118,7 +110,6 @@ fn a_pdf_keeps_its_native_text_and_reads_the_page_without_one() {
         "{:?}",
         document.pages[1].text
     );
-    // Text mode writes no page images.
     assert!(!artifacts.join("page-0001.png").exists());
     assert!(!artifacts.join("page-0002.png").exists());
     std::fs::remove_dir_all(artifacts).unwrap();
@@ -148,7 +139,6 @@ fn layout_writes_the_rasterized_pages() {
         .collect();
     images.sort();
     assert_eq!(images, ["page-0001.png", "page-0002.png"]);
-    // The native text layer wins over the recognized one for page one.
     assert!(document.pages[0].text.contains("Native page one"));
     assert!(!document.pages[0].regions.is_empty());
     let pages = read_pages(
@@ -167,7 +157,7 @@ fn an_unsupported_input_is_a_typed_failure() {
     std::fs::write(&input, b"not an image").unwrap();
     let artifacts = artifacts();
     let (code, stdout) = run(&input, &artifacts, "text");
-    assert_eq!(code, 2);
+    assert_eq!(code, dim_ocr::EXIT_TYPED_ERROR);
     assert!(stdout.contains("\"invalid_input\""), "{stdout}");
     assert!(!stdout.contains("\"local_runtime_failed\""), "{stdout}");
     std::fs::remove_dir_all(&artifacts).unwrap();
@@ -177,8 +167,6 @@ fn an_unsupported_input_is_a_typed_failure() {
 #[test]
 #[ignore = "manual check: asks the Apple Vision and PDFium frameworks; no CI job runs it"]
 fn a_layout_run_stops_at_the_page_image_that_would_cross_the_bound() {
-    // The size of the first page image decides the bound the second run uses:
-    // page one fits exactly, page two would cross it.
     let measured = artifacts();
     let (code, stdout) = run(&fixture("scanned.pdf"), &measured, "layout");
     assert_eq!(code, 0, "{stdout}");

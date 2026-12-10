@@ -1,4 +1,3 @@
-//! French model failures, retries and their details.
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
         "This period's credits are used up." => "Les crédits de la période sont épuisés.",

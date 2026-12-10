@@ -1,7 +1,9 @@
 pub mod manifest;
 mod resources;
-pub(crate) use resources::Read;
-pub use resources::{PublishFile, ResourceRef, UiResources};
+pub use resources::{
+    PublishFile, ResourceError, ResourcePage, ResourcePageRequest, ResourceRef, ResourceRequest,
+    ResourceStat, UiResources,
+};
 
 use crate::methods::ManagementMethods;
 use dim_agent_capabilities::{
@@ -9,11 +11,11 @@ use dim_agent_capabilities::{
         AddRoot, EntryKind, FileStorage, FileStorageRoots, Listing, PathRequest, ReadRequest,
         RootRef, StatKind,
     },
-    methods::{Interruption, MethodCall, MethodDecl, params, reply},
+    methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
 };
 use dim_agent_runtime::{Names, PartRegistry, PartScope};
 use manifest::{Package, Panel};
-use resources::{Reads, ResourceError, UiResourcesPlugin, file_error, gone, read_page};
+use resources::{Read, Reads, UiResourcesPlugin, file_error, gone, page_error, read_page};
 use rutis::{
     Ctx,
     host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey},
@@ -27,37 +29,106 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::{io::AsyncWriteExt, sync::watch};
+use tokio::io::AsyncWriteExt;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Extension {
     pub plugin_name: String,
     pub generation: String,
     pub panels: Vec<Panel>,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Unavailable {
     pub plugin_name: String,
     pub message: String,
 }
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Directory {
     pub revision: u64,
     pub extensions: Vec<Extension>,
     pub errors: Vec<Unavailable>,
 }
-/// The `ui.extensions.read` request: one file of the generation
-/// `ui.extensions.list` named, from `offset` (default 0) up to `limit` bytes
-/// (default [`resources::DEFAULT_PAGE`], clamped to [`resources::MAX_PAGE`]).
-#[derive(Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionsChanged {
+    pub revision: u64,
+}
+impl rutis::Event for ExtensionsChanged {
+    const NAME: &'static str = "uiExtensions/changed";
+    type Value = ();
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ExtensionRead {
-    generation: String,
-    path: String,
-    offset: Option<u64>,
-    limit: Option<usize>,
+pub struct PluginRequest {
+    pub plugin: String,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RegisterRequest {
+    pub plugin: String,
+    pub name: String,
+    #[serde(default)]
+    pub package: Option<Package>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExtensionResourceRequest {
+    pub generation: String,
+    pub path: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExtensionPageRequest {
+    pub generation: String,
+    pub path: String,
+    #[serde(default)]
+    pub offset: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum UiExtensionsError {
+    #[error("{message}")]
+    InvalidParams { message: String },
+    #[error("{message}")]
+    Closed { message: String },
+    #[error("{message}")]
+    UnsupportedVersion { version: u64, message: String },
+    #[error("{message}")]
+    Rejected { message: String },
+    #[error("{message}")]
+    ResourceGone { message: String },
+    #[error("{message}")]
+    ResourceUnavailable { message: String },
+}
+impl UiExtensionsError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidParams { .. } => "invalid_params",
+            Self::Closed { .. } => "closed",
+            Self::UnsupportedVersion { .. } => "unsupported_version",
+            Self::Rejected { .. } => "rejected",
+            Self::ResourceGone { .. } => "resource_gone",
+            Self::ResourceUnavailable { .. } => "resource_unavailable",
+        }
+    }
+    fn wire(self) -> RpcError {
+        let code = self.code();
+        RpcError::service(code, self.to_string())
+    }
+}
+impl From<ResourceError> for UiExtensionsError {
+    fn from(error: ResourceError) -> Self {
+        match error {
+            ResourceError::InvalidParams { message } => Self::InvalidParams { message },
+            ResourceError::ResourceGone { message } => Self::ResourceGone { message },
+            ResourceError::ResourceUnavailable { message } => Self::ResourceUnavailable { message },
+            ResourceError::ResourceClosed { message } => Self::Closed { message },
+        }
+    }
 }
 struct Snapshot {
     extension: Extension,
@@ -65,10 +136,19 @@ struct Snapshot {
     paths: BTreeSet<String>,
     reads: Reads,
 }
-#[derive(Default)]
 struct Catalog {
+    revision: u64,
     entries: BTreeMap<String, Arc<Snapshot>>,
     errors: BTreeMap<String, Unavailable>,
+}
+impl Catalog {
+    fn new(revision: u64) -> Self {
+        Self {
+            revision,
+            entries: BTreeMap::new(),
+            errors: BTreeMap::new(),
+        }
+    }
 }
 
 pub(crate) struct Configuration {
@@ -95,26 +175,13 @@ pub struct UiExtensions {
     files: Arc<FileStorage>,
     cache: PathBuf,
     catalog: Mutex<Catalog>,
-    changes: watch::Sender<u64>,
+    ctx: Ctx,
     updating: tokio::sync::Mutex<()>,
     reads: Reads,
 }
+
+#[rutis::service]
 impl UiExtensions {
-    pub fn directory(&self) -> Directory {
-        let catalog = self.catalog.lock().unwrap();
-        Directory {
-            revision: *self.changes.borrow(),
-            extensions: catalog
-                .entries
-                .values()
-                .map(|entry| entry.extension.clone())
-                .collect(),
-            errors: catalog.errors.values().cloned().collect(),
-        }
-    }
-    pub fn subscribe(&self) -> watch::Receiver<u64> {
-        self.changes.subscribe()
-    }
     pub fn plugins(&self) -> Vec<String> {
         let catalog = self.catalog.lock().unwrap();
         catalog
@@ -124,40 +191,125 @@ impl UiExtensions {
             .cloned()
             .collect()
     }
-    pub fn plugin_refusal(&self, plugin: &str) -> Option<String> {
+
+    pub fn refusal(&self, request: PluginRequest) -> Option<String> {
         self.catalog
             .lock()
             .unwrap()
             .errors
-            .get(plugin)
+            .get(&request.plugin)
             .map(|error| error.message.clone())
     }
-    fn changed(&self) {
-        self.changes.send_replace(self.configuration.revision());
+
+    pub fn directory(&self) -> Directory {
+        let catalog = self.catalog.lock().unwrap();
+        Directory {
+            revision: catalog.revision,
+            extensions: catalog
+                .entries
+                .values()
+                .map(|entry| entry.extension.clone())
+                .collect(),
+            errors: catalog.errors.values().cloned().collect(),
+        }
     }
-    pub async fn register(
+
+    pub async fn register(&self, request: RegisterRequest) -> Result<(), UiExtensionsError> {
+        if request.plugin.is_empty() {
+            return Err(UiExtensionsError::InvalidParams {
+                message: "UI plugin id must not be empty".into(),
+            });
+        }
+        let Some(package) = request.package else {
+            self.withdraw_plugin(&request.plugin).await;
+            return Ok(());
+        };
+        if request.name.is_empty() {
+            return Err(UiExtensionsError::InvalidParams {
+                message: "UI plugin name must not be empty".into(),
+            });
+        }
+        if let Package::Supported { root, panels } = &package {
+            let path = Path::new(root);
+            if !path.is_absolute() || path.parent().is_none() || path.file_name().is_none() {
+                return Err(UiExtensionsError::InvalidParams {
+                    message: "UI package root must be an absolute directory path".into(),
+                });
+            }
+            manifest::validate_panels(panels)
+                .map_err(|message| UiExtensionsError::InvalidParams { message })?;
+        }
+        self.register_package(&request.plugin, &request.name, &package)
+            .await
+    }
+
+    pub async fn withdraw(&self, request: PluginRequest) {
+        self.withdraw_plugin(&request.plugin).await;
+    }
+
+    pub async fn stat(
+        &self,
+        request: ExtensionResourceRequest,
+    ) -> Result<ResourceStat, UiExtensionsError> {
+        let read = self.open(&request.generation, &request.path).await?;
+        Ok(ResourceStat {
+            total: read.total,
+            media_type: read.media_type,
+            attachment: read.attachment,
+        })
+    }
+
+    pub async fn read(
+        &self,
+        request: ExtensionPageRequest,
+    ) -> Result<ResourcePage, UiExtensionsError> {
+        let read = self.open(&request.generation, &request.path).await?;
+        Ok(read_page(
+            read,
+            request.offset,
+            request.limit,
+            self.reads.stop.child_token(),
+        )
+        .await?)
+    }
+}
+
+impl UiExtensions {
+    fn emit_changed(&self, revision: u64) {
+        let _ = self.ctx.emit(ExtensionsChanged { revision });
+    }
+    async fn register_package(
         &self,
         plugin: &str,
         name: &str,
-        package: Option<&Package>,
-    ) -> Result<(), String> {
-        let Some(package) = package else {
-            self.withdraw(plugin).await;
-            return Ok(());
-        };
+        package: &Package,
+    ) -> Result<(), UiExtensionsError> {
         let _update = self.updating.lock().await;
-        let _operation = self.reads.enter().map_err(|error| error.message)?;
+        let _operation = self
+            .reads
+            .enter()
+            .map_err(|error| UiExtensionsError::Closed {
+                message: error.to_string(),
+            })?;
         self.configuration
             .sources
             .lock()
             .unwrap()
             .insert(plugin.into(), (name.into(), package.clone()));
         let prepared = match package {
-            Package::Supported { root, panels } => self.prepare(name, root, panels).await,
-            Package::Unsupported { version } => Err(format!("Unsupported UI version {version}")),
-            Package::Rejected { message } => Err(message.clone()),
+            Package::Supported { root, panels } => self
+                .prepare(name, Path::new(root), panels)
+                .await
+                .map_err(|message| UiExtensionsError::ResourceUnavailable { message }),
+            Package::Unsupported { version } => Err(UiExtensionsError::UnsupportedVersion {
+                version: *version,
+                message: format!("Unsupported UI version {version}"),
+            }),
+            Package::Rejected { message } => Err(UiExtensionsError::Rejected {
+                message: message.clone(),
+            }),
         };
-        let old = {
+        let (old, revision) = {
             let mut catalog = self.catalog.lock().unwrap();
             let old = catalog.entries.remove(plugin);
             catalog.errors.remove(plugin);
@@ -165,36 +317,45 @@ impl UiExtensions {
                 Ok(snapshot) => {
                     catalog.entries.insert(plugin.into(), snapshot.clone());
                 }
-                Err(message) => {
+                Err(error) => {
                     catalog.errors.insert(
                         plugin.into(),
                         Unavailable {
                             plugin_name: name.into(),
-                            message: message.clone(),
+                            message: error.to_string(),
                         },
                     );
                 }
             }
-            self.changed();
-            old
+            let revision = self.configuration.revision();
+            catalog.revision = revision;
+            (old, revision)
         };
+        self.emit_changed(revision);
         if let Some(old) = old {
             self.remove(old).await;
         }
         prepared.map(|_| ())
     }
-    pub async fn withdraw(&self, plugin: &str) {
+    async fn withdraw_plugin(&self, plugin: &str) {
         let _update = self.updating.lock().await;
         self.configuration.sources.lock().unwrap().remove(plugin);
-        let old = {
+        let (old, revision) = {
             let mut catalog = self.catalog.lock().unwrap();
             let old = catalog.entries.remove(plugin);
             let error = catalog.errors.remove(plugin);
-            if old.is_some() || error.is_some() {
-                self.changed();
-            }
-            old
+            let revision = if old.is_some() || error.is_some() {
+                let revision = self.configuration.revision();
+                catalog.revision = revision;
+                Some(revision)
+            } else {
+                None
+            };
+            (old, revision)
         };
+        if let Some(revision) = revision {
+            self.emit_changed(revision);
+        }
         if let Some(old) = old {
             self.remove(old).await;
         }
@@ -252,8 +413,9 @@ impl UiExtensions {
                 path: root
                     .parent()
                     .ok_or("UI root needs a parent")?
-                    .to_string_lossy()
-                    .into_owned(),
+                    .to_str()
+                    .ok_or("UI root path must be valid UTF-8")?
+                    .to_owned(),
             })
             .await
             .map_err(|error| error.to_string())?
@@ -270,8 +432,9 @@ impl UiExtensions {
         while let Some(directory) = pending.pop() {
             let path = Path::new(&source_path)
                 .join(&directory)
-                .to_string_lossy()
-                .into_owned();
+                .to_str()
+                .ok_or("UI resources must have UTF-8 paths")?
+                .to_owned();
             let Listing { entries } = self
                 .files
                 .list(PathRequest { path })
@@ -282,6 +445,9 @@ impl UiExtensions {
                 let target = relative.strip_prefix(&base).expect("descendant of UI root");
                 match entry.kind {
                     EntryKind::Directory => {
+                        if target.to_str().is_none() {
+                            return Err("UI resources must have UTF-8 paths".into());
+                        }
                         tokio::fs::create_dir(destination.join(target))
                             .await
                             .map_err(|error| error.to_string())?;
@@ -296,8 +462,9 @@ impl UiExtensions {
                         }
                         let path = Path::new(&source_path)
                             .join(&relative)
-                            .to_string_lossy()
-                            .into_owned();
+                            .to_str()
+                            .ok_or("UI resources must have UTF-8 paths")?
+                            .to_owned();
                         let name = target
                             .to_str()
                             .ok_or("UI resources must have UTF-8 paths")?
@@ -380,12 +547,9 @@ impl UiExtensions {
             tracing::warn!(%error, "UI snapshot cleanup failed");
         }
     }
-    pub(crate) async fn read(
-        &self,
-        generation: &str,
-        relative: &str,
-    ) -> Result<Read, ResourceError> {
-        manifest::relative(relative).map_err(|error| ResourceError::invalid(&error))?;
+    async fn open(&self, generation: &str, relative: &str) -> Result<Read, UiExtensionsError> {
+        manifest::relative(relative)
+            .map_err(|message| UiExtensionsError::InvalidParams { message })?;
         let snapshot = self
             .catalog
             .lock()
@@ -397,20 +561,21 @@ impl UiExtensions {
             .ok_or_else(gone)?;
         let token = snapshot.reads.enter()?;
         if !snapshot.paths.contains(relative) {
-            return Err(gone());
+            return Err(gone().into());
         }
         let path = snapshot
             .directory
             .join(relative)
-            .to_string_lossy()
-            .into_owned();
+            .to_str()
+            .ok_or_else(|| file_error("UI cache path is not valid UTF-8"))?
+            .to_owned();
         let stat = self
             .files
             .stat(PathRequest { path: path.clone() })
             .await
-            .map_err(file_error)?;
+            .map_err(page_error)?;
         if stat.kind != StatKind::File {
-            return Err(gone());
+            return Err(gone().into());
         }
         let (media_type, attachment) = mime(relative);
         Ok(Read {
@@ -418,22 +583,23 @@ impl UiExtensions {
             path,
             total: stat.size,
             stop: snapshot.reads.stop.clone(),
-            token,
+            _token: token,
             media_type: media_type.into(),
             attachment,
-            etag: Some(format!("\"{generation}\"")),
         })
     }
     async fn close(&self) {
         self.reads.close().await;
         let _update = self.updating.lock().await;
-        let entries = {
+        let (entries, revision) = {
             let mut catalog = self.catalog.lock().unwrap();
             catalog.errors.clear();
             let entries = std::mem::take(&mut catalog.entries);
-            self.changed();
-            entries
+            let revision = self.configuration.revision();
+            catalog.revision = revision;
+            (entries, revision)
         };
+        self.emit_changed(revision);
         for entry in entries.into_values() {
             self.remove(entry).await;
         }
@@ -514,13 +680,19 @@ impl DynPlugin for UiExtensionsPlugin {
                 .join(uuid::Uuid::new_v4().to_string());
             crate::create_private_directory(&cache)
                 .map_err(|error| ErrorKind::PluginFailed(error.into()))?;
+            let cache_root = self
+                .configuration
+                .cache
+                .to_str()
+                .ok_or_else(|| ErrorKind::PluginFailed("UI cache path must be valid UTF-8".into()))?
+                .to_owned();
             let service = Arc::new(UiExtensions {
                 roots,
                 configuration: self.configuration.clone(),
                 files,
                 cache,
-                catalog: Mutex::default(),
-                changes: watch::channel(self.configuration.revision()).0,
+                catalog: Mutex::new(Catalog::new(self.configuration.revision())),
+                ctx: ctx.clone(),
                 updating: tokio::sync::Mutex::new(()),
                 reads: Reads::new(ctx.cancellation_token()),
             });
@@ -531,19 +703,19 @@ impl DynPlugin for UiExtensionsPlugin {
             })?;
             service
                 .roots
-                .add_root(AddRoot {
-                    path: self.configuration.cache.to_string_lossy().into_owned(),
-                })
+                .add_root(AddRoot { path: cache_root })
                 .await
                 .map_err(|error| ErrorKind::PluginFailed(error.to_string().into()))?;
             let sources = self.configuration.sources.lock().unwrap().clone();
             for (plugin, (name, package)) in sources {
-                if let Err(error) = service.register(&plugin, &name, Some(&package)).await {
+                if let Err(error) = service.register_package(&plugin, &name, &package).await {
                     tracing::warn!(%plugin, %error, "UI content restore refused");
                 }
             }
             let handler = service.clone();
-            ctx.require_at(&self.methods)?.register(
+            let methods = ctx.require_at(&self.methods)?;
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "ui.extensions",
                 vec![
@@ -564,16 +736,14 @@ impl DynPlugin for UiExtensionsPlugin {
                                 reply(service.directory())
                             }
                             "ui.extensions.read" => {
-                                let request: ExtensionRead = params(value)?;
-                                let read = service
-                                    .read(&request.generation, &request.path)
-                                    .await
-                                    .map_err(|error| error.wire())?;
-                                reply(
-                                    read_page(read, request.offset, request.limit, stop)
-                                        .await
-                                        .map_err(|error| error.wire())?,
-                                )
+                                let request: ExtensionPageRequest = params(value)?;
+                                let page = tokio::select! {
+                                    biased;
+                                    _ = stop.cancelled() => Err(gone().into()),
+                                    page = service.read(request) => page,
+                                }
+                                .map_err(UiExtensionsError::wire)?;
+                                reply(page)
                             }
                             _ => unreachable!("registered ui.extensions method"),
                         }

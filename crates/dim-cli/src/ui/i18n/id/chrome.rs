@@ -130,7 +130,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "That message has already left the queue." => "Pesan itu sudah keluar dari antrean.",
         "Exported {format}: {path}" => "{format} diekspor: {path}",
-        // tui.rs
         "Enter output / interrupt member · x stop command · Esc close" => {
             "Enter output / interupsi anggota · x stop perintah · Esc tutup"
         }
@@ -469,7 +468,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thought" => "Berpikir",
         "Thought for {duration}" => "Berpikir {duration}",
         "Welcome to DIM {version}!" => "Selamat datang di DIM {version}!",
-        "Type / for commands · Ctrl+O for the palette" => "Ketik / untuk perintah · Ctrl+O palet",
+        "Type / for commands · Ctrl+P for the palette" => "Ketik / untuk perintah · Ctrl+P palet",
         "Workspace" => "Workspace",
         "Git branch" => "Cabang Git",
         "Bye!" => "Sampai jumpa!",
@@ -485,7 +484,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "To resume this session:" => "Lanjutkan sesi ini:",
 
-        // commands.rs: descriptions
         "start a new session" => "mulai sesi baru",
         "show or set the reasoning effort" => "lihat/atur tingkat penalaran",
         "show or set the priority service tier (on|off)" => {
@@ -518,7 +516,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "open settings" => "buka pengaturan",
         "exit" => "keluar",
 
-        // composer/palette.rs
         "Default for new sessions in {folder}: {model}" => {
             "Model default untuk sesi baru di {folder}: {model}"
         }
@@ -537,14 +534,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No matches" => "Tak ada hasil",
         " (unavailable)" => " (tak tersedia)",
 
-        // composer/mod.rs
         "[Text: {preview} ({count} chars)]" => "[Teks: {preview} ({count} karakter)]",
         "[... {count} lines]" => "[… {count} baris]",
         "pasted text" => "teks tempelan",
 
-        // list_panel.rs
-
-        // settings_panel.rs
         "on" => "aktif",
         "off" => "nonaktif",
         "Interface" => "Antarmuka",
@@ -568,20 +561,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "↑↓ pindah · Enter pilih · ←→/Space ubah · Esc tutup"
         }
 
-        // language_panel.rs
         "↑↓ preview · Enter save · Esc restore" => {
             "↑↓ pratinjau · Enter simpan · Esc pulihkan"
         }
         "System default ({locale})" => "Bawaan sistem ({locale})",
 
-        // theme_panel.rs
         "↑↓ preview · Enter apply · Esc cancel" => {
             "↑↓ pratinjau · Enter terapkan · Esc batal"
         }
         "System" => "Sistem",
         "Could not save the theme: {error}" => "Tidak bisa menyimpan tema: {error}",
 
-        // sessions_panel.rs
         "Sessions" => "Sesi",
         "Recent sessions unavailable: {error}" => "Sesi terbaru tidak tersedia: {error}",
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
@@ -607,7 +597,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count}h ago" => "{count}j lalu",
         "{count}d ago" => "{count}hr lalu",
 
-        // models_panel.rs
         "Select a model" => "Pilih model",
         "Loading models..." => "Memuat model…",
         "No models available. Connect a provider first." => {
@@ -708,7 +697,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Subagent model policy: {error}" => "Kebijakan model subagen: {error}",
         "drawing diagram… {count} lines" => "menggambar diagram… {count} baris",
-        // notify.rs
         "Task complete" => "Tugas selesai",
         "Background task finished: {label}" => "Tugas latar selesai: {label}",
         "Background task failed: {label}" => "Tugas latar gagal: {label}",
@@ -725,7 +713,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Suggestions are paused in this session because offers went unused. Turn them off and on in /settings to resume." => {
             "Saran dijeda di sesi ini karena ada tawaran yang tidak dipakai. Matikan lalu nyalakan lagi di /settings untuk melanjutkan."
         }
-        // keys.rs
         "show the key bindings" => "lihat pintasan tombol",
         "check for a newer version" => "periksa versi yang lebih baru",
         "Application keys" => "Tombol aplikasi",
@@ -738,9 +725,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Empty draft: {keys} steer first queued" => {
             "Draf kosong: {keys} mengirim antrean pertama ke proses yang sedang berjalan"
         }
-        "Ctrl+O or Ctrl+P commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O/Ctrl+P perintah · Esc interupsi, pesan antrean kembali · Shift+← edit antrean terakhir"
+        "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+P perintah · Ctrl+O bentangkan atau lipat alat dan pemikiran · Esc interupsi, pesan antrean kembali · Shift+← edit antrean terakhir"
         }
+        "Reading file" => "Membaca file",
+        "Searching" => "Mencari",
+        "Editing file" => "Mengedit file",
+        "Running command" => "Menjalankan perintah",
+        "Running tool" => "Menjalankan alat",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter hentikan dan kirim sekarang: draf dan semua pesan tertahan sebagai satu pesan"
         }
@@ -868,11 +860,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc kembali · ↑↓ PgUp PgDn gulir · Home/End lompat"
         }
-        "Email text only · the purpose choice does not change the saved ZIP" => {
-            "Hanya teks email · pilihan tujuan tidak mengubah ZIP yang disimpan"
-        }
-        "[x] Sensitive values are redacted" => "[x] Nilai sensitif telah disamarkan",
-        "[ ] Sensitive values are not redacted" => "[ ] Nilai sensitif tidak disamarkan",
         "[x] Include chat context (redacted)" => "[x] Sertakan konteks obrolan (disamarkan)",
         "[x] Include chat context (not redacted)" => {
             "[x] Sertakan konteks obrolan (tidak disamarkan)"
@@ -884,8 +871,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] Tanpa kode galat",
         "[x] Omit correlation IDs" => "[x] Tanpa ID korelasi",
         "[ ] Omit correlation IDs" => "[ ] Tanpa ID korelasi",
-        "Save the report ZIP locally" => "Simpan ZIP laporan secara lokal",
-        "Open an email draft (saves the ZIP first)" => "Buka draf email (ZIP disimpan lebih dulu)",
+        "Save report ZIP locally" => "Simpan ZIP lokal",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "Berisi versi aplikasi, info sistem, diagnostik sesi, dan aktivitas terbaru jika tersedia."
         }
@@ -955,6 +941,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Refresh report plan" => "Segarkan rencana laporan",
         "Report ready" => "Laporan siap",
         "Create an error report" => "Buat laporan error",
+        "More options…" => "Opsi lainnya…",
+        "Collapse extra options" => "Tutup opsi lainnya",
+        "[x] Sensitive values are redacted (off = keep originals for evaluation)" => {
+            "[x] Nilai sensitif telah disamarkan (matikan untuk menyimpan original demi evaluasi)"
+        }
+        "[ ] Not redacted — originals kept for evaluation" => {
+            "[ ] Tidak disamarkan — original disimpan untuk evaluasi"
+        }
+        "Save ZIP + email draft" => "Simpan ZIP + draf email",
+        "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
+            "Nilai sensitif otomatis disamarkan; laporan dibuat di komputer Anda dan tidak ada yang dikirim sampai Anda membagikannya."
+        }
+        "The email draft is for investigating this issue only." => {
+            "Draf email hanya untuk menganalisis masalah ini."
+        }
+        "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
+            "Penyamaran mati — original disimpan untuk evaluasi; tidak ada yang dikirim sampai Anda membagikannya."
+        }
         "Create a session report" => "Buat laporan sesi",
         "Resetting {field}; the old text is kept in {path}" => {
             "Mengatur ulang {field}; teks lama disimpan di {path}"
@@ -1002,20 +1006,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Email unavailable without matching plan and ZIP previews." => {
             "Email tidak tersedia tanpa pratinjau rencana dan ZIP yang cocok."
         }
-        "(o) Investigation only" => "(o) Hanya investigasi",
-        "( ) Investigation only" => "( ) Hanya investigasi",
-        "(o) Allow team-internal regression testing" => {
-            "(o) Izinkan pengujian regresi internal tim"
-        }
-        "( ) Allow team-internal regression testing" => {
-            "( ) Izinkan pengujian regresi internal tim"
-        }
         "Preview report files" => "Pratinjau file laporan",
         "Email is for investigating this report only, not regression testing." => {
             "Email hanya untuk menyelidiki laporan ini, bukan pengujian regresi."
-        }
-        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
-            "ZIP ini boleh dipakai untuk pengujian regresi internal tim. ZIP ini tidak akan diberikan kepada penyedia eksternal, digunakan untuk pelatihan, atau dipublikasikan."
         }
         "Open email draft" => "Buka draf email",
         "Email details" => "Detail email",

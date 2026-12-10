@@ -2,9 +2,6 @@ use super::*;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionConfig};
 use std::time::Duration;
 
-/// `exists` answers what `acquire` reads: a loaded Session exists, an
-/// unloaded one exists through its rows, a closed one exists because its rows
-/// remain, and a deleted one does not (sessions service §6.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exists_answers_loaded_unloaded_closed_and_deleted() {
     let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -22,8 +19,6 @@ async fn exists_answers_loaded_unloaded_closed_and_deleted() {
         builder,
         crate::ServerConfig {
             database_path: Some(directory.join("dimcode.sqlite")),
-            // This test does not exercise the startup deadline; a whole-suite
-            // run can make assembly slower than the product default.
             startup_timeout: Duration::from_secs(30),
             ..Default::default()
         },
@@ -43,7 +38,6 @@ async fn exists_answers_loaded_unloaded_closed_and_deleted() {
         }
     };
 
-    // Loaded, then unloaded with its rows kept: still exists.
     let unloaded = agent
         .create_session(SessionConfig::default(), Default::default())
         .await
@@ -76,7 +70,6 @@ async fn exists_answers_loaded_unloaded_closed_and_deleted() {
         "a deleted Session does not exist"
     );
 
-    // Closed keeps its rows, so it exists; deleting it removes them.
     let closed = agent
         .create_session(SessionConfig::default(), Default::default())
         .await
@@ -118,8 +111,6 @@ async fn launch_lifecycle(postgres: Option<std::path::PathBuf>) {
     let home = tempfile::tempdir().unwrap();
     let directory = home.path();
     let config = |generation: u32| crate::ServerConfig {
-        // A fresh local database at each PostgreSQL restart exposes any Session reads
-        // or writes that bypass the configured store.
         database_path: Some(directory.join(if postgres.is_some() {
             format!("local-{generation}.sqlite")
         } else {
@@ -163,7 +154,6 @@ async fn launch_lifecycle(postgres: Option<std::path::PathBuf>) {
         skills: None,
         worktree: None,
     };
-    // The previous process reserved the launch but stopped before committing a Session.
     let mut incomplete = request();
     incomplete.title = Some("unpublished".into());
     assert!(
@@ -187,7 +177,6 @@ async fn launch_lifecycle(postgres: Option<std::path::PathBuf>) {
             .unwrap()
             .exists
     );
-    // Rollback releases the key, so a request with a different fingerprint can claim it.
     let first = index.launch(request()).await.unwrap();
     let second = index.launch(request()).await.unwrap();
     assert_eq!(first.session_id, second.session_id);
@@ -200,7 +189,6 @@ async fn launch_lifecycle(postgres: Option<std::path::PathBuf>) {
         Err(SessionsError::Rejected { .. })
     ));
 
-    // A member's role must survive restart even when an unrelated field contains NUL.
     let host = index.host(None).unwrap();
     let member = index
         .create_session(
@@ -282,8 +270,6 @@ async fn launch_lifecycle(postgres: Option<std::path::PathBuf>) {
     server.join().await.unwrap();
 }
 
-/// Without a starter, a launch that chooses no policy is read-only; a wider
-/// request is still capped by the host Session default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_launch_without_a_starter_is_read_only_unless_it_requests_a_policy() {
     use crate::agents::sessions::LaunchRequest;
@@ -416,9 +402,6 @@ async fn launch_id_reclaims_a_stale_reservation() {
     server.join().await.unwrap();
 }
 
-/// A launch stored before `tools` and `skills` existed omits both keys. An
-/// identical retry with both omitted must match that stored fingerprint, while
-/// naming either list is a different request.
 #[test]
 fn an_omitted_tool_or_skill_list_keeps_the_stored_fingerprint() {
     use crate::agents::sessions::{LaunchRequest, launch_fingerprint};
@@ -515,6 +498,181 @@ async fn a_failed_resolution_does_not_consume_the_launch_id() {
     };
     let launched = index.launch(request).await.unwrap();
     assert!(!launched.session_id.is_empty());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sessions_face_matches_its_typed_rust_binding() {
+    use rutis_bridge::session::call_service;
+    use serde_json::{Value, json};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_agent_capabilities::defaults::install(&mut builder);
+    dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
+    dim_agent_capabilities::defaults::tool_host(
+        &mut builder,
+        Arc::new(dim_agent_capabilities::adapters::MockTools),
+    );
+    let server = crate::serve(
+        builder,
+        crate::ServerConfig {
+            database_path: Some(directory.path().join("dimcode.sqlite")),
+            startup_timeout: Duration::from_secs(30),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let sessions = server.root.get::<Sessions>().unwrap();
+    let binding_defaults = sessions.permission_defaults(Empty {}).await;
+    let wire_defaults: Value =
+        call_service(&server.root, "sessions", "permissionDefaults", (json!({}),))
+            .await
+            .unwrap();
+    assert_eq!(
+        serde_json::to_value(&binding_defaults).unwrap(),
+        wire_defaults
+    );
+    assert_eq!(
+        binding_defaults.into_result().unwrap(),
+        PermissionPolicy::default()
+    );
+
+    let launched = sessions
+        .launch(LaunchRequest {
+            launch_id: None,
+            agent: None,
+            cwd: directory.path().to_string_lossy().into_owned(),
+            model: None,
+            reasoning_effort: None,
+            policy: None,
+            starter: None,
+            origin: None,
+            title: None,
+            tools: None,
+            skills: None,
+            worktree: None,
+        })
+        .await
+        .into_result()
+        .unwrap();
+
+    let binding_exists = sessions
+        .exists(SessionRequest {
+            session_id: launched.session_id.clone(),
+        })
+        .await;
+    let wire_exists: Value = call_service(
+        &server.root,
+        "sessions",
+        "exists",
+        (json!({"sessionId": launched.session_id}),),
+    )
+    .await
+    .unwrap();
+    assert_eq!(serde_json::to_value(&binding_exists).unwrap(), wire_exists);
+    assert!(binding_exists.into_result().unwrap().exists);
+
+    let binding_validate = sessions
+        .validate_launch_model(LaunchModelRequest {
+            cwd: directory.path().to_string_lossy().into_owned(),
+            agent: None,
+            model: None,
+            reasoning_effort: None,
+        })
+        .await;
+    let wire_validate: Value = call_service(
+        &server.root,
+        "sessions",
+        "validateLaunchModel",
+        (json!({"cwd": directory.path().to_string_lossy()}),),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&binding_validate).unwrap(),
+        wire_validate
+    );
+    assert!(matches!(
+        binding_validate.into_result(),
+        Err(SessionsError::Rejected { .. })
+    ));
+
+    let binding_seq = sessions
+        .call(CallRequest::line(
+            &launched.session_id,
+            "main",
+            "timeline",
+            "sequence",
+            vec![],
+        ))
+        .await;
+    let wire_seq: Value = call_service(
+        &server.root,
+        "sessions",
+        "call",
+        (json!({
+            "sessionId": launched.session_id,
+            "lineId": "main",
+            "service": "timeline",
+            "method": "sequence",
+        }),),
+    )
+    .await
+    .unwrap();
+    assert_eq!(serde_json::to_value(&binding_seq).unwrap(), wire_seq);
+    assert!(binding_seq.into_result().unwrap().is_u64());
+
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let refused = sessions
+        .call(
+            CallRequest::line(
+                &launched.session_id,
+                "main",
+                "timelineContext",
+                "input",
+                vec![json!({"mode":"append","blocks":[{"type":"raw","text":"late"}]})],
+            )
+            .with_caller(cancelled),
+        )
+        .await
+        .into_option();
+    assert!(
+        matches!(refused, Err(SessionsError::SessionReloading { .. })),
+        "a cancelled caller row cannot write an input: {refused:?}"
+    );
+
+    let missing = sessions
+        .call(CallRequest::line(
+            "missing",
+            "main",
+            "timeline",
+            "sequence",
+            vec![],
+        ))
+        .await;
+    let wire_missing: Value = call_service(
+        &server.root,
+        "sessions",
+        "call",
+        (json!({
+            "sessionId": "missing",
+            "lineId": "main",
+            "service": "timeline",
+            "method": "sequence",
+        }),),
+    )
+    .await
+    .unwrap();
+    assert_eq!(serde_json::to_value(&missing).unwrap(), wire_missing);
+    assert!(matches!(
+        missing.into_option(),
+        Err(SessionsError::NoSession { .. })
+    ));
+
     server.shutdown();
     server.join().await.unwrap();
 }

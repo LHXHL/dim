@@ -1,11 +1,9 @@
-//! The operator-input entries consult the Session's `submitChecks` before
-//! writing (Hooks A.6.2, appendix D items 5 and 6).
 use super::*;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     adapters::EchoModel,
-    host::{HostFuture, ModelConnection, ModelDriver, ModelStream},
-    input_queue::{CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
+    host::{HostError, HostFuture, ModelConnection, ModelDriver, ModelStream},
+    input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
 };
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
@@ -16,7 +14,6 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-/// A block a check returns: one runtime marker element (Hooks A.6.2).
 const CONTEXT: &str = "<dim-hooks kind=\"prompt-submit\">check context</dim-hooks>";
 
 #[derive(Clone, Default)]
@@ -28,15 +25,12 @@ enum Answer {
     Block(String),
 }
 
-/// The check the test drives, so an entry's order of work is observable.
 #[derive(Default)]
 struct TestCheck {
     answer: Mutex<Answer>,
     requests: Mutex<Vec<SubmitCheckRequest>>,
     entered: Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>,
     gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
-    /// Both callers must reach the check before either returns, so two
-    /// concurrent duplicates race on the write itself.
     together: Mutex<Option<Arc<tokio::sync::Barrier>>>,
 }
 impl TestCheck {
@@ -55,40 +49,38 @@ impl TestCheck {
             .collect()
     }
 }
-impl CheckSubmission for TestCheck {
-    fn check(
-        &self,
+impl TestCheck {
+    async fn check(
+        self: Arc<Self>,
         request: SubmitCheckRequest,
-        _: CancellationToken,
-    ) -> HostFuture<'_, SubmitCheckReply> {
-        Box::pin(async move {
-            self.requests.lock().unwrap().push(request);
-            let gate = self.gate.lock().unwrap().clone();
-            let together = self.together.lock().unwrap().clone();
-            if let Some(entered) = self.entered.lock().unwrap().take() {
-                let _ = entered.send(());
-            }
-            if let Some(together) = together {
-                together.wait().await;
-            }
-            if let Some(gate) = gate {
-                let _ = gate.acquire().await;
-            }
-            Ok(match self.answer() {
-                Answer::Proceed => SubmitCheckReply::Proceed {
-                    blocks: Vec::new(),
-                    warnings: Vec::new(),
-                },
-                Answer::ProceedWith(blocks) => SubmitCheckReply::Proceed {
-                    blocks,
-                    warnings: Vec::new(),
-                },
-                Answer::ProceedWithWarnings(warnings) => SubmitCheckReply::Proceed {
-                    blocks: Vec::new(),
-                    warnings,
-                },
-                Answer::Block(message) => SubmitCheckReply::Block { message },
-            })
+        _: CheckCancelled,
+    ) -> Result<SubmitCheckReply, HostError> {
+        self.requests.lock().unwrap().push(request);
+        let gate = self.gate.lock().unwrap().clone();
+        let together = self.together.lock().unwrap().clone();
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        if let Some(together) = together {
+            together.wait().await;
+        }
+        if let Some(gate) = gate {
+            let _ = gate.acquire().await;
+        }
+        Ok(match self.answer() {
+            Answer::Proceed => SubmitCheckReply::Proceed {
+                blocks: Vec::new(),
+                warnings: Vec::new(),
+            },
+            Answer::ProceedWith(blocks) => SubmitCheckReply::Proceed {
+                blocks,
+                warnings: Vec::new(),
+            },
+            Answer::ProceedWithWarnings(warnings) => SubmitCheckReply::Proceed {
+                blocks: Vec::new(),
+                warnings,
+            },
+            Answer::Block(message) => SubmitCheckReply::Block { message },
         })
     }
 }
@@ -107,13 +99,16 @@ impl DynPlugin for CheckPart {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let checks = ctx.require_at(&self.checks)?;
-            checks.register(ctx, "test", self.check.clone())?;
+            let check = self.check.clone();
+            checks.register(ctx, "test".to_owned(), move |request, cancelled| {
+                let check = check.clone();
+                Box::pin(async move { check.check(request, cancelled).await })
+            })?;
             Ok(Effect::Done)
         })
     }
 }
 
-/// Echoes like the mock model and keeps each request for inspection.
 #[derive(Default)]
 struct Recording(Mutex<Vec<Arc<ModelRequest>>>);
 impl ModelDriver for Recording {
@@ -128,8 +123,6 @@ impl ModelDriver for Recording {
     }
 }
 impl Recording {
-    /// The texts of the last user message of the last request, skipping
-    /// runtime state and rules appended after it.
     fn last_user_texts(&self) -> Vec<String> {
         let requests = self.0.lock().unwrap();
         let request = requests.last().expect("a model request");
@@ -195,7 +188,6 @@ async fn launch(
     (server, agent, model)
 }
 
-/// The operator inputs of a branch, in order.
 async fn inputs(session: &dim_agent_runtime::Session) -> Vec<InputMessageData> {
     branch_events(session, "main", ..)
         .await
@@ -236,8 +228,6 @@ async fn a_block_fails_the_operator_entries_and_writes_nothing() {
     assert_eq!(refused["error"]["data"]["appError"], "input_blocked");
     assert_eq!(refused["error"]["message"], "Hook test: no prompts today");
     assert!(inputs(&session).await.is_empty(), "a block wrote an input");
-    // Appendix D item 5: a blocked submission stays unknown to
-    // `session.input_lookup`, and a retry with its id runs the checks again.
     let looked_up = client
         .rpc(
             "session.input_lookup",
@@ -331,10 +321,6 @@ async fn an_allowed_prompt_carries_the_checks_context_after_the_operator_text() 
     server.join().await.unwrap();
 }
 
-/// A.6.2: every block a check returns must be a runtime marker element, since
-/// both readers of the input's content take anything else after the first
-/// block for the operator's words. The entry appends the marker and drops the
-/// bare text, so the written input carries the operator's text and one marker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_block_that_is_not_a_runtime_marker_is_dropped() {
     let check = Arc::new(TestCheck::default());
@@ -389,8 +375,6 @@ async fn a_block_that_is_not_a_runtime_marker_is_dropped() {
     server.join().await.unwrap();
 }
 
-/// A.6.2: a check's warning reaches the caller as `{check, message}`, names
-/// the registration that raised it, and never enters the input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_proceeding_check_reports_its_warnings_in_the_submit_reply() {
     let check = Arc::new(TestCheck::default());
@@ -443,8 +427,6 @@ async fn a_proceeding_check_reports_its_warnings_in_the_submit_reply() {
     server.join().await.unwrap();
 }
 
-/// A.6.2: the reply carries no `warnings` key when no check raised one, which
-/// is what keeps the reply shape additive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_submit_reply_without_warnings_carries_no_key() {
     let check = Arc::new(TestCheck::default());
@@ -474,9 +456,6 @@ async fn a_submit_reply_without_warnings_carries_no_key() {
     server.join().await.unwrap();
 }
 
-/// A.6.2: a block ends the table's work, and the warnings of the checks that
-/// already ran are discarded with it: the block already names the hook that
-/// stopped the input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_block_discards_the_other_checks_warnings() {
     let check = Arc::new(TestCheck::default());
@@ -507,9 +486,6 @@ async fn a_block_discards_the_other_checks_warnings() {
     server.join().await.unwrap();
 }
 
-/// A.6.2 and D4: a branch's first input takes no context, but the reply still
-/// names the work a check did not do, because the TUI and the Web open lines
-/// through this entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_branch_create_reply_reports_the_checks_warnings() {
     let check = Arc::new(TestCheck::default());
@@ -565,9 +541,6 @@ async fn a_branch_create_reply_reports_the_checks_warnings() {
     server.join().await.unwrap();
 }
 
-/// A.6.2: `session.branch_create` is served from protocol v2 on, and the v2
-/// encoding is frozen, so a v2 connection gets no `warnings` key even when the
-/// check raised one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_v2_branch_create_reply_carries_no_warnings() {
     let check = Arc::new(TestCheck::default());
@@ -693,9 +666,6 @@ async fn a_client_that_disconnects_during_a_check_still_gets_its_input_written()
     server.join().await.unwrap();
 }
 
-/// A.6.2: a warning describes the write its own call made. Resubmitting a
-/// `submissionId` the branch already holds writes nothing, so the reply is
-/// the first input's receipt and carries none of the retry's warnings.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_duplicate_submission_carries_none_of_its_own_warnings() {
     let check = Arc::new(TestCheck::default());
@@ -765,9 +735,6 @@ async fn a_duplicate_submission_carries_none_of_its_own_warnings() {
     server.join().await.unwrap();
 }
 
-/// A.6.2: two concurrent duplicates both run their checks and then race on the
-/// write. The append that commits decides, so exactly one reply carries the
-/// warnings of the write it made and the other answers the committed input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_duplicates_report_warnings_once_for_the_committed_write() {
     let check = Arc::new(TestCheck::default());
@@ -786,8 +753,6 @@ async fn concurrent_duplicates_report_warnings_once_for_the_committed_write() {
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let session = agent.get_session(&id).unwrap();
     let submission = uuid::Uuid::new_v4().to_string();
-    // Both checks are in flight before either reply is decided, so neither
-    // caller can see the other's write by looking first.
     *check.together.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
 
     let params = json!({"sessionId": id, "branchId": "main",
@@ -851,7 +816,15 @@ async fn node_submit_check_registers_on_the_native_admission_table() {
     assert_ok(&probe);
     assert_eq!(
         probe["result"],
-        json!({"kind":"proceed","blocks":[],"warnings":[{"check":"fixture","message":"foreign check ran"}]})
+        json!({"user":null,"warnings":[{"check":"fixture","message":"foreign check ran"}]})
+    );
+    let cancel_probe = client
+        .rpc("session.checkfixture.probe_cancel", json!({"sessionId":id}))
+        .await;
+    assert_ok(&cancel_probe);
+    assert_eq!(
+        cancel_probe["result"],
+        json!({"code":"interrupted","cancelObserved":true})
     );
     let refused = client
         .rpc(

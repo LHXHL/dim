@@ -1,15 +1,8 @@
-//! The retention rule and budget recovery (ContextCompaction §5.3, #128):
-//! a compaction keeps the longest tail that fits a quarter of the input
-//! budget or what the `0.5 × B` bound leaves after the resident parts, and
-//! recovery compares the trigger's own estimate with the input budget.
 use super::*;
 use dim_agent_capabilities::context_block;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::testing::chain_events;
 
-/// Runs a large first turn, carrying `block`, then small turns until an
-/// automatic compaction completes; returns the history and the number of
-/// turns whose start lies at or after the cut.
 async fn compact_after_small_turns(
     block: InputBlock,
     replacement: Option<f64>,
@@ -68,10 +61,6 @@ async fn compact_after_small_turns(
     unreachable!()
 }
 
-/// The cut window drops only turn starts the retention rule cannot keep: the
-/// first turn start whose kept tail fits `0.25 × B` stays a legal cut, even
-/// when every entry before it is larger than that share and later turns
-/// follow it (ContextCompaction §5.3).
 #[tokio::test]
 async fn a_cut_on_the_retention_window_boundary_stays_a_legal_cut() {
     let agent = MinimalHost::start(&builder_with_context(
@@ -153,7 +142,6 @@ fn first_call_after_compaction(events: &[Arc<AgentEvent>]) -> Arc<ModelRequest> 
         .unwrap()
 }
 
-/// The kept messages after the replacement, as the window facts count them.
 fn kept_tokens(request: &ModelRequest) -> f64 {
     Context::default().count_tokens(&ModelRequest {
         messages: request.messages[1..].to_vec(),
@@ -176,9 +164,6 @@ async fn retention_keeps_the_longest_tail_the_bound_allows() {
         request.messages
     );
 
-    // The keyed baseline is a resident part: with the same history and the
-    // same planned replacement, the keyed compaction keeps fewer turns and
-    // replays the block from its baseline (ContextCompaction §5.3).
     let (_, plain) =
         compact_after_small_turns(context_block::raw(block.clone(), None), Some(1_400.)).await;
     let (events, keyed) = compact_after_small_turns(
@@ -198,10 +183,6 @@ async fn retention_keeps_the_longest_tail_the_bound_allows() {
 
 #[tokio::test]
 async fn a_tail_that_cannot_fit_the_bound_is_replaced_entirely() {
-    // The keyed block, the planned replacement and the running turn's pinned
-    // input leave only a small part of the `0.5 × B` bound, and every kept
-    // tail is larger: the compaction keeps no verbatim tail and the request
-    // is the resident parts alone (ContextCompaction §5.3).
     let agent = MinimalHost::start(&builder_with_context(
         Arc::new(EchoModel),
         HistoryRenderer::default(),
@@ -310,7 +291,6 @@ async fn a_tail_that_cannot_fit_the_bound_is_replaced_entirely() {
     agent.close().await.unwrap();
 }
 
-/// Echoes, reporting `prompt_tokens` as the provider's count of each request.
 struct ReportedPrompt(f64);
 impl ModelDriver for ReportedPrompt {
     fn invoke(
@@ -472,9 +452,6 @@ async fn recovery_compares_the_provider_baseline_estimate_with_the_input_budget(
     .unwrap();
 }
 
-/// Automatic compaction does not run again until `0.25 × B` of new history
-/// has accumulated since the branch's latest start; the estimate alone does
-/// not trigger it (ContextCompaction §5.6, acceptance 11).
 #[tokio::test]
 async fn automatic_compaction_waits_for_a_quarter_of_the_budget_of_new_history() {
     let agent = MinimalHost::start(&builder_with_context(
@@ -512,8 +489,6 @@ async fn automatic_compaction_waits_for_a_quarter_of_the_budget_of_new_history()
     )));
     assert_eq!(starts(&events), 1);
 
-    // The estimate reaches the threshold, but only ~690 bytes of new
-    // history lie after the start's through.
     session
         .submit("y".repeat(200), InputMode::Queue, "main")
         .await
@@ -526,7 +501,6 @@ async fn automatic_compaction_waits_for_a_quarter_of_the_budget_of_new_history()
         "no automatic repeat on the same history"
     );
 
-    // Past the quarter, the automatic trigger runs again.
     session
         .submit("z".repeat(400), InputMode::Queue, "main")
         .await
@@ -537,8 +511,6 @@ async fn automatic_compaction_waits_for_a_quarter_of_the_budget_of_new_history()
     agent.close().await.unwrap();
 }
 
-/// Runs one keyed block, then small turns until an automatic compaction
-/// completes under the given window facts.
 async fn compact_marked(
     window: f64,
     output: f64,
@@ -612,16 +584,12 @@ fn completed_mark(events: &[Arc<AgentEvent>]) -> Option<InsufficientSpace> {
 
 #[tokio::test]
 async fn a_compaction_whose_resident_parts_exceed_half_the_budget_is_marked() {
-    // 32,000 / 8,000: `0.5 × B` is 12,000, and the keyed baseline alone is
-    // larger, so the completed compaction names it and nothing small
-    // (ContextCompaction §11 test 10).
     let events = compact_marked(32_000., 8_000., 13_000., 12_400, true).await;
     let mark = completed_mark(&events).expect("a mark");
     assert_eq!(mark.parts[0].part, InsufficientSpacePartName::KeyedBaseline);
     assert!(mark.parts[0].tokens > 12_000., "{:?}", mark.parts);
     assert!(mark.parts.iter().all(|part| part.tokens > 1_000.));
 
-    // 200,000 / 64,000: the same parts are within `0.5 × B`, so no mark.
     let events = compact_marked(200_000., 64_000., 60_600., 60_000, false).await;
     assert!(completed_mark(&events).is_none());
 }
@@ -711,10 +679,6 @@ async fn a_summary_that_overshoots_the_budget_fails_the_recovery_request() {
     agent.close().await.unwrap();
 }
 
-/// A child branch forked after the parent's completed compaction counts the
-/// history it writes as new, although its local sequences are smaller than
-/// the inherited attempt's `through`: the attempt's boundary is read in the
-/// context's own order (ContextCompaction §5.6, acceptance 11).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_branch_regrows_from_its_own_history() {
     let agent = MinimalHost::start(&builder_with_context(
@@ -811,8 +775,6 @@ async fn a_child_branch_regrows_from_its_own_history() {
     );
     agent.close().await.unwrap();
 }
-/// Echoes until a request built on a compaction summary arrives, then reports
-/// an exhausted output budget once, so the retry has to reuse that compaction.
 struct BudgetAfterSummary(AtomicUsize);
 impl ModelDriver for BudgetAfterSummary {
     fn invoke(
@@ -845,10 +807,6 @@ impl ModelDriver for BudgetAfterSummary {
     }
 }
 
-/// A budget-recovery retry reuses the threshold compaction of its source even
-/// when that cut is an earlier turn start, which the streamed order does not
-/// carry: the retry prepares from the compacted request, not from the branch's
-/// history (ContextCompaction §5.3, §5.6, #914).
 #[tokio::test]
 async fn a_budget_retry_reuses_a_cut_before_the_latest_turn_start() {
     let agent = MinimalHost::start(&builder_with_context(

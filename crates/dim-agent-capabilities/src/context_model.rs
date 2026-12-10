@@ -1,47 +1,24 @@
-//! Window facts of a profile that compacts, from the model's declared limits
-//! with a local token estimate (ContextCompaction §5.1).
-//! The trigger reserve is a provisional heuristic (#128).
 use crate::host::*;
 use dim_agent_types::*;
 use std::{io, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
-/// The trigger leaves `RESERVE_RATIO` of the input budget, at least
-/// `RESERVE_MIN_TOKENS` and at most `RESERVE_MAX_RATIO` of it, for the
-/// estimation error of the next request.
 const RESERVE_RATIO: f64 = 0.10;
 const RESERVE_MIN_TOKENS: f64 = 16_000.;
 const RESERVE_MAX_RATIO: f64 = 0.20;
-/// No reply needs more than this, however much the model declares.
-const OUTPUT_CEILING: u64 = 131_072;
-/// The share of the output allowance a reply keeps for its answer beside
-/// thinking, with `ANSWER_MIN_TOKENS` as the floor and half the allowance as
-/// the cap. Provisional, like the trigger reserve above (#1466).
+const OUTPUT_CEILING_TOKENS: u64 = 131_072;
 const ANSWER_SHARE: f64 = 0.25;
 const ANSWER_MIN_TOKENS: f64 = 4_096.;
-/// Serialized UTF-8 bytes per estimated token.
 const BYTES_PER_TOKEN: f64 = 4.;
-/// Estimated tokens of one image part.
 const IMAGE_TOKENS: f64 = 1_600.;
 
-/// The adopted output allowance of a model: its declared maximum output,
-/// bounded by [`OUTPUT_CEILING`] and by half the window, so the input budget
-/// `B = context_window − allowance` is at least half the window even when a
-/// source declares an output at or above it (ContextCompaction §5.1). The
-/// declared maximum stays the capability fact it is.
 pub fn output_allowance(context_window: u64, declared_max_output: u64) -> u64 {
     declared_max_output
-        .min(OUTPUT_CEILING)
+        .min(OUTPUT_CEILING_TOKENS)
         .min(context_window / 2)
         .max(1)
 }
 
-/// The part of the output allowance a reply keeps for its answer when it may
-/// think (#1466): a quarter of the allowance, at least 4096 tokens, never more
-/// than half of it, and at least 1. Thinking can therefore never take the whole
-/// allowance, and `allowance - answer_tokens` is the thinking room. The value
-/// is `max(1, round(allowance / 4), min(4096, allowance / 2))`, then capped at
-/// `allowance`.
 pub fn answer_tokens(allowance: u64) -> u64 {
     let allowance_f = allowance as f64;
     (1_u64)
@@ -50,16 +27,10 @@ pub fn answer_tokens(allowance: u64) -> u64 {
         .min(allowance)
 }
 
-/// The part of the output allowance a reply may spend on thinking, which is
-/// every token `answer_tokens` does not reserve.
 pub fn thinking_tokens(allowance: u64) -> u64 {
     allowance.saturating_sub(answer_tokens(allowance))
 }
 
-/// The configuration a stored adoption yields at a request boundary: the
-/// stored output allowance, repaired to [`output_allowance`] when it is
-/// absent or above the rule. The stored fact is not rewritten, so a Session
-/// adopted before the rule existed stays readable and usable.
 pub fn adopted_config(
     snapshot: Option<&ModelCapabilitySnapshot>,
     config: Option<&ModelConfig>,
@@ -79,7 +50,6 @@ pub fn adopted_config(
     Some(config)
 }
 
-/// Resolves window facts from the request alone; no service is needed.
 pub struct ProductContextModel;
 impl ResolveContextModel for ProductContextModel {
     fn resolve(
@@ -93,10 +63,6 @@ impl ResolveContextModel for ProductContextModel {
     }
 }
 
-/// Window facts for `request` with an explicit route fact: the one place the
-/// adopted capabilities and output allowance are validated. The Provider
-/// owner resolves the live fact for a selection that predates it, so counting
-/// and sending judge one route.
 pub fn window_facts_for_request(
     request: &ModelRequest,
     official_route: bool,
@@ -128,8 +94,6 @@ pub fn window_facts_for_request(
     ))
 }
 
-/// Window facts for a model whose adopted output allowance is `output_tokens`:
-/// its context window and the allowance every request reserves.
 pub fn window_facts(
     context_window: u64,
     output_tokens: f64,
@@ -143,12 +107,6 @@ pub fn window_facts(
     )
 }
 
-/// Whether the request reaches the official DeepSeek Responses route, the one
-/// route a provider response record is replayed on. A request that states its
-/// temporary connection reads that source, which the connection resolver also
-/// rebuilds the sending connection from; every other request reads the route
-/// fact its adopted capability snapshot carries, derived from the same
-/// Provider record the sending connection is resolved from.
 fn request_official_route(request: &ModelRequest) -> bool {
     let Some(source) = request
         .metadata
@@ -173,11 +131,6 @@ fn request_official_route(request: &ModelRequest) -> bool {
     .is_some()
 }
 
-/// Window facts for a catalog that resolves the route itself: `official_route`
-/// states whether the request reaches the official DeepSeek Responses route,
-/// which a configured model file's snapshot does not carry. A provider response
-/// record counts only on that route, the same eligibility the request
-/// projection uses to hand it back.
 pub fn window_facts_for_route(
     context_window: u64,
     output_tokens: f64,
@@ -201,10 +154,7 @@ struct WindowFacts {
     context_window: f64,
     output_tokens: f64,
     auto_compact_window: Option<u64>,
-    /// The request reaches the official DeepSeek Responses route, the only route
-    /// that hands a provider response record back.
     official_route: bool,
-    /// The model the request names; a replayed record must name it too.
     model_id: String,
 }
 impl ContextModel for WindowFacts {
@@ -224,9 +174,6 @@ impl ContextModel for WindowFacts {
     fn compaction_budget(&self) -> f64 {
         let budget = (self.context_window - self.output_tokens).max(0.);
         self.auto_compact_window.map_or(budget, |window| {
-            // Inside the effective window the output reserve is capped at
-            // half of it, so a large declared output cannot consume a small
-            // configured window (#2235 §3.4).
             let reserve = self.output_tokens.min(window as f64 / 2.);
             budget.min((window as f64 - reserve).max(0.))
         })

@@ -1,12 +1,13 @@
 use crate::local_support;
 
 use dim_agent_capabilities::{
-    input_queue::{SubmitCheckRequest, SubmitChecks, SubmitDecision, SubmitEntry},
+    host::cancelled_on,
+    input_queue::{SubmitCheckRequest, SubmitChecks, SubmitEntry},
     settings::{SettingsChanged, SettingsScope, settings_changes},
     skill_settings::{SOURCE, SkillInstallSource, SkillInstallation, SkillSettings},
     skills::{
         CatalogChanged, MemorySkillSettings, RefreshTarget, Replace, SelectedSkill, SkillIssue,
-        SkillPreview, SkillStatus, SkillsBranch, SkillsError, catalog_changes,
+        SkillPreview, SkillStatus, SkillsBranch, SkillsError, SkillsFaceError, catalog_changes,
     },
 };
 use dim_agent_runtime::*;
@@ -23,7 +24,6 @@ fn list(input: &InputMessageData) -> Option<Option<String>> {
     state_value(input, "dim/skills/list")
 }
 
-/// Every Skill list input of `main`, oldest first; `None` clears the list.
 async fn lists(session: &Session) -> Vec<Option<String>> {
     inputs(session).await.iter().filter_map(list).collect()
 }
@@ -33,8 +33,6 @@ struct Layout {
     project: PathBuf,
 }
 
-/// User root: `a`. Project root: `b`, a shadowed `a`, invalid `c`, and `d`
-/// whose description has an unquoted colon.
 fn layout(dirs: &Dirs) -> Layout {
     let cwd = dirs.dir("work");
     let user = dirs.home.join(".agents/skills");
@@ -85,7 +83,8 @@ async fn refresh(env: &Env, session: &Session, cwd: &Path, body: Option<&str>) {
 
 fn listed_skills(session: &Session) -> Vec<dim_agent_capabilities::skills::SkillSummary> {
     session
-        .service::<SkillsBranch>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<SkillsBranch>())
         .unwrap()
         .list()
         .unwrap()
@@ -117,15 +116,21 @@ async fn wait_skill_body(session: &Session, body: &str) {
         mode: InputMode::Queue,
     };
     for _ in 0..200 {
-        let decision = checks.check(&request, &Default::default()).await.unwrap();
-        if let SubmitDecision::Proceed { blocks, warnings } = decision {
-            assert!(warnings.is_empty());
-            if blocks
+        let answer = checks
+            .check(request.clone(), cancelled_on(&Default::default()))
+            .await
+            .unwrap();
+        assert!(answer.warnings.is_empty());
+        if answer.user.is_some_and(|user| {
+            user.content
                 .iter()
-                .any(|block| block.lines().any(|line| line == body))
-            {
-                return;
-            }
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .any(|text| text.lines().any(|line| line == body))
+        }) {
+            return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
@@ -147,17 +152,23 @@ async fn wait_skill(session: &Session, name: &str, body: &str) {
     let mut last = None;
     let observed = tokio::time::timeout(FLOW_GUARD, async {
         loop {
-            let decision = checks.check(&request, &Default::default()).await.unwrap();
-            if let SubmitDecision::Proceed { blocks, warnings } = &decision {
-                assert!(warnings.is_empty());
-                if blocks
+            let answer = checks
+                .check(request.clone(), cancelled_on(&Default::default()))
+                .await
+                .unwrap();
+            assert!(answer.warnings.is_empty());
+            if answer.user.as_ref().is_some_and(|user| {
+                user.content
                     .iter()
-                    .any(|block| block.lines().any(|line| line == body))
-                {
-                    return;
-                }
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .any(|text| text.lines().any(|line| line == body))
+            }) {
+                return;
             }
-            last = Some(decision);
+            last = Some(answer);
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
@@ -165,7 +176,11 @@ async fn wait_skill(session: &Session, name: &str, body: &str) {
     assert!(
         observed.is_ok(),
         "the current Skill submission did not contain {body}; last decision: {last:?}; list: {:?}",
-        session.service::<SkillsBranch>("main").unwrap().list(),
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<SkillsBranch>())
+            .unwrap()
+            .list(),
     );
 }
 
@@ -280,10 +295,6 @@ async fn the_configured_instructions_replace_the_builtin_text() {
     env.agent.close().await.unwrap();
 }
 
-/// A profile that requires the Skills parts, registered by the catalog
-/// plugin, without installing the capability creates its Session, and the
-/// built-in instructions are in force: the factory configuration is only
-/// declared and read where an install provides one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parts_required_without_install_keep_the_builtin_instructions() {
     let dirs = Dirs::new();
@@ -327,7 +338,8 @@ async fn load_returns_the_body_as_a_plain_tool_result() {
     assert!(text.contains("BODY-B-1") && !text.contains("skill:b"));
     assert!(
         session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap()
             .unwrap()
             .entries
@@ -417,7 +429,6 @@ async fn skill_loads_the_latest_view_after_queue_and_steer_interleave() {
         .await
         .unwrap();
     entered(&env).await;
-    // The closure borrows the fixture; the host stays owned for its close.
     let (shared, session, cwd) = (&env, &session, &layout.cwd);
     let change = |version: usize| {
         dirs.write(
@@ -593,13 +604,6 @@ async fn enablement_changes_the_list_and_loading() {
     env.agent.close().await.unwrap();
 }
 
-/// `disable-model-invocation` keeps a Skill out of the model's list and makes
-/// the `skill` tool refuse it; `user-invocable: false` keeps it out of the
-/// operator's list and loads nothing, while the tool still loads it. A value
-/// that is neither true nor false is an invalid manifest, as a missing field is,
-/// and so is a number, which a restriction written with one would otherwise
-/// widen to both invocations; a null or an empty value is the default
-/// ([Skills §9](../../../docs/design/plugins/Skills.md#9-references-load-with-the-operators-input)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invocation_flags_narrow_who_may_load_a_skill() {
     let dirs = Dirs::new();
@@ -672,7 +676,10 @@ async fn invocation_flags_narrow_who_may_load_a_skill() {
         );
     }
 
-    let model = session.service::<SkillsBranch>("main").unwrap();
+    let model = session
+        .line("main")
+        .and_then(|owner| owner.service::<SkillsBranch>())
+        .unwrap();
     let summaries = model.list().unwrap();
     let invocable = |name: &str| {
         summaries
@@ -751,7 +758,6 @@ async fn an_unreadable_root_keeps_the_view() {
     env.agent.close().await.unwrap();
 }
 
-/// Holds the response of the first update after committing it.
 struct SlowFirstResponse {
     inner: std::sync::Arc<dim_agent_capabilities::skills::MemorySkillSettings>,
     first: std::sync::atomic::AtomicBool,
@@ -852,7 +858,7 @@ async fn a_late_update_response_does_not_overwrite_a_newer_setting() {
         .await
         .unwrap();
     let catalog = root
-        .get_at(&dim_agent_capabilities::skills::owner_key())
+        .get_at(&dim_agent_capabilities::skills::management_key())
         .unwrap();
     let b = format!("workspace:{}:b", layout.project.to_string_lossy());
 
@@ -890,7 +896,6 @@ async fn a_late_update_response_does_not_overwrite_a_newer_setting() {
     root.shutdown().await.unwrap();
 }
 
-/// Fails the next `failing` settings reads; a write fails its read-back.
 struct FailingReads {
     inner: std::sync::Arc<dim_agent_capabilities::skills::MemorySkillSettings>,
     failing: std::sync::atomic::AtomicUsize,
@@ -991,24 +996,83 @@ async fn unavailable_settings_isolate_skills_and_refresh_recovers_existing_sessi
         Err(SkillsError::SettingsRead(reason)) if reason.contains("injected")
     ));
     let session = env.session(&layout.cwd, "").await.unwrap();
-    let skills = session.service::<SkillsBranch>("main").unwrap();
+    let skills = session
+        .line("main")
+        .and_then(|owner| owner.service::<SkillsBranch>())
+        .unwrap();
     let native_error = skills.list().unwrap_err();
-    assert!(matches!(native_error, SkillsError::SettingsRead(_)));
-    let wire_error = rutis_bridge::session::HostDispatch::invoke(
-        skills.as_ref(),
-        "list",
-        rutis_bridge::session::Value::List(vec![serde_json::json!({}).into()]),
+    assert!(matches!(
+        native_error,
+        SkillsFaceError::SkillsUnavailable { .. }
+    ));
+    let routed = env.agent.routed_session(session.id()).unwrap();
+    let scope = routed.scope();
+    let wire_error = scope
+        .line_call(LineCall::new("main", "skillsBranch", "list", vec![]))
+        .await
+        .unwrap_err();
+    let RouteError::Owner {
+        code,
+        data,
+        message,
+        ..
+    } = wire_error
+    else {
+        panic!("unexpected error: {wire_error:?}");
+    };
+    assert_eq!(code.as_deref(), Some(native_error.code()));
+    assert_eq!(code.as_deref(), Some("skills_unavailable"));
+    assert_eq!(
+        data.as_deref(),
+        Some(&serde_json::to_value(&native_error).unwrap())
+    );
+    assert_eq!(message, native_error.to_string());
+    let catalog_face = env
+        .root
+        .get_at::<dyn rutis_bridge::session::HostDispatch>(&rutis_bridge::session::host_key(
+            "skillsCatalog",
+        ))
+        .unwrap();
+    let native_catalog_error = env
+        .root
+        .get::<dim_agent_capabilities::skills::SkillsCatalog>()
+        .unwrap()
+        .plugins()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        native_catalog_error,
+        SkillsFaceError::SkillsUnavailable { .. }
+    ));
+    let wire_catalog_error = rutis_bridge::session::settle(
+        catalog_face
+            .invoke("plugins", rutis_bridge::session::Value::List(vec![]))
+            .unwrap(),
     )
+    .await
     .unwrap_err();
-    assert_eq!(wire_error.code(), Some(native_error.code()));
-    assert!(wire_error.to_string().contains(&native_error.to_string()));
-    let invalid = rutis_bridge::session::HostDispatch::invoke(
-        skills.as_ref(),
-        "list",
-        rutis_bridge::session::Value::List(vec![serde_json::json!({"extra":true}).into()]),
-    )
-    .unwrap_err();
-    assert_eq!(invalid.code(), Some("invalid_request"));
+    assert_eq!(
+        wire_catalog_error.code(),
+        Some("skills_unavailable"),
+        "{wire_catalog_error}"
+    );
+    assert_eq!(
+        wire_catalog_error.data(),
+        Some(serde_json::to_value(&native_catalog_error).unwrap())
+    );
+    let invalid = scope
+        .line_call(LineCall::new(
+            "main",
+            "skillsBranch",
+            "list",
+            vec![serde_json::json!({"extra": true})],
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(invalid, RouteError::Owner { .. }),
+        "unexpected error: {invalid}"
+    );
 
     env.model.push(Step::Tool("gate", serde_json::json!({})));
     env.gate.release.notify_one();
@@ -1128,7 +1192,7 @@ async fn a_failed_read_back_is_reported_and_recovered_by_the_next_query() {
         .await
         .unwrap();
     let catalog = root
-        .get_at(&dim_agent_capabilities::skills::owner_key())
+        .get_at(&dim_agent_capabilities::skills::management_key())
         .unwrap();
     let b = format!("workspace:{}:b", layout.project.to_string_lossy());
 
@@ -1373,7 +1437,6 @@ async fn a_closing_session_creates_no_content_instances() {
     env.agent.close().await.unwrap();
 }
 
-/// A source of three Skills with a bundled file, and no manifest.
 fn installation_source(dirs: &Dirs) -> PathBuf {
     let root = dirs.dir("src/acme-skills");
     dirs.write(
@@ -1395,8 +1458,6 @@ fn installation_source(dirs: &Dirs) -> PathBuf {
     root.canonicalize().unwrap()
 }
 
-/// An operation directory beside the user root, as the App Server hands one
-/// to the owner.
 fn operation_dir(dirs: &Dirs) -> PathBuf {
     dirs.dir("operation")
 }
@@ -1957,7 +2018,7 @@ async fn a_new_catalog_restores_installations_from_settings() {
         .await
         .unwrap();
     let restored = root
-        .get_at(&dim_agent_capabilities::skills::owner_key())
+        .get_at(&dim_agent_capabilities::skills::management_key())
         .unwrap();
     let installations = restored.installations().await.unwrap();
     assert_eq!(installations["acme-skills"].skills, ["writing/review"]);
@@ -2175,8 +2236,6 @@ async fn a_file_too_large_for_a_revision_is_reported_and_not_read() {
     env.agent.close().await.unwrap();
 }
 
-/// Settings whose second installation write fails, as storage does after the
-/// files were swapped in.
 struct FailingRecord {
     inner: Arc<MemorySkillSettings>,
     writes: std::sync::atomic::AtomicUsize,

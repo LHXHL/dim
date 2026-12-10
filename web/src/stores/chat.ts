@@ -1,19 +1,20 @@
-import { shallowReactive } from "vue"
-import { defineStore } from "pinia"
+import { shallowReactive } from "@vue/reactivity"
+import { defineStore } from "#workspace-store"
 import { alwaysCommand, alwaysRule, fileGrant, sameRule } from "../approvals"
-import { Projection, type TimelineRow } from "../projection"
+import { Projection, ThinkingDeltaDecoder, type TimelineRow } from "../projection"
 import { HistoryWindow } from "../history-window"
 import { Lines, type LineView } from "../lines"
 import { ConnectionLost, RpcError } from "../rpc/client"
 import type { Goal, GoalCall } from "../goal"
 import { readLoops as readLoopsReply, readStartedLoop, type Loop } from "../loop"
-import { readUploadedImage } from "../rpc/read"
-import { ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEvent, type SubmitMode, type ToolMode, type ToolModeState, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
+import { readSubmit, readUploadedImage } from "../rpc/read"
+import { ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEvent, type SubmitMode, type ToolMode, type ToolModeState, type UserInput, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
 import { readRevision, readRules } from "../rpc/general-settings"
 import { ProtocolError, readAdoptedConfiguration, type AdoptedConfiguration, readAttached, readBranches, readBranchDetail, readDefaultBranch, readPendingInputs, readPendingQuestions, readTurn, readGoal, readTool, readAck, readUploadedFile, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readFileCandidates, readForkedSessionId, readHistory, readDisplayHistory, readModelUpdate, readMemberApproval, readPermissionState, readPermissionVersion, readSessionMethods, readToolModeState, readSessionSkills, readWithdrawResult } from "../rpc/read"
 import { useConnectionStore } from "./connection"
 import { useSessionsStore } from "./sessions"
 import { useUiStore } from "./ui"
+import { randomId } from "../uuid"
 
 /** What a permission change did: written, already in place, or refused because the line changed first. */
 export type PermissionOutcome = "updated" | "unchanged" | "conflict"
@@ -23,8 +24,11 @@ export type HistoryReadFailure = { message: string; at: number; code?: string }
 /** One line's transcript and history state. */
 export type BranchView = {
   rows: readonly TimelineRow[]
+  model: ModelId | undefined
   running: boolean
   stopping: boolean
+  /** The model retry this line is waiting for, when one is due. */
+  retry: ModelRetryProgress | undefined
   /** The messages the server still holds on this line, oldest first. */
   queued: readonly QueuedInput[]
   status: "loading" | "ready" | "failed"
@@ -42,6 +46,8 @@ export type SessionView = {
   defaultBranchId: string
   /** `loading` until the first centre-history load finishes; `closed` once the session is gone. */
   status: "loading" | "ready" | "closed" | "failed"
+  /** A retry of the failed centre is in flight. */
+  retryingCentre?: true
   error: string
   /** The centre's transcript: the default branch's. */
   rows: readonly TimelineRow[]
@@ -58,6 +64,7 @@ export type SessionView = {
   questions: PendingQuestion[]
   /** The method names this Session serves (`session.methods`); empty when the daemon offers no table. */
   methods: readonly string[]
+  delegationRevision: number
   /** The default branch's policy: read after history loads, then kept current by `permission/changed`. */
   permission: PermissionPolicy | undefined
   /** The version `permission` was published at: the line's last `permission/changed`, so a read that left earlier is stale. */
@@ -108,10 +115,13 @@ type BranchStream = {
 
 type Channel = {
   view: SessionView
+  defaultBranchThrough: number
+  moving: { branchId: string; task: Promise<void> } | undefined
   main: BranchStream
   branches: Map<string, BranchStream>
   lines: Lines
   states: Map<string, { running: boolean; stopping: boolean }>
+  thinkingWires: Map<string, ThinkingDeltaDecoder>
   /** The newest move the server accepted; a completion older than it is stale. */
   moves: number
   /** Advances on every status write: a read accepts its result only while this is unchanged. */
@@ -124,7 +134,7 @@ type Channel = {
   syncing: boolean
   queued: Notification[]
   historyQueue: string[]
-  historyRunning: boolean
+  historyTask: Promise<void> | undefined
   /** The goal refresh running now; a caller that arrives meanwhile waits for its result. */
   goalTask: Promise<boolean> | undefined
   /** The lines a pending or running refresh still has to read, with the centre projection each read belongs to (none for a side line), oldest first. */
@@ -162,6 +172,7 @@ function setStatus(channel: Channel, status: SessionView["status"]): void {
 export const useChatStore = defineStore("chat", () => {
   const views = shallowReactive<Record<string, SessionView>>({})
   const channels = new Map<string, Channel>()
+  let activeSession = ""
   let refreshTimer: ReturnType<typeof setTimeout> | undefined
 
   function client() {
@@ -185,6 +196,7 @@ export const useChatStore = defineStore("chat", () => {
       approvals: [],
       questions: [],
       methods: [],
+      delegationRevision: 0,
       permission: undefined,
       permissionVersion: undefined,
       toolMode: undefined,
@@ -198,10 +210,13 @@ export const useChatStore = defineStore("chat", () => {
     })
     const channel: Channel = {
       view,
+      defaultBranchThrough: 0,
+      moving: undefined,
       main: stream(),
       branches: new Map(),
       lines: new Lines(),
       states: new Map(),
+      thinkingWires: new Map(),
       moves: 0,
       statusSeq: 0,
       directoryRead: false,
@@ -209,19 +224,36 @@ export const useChatStore = defineStore("chat", () => {
       syncing: false,
       queued: [],
       historyQueue: [],
-      historyRunning: false,
+      historyTask: undefined,
       goalTask: undefined, goalLines: [],
       publishTimer: undefined,
     }
-    channel.main.opened = true
     channels.set(sessionId, channel)
     views[sessionId] = view
     void sync(channel)
   }
 
-  /** Reattach and replace opened transcripts with bounded windows. */
+  /**
+   * Reattach and replace opened transcripts with bounded windows. The Session in
+   * view reads first, and the rest three at a time: one connection serves them
+   * all, and a tab that has opened many Sessions must not meet its limit.
+   */
   async function resync(): Promise<void> {
-    await Promise.all([...channels.values()].filter(channel => channel.view.status !== "closed").map(sync))
+    const open = [...channels.values()].filter(channel => channel.view.status !== "closed")
+    const viewing = open.findIndex(channel => channel.view.sessionId === activeSession)
+    if (viewing > 0) open.unshift(...open.splice(viewing, 1))
+    const first = open[0]
+    const rest = open.slice(1)
+    const worker = async () => {
+      for (let next = rest.shift(); next !== undefined; next = rest.shift()) await sync(next)
+    }
+    await Promise.all([...(first === undefined ? [] : [sync(first)]),
+      ...Array.from({ length: Math.min(3, rest.length) }, worker)])
+  }
+
+  /** Names the Session the page shows, which a reconnect reads first. */
+  function markActive(sessionId: string): void {
+    activeSession = sessionId
   }
 
   async function sync(channel: Channel): Promise<void> {
@@ -236,7 +268,9 @@ export const useChatStore = defineStore("chat", () => {
     const move = channel.moves
     channel.syncing = true
     setStatus(channel, "loading")
+    if (channel.historyTask !== undefined) await channel.historyTask
     channel.states.clear()
+    channel.thinkingWires.clear()
     view.approvals = []
     channel.directoryRead = false
     channel.main.syncing = true
@@ -267,9 +301,13 @@ export const useChatStore = defineStore("chat", () => {
       // discovers a move hands the stream over once, as a local move does. An
       // answer read before a move was accepted describes the centre that move
       // replaced, so that move's own handover stands.
-      if (channel.moves === move && directory.defaultBranchId !== view.defaultBranchId) centre(channel, directory.defaultBranchId)
+      if (channel.moves === move) {
+        const root = directory.branches.find(({ branchId }) => branchId === ROOT_BRANCH_ID)
+        if (root !== undefined) channel.defaultBranchThrough = Math.max(channel.defaultBranchThrough, root.head)
+        if (directory.defaultBranchId !== view.defaultBranchId) centre(channel, directory.defaultBranchId)
+      }
       for (const entry of directory.branches) {
-        if (entry.branchId === ROOT_BRANCH_ID || entry.branchId === view.defaultBranchId) continue
+        if (entry.branchId === view.defaultBranchId) continue
         const branch = ensureBranch(channel, entry.branchId)
         if (!branch.opened) {
           const asks = await pendingQuestions(channel, entry.branchId, entry.head)
@@ -319,8 +357,6 @@ export const useChatStore = defineStore("chat", () => {
           view.error = ""
         }
       }
-      publish(channel)
-      if (view.status !== "closed") void pumpHistory(channel)
     } catch (error) {
       if (error instanceof RpcError && error.appError === "session_closed") setStatus(channel, "closed")
       else if (channel.moves === move && !closed(view) && !(error instanceof ConnectionLost)) {
@@ -332,6 +368,7 @@ export const useChatStore = defineStore("chat", () => {
       channel.main.syncing = !channel.main.done || channel.main.error !== ""
       drainQueued(channel)
       publish(channel)
+      if (view.status === "ready") pumpHistory(channel)
     }
   }
 
@@ -385,13 +422,11 @@ export const useChatStore = defineStore("chat", () => {
       const stream = channel.main
       const projection = stream.projection
       void consumeLive(channel, centre).catch(error => {
-        if (channel.main !== stream || stream.projection !== projection || !stream.done || closed(view)) return
-        stream.error = error instanceof Error ? error.message : String(error)
-        stream.syncing = true
-        changed(channel)
+        if (channel.main !== stream || stream.projection !== projection || !stream.done) return
+        failLive(channel, centre, stream, error)
       })
       publish(channel)
-      void pumpHistory(channel)
+      pumpHistory(channel)
     } catch (error) {
       if (error instanceof RpcError && error.appError === "session_closed") setStatus(channel, "closed")
       else if (!(error instanceof ConnectionLost)) {
@@ -405,7 +440,11 @@ export const useChatStore = defineStore("chat", () => {
   function retryCentre(sessionId: string): void {
     const channel = channels.get(sessionId)
     if (channel === undefined || channel.view.status !== "failed" || channel.retrying !== undefined) return
-    channel.retrying = readCentre(channel).catch(() => undefined).finally(() => { channel.retrying = undefined })
+    channel.view.retryingCentre = true
+    channel.retrying = readCentre(channel).catch(() => undefined).finally(() => {
+      channel.retrying = undefined
+      delete channel.view.retryingCentre
+    })
   }
 
   function receive(notification: Notification): void {
@@ -417,6 +456,17 @@ export const useChatStore = defineStore("chat", () => {
       : notification.method === "approval.request" ? notification.request.sessionId : notification.sessionId
     const channel = channels.get(sessionId)
     if (channel === undefined) return
+    if (notification.method === "session.model.progress") {
+      const branchId = notification.progress.branchId
+      let decoder = channel.thinkingWires.get(branchId)
+      if (decoder === undefined) {
+        decoder = new ThinkingDeltaDecoder()
+        channel.thinkingWires.set(branchId, decoder)
+      }
+      const progress = decoder.resolve(notification.progress)
+      if (decoder.empty) channel.thinkingWires.delete(branchId)
+      notification = { method: "session.model.progress", progress }
+    }
     if (channel.syncing) {
       channel.queued.push(notification)
       return
@@ -436,6 +486,16 @@ export const useChatStore = defineStore("chat", () => {
       case "session.event":
       case "session.display": {
         const branchId = notification.branchId
+        const { content, sequence } = notification.event
+        if (content.kind === "delegation-changed") {
+          view.delegationRevision++
+          if (content.delivered) refreshDirectorySoon()
+        }
+        if (branchId === ROOT_BRANCH_ID && content.kind === "branch-default" && sequence > channel.defaultBranchThrough) {
+          channel.defaultBranchThrough = sequence
+          refreshDirectorySoon()
+          if (!closed(view)) void followDefault(channel, content.branchId)
+        }
         const stream = ensureBranch(channel, branchId)
         if (stream.syncing) {
           channel.lines.apply(branchId, notification.event)
@@ -447,11 +507,7 @@ export const useChatStore = defineStore("chat", () => {
           // A failed centre is replaced by the retry's window: its events wait
           // there instead of being applied to a transcript that read replaces.
           // A side line's tab is not part of that read, so it keeps applying.
-          if (!(branchId === view.defaultBranchId && view.status === "failed")) void consumeLive(channel, branchId).catch(error => {
-            stream.error = error instanceof Error ? error.message : String(error)
-            stream.syncing = true
-            changed(channel)
-          })
+          if (!(branchId === view.defaultBranchId && view.status === "failed")) void consumeLive(channel, branchId).catch(error => failLive(channel, branchId, stream, error))
         }
         break
       }
@@ -503,6 +559,11 @@ export const useChatStore = defineStore("chat", () => {
         break
       }
       case "session.closed":
+        clearTimeout(channel.publishTimer)
+        channel.publishTimer = undefined
+        channel.states.clear()
+        channel.queued = []
+        dropUploadedPastes(notification.sessionId)
         setStatus(channel, "closed")
         view.running = false
         view.stopping = false
@@ -534,7 +595,7 @@ export const useChatStore = defineStore("chat", () => {
     changed(channel)
   }
 
-  async function hydrateTools(channel: Channel, branchId: string, projection: Projection, event: SessionEvent): Promise<void> {
+  async function hydrateTools(channel: Channel, branchId: string, projection: Projection, event: SessionEvent, stream?: BranchStream): Promise<void> {
     if (event.parentCallId !== undefined) return
     const content = event.content
     if (content.kind !== "tool-completed" && content.kind !== "tool-result") return
@@ -542,7 +603,8 @@ export const useChatStore = defineStore("chat", () => {
     for (const result of results) {
       if (projection.rows.some(row => row.kind === "tool" && row.callId === result.callId)) continue
       const call = await client().call("session.tool.get", { sessionId: channel.view.sessionId, branchId, requestId: content.requestId, callId: result.callId, through: event.sequence }, readTool)
-      if (call !== undefined) projection.rows.push({ kind: "tool", key: `tool-${call.callId}`, callId: call.callId, name: call.name, input: call.input, pending: false, result: result.result })
+      if (stream !== undefined && (stream.syncing || stream.projection !== projection)) return
+      if (call !== undefined) projection.rows.push({ kind: "tool", key: `tool-${call.callId}`, callId: call.callId, name: call.name, input: call.input, pending: false, result: result.result, ...(call.mcp === undefined ? {} : { mcp: call.mcp }) })
     }
   }
 
@@ -551,6 +613,26 @@ export const useChatStore = defineStore("chat", () => {
     const last = stream.queued[stream.queued.length - 1]
     if (last?.kind === "progress" && last.progress.requestId === progress.requestId) last.progress = progress
     else stream.queued.push({ kind: "progress", progress })
+  }
+
+  /**
+   * A stream that failed stops the line it reads. The centre says so and offers
+   * `retryCentre`; a side line says so on its own tab. A closed Session or a
+   * lost connection is not a failed read: both replace the stream themselves.
+   */
+  function failLive(channel: Channel, branchId: string, branch: BranchStream, error: unknown): void {
+    if (error instanceof ConnectionLost || (error instanceof RpcError && error.appError === "session_closed")) return
+    const view = channel.view
+    const centred = branchId === view.defaultBranchId
+    if ((centred ? channel.main : channel.branches.get(branchId)) !== branch) return
+    const message = error instanceof Error ? error.message : String(error)
+    branch.error = message
+    branch.syncing = true
+    if (centred && !closed(view)) {
+      setStatus(channel, "failed")
+      view.error = message
+    }
+    changed(channel)
   }
 
   function consumeLive(channel: Channel, branchId: string): Promise<void> {
@@ -567,7 +649,7 @@ export const useChatStore = defineStore("chat", () => {
           continue
         }
         const event = item.event
-        if (event.sequence > projection.cursor) await hydrateTools(channel, branchId, projection, event)
+        if (event.sequence > projection.cursor) await hydrateTools(channel, branchId, projection, event, branch)
         if (branch.projection !== projection || branch.syncing) return
         branch.queued.shift()
         applyEvent(channel, branchId, event)
@@ -591,6 +673,8 @@ export const useChatStore = defineStore("chat", () => {
    * before the call, so the centre and its transcript change in one step.
    */
   function centre(channel: Channel, branchId: string, branch: BranchStream = stream()): void {
+    const outgoingId = channel.view.defaultBranchId
+    const outgoing = channel.main
     // The policy shown belonged to the line that is no longer the centre; the
     // new line's own read publishes its own (design §14).
     channel.view.permission = undefined
@@ -606,11 +690,17 @@ export const useChatStore = defineStore("chat", () => {
     useUiStore().followDefault(channel.view.sessionId, branchId)
     channel.branches.delete(branchId)
     branch.opened = true
-    // The outgoing centre's consumer, if it is suspended on that stream's queue,
-    // ends with the handover: its events belong to the line that left the role.
-    if (channel.main !== branch) channel.main.syncing = true
     channel.main = branch
+    if (outgoingId !== branchId && outgoing.opened) {
+      const suspended = outgoing.liveTask !== undefined
+      if (suspended) outgoing.syncing = true
+      channel.branches.set(outgoingId, suspended
+        ? { ...outgoing, liveTask: undefined, done: false, queued: [] }
+        : outgoing)
+      if ((suspended || channel.syncing) && !channel.historyQueue.includes(outgoingId)) channel.historyQueue.push(outgoingId)
+    }
     publish(channel)
+    pumpHistory(channel)
   }
 
   function ensureBranch(channel: Channel, branchId: string): BranchStream {
@@ -639,19 +729,23 @@ export const useChatStore = defineStore("chat", () => {
   async function restoreControls(channel: Channel, branchId: string, projection: Projection, through: number): Promise<void> {
     const asks = await pendingQuestions(channel, branchId, through)
     const inputs: QueuedInput[] = []
+    const applied: string[] = []
+    const includeBlockPresence = useConnectionStore().supports("session.input.pending.blockPresence")
     let after: unknown
     do {
-      const page = await client().call("session.input.pending", { sessionId: channel.view.sessionId, branchId, through, ...(after == null ? {} : { after }) }, readPendingInputs)
+      const page = await client().call("session.input.pending", { sessionId: channel.view.sessionId, branchId, through, ...(includeBlockPresence ? { includeBlockPresence } : {}), ...(after == null ? {} : { after }) }, readPendingInputs)
       if (page.branchId !== branchId || page.through !== through) throw new ProtocolError("Input snapshot changed")
       inputs.push(...page.inputs)
+      applied.push(...page.applied)
       after = page.next
     } while (after != null)
-    projection.restoreControls(inputs, asks, through)
+    projection.restoreControls(inputs, asks, through, applied)
     const turn = await client().call("session.turn.get", { sessionId: channel.view.sessionId, branchId, through }, readTurn)
     if (turn.branchId !== branchId || turn.through !== through) throw new ProtocolError("Turn snapshot changed")
     if (turn.output !== undefined) projection.activeOutput(turn.output)
     if (turn.turn?.ended) projection.lastTurnEnd = Math.max(projection.lastTurnEnd ?? 0, turn.turn.sequence)
     if (!channel.states.has(branchId)) channel.states.set(branchId, { running: turn.turn !== undefined && !turn.turn.ended, stopping: false })
+    channel.lines.setRunning(branchId, channel.states.get(branchId)!.running)
   }
 
   /**
@@ -676,7 +770,7 @@ export const useChatStore = defineStore("chat", () => {
         while (channel.goalLines.length > 0) {
           const entry = channel.goalLines.shift()!
           try {
-            const goal = await client().call("session.goal.get", { sessionId: channel.view.sessionId, branchId: entry.line }, readGoal)
+            const goal = await readLineGoal(channel.view.sessionId, entry.line)
             if (channel.view.defaultBranchId !== entry.line || (entry.projection !== undefined && channel.main.projection !== entry.projection)) continue
             channel.main.projection.goal = goal
             changed(channel)
@@ -704,10 +798,17 @@ export const useChatStore = defineStore("chat", () => {
   async function window(channel: Channel, branchId: string, before?: number, through?: number) {
     const connection = useConnectionStore()
     const display = connection.supports("session.history.display") && connection.supports("session.history.detail")
-    const window = new HistoryWindow(before, through, display && connection.supports("session.history.display.tail"), display && connection.supports("session.history.display.transcript"))
+    const tail = display && connection.supports("session.history.display.tail")
+    const transcript = display && connection.supports("session.history.display.transcript")
+    const entries = tail && transcript && connection.supports("session.history.display.entries")
+    const window = new HistoryWindow(before, through, tail, transcript, entries)
     for (;;) {
       const page = await client().call(display ? "session.history.display" : "session.history", window.params(channel.view.sessionId, branchId), display ? readDisplayHistory : readHistory, HISTORY_TIMEOUT_MS)
-      if (window.push(page)) break
+        .catch((error: unknown) => {
+          if (error instanceof ConnectionLost || error instanceof ProtocolError
+            || (error instanceof RpcError && error.appError === "session_closed") || !window.abandonProbe()) throw error
+        })
+      if (page === undefined || window.push(page)) break
     }
     const events = window.take()
     const projection = new Projection()
@@ -802,6 +903,7 @@ export const useChatStore = defineStore("chat", () => {
 
   async function loadHistory(channel: Channel, branchId: string): Promise<"ok" | "lost" | "failed"> {
     const branch = ensureBranch(channel, branchId)
+    branch.opened = true
     branch.syncing = true
     branch.error = ""
     branch.done = false
@@ -819,6 +921,8 @@ export const useChatStore = defineStore("chat", () => {
         branch.projection = loaded.projection
         branch.before = loaded.window.before
         branch.through = through
+        branch.loadingEarlier = false
+        branch.historyError = undefined
         const facts: WindowFacts = { turnEnded: loaded.projection.lastTurnEnd !== undefined, active: loaded.projection.activeRequestId(), seen: seenRequests(loaded.events) }
         const started = startedRequests(branch, channel, branchId, through)
         if (branch.progress !== undefined && staleProgress(branch.progress, facts, started)) branch.progress = undefined
@@ -852,11 +956,12 @@ export const useChatStore = defineStore("chat", () => {
     }
   }
 
-  async function loadEarlier(sessionId: string, branchId: string): Promise<void> {
+  /** True when the history boundary advanced (even if the page had no visible rows). */
+  async function loadEarlier(sessionId: string, branchId: string): Promise<boolean> {
     const channel = channels.get(sessionId)
-    if (channel === undefined) return
+    if (channel === undefined) return false
     const branch = ensureBranch(channel, branchId)
-    if (branch.before === undefined || branch.loadingEarlier || branch.syncing) return
+    if (branch.before === undefined || branch.loadingEarlier || branch.syncing) return false
     branch.loadingEarlier = true
     branch.historyError = undefined
     const before = branch.before
@@ -864,16 +969,18 @@ export const useChatStore = defineStore("chat", () => {
     publish(channel)
     try {
       const loaded = await window(channel, branchId, before, branch.through)
-      if (branch.projection !== projection) return
+      if (branch.projection !== projection) return false
       projection.prepend(loaded.projection, `before-${before}`)
       branch.before = loaded.window.before
+      return branch.before !== before
     } catch (error) {
-      branch.historyError = {
+      if (branch.projection === projection) branch.historyError = {
         message: error instanceof Error ? error.message : String(error), at: Date.now(),
         code: error instanceof RpcError ? error.appError : undefined,
       }
+      return false
     } finally {
-      branch.loadingEarlier = false
+      if (branch.projection === projection) branch.loadingEarlier = false
       publish(channel)
     }
   }
@@ -884,32 +991,34 @@ export const useChatStore = defineStore("chat", () => {
       && (error.appError === "branch_missing" || error.appError === "unknown_branch" || error.message.startsWith("unknown branch"))
   }
 
-  async function pumpHistory(channel: Channel): Promise<void> {
-    if (channel.historyRunning || channel.syncing) return
-    channel.historyRunning = true
-    try {
-      while (channel.historyQueue.length > 0) {
+  function pumpHistory(channel: Channel): void {
+    if (channel.historyTask !== undefined || channel.syncing || channel.historyQueue.length === 0) return
+    channel.historyTask = (async () => {
+      while (!channel.syncing && channel.historyQueue.length > 0) {
         const branchId = channel.historyQueue.shift()!
-        if (!channel.branches.has(branchId)) continue
-        await loadHistory(channel, branchId)
+        const branch = channel.branches.get(branchId)
+        if (branch === undefined) continue
+        if (await loadHistory(channel, branchId) === "ok") {
+          await adoptModel(channel, branchId, branch).catch(() => undefined)
+        }
       }
-    } finally {
-      channel.historyRunning = false
+    })().finally(() => {
+      channel.historyTask = undefined
       publish(channel)
-    }
+    })
   }
 
   function retryLine(sessionId: string, branchId: string): void {
     const channel = channels.get(sessionId)
     if (channel === undefined) return
     const branch = channel.branches.get(branchId)
-    if (branch === undefined) return
+    if (branch === undefined || branch.error === "") return
     branch.error = ""
     branch.done = false
     branch.syncing = true
     if (!channel.historyQueue.includes(branchId)) channel.historyQueue.push(branchId)
     publish(channel)
-    void pumpHistory(channel)
+    pumpHistory(channel)
   }
 
   function stateOf(channel: Channel, branchId: string): { running: boolean; stopping: boolean } {
@@ -952,11 +1061,13 @@ export const useChatStore = defineStore("chat", () => {
       const state = stateOf(channel, id)
       branches[id] = {
         rows: branch.projection.rows.slice(),
+        model: branch.projection.model,
         queued: branch.projection.queued(),
         running: state.running,
         stopping: state.stopping,
         status: branch.error !== "" ? "failed" : branch.done ? "ready" : "loading",
         error: branch.error,
+        retry: branch.progress?.retry,
         lastTurnEnd: branch.projection.lastTurnEnd,
         earlier: branch.before !== undefined, loadingEarlier: branch.loadingEarlier, historyError: branch.historyError,
       }
@@ -976,20 +1087,54 @@ export const useChatStore = defineStore("chat", () => {
 
   function ensureLine(sessionId: string, branchId: string): void {
     const channel = channels.get(sessionId)
-    if (channel === undefined) return
+    if (channel === undefined || branchId === channel.view.defaultBranchId) return
     if (branchId !== ROOT_BRANCH_ID && !channel.lines.has(branchId)) return
     const branch = ensureBranch(channel, branchId)
     if (!branch.opened) {
       branch.opened = true
       branch.syncing = true
       if (!channel.historyQueue.includes(branchId)) channel.historyQueue.push(branchId)
-      void pumpHistory(channel)
+      pumpHistory(channel)
     }
     publish(channel)
   }
 
   const uploadedImages = new WeakMap<File, Map<string, ReturnType<typeof readUploadedImage>>>()
+  const uploadedFiles = new WeakMap<File, { sessionId: string; file: ReturnType<typeof readUploadedFile> }>()
+  const uploadedPastes = new Map<string, { submissionId: string; files: Map<number, ReturnType<typeof readUploadedFile>> }>()
 
+  function dropUploadedPastes(sessionId: string): void {
+    const prefix = `${sessionId}\0`
+    for (const key of uploadedPastes.keys()) {
+      if (key.startsWith(prefix)) uploadedPastes.delete(key)
+    }
+  }
+
+  function forget(sessionId: string): void {
+    const channel = channels.get(sessionId)
+    if (channel !== undefined) {
+      clearTimeout(channel.publishTimer)
+      channel.publishTimer = undefined
+      channels.delete(sessionId)
+    }
+    delete views[sessionId]
+    dropUploadedPastes(sessionId)
+  }
+
+
+/** The server's own reason for a refused upload, when the reply carries one. */
+function uploadReason(body: string): string {
+  try {
+    const value: unknown = JSON.parse(body)
+    if (typeof value !== "object" || value === null) return ""
+    const record = value as Record<string, unknown>
+    const error = typeof record.error === "object" && record.error !== null ? record.error as Record<string, unknown> : undefined
+    const message = typeof error?.message === "string" ? error.message : typeof record.error === "string" ? record.error : typeof record.message === "string" ? record.message : ""
+    return message.trim() === "" ? "" : `: ${message.trim()}`
+  } catch {
+    return ""
+  }
+}
   async function upload(sessionId: string, file: Blob, name: string, image: boolean, progress?: (percent: number) => void): Promise<unknown> {
     const form = new FormData()
     form.append("file", file, name)
@@ -1005,7 +1150,7 @@ export const useChatStore = defineStore("chat", () => {
       request.onabort = () => reject(new Error("Attachment upload cancelled"))
       request.onload = () => {
         if (request.status < 200 || request.status >= 300) {
-          reject(new Error(`Attachment upload failed (${request.status})`))
+          reject(new Error(`Attachment upload failed (${request.status})${uploadReason(request.responseText)}`))
           return
         }
         try { resolve(JSON.parse(request.responseText)) }
@@ -1015,15 +1160,31 @@ export const useChatStore = defineStore("chat", () => {
     })
   }
 
-  async function submit(sessionId: string, branchId: string, text: string, attachments: DraftAttachments = { images: [], pastes: [] }, mode: SubmitMode = "queue"): Promise<void> {
+  async function submit(sessionId: string, branchId: string, text: string, attachments: DraftAttachments = { images: [], pastes: [] }, mode: SubmitMode = "queue", submissionId: string = randomId()): Promise<string> {
     let body = text
-    const total = attachments.pastes.length + attachments.images.length
+    const total = attachments.pastes.length + attachments.images.length + (attachments.files?.length ?? 0)
     let completed = 0
     const progress = (percent: number) => attachments.onProgress?.(Math.floor((completed * 100 + percent) / total))
     const supportsSources = views[sessionId]?.methods.includes("session.sources") === true
+    const pasteScope = `${sessionId}\0${branchId}`
+    let pasteRetry: { submissionId: string; files: Map<number, ReturnType<typeof readUploadedFile>> } | undefined
+    if (attachments.pastes.length === 0) {
+      uploadedPastes.delete(pasteScope)
+    } else {
+      pasteRetry = uploadedPastes.get(pasteScope)
+      if (pasteRetry?.submissionId !== submissionId) {
+        pasteRetry = { submissionId, files: new Map() }
+        uploadedPastes.set(pasteScope, pasteRetry)
+      }
+    }
     const pastes: AttachmentBlock[] = []
-    for (const paste of attachments.pastes) {
-      const file = readUploadedFile(await upload(sessionId, new Blob([paste], { type: "text/plain" }), "paste.txt", false, progress))
+    for (const [index, paste] of attachments.pastes.entries()) {
+      let file = pasteRetry?.files.get(index)
+      if (file === undefined) {
+        file = readUploadedFile(await upload(sessionId, new Blob([paste], { type: "text/plain" }), "paste.txt", false, progress))
+        pasteRetry?.files.set(index, file)
+      }
+      progress(100)
       completed++
       const label = `[Pasted text: ${file.path} (${paste.split("\n").length} lines)]`
       if (supportsSources) {
@@ -1032,18 +1193,33 @@ export const useChatStore = defineStore("chat", () => {
         body = body === "" ? label : `${body}\n${label}`
       }
     }
-    // Recalled files keep their positions between the draft's text runs.
+    // Each recalled file keeps the draft offset it stood at; the text around
+    // them is sent as the runs those offsets split it into.
     const content: OperatorBlock[] = []
     let cursor = 0
+    function appendText(end: number) {
+      if (end <= cursor) return
+      content.push({ type: "text", text: body.slice(cursor, end) })
+      cursor = end
+    }
     for (const block of [...(attachments.restored ?? [])].sort((left, right) => left.at - right.at)) {
       const offset = Math.max(cursor, Math.min(block.at, text.length))
-      if (offset > cursor) content.push({ type: "text", text: body.slice(cursor, offset) })
+      appendText(offset)
       if ("image" in block) content.push(block.image)
       else content.push(supportsSources ? block.attachment : { type: "text", text: block.attachment.text })
-      cursor = offset
     }
-    if (cursor < body.length) content.push({ type: "text", text: body.slice(cursor) })
+    appendText(body.length)
     content.push(...pastes)
+    for (const source of attachments.files ?? []) {
+      const cached = uploadedFiles.get(source)
+      const file = cached?.sessionId === sessionId ? cached.file
+        : readUploadedFile(await upload(sessionId, source, source.name, false, progress))
+      uploadedFiles.set(source, { sessionId, file })
+      progress(100)
+      completed++
+      content.push({ type: "attachment", text: `[Attached file: ${file.path}]`, fileId: file.fileId,
+        bytes: file.bytes, name: source.name, mediaType: source.type || undefined })
+    }
     for (const file of attachments.images) {
       let source = uploadedImages.get(file)?.get(sessionId)
       if (source === undefined) {
@@ -1060,10 +1236,12 @@ export const useChatStore = defineStore("chat", () => {
       completed++
       content.push({ type: "image", source })
     }
-    const params: Record<string, unknown> = { sessionId, branchId, submissionId: crypto.randomUUID(), mode }
+    const params: Record<string, unknown> = { sessionId, branchId, submissionId, mode }
     if (content.every((block) => block.type === "text")) params.text = content.map((block) => block.text).join("\n")
-    else params.user = { content }
-    await client().call("session.submit", params, readAck)
+    else params.user = { content } satisfies UserInput
+    const { event } = await client().call("session.submit", params, readSubmit)
+    if (uploadedPastes.get(pasteScope)?.submissionId === submissionId) uploadedPastes.delete(pasteScope)
+    return event.id
   }
 
   async function stop(sessionId: string, branchId: string): Promise<void> {
@@ -1106,7 +1284,15 @@ export const useChatStore = defineStore("chat", () => {
     const rule = alwaysRule(command)
     const rules = await client().call("permission.rules", {}, readRules)
     if (!rules.commandRules.some((existing) => sameRule(existing, rule))) {
+      // The rules are the user's own, saved globally: a rule written elsewhere
+      // since this read means the allow was not written, and the approval stands.
       await client().call("permission.set_rules", { expectedRevision: rules.revision, commandRules: [...rules.commandRules, rule] }, readRevision)
+        .catch((cause: unknown) => {
+          if (cause instanceof RpcError && cause.appError === "permission_rules_conflict") {
+            throw new Error("Command rules changed elsewhere. The rule was not saved; retry or allow once.")
+          }
+          throw cause
+        })
     }
     await respond(sessionId, approval, "allow")
   }
@@ -1146,6 +1332,10 @@ export const useChatStore = defineStore("chat", () => {
     return client().call("session.context.compact", { sessionId, branchId }, readCompactResult)
   }
 
+  function readLineGoal(sessionId: string, branchId: string): Promise<Goal | undefined> {
+    return client().call("session.goal.get", { sessionId, branchId }, readGoal)
+  }
+
   /** Writes `branchId`'s goal through `session.goal.<call>`; the goal changes when its events arrive. */
   async function writeGoal(sessionId: string, call: GoalCall, objective: string | undefined, branchId = defaultBranch(sessionId)): Promise<void> {
     await client().call(`session.goal.${call}`, { sessionId, branchId, ...(objective === undefined ? {} : { objective }) }, readAck)
@@ -1171,7 +1361,7 @@ export const useChatStore = defineStore("chat", () => {
     return [...await client().call("session.loop.list", { sessionId, branchId }, readLoopsReply)]
   }
 
-  /** Stops one loop of the default branch. */
+  /** Stops a loop by its scheduler id. */
   async function stopLoop(sessionId: string, loopId: string): Promise<void> {
     await client().call("session.loop.stop", { sessionId, loopId }, readAck)
   }
@@ -1189,10 +1379,25 @@ export const useChatStore = defineStore("chat", () => {
    * pick writes one.
    */
   async function setDefaultBranch(sessionId: string, branchId: string): Promise<void> {
-    const channel = channels.get(sessionId)
-    if (channel === undefined) return
-    const view = channel.view
     const moved = await client().call("session.branch_set_default", { sessionId, branchId }, readDefaultBranch)
+    // The Session is not opened in this tab yet, so there is no page to move;
+    // the move stands on the server either way.
+    const channel = channels.get(sessionId)
+    if (channel !== undefined) await followDefault(channel, moved)
+  }
+
+  function followDefault(channel: Channel, branchId: string): Promise<void> {
+    if (branchId !== channel.view.defaultBranchId && channel.moving?.branchId === branchId) return channel.moving.task
+    const task = moveCentre(channel, branchId).finally(() => {
+      if (channel.moving?.task === task) channel.moving = undefined
+    })
+    channel.moving = { branchId, task }
+    return task
+  }
+
+  async function moveCentre(channel: Channel, moved: string): Promise<void> {
+    const view = channel.view
+    const sessionId = view.sessionId
     // A move the server accepted takes the next generation; one it refused takes
     // none, so an earlier accepted move still finishes rather than being
     // discarded as stale (design §14). Repeating the line already shown is
@@ -1253,6 +1458,7 @@ export const useChatStore = defineStore("chat", () => {
       view.error = ""
     }
     publish(channel)
+    if (view.status === "ready") pumpHistory(channel)
   }
 
   /**
@@ -1276,11 +1482,10 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   /** The Skills the composer offers by `/skill:<name>`: enabled, unshadowed and user-invocable, from `session.skills`. */
-  async function sessionSkills(sessionId: string) {
-    return client().call("session.skills", { sessionId, branchId: defaultBranch(sessionId) }, readSessionSkills)
+  async function sessionSkills(sessionId: string, branchId = defaultBranch(sessionId)) {
+    return client().call("session.skills", { sessionId, branchId }, readSessionSkills)
   }
 
-  /** Writes the default branch's reasoning effort through `session.model.update`'s preferences; returns the server's outcome. */
   /** Withdraws a queued message of `branchId` and optionally steers its replacement into the running turn. */
   async function withdrawInput(sessionId: string, branchId: string, inputId: string, replacement?: WithdrawSteer): Promise<WithdrawResult> {
     return client().call("session.input.withdraw", { sessionId, branchId, inputId, ...replacement }, readWithdrawResult)
@@ -1360,10 +1565,9 @@ export const useChatStore = defineStore("chat", () => {
     return client().call("session.model.update", { sessionId, branchId, modelPreferences: { reasoningEffort: effort } }, readConfigurationOutcome)
   }
 
-  async function setModel(sessionId: string, model: ModelId): Promise<void> {
+  async function setModel(sessionId: string, model: ModelId, branchId = defaultBranch(sessionId)): Promise<void> {
     const channel = channels.get(sessionId)
     if (channel === undefined) return
-    const branchId = defaultBranch(sessionId)
     const branch = ensureBranch(channel, branchId)
     const before = branch.projection.model
     const result = await client().call("session.model.update", {
@@ -1380,5 +1584,5 @@ export const useChatStore = defineStore("chat", () => {
     publish(channel)
   }
 
-  return { views, open, resync, receive, ensureLine, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, answerQuestion, compact, usage, fork, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel }
+  return { views, open, forget, resync, markActive, receive, ensureLine, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, answerQuestion, compact, usage, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel }
 })

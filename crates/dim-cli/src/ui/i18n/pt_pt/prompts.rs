@@ -13,7 +13,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Model changed; reopen /effort to choose its reasoning effort." => {
             "O modelo mudou; reabra /effort para escolher o esforço de raciocínio."
         }
-        // prompts.rs: exit confirmation
         "The agent is still running." => "Agente ainda em execução.",
         "AskUser is waiting for an answer." => "AskUser à espera de resposta.",
         "A permission request is waiting." => "Pedido de permissão pendente.",
@@ -24,7 +23,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y exit · n stay · ←→ move · enter confirm" => {
             "y sair · n ficar · ←→ mover · enter confirmar"
         }
-        // upgrade_dialog.rs
         "Update available" => "Atualização disponível",
         "Version {latest} is available (you have {current})." => {
             "Versão {latest} disponível (tem a {current})."
@@ -46,7 +44,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Skipped {version}." => "{version} ignorada.",
         "Close" => "Fechar",
         "←→ move · Enter confirm · Esc close" => "←→ mover · Enter confirmar · Esc fechar",
-        // prompts.rs: permission request
         "Permission required" => "Permissão necessária",
         "Allow once" => "Permitir uma vez",
         "Allow always" => "Permitir sempre",
@@ -81,7 +78,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Question not ready; press Enter to send again" => {
             "Pergunta não pronta; prima Enter para reenviar"
         }
-        // prompts.rs: AskUser
         "Confirm" => "Confirmar",
         "Enter save · Esc back" => "Enter guardar · Esc voltar",
         "Enter submit · 1-9 edit · Tab/←→ back · / commands · Esc decline" => {
@@ -102,7 +98,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Reveja as respostas e prima Enter para enviar."
         }
         "Not answered" => "Sem resposta",
-        // approvals_panel.rs
         "Tool Approvals" => "Aprovações de ferramentas",
         "Approval" => "Aprovação",
         "Ask" => "Perguntar",
@@ -130,7 +125,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Full access reduces confirmation prompts and can run sensitive actions, file changes, or external commands directly. Use it only when you trust the current task." => {
             "O acesso total reduz pedidos de confirmação e pode executar diretamente ações sensíveis, alterações a ficheiros ou comandos externos. Use-o só se confiar na tarefa atual."
         }
-        // transcript/tool_group.rs: summary verbs
         "ran" => "executou",
         "running" => "a executar",
         "read" => "leu",
@@ -151,7 +145,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Editing" => "A editar",
         "Changed" => "Alterou",
         "Changing" => "A alterar",
-        // transcript/tool_group.rs: counts
         "1 file" => "1 ficheiro",
         "{count} files" => "{count} ficheiros",
         "… {count} more" => "… mais {count}",
@@ -173,7 +166,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         ", " => ", ",
         " · {count} failed" => " · {count} falharam",
         " · {count} rejected" => " · {count} rejeitado",
-        // transcript/tool_group.rs: call rows
         "Read" => "Ler",
         "List" => "Listar",
         "Grep" => "Grep",

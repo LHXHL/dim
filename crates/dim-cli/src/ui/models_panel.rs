@@ -1,62 +1,3 @@
-//! The `/models` dialog: the conversation model candidates, the subagent
-//! model policy and the Providers' model management, in three fixed
-//! sections. Only the candidate viewport scrolls; the policy and the
-//! management entry stay where they are.
-//!
-//! ```text
-//! Models
-//! Conversation model
-//! > Search models
-//! › Dim OAuth / deepseek-v4.1-flash      ‹ high ›  current
-//!   Dim OAuth / gpt-6-astra              medium
-//!   … more models as the list scrolls …
-//! Selected: Dim OAuth / deepseek-v4.1-flash  unidentified
-//! Subagent models
-//! › Agent choice                                         Enter
-//! Model management
-//! › Manage models                                 3 providers
-//!   4 with missing limits / 27 unavailable
-//! Enter select + default · ←/→ effort · Tab section · Esc clear/close
-//!
-//! Subagent models
-//!   Agent choice (default)
-//!   Inherit requesting branch
-//!   Fixed model > the model list again
-//!   Applies to new members, including named Agents.
-//!   Existing members keep their models.
-//!
-//! Manage models
-//! › Test              ready
-//!   Relay             3 with missing limits
-//!   Manual            no models
-//! Test: 3 models need a window · dimcode models test --set-missing-limits
-//! Enter manage · Esc back
-//! ```
-//!
-//! Tab/Shift+Tab moves between the three sections and Up/Down stays inside
-//! the focused one. The search filters the candidates only; the sections
-//! stay where they are. Searches and forward scrolling read bounded batches;
-//! empty batches are traversed without exposing a navigation row. Escape from a
-//! child page returns one level and restores the query, selection and list
-//! position; at the root it clears the search first, then closes.
-//!
-//! ←/→ cycles the highlighted candidate's advertised reasoning efforts and
-//! wraps. The choice stays on that row while the list keeps it: a replaced
-//! list — one read after the catalog changed included — keeps the choices
-//! whose model is still listed and still advertises that effort, and drops
-//! the others; Ctrl+X drops the highlighted row's choice with its saved
-//! preferences. Enter adopts the model and writes it as the default the next
-//! Session in the launch workspace reads; a cycled effort is saved as its
-//! `reasoningEffort` and sent with the model's other saved preferences.
-//!
-//! Enter on the policy section opens the existing Agent choice / Inherit
-//! requesting branch / Fixed model flow. Enter on the management section
-//! opens the Provider list, whose rows name each Provider and its state;
-//! choosing one opens that Provider's existing management area, and closing
-//! it returns here. Choosing a policy writes only
-//! `collaboration.set_model_policy`; the leader's model and the provider
-//! default are untouched.
-
 use std::collections::BTreeMap;
 
 use crate::model::session::{
@@ -88,9 +29,7 @@ const FIXED: &str = "fixed";
 enum View {
     Models,
     Policy,
-    /// The model list again, choosing the fixed subagent model.
     Fixed,
-    /// The Provider list management starts from.
     Manage,
 }
 
@@ -101,8 +40,6 @@ enum Section {
     Management,
 }
 
-/// The policy as last read; `revision` is `None` after a conflict or
-/// failure, when a choice rereads instead of saving.
 struct Policy {
     revision: Option<String>,
     current: Option<SubagentModelPolicy>,
@@ -110,16 +47,11 @@ struct Policy {
 
 pub struct ModelsPanel {
     view: View,
-    /// The root's list, kept while a child view is open, so returning
-    /// restores its query, selection and window.
     root: ListPanel,
     list: ListPanel,
     section: Section,
     listed: Option<Result<ModelList, String>>,
-    /// `None` while the daemon does not manage the policy: no action.
     policy: Option<Policy>,
-    /// Effort ←/→ chose for `provider::model`, kept across list replacements
-    /// while the row is listed and advertises it.
     chosen: BTreeMap<String, String>,
     pages: Vec<ModelList>,
     refill: usize,
@@ -219,9 +151,6 @@ impl ModelsPanel {
             return;
         }
         self.requesting = false;
-        // A replaced list keeps the choices its rows still offer: a cycled
-        // effort survives a later read, while a row that is gone, or no longer
-        // advertises it, drops it.
         self.chosen.retain(|id, effort| {
             models.as_ref().is_ok_and(|list| {
                 list.models.iter().any(|model| {
@@ -240,7 +169,6 @@ impl ModelsPanel {
         self.rebuild(None);
     }
 
-    /// Returns the notice the update calls for.
     pub fn set_policy(&mut self, update: ModelPolicyUpdate) -> Option<String> {
         let saved = matches!(update, ModelPolicyUpdate::Read { saved: true, .. });
         let policy = self.policy.get_or_insert(Policy {
@@ -281,7 +209,6 @@ impl ModelsPanel {
         self.policy.as_ref()?.current.as_ref()
     }
 
-    /// Opens a child view, keeping the root's list for the way back.
     fn open_child(&mut self, view: View, preselect: Option<&str>) {
         if self.view == View::Models {
             std::mem::swap(&mut self.list, &mut self.root);
@@ -296,8 +223,6 @@ impl ModelsPanel {
         self.rebuild(preselect);
     }
 
-    /// Returns to the root, with the list and position it had, focused on
-    /// `section` when that section is still there.
     fn back_to_root(&mut self, section: Section) {
         if self.view != View::Models {
             std::mem::swap(&mut self.list, &mut self.root);
@@ -309,7 +234,6 @@ impl ModelsPanel {
         self.rebuild(None);
     }
 
-    /// Fills the list of the current view, keeping its selection.
     fn rebuild(&mut self, preselect: Option<&str>) {
         let selected = self.list.selected_id();
         let mode = match self.current() {
@@ -400,13 +324,10 @@ impl ModelsPanel {
         }
     }
 
-    /// Whether the daemon manages Providers, so the management section offers
-    /// its entry.
     fn manages(&self) -> bool {
         matches!(&self.listed, Some(Ok(list)) if list.manage)
     }
 
-    /// The sections this panel draws, in order.
     fn sections(&self) -> Vec<Section> {
         let mut sections = vec![Section::Model];
         if self.policy.is_some() {
@@ -445,7 +366,6 @@ impl ModelsPanel {
         self.sync_hint();
     }
 
-    /// The candidate the current filter shows under the selection.
     fn selected_model(&self) -> Option<&ModelItem> {
         if self.view != View::Models {
             return None;
@@ -470,8 +390,6 @@ impl ModelsPanel {
             .find(|p| provider_key(&p.id) == id)
     }
 
-    /// The selected candidate in words: what it is and how its id was
-    /// identified. The row itself shows the effort and the current marker.
     fn summary(&self, model: &ModelItem) -> String {
         let mut line = format!("{} / {}", provider_name(model), model.model_id);
         let outcome = outcome_text(&model.outcome);
@@ -482,8 +400,6 @@ impl ModelsPanel {
         tf("Selected: {model}", &[("model", &line)])
     }
 
-    /// One line per condition the candidate list no longer carries: a
-    /// Provider's missing limits, and why it offers nothing selectable.
     fn diagnostics(&self) -> Vec<String> {
         let list = match &self.listed {
             Some(Ok(list)) => list,
@@ -537,8 +453,6 @@ impl ModelsPanel {
         parts
     }
 
-    /// The recovery guidance of every Provider, for a daemon that offers no
-    /// management actions.
     fn management_guidance(&self) -> Vec<String> {
         let list = match &self.listed {
             Some(Ok(list)) => list,
@@ -608,9 +522,6 @@ impl ModelsPanel {
         (lines, focused_row)
     }
 
-    /// The footer a terminal too short for the section titles keeps: the
-    /// diagnostics, then the entry of the focused section last, so the
-    /// section the user is in survives the row budget.
     fn compact_footer(&self, inner: usize, p: &Palette) -> Vec<String> {
         let mut lines = Vec::new();
         if self.manages() {
@@ -676,7 +587,6 @@ impl ModelsPanel {
         self.request(None)
     }
 
-    /// A paste goes into the filter.
     pub fn paste(&mut self, text: &str) -> Effect {
         if self.view == View::Models {
             self.section = Section::Model;
@@ -812,9 +722,6 @@ impl ModelsPanel {
     }
 
     fn clear_preferences(&mut self) -> Effect {
-        // Clearing the saved preferences drops the row's cycled effort
-        // too: the notice asks for the model to be selected again so it
-        // adopts its defaults, and that only holds if the cycle is gone.
         if self.requesting {
             return Effect::None;
         }
@@ -1011,8 +918,6 @@ fn effort_detail(model: &ModelItem, chosen: Option<&str>, focused: bool, current
     }
 }
 
-/// What identification made of one row's id, as the selected model's summary
-/// says it.
 fn outcome_text(outcome: &ModelOutcome) -> String {
     match outcome {
         ModelOutcome::Identified {
@@ -1039,8 +944,6 @@ fn outcome_text(outcome: &ModelOutcome) -> String {
     }
 }
 
-/// One Provider the management list names, from the models it offers and the
-/// diagnostics the picker no longer carries.
 struct Provider {
     id: String,
     name: String,
@@ -1050,7 +953,6 @@ struct Provider {
 }
 
 impl Provider {
-    /// Whether it offers a selectable model.
     fn state(&self) -> String {
         let mut parts = Vec::new();
         if self.models > 0 {
@@ -1066,7 +968,6 @@ impl Provider {
         parts.join(" · ")
     }
 
-    /// What to do about a Provider no candidate row can be selected from.
     fn guidance(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if let Some(limits) = &self.limits {
@@ -1167,7 +1068,6 @@ fn provider_rows(list: &ModelList) -> Vec<Item> {
         .collect()
 }
 
-/// A Provider that offers nothing selectable, in the Provider row's words.
 fn empty_state(reason: &EmptyReason) -> String {
     match reason {
         EmptyReason::NoModels { .. } => t("no models").to_owned(),
@@ -1194,8 +1094,6 @@ fn empty_state(reason: &EmptyReason) -> String {
     }
 }
 
-/// A Provider that offers nothing selectable, naming it, why and the command
-/// that shows the details.
 fn empty_text(provider: &EmptyProvider) -> String {
     let name = ("provider", provider.provider_name.as_str());
     let id = ("id", provider.provider_id.as_str());
@@ -1253,8 +1151,6 @@ fn empty_text(provider: &EmptyProvider) -> String {
     }
 }
 
-/// A Provider whose catalog holds models no source declares a window for,
-/// counting them and naming the command that declares both limits.
 fn limits_text(provider: &NeedsLimitsProvider) -> String {
     let name = ("provider", provider.provider_name.as_str());
     let id = ("id", provider.provider_id.as_str());
@@ -1270,17 +1166,12 @@ fn limits_text(provider: &NeedsLimitsProvider) -> String {
             &[name, ("count", &count), id],
         )
     };
-    // The reason and the rows that disagree appear together, so a user
-    // choosing what an id stands for reads the candidates here rather than
-    // only in the refusal text.
     if !provider.candidates.is_empty() {
         text.push_str(&format!(" · {}", provider.candidates.join(", ")));
     }
     text
 }
 
-/// A section's single action row: its label on the left, its detail at the
-/// right edge, marked while the section has the focus.
 fn action_row(label: &str, detail: &str, focused: bool, inner: usize, p: &Palette) -> String {
     let marker = if focused {
         SELECTED_MARKER
@@ -1480,9 +1371,6 @@ mod tests {
         assert!(!screen.contains("ZDR"), "{screen}");
     }
 
-    /// The selected model's summary says how its id was identified, in the
-    /// four wordings: one row, several agreeing rows, a disagreement, and
-    /// nothing. The candidate rows themselves stay short.
     #[test]
     fn the_selected_models_summary_says_how_its_id_was_identified() {
         let mut panel = ModelsPanel::new();
@@ -1534,7 +1422,6 @@ mod tests {
             empty: Vec::new(),
             limits: Vec::new(),
         }));
-        // Wide enough that the candidate a summary names is not cut off.
         let screen = |panel: &ModelsPanel| {
             panel
                 .render(
@@ -1560,7 +1447,6 @@ mod tests {
             let screen = screen(&panel);
             assert!(screen.contains("Selected:"), "{screen}");
             assert!(screen.contains(wording), "{screen}");
-            // The candidates themselves carry no identification text.
             assert!(
                 !screen
                     .lines()
@@ -1575,8 +1461,6 @@ mod tests {
         }
     }
 
-    /// A row that offers efforts and has none chosen, saved or declared says
-    /// that a choice exists, where a row that offers none says nothing.
     #[test]
     fn an_unfocused_row_that_offers_efforts_and_has_none_selected_says_so() {
         let mut panel = ModelsPanel::new();
@@ -1606,8 +1490,6 @@ mod tests {
         assert!(!plain.contains('—'), "{screen}");
     }
 
-    /// Focused, the row brackets that placeholder the way it brackets an
-    /// effort it would send.
     #[test]
     fn a_focused_row_that_offers_efforts_and_has_none_selected_brackets_it() {
         let mut panel = ModelsPanel::new();
@@ -1632,8 +1514,6 @@ mod tests {
         assert!(row.contains("‹ — ›"), "{screen}");
     }
 
-    /// What the model would use takes the placeholder's place, so a declared
-    /// default reads as the effort it is.
     #[test]
     fn a_declared_default_effort_stands_in_for_the_placeholder() {
         let mut panel = ModelsPanel::new();
@@ -1658,9 +1538,6 @@ mod tests {
         assert!(!row.contains('—'), "{screen}");
     }
 
-    /// The filter matches the row's own text, which carries the id beside the
-    /// name: two models a gateway names alike stay reachable by the part that
-    /// tells them apart.
     #[test]
     fn the_filter_matches_a_models_id() {
         let mut panel = ModelsPanel::new();
@@ -1822,8 +1699,6 @@ mod tests {
         ));
     }
 
-    /// Enter carries the row's drawn text to the confirmation, so the notice
-    /// names the model the way the row does rather than by its ids.
     #[test]
     fn enter_carries_the_rows_label() {
         let mut panel = panel();
@@ -1833,8 +1708,6 @@ mod tests {
         ));
     }
 
-    /// A re-read replaces the list while the picker is open; the effort the
-    /// user cycled on a row that is still listed survives it.
     #[test]
     fn a_replaced_list_keeps_a_choice_its_row_still_offers() {
         let mut panel = panel();
@@ -1871,7 +1744,6 @@ mod tests {
         ));
     }
 
-    /// A row whose model no longer advertises the chosen effort drops it.
     #[test]
     fn a_replaced_list_drops_a_choice_the_model_no_longer_offers() {
         let mut panel = panel();
@@ -1896,8 +1768,6 @@ mod tests {
         ));
     }
 
-    /// Ctrl+X drops the row's cycled effort, so the model adopts its defaults
-    /// when it is selected again after the re-read.
     #[test]
     fn clearing_saved_preferences_drops_the_cycled_effort() {
         let mut panel = panel();
@@ -1929,9 +1799,6 @@ mod tests {
         ));
     }
 
-    /// Candidates, policy and management are separate sections; the
-    /// candidate list keeps its own rows and the diagnostics no longer
-    /// become candidate entries.
     #[test]
     fn candidates_policy_and_management_are_separate_sections() {
         let mut panel = managed();
@@ -1951,8 +1818,6 @@ mod tests {
         assert!(!screen.contains("need a window · dimcode"), "{screen}");
     }
 
-    /// Tab and Shift+Tab move between the sections the panel draws, and the
-    /// hint follows the focus.
     #[test]
     fn tab_moves_between_sections_and_follows_the_focus() {
         let mut panel = managed();
@@ -1981,8 +1846,6 @@ mod tests {
         assert!(drawn(&panel).contains("Enter manage"), "{}", drawn(&panel));
     }
 
-    /// The search filters candidates only: with no match, the policy and
-    /// management sections stay where they were.
     #[test]
     fn a_filtered_candidate_list_keeps_the_other_sections() {
         let mut panel = managed();
@@ -2128,8 +1991,6 @@ mod tests {
         assert!(draw(&panel)[0].contains("Subagent models"));
     }
 
-    /// The management entry opens the Provider list; the Providers with no
-    /// selectable model are reachable, and their state is the row's detail.
     #[test]
     fn manage_models_lists_every_provider_with_its_state() {
         let mut panel = managed();
@@ -2158,8 +2019,6 @@ mod tests {
         ));
     }
 
-    /// A daemon without `provider.management` offers no management action,
-    /// while the read-only diagnostics and their recovery guidance stay.
     #[test]
     fn an_unmanaged_daemon_keeps_the_read_only_diagnostics() {
         let mut panel = ModelsPanel::new();
@@ -2184,8 +2043,6 @@ mod tests {
         assert!(drawn(&panel).contains("←/→ effort"), "{}", drawn(&panel));
     }
 
-    /// The fixed-model picker is candidate rows only: no management action,
-    /// no diagnostics.
     #[test]
     fn the_fixed_model_picker_holds_candidates_only() {
         let mut panel = managed();
@@ -2203,8 +2060,6 @@ mod tests {
         assert!(!screen.contains("Manage models"), "{screen}");
     }
 
-    /// Escape from a child page returns one level and restores the query,
-    /// selection and list position it had.
     #[test]
     fn returning_from_a_child_page_restores_the_candidate_list() {
         let mut panel = managed();
@@ -2223,8 +2078,6 @@ mod tests {
         assert!(after.contains("Other / plain"), "{after}");
     }
 
-    /// The policy section is absent until the daemon reports the policy, and
-    /// when a saved policy comes back the panel focuses it.
     #[test]
     fn the_policy_section_follows_the_daemon_and_a_save_focuses_it() {
         let mut panel = managed();
@@ -2243,9 +2096,6 @@ mod tests {
         assert!(screen.contains("Enter change"), "{screen}");
     }
 
-    /// At the 15 rows an 80x24 scrollback session gives the dialog, the
-    /// compact footer keeps all three sections, the selected summary and a
-    /// viewport of three candidates.
     #[test]
     fn a_short_dialog_keeps_every_section_and_the_summary() {
         let mut panel = ModelsPanel::new();
@@ -2286,8 +2136,6 @@ mod tests {
         assert!(screen.contains("Manage models"), "{screen}");
     }
 
-    /// A terminal too short for the titles keeps the focused section and the
-    /// diagnostics; Tab still changes what is shown.
     #[test]
     fn the_shortest_dialog_shows_the_focused_section() {
         let mut panel = managed();

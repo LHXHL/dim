@@ -1,8 +1,3 @@
-//! Parts of other languages are placed without inference (plugin contract
-//! P4, rutis usage §2, §3.5): a Python plugin, one row, registers a Session
-//! and a branch part, and an unmodified Cordis 4 plugin a TypeScript row
-//! registers as a branch part is mounted in each branch. Each reads its own
-//! instance's services by plain names.
 use super::branch_typescript::{launch_stored, marked};
 use super::session_typescript::{
     ControlledGate, fixture, new_session, session_copies, setup, submit,
@@ -13,8 +8,6 @@ use dim_agent_runtime::SessionLines;
 use dim_app_server::session_typescript::{PythonConfig, SessionTypeScriptConfig};
 use std::path::PathBuf;
 
-/// Waits until every copy of the rows named `name` is Active, `expected`
-/// copies in all.
 async fn active(server: &RunningServer, name: &str, expected: usize) {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -190,7 +183,6 @@ async fn node_cordis_plugin_registered_as_a_branch_part_gets_its_own_branch() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A server whose Sessions report their instance and the loader.
 async fn controlled(
     parts: SessionTypeScriptConfig,
 ) -> (
@@ -214,8 +206,6 @@ async fn controlled(
     (server, requests, controls)
 }
 
-/// A `py:` module that cannot be imported leaves its row unresolved; the
-/// Session and its native tools are unaffected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE, DIM_TEST_JS_RUNTIME and DIM_TEST_PYTHON"]
 async fn python_plugin_import_failure_is_local_to_its_row() {
@@ -252,10 +242,6 @@ async fn python_plugin_import_failure_is_local_to_its_row() {
     server.join().await.unwrap();
 }
 
-/// One provider per name per instance (rutis usage §3.1): of two parts that
-/// provide one Session name in a Session, one provides it and the other
-/// fails with rutis's duplicate-provider error; each Session has its own.
-/// One row lists the name in `instanceNames`, as a name is declared once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_a_second_provider_of_a_name_in_one_instance_fails() {
@@ -320,9 +306,6 @@ async fn node_a_second_provider_of_a_name_in_one_instance_fails() {
     server.join().await.unwrap();
 }
 
-/// A row that injects `rutis/loader` (rutis 0.19 upgrade M5) reads the rows'
-/// status and reloads a row, but cannot add or remove one: Dim configures no
-/// editable layer, so PluginManager stays the only writer of rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_a_row_injecting_loader_reloads_and_reads_but_cannot_add_or_remove_rows() {

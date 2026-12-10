@@ -1,6 +1,3 @@
-//! `dimcode prompt ...`: the user's overrides of the built-in policy texts
-//! through `settings.read` and `settings.update` ([prompt
-//! overrides](../../../../docs/design/appserver/prompt-overrides.md)).
 use super::*;
 
 fn hello(wire: &mut Wire) {

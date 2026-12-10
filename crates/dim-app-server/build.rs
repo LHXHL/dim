@@ -1,8 +1,3 @@
-//! With the `embedded-web` feature, builds the Web workspace (`web/`) and
-//! embeds it, gzip-compressed, in the App Server binary; without it the
-//! frontend is the separate dimcode-web artifact and `web/` is not touched.
-//! See docs/design/web-workspace.md §2.4.
-
 use flate2::{Compression, write::GzEncoder};
 use std::{
     fmt::Write as _,
@@ -12,7 +7,6 @@ use std::{
     process::Command,
 };
 
-/// Already-compressed formats are stored as built.
 const STORED: &[&str] = &[
     "woff2", "woff", "png", "jpg", "jpeg", "webp", "ico", "gz", "br",
 ];
@@ -36,11 +30,13 @@ fn main() {
     let web = manifest.join("../../web").canonicalize().unwrap();
     for input in [
         "src",
+        "deps",
         "licenses",
         "../NOTICE",
         "index.html",
         "vite.config.ts",
         "tsconfig.json",
+        "tsconfig.react.json",
         "package.json",
         "package-lock.json",
     ] {
@@ -79,8 +75,6 @@ fn main() {
     fs::write(out.join("web_assets.rs"), table).unwrap();
 }
 
-/// `npm ci` when the lockfile changed, then a production build into `dist`.
-/// A lock file serializes concurrent builds sharing `web/node_modules`.
 fn build(web: &Path, dist: &Path) {
     let lock = fs::File::create(web.join("node_modules.lock")).unwrap();
     lock.lock().unwrap();

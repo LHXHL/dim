@@ -19,11 +19,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Instanced loader group of one Agent; its rows are the host's.
 pub const AGENT_GROUP: &str = "agent";
-/// Instanced loader group of one Session, nested in [`AGENT_GROUP`].
 pub const SESSION_GROUP: &str = "session";
-/// Instanced loader group of one branch, nested in [`SESSION_GROUP`].
 pub const BRANCH_GROUP: &str = "branch";
 
 #[derive(Clone, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -37,39 +34,18 @@ impl rutis::Event for OpeningAdvanced {
     type Value = ();
 }
 
-/// Reports that the opening this context's plugin belongs to advanced: the
-/// plugin made real progress in work the opening waits for, its own `apply` or
-/// a restore of the lines it owns. Any plugin whose opening can run long may
-/// call it; it renews the [`StartupProgress`] inactivity interval of every
-/// opening whose subtree contains the plugin's row, and changes nothing else
-/// about the opening. A report is a synchronous event, so a plugin whose work
-/// runs on a blocking thread reports from there. A context whose plugin has no
-/// live fiber reports nothing: the report would be dropped anyway.
-///
-/// The report is attributed to this context's instance and costs no
-/// diagnostics snapshot; a task that reports at many steps may resolve its
-/// plugin id once with [`OpeningReporter::new`] and report through it instead.
 pub fn opening_advanced(ctx: &Ctx) {
     if !ctx.cancellation_token().is_cancelled() {
         let _ = ctx.emit(OpeningAdvanced::Instance(ctx.instance().to_string()));
     }
 }
 
-/// The identity an opening report is attributed to, resolved once and reused at
-/// every report. A task that reports at many steps, such as a restore after
-/// each read, costs one process diagnostics snapshot for the whole task instead
-/// of one per step.
-///
-/// Every report still counts only the openings whose subtree contains the row
-/// when they read it; a report after the row has ended extends no opening.
 pub struct OpeningReporter {
     ctx: Ctx,
     id: PluginId,
 }
 
 impl OpeningReporter {
-    /// Resolves the plugin id of `ctx`'s plugin, or none when no live fiber has
-    /// that instance.
     pub fn new(ctx: &Ctx) -> Option<Self> {
         let instance = ctx.instance();
         let id = ctx
@@ -84,13 +60,10 @@ impl OpeningReporter {
         })
     }
 
-    /// Reports real progress; see [`opening_advanced`].
     pub fn report(&self) {
         let _ = self.ctx.emit(OpeningAdvanced::Plugin(self.id));
     }
 
-    /// The fiber this reporter's reports are attributed to. Feature `testing`
-    /// only: a flow test asserts which tree's fiber a report lands on.
     #[cfg(feature = "testing")]
     pub fn id(&self) -> PluginId {
         self.id
@@ -106,8 +79,6 @@ fn notify_progress(report: &Mutex<Option<ProgressReport>>) {
     }
 }
 
-/// Bounds an opening by inactivity in its own fiber subtrees, including rows
-/// created while the opening is in flight. Other scopes cannot extend it.
 pub struct StartupProgress {
     ctx: Ctx,
     started: tokio::time::Instant,
@@ -165,17 +136,10 @@ impl StartupProgress {
         Ok(progress)
     }
 
-    /// Calls `report` after every progress this opening records: a row's first
-    /// activation or an [`OpeningAdvanced`] report. A report runs in the event
-    /// handler that recorded the progress; keep it short. Replaces an earlier
-    /// report.
     pub fn on_progress(&mut self, report: impl Fn() + Send + Sync + 'static) {
         *self.report.lock().unwrap() = Some(Arc::new(report));
     }
 
-    /// Returns `None` after no first activation, opening dispatch or receipt
-    /// completion in `roots` for the timeout.
-    /// The root identities are read when the inactivity interval expires.
     pub async fn wait<F: std::future::Future>(
         &mut self,
         future: F,
@@ -236,23 +200,16 @@ impl Drop for StartupProgress {
     }
 }
 
-/// One copy of a Rust plugin, as a part registry builds it.
 type PartResult = rutis::Result<Box<dyn DynPlugin>>;
-/// A Rust plugin whose dependencies are names ([`Names`]), built for one copy.
 type PartMake =
     Arc<dyn Fn(&Names<'_>) -> std::result::Result<Box<dyn DynPlugin>, Error> + Send + Sync>;
-/// An extension capability: its plugin name and how a copy reads its value.
-/// Reads an extension's value from where its copy runs.
 type ExtensionMake = Arc<
     dyn Fn(&Build, &Arc<rutis_loader::ServiceCatalog>) -> std::result::Result<ExtensionPart, Error>
         + Send
         + Sync,
 >;
-/// Builds one plugin of an extension copy.
 type ExtensionPart = Box<dyn Fn() -> std::result::Result<Box<dyn DynPlugin>, Error> + Send + Sync>;
 type Provide = Arc<dyn Fn(&Ctx, &SessionScopeId) -> std::result::Result<(), Error> + Send + Sync>;
-/// A value registered with [`AgentBuilder::process_value`]: its name, and
-/// how a copy provides it at the key the name has there.
 #[derive(Clone)]
 struct ProcessValue {
     name: String,
@@ -260,9 +217,7 @@ struct ProcessValue {
 }
 type BindValue = Arc<dyn Fn(&Names<'_>) -> std::result::Result<ProvideValue, Error> + Send + Sync>;
 type ProvideValue = Box<dyn Fn(&Ctx) -> std::result::Result<(), Error> + Send + Sync>;
-/// The module of the part providing an Agent's process values.
 const PROCESS_VALUES: &str = "ProcessValues";
-/// The rows of a Session and of a branch that must be Active.
 #[derive(Default)]
 struct RequiredRows {
     session: Arc<[String]>,
@@ -271,40 +226,23 @@ struct RequiredRows {
 #[derive(Clone)]
 pub(crate) struct Assembly {
     pub config: AgentConfig,
-    /// Maximum inactivity interval while opening a Session or branch.
     pub startup_timeout: Duration,
     pub store: Arc<TimelineStoreBinding>,
     pub ephemeral_store: Option<Arc<MemoryTimelineStore>>,
-    /// Shutdowns of instances whose creation was abandoned before the
-    /// instance could be found; the Agent's close waits for them.
     pub abandoned: tokio_util::task::TaskTracker,
     values: Vec<Provide>,
     value_names: Vec<(String, bool)>,
     process_values: Vec<ProcessValue>,
-    /// The process plugins the builder adds ([`AgentBuilder::plugin`]).
     plugins: Vec<PartMake>,
-    /// Where the plugin of each feature is in `plugins`, by name.
     features: std::collections::HashMap<String, usize>,
-    /// Which of `plugins` are optional ([`AgentBuilder::optional_plugin`]).
     optional_plugins: HashSet<usize>,
-    /// The parts plugins register: the builder's, for the host that builds
-    /// its Agents ([`AgentBuilder::build`]); the minimal host takes a fresh one.
     pub parts: Arc<crate::parts::PartRegistry>,
-    /// Registered parts the profile requires, by name.
     required_parts: Arc<HashSet<String>>,
-    /// The rows a Session and a branch need Active, as [`AgentBuilder::install`]
-    /// named them.
     required_rows: Arc<Mutex<RequiredRows>>,
-    /// Nested instanced groups created per Session on request.
     extensions: Vec<(String, Vec<(String, ExtensionMake)>)>,
-    /// The builder's catalog, as its Agents were built: the facades read a
-    /// name in the group it registers.
     pub catalog: Arc<rutis_loader::ServiceCatalog>,
-    /// The names the builder marked internal, as its Agents were built: a
-    /// route resolves only a name that is not among them.
     pub faces: Arc<Faces>,
 }
-/// The closed set of reasons a service face is internal (#1289).
 pub const FACE_REASONS: [&str; 8] = [
     "object",
     "hot-path",
@@ -316,19 +254,16 @@ pub const FACE_REASONS: [&str; 8] = [
     "legacy-no-consumer",
 ];
 
-/// Why a service face is internal, by its catalog name.
 #[derive(Clone, Debug, Default)]
 pub struct Faces {
     reasons: HashMap<String, &'static str>,
 }
 
 impl Faces {
-    /// The reason `name` cannot cross, if it was marked internal.
     pub fn reason(&self, name: &str) -> Option<&'static str> {
         self.reasons.get(name).copied()
     }
 
-    /// Every internal name and its reason.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &'static str)> {
         self.reasons
             .iter()
@@ -340,9 +275,7 @@ impl Faces {
 pub struct AgentBuilder {
     assembly: Assembly,
     custom_store: bool,
-    /// The assembly's service names and their groups ([`names`](crate::names)).
     catalog: rutis_loader::ServiceCatalog,
-    /// Reasons for names that stay internal (service faces, #1289).
     faces: Faces,
 }
 impl AgentBuilder {
@@ -372,28 +305,21 @@ impl AgentBuilder {
             },
         }
     }
-    /// Uses one store for every Session built by this Agent.
-    /// Agents sharing a backend must receive clones of the same binding.
     pub fn timeline_store(&mut self, store: Arc<TimelineStoreBinding>) -> &mut Self {
         self.assembly.store = store;
         self.custom_store = true;
         self
     }
-    /// Maximum interval without first activation, opening dispatch advancement
-    /// or receipt completion in an opening scope.
     pub fn startup_timeout(&mut self, timeout: Duration) -> &mut Self {
         self.assembly.startup_timeout = timeout;
         self
     }
-    /// The assembly's service names: hosts register theirs before adding
-    /// parts that depend on them, and their loader uses this catalog.
     pub fn catalog(&self) -> &rutis_loader::ServiceCatalog {
         &self.catalog
     }
     pub fn catalog_mut(&mut self) -> &mut rutis_loader::ServiceCatalog {
         &mut self.catalog
     }
-    /// Marks the name of `T` internal with `reason`.
     pub fn internal<T: ?Sized + 'static>(&mut self, reason: &'static str) {
         assert!(
             FACE_REASONS.contains(&reason),
@@ -403,7 +329,6 @@ impl AgentBuilder {
             .reasons
             .insert(crate::names::name_of::<T>(), reason);
     }
-    /// Marks a hand-written dispatcher name internal with `reason`.
     pub fn internal_name(&mut self, name: &str, reason: &'static str) {
         assert!(
             FACE_REASONS.contains(&reason),
@@ -411,25 +336,12 @@ impl AgentBuilder {
         );
         self.faces.reasons.insert(name.to_owned(), reason);
     }
-    /// The internal names and their reasons.
     pub fn faces(&self) -> &Faces {
         &self.faces
     }
-    /// The registry where plugins register Session and branch parts
-    /// ([`PartRegistry::register`](crate::PartRegistry::register)) in the
-    /// host that builds its Agents ([`Self::build`]): every such Agent mounts
-    /// from it, and [`Self::plugin_rows`] provides it to the host's process
-    /// plugins as `partRegistry`. The minimal host (`testing::MinimalHost`)
-    /// takes a registry of its own, so two hosts built from one builder mount
-    /// only their own plugins' parts.
     pub fn parts(&self) -> Arc<crate::PartRegistry> {
         self.assembly.parts.clone()
     }
-    /// Adds a process plugin: `make` builds it from the names its
-    /// dependencies resolve to at the process, usually
-    /// `|names| Ok(Box::new(MyPlugin::new(names)?))`. The host places it as
-    /// a process row of its loader with [`Self::plugin_rows`]. It reaches the
-    /// registry by the process name `partRegistry`.
     pub fn plugin(
         &mut self,
         make: impl Fn(&Names<'_>) -> std::result::Result<Box<dyn DynPlugin>, Error>
@@ -440,10 +352,6 @@ impl AgentBuilder {
         self.assembly.plugins.push(Arc::new(make));
         self
     }
-    /// Adds an optional process plugin ([`Self::plugin`]): its row is not
-    /// required for the host to start, so a failed or missing dependency
-    /// affects only the plugin's own features. [`Self::plugin_rows`] names
-    /// the optional rows.
     pub fn optional_plugin(
         &mut self,
         make: impl Fn(&Names<'_>) -> std::result::Result<Box<dyn DynPlugin>, Error>
@@ -456,8 +364,6 @@ impl AgentBuilder {
             .insert(self.assembly.plugins.len());
         self.plugin(make)
     }
-    /// Adds the plugin of `feature` ([`Self::plugin`]). A feature of the
-    /// same name added before is replaced.
     pub fn feature(&mut self, feature: crate::Feature) -> &mut Self {
         let name = feature.name().to_owned();
         let make: PartMake = Arc::new(move |names| feature.plugin(names));
@@ -472,21 +378,12 @@ impl AgentBuilder {
         }
         self
     }
-    /// Adds `feature` ([`Self::feature`]) and makes each of its parts part
-    /// of the profile ([`Self::require_part`]): what an install function of
-    /// the profile does for the features it installs.
     pub fn require_feature(&mut self, feature: crate::Feature) -> &mut Self {
         for name in feature.part_names() {
             Arc::make_mut(&mut self.assembly.required_parts).insert(name.to_owned());
         }
         self.feature(feature)
     }
-    /// Registers in `builtins` the module providing [`Self::parts`] at
-    /// `partRegistry` and those of the plugins added with [`Self::plugin`],
-    /// and returns their rows, for the host that builds its Agents, with the
-    /// ids of the optional ones ([`Self::optional_plugin`]). Register them
-    /// before [`Self::install`]; a module of the same name registered already
-    /// fails.
     pub async fn plugin_rows(&self, builtins: &mut Modules) -> Result<PluginRows> {
         let registry = self.assembly.parts.clone();
         let registry: PartMake = Arc::new(move |names| {
@@ -526,30 +423,13 @@ impl AgentBuilder {
             optional: optional_rows,
         })
     }
-    /// Makes the registered part `name` part of the profile: a Session or
-    /// branch publishes only once its copy is Active, and a copy that fails
-    /// fails the instance. Other registered parts are optional.
     pub fn require_part(&mut self, name: impl Into<String>) -> &mut Self {
         Arc::make_mut(&mut self.assembly.required_parts).insert(name.into());
         self
     }
-    /// Whether the profile requires the registered part `name`
-    /// ([`Self::require_part`]): a composition root adds a row that serves one
-    /// of that part's dependencies only to profiles that install it.
     pub fn requires_part(&self, name: &str) -> bool {
         self.assembly.required_parts.contains(name)
     }
-    /// A Rust part of the Session extension `group`: a nested instanced
-    /// group created only for Sessions that ask for it, with a value of type
-    /// `V` (see [`Agent::create_session`] and
-    /// [`CreateSessionOptions::extension`]). `make` builds a
-    /// copy from the names its dependencies resolve to there and the
-    /// extension's value. The extension loads alongside the Session's parts
-    /// after its scope is ready, and every part must be Active before main
-    /// initialization. `name` is the plugin's name, which its fiber is
-    /// registered under before any value exists; a plugin with another name
-    /// fails to load. Its names are checked when a copy is built, since a copy
-    /// needs the value.
     pub fn session_extension_part<V: Send + Sync + 'static>(
         &mut self,
         group: impl Into<String>,
@@ -581,10 +461,6 @@ impl AgentBuilder {
         }
         self
     }
-    /// Provides a host-configured value under its Session name in every
-    /// Session; the Session scope provides it before any part loads. The
-    /// catalog must register the name in the Session group; installing the
-    /// assembly fails otherwise.
     pub fn session_value<T: ?Sized + Send + Sync + 'static>(&mut self, value: Arc<T>) -> &mut Self {
         self.assembly
             .value_names
@@ -595,9 +471,20 @@ impl AgentBuilder {
         }));
         self
     }
-    /// Provides one Session value through its native binding and data face.
-    /// The catalog must register its name as shared in the Session group.
-    /// Both bindings belong to the Session scope and end with it.
+    pub fn session_private_value<T: ?Sized + Send + Sync + 'static>(
+        &mut self,
+        name: &'static str,
+        value: Arc<T>,
+    ) -> &mut Self {
+        self.assembly.values.push(Arc::new(move |ctx, scope| {
+            ctx.provide_at::<T>(
+                rutis::host::Key::named(name).instance(scope.instance),
+                value.clone(),
+            )?;
+            Ok(())
+        }));
+        self
+    }
     pub fn session_data_value<T>(&mut self, value: Arc<T>) -> &mut Self
     where
         T: rutis_bridge::session::HostDispatch + 'static,
@@ -614,10 +501,6 @@ impl AgentBuilder {
         }));
         self
     }
-    /// Provides a host-configured value under its process name to this
-    /// Agent's Sessions: each Agent instance provides it at the name's
-    /// process key, in a scope of its own ([`Self::agent_row`]), which the
-    /// host places. The name must be registered at the process.
     pub fn process_value<T: ?Sized + Send + Sync + 'static>(&mut self, value: Arc<T>) -> &mut Self {
         self.assembly.process_values.push(ProcessValue {
             name: crate::names::name_of::<T>(),
@@ -631,13 +514,6 @@ impl AgentBuilder {
         });
         self
     }
-    /// The [`AGENT_GROUP`] row a host places in its loader, holding `rows`:
-    /// the host's Agent plugin and the Session row [`Self::install`]
-    /// returned. With values registered with [`Self::process_value`] it also
-    /// holds their provider and isolates their names, so each Agent instance
-    /// has them in a scope of its own: Agents sharing a host do not collide,
-    /// and the host's own providers of those names stay the host's. The
-    /// loader's catalog must be this builder's.
     pub fn agent_row(&self, rows: impl IntoIterator<Item = Value>) -> Value {
         let values = &self.assembly.process_values;
         let provider = (!values.is_empty()).then(|| row(PROCESS_VALUES));
@@ -654,21 +530,6 @@ impl AgentBuilder {
         }
         agent
     }
-    /// Registers the loader modules of this assembly in `builtins`: the
-    /// Session and branch scopes and every extension, and returns the
-    /// [`SESSION_GROUP`] row holding them and the nested [`BRANCH_GROUP`]; a
-    /// host puts it inside its [`AGENT_GROUP`] row. A scope mounts its
-    /// instance's two mounters itself.
-    /// These rows are required for readiness. Additional host rows remain
-    /// owned by the group without being required to become Active. The
-    /// builder's plugins are placed separately ([`Self::plugin_rows`]).
-    ///
-    /// Register host modules first: names already in `builtins` or used by
-    /// another row get a `#n` suffix. Extension group names cannot be renamed.
-    /// Pass host identities absent from `builtins` in `reserved_names`: both
-    /// module names resolved by another runtime and row IDs that differ from
-    /// their module names.
-    /// Construction and metadata panics are returned as build errors.
     pub async fn install<'a>(
         &self,
         builtins: &mut Modules,
@@ -792,16 +653,6 @@ impl AgentBuilder {
         .await
         .unwrap_or_else(|_| Err(AgentError::Build("plugin registration panicked".into())))
     }
-    /// Builds the Agent in its host's loader. A host has one loader, and the
-    /// Agent creates neither a root nor a loader: its Sessions are instances
-    /// of `loader`, created inside the Agent instance that `anchor` runs in,
-    /// a running loader plugin of that instance (usually the host's Agent
-    /// plugin). The loader must have this builder's modules
-    /// ([`Self::install`]) and catalog, and its [`AGENT_GROUP`] row must be
-    /// [`Self::agent_row`], which provides the process values. The host owns
-    /// the loader, the Agent instance and the root; closing the Agent closes
-    /// its Sessions only. Tests, examples and tools use the minimal host
-    /// (`testing::MinimalHost`).
     pub fn build(&self, loader: Loader, anchor: &Ctx) -> Agent {
         Agent::new(
             self.clone(),
@@ -812,16 +663,12 @@ impl AgentBuilder {
             },
         )
     }
-    /// This builder with a part registry of its own, for a host other than
-    /// the builder's: two hosts built from one builder then mount only their
-    /// own plugins' parts.
     #[cfg(feature = "testing")]
     pub(crate) fn with_own_registry(&self) -> Self {
         let mut builder = self.clone();
         builder.assembly.parts = Arc::default();
         builder
     }
-    /// The longest a host waits for its assembly without progress.
     #[cfg(feature = "testing")]
     pub(crate) fn opening_timeout(&self) -> Duration {
         self.assembly.startup_timeout
@@ -841,14 +688,10 @@ impl AgentBuilder {
     }
 }
 
-/// Configuration of the dim modules: they take none.
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NoConfig {}
 
-/// A loader module built from a closure. The first plugin is built when the
-/// factory is, to read the name and dependencies the fiber is registered
-/// with; it is handed to the first load.
 pub(crate) struct Factory {
     name: String,
     injects: Vec<TypeKey>,
@@ -897,8 +740,6 @@ impl PluginFactory<Value> for Factory {
         }
     }
 }
-/// A Dim module's row takes no configuration (`null` or `{}`), decoded as the
-/// loader decodes a typed module's.
 fn no_config(config: &Value) -> std::result::Result<(), Error> {
     let decoded = match config {
         Value::Null => serde_json::from_value::<NoConfig>(json!({})),
@@ -910,7 +751,6 @@ fn no_config(config: &Value) -> std::result::Result<(), Error> {
         })
     })
 }
-/// A module built per copy, outside any instance.
 struct Unscoped(String);
 impl PluginFactory<Value> for Unscoped {
     fn name(&self) -> &str {
@@ -923,12 +763,6 @@ impl PluginFactory<Value> for Unscoped {
     }
 }
 
-/// The loader modules of an assembly. A Rust part that depends on names is a
-/// rutis `DynPlugin` whose keys depend on the instances its copy runs in, and
-/// rutis's `Builtins` builds per copy only typed plugins, so Dim's modules are
-/// resolved here, each copy's factory built from where it runs
-/// (`Resolved::with_scoped`); `builtins` holds the host's typed modules and is
-/// tried after them. Hand it to the loader as its resolver.
 #[derive(Default)]
 pub struct Modules {
     pub builtins: Builtins,
@@ -938,12 +772,9 @@ impl Modules {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Whether `name` is registered here or in `builtins`.
     pub async fn contains(&self, name: &str) -> bool {
         self.scoped.contains_key(name) || self.builtins.resolve(name).await.is_ok()
     }
-    /// Registers the module `name`: `build` makes each copy's factory from
-    /// the instances it runs in.
     pub(crate) fn register(
         &mut self,
         name: impl Into<String>,
@@ -976,7 +807,6 @@ impl Resolver for Modules {
     }
 }
 
-/// Reserved identities outside the modules, which own registered module names.
 struct ModuleNames(HashSet<String>);
 impl ModuleNames {
     async fn name(&mut self, plugin: &str, modules: &Modules) -> String {
@@ -990,8 +820,6 @@ impl ModuleNames {
         name
     }
 }
-/// Registers the part providing `values` in an Agent instance, checking
-/// their names first: each is a process name.
 async fn register_process_values(
     values: &[ProcessValue],
     catalog: &Arc<rutis_loader::ServiceCatalog>,
@@ -1019,7 +847,6 @@ async fn register_process_values(
     });
     Ok(())
 }
-/// Provides an Agent's process values in its Agent instance.
 struct ProcessValuesPlugin(Vec<ProvideValue>);
 impl DynPlugin for ProcessValuesPlugin {
     fn name(&self) -> &str {
@@ -1034,12 +861,6 @@ impl DynPlugin for ProcessValuesPlugin {
         })
     }
 }
-/// Registers a process plugin as a loader module named after it and returns
-/// the name. `make` must be pure: registration builds one plugin to read its
-/// name, and each load builds another; capture shared configuration in
-/// `make` when it must survive a reload, and acquire I/O only in `apply`. Its
-/// names are checked here: a Session or branch name fails. Register the
-/// names it depends on first.
 pub fn register_part(
     builtins: &mut Modules,
     catalog: &rutis_loader::ServiceCatalog,
@@ -1062,11 +883,8 @@ fn extension_value<V: Send + Sync + 'static>(build: &Build) -> std::result::Resu
         ))
     })
 }
-/// A row named after its module.
-/// The process rows of [`AgentBuilder::plugin_rows`].
 pub struct PluginRows {
     pub rows: Vec<Value>,
-    /// The ids of the rows the host does not need Active to start.
     pub optional: Vec<String>,
 }
 
@@ -1088,16 +906,12 @@ fn branch_scope(build: &Build) -> std::result::Result<BranchScope, Error> {
     })
 }
 
-/// A loader and a running plugin of the Agent instance Sessions go in.
 #[derive(Clone)]
 pub(crate) struct Placement {
     pub loader: Loader,
     pub anchor: Ctx,
 }
 
-/// The views a scope mounted when it opened: its two mounters and, for a
-/// Session, the requested extension's plugins. Creation waits for the
-/// required ones and lets the others settle with the instance.
 #[derive(Clone, Default)]
 pub(crate) struct Handed {
     pub required: Vec<FiberView>,
@@ -1110,22 +924,17 @@ impl Handed {
     }
 }
 
-/// A loaded scope plugin: its own context and the capability plugins it installed.
 pub(crate) struct Loaded<S> {
     pub ctx: Ctx,
     pub scope: S,
     pub children: Vec<FiberView>,
     pub(crate) required: Arc<[String]>,
-    /// The required views the scope handed when it opened, and the required
-    /// parts its mounter mounted, which creation waited for; the assembly
-    /// check reports one that has left.
     pub(crate) awaited: Vec<FiberView>,
 }
 
 pub(crate) struct SessionAssembly {
     pub assembly: Assembly,
     extension: Mutex<Option<Extension>>,
-    /// The Session instance, once the loader spawned its rows.
     pub instance: Mutex<Option<rutis::host::InstanceId>>,
     pub loader: Loader,
     pub config: SessionConfig,
@@ -1134,11 +943,9 @@ pub(crate) struct SessionAssembly {
     pub unloading: CancellationToken,
     pub closing: CancellationToken,
     pub lifecycle: SessionLifecycle,
+    pub activity: crate::config::SessionActivity,
     pub loaded: Mutex<Option<Arc<Loaded<SessionScopeId>>>>,
-    /// The parts the Session's mounters mounted when it opened, until its
-    /// creation ends.
     pub(crate) mounted: Arc<Mutex<crate::parts::Opened>>,
-    /// The views its scope mounted when it opened, until its creation ends.
     pub(crate) handed: Mutex<Handed>,
     pub(crate) copies: crate::parts::Copies,
 }
@@ -1151,7 +958,6 @@ impl SessionAssembly {
             .ok_or_else(|| AgentError::Closed(self.id.clone()))
     }
 
-    /// The Session-scope data face `T` of the loaded Session subtree.
     pub(crate) fn session_face<T: ?Sized + PublicService>(&self) -> Result<Arc<T>> {
         crate::names::in_group::<T>(&self.assembly.catalog, SESSION_GROUP)?;
         let loaded = self.loaded()?;
@@ -1161,31 +967,16 @@ impl SessionAssembly {
             .ok_or_else(|| AgentError::Reloading(std::any::type_name::<T>().into()))
     }
 
-    /// The published line `id` of this Session, or `None` when it is not
-    /// published, has ended, or is already closing. The tree's own view decides
-    /// publication, so the process path and a Session part see the same state
-    /// (ADR 027 D2).
     pub(crate) fn line(&self, id: &str) -> Option<Arc<BranchRuntime>> {
         let line = self.published_line(id)?;
         (!line.is_closing()).then_some(line)
     }
 
-    /// The published line `id` of this Session, closing or not: the holder
-    /// keeps reading and observing a line until its close settles and the
-    /// tree records its ended head ([#2227]). `None` once the line has left
-    /// the tree, or when the Session's loaded scope is gone.
-    ///
-    /// [#2227]: https://github.com/arcships/dim/pull/2227
-    /// The line `id` as its holder selects it, keeping why a line the Session
-    /// knows is not selectable: an ended line and a line this Session does not
-    /// hold are different answers.
-    /// The published line `id` of this Session, closing or not.
     pub(crate) fn published_line(&self, id: &str) -> Option<Arc<BranchRuntime>> {
         self.published_result(id).ok()
     }
 
     pub(crate) fn published_result(&self, id: &str) -> crate::Result<Arc<BranchRuntime>> {
-        // The one tree lookup a selection makes, where a flow test holds it.
         #[cfg(feature = "testing")]
         crate::testing::lifecycle(&self.id, id);
         let loaded = self.loaded()?;
@@ -1193,11 +984,9 @@ impl SessionAssembly {
             .ctx
             .get_at::<dyn TimelineLifecycle>(&loaded.scope.key::<dyn TimelineLifecycle>())
             .ok_or_else(|| crate::AgentError::Closed(self.id.clone()))?;
-        tree.published(id).map(|branch| branch.0)
+        tree.published(id)
     }
 
-    /// What a route reads of this Session's assembly to decide whether it may
-    /// resolve a name: the catalog's groups and the names it marked internal.
     pub(crate) fn reach(&self) -> (&rutis_loader::ServiceCatalog, &Faces) {
         (&self.assembly.catalog, &self.assembly.faces)
     }
@@ -1206,7 +995,6 @@ impl SessionAssembly {
 struct SessionScopePlugin {
     owner: Arc<SessionAssembly>,
     scope: SessionScopeId,
-    /// The names of this copy's instances, for the mounters it builds.
     build: Build,
     required: Arc<[String]>,
     extension_groups: Arc<[String]>,
@@ -1239,9 +1027,11 @@ impl DynPlugin for SessionScopePlugin {
                 scope.key::<dyn TimelineStore>(),
                 owner.assembly.store.clone(),
             )?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("timelineStore").instance(scope.instance),
-                owner.assembly.store.clone(),
+            ctx.provide_at(
+                scope.key::<crate::TimelineStoreFace>(),
+                Arc::new(crate::TimelineStoreFace::new(
+                    (*owner.assembly.store).clone(),
+                )),
             )?;
             for provide in &owner.assembly.values {
                 provide(ctx, &scope)?;
@@ -1331,7 +1121,6 @@ impl DynPlugin for SessionScopePlugin {
 #[derive(Clone)]
 pub struct TimelineFactory(Weak<SessionAssembly>);
 
-/// Separates a rejected candidate from a failure to release its resources.
 pub struct TimelineBuildError {
     pub cause: AgentError,
     pub cleanup: Option<AgentError>,
@@ -1355,16 +1144,12 @@ impl From<TimelineBuildError> for AgentError {
 
 pub(crate) struct BranchAssembly {
     session: Arc<SessionAssembly>,
-    /// The branch instance, once the loader spawned its rows.
     instance: Mutex<Option<rutis::host::InstanceId>>,
     id: String,
     ancestors: Mutex<Option<Vec<(String, u64)>>>,
     sequence: u64,
     loaded: Mutex<Option<Arc<LoadedBranch>>>,
-    /// The parts the branch's mounters mounted when it opened, until its
-    /// creation ends.
     mounted: Arc<Mutex<crate::parts::Opened>>,
-    /// The views its scope mounted when it opened, until its creation ends.
     handed: Mutex<Handed>,
     copies: crate::parts::Copies,
 }
@@ -1372,13 +1157,13 @@ struct LoadedBranch {
     scope: Loaded<BranchScope>,
     timeline: Timeline,
     dispatcher: Dispatcher,
+    progress: crate::core::DispatchProgress,
     lifecycle: BranchLifecycle,
     opening: BranchOpening,
 }
 struct BranchScopePlugin {
     owner: Arc<BranchAssembly>,
     scope: BranchScope,
-    /// The names of this copy's instances, for the mounters it builds.
     build: Build,
     required: Arc<[String]>,
 }
@@ -1403,9 +1188,10 @@ impl DynPlugin for BranchScopePlugin {
                 ancestors,
                 session.assembly.store.clone(),
                 owner.sequence,
-                session.lifecycle.faults.clone(),
+                session.activity.faults().clone(),
             );
-            let dispatcher = Dispatcher::new(scope.instance, owner.sequence, timeline.clone());
+            let progress = crate::core::DispatchProgress::new(owner.sequence);
+            let dispatcher = Dispatcher::new(progress.clone(), scope.instance, timeline.clone());
             ctx.provide_at(scope.key::<Timeline>(), Arc::new(timeline.clone()))?;
             ctx.provide_at(scope.key::<Dispatcher>(), Arc::new(dispatcher.clone()))?;
             let ended = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1424,6 +1210,7 @@ impl DynPlugin for BranchScopePlugin {
                 },
                 timeline,
                 dispatcher,
+                progress,
                 lifecycle,
                 opening,
             }));
@@ -1542,7 +1329,6 @@ impl TimelineFactory {
                 }
                 let ctx = &branch.scope.ctx;
                 let scope = branch.scope.scope;
-                required::<dyn LoopState>(ctx, scope.key::<dyn LoopState>())?;
                 let context = BranchRuntime::start(
                     id.clone(),
                     ctx.clone(),
@@ -1559,10 +1345,11 @@ impl TimelineFactory {
                     scope,
                     branch.timeline.clone(),
                     branch.dispatcher.clone(),
+                    branch.progress.clone(),
                     branch.lifecycle.ended_handle(),
                     branch.lifecycle.clone(),
                     branch.opening.clone(),
-                    parent.lifecycle.faults.clone(),
+                    parent.activity.faults().clone(),
                     parent.assembly.catalog.clone(),
                     parent.assembly.faces.clone(),
                 );
@@ -1614,30 +1401,17 @@ impl TimelineFactory {
     }
 }
 
-/// A created instance and all its rows, including optional unavailable parts.
 pub(crate) struct Created {
     pub view: FiberView,
     pub children: Vec<FiberView>,
 }
 
-/// What a creation reads of its scope while it waits: the instance once the
-/// loader spawned it, the views the scope handed, and the parts its mounters
-/// mounted.
 pub(crate) struct Opening {
     pub instance: Option<rutis::host::InstanceId>,
     pub handed: Handed,
     pub parts: crate::parts::Opened,
 }
 
-/// Creates an instance of `group` from `ctx` and waits until its registered
-/// rows are Active, within the opening's inactivity window `timeout`. On
-/// failure the instance, when one was created, comes back with the error for
-/// the caller to roll back; when a timeout or cancellation leaves the creation
-/// running before the instance can be found, a task disposes it once the
-/// creation ends.
-///
-/// `instance` reads what the creation has to wait for and the identity that
-/// locates an instance whose creation is still running.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per input an instance creation waits on"
@@ -1726,17 +1500,11 @@ async fn create_instance(
         created.children = rows(loader, &created.view);
         return Err((error, Some(created)));
     }
-    // The instance's settle returns with its group or a row still waiting for
-    // dependencies. The group spawns the rows, the scope row mounts the
-    // mounters, and the required mounter mounts the parts, so each is read
-    // once the one before it is Active.
     let group = [created.view.clone()];
     let mut ready = progress
         .wait(active_rows(&group, cancel), || vec![created.view.id])
         .await
         .unwrap_or_else(|| Err(timed_out(ctx, &group, None)));
-    // Read after the group is Active: a settle can return while it still waits,
-    // and its rows are the ones the required-row wait has to name.
     let mut waiting: Vec<FiberView> = loader
         .instance_rows(created.view.instance())
         .into_iter()
@@ -1773,8 +1541,6 @@ async fn create_instance(
             .await
             .unwrap_or_else(|| Err(timed_out(ctx, &parts, None)));
     }
-    // Parts create nested instances while they load, and their rows are this
-    // creation's members: read them once the waits above are done.
     created.children = rows(loader, &created.view);
     extend_children(&mut created.children, handed.all());
     if let Err(error) = ready {
@@ -1809,22 +1575,16 @@ async fn create_instance(
         Err(error) => Err((error, Some(created))),
     }
 }
-/// The mounter among `views` that failed, if one did: a mounter fails when a
-/// part it mounts has no place in the instance, which is a build failure.
 fn failed_mounter(views: &[FiberView]) -> Option<&FiberView> {
     views.iter().find(|view| {
         view.state().state == FiberState::Failed
             && crate::parts::PartMounter::is_module(view.name())
     })
 }
-/// Adds the views a scope handed to the rows a creation read, once each: a
-/// view can be a row of a nested instance too.
 fn extend_children(children: &mut Vec<FiberView>, views: impl Iterator<Item = FiberView>) {
     let mut seen: HashSet<_> = children.iter().map(|view| view.id).collect();
     children.extend(views.filter(|view| seen.insert(view.id)));
 }
-/// The rows `instance` holds now, its own group row aside, including the rows
-/// of nested instances created under it.
 fn rows(loader: &Loader, instance: &FiberView) -> Vec<FiberView> {
     loader
         .instance_rows(instance.instance())
@@ -1833,10 +1593,6 @@ fn rows(loader: &Loader, instance: &FiberView) -> Vec<FiberView> {
         .collect()
 }
 
-/// The rows `instance` holds, the ones `required` names when given, and never
-/// its own row. A row belongs to an instance when its chain of enclosing
-/// instances contains it. Assembly preflight reads configuration here; runtime
-/// creation reads the same scope's live handles through `Loader::instance_rows`.
 fn scope_entries<'a>(
     entries: &'a [EntryInfo],
     instance: &FiberView,
@@ -1859,8 +1615,6 @@ fn scope_entries<'a>(
         })
         .collect()
 }
-/// The instance `instance` of a creation that did not end; it walks the
-/// tree under `ctx`'s root.
 fn locate(loader: &Loader, ctx: &Ctx, instance: rutis::host::InstanceId) -> Option<Created> {
     let plugin = ctx
         .diagnostics()
@@ -1893,8 +1647,6 @@ pub(crate) enum SessionInitialization {
     Restore(Vec<StoredBranch>),
 }
 
-/// A Session extension requested for one Session: its group and the
-/// value its capabilities read.
 pub(crate) struct Extension {
     pub group: String,
     pub configure: Box<dyn for<'a> FnOnce(CreateInstance<'a>) -> CreateInstance<'a> + Send>,
@@ -1923,6 +1675,7 @@ pub(crate) async fn build_session(
     let startup_timeout = assembly.startup_timeout;
     let host = &placement.anchor;
     let unloading = CancellationToken::new();
+    let activity = crate::config::SessionActivity::new(closing.clone());
     let owner = Arc::new(SessionAssembly {
         assembly,
         extension: Mutex::new(extension),
@@ -1932,7 +1685,8 @@ pub(crate) async fn build_session(
         id,
         restored: matches!(initialization, SessionInitialization::Restore(_)),
         unloading: unloading.clone(),
-        lifecycle: SessionLifecycle::new(closing.clone(), unloading),
+        lifecycle: SessionLifecycle::new(activity.clone(), unloading),
+        activity,
         closing,
         loaded: Mutex::new(None),
         mounted: Arc::default(),
@@ -2018,19 +1772,12 @@ pub(crate) async fn build_session(
                 Err(AgentError::Cancelled("session initialization".into()))
             }
         };
-        // A fault recorded before the Session publishes ends its assembly, and
-        // a failure of main initialization is settled the same way: the
-        // recorded fault is the more precise cause, while a storage failure
-        // supersedes a non-storage one as it does among reported faults
-        // (#1955).
-        let failure = match (initialize, owner.lifecycle.faults.failure()) {
+        let failure = match (initialize, owner.activity.faults().failure()) {
             (Ok(()), recorded) => recorded,
             (Err(error), Some(fault)) if fault.is_storage() || !error.is_storage() => Some(fault),
             (Err(error), _) => Some(error),
         };
         if let Some(error) = failure {
-            // The Session never publishes, so it is closing for the parts that
-            // wait on it before its tree closes, as `Session::close` has it.
             owner.closing.cancel();
             return match tree.close().await {
                 Ok(()) => Err(error),
@@ -2068,7 +1815,6 @@ pub(crate) async fn build_session(
         }
     }
 }
-/// A service the facade needs to publish a scope; absence is an assembly error.
 fn required<T: ?Sized + Send + Sync + 'static>(ctx: &Ctx, key: Key<T>) -> Result<Arc<T>> {
     ctx.get_at(&key).ok_or_else(|| {
         AgentError::Build(format!(
@@ -2077,30 +1823,11 @@ fn required<T: ?Sized + Send + Sync + 'static>(ctx: &Ctx, key: Key<T>) -> Result
         ))
     })
 }
-/// Mounts `child` under `ctx` and waits until it is `Active` or `ctx`'s
-/// cancellation, then returns its view. A row or part that mounts a child in
-/// `apply` uses this rather than `(&view).await`: that is the settle fence,
-/// which returns while a child whose dependencies are not ready yet is still
-/// `Pending`, so the row would return before its child and creation would
-/// hand back a scope with a plugin below a required row not `Active`. That
-/// child would also miss the first request, until its own load finished.
-///
-/// The wait has no deadline of its own. During an opening, the opening's
-/// no-progress bound covers it, and on expiry it names the child and what it
-/// waits for. Outside an opening the row stays `Loading` until its child is
-/// `Active`, as any row with a missing dependency does, and the wait ends
-/// when the row's generation is cancelled. A child that fails or is disposed
-/// ends it with an error naming it.
 pub async fn mount_active(ctx: &Ctx, child: impl DynPlugin) -> Result<FiberView> {
     let view = ctx.plugin(child);
     active_rows(std::slice::from_ref(&view), &ctx.cancellation_token()).await?;
     Ok(view)
 }
-/// Waits until every view is Active; a failure or disposal of any view,
-/// cancellation or an interval without progress ends the wait. First activation
-/// or opening progress in any view's subtree renews the interval. A Failed view ends the wait even
-/// while a dependent stays Pending. `ctx` observes those rows and supplies
-/// unmet dependencies on timeout.
 pub async fn wait_active(
     ctx: &Ctx,
     views: &[FiberView],
@@ -2116,8 +1843,6 @@ pub async fn wait_active(
         .unwrap_or_else(|| Err(timed_out(ctx, views, None)))
 }
 
-/// Waits for all rows to become active, or returns the first failure, disposal or cancellation.
-/// The caller owns the opening deadline.
 pub async fn active_rows(views: &[FiberView], cancel: &CancellationToken) -> Result<()> {
     let mut waiting: Vec<_> = views.iter().map(|view| (view, view.watch())).collect();
     loop {
@@ -2192,33 +1917,22 @@ fn timed_out(ctx: &Ctx, views: &[FiberView], phase: Option<&str>) -> AgentError 
     AgentError::Build(format!("initialization timed out: {}", pending.join("; ")))
 }
 
-/// One rule an assembly breaks ([`Agent::check_assembly`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AssemblyRule {
-    /// A required row or view, or a plugin below one, is not `Active`.
     Ready,
-    /// A plugin requires a service it does not declare.
     UndeclaredRead,
-    /// A plugin read a service generation its resolved dependencies lack.
     Generation,
-    /// A scoped service is provided without an instance key.
     InstanceKey,
 }
 
-/// One problem [`Agent::check_assembly`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AssemblyFinding {
-    /// The Session the finding is about.
     pub session: String,
-    /// The branch the plugin belongs to, when its scope is a branch.
     pub branch: Option<String>,
-    /// The plugin the finding is about.
     pub plugin: String,
-    /// The rule the plugin breaks.
     pub rule: AssemblyRule,
-    /// What the rule saw: a fiber state, or a service key.
     pub detail: String,
 }
 impl std::fmt::Display for AssemblyFinding {
@@ -2251,18 +1965,6 @@ impl std::fmt::Display for AssemblyFinding {
     }
 }
 
-/// Checks one live scope of `snapshot`: its `required` rows, the views its
-/// scope handed and the parts its mounter mounted, as creation waited for
-/// them: a required view returns from `apply` once its own mounted children
-/// are `Active` ([`mount_active`]), so a child it left behind is not `Active`
-/// and breaks the rule. `rows` is the loader's [index](scope_rows) of rows by
-/// instance, `view` the scope instance, `required` the loader row ids its
-/// profile requires, `awaited` the required views creation waited for and
-/// `nested` the scopes nested inside it. `scope` names the Session the scope
-/// belongs to and, for a branch scope, the branch. Each plugin is checked
-/// once, by the innermost scope that contains it: a nested scope's subtree is
-/// left to that scope's own pass. A required row or view that has left the
-/// tree is reported too: nothing in the snapshot would otherwise remember it.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per part of the scope snapshot `check_scope` compares"
@@ -2379,10 +2081,6 @@ pub(crate) fn check_scope(
     }
 }
 
-/// The loader's rows by the instance each runs in: one pass over
-/// [`Loader::entries`], so a check of every live scope reads the rows once and
-/// the reads no longer grow with the number of Sessions. A row is filed under
-/// every enclosing instance, the chain [`scope_entries`] selects on.
 pub(crate) fn scope_rows(
     loader: &Loader,
 ) -> std::collections::HashMap<rutis::host::InstanceId, Vec<EntryInfo>> {
@@ -2398,7 +2096,6 @@ pub(crate) fn scope_rows(
     rows
 }
 
-/// Plugin IDs of `root` and its descendants in one diagnostics snapshot.
 pub(crate) fn subtree(
     snapshot: &rutis::host::diagnostics::RuntimeDiagnostics,
     root: PluginId,
@@ -2419,7 +2116,6 @@ pub(crate) fn subtree(
     members
 }
 
-/// The snapshot restricted to one scope plugin and the capabilities it installed.
 pub(crate) fn scope_diagnostics(
     ctx: &Ctx,
     scope: PluginId,
@@ -2430,7 +2126,6 @@ pub(crate) fn scope_diagnostics(
     retain_scope(&mut snapshot, scope, |plugin| rows.contains(&plugin));
     snapshot
 }
-/// Keeps `scope`, its rows (`row`) and the parts its mounters mounted.
 pub(crate) fn retain_scope(
     snapshot: &mut rutis::host::diagnostics::RuntimeDiagnostics,
     scope: PluginId,
@@ -2459,20 +2154,11 @@ pub(crate) fn retain_scope(
     snapshot.bindings.retain(|b| members.contains(&b.provider));
 }
 
-/// A scope's rows and the copies its mounters mounted, as one close sees them.
 pub(crate) fn with_copies(children: &[FiberView], copies: &crate::parts::Copies) -> Vec<FiberView> {
     let mut members = children.to_vec();
     members.extend(copies.lock().unwrap().iter().cloned());
     members
 }
-/// Permanently closes a scope and returns only cleanup failures.
-///
-/// rutis reports a plugin's load result again from shutdown under the same
-/// identity, with the apply error first and its rollback errors after it. A
-/// plugin that had Failed already surfaced that whole error as the build cause,
-/// so the copy shutdown reports is dropped here. A plugin still loading when
-/// the scope closes is cancelled before it settles: that is not a build cause
-/// anyone received, and its cleanup failures are kept.
 pub(crate) async fn shutdown_scope(view: &FiberView, children: &[FiberView]) -> Result<()> {
     let members: Vec<_> = children.iter().chain([view]).collect();
     let before: Vec<_> = members.iter().map(|view| view.state().state).collect();

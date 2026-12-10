@@ -1,11 +1,6 @@
-//! `/keys`: the keys of the interface, and in scrollback how the terminal
-//! that owns the history scrolls, searches and copies (port of the TS
-//! `terminal-hints.ts` and `buildKeysBlockLines`).
-
 use crate::model::session::SubmitMode;
 use crate::ui::i18n::{t, tf};
 
-/// How a terminal reaches its own history: scroll, search, copy.
 struct History {
     scroll: String,
     search: String,
@@ -55,7 +50,6 @@ fn history(platform: &str, var: &dyn Fn(&str) -> String) -> History {
     }
 }
 
-/// The `/keys` report, one string per row.
 pub fn report(fullscreen: bool, mouse: bool, default_send_mode: SubmitMode) -> Vec<String> {
     let steer_keys = match default_send_mode {
         SubmitMode::Queue => "Enter / Ctrl+S",
@@ -87,7 +81,7 @@ pub fn report(fullscreen: bool, mouse: bool, default_send_mode: SubmitMode) -> V
         format!(
             "  {}",
             t(
-                "Ctrl+O or Ctrl+P commands · Esc interrupt, queued messages return · Shift+← edit last queued"
+                "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued"
             )
         ),
         format!(

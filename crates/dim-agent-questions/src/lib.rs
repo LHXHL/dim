@@ -1,19 +1,3 @@
-//! Questions ([design](../../../docs/design/plugins/Questions.md)): the model
-//! asks the user through the `ask_user` tool and waits; a client answers with
-//! the Session method `session.question.respond`. The question is the pending
-//! tool call and the answer is its `ToolResult`, which ToolExecutor commits in
-//! the batch's `step/tool-result`, so Questions writes no events.
-//!
-//! `session.question.pending` reads unresolved question batches at a fixed cutoff.
-//! One Session part provides these entries and keeps, in memory, the waiters of
-//! the Session's running `ask_user` calls keyed by `(branchId, requestId,
-//! callId)`: call ids come from model output and may repeat in later model
-//! requests, and `requestId`, the `request_id` of the call's `step/tool-call`,
-//! tells those calls apart. An entry lives exactly as long as its handler
-//! waits. Whoever removes it under the lock decides the call's output, so an
-//! answer and a cancellation never both win. Interrupt, close and a ToolExecutor reload reach a waiting call
-//! through the cancel token ToolExecutor gives it; this part's own unload
-//! drops its sender.
 use dim_agent_capabilities::{
     host::{HostError, HostFuture, ToolExecutionContext},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
@@ -38,7 +22,6 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 const TOOL: &str = "ask_user";
-/// The `sessionMethods` namespace Questions provides.
 const NAMESPACE: &str = "session.question";
 const RESPOND: &str = "session.question.respond";
 const PENDING: &str = "session.question.pending";
@@ -54,9 +37,6 @@ const NON_INTERACTIVE: &str =
     "No one is available to answer questions in this session. Proceed without asking.";
 const CANCELLED: &str = "The question was cancelled before the user answered.";
 
-/// Installs Questions in the profile. Its Session part registers the
-/// `ask_user` tool and the `session.question` namespace; installation never
-/// reads `interactive`.
 pub fn install(builder: &mut AgentBuilder) {
     builder.catalog_mut().register_shared_instance(
         dim_agent_runtime::names::name_of::<Questions>(),
@@ -69,7 +49,6 @@ pub fn install(builder: &mut AgentBuilder) {
     );
 }
 
-/// One question of a call, after the boundary checks of A.1.
 struct Question {
     id: String,
     question: String,
@@ -78,7 +57,6 @@ struct Question {
     allow_custom: bool,
 }
 
-/// The tool input as the model writes it (A.1).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -107,7 +85,6 @@ struct OptionInput {
     _description: Option<String>,
 }
 
-/// Checks the tool input; the error is the reason the model reads.
 fn parse(input: serde_json::Map<String, Value>) -> Result<Vec<Question>, String> {
     let input: Input =
         serde_json::from_value(Value::Object(input)).map_err(|error| error.to_string())?;
@@ -173,15 +150,12 @@ struct Answer {
     custom: Option<String>,
 }
 
-/// The output `respond` hands to a waiting call; also its `structuredContent`.
 #[derive(Serialize)]
 struct Answered {
     answers: Vec<Answer>,
     declined: bool,
 }
 
-/// Checks `answers` against the call's questions (A.3) and returns them in
-/// question order; the error is the `invalid_params` reason.
 fn check(questions: &[Question], mut answers: Vec<Answer>) -> Result<Vec<Answer>, String> {
     if let Some(unknown) = answers
         .iter()
@@ -233,7 +207,6 @@ fn check(questions: &[Question], mut answers: Vec<Answer>) -> Result<Vec<Answer>
         .collect()
 }
 
-/// The `ToolResult` of an answered or declined call (A.1).
 fn result(questions: &[Question], answered: Answered) -> ToolResult {
     let content = if answered.declined {
         DECLINED.to_owned()
@@ -278,19 +251,13 @@ struct Waiter {
 
 #[derive(Default)]
 struct Waiters {
-    /// Set by the unload; no call registers afterwards.
     closed: bool,
-    /// By `(branch_id, request_id, call_id)`.
     table: HashMap<(String, String, String), Waiter>,
 }
 
-/// The waiter `ask_user` registered for one call before its batch was
-/// published. Dropping it unregisters the call.
 struct Claim {
     attention: AttentionSource,
     publication_task: Option<tokio::task::JoinHandle<()>>,
-    /// The branch, the `request_id` of the call's `step/tool-call`, and its
-    /// call id.
     key: (String, String, String),
     questions: Arc<[Question]>,
     answer: Mutex<Option<oneshot::Receiver<Answered>>>,
@@ -330,9 +297,6 @@ impl ToolClaim for Claim {
 }
 
 impl Drop for Claim {
-    /// Unregisters the call. `respond` may have removed the entry already, so
-    /// this is a no-op then; every path from the claim that does not reach its
-    /// dispatch ends here.
     fn drop(&mut self) {
         if let Some(task) = &self.publication_task {
             task.abort();
@@ -360,13 +324,11 @@ impl dim_agent_runtime::PublicService for Questions {}
 
 #[rutis::service]
 impl Questions {
-    /// Counts answerable `ask_user` calls across the Session, with the oldest registration time.
     pub fn pending_summary(&self) -> PendingRequestSummary {
         let waiters = self.waiters.lock().unwrap();
         PendingRequestSummary::from_start_times(waiters.published().map(|(_, time)| time))
     }
 
-    /// Counts published waiters by branch, omitting branches without a pending call.
     pub fn pending_by_branch(&self) -> BTreeMap<String, PendingRequestSummary> {
         let waiters = self.waiters.lock().unwrap();
         let mut branches = BTreeMap::<String, PendingRequestSummary>::new();
@@ -392,8 +354,6 @@ impl Waiters {
 }
 
 impl Questions {
-    /// Registers the waiter of one call, or says why it never waits; the
-    /// reason is the result `ask` reports.
     fn register(
         &self,
         call: &ToolCall,
@@ -478,11 +438,9 @@ impl Questions {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Params {
-            /// Read by Rpc to route the call; the provider serves this Session.
             #[serde(rename = "sessionId")]
             _session_id: String,
             branch_id: String,
-            /// The `request_id` of the call's `step/tool-call`.
             request_id: String,
             call_id: String,
             answers: Option<Vec<Answer>>,
@@ -526,8 +484,6 @@ impl Questions {
 
 struct AskUser(Arc<Questions>);
 impl ToolHandler for AskUser {
-    /// A question registers a waiter and waits for the answer; it changes
-    /// nothing another call of the batch can observe.
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
         ToolConcurrency::Concurrent
     }
@@ -605,8 +561,6 @@ fn ask_user_definition() -> ToolDefinition {
     definition
 }
 
-/// The Questions Session part: `ask_user` registered with `toolRegistry` and
-/// `session.question` with `sessionMethods`.
 pub struct QuestionsPlugin {
     identity: Key<dim_agent_runtime::SessionScope>,
     questions: Key<Questions>,
@@ -672,14 +626,16 @@ impl DynPlugin for QuestionsPlugin {
                 Ok(())
             })?;
             ctx.provide_at(self.questions.clone(), questions.clone())?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: ask_user_definition(),
                     handler: Arc::new(AskUser(questions.clone())),
                 },
             )?;
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 NAMESPACE,
                 vec![

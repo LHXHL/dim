@@ -1,11 +1,6 @@
-//! Process facts and the only entry point that starts child processes, see
-//! `docs/architecture/rust-agent/plugins/HostPlatform.md`.
-//!
-//! Shell resolution copies ADR 020 and TS `packages/agent/src/exec-shell.ts`.
-//! Process facts are captured at apply; exec shell preferences are read at use
-//! time. Shell problems are returned as data, never raised during assembly.
-use crate::execution_settings::ExecutionSettingsHost;
+use crate::execution_settings::{ExecutionSettings, Switches};
 use crate::file_storage::{FileStorage, ReadRequest, RootRef};
+use crate::host::cancelled_on;
 use crate::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_runtime::Names;
@@ -40,6 +35,8 @@ pub mod testing;
 pub use output::{Decoder, OutputPage, OutputPageError, truncate_preview};
 pub(crate) use task::{OutputRecord, TaskKind, TaskRecord, TaskStatus, Terminal};
 
+#[cfg(feature = "testing")]
+pub use confined::confined_for_test;
 pub use confined::{
     ConfinedError, ConfinedOutput, ConfinedSpec, ConfinedStream, Confinement, SystemServices,
 };
@@ -51,20 +48,12 @@ pub use exec_shell_settings::{
 pub const EXEC_SHELL_CONFIG_INVALID: &str = "EXEC_SHELL_CONFIG_INVALID";
 pub const EXEC_SHELL_UNAVAILABLE: &str = "EXEC_SHELL_UNAVAILABLE";
 
-/// How long a shell command's interrupt may take to record its terminal before
-/// the shell is terminated. Some shells print the end marker after the
-/// interrupt and the command ends with its interrupted status; one still
-/// running after this window cannot end inside the live shell.
 const SHELL_COMMAND_STOP_WAIT_MS: u64 = 2_000;
 
 #[cfg(windows)]
 const WINDOWS_SANDBOX_UNAVAILABLE: &str =
     "The sandbox has no backend on Windows; select Off in /settings > Process isolation";
 
-/// The declaration line for the tools that start processes; `None` where the
-/// platform has no sandbox backend. It is static because declarations are read
-/// once, while each process start reads the current switches. Only the macOS
-/// default gives each process tree a writable TMPDIR.
 pub(crate) const ISOLATION_SUMMARY: Option<&str> = if cfg!(target_os = "macos") {
     Some(
         "Isolation: the user selects Process isolation in /settings. When sandboxed, commands can write only inside the session workspace and $TMPDIR, read only there and in system directories, and have no network access unless Network allowed is selected. You cannot change the boundary; retrying or an approval does not lift it.",
@@ -94,7 +83,6 @@ impl Os {
     } else {
         Os::Linux
     };
-    /// Node's `process.platform`; texts copied from TS name the platform so.
     pub fn node_platform(self) -> &'static str {
         match self {
             Os::Macos => "darwin",
@@ -131,7 +119,6 @@ impl ShellEdition {
             _ => ShellKind::Posix,
         }
     }
-    /// ADR 020 `ExecShellEdition` value.
     pub fn name(self) -> &'static str {
         match self {
             Self::Bash => "bash",
@@ -149,13 +136,9 @@ impl ShellEdition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ShellSource {
-    /// The executable path configured in `exec-shell.json`.
     Explicit,
-    /// A supported login shell (macOS / Linux).
     Login,
-    /// The POSIX fallback chain after an unsupported or missing login shell.
     Fallback,
-    /// The Windows automatic order `pwsh -> Windows PowerShell -> cmd`.
     Automatic,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -180,11 +163,6 @@ pub enum ShellStatus {
     Unavailable { code: &'static str, reason: String },
 }
 
-/// ADR 014 D1's fixed system roots: the sandbox builder mounts them read-only
-/// and file access treats them as read-only facts. macOS names `/private/etc`
-/// and its `/etc` alias; Windows has no sandbox backend and no roots. A host
-/// that builds its own file-tool boundary reads this one list rather than
-/// restating it.
 pub const PLATFORM_ROOTS: &[&str] = {
     if cfg!(target_os = "macos") {
         &[
@@ -204,9 +182,6 @@ pub const PLATFORM_ROOTS: &[&str] = {
     }
 };
 
-/// The fixed roots at their requested paths and, where the host resolves a
-/// symlink or firmlink, their canonical forms: the sandbox binds the requested
-/// destination and the facts compare a resolved path.
 fn platform_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for path in PLATFORM_ROOTS {
@@ -223,10 +198,6 @@ fn platform_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// The environment names a prepared process keeps from the captured host
-/// environment: agent commands take them by this list, and a host-owned
-/// confined helper starts from them. Everything else the service holds is
-/// dropped.
 const ENVIRONMENT: &[&str] = &[
     "PATH",
     "HOME",
@@ -238,8 +209,6 @@ const ENVIRONMENT: &[&str] = &[
     "PAGER",
     "GIT_PAGER",
     "GH_PAGER",
-    // The product home this daemon serves: a command it starts reads the
-    // home as `DIMCODE_HOME`, as a hook does (Hooks §7).
     "DIMCODE_HOME",
     #[cfg(target_os = "macos")]
     "DEVELOPER_DIR",
@@ -247,35 +216,23 @@ const ENVIRONMENT: &[&str] = &[
     "XDG_CONFIG_HOME",
 ];
 
-/// The process facts a platform is built from: what a product host reads once
-/// at start, and what a test or an evaluation states itself.
 pub struct HostFacts {
     pub home: PathBuf,
     pub os: Os,
-    /// Node's `process.arch` name (`arm64`, `x64`), as the TS texts use it.
     pub arch: String,
-    /// IANA name of the local time zone at process start (TS `<timezone>`);
-    /// absent when the system does not report one.
     pub timezone: Option<String>,
-    /// Environment of the service process at start; never a client's.
     pub env: Vec<(OsString, OsString)>,
-    /// The fixed system roots, captured when the platform mounts. The sandbox
-    /// and file-access facts read this one list.
     pub platform_roots: Vec<PathBuf>,
     pub shell: ShellStatus,
-    /// The switches a started process reads; absent when the platform has none.
-    pub execution: Option<ExecutionSettingsHost>,
-    /// The installed runtimes a started process finds at the end of its PATH.
+    pub execution: Option<Arc<ExecutionSettings>>,
     pub toolchain: Option<ToolchainSourceHost>,
 }
 
 impl HostFacts {
-    /// These facts with `home` replaced.
     pub fn with_home(mut self, home: impl Into<PathBuf>) -> Self {
         self.home = home.into();
         self
     }
-    /// The facts of this process, with an already resolved shell.
     pub fn from_process(shell: ShellStatus) -> io::Result<Self> {
         let env: Vec<_> = std::env::vars_os().collect();
         Ok(Self {
@@ -298,20 +255,13 @@ impl HostFacts {
     }
 }
 
-/// Process facts and the source of the exec shell preference.
 #[derive(Clone)]
 pub struct HostPlatform {
     home: PathBuf,
     os: Os,
-    /// Node's `process.arch` name (`arm64`, `x64`), as the TS texts use it.
     arch: String,
-    /// IANA name of the local time zone at process start (TS `<timezone>`);
-    /// absent when the system does not report one.
     timezone: Option<String>,
-    /// Environment of the service process at start; never a client's.
     env: Vec<(OsString, OsString)>,
-    /// The fixed system roots, captured when the platform mounts. The sandbox
-    /// and file-access facts read this one list.
     platform_roots: Vec<PathBuf>,
     commands: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<TaskRecord>>>>,
     command_shutdown: CancellationToken,
@@ -319,14 +269,8 @@ pub struct HostPlatform {
     stopping: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     shell: Arc<Mutex<ResolvedShell>>,
     shell_file: Option<(Arc<FileStorage>, usize, PathBuf)>,
-    execution: Option<Arc<ExecutionSettingsHost>>,
-    /// The installed runtimes a started process finds at the end of its
-    /// `PATH`; `None` is a host that installs none.
+    execution: Option<Arc<ExecutionSettings>>,
     toolchain: Option<Arc<ToolchainSourceHost>>,
-    /// The product home this daemon serves. A started process reads it as
-    /// `DIMCODE_HOME`, so `dimcode` from an `exec` command reaches this
-    /// daemon rather than another home; `None` is a host without one, and
-    /// nothing is set.
     product_home: Option<PathBuf>,
 }
 
@@ -351,13 +295,10 @@ impl std::fmt::Debug for HostPlatform {
     }
 }
 
-/// A child process started by [`HostPlatform::spawn`].
 pub struct ProcessSpec {
     pub executable: PathBuf,
-    /// The shell argv is built by the caller; the model command is one element.
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
-    /// The complete child environment; nothing is inherited.
     pub env: Vec<(OsString, OsString)>,
 }
 
@@ -367,8 +308,6 @@ pub struct ProcessSpecError {
     pub reason: String,
 }
 
-/// Whether a new process can be sandboxed on this host, or why it cannot. The
-/// Process isolation control shows this; preparation reads the same backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum SandboxBackend {
@@ -376,15 +315,10 @@ pub enum SandboxBackend {
     Unavailable { reason: &'static str },
 }
 
-/// What a consumer keeps for a process that
-/// [`HostPlatform::prepare_isolated_process`] sandboxed.
 #[derive(Clone, Copy)]
 pub(crate) struct Isolation;
 
 impl Isolation {
-    /// The note for a failed command whose output shows a typical denial.
-    /// Backends report a denial only as an ordinary error inside the command,
-    /// so this is a heuristic; it never offers an approval.
     pub(crate) fn failure_hint(&self, output: &str) -> Option<String> {
         const DENIALS: [&str; 10] = [
             "operation not permitted",
@@ -414,8 +348,6 @@ impl Isolation {
     }
 }
 
-/// The host-owned TMPDIR of one isolated process tree; the tree handle that
-/// holds it removes it when dropped.
 pub(crate) struct TemporaryDirectory(PathBuf);
 impl Drop for TemporaryDirectory {
     fn drop(&mut self) {
@@ -430,7 +362,6 @@ impl Drop for TemporaryDirectory {
     }
 }
 
-/// How a wait reply ended, or that it is still running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitStatus {
@@ -442,7 +373,6 @@ pub enum WaitStatus {
     Failed,
 }
 
-/// A wait reply; terminal when the task ended, `running` when the wait deadline elapsed.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WaitReply {
@@ -454,7 +384,6 @@ pub struct WaitReply {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<String>,
     pub duration_ms: u64,
-    /// The capture path; absent for a piped stdout.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_path: Option<String>,
     pub output_bytes: u64,
@@ -467,7 +396,6 @@ pub struct WaitReply {
     pub failure_note: Option<String>,
 }
 
-/// Why a task reached a failed or cancelled terminal record.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum TaskFailure {
@@ -496,7 +424,6 @@ impl std::fmt::Display for TaskFailure {
     }
 }
 
-/// A page of a task's captured output.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputPageReply {
@@ -511,7 +438,6 @@ pub struct OutputPageReply {
     pub reset: Option<bool>,
 }
 
-/// A request to start a persistent PTY shell on this execution node.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShellRequest {
@@ -540,7 +466,6 @@ pub struct ShellWrite {
 pub struct ShellJobStart {
     pub task_id: String,
     pub end_marker: String,
-    /// Absolute path of the job's log; it must be inside the shell output directory.
     pub output_path: String,
 }
 
@@ -560,7 +485,6 @@ pub struct ShellResize {
     pub rows: u16,
 }
 
-/// Byte limits for a configured command's two streams.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutputLimits {
@@ -568,7 +492,6 @@ pub struct OutputLimits {
     pub stderr: usize,
 }
 
-/// A request to run one confined helper on this node.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConfinedRequest {
@@ -583,8 +506,6 @@ pub struct ConfinedRequest {
     pub services: confined::SystemServices,
 }
 
-/// A confined helper's bounded result. Success means it stayed within its
-/// limits; an output limit is an error, not a truncated reply.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfinedReply {
@@ -594,8 +515,6 @@ pub struct ConfinedReply {
     pub confined: bool,
 }
 
-/// A request to compose the PATH a child process gets. `base` is UTF-8; a
-/// result that cannot be represented answers `None`.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChildPathRequest {
@@ -603,30 +522,23 @@ pub struct ChildPathRequest {
     pub base: String,
 }
 
-/// A request to remove a persistent-shell output directory.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemoveOutputDirectoryRequest {
     pub path: String,
 }
 
-/// A request to run one configured command with stdin. `env` is UTF-8; a
-/// non-UTF-8 environment belongs to the in-process binding.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpawnWithStdinRequest {
-    /// A shell command. Empty when `program` names the command instead.
     #[serde(default)]
     pub command: String,
-    /// A program started without a shell; exclusive with `command`.
     #[serde(default)]
     pub program: Option<String>,
-    /// The program's arguments, used only with `program`.
     #[serde(default)]
     pub args: Vec<String>,
     pub cwd: String,
     pub env: BTreeMap<String, Option<String>>,
-    /// Environment names whose values are removed before `env` applies.
     #[serde(default)]
     pub remove_env_prefixes: Vec<String>,
     pub stdin: Option<String>,
@@ -658,62 +570,48 @@ pub struct SpawnWithStdinReply {
     pub stderr_truncated: bool,
 }
 
-/// Whether a started command is confined by the Process isolation switch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpawnConfine {
-    /// Follow the host's execution settings.
     #[default]
     Settings,
-    /// Run without the sandbox; for a command the user typed themselves.
     None,
 }
 
-/// Whether a started command's stdin is connected to a pipe.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpawnStdin {
-    /// Standard input is closed.
     #[default]
     Null,
-    /// Standard input is a pipe the caller writes with `write`.
     Pipe,
 }
 
-/// Whether a started command's stdout is captured or consumed as a byte stream.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StdoutSink {
-    /// Captured into the task's output and read with `read`/`output`/`tail`.
     #[default]
     Capture,
-    /// A byte stream consumed by `readOutput`; the task captures no stdout.
     Pipe,
 }
 
-/// Where a started command's stderr goes.
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StderrSink {
-    /// Merged into the task's captured output, as `exec` reports it.
     #[default]
     Merge,
-    /// The last `bytes` of stderr are kept in memory for `stderrTail`.
-    Tail { bytes: usize },
+    Tail {
+        bytes: usize,
+    },
 }
 
-/// A request to start a command on this execution node.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpawnRequest {
     pub task_id: String,
-    /// A shell command. Empty when `program` names the command instead.
     #[serde(default)]
     pub command: String,
-    /// A program started without a shell; exclusive with `command`.
     #[serde(default)]
     pub program: Option<String>,
-    /// The program's arguments, used only with `program`.
     #[serde(default)]
     pub args: Vec<String>,
     pub cwd: String,
@@ -729,15 +627,12 @@ pub struct SpawnRequest {
     pub stdout: StdoutSink,
     #[serde(default)]
     pub stderr: StderrSink,
-    /// Environment overrides; a `None` value removes the name.
     #[serde(default)]
     pub env: BTreeMap<String, Option<String>>,
-    /// Environment names whose values are removed before `env` applies.
     #[serde(default)]
     pub remove_env_prefixes: Vec<String>,
 }
 
-/// A request to consume a task's piped stdout.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadOutputRequest {
@@ -751,13 +646,10 @@ pub struct ReadOutputRequest {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadOutputReply {
-    /// The consumed bytes, base64.
     pub data: String,
-    /// Stdout closed and this reply drained the last bytes.
     pub eof: bool,
 }
 
-/// A request for a task's retained stderr tail.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StderrTailRequest {
@@ -769,9 +661,7 @@ pub struct StderrTailRequest {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StderrTailReply {
-    /// The retained tail bytes, base64.
     pub data: String,
-    /// Bytes before the returned tail were dropped.
     pub truncated: bool,
 }
 
@@ -779,7 +669,6 @@ pub struct StderrTailReply {
 #[serde(rename_all = "camelCase")]
 pub struct SpawnReply {
     pub task_id: String,
-    /// The capture path for `stdout: Capture`; absent for `stdout: Pipe`.
     pub output_path: Option<String>,
 }
 
@@ -870,7 +759,6 @@ impl From<command::CaptureError> for HostPlatformError {
     }
 }
 
-/// The process facts the `hostPlatform.info` operation answers.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostInfo {
@@ -887,11 +775,9 @@ pub struct HostInfo {
 
 #[rutis::service]
 impl HostPlatform {
-    /// Facts of the current process with an already resolved shell.
     pub fn current(shell: ShellStatus) -> io::Result<Self> {
         Self::from_facts(HostFacts::from_process(shell)?)
     }
-    /// A platform over facts a caller states, such as a test or an evaluation.
     pub fn from_facts(facts: HostFacts) -> io::Result<Self> {
         Ok(Self {
             home: facts.home,
@@ -909,12 +795,11 @@ impl HostPlatform {
             command_shutdown: CancellationToken::new(),
             command_workers: tokio_util::task::TaskTracker::new(),
             stopping: Arc::default(),
-            execution: facts.execution.map(Arc::new),
+            execution: facts.execution.clone(),
             toolchain: facts.toolchain.map(Arc::new),
             product_home: None,
         })
     }
-    /// The command for `spec` with a cleared environment; `stdin` is the caller's choice.
     fn command(spec: &ProcessSpec, stdin: Stdio) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&spec.executable);
         command
@@ -925,15 +810,12 @@ impl HostPlatform {
             .stdin(stdin);
         command
     }
-    /// Starts `spec` as the root of its own process tree.
     fn spawn_tree(&self, spec: ProcessSpec) -> io::Result<ProcessTree> {
         ProcessTree::spawn(Self::command(&spec, Stdio::null()))
     }
-    /// [`Self::spawn_tree`] with standard input connected to a pipe.
     pub(crate) fn spawn_tree_with_stdin(&self, spec: ProcessSpec) -> io::Result<ProcessTree> {
         ProcessTree::spawn(Self::command(&spec, Stdio::piped()))
     }
-    /// Runs one confined helper and returns its bounded result.
     pub async fn spawn_confined(
         &self,
         request: ConfinedRequest,
@@ -990,15 +872,11 @@ impl HostPlatform {
         })
     }
 
-    /// Composes the PATH a child process gets, as data. The served base is
-    /// UTF-8; a non-UTF-8 daemon PATH uses [`Self::child_path_process`] in
-    /// process and is not expressible through this face.
     pub fn child_path(&self, request: ChildPathRequest) -> Option<String> {
         self.child_path_process(&request.directories, OsStr::new(&request.base))
             .and_then(|path| path.to_str().map(str::to_owned))
     }
 
-    /// Removes a persistent-shell output directory below `execRoot`.
     pub async fn remove_output_directory(
         &self,
         request: RemoveOutputDirectoryRequest,
@@ -1017,7 +895,6 @@ impl HostPlatform {
             })
     }
 
-    /// Runs one configured command with stdin and returns its bounded result.
     pub async fn spawn_with_stdin(
         &self,
         request: SpawnWithStdinRequest,
@@ -1134,9 +1011,6 @@ impl HostPlatform {
         })
     }
 
-    /// [`Self::spawn`] with `stdin` written to the child's standard input,
-    /// which then closes. A child that exits before reading it does not fail
-    /// the start.
     fn spawn_with_stdin_process(
         &self,
         spec: ProcessSpec,
@@ -1151,11 +1025,7 @@ impl HostPlatform {
         Ok(tree)
     }
 
-    /// The execution switches as they stand before this process starts. A host
-    /// without the port fails here rather than running unsandboxed.
-    pub(crate) async fn execution_settings(
-        &self,
-    ) -> Result<crate::execution_settings::ExecutionSettings, ProcessSpecError> {
+    pub(crate) async fn execution_settings(&self) -> Result<Switches, ProcessSpecError> {
         let source = self.execution.as_ref().ok_or_else(|| ProcessSpecError {
             code: "isolation_config_invalid",
             reason:
@@ -1163,7 +1033,7 @@ impl HostPlatform {
                     .into(),
         })?;
         source
-            .read(CancellationToken::new())
+            .read(cancelled_on(&CancellationToken::new()))
             .await
             .map_err(|error| ProcessSpecError {
                 code: "isolation_config_invalid",
@@ -1171,8 +1041,6 @@ impl HostPlatform {
             })
     }
 
-    /// Reads the configured exec shell for this invocation without reloading
-    /// the plugin. Explicitly constructed platforms keep their supplied shell.
     pub async fn exec_shell(&self) -> ShellStatus {
         let mut resolved = self.shell.lock().await;
         if let Some((storage, root, relative)) = &self.shell_file {
@@ -1193,7 +1061,6 @@ impl HostPlatform {
         resolved.status.clone()
     }
 
-    /// The sandbox backend a new process would use.
     #[cfg(windows)]
     pub fn sandbox_backend(&self) -> SandboxBackend {
         SandboxBackend::Unavailable {
@@ -1201,13 +1068,11 @@ impl HostPlatform {
         }
     }
 
-    /// The sandbox backend a new process would use.
     #[cfg(target_os = "macos")]
     pub fn sandbox_backend(&self) -> SandboxBackend {
         SandboxBackend::Available
     }
 
-    /// The sandbox backend a new process would use.
     #[cfg(all(unix, not(target_os = "macos")))]
     pub fn sandbox_backend(&self) -> SandboxBackend {
         match isolation::bubblewrap(&self.env) {
@@ -1223,15 +1088,12 @@ impl HostPlatform {
         std::fs::canonicalize(&root).unwrap_or(root)
     }
 
-    /// The directory the persistent shell owns: `<home>/.dim/exec`.
     pub fn exec_root(&self) -> Result<String, HostPlatformError> {
         self.exec_root_path()
             .to_str()
             .map(str::to_owned)
             .ok_or_else(|| HostPlatformError::Invalid("the exec root path is not UTF-8".into()))
     }
-    /// The process facts a consumer needs, in one call. Resolves the exec
-    /// shell; in-process callers that need only captured facts read the fields.
     pub async fn info(&self) -> Result<HostInfo, HostPlatformError> {
         let home = self
             .home
@@ -1291,8 +1153,6 @@ impl HostPlatform {
         }
     }
 
-    /// Starts a command on this node and returns the task id and output path.
-    /// Requires the plugin-built owner.
     pub async fn spawn(
         &self,
         request: SpawnRequest,
@@ -1399,9 +1259,6 @@ impl HostPlatform {
         })
     }
 
-    /// Waits for a task's terminal record. `timeoutMs` stops the wait and
-    /// answers `running`; it never kills the task. `cancelled` ends only the
-    /// wait. Use `kill` to stop the task.
     pub async fn wait(
         &self,
         request: WaitRequest,
@@ -1417,15 +1274,12 @@ impl HostPlatform {
         }
     }
 
-    /// Closes a started command's stdin pipe, if it has one, so a server that
-    /// reads until EOF can exit on its own.
     pub async fn close_stdin(&self, request: TaskRequest) -> Result<(), HostPlatformError> {
         let command = self.command_task(&request.task_id)?;
         command.close_stdin().await;
         Ok(())
     }
 
-    /// Kills a task's process tree.
     pub async fn kill(&self, request: TaskRequest) -> Result<(), HostPlatformError> {
         let task = self
             .task(&request.task_id)
@@ -1469,12 +1323,6 @@ impl HostPlatform {
                 if task.wait(Some(SHELL_COMMAND_STOP_WAIT_MS)).await.status != WaitStatus::Running {
                     return Ok(());
                 }
-                // A command still running after the interrupt did not end
-                // inside the live shell (some shells abort the whole wrapper
-                // line, so no end marker can print). The command runs in the
-                // terminal's foreground process group, which a shell that
-                // aborts the line leaves running; signal it before terminating
-                // the shell, whose sweep records the command's terminal.
                 command.shell.kill_foreground_group().await;
                 command.shell.terminate();
                 if task.wait(Some(SHELL_COMMAND_STOP_WAIT_MS)).await.status == WaitStatus::Running {
@@ -1592,7 +1440,6 @@ impl HostPlatform {
         }
     }
 
-    /// Releases an ended task's record.
     pub async fn settle(&self, request: TaskRequest) -> Result<(), HostPlatformError> {
         let Some(task) = self.task(&request.task_id) else {
             return Ok(());
@@ -1636,8 +1483,6 @@ impl HostPlatform {
         }
     }
 
-    /// Starts a persistent PTY shell on this node and returns the task id.
-    /// Requires the plugin-built owner.
     pub async fn shell(&self, request: ShellRequest) -> Result<SpawnReply, HostPlatformError> {
         if request.task_id.is_empty()
             || request.task_id.contains(['/', '\\', '\0', ':'])
@@ -1682,7 +1527,6 @@ impl HostPlatform {
         })
     }
 
-    /// Writes bytes to a shell task.
     pub async fn write(&self, request: ShellWrite) -> Result<(), HostPlatformError> {
         let task = self
             .task(&request.task_id)
@@ -1883,7 +1727,6 @@ impl HostPlatform {
         Ok(())
     }
 
-    /// Resizes a shell task's PTY.
     pub async fn resize(&self, request: ShellResize) -> Result<(), HostPlatformError> {
         let task = self
             .task(&request.task_id)
@@ -1904,7 +1747,6 @@ impl HostPlatform {
             .map_err(|error| HostPlatformError::Io(error.to_string()))
     }
 
-    /// Reads a page of a task's captured output.
     pub async fn output(
         &self,
         request: OutputRequest,
@@ -1999,8 +1841,6 @@ impl HostPlatform {
         })
     }
 
-    /// Consumes a task's piped stdout. Only a task started with
-    /// `stdout: "pipe"` has a readable stream.
     pub async fn read_output(
         &self,
         request: ReadOutputRequest,
@@ -2025,7 +1865,6 @@ impl HostPlatform {
         })
     }
 
-    /// Answers the stderr tail a task kept with `stderr: { tail: { bytes } }`.
     pub async fn stderr_tail(
         &self,
         request: StderrTailRequest,
@@ -2047,7 +1886,6 @@ impl HostPlatform {
         })
     }
 
-    /// Writes the captured output to the task's log file and returns its path.
     pub async fn retain_output(
         &self,
         request: TaskRequest,
@@ -2066,7 +1904,6 @@ impl HostPlatform {
         Ok(OutputPathReply { output_path })
     }
 
-    /// Reads the bounded live tail of a task.
     pub async fn tail(
         &self,
         request: TaskRequest,
@@ -2109,8 +1946,6 @@ impl HostPlatform {
         }
         self.tail_by_id(&request.task_id).await.map_err(Into::into)
     }
-    /// Resolves the persistent shell: bash, zsh, pwsh, or Windows PowerShell.
-    /// Other shells fall back per the platform rules.
     pub async fn persistent_shell(&self) -> ShellStatus {
         match self.exec_shell().await {
             ShellStatus::Available(runtime) => match runtime.edition {
@@ -2154,10 +1989,6 @@ const RUNTIME_BIN_ENV_KEYS: [&str; 5] = [
 const PLUGIN_BIN_DIRS_ENV: &str = "DIMCODE_PLUGIN_BIN_DIRS";
 
 impl HostPlatform {
-    /// The downloaded runtimes installed under the plan in effect, node first;
-    /// empty without the port. An entry whose bin directory is not inside its
-    /// archive directory is skipped: the sandbox grant is the root, so the two
-    /// must nest.
     fn installed_toolchains(&self) -> Vec<InstalledToolchain> {
         let Some(source) = self.toolchain.as_ref() else {
             return Vec::new();
@@ -2180,12 +2011,6 @@ impl HostPlatform {
             .collect()
     }
 
-    /// The PATH a child gets: the host's embedding `directories` first, then
-    /// `base` (the PATH it would get with no installed runtime), then the
-    /// toolchain bin directories not already in either. `None` when nothing is
-    /// appended, so the caller leaves the child's PATH as it is. `base` may be
-    /// a login shell's literal `$PATH`, which is only expanded when the
-    /// command runs.
     fn child_path_process(&self, directories: &[String], base: &OsStr) -> Option<OsString> {
         let windows = self.os == Os::Windows;
         let bins: Vec<PathBuf> = self
@@ -2197,8 +2022,6 @@ impl HostPlatform {
         (!additions.is_empty()).then(|| compose_path(directories, base, &additions, windows))
     }
 
-    /// Builds a command with the current exec shell and returns that same shell.
-    /// Tool policies and cwd argument resolution belong to the caller.
     async fn build_process_spec(
         &self,
         command: &str,
@@ -2286,8 +2109,6 @@ impl HostPlatform {
         ))
     }
 
-    /// Builds a command that runs `program` with `args` directly, without a
-    /// shell, on this host's captured environment.
     async fn direct_process_spec(
         &self,
         program: &str,
@@ -2325,11 +2146,8 @@ fn windows_network_share(path: &Path) -> bool {
         || (normalized.starts_with("\\\\") && !normalized.starts_with("\\\\?\\"))
 }
 
-/// TS `buildEnv`: the service start environment with forced overrides.
 fn build_env(platform: &HostPlatform) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = platform.env.clone();
-    // The daemon's own home, not one the shell happened to export: a child
-    // that reads `DIMCODE_HOME` must reach this daemon.
     env.retain(|(key, _)| key != "DIMCODE_HOME");
     if let Some(home) = &platform.product_home {
         env.push(("DIMCODE_HOME".into(), home.clone().into_os_string()));
@@ -2358,7 +2176,6 @@ fn build_env(platform: &HostPlatform) -> Vec<(OsString, OsString)> {
     env
 }
 
-/// Whether an environment name is `name`; Windows names are case insensitive.
 fn env_name_eq(name: &OsStr, key: &str) -> bool {
     if cfg!(windows) {
         name.to_string_lossy().eq_ignore_ascii_case(key)
@@ -2367,7 +2184,6 @@ fn env_name_eq(name: &OsStr, key: &str) -> bool {
     }
 }
 
-/// Whether a UTF-8 environment name from a request names `PATH`.
 fn env_name_is_path(key: &str) -> bool {
     if cfg!(windows) {
         key.eq_ignore_ascii_case("PATH")
@@ -2376,8 +2192,6 @@ fn env_name_is_path(key: &str) -> bool {
     }
 }
 
-/// Whether an environment name starts with `prefix`, comparing case
-/// insensitively as the configured-command face does.
 fn env_name_has_prefix(name: &OsStr, prefix: &str) -> bool {
     name.to_string_lossy()
         .to_ascii_uppercase()
@@ -2388,7 +2202,6 @@ fn env_str<'a>(env: &'a [(OsString, OsString)], key: &str) -> Option<&'a str> {
     crate::host_platform::env_var(env, key).and_then(|value| value.to_str())
 }
 
-/// Product runtime directories that a login shell may drop from `PATH`.
 fn runtime_path_entries(env: &[(OsString, OsString)], windows_paths: bool) -> Vec<String> {
     let mut output: Vec<String> = vec![];
     let mut push = |entry: String| {
@@ -2419,8 +2232,6 @@ fn quote_posix(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// Whether two PATH entries name the same directory. Windows compares case
-/// insensitively, as its environment does.
 fn path_entry_matches(entry: &OsStr, directory: &Path, windows: bool) -> bool {
     if windows {
         entry
@@ -2431,9 +2242,6 @@ fn path_entry_matches(entry: &OsStr, directory: &Path, windows: bool) -> bool {
     }
 }
 
-/// `directories` not already among `host` or `base`'s entries, in their order.
-/// A base that is a login shell's literal `$PATH` matches nothing, because its
-/// entries are only known when the command runs.
 fn new_path_entries(
     host: &[String],
     base: &OsStr,
@@ -2455,8 +2263,6 @@ fn new_path_entries(
     added
 }
 
-/// The child's PATH in its fixed order: `host`, then `base`, then
-/// `directories`.
 fn compose_path(host: &[String], base: &OsStr, directories: &[PathBuf], windows: bool) -> OsString {
     let separator = if windows { ";" } else { ":" };
     let mut segments: Vec<OsString> = host.iter().map(OsString::from).collect();
@@ -2478,9 +2284,6 @@ fn compose_path(host: &[String], base: &OsStr, directories: &[PathBuf], windows:
     value
 }
 
-/// Appends the toolchain directories to the child environment's `PATH`; the
-/// PowerShell and cmd shells, and every process they start, resolve commands
-/// from it. Their separator is `;`.
 fn append_toolchain_path(
     env: &mut Vec<(OsString, OsString)>,
     directories: &[PathBuf],
@@ -2503,7 +2306,6 @@ fn append_toolchain_path(
     }
 }
 
-/// TS `prependRuntimePathForPosixCommand`.
 async fn prepend_runtime_path(
     command: &str,
     env: &[(OsString, OsString)],
@@ -2608,7 +2410,6 @@ fn git_bash_cygpath(bash: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Runs a product helper and returns its stdout.
 async fn capture(platform: &HostPlatform, spec: ProcessSpec) -> Result<String, String> {
     let mut tree = platform
         .spawn_tree(spec)
@@ -2625,7 +2426,6 @@ async fn capture(platform: &HostPlatform, spec: ProcessSpec) -> Result<String, S
     String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
-/// A variable of an environment snapshot; names are case-insensitive on Windows.
 pub(crate) fn env_var<'a>(env: &'a [(OsString, OsString)], name: &str) -> Option<&'a OsStr> {
     env.iter()
         .find(|(key, _)| {
@@ -2639,33 +2439,23 @@ pub(crate) fn env_var<'a>(env: &'a [(OsString, OsString)], name: &str) -> Option
         .map(|(_, value)| value.as_os_str())
 }
 
-/// Handle of a started process tree. Exactly one owner holds it. Dropping it
-/// keeps the descendants only when the root exited on its own and was reaped
-/// by [`Self::wait`] with no termination requested (as in TS); otherwise it
-/// kills whatever is left, including after a [`Self::terminate`] that could
-/// not confirm the tree empty.
 pub struct ProcessTree {
     child: Child,
     #[cfg(unix)]
     pid: u32,
     reaped: bool,
-    /// A termination was requested; the tree is no longer released on drop.
     terminating: bool,
-    /// The termination confirmed that no process is left.
     terminated: bool,
     #[cfg(windows)]
     job: native::Job,
     temporary: Option<TemporaryDirectory>,
 }
 impl ProcessTree {
-    /// Starts a command in its own process tree with piped stdout and stderr.
-    /// The caller controls stdin, arguments, environment and working directory.
     pub fn spawn(mut command: tokio::process::Command) -> io::Result<Self> {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         native::spawn(command)
     }
 
-    /// Keeps the tree's isolated TMPDIR until this handle is dropped.
     pub(crate) fn hold(&mut self, temporary: Option<TemporaryDirectory>) {
         self.temporary = temporary;
     }
@@ -2678,13 +2468,11 @@ impl ProcessTree {
     pub(crate) fn stdin(&mut self) -> Option<ChildStdin> {
         self.child.stdin.take()
     }
-    /// Waits for the root process; cancel safe.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.child.wait().await?;
         self.reaped = true;
         Ok(status)
     }
-    /// Terminates every process of the tree and confirms that none is left.
     pub async fn terminate(&mut self) -> io::Result<()> {
         if !self.terminated {
             self.terminating = true;
@@ -2693,7 +2481,6 @@ impl ProcessTree {
         }
         Ok(())
     }
-    /// The root exited on its own and was reaped: its descendants stay.
     fn released(&self) -> bool {
         self.reaped && !self.terminating
     }
@@ -2718,28 +2505,16 @@ impl Drop for ProcessTree {
 
 #[derive(Debug, Clone)]
 pub struct HostPlatformConfig {
-    /// The execution switches, provided by the App Server's `ExecutionSettings`
-    /// part. Every assembly that starts processes declares it (ADR 011 D1).
-    pub execution: Key<ExecutionSettingsHost>,
-    /// The installed runtimes, provided by the App Server's `ToolchainSource`
-    /// part. An assembly that installs none declares a fixed source with no
-    /// directories.
+    pub execution: Key<ExecutionSettings>,
     pub toolchain: Key<ToolchainSourceHost>,
-    /// `exec-shell.json`: FileStorage root index and relative path. `None`
-    /// means the profile has no home; the shell is resolved automatically.
     pub exec_shell_file: Option<(usize, PathBuf)>,
-    /// The user home the platform reports. `None` uses the process home; a
-    /// host that runs with an isolated home sets it, so every capability
-    /// resolves `~` and the user Skill root inside that home.
     pub home: Option<PathBuf>,
 }
 
-/// Process plugin providing `P:HostPlatform`.
 pub struct HostPlatformPlugin {
     config: HostPlatformConfig,
-    /// File storage only when a local configuration source is configured.
     storage: Option<Key<FileStorage>>,
-    execution: Key<ExecutionSettingsHost>,
+    execution: Key<ExecutionSettings>,
     toolchain: Key<ToolchainSourceHost>,
     product_home: Option<PathBuf>,
 }
@@ -2758,14 +2533,11 @@ impl HostPlatformPlugin {
             product_home: None,
         })
     }
-    /// The product home a started process reads as `DIMCODE_HOME`: the home
-    /// the host serves, or `None` for a host that serves none.
     pub fn with_product_home(mut self, home: Option<PathBuf>) -> Self {
         self.product_home = home;
         self
     }
 }
-/// File storage only when a local configuration source is configured.
 fn uses_storage(config: &HostPlatformConfig) -> bool {
     config.exec_shell_file.is_some()
 }
@@ -2867,8 +2639,6 @@ async fn read_config(
     }
 }
 
-/// Resolves the exec shell from the `exec-shell.json` read result (`None`
-/// when missing, `Err` with the reason when unreadable) and `env`.
 pub async fn resolve_shell(
     config: Result<Option<Vec<u8>>, String>,
     env: &[(OsString, OsString)],
@@ -2986,11 +2756,9 @@ struct Candidate {
 }
 struct Detection {
     shells: Vec<Candidate>,
-    /// Index into `shells` and how it was chosen.
     auto: Option<(usize, ShellSource)>,
 }
 
-/// Directories of `PATH`; Windows strips one pair of outer quotes (ADR 020).
 fn path_entries(env: &[(OsString, OsString)]) -> Vec<PathBuf> {
     let Some(value) = env_var(env, "PATH") else {
         return vec![];
@@ -3163,9 +2931,6 @@ mod unix {
         unsafe { libc::kill(-(pid as libc::pid_t), signal) };
     }
 
-    /// Kills every descendant that still names `pid` as an ancestor, then the
-    /// root group. A child that started its own session is not in the root
-    /// group, so the `/proc` walk is the part that reaches it.
     pub fn kill_tree(pid: u32) {
         fn children(pid: u32) -> Vec<u32> {
             let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
@@ -3190,7 +2955,6 @@ mod unix {
         unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
     }
 
-    /// True once the root is reaped and the group has no member left.
     async fn group_gone(tree: &mut ProcessTree, pid: u32, within: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + within;
         loop {
@@ -3214,8 +2978,6 @@ mod unix {
 
     pub async fn terminate(tree: &mut ProcessTree) -> io::Result<()> {
         let pid = tree.pid;
-        // An empty group keeps no member, so its id is free for reuse: do not
-        // signal it. A tree that left nothing costs one probe, no grace.
         if group_gone(tree, pid, Duration::ZERO).await {
             return Ok(());
         }
@@ -3508,7 +3270,6 @@ mod windows {
         candidates
     }
 
-    /// Numeric-aware descending order of installation directory names.
     fn natural_order(left: &str, right: &str) -> std::cmp::Ordering {
         let key = |value: &str| {
             value
@@ -3559,7 +3320,6 @@ mod windows {
         }
     }
 
-    /// Direct spawn with closed stdin, no profile, hidden window and a bound.
     async fn probe(path: &Path, edition: Edition) -> bool {
         let mut command = tokio::process::Command::new(path);
         command
@@ -3607,7 +3367,6 @@ mod windows {
         Detection { shells, auto }
     }
 
-    /// A Job Object whose closing kills the processes left in it.
     pub struct Job(HANDLE);
     unsafe impl Send for Job {}
     unsafe impl Sync for Job {}
@@ -3640,11 +3399,9 @@ mod windows {
                 Ok(())
             }
         }
-        /// After a normal exit descendants stay, as in TS.
         pub fn keep_processes(&self) {
             let _ = self.limit(0);
         }
-        /// Adds a running process by pid; its later children join too.
         pub fn assign(&self, pid: u32) -> io::Result<()> {
             // SAFETY: the process handle is closed below.
             unsafe {
@@ -3660,7 +3417,6 @@ mod windows {
             }
             Ok(())
         }
-        /// Terminates every process in the job.
         pub fn terminate(&self, code: u32) -> io::Result<()> {
             // SAFETY: the job handle is live.
             if unsafe { TerminateJobObject(self.0, code) } == 0 {
@@ -3694,7 +3450,6 @@ mod windows {
         }
     }
 
-    /// Resumes the threads of a process created suspended.
     fn resume(pid: u32) -> io::Result<()> {
         // SAFETY: snapshot handle is closed below; entries are sized.
         unsafe {
@@ -3725,7 +3480,6 @@ mod windows {
         }
     }
 
-    /// Terminates `pid` and its descendants, found through parent links.
     pub fn terminate_tree(pid: u32) -> io::Result<()> {
         // SAFETY: snapshot handle is closed below; entries are sized.
         let parents = unsafe {
@@ -3813,14 +3567,12 @@ mod windows {
     }
 }
 
-/// Terminal dimensions for PTY spawn.
 #[derive(Debug, Clone, Copy)]
 pub struct PtySize {
     pub cols: u16,
     pub rows: u16,
 }
 
-/// A child process running under a PTY master.
 pub struct PtyProcessTree {
     child: Box<dyn portable_pty::Child + Send>,
     master: Box<dyn portable_pty::MasterPty + Send>,
@@ -3837,11 +3589,9 @@ pub struct PtyProcessTree {
 }
 
 impl PtyProcessTree {
-    /// Keeps the shell's isolated TMPDIR until this handle is dropped.
     pub(crate) fn hold(&mut self, temporary: Option<TemporaryDirectory>) {
         self.temporary = temporary;
     }
-    /// Resolve a job reported by this PTY into the host's process identity.
     pub(crate) fn job_pid(&self, reported: u32) -> io::Result<u32> {
         if reported == 0 || (cfg!(unix) && reported > i32::MAX as u32) {
             return Err(io::Error::new(
@@ -3908,16 +3658,12 @@ impl PtyProcessTree {
         }
     }
 
-    /// Takes the reader half for a dedicated reader thread; only the
-    /// writer stays with the handle.
     pub fn take_reader(&mut self) -> Box<dyn std::io::Read + Send> {
         self.reader.take().expect("pty reader already taken")
     }
-    /// Writes bytes to the PTY master.
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.writer.write_all(bytes)
     }
-    /// Resizes the PTY.
     pub fn resize(&self, size: PtySize) -> io::Result<()> {
         self.master
             .resize(portable_pty::PtySize {
@@ -3928,13 +3674,11 @@ impl PtyProcessTree {
             })
             .map_err(io::Error::other)
     }
-    /// Waits for the root process; cancel safe.
     pub fn wait(&mut self) -> io::Result<portable_pty::ExitStatus> {
         self.child.wait().inspect(|_| {
             self.reaped = true;
         })
     }
-    /// The process exit status if it has already exited.
     pub fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
         self.child.try_wait().inspect(|status| {
             if status.is_some() {
@@ -3942,14 +3686,11 @@ impl PtyProcessTree {
             }
         })
     }
-    /// Terminates every process of the tree and confirms that none is left.
     pub async fn terminate(&mut self) -> io::Result<()> {
         if !self.terminated {
             self.terminating = true;
             #[cfg(unix)]
             {
-                // The command an interactive shell is running leads the
-                // terminal's foreground group, outside the shell's own.
                 let foreground = self.kill_foreground_group();
                 native::kill_tree(self.pid);
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -3978,9 +3719,6 @@ impl PtyProcessTree {
         }
         Ok(())
     }
-    /// Signals the terminal's foreground process group, where an interactive
-    /// shell runs the command it is executing, and answers its leader when that
-    /// group is not the shell's own.
     pub(crate) fn kill_foreground_group(&self) -> Option<u32> {
         #[cfg(unix)]
         {
@@ -3997,7 +3735,6 @@ impl PtyProcessTree {
             None
         }
     }
-    /// The root exited on its own and was reaped: its descendants stay.
     fn released(&self) -> bool {
         self.reaped && !self.terminating
     }
@@ -4070,8 +3807,6 @@ async fn observe_job_release(
     }
 }
 
-/// Kills a background job and confirms it is gone: the process group it leads
-/// on POSIX, the process tree under it on Windows.
 pub async fn kill_job(pid: u32, tree: Option<Vec<u32>>) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -4209,7 +3944,6 @@ impl HostPlatform {
         }
     }
 
-    /// Starts `spec` as the root of a PTY process tree.
     fn spawn_pty(&self, spec: ProcessSpec, size: PtySize) -> io::Result<PtyProcessTree> {
         let pty_system = portable_pty::native_pty_system();
         let pty = pty_system
@@ -4252,10 +3986,6 @@ impl HostPlatform {
         })
     }
 
-    /// Removes `path`, one persistent shell output directory below
-    /// [`exec_root`](Self::exec_root), and syncs its parent. An absent
-    /// directory counts as removed. The caller has decided with the
-    /// ownership rows that no Session still needs it (ADR 013 D4).
     fn remove_exec_directory(&self, path: &Path) -> io::Result<()> {
         if !path.is_absolute()
             || path
@@ -4364,7 +4094,6 @@ fn find_executable(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// The name of the signal that ended a process, as `exec` reports it.
 #[cfg(unix)]
 pub fn signal_name(status: ExitStatus) -> Option<String> {
     use std::os::unix::process::ExitStatusExt;
@@ -4412,7 +4141,7 @@ pub(crate) mod shell {
     use tokio::sync::{Mutex as AsyncMutex, watch};
     use tokio_util::sync::CancellationToken;
 
-    const RETAINED: usize = 64 * 1024;
+    const RETAINED_BYTES: usize = 64 * 1024;
 
     #[derive(Default)]
     struct Capture {
@@ -4788,7 +4517,7 @@ pub(crate) mod shell {
     }
 
     impl HostPlatform {
-        pub(crate) async fn start_shell(
+        pub(super) async fn start_shell(
             &self,
             id: &str,
             cwd: &Path,
@@ -4924,9 +4653,9 @@ pub(crate) mod shell {
                     }
                     capture.total += chunk.len() as u64;
                     capture.text.push_str(&chunk);
-                    if capture.text.len() > RETAINED {
+                    if capture.text.len() > RETAINED_BYTES {
                         let dropped =
-                            capture.text.len() - tail_bytes(&capture.text, RETAINED).len();
+                            capture.text.len() - tail_bytes(&capture.text, RETAINED_BYTES).len();
                         capture.text.drain(..dropped);
                     }
                     let room = (crate::host_platform::output::OUTPUT_FILE_BYTE_LIMIT as usize)
@@ -4953,9 +4682,9 @@ pub(crate) mod shell {
                     let mut capture = pump.capture.lock().unwrap();
                     capture.total += tail.len() as u64;
                     capture.text.push_str(&tail);
-                    if capture.text.len() > RETAINED {
+                    if capture.text.len() > RETAINED_BYTES {
                         let dropped =
-                            capture.text.len() - tail_bytes(&capture.text, RETAINED).len();
+                            capture.text.len() - tail_bytes(&capture.text, RETAINED_BYTES).len();
                         capture.text.drain(..dropped);
                     }
                     let room = (crate::host_platform::output::OUTPUT_FILE_BYTE_LIMIT as usize)
@@ -5015,8 +4744,6 @@ pub(crate) mod shell {
                     reader_finished,
                 )
                 .await;
-                // A job outlives its shell only until it is released: confirm
-                // that before the shell's terminal sweeps it to its own.
                 for child in worker.children_list() {
                     if child.is_terminal() {
                         continue;
@@ -5548,9 +5275,7 @@ impl HostPlatform {
     }
 }
 
-/// Reads at most `limit` bytes and drains the rest, so the writer never
-/// blocks; the bool says more was written.
-async fn read_capped<R: AsyncRead + Unpin>(reader: &mut R, limit: usize) -> (Vec<u8>, bool) {
+async fn read_capped<R: AsyncRead + Unpin>(reader: &mut R, limit_bytes: usize) -> (Vec<u8>, bool) {
     let mut kept = Vec::new();
     let mut buffer = [0u8; 8192];
     let mut overflow = false;
@@ -5558,7 +5283,7 @@ async fn read_capped<R: AsyncRead + Unpin>(reader: &mut R, limit: usize) -> (Vec
         match reader.read(&mut buffer).await {
             Ok(0) | Err(_) => return (kept, overflow),
             Ok(read) => {
-                let room = limit.saturating_sub(kept.len());
+                let room = limit_bytes.saturating_sub(kept.len());
                 if read <= room {
                     kept.extend_from_slice(&buffer[..read]);
                 } else {
@@ -5591,14 +5316,12 @@ mod tests {
         testing::platform_with(facts)
     }
 
-    /// A toolchain whose archive directory is `bin`'s parent.
     fn toolchain(bin: &str) -> InstalledToolchain {
         let bin = PathBuf::from(bin);
         let root = bin.parent().expect("a parent").to_path_buf();
         InstalledToolchain { bin, root }
     }
 
-    /// `entries` as a PATH, in the platform's own separator.
     fn joined(entries: &[&str]) -> String {
         std::env::join_paths(entries)
             .expect("the entries are PATH components")
@@ -5727,13 +5450,10 @@ mod tests {
         );
     }
 
-    /// The sandbox grants the installed runtime's directory read-only, so a
-    /// confined command runs a program Dim downloaded. Without the grant
-    /// Seatbelt denies the read.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_confined_command_reads_the_installed_runtimes_directory() {
-        use crate::execution_settings::ExecutionSettings;
+        use crate::execution_settings::Switches;
         use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!(
             "dim-toolchain-confined-{}",
@@ -5755,10 +5475,10 @@ mod tests {
         }))
         .unwrap();
         facts.env = vec![];
-        facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings {
+        facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
             sandbox: true,
             network: false,
-        }));
+        })));
         facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
             bin: bin.clone(),
             root: archive.clone(),

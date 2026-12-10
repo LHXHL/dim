@@ -23,10 +23,6 @@ pub struct SessionGrant {
 }
 
 impl SessionGrant {
-    /// Whether this grant permits `target` for `mode`. Paths are canonical;
-    /// a file grant matches only its exact path and a directory grant matches
-    /// the path and its children by component. A write grant also permits
-    /// reads.
     pub fn matches(&self, target: &Path, mode: GrantMode) -> bool {
         if mode == GrantMode::Write && self.mode != GrantMode::Write {
             return false;

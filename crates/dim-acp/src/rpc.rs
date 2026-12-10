@@ -1,5 +1,3 @@
-//! One owned native connection multiplexes calls and reliable notifications.
-
 use agent_client_protocol::Error;
 use dim_client::{Client, Message};
 use serde::de::DeserializeOwned;
@@ -88,7 +86,6 @@ impl Rpc {
     }
 
     pub(crate) fn supports(&self, method: &str) -> bool {
-        // These v3 baseline calls are not repeated in hello.features.
         matches!(
             method,
             "session.attach"
@@ -272,7 +269,6 @@ async fn drive(
     let _ = notices.try_send(Native::Closed);
 }
 
-/// Records the Session a call binds, so a graceful close detaches every one.
 fn track(attached: &mut HashSet<String>, call: &Call) {
     let Some(id) = call.params.get("sessionId").and_then(Value::as_str) else {
         return;
@@ -288,8 +284,6 @@ fn track(attached: &mut HashSet<String>, call: &Call) {
     }
 }
 
-/// Why a call could not be sent: an oversized request is the caller's fault
-/// and the connection survives it, anything else is the connection's.
 fn send_error(error: dim_client::Error) -> Error {
     if error
         .downcast_ref::<dim_client::RequestTooLarge>()

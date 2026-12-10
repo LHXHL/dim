@@ -139,23 +139,81 @@ async fn loopback_capture_rejects_other_paths_without_consuming_the_callback() {
 #[test]
 fn conversation_windows_keep_atomic_pages_and_their_raw_cursors() {
     use dim_client::{
-        window::Window,
+        window::{
+            DisplayMode, EARLIER_ENTRIES, EARLIER_ENTRIES_LIMIT, INITIAL_ENTRIES,
+            INITIAL_ENTRIES_LIMIT, Window,
+        },
         wire::{DisplayPage, EventContent, HistoryWindow},
     };
     let event = |at| json!({"id":format!("event-{at}"),"sequence":at,"create_at":at,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"message"}]}}});
     let mut window = Window::default();
-    let params = window.params_with_display("session", "main", true, true);
+    let params = window.params_with_display("session", "main", DisplayMode::Transcript);
     assert_eq!(params["limit"], 32);
     assert_eq!(params["transcript"], true);
+    assert!(params.get("entries").is_none());
     assert!(params.get("latestTurn").is_none());
+    let entry_params = window.params_with_display("session", "main", DisplayMode::Entries);
+    assert_eq!(entry_params["tail"], true);
+    assert_eq!(entry_params["transcript"], true);
+    assert_eq!(entry_params["entries"], INITIAL_ENTRIES);
+    assert_eq!(entry_params["limit"], INITIAL_ENTRIES_LIMIT);
+    assert!(entry_params.get("latestTurn").is_none());
     let empty: HistoryWindow = serde_json::from_value(
         json!({"events":[],"through":302,"nextAfter":302,"nextBefore":302,"done":false}),
     )
     .unwrap();
     assert!(!window.push(empty).unwrap());
     assert_eq!(
-        window.params_with_display("session", "main", true, true)["limit"],
+        window.params_with_display("session", "main", DisplayMode::Transcript)["limit"],
         64
+    );
+    let next_entry_params = window.params_with_display("session", "main", DisplayMode::Entries);
+    assert_eq!(next_entry_params["entries"], EARLIER_ENTRIES);
+    assert_eq!(next_entry_params["limit"], EARLIER_ENTRIES_LIMIT);
+    assert_eq!(next_entry_params["before"], 302);
+    assert_eq!(
+        DisplayMode::negotiate(|name| matches!(
+            name,
+            "session.history.display"
+                | "session.history.detail"
+                | "session.history.display.tail"
+                | "session.history.display.transcript"
+                | "session.history.display.entries"
+        )),
+        DisplayMode::Entries
+    );
+    assert_eq!(
+        DisplayMode::negotiate(|name| matches!(
+            name,
+            "session.history.display"
+                | "session.history.detail"
+                | "session.history.display.transcript"
+                | "session.history.display.entries"
+        )),
+        DisplayMode::Transcript,
+        "entries requires tail as well as transcript"
+    );
+    assert_eq!(
+        DisplayMode::negotiate(|name| matches!(
+            name,
+            "session.history.display"
+                | "session.history.detail"
+                | "session.history.display.tail"
+                | "session.history.display.entries"
+        )),
+        DisplayMode::Tail,
+        "entries requires transcript as well as tail"
+    );
+    assert_eq!(
+        DisplayMode::negotiate(|name| matches!(
+            name,
+            "session.history.display"
+                | "session.history.display.tail"
+                | "session.history.display.transcript"
+                | "session.history.display.entries"
+        )),
+        DisplayMode::Legacy,
+        "entries requires session.history.detail"
     );
     let page: HistoryWindow = serde_json::from_value(json!({"events":(1..=301).map(event).collect::<Vec<_>>(),"through":302,"nextAfter":301,"nextBefore":1,"done":true})).unwrap();
     assert!(window.push(page).unwrap());
@@ -335,9 +393,6 @@ async fn a_hello_with_features_falls_back_once_for_an_older_daemon() {
     server.await.unwrap();
 }
 
-/// The local frame check is what a management request over 16 MiB meets: the
-/// request at the limit goes out, and the one byte over it fails with
-/// `RequestTooLarge` without reaching the socket.
 #[tokio::test]
 async fn a_request_at_the_frame_limit_is_sent_and_one_byte_over_is_refused_locally() {
     let home = tempfile::tempdir_in("/tmp").unwrap();

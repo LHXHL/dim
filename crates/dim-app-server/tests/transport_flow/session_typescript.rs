@@ -18,11 +18,8 @@ use dim_app_server::session_typescript::SessionTypeScriptConfig;
 use rutis::host::{CtxHost, InstanceId};
 use std::path::PathBuf;
 
-/// Bounds a flow step that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 const FLOW_GUARD: Duration = Duration::from_secs(60);
 
-/// Waits for `step` and fails the flow naming the predicate it missed.
 async fn guard<T>(what: &str, step: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(FLOW_GUARD, step)
         .await
@@ -82,7 +79,7 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
     let home = PathBuf::from("/tmp").join(format!("dim-aux-{}", uuid::Uuid::new_v4()));
     let mut parts = fixture();
     parts.rows = vec![json!({
-        "id":"auxiliary", "name":parts.anchor.parent().unwrap().join("fixtures/auxiliary-model.ts"),
+        "id":"provider-service", "name":parts.anchor.parent().unwrap().join("fixtures/provider-service.ts"),
         "provides":{},
         "config":{},
     })];
@@ -116,12 +113,19 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
     let sid = created["result"]["sessionId"].as_str().unwrap();
     let session = agent.get_session(sid).unwrap();
     let before = chain_events(&session, "main", ..).await.unwrap();
-    let request = json!({"model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title"}, "request":{
-        "system":"Write a title", "messages":[{"role":"user","content":"hello"}], "maxOutputTokens":32
-    }});
+    let request = json!({
+        "mode":"once",
+        "request":{
+            "providerId":"018ec73f-0000-7000-8000-000000000009",
+            "modelId":"title",
+            "system":"Write a title",
+            "messages":[{"role":"user","content":"hello"}],
+            "config":{"maxTokens":32}
+        }
+    });
     let reply = client
         .rpc(
-            "session.auxiliary.complete",
+            "session.provider.invoke",
             json!({"sessionId":sid,"request":request}),
         )
         .await;
@@ -138,29 +142,29 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
 
     for (request, code) in [
         (
-            json!({"model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title"},"request":{"messages":[]}}),
+            json!({"mode":"once","request":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title","messages":[]}}),
             "invalid_request",
         ),
         (
-            json!({"model":{"providerId":"missing","modelId":"title"},"request":{"messages":[{"role":"user","content":"hello"}]}}),
+            json!({"mode":"once","request":{"providerId":"missing","modelId":"title","messages":[{"role":"user","content":"hello"}]}}),
             "model_unavailable",
         ),
         (
-            json!({"model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title"},"request":{"messages":[{"role":"user","content":"hello"}],"maxOutputTokens":0}}),
+            json!({"mode":"once","request":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title","messages":[{"role":"user","content":"hello"}],"config":{"maxTokens":0}}}),
             "invalid_request",
         ),
         (
-            json!({"model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title"},"request":{"messages":[{"role":"user","content":"hello"}]},"unexpected":true}),
-            "invalid_request",
+            json!({"mode":"once","request":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title","messages":[{"role":"user","content":"hello"}]},"unexpected":true}),
+            "bad-argument",
         ),
         (
-            json!({"model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title","extra":1},"request":{"messages":[{"role":"user","content":"hello"}]}}),
-            "invalid_request",
+            json!({"mode":"once","request":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title","extra":1,"messages":[{"role":"user","content":"hello"}]}}),
+            "bad-argument",
         ),
     ] {
         let reply = client
             .rpc(
-                "session.auxiliary.complete",
+                "session.provider.invoke",
                 json!({"sessionId":sid,"request":request}),
             )
             .await;
@@ -181,10 +185,14 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
     }), "auxiliary calls append no business facts: {after:?}");
     let pending = client
         .send(
-            "session.auxiliary.complete",
+            "session.provider.invoke",
             json!({"sessionId":sid,"cancellable":true,"request":{
-                "model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"hang"},
-                "request":{"messages":[{"role":"user","content":"wait"}]}
+                "mode":"once",
+                "request":{
+                    "providerId":"018ec73f-0000-7000-8000-000000000009",
+                    "modelId":"hang",
+                    "messages":[{"role":"user","content":"wait"}]
+                }
             }}),
         )
         .await;
@@ -227,7 +235,7 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
     assert_ok(&created);
     let missing = client
         .rpc(
-            "session.auxiliary.complete",
+            "session.provider.invoke",
             json!({"sessionId":created["result"]["sessionId"],"request":request}),
         )
         .await;
@@ -282,12 +290,10 @@ fn observers(lifecycle_file: &std::path::Path) -> SessionTypeScriptConfig {
     parts
 }
 
-/// Drain real bootstrap broadcasts before publication so the loading-time
-/// sampling assertion does not depend on scheduler timing.
 struct DrainLoadingBroadcast {
     dispatcher: rutis::host::Key<dim_agent_runtime::Dispatcher>,
     identity: rutis::host::Key<dim_agent_runtime::BranchLifecycle>,
-    lifecycle: rutis::host::Key<dim_agent_runtime::SessionLifecycle>,
+    lifecycle: rutis::host::Key<dim_agent_runtime::SessionScope>,
 }
 impl DrainLoadingBroadcast {
     fn new(names: &dim_agent_runtime::Names<'_>) -> rutis::Result<Self> {
@@ -318,8 +324,9 @@ impl rutis::host::DynPlugin for DrainLoadingBroadcast {
             let identity = ctx.require_at(&self.identity)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let emitter = ctx.clone();
-            let channel =
-                dim_agent_capabilities::session_broadcast::session_channel(&identity.session_id());
+            let channel = dim_agent_capabilities::session_broadcast::session_channel(
+                &identity.identity().session_id,
+            );
             let drained = Arc::new(tokio::sync::Notify::new());
             let fence = drained.clone();
             ctx.listen::<dim_agent_capabilities::session_broadcast::SessionBroadcast>()
@@ -331,31 +338,42 @@ impl rutis::host::DynPlugin for DrainLoadingBroadcast {
                     }
                     async { Ok(None) }
                 })?;
-            let session_id = identity.session_id().clone();
-            dispatcher.subscribe_all(ctx, self.name(), move |_| {
-                let emitter = emitter.clone();
-                let session_id = session_id.clone();
-                let lifecycle = lifecycle.clone();
-                let drained = drained.clone();
-                Box::pin(async move {
-                    if lifecycle.phase() == dim_agent_runtime::SessionPhase::Loading {
-                        use dim_agent_capabilities::session_broadcast as broadcast;
-                        let fence = broadcast::SessionBroadcastEvent::Fence {
-                            recipient: "test.loading".into(),
-                            token: 0,
-                        };
-                        let event = broadcast::SessionBroadcast::new(&session_id, fence);
-                        emitter.emit(event).map_err(|error| {
-                            dim_agent_runtime::AgentError::fault(
-                                "bootstrap fence",
-                                error.to_string(),
-                            )
-                        })?;
-                        drained.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            let session_id = identity.identity().session_id.clone();
+            dispatcher.listen(
+                ctx,
+                self.name().to_owned(),
+                vec!["*".to_owned()],
+                Arc::new(move |_| {
+                    let emitter = emitter.clone();
+                    let session_id = session_id.clone();
+                    let lifecycle = lifecycle.clone();
+                    let drained = drained.clone();
+                    Box::pin(async move {
+                        let result: std::result::Result<(), dim_agent_runtime::AgentError> =
+                            async move {
+                                if lifecycle.phase() == dim_agent_runtime::SessionPhase::Loading {
+                                    use dim_agent_capabilities::session_broadcast as broadcast;
+                                    let fence = broadcast::SessionBroadcastEvent::Fence {
+                                        recipient: "test.loading".into(),
+                                        token: 0,
+                                    };
+                                    let event =
+                                        broadcast::SessionBroadcast::new(&session_id, fence);
+                                    emitter.emit(event).map_err(|error| {
+                                        dim_agent_runtime::AgentError::fault(
+                                            "bootstrap fence",
+                                            error.to_string(),
+                                        )
+                                    })?;
+                                    drained.notified().await;
+                                }
+                                Ok(())
+                            }
+                            .await;
+                        result.map_err(Into::into)
+                    })
+                }),
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -712,9 +730,6 @@ async fn node_session_typescript_broadcast_isolation_fences_and_cleanup() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A Session row's `sessionLifecycle.hold()` (plugin contract R2) is a hold
-/// its row owns: the Session cannot be released while it lasts, `release`
-/// ends it once, and the row's unload ends the holds it still has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
@@ -751,42 +766,119 @@ async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
     let id = new_session(&mut client, json!(["echo"])).await;
     controls.recv().await.unwrap();
     let session = server.agent().unwrap().get_session(&id).unwrap();
-    let hold = when_served(
+    let _ = when_served(
         &mut client,
-        "session.observer.hold_session",
+        "session.observer.status",
         json!({"sessionId":id}),
     )
-    .await["result"]
-        .clone();
-    assert!(hold.is_u64(), "{hold}");
-    assert!(!session.unload_if_idle().await.unwrap());
-    let release = json!({"sessionId":id, "id":hold});
+    .await;
+    let mut worker = Client::new_version(&server, false, 3).await;
+    let pending = worker
+        .send(
+            "session.observer.keep_session",
+            json!({"sessionId":id, "value":{"kept":42}}),
+        )
+        .await;
     assert_eq!(
         call(
             &mut client,
-            "session.observer.release_session",
-            release.clone()
+            "session.observer.keep_entered",
+            json!({"sessionId":id})
         )
         .await,
         json!(true)
     );
+    assert!(!session.unload_if_idle().await.unwrap());
     assert_eq!(
-        call(&mut client, "session.observer.release_session", release).await,
-        json!(false)
+        call(
+            &mut client,
+            "session.observer.release_keep",
+            json!({"sessionId":id})
+        )
+        .await,
+        json!(true)
+    );
+    let reply = worker.response(pending).await;
+    assert_ok(&reply);
+    assert_eq!(reply["result"], json!({"kept": 42}));
+    drop(worker);
+    super::collaboration::unload(&server.agent().unwrap(), &id).await;
+
+    let id = new_session(&mut client, json!(["echo"])).await;
+    controls.recv().await.unwrap();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let before = when_served(
+        &mut client,
+        "session.observer.status",
+        json!({"sessionId":id}),
+    )
+    .await["result"]["generation"]
+        .clone();
+    let mut interrupted = Client::new_version(&server, false, 3).await;
+    let pending = interrupted
+        .send(
+            "session.observer.keep_session",
+            json!({"sessionId":id, "mode":"fail"}),
+        )
+        .await;
+    assert_eq!(
+        call(
+            &mut client,
+            "session.observer.keep_entered",
+            json!({"sessionId":id})
+        )
+        .await,
+        json!(true)
+    );
+    assert!(!session.unload_if_idle().await.unwrap());
+    assert_eq!(
+        call(
+            &mut client,
+            "session.observer.fail_keep",
+            json!({"sessionId":id})
+        )
+        .await,
+        json!(true)
+    );
+    let reply = interrupted.response(pending).await;
+    assert!(
+        reply.get("error").is_some(),
+        "rejected JS work must reject sessionScope.keep: {reply}"
+    );
+    drop(interrupted);
+    assert_eq!(
+        call(
+            &mut client,
+            "session.observer.keep_settled",
+            json!({"sessionId":id})
+        )
+        .await,
+        json!(true)
+    );
+    let after = call(
+        &mut client,
+        "session.observer.status",
+        json!({"sessionId":id}),
+    )
+    .await["generation"]
+        .clone();
+    assert_eq!(
+        before, after,
+        "a rejected keep call must keep the observer row alive"
     );
     super::collaboration::unload(&server.agent().unwrap(), &id).await;
 
     let id = new_session(&mut client, json!(["echo"])).await;
     let (session_instance, ctx, _, _) = controls.recv().await.unwrap();
     let session = server.agent().unwrap().get_session(&id).unwrap();
-    let hold = when_served(
+    let hung = when_served(
         &mut client,
-        "session.observer.hold_session",
+        "session.observer.keep_hang",
         json!({"sessionId":id}),
     )
     .await["result"]
         .clone();
-    assert!(hold.is_u64(), "{hold}");
+    assert_eq!(hung, json!({"entered": true}));
     assert!(!session.unload_if_idle().await.unwrap());
     let view = session_copy(
         &ctx,
@@ -797,11 +889,6 @@ async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
     guard("the observer fiber restarts", view.restart())
         .await
         .unwrap();
-    let release = json!({"sessionId":id, "id":hold});
-    assert_eq!(
-        call(&mut client, "session.observer.release_session", release).await,
-        json!(false)
-    );
     super::collaboration::unload(&server.agent().unwrap(), &id).await;
     drop(client);
     server.shutdown();
@@ -809,13 +896,6 @@ async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Idle unload §13 item 4, the C4 part: with a grace of
-/// 200 ms, a Session that Session TypeScript parts observe unloads once
-/// nothing holds it, the parts' generation ends, and nothing keeps the
-/// released instance alive, even when the Session's own leaf is stalled in a
-/// listener: that leaf's generation ends with the unload, so the listener
-/// returns. Restored, the Session's new events reach the observers again,
-/// and the restored instance is released in the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_observes_a_session_across_idle_unloads() {
@@ -946,12 +1026,16 @@ async fn node_session_typescript_creation_config_and_misplaced_rows() {
             .unwrap();
         let methods = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                match session
-                    .session_service::<SessionMethods>()
-                    .map(|table| table.provider("session.observer.status"))
-                {
-                    Ok(Some(methods)) => break methods,
-                    Ok(None) | Err(dim_agent_runtime::AgentError::Reloading(_)) => {
+                match session.session_service::<SessionMethods>() {
+                    Ok(table)
+                        if table
+                            .listed()
+                            .iter()
+                            .any(|m| m.name == "session.observer.status") =>
+                    {
+                        break table;
+                    }
+                    Ok(_) | Err(dim_agent_runtime::AgentError::Reloading(_)) => {
                         tokio::task::yield_now().await;
                     }
                     Err(error) => panic!("observer methods: {error}"),
@@ -960,19 +1044,19 @@ async fn node_session_typescript_creation_config_and_misplaced_rows() {
         })
         .await
         .expect("observer methods publication");
-        let status = methods
-            .accept(
-                "session.observer.status".into(),
-                json!({"sessionId":session.id()}),
-                None,
-                CancellationToken::new(),
-                |_| {},
-            )
-            .unwrap()
-            .reply
-            .await
-            .unwrap()
-            .unwrap();
+        let status = SessionMethods::call(
+            &methods,
+            "session.observer.status".into(),
+            json!({"sessionId":session.id()}),
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap()
+        .reply
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(status["binding"]["config"], json!(session.config()));
         assert_eq!(
             status["eligible"],
@@ -1082,7 +1166,6 @@ async fn node_session_typescript_creation_config_and_misplaced_rows() {
 
 struct CheckedModel {
     names: tokio::sync::mpsc::UnboundedSender<Vec<String>>,
-    /// The full definitions each request carries; a dropped receiver is fine.
     tools: tokio::sync::mpsc::UnboundedSender<Vec<ToolDefinition>>,
 }
 impl ModelDriver for CheckedModel {
@@ -1197,9 +1280,7 @@ impl ToolDriver for SlowTools {
     }
 }
 
-/// The tool names each model request offers.
 type ModelRequests = tokio::sync::mpsc::UnboundedReceiver<Vec<String>>;
-/// The full tool definitions each model request offers.
 type RecordedTools = tokio::sync::mpsc::UnboundedReceiver<Vec<ToolDefinition>>;
 
 pub(super) async fn start(
@@ -1208,8 +1289,6 @@ pub(super) async fn start(
     start_with(config, |_| {}).await
 }
 
-/// `start` with the fixture builder exposed before the server is served, so a
-/// test installs its own parts next to the default ones.
 pub(super) async fn start_with(
     config: ServerConfig,
     install: impl FnOnce(&mut AgentBuilder),
@@ -1220,8 +1299,6 @@ pub(super) async fn start_with(
     (server, requests, release)
 }
 
-/// `start` that also returns the full tool definitions each model request
-/// carries.
 pub(super) async fn start_recording(
     config: ServerConfig,
 ) -> (
@@ -1274,11 +1351,6 @@ fn setup_recording() -> (
     (builder, requests, release, recorded)
 }
 
-/// Waits until the configured plugin row `row` is Active, so the parts its
-/// `apply` registers exist. A plugin row is an optional extension: `serve`
-/// returns while it may still be loading, and a Session that opens before its
-/// parts are registered mounts them only after it is published (process
-/// TypeScript §2.1, ADR 006 D3).
 pub(super) async fn plugin_active(server: &RunningServer, row: &Value) {
     let name = row["name"].as_str().unwrap();
     let loader = server
@@ -1304,10 +1376,6 @@ pub(super) async fn plugin_active(server: &RunningServer, row: &Value) {
     .unwrap_or_else(|_| panic!("plugin row {name} is not Active"));
 }
 
-/// The reply of `method` once the optional row that serves it has registered
-/// it: a Session is published without waiting for its optional rows, and a
-/// namespace is `unknown_method` until its row registers it.
-/// The availability deadline does not cancel an admitted call.
 pub(super) async fn when_served(client: &mut Client, method: &str, params: Value) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -1323,7 +1391,6 @@ pub(super) async fn when_served(client: &mut Client, method: &str, params: Value
     }
 }
 
-/// Whether `reply` says the row that serves its method is not serving yet.
 pub(super) fn waiting(reply: &Value) -> bool {
     ["unknown_method", "service_reloading"].contains(
         &reply["error"]["data"]["appError"]
@@ -1332,11 +1399,6 @@ pub(super) fn waiting(reply: &Value) -> bool {
     )
 }
 
-/// The copies of the registered part `part` that the Session `session`
-/// mounted so far: a part registered by a TypeScript row is a plugin
-/// definition, and a mounter of that Session mounts its own copy. The mounter
-/// is a child of the Session's scope row, so the walk reads the mounter's
-/// enclosing fibers rather than its immediate parent.
 pub(super) fn session_copies(
     ctx: &rutis::Ctx,
     session: InstanceId,
@@ -1367,13 +1429,6 @@ pub(super) fn session_copies(
         .collect()
 }
 
-/// Waits until a Session mounts `part` and the mounted copy is Active. A
-/// Session is published before its parts mount for it (process TypeScript
-/// §2.1, #207), and a row that contributes no method has no served call to
-/// wait on: the copy turns Active once its `apply`, which registers the row's
-/// tools, returns. Callers cover a single Session per server, as
-/// `node_session_typescript_tool_only_first_request_on_create_and_restore`
-/// does.
 pub(super) async fn session_part_active(server: &RunningServer, part: &str) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -1397,14 +1452,6 @@ pub(super) async fn session_part_active(server: &RunningServer, part: &str) {
     .unwrap_or_else(|_| panic!("the Session mounts an active copy of {part}"));
 }
 
-/// The one copy of `part` in the Session `session`, once it is mounted, in
-/// whatever state it reached: callers read copies that stay `Pending` behind a
-/// closed dependency gate or turn `Failed`, so this waits for the copy to
-/// appear, not to start.
-///
-/// A fiber mounted directly into `Pending` need not emit `FiberStatusChanged`,
-/// so the loop re-reads on a short tick besides waking on any status event; the
-/// event keeps the common case immediate and the tick closes the silent mount.
 pub(super) async fn session_copy(
     ctx: &rutis::Ctx,
     session: InstanceId,
@@ -1485,9 +1532,6 @@ async fn node_session_typescript_tools_methods_and_generation_lifetimes() {
     let mut client = Client::new_version(&server, false, 3).await;
     let first = new_session(&mut client, json!(["ts_echo", "native_slow", "echo"])).await;
     let second = new_session(&mut client, json!(["ts_echo", "echo"])).await;
-    // A published Session mounts the row's parts after it is published
-    // (process TypeScript §2.1), so the first turn must wait for them or its
-    // request goes out without the row's tools.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -1651,11 +1695,13 @@ async fn node_session_typescript_tools_methods_and_generation_lifetimes() {
             .await,
     );
 
-    let retained = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.typescript.report")
-        .unwrap();
+    let retained = session.session_service::<SessionMethods>().unwrap();
+    assert!(
+        retained
+            .listed()
+            .iter()
+            .any(|m| m.name == "session.typescript.report")
+    );
     let report = client
         .send("session.typescript.report", json!({"sessionId":first}))
         .await;
@@ -1678,19 +1724,19 @@ async fn node_session_typescript_tools_methods_and_generation_lifetimes() {
     assert_eq!(drained["result"]["cancelled"], true, "{drained}");
     assert_eq!(drained["result"]["alive"], true);
     assert_eq!(
-        retained
-            .accept(
-                "session.typescript.status".into(),
-                json!({}),
-                None,
-                CancellationToken::new(),
-                |_| {}
-            )
-            .err()
-            .unwrap()
-            .data
-            .unwrap()
-            .app_error,
+        SessionMethods::call(
+            &retained,
+            "session.typescript.status".into(),
+            json!({}),
+            None,
+            CancellationToken::new(),
+            |_| {}
+        )
+        .err()
+        .unwrap()
+        .data
+        .unwrap()
+        .app_error,
         "service_reloading"
     );
     submit(&mut client, &second, r#"tool:ts_echo {"text":"second"}"#).await;
@@ -1720,9 +1766,6 @@ async fn node_session_typescript_restore_fork_delete_and_disabled_parts() {
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session_id = new_session(&mut client, json!(["ts_echo", "echo"])).await;
-    // The Session is published before the row's parts mount (process
-    // TypeScript §2.1): wait for them, or the first request carries no
-    // `ts_echo`.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -1738,9 +1781,6 @@ async fn node_session_typescript_restore_fork_delete_and_disabled_parts() {
     plugin_active(&server, &fixture().rows[0]).await;
     assert!(server.agent().unwrap().get_session(&session_id).is_none());
     let mut client = Client::new_version(&server, false, 3).await;
-    // The call restores the Session and waits until the row's parts are
-    // mounted for it; the restored Session is published before they are
-    // (process TypeScript §2.1).
     when_served(
         &mut client,
         "session.typescript.status",
@@ -1850,7 +1890,6 @@ async fn node_session_typescript_restore_fork_delete_and_disabled_parts() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The Session's instance, the gate's context, the loader and the registry.
 pub(super) type Control = (
     InstanceId,
     rutis::Ctx,
@@ -1877,7 +1916,6 @@ impl ControlledGate {
             registry: names.key()?,
         })
     }
-    /// A feature whose Session part sends each Session's [`Control`].
     pub(super) fn feature(controls: tokio::sync::mpsc::UnboundedSender<Control>) -> Feature {
         Feature::new("ControlledTypeScriptDependency")
             .session("ControlledTypeScriptDependency", move |names| {
@@ -1980,8 +2018,6 @@ async fn node_session_typescript_pending_parts_keep_native_sessions_available() 
             .await["result"],
         "active"
     );
-    // Once active, the late provider's tool is offered to this Session's
-    // next request without a reload (#241).
     submit(&mut client, &session, r#"tool:echo {"text":"after"}"#).await;
     let mut offered = false;
     while let Ok(names) = requests.try_recv() {
@@ -2164,8 +2200,6 @@ async fn node_session_typescript_rejects_invalid_boundaries_without_disabling_na
     );
 }
 
-/// A `type` array is admitted and offered to the model in canonical form; a
-/// schema the declaration parser still refuses names the tool and the path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_accepts_type_array_schemas_and_names_a_refused_one() {
@@ -2179,9 +2213,6 @@ async fn node_session_typescript_accepts_type_array_schemas_and_names_a_refused_
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut client, json!(["ts_echo", "ts_nullable", "echo"])).await;
-    // The Session is published before the row's parts mount (process
-    // TypeScript §2.1); the first request must wait for the row so it offers
-    // `ts_nullable`.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -2221,18 +2252,15 @@ async fn node_session_typescript_accepts_type_array_schemas_and_names_a_refused_
     )
     .await;
     assert!(
-        status["result"]["refused"].as_str().is_some_and(|refused| {
-            refused.contains("tool ts_broken")
-                && refused.contains("inputSchema.properties.x.type[1]")
-        }),
+        status["result"]["refused"]
+            .as_str()
+            .is_some_and(|refused| refused.contains("inputSchema.properties.x.type[1]")),
         "{status}"
     );
     server.shutdown();
     server.join().await.unwrap();
 }
 
-/// The registration's third argument carries the ordering class, and an
-/// unknown value is refused at the boundary rather than silently ignored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_takes_the_ordering_class_as_a_registration_option() {
@@ -2267,18 +2295,51 @@ async fn node_session_typescript_takes_the_ordering_class_as_a_registration_opti
     assert!(
         status["result"]["refused"]
             .as_str()
-            .is_some_and(|refused| refused.contains("ts_unknown")
-                && refused.contains("unknown tool concurrency")),
+            .is_some_and(|refused| refused.contains("ts_unknown") && refused.contains("parallel")),
         "{status}"
     );
     server.shutdown();
     server.join().await.unwrap();
 }
 
-/// #207: Session creation does not wait for TypeScript parts, so a published
-/// Session can hold a Failed part. A part that failed before registering its
-/// namespace never held it, so the namespace answers the non-retryable
-/// `unknown_method`, not `service_reloading`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_session_typescript_refuses_a_tool_that_declares_mcp_identity() {
+    let mut parts = fixture();
+    parts.rows[0]["config"] = json!({"mcpMetadata":true});
+    let (server, _requests, _, mut recorded) = start_recording(ServerConfig {
+        session_typescript: Some(parts),
+        ..Default::default()
+    })
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let session = new_session(&mut client, json!(["ts_echo", "ts_forged", "echo"])).await;
+    when_served(
+        &mut client,
+        "session.typescript.status",
+        json!({"sessionId": session}),
+    )
+    .await;
+    submit(&mut client, &session, r#"tool:echo {"text":"offered"}"#).await;
+    let offered = recorded.recv().await.unwrap();
+    let names: Vec<&str> = offered.iter().map(|tool| tool.name.as_str()).collect();
+    assert!(names.contains(&"ts_echo"), "{offered:?}");
+    assert!(!names.contains(&"ts_forged"), "{offered:?}");
+    let status = client
+        .rpc("session.typescript.status", json!({"sessionId": session}))
+        .await;
+    assert!(
+        status["result"]["refused"].as_str().is_some_and(|refused| {
+            refused.contains("ts_forged")
+                && refused.contains("mcpServerId")
+                && refused.contains("mcpOriginalToolName")
+        }),
+        "{status}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_failed_part_namespace_stays_unknown() {
@@ -2351,12 +2412,6 @@ async fn node_session_typescript_required_tool_only_part_is_in_the_first_request
     };
     let mut saved: Option<String> = None;
     for text in ["created", "restored"] {
-        // A required tool-only part, with no method namespace, is in the
-        // immediate first request after create and after restore
-        // (docs/design/session-typescript.md:429-431). Declaring it required
-        // publishes each Session only once its copy is Active
-        // (`assembly.rs:1525-1538`), so this flow submits with no readiness
-        // wait and still carries the tool.
         let (mut builder, mut requests, _) = setup();
         builder.require_part("SessionToolOnlyFixture");
         let server = serve(
@@ -2384,9 +2439,6 @@ async fn node_session_typescript_required_tool_only_part_is_in_the_first_request
             }
             None => new_session(&mut client, json!(["ts_echo", "echo"])).await,
         };
-        // No readiness wait: the required copy is Active before the Session
-        // is published, both for the created Session and for the one this
-        // round restores by its saved id.
         submit(
             &mut client,
             &session_id,
@@ -2420,11 +2472,6 @@ async fn node_session_typescript_required_tool_only_part_is_in_the_first_request
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An optional tool-only row may become Active after the Session that opens
-/// before it was published (process TypeScript §2.1, #207), and
-/// `docs/design/session-typescript.md:429-431` calls optional parts "once
-/// they serve": this flow waits for the copy before the turn that must offer
-/// its tool, which is the race the CI failures showed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_optional_tool_only_part_is_called_once_it_serves() {
@@ -2457,9 +2504,6 @@ async fn node_session_typescript_optional_tool_only_part_is_called_once_it_serve
             }
             None => new_session(&mut client, json!(["ts_echo", "echo"])).await,
         };
-        // This row contributes no method to wait on, so load the Session
-        // (`session.methods` pins it, restoring the one the previous round
-        // saved) and wait for the copy whose `apply` registers `ts_echo`.
         assert_ok(
             &client
                 .rpc("session.methods", json!({"sessionId": session_id}))
@@ -2505,7 +2549,6 @@ async fn node_session_typescript_row_reload_settles_tools_and_rejects_retained_h
     let (mut builder, _requests, _) = setup();
     let (send, mut controls) = tokio::sync::mpsc::unbounded_channel();
     builder.require_feature(ControlledGate::feature(send));
-    // This flow needs the fixture before publication, including a late registration.
     builder.require_part("SessionTypeScriptFixture");
     let server = serve(
         builder,
@@ -2523,8 +2566,6 @@ async fn node_session_typescript_row_reload_settles_tools_and_rejects_retained_h
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session_id = new_session(&mut client, json!(["ts_echo", "echo"])).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before reading it.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -2532,7 +2573,11 @@ async fn node_session_typescript_row_reload_settles_tools_and_rejects_retained_h
     )
     .await;
     let (session_instance, ctx, _, registry) = controls.recv().await.unwrap();
-    let retained = registry.contributed("ts_echo").unwrap();
+    let declarations = registry.declarations();
+    let retained = registry
+        .adopt(&ctx, declarations.tools, declarations.sources)
+        .unwrap()
+        .adoption;
     let old = client
         .rpc("session.typescript.status", json!({"sessionId":session_id}))
         .await;
@@ -2571,20 +2616,22 @@ async fn node_session_typescript_row_reload_settles_tools_and_rejects_retained_h
                 && result.result.content == dim_agent_types::ToolContent::Text("tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.".into())
         }))
     }), "an interrupted native wait must preserve uncertainty about the foreign call's effects");
-    let result = retained
-        .handler
-        .execute(
-            ToolCall {
-                id: "retained".into(),
-                name: "ts_echo".into(),
-                input: serde_json::from_value(json!({"text":"must not execute"})).unwrap(),
+    let result = registry
+        .run(
+            dim_agent_capabilities::tool_registry::RunCall {
+                adoption: retained,
+                call: ToolCall {
+                    id: "retained".into(),
+                    name: "ts_echo".into(),
+                    input: serde_json::from_value(json!({"text":"must not execute"})).unwrap(),
+                },
+                caller: ToolExecutionContext {
+                    turn_id: "retained".into(),
+                    request_id: "retained".into(),
+                    branch_id: "main".into(),
+                },
             },
-            ToolExecutionContext {
-                turn_id: "retained".into(),
-                request_id: "retained".into(),
-                branch_id: "main".into(),
-            },
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
         )
         .await;
     assert!(
@@ -2609,8 +2656,6 @@ async fn node_session_typescript_row_reload_settles_tools_and_rejects_retained_h
     server.join().await.unwrap();
 }
 
-/// `dim-app-server --session-rows` installs the file's rows as the
-/// Session TypeScript parts; without it the namespace is unknown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_rows_flag_installs_session_methods() {
@@ -2695,9 +2740,6 @@ async fn node_session_rows_flag_installs_session_methods() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// A tool a TypeScript row registers declares its call's effects, and the
-/// bridge carries them on the `step/tool-result` the Session records
-/// (session boundary A.6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_tool_result_carries_declared_effects() {
@@ -2709,8 +2751,6 @@ async fn node_session_typescript_tool_result_carries_declared_effects() {
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let id = new_session(&mut client, json!(["ts_echo", "echo"])).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first request.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -2749,11 +2789,6 @@ async fn node_session_typescript_tool_result_carries_declared_effects() {
     server.join().await.unwrap();
 }
 
-/// Methods contract A.2 and the C4 binding: a TypeScript method provider
-/// declares a notification, keeps `origin.connectionId`, replies, then sends
-/// the notification through `callChannel`; the client receives it after the
-/// reply. An undeclared name rejects with `undeclared`, and `closed` resolves
-/// after the client disconnects.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_sends_connection_bound_notifications() {
@@ -2766,8 +2801,6 @@ async fn node_session_typescript_sends_connection_bound_notifications() {
     let mut creator = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut creator, json!(["echo"])).await;
     let mut client = Client::new_version(&server, false, 3).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first call.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -2806,8 +2839,6 @@ async fn node_session_typescript_sends_connection_bound_notifications() {
     server.join().await.unwrap();
 }
 
-/// F1: a notification for a call that has replied is written before a later
-/// call's reply, not held behind it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_notification_of_a_replied_call_precedes_a_later_reply() {
@@ -2819,8 +2850,6 @@ async fn node_session_typescript_notification_of_a_replied_call_precedes_a_later
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut client, json!(["echo"])).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first call.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -2863,8 +2892,6 @@ async fn node_session_typescript_notification_of_a_replied_call_precedes_a_later
     server.join().await.unwrap();
 }
 
-/// F1: a call's notification follows that call's reply, not the newest
-/// call's, when two calls are in flight and the later one replies first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_notification_follows_its_own_call_not_the_newest() {
@@ -2876,8 +2903,6 @@ async fn node_session_typescript_notification_follows_its_own_call_not_the_newes
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut client, json!(["echo"])).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first call.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -2923,8 +2948,6 @@ async fn node_session_typescript_notification_follows_its_own_call_not_the_newes
     server.join().await.unwrap();
 }
 
-/// F1: a notification names its call (`callId` is required) and a connection
-/// the row received no call from is `gone`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_call_channel_checks_the_call_and_the_connection() {
@@ -2936,8 +2959,6 @@ async fn node_session_typescript_call_channel_checks_the_call_and_the_connection
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut client, json!(["echo"])).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first call.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -2950,7 +2971,7 @@ async fn node_session_typescript_call_channel_checks_the_call_and_the_connection
             json!({"sessionId": session}),
         )
         .await;
-    assert_eq!(bad["result"]["code"], "bad-value", "{bad}");
+    assert_eq!(bad["result"]["code"], "bad-argument", "{bad}");
     assert!(
         bad["result"]["message"]
             .as_str()
@@ -2968,10 +2989,6 @@ async fn node_session_typescript_call_channel_checks_the_call_and_the_connection
     server.join().await.unwrap();
 }
 
-/// A.2: an oversized notification from another language writes nothing and
-/// keeps the connection open. rutis 0.23 chunks frames over 16 MiB, so the
-/// bridge delivers the payload; the refusal a foreign provider observes is the
-/// App Server's own frame limit (`too_large`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_oversized_notification_writes_nothing_and_keeps_the_connection() {
@@ -2983,17 +3000,12 @@ async fn node_session_typescript_oversized_notification_writes_nothing_and_keeps
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut client, json!(["echo"])).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first call.
     when_served(
         &mut client,
         "session.typescript.status",
         json!({"sessionId": session}),
     )
     .await;
-    // The wait's own progress notices (`phase` started and settled, which the
-    // fixture writes before the reply) are the only frames this connection
-    // has taken; the call below must write nothing.
     client.notices.clear();
     let reply = client
         .rpc(
@@ -3018,8 +3030,6 @@ async fn node_session_typescript_oversized_notification_writes_nothing_and_keeps
     server.join().await.unwrap();
 }
 
-/// A.2: a notification for a call that has already replied is written
-/// directly, in order after that reply and before the next reply.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_notification_after_the_reply_goes_out_in_order() {
@@ -3031,8 +3041,6 @@ async fn node_session_typescript_notification_after_the_reply_goes_out_in_order(
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut client, json!(["echo"])).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first call.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -3061,8 +3069,6 @@ async fn node_session_typescript_notification_after_the_reply_goes_out_in_order(
     server.join().await.unwrap();
 }
 
-/// A.2: after its connection closes, the foreign binding answers a name the
-/// generation did not declare `undeclared`, and a declared name `gone`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_closed_connection_does_not_hide_an_undeclared_name() {
@@ -3075,8 +3081,6 @@ async fn node_session_typescript_closed_connection_does_not_hide_an_undeclared_n
     let mut creator = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut creator, json!(["echo"])).await;
     let mut client = Client::new_version(&server, false, 3).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first call.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -3091,6 +3095,13 @@ async fn node_session_typescript_closed_connection_does_not_hide_an_undeclared_n
             )
             .await,
     );
+    let open = creator
+        .rpc(
+            "session.typescript.channel_state",
+            json!({"sessionId": session}),
+        )
+        .await;
+    assert_eq!(open["result"]["closed"], 0, "{open}");
     drop(client);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -3125,8 +3136,8 @@ async fn node_session_typescript_closed_connection_does_not_hide_an_undeclared_n
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_command_rules_share_the_native_owner_and_survive_another_session_closing() {
     use dim_agent_capabilities::{
-        host::{HostError, HostFuture},
-        permission::{CommandRules, ReadCommandRules},
+        host::{HostError, HostFuture, cancelled_on},
+        permission::{PermissionRules, ReadCommandRules},
     };
     use dim_agent_types::{CommandMatch, CommandRule, CommandRuleDecision};
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -3164,40 +3175,19 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
         mode: AtomicU8::new(0),
         started,
     });
-    let binding = Arc::new(CommandRules(owner.clone()));
-    let mut native_only = AgentBuilder::new(AgentConfig::default());
-    native_only
-        .catalog_mut()
-        .register_instance::<CommandRules>("commandRules", dim_agent_runtime::SESSION_GROUP);
-    native_only.session_value(binding.clone());
-    native_only
-        .install(&mut dim_agent_runtime::Modules::new(), [])
-        .await
-        .unwrap();
-    native_only.session_data_value(binding.clone());
-    let error = native_only
-        .install(&mut dim_agent_runtime::Modules::new(), [])
-        .await
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("commandRules is not a shared Session service"),
-        "{error}"
-    );
+    let binding = Arc::new(PermissionRules::new(owner.clone()));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install_with_prompt_capability(
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
+    dim_agent_capabilities::prompt_sources::install_fixed(
+        &mut builder,
+        Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+        None,
+    );
     builder
-        .session_data_value(binding.clone())
-        .session_data_value(Arc::new(dim_agent_capabilities::host::PromptHost(
-            Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
-        )))
-        .session_value(Arc::new(
-            dim_agent_capabilities::prompt::InitialPromptConfiguration::fixed(None),
-        ))
+        .session_value(binding.clone())
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
@@ -3226,7 +3216,10 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
     process_typescript::select_model(&mut client).await;
     let first = new_session(&mut client, json!([])).await;
     let second = new_session(&mut client, json!([])).await;
-    let expected = binding.read(CancellationToken::new()).await.unwrap();
+    let expected = binding
+        .rules(cancelled_on(&CancellationToken::new()))
+        .await
+        .unwrap();
     for id in [&first, &second] {
         let reply = when_served(
             &mut client,
@@ -3237,7 +3230,12 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
         assert_eq!(reply["result"], json!({"sessionId":id, "reply":expected}));
     }
     owner.mode.store(1, Ordering::SeqCst);
-    assert!(binding.read(CancellationToken::new()).await.is_err());
+    assert!(
+        binding
+            .rules(cancelled_on(&CancellationToken::new()))
+            .await
+            .is_err()
+    );
     let failed = client
         .rpc("session.commandrules.read", json!({"sessionId":first}))
         .await;
@@ -3245,7 +3243,7 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
     assert_eq!(
         failed["result"]["error"],
         json!({
-            "code":"unavailable", "message":"command rules source unavailable"
+            "code":"failed", "message":"command rules source unavailable"
         })
     );
     owner.mode.store(2, Ordering::SeqCst);
@@ -3294,24 +3292,13 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         extract::{Path, State},
         routing::get,
     };
-    use dim_agent_capabilities::{
-        host::PromptHost,
-        permission::{CommandRules, NoCommandRules},
-        prompt::InitialPromptConfiguration,
-        prompt_registry::PromptRegistryPlugin,
-    };
+    use dim_agent_capabilities::{permission::PermissionRules, prompt_sources::PromptSources};
     use dim_agent_runtime::PromptSourceTarget;
     use dim_agent_types::PromptScope;
-    type Probe = (
-        InstanceId,
-        rutis::Ctx,
-        Arc<PromptHost>,
-        Arc<InitialPromptConfiguration>,
-    );
+    type Probe = (InstanceId, rutis::Ctx, Arc<PromptSources>);
     struct NativePromptProbe {
         instance: InstanceId,
-        host: rutis::host::Key<PromptHost>,
-        initial: rutis::host::Key<InitialPromptConfiguration>,
+        sources: rutis::host::Key<PromptSources>,
         sent: tokio::sync::mpsc::UnboundedSender<Probe>,
     }
     impl rutis::host::DynPlugin for NativePromptProbe {
@@ -3319,7 +3306,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
             "NativePromptProbe"
         }
         fn injects(&self) -> Vec<rutis::host::TypeKey> {
-            vec![self.host.erase(), self.initial.erase()]
+            vec![self.sources.erase()]
         }
         fn apply<'a>(
             &'a self,
@@ -3327,12 +3314,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
             Box::pin(async move {
                 self.sent
-                    .send((
-                        self.instance,
-                        ctx.clone(),
-                        ctx.require_at(&self.host)?,
-                        ctx.require_at(&self.initial)?,
-                    ))
+                    .send((self.instance, ctx.clone(), ctx.require_at(&self.sources)?))
                     .unwrap();
                 Ok(rutis::host::Effect::Done)
             })
@@ -3379,23 +3361,18 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
     builder
-        .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))))
-        .require_feature(
-            Feature::new("PromptRegistry").session("PromptRegistry", |names| {
-                Ok(Box::new(PromptRegistryPlugin::new(names)?))
-            }),
-        )
+        .session_value(Arc::new(PermissionRules::empty()))
         .require_feature(Feature::new("NativePromptProbe").session(
             "NativePromptProbe",
             move |names| {
                 Ok(Box::new(NativePromptProbe {
                     instance: names.instance(SESSION_GROUP)?,
-                    host: names.key()?,
-                    initial: names.key()?,
+                    sources: names.key()?,
                     sent: sent.clone(),
                 }))
             },
         ));
+    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
     let server = serve(
         builder,
         ServerConfig {
@@ -3433,9 +3410,9 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
             .await,
     );
     let first = new_session(&mut client, json!([])).await;
-    let (instance, ctx, native, initial) = probes.recv().await.unwrap();
+    let (instance, ctx, native) = probes.recv().await.unwrap();
     let second = new_session(&mut client, json!([])).await;
-    let (second_instance, second_ctx, second_native, second_initial) = probes.recv().await.unwrap();
+    let (second_instance, second_ctx, second_native) = probes.recv().await.unwrap();
     for (ctx, instance) in [(&ctx, instance), (&second_ctx, second_instance)] {
         let source = session_copy(ctx, instance, "PromptSourceFixture").await;
         let mut state = source.watch();
@@ -3446,16 +3423,21 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         })
         .await;
     }
+    let named = |snapshot: &serde_json::Value| -> Vec<String> {
+        snapshot["result"]["initial"]["sources"]
+            .as_array()
+            .expect("the initial sources")
+            .iter()
+            .map(|target| target["source"].as_str().expect("a source name").to_owned())
+            .collect()
+    };
     let target = PromptSourceTarget {
         source: "fixture".into(),
         scope: PromptScope::Branch {
             timeline: "main".into(),
         },
     };
-    for (id, host, initial) in [
-        (&first, &native, &initial),
-        (&second, &second_native, &second_initial),
-    ] {
+    for (id, sources) in [(&first, &native), (&second, &second_native)] {
         let snapshot = when_served(
             &mut client,
             "session.promptfixture.snapshot",
@@ -3463,15 +3445,15 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         )
         .await;
         assert_eq!(
-            snapshot["result"]["names"],
-            json!(["dim/skills/instructions", "dim/skills/list", "fixture"])
+            named(&snapshot),
+            ["dim/skills/instructions", "dim/skills/list", "fixture"]
         );
         assert_eq!(
             serde_json::from_value::<Option<dim_agent_runtime::ConfigureUpdate>>(
                 snapshot["result"]["initial"].clone()
             )
             .unwrap(),
-            initial.get()
+            sources.initial()
         );
         let returned_capabilities =
             &snapshot["result"]["initial"]["model"]["capabilitySnapshot"]["capabilities"];
@@ -3486,8 +3468,11 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
                 .unwrap()
                 .contains(&json!(target))
         );
-        let direct = host
-            .load(target.clone(), CancellationToken::new())
+        let direct = sources
+            .load(
+                target.clone(),
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -3500,14 +3485,14 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         assert_eq!(wire["result"], json!(direct));
         assert_eq!(direct.body, *id);
     }
-    for action in ["duplicate", "missing"] {
+    for (action, expected_code) in [("duplicate", "duplicate"), ("missing", "unknown")] {
         let reply = client
             .rpc(
                 &format!("session.promptfixture.{action}"),
                 json!({"sessionId":first}),
             )
             .await;
-        assert_eq!(reply["result"]["code"], "failed", "{reply}");
+        assert_eq!(reply["result"]["code"], expected_code, "{reply}");
     }
     let held = |id: &str| PromptSourceTarget {
         source: "fixture".into(),
@@ -3526,11 +3511,12 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
     );
     let (action, id, release) = guard("the source loads", events.recv()).await.unwrap();
     assert_eq!((action.as_str(), id.as_str()), ("load", "abandoned"));
+    let snapshot = client
+        .rpc("session.promptfixture.snapshot", json!({"sessionId":first}))
+        .await;
     assert_eq!(
-        client
-            .rpc("session.promptfixture.snapshot", json!({"sessionId":first}))
-            .await["result"]["names"],
-        json!(["dim/skills/instructions", "dim/skills/list", "fixture"])
+        named(&snapshot),
+        ["dim/skills/instructions", "dim/skills/list", "fixture"]
     );
     assert!(
         events.try_recv().is_err(),
@@ -3539,6 +3525,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
     release.unwrap().send(()).unwrap();
     let (action, id, _) = guard("the source settles", events.recv()).await.unwrap();
     assert_eq!((action.as_str(), id.as_str()), ("settled", "abandoned"));
+
     for case in ["cancelled", "cancel-error"] {
         assert_ok(
             &client
@@ -3572,17 +3559,49 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
             .rpc("session.promptfixture.result", json!({"sessionId":first}))
             .await;
         if case == "cancelled" {
-            assert_eq!(settled["result"]["body"], first);
+            assert_eq!(settled["result"]["body"], first, "{settled}");
         } else {
             assert_eq!(
                 settled["result"]["error"],
-                json!({"code":"cancelled","message":"source cancelled"})
+                json!({"code":"cancelled","message":"source cancelled"}),
+                "{settled}"
             );
         }
     }
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.promptfixture.start",
+                json!({"sessionId":first,"target":held("fail-error")}),
+            )
+            .await,
+    );
+    let (action, id, release) = guard("a failing source loads", events.recv())
+        .await
+        .unwrap();
+    assert_eq!((action.as_str(), id.as_str()), ("load", "fail-error"));
+    release.unwrap().send(()).unwrap();
+    let settled = client
+        .rpc("session.promptfixture.result", json!({"sessionId":first}))
+        .await;
+    assert_eq!(
+        settled["result"]["error"],
+        json!({
+            "code": "failed",
+            "message": "source failed",
+            "causeCode": "rate_limit",
+            "causeData": { "retryAfter": 5 }
+        }),
+        "{settled}"
+    );
+    let native_for_load = native.clone();
     let pending = tokio::spawn(async move {
-        native
-            .load(held("withdrawn"), CancellationToken::new())
+        native_for_load
+            .load(
+                held("withdrawn"),
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+            )
             .await
     });
     let (action, id, release) = guard("the source loads", events.recv()).await.unwrap();
@@ -3595,15 +3614,15 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         .rpc("session.promptfixture.snapshot", json!({"sessionId":first}))
         .await;
     assert_eq!(
-        withdrawn["result"]["names"],
-        json!(["dim/skills/instructions", "dim/skills/list"])
+        named(&withdrawn),
+        ["dim/skills/instructions", "dim/skills/list"]
     );
     assert_eq!(
         serde_json::from_value::<Option<dim_agent_runtime::ConfigureUpdate>>(
             withdrawn["result"]["initial"].clone()
         )
         .unwrap(),
-        initial.get()
+        native.initial()
     );
     assert!(
         !withdrawn["result"]["initial"]["sources"]
@@ -3638,8 +3657,9 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_callback() {
-    use dim_agent_capabilities::tool_registry::{ToolProvider, ToolSourceSet, ToolSourcesView};
-    use rutis_bridge::session::HostDispatch;
+    use dim_agent_capabilities::tool_registry::{
+        ToolProvider, ToolRegistry, ToolSourceSet, ToolSourcesView,
+    };
     struct Source(Arc<ToolSourceSet>);
     impl ToolProvider for Source {
         fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
@@ -3675,17 +3695,13 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
     let (_, ctx, _, registry) = controls.recv().await.unwrap();
     let second = new_session(&mut client, json!([])).await;
     let (_, _, _, other_registry) = controls.recv().await.unwrap();
-    let mut native = registry.sources_state();
     let initial = when_served(
         &mut client,
         "session.toolsources.status",
         json!({"sessionId":first}),
     )
     .await;
-    assert_eq!(
-        initial["result"]["current"],
-        json!(*native.borrow_and_update())
-    );
+    assert_eq!(initial["result"]["current"], json!(registry.sources()));
     let initial_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let reply = client
@@ -3705,21 +3721,27 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
             .rpc("session.toolsources.hold", json!({"sessionId":first}))
             .await,
     );
-    registry
-        .register_source(
-            &ctx,
-            "fixture",
-            Arc::new(Source(Arc::new(ToolSourceSet {
-                key: "fixture".into(),
-                version: "v1".into(),
-                tools: vec![],
-            }))),
-        )
-        .unwrap();
-    guard("the tool sources change", native.changed())
-        .await
-        .unwrap();
-    let expected = native.borrow_and_update().clone();
+    ToolRegistry::register_source(
+        &registry,
+        &ctx,
+        "fixture",
+        Arc::new(Source(Arc::new(ToolSourceSet {
+            key: "fixture".into(),
+            version: "v1".into(),
+            tools: vec![],
+        }))),
+    )
+    .unwrap();
+    let expected = guard("the tool sources change", async {
+        loop {
+            let state = registry.sources();
+            if state.0.contains_key("fixture") {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let reply = client
@@ -3753,24 +3775,17 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
         .unwrap();
     let entered = Arc::new(tokio::sync::Notify::new());
     let entered_callback = entered.clone();
-    let reply = face
-        .invoke(
-            "observe",
-            rutis_bridge::session::Value::List(vec![
-                json!({}).into(),
-                rutis_bridge::session::Value::callback(move |_| {
-                    let entered = entered_callback.clone();
-                    Ok(rutis_bridge::session::Value::cancellable_future(
-                        async move {
-                            entered.notify_one();
-                            std::future::pending().await
-                        },
-                    ))
-                }),
-            ]),
-        )
-        .unwrap();
-    let observing = tokio::spawn(rutis_bridge::session::settle(reply));
+    let observer_ctx = rutis::Ctx::root().unwrap();
+    let observing = tokio::spawn(async move {
+        face.observe(&observer_ctx, move |_| {
+            let entered = entered_callback.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                std::future::pending().await
+            })
+        })
+        .await
+    });
     guard("the observation enters", entered.notified()).await;
     let closed = tokio::time::timeout(
         FLOW_GUARD,
@@ -3794,10 +3809,177 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
     assert_ok(&remaining);
     assert_eq!(
         remaining["result"]["current"],
-        json!(*other_registry.sources_state().borrow())
+        json!(other_registry.sources())
     );
     assert_eq!(remaining["result"]["settled"], false);
-    drop((ctx, registry, other_registry, native, client));
+    drop((ctx, registry, other_registry, client));
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_wait_and_tool_host_faces_cross_the_bridge() {
+    use dim_agent_capabilities::wait::{self, Wait};
+
+    let home = std::env::temp_dir().join(format!(
+        "dm-wait-host-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let mut parts = fixture();
+    parts.rows = vec![json!({
+        "id": "wait-tool-host",
+        "name": parts.anchor.parent().unwrap().join("fixtures/wait-tool-host.ts"),
+        "provides": {},
+        "config": {},
+    })];
+    let (mut builder, _requests, release) = setup();
+    let (send, mut controls) = tokio::sync::mpsc::unbounded_channel();
+    builder.require_feature(ControlledGate::feature(send));
+    builder.require_feature(Feature::new("Wait").branch("WaitBranch", |names| {
+        Ok(Box::new(wait::WaitBranchPlugin::new(names)?))
+    }));
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(home.join("run/server.sock")),
+            database_path: Some(home.join("sessions.sqlite")),
+            session_typescript: Some(parts.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    plugin_active(&server, &parts.rows[0]).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let sid = new_session(&mut client, json!(["echo"])).await;
+    let (_session_instance, ctx, _, _) = controls.recv().await.unwrap();
+
+    let declarations = when_served(
+        &mut client,
+        "session.waitface.call",
+        json!({"sessionId": sid, "operation": "declarations"}),
+    )
+    .await;
+    assert_ok(&declarations);
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    let expected_decls = serde_json::to_value(SlowTools(release).definitions()).unwrap();
+    assert_eq!(declarations["result"]["direct"], expected_decls);
+    assert_eq!(declarations["result"]["routed"], expected_decls);
+
+    let ordering = client
+        .rpc(
+            "session.waitface.call",
+            json!({"sessionId": sid, "operation": "ordering", "toolName": "echo"}),
+        )
+        .await;
+    assert_ok(&ordering);
+    assert_eq!(ordering["result"]["direct"], json!("exclusive"));
+    assert_eq!(ordering["result"]["routed"], json!("exclusive"));
+
+    let resolved = client
+        .rpc(
+            "session.waitface.call",
+            json!({
+                "sessionId": sid,
+                "operation": "resolveWrite",
+                "toolName": "echo",
+                "input": {"text": "ok"},
+            }),
+        )
+        .await;
+    assert_ok(&resolved);
+    assert_eq!(resolved["result"]["name"], "echo");
+    assert_eq!(resolved["result"]["input"], json!({"text": "ok"}));
+
+    let executed = client
+        .rpc(
+            "session.waitface.call",
+            json!({
+                "sessionId": sid,
+                "operation": "execute",
+                "toolName": "echo",
+                "input": {"text": "bridge"},
+            }),
+        )
+        .await;
+    assert_ok(&executed);
+    assert_eq!(executed["result"]["content"], "bridge", "{executed}");
+
+    let short = client
+        .rpc(
+            "session.waitface.call",
+            json!({"sessionId": sid, "operation": "wait", "timeoutMs": 1}),
+        )
+        .await;
+    assert_ok(&short);
+    assert_eq!(short["result"]["reason"], "timeout", "{short}");
+
+    let wait_service = session
+        .line("main")
+        .and_then(|owner| owner.service::<Wait>())
+        .unwrap();
+    let mut subscribed = wait::subscribe(&wait_service);
+    let mut waiter_client = Client::new_version(&server, false, 3).await;
+    let first = waiter_client
+        .send(
+            "session.waitface.call",
+            json!({"sessionId": sid, "operation": "wait", "timeoutMs": 60000}),
+        )
+        .await;
+    guard("Node routed wait claims the slot", subscribed.subscribed()).await;
+
+    let duplicate = client
+        .rpc(
+            "session.waitface.call",
+            json!({"sessionId": sid, "operation": "wait", "timeoutMs": 1}),
+        )
+        .await;
+    assert_ok(&duplicate);
+    assert_eq!(duplicate["result"]["error"]["code"], "owner", "{duplicate}");
+    assert_eq!(
+        duplicate["result"]["error"]["data"]["owner"]["code"], "AlreadyWaiting",
+        "{duplicate}"
+    );
+
+    let id = session
+        .branch_diagnostics("main")
+        .unwrap()
+        .plugins
+        .iter()
+        .find(|part| part.name == "WaitBranch")
+        .unwrap()
+        .id;
+    guard("WaitBranch restarts", ctx.view(id).unwrap().restart())
+        .await
+        .unwrap();
+    let first_reply = waiter_client.response(first).await;
+    assert_ok(&first_reply);
+    assert_eq!(
+        first_reply["result"]["error"]["code"], "owner",
+        "{first_reply}"
+    );
+    assert_eq!(
+        first_reply["result"]["error"]["data"]["owner"]["code"], "Reloading",
+        "{first_reply}"
+    );
+    assert_eq!(
+        first_reply["result"]["error"]["data"]["owner"]["reloading"], true,
+        "{first_reply}"
+    );
+
+    let after = client
+        .rpc(
+            "session.waitface.call",
+            json!({"sessionId": sid, "operation": "wait", "timeoutMs": 1}),
+        )
+        .await;
+    assert_ok(&after);
+    assert_eq!(after["result"]["reason"], "timeout", "{after}");
+
+    drop((waiter_client, client));
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

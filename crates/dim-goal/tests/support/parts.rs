@@ -1,7 +1,3 @@
-//! The no-Loop part harness: the real Dispatcher, Timeline,
-//! TimelineTree, SessionMethods, ToolRegistry, PromptGuide, storage and
-//! Settings, with only the parts Goal needs. The facts the Loop, InputQueue
-//! and TimelineTree would write are the test's.
 #![allow(
     dead_code,
     reason = "shared Goal part fixture keeps unused helper hooks"
@@ -13,7 +9,7 @@ use dim_agent_capabilities::{
     defaults,
     file_storage::FileStoragePlugin,
     methods::SessionMethods,
-    prompt_guide::{GuideEntries, PromptGuidePlugin},
+    prompt_guide::{GuideComposeRequest, GuideEntries, PromptGuidePlugin},
     timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
     tool_registry::{ToolRegistry, ToolRegistryPlugin},
 };
@@ -22,9 +18,9 @@ use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::SessionLines;
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, AgentError, BoxFuture, BranchLifecycle, BranchOptions, Dispatcher,
-    Feature, LoopSnapshot, LoopState, MemoryTimelineStore, Names, PublishCallback, Session,
-    SessionConfig, StoredBranch, StoredEvent, Timeline, TimelineKey, TimelineQueryDirection,
-    TimelineStore, TimelineTrace,
+    Feature, LoopSnapshot, MemoryTimelineStore, Names, PublishCallback, Session, SessionConfig,
+    StoredBranch, StoredEvent, Timeline, TimelineKey, TimelineQueryDirection, TimelineStore,
+    TimelineTrace,
 };
 use dim_agent_types::{
     AgentEvent, BranchSource, DeltaData, EventKind, InputBlock, InputMessageData, InputMode,
@@ -46,7 +42,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// The branch facts the test appends, and the services the assertions read.
 #[derive(Default)]
 pub struct Probe {
     timelines: Mutex<HashMap<String, Arc<Timeline>>>,
@@ -55,13 +50,6 @@ pub struct Probe {
     tools: Mutex<Option<Arc<ToolRegistry>>>,
     guide: Mutex<Option<Arc<GuideEntries>>>,
     store: Mutex<Option<Arc<dyn TimelineStore>>>,
-    /// One state record whose published status is changed before the commit,
-    /// so its writer's own check refuses the append.
-    fail_state: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
-    /// How many state records the hook changed.
-    failed_states: Arc<AtomicUsize>,
-    /// One branch's Loop state, which a case can set before it ends the line:
-    /// a Tool end of a running line is parked until the line's turn ends.
     loops: Mutex<HashMap<String, tokio::sync::watch::Sender<LoopSnapshot>>>,
 }
 
@@ -102,20 +90,6 @@ impl Probe {
     pub fn store(&self) -> Arc<dyn TimelineStore> {
         self.store.lock().unwrap().clone().expect("TimelineStore")
     }
-    /// Makes the next state record's published status disagree with the state
-    /// its writer states: the append fails and writes nothing. The receiver
-    /// answers once the hook changed that record.
-    pub fn fail_next_state(&self) -> tokio::sync::oneshot::Receiver<()> {
-        let (fired, wait) = tokio::sync::oneshot::channel();
-        *self.fail_state.lock().unwrap() = Some(fired);
-        wait
-    }
-    /// How many state records the hook changed.
-    pub fn failed_states(&self) -> usize {
-        self.failed_states.load(Ordering::SeqCst)
-    }
-    /// Reports `branch` as running or idle, as its Loop would: a Tool end of a
-    /// running line is parked until its turn ends.
     pub fn set_running(&self, branch: &str, running: bool) {
         let loops = self.loops.lock().unwrap();
         let sender = loops
@@ -204,74 +178,101 @@ impl DynPlugin for ProbeBranch {
             let commands = ctx.require_at(&self.commands)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let identity = ctx.require_at(&self.identity)?;
-            let probe = self.probe.clone();
-            timeline.before(
-                ctx,
-                "GoalProbeFailState",
-                &["input/message"],
-                move |mut draft| {
-                    let EventKind::InputMessage(data) = &mut draft.kind else {
-                        return Ok(draft);
-                    };
-                    if probe.fail_state.lock().unwrap().is_none() {
-                        return Ok(draft);
-                    }
-                    for block in &mut data.blocks {
-                        let InputBlock::Raw { text, .. } = block;
-                        if !text.contains(r#"kind="state" status="paused""#) {
-                            continue;
-                        }
-                        *text = text.replace(
-                            r#"kind="state" status="paused""#,
-                            r#"kind="state" status="active""#,
-                        );
-                        if let Some(fired) = probe.fail_state.lock().unwrap().take() {
-                            probe.failed_states.fetch_add(1, Ordering::SeqCst);
-                            let _ = fired.send(());
-                        }
-                        break;
-                    }
-                    Ok(draft)
-                },
-            )?;
             let mut timelines = self.probe.timelines.lock().unwrap();
-            timelines.insert(identity.branch_id().clone(), timeline);
+            timelines.insert(identity.identity().branch_id.clone(), timeline);
             self.probe
                 .commands
                 .lock()
                 .unwrap()
-                .insert(identity.branch_id().clone(), commands);
+                .insert(identity.identity().branch_id.clone(), commands);
             self.probe
                 .dispatchers
                 .lock()
                 .unwrap()
-                .insert(identity.branch_id().clone(), dispatcher);
+                .insert(identity.identity().branch_id.clone(), dispatcher);
             Ok(Effect::Done)
         })
     }
 }
 
-/// Every branch must provide the Loop's state, which Goal never reads. The
-/// harness supplies an idle state instead of the AgentLoop, so no turn is
-/// driven and the test owns every fact.
-struct IdleLoop(tokio::sync::watch::Sender<LoopSnapshot>);
-impl LoopState for IdleLoop {
-    fn state(&self) -> LoopSnapshot {
-        LoopSnapshot::default()
+pub(crate) struct LoopFaceStub {
+    watch: tokio::sync::watch::Sender<LoopSnapshot>,
+    unloading: CancellationToken,
+}
+
+#[rutis::service(name = "agentLoop")]
+impl LoopFaceStub {
+    pub fn state(&self) -> LoopSnapshot {
+        self.watch.borrow().clone()
     }
-    fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-        self.0.subscribe()
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "rutis::service parses the raw callback type syntax"
+    )]
+    pub async fn observe(
+        &self,
+        listener: Arc<
+            dyn Fn(LoopSnapshot) -> BoxFuture<'static, std::result::Result<(), rutis::Error>>
+                + Send
+                + Sync,
+        >,
+        cancelled: Arc<
+            dyn Fn() -> BoxFuture<'static, std::result::Result<(), rutis::Error>> + Send + Sync,
+        >,
+    ) {
+        let mut rx = self.watch.subscribe();
+        let cancel_fut = cancelled();
+        tokio::pin!(cancel_fut);
+        loop {
+            let snapshot = rx.borrow_and_update().clone();
+            tokio::select! {
+                biased;
+                _ = self.unloading.cancelled() => return,
+                _ = &mut cancel_fut => return,
+                result = listener(snapshot) => {
+                    if result.is_err() {
+                        return;
+                    }
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = self.unloading.cancelled() => return,
+                _ = &mut cancel_fut => return,
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
     }
 }
 
+fn provide_loop_face(
+    ctx: &Ctx,
+    branch: rutis::host::InstanceId,
+    watch: tokio::sync::watch::Sender<LoopSnapshot>,
+) -> rutis::Result<()> {
+    ctx.provide_at(
+        Key::<LoopFaceStub>::of().instance(branch),
+        Arc::new(LoopFaceStub {
+            watch,
+            unloading: ctx.cancellation_token(),
+        }),
+    )?;
+    Ok(())
+}
+
 struct LoopStub {
-    key: Key<dyn LoopState>,
+    branch: rutis::host::InstanceId,
     watch: tokio::sync::watch::Sender<LoopSnapshot>,
 }
 impl LoopStub {
     fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
-            key: names.key()?,
+            branch: names.instance(dim_agent_runtime::BRANCH_GROUP)?,
             watch: tokio::sync::watch::channel(LoopSnapshot::default()).0,
         })
     }
@@ -285,41 +286,23 @@ impl DynPlugin for LoopStub {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.provide_at(
-                self.key.clone(),
-                Arc::new(IdleLoop(self.watch.clone())) as Arc<dyn LoopState>,
-            )?;
+            provide_loop_face(ctx, self.branch, self.watch.clone())?;
             Ok(Effect::Done)
         })
     }
 }
 
-/// The Loop state a case sets through [`Probe::set_running`], so it can end a
-/// running line: a Tool end of a running line is parked until its turn ends.
-struct ControllableLoop(tokio::sync::watch::Sender<LoopSnapshot>);
-impl LoopState for ControllableLoop {
-    fn state(&self) -> LoopSnapshot {
-        self.0.borrow().clone()
-    }
-    fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-        self.0.subscribe()
-    }
-}
-
-/// A [`LoopStub`] whose branch reports [`ControllableLoop`] and registers its
-/// sender with [`Probe::set_running`]; only [`Env::start_controllable`] mounts
-/// it, so a case that never sets a line's state keeps the idle stub.
 struct ControllableLoopStub {
-    key: Key<dyn LoopState>,
     identity: Key<BranchLifecycle>,
+    branch: rutis::host::InstanceId,
     watch: tokio::sync::watch::Sender<LoopSnapshot>,
     probe: Arc<Probe>,
 }
 impl ControllableLoopStub {
     fn new(names: &Names<'_>, probe: Arc<Probe>) -> rutis::Result<Self> {
         Ok(Self {
-            key: names.key()?,
             identity: names.key()?,
+            branch: names.instance(dim_agent_runtime::BRANCH_GROUP)?,
             watch: tokio::sync::watch::channel(LoopSnapshot::default()).0,
             probe,
         })
@@ -339,18 +322,13 @@ impl DynPlugin for ControllableLoopStub {
                 .loops
                 .lock()
                 .unwrap()
-                .insert(identity.branch_id().clone(), self.watch.clone());
-            ctx.provide_at(
-                self.key.clone(),
-                Arc::new(ControllableLoop(self.watch.clone())) as Arc<dyn LoopState>,
-            )?;
+                .insert(identity.identity().branch_id.clone(), self.watch.clone());
+            provide_loop_face(ctx, self.branch, self.watch.clone())?;
             Ok(Effect::Done)
         })
     }
 }
 
-/// A Session record being filled with facts, branch by branch, before a
-/// restore loads it.
 pub struct Seed {
     root: Ctx,
     store: Arc<dyn TimelineStore>,
@@ -359,8 +337,6 @@ pub struct Seed {
 }
 
 impl Seed {
-    /// Commits `kind` on `branch` and returns the fact, so a case can use its
-    /// id or sequence in a later fact of the same history.
     pub fn append(&mut self, branch: &str, kind: EventKind) -> Arc<AgentEvent> {
         let timeline = self.timelines.entry(branch.to_owned()).or_insert_with(|| {
             Arc::new(Timeline::new(
@@ -378,8 +354,6 @@ impl Seed {
             .unwrap_or_else(|error| panic!("seeding {branch}: {error}"))
     }
 
-    /// Commits `kinds` as one atomic batch and returns the facts, so a case
-    /// can seed a batch Goal writes together (R5).
     pub fn append_batch(&mut self, branch: &str, kinds: Vec<EventKind>) -> Vec<Arc<AgentEvent>> {
         let timeline = self.timelines.entry(branch.to_owned()).or_insert_with(|| {
             Arc::new(Timeline::new(
@@ -393,21 +367,16 @@ impl Seed {
             ))
         });
         timeline
-            .append_batch_registered(kinds.into_iter().map(EventKind::into).collect(), |_| Ok(()))
+            .append_batch(kinds.into_iter().map(EventKind::into).collect())
             .unwrap_or_else(|error| panic!("seeding a batch on {branch}: {error}"))
     }
 
-    /// Closes the seeding root; the facts stay in the store.
     pub async fn finish(self) {
         for timeline in self.timelines.values() {
             let through = timeline.committed();
-            let mut published = timeline.watch();
-            let state = published
-                .wait_for(|(sequence, closed)| *sequence >= through || *closed)
-                .await
-                .expect("seed publication remains observable");
+            let _ = timeline.published(through).await;
             assert!(
-                state.0 >= through,
+                timeline.publication_state().published >= through,
                 "all seeded batches publish before restore"
             );
         }
@@ -415,24 +384,17 @@ impl Seed {
     }
 }
 
-/// The queried branch, projection and fixed bounds observed at the storage port.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Read {
     pub select: dim_agent_runtime::QuerySelect,
     pub branch: String,
     pub kinds: Vec<String>,
     pub direction: TimelineQueryDirection,
-    /// The first sequence the window admits.
     pub from: u64,
-    /// The last sequence the window admits.
     pub through: u64,
     pub limit: u64,
 }
 
-/// A store that records every [`TimelineStore::query`] it receives, and that
-/// can refuse them for one branch while armed, returning the storage error a
-/// real store returns for a failed read; every other call delegates to a
-/// memory store.
 #[derive(Default)]
 pub struct RefusingStore {
     memory: MemoryTimelineStore,
@@ -443,7 +405,6 @@ pub struct RefusingStore {
 }
 
 impl RefusingStore {
-    /// Refuses queries on `branch` until [`Self::disarm`].
     pub fn arm(&self, branch: &str) {
         *self.branch.lock().unwrap() = Some(branch.to_owned());
         self.armed.store(true, Ordering::SeqCst);
@@ -453,12 +414,10 @@ impl RefusingStore {
         self.armed.store(false, Ordering::SeqCst);
     }
 
-    /// Queries refused since the store was created.
     pub fn refused(&self) -> usize {
         self.refused.load(Ordering::SeqCst)
     }
 
-    /// Every read the store saw, in the order it received them.
     pub fn reads(&self) -> Vec<Read> {
         self.reads.lock().unwrap().clone()
     }
@@ -581,33 +540,22 @@ impl TimelineStore for RefusingStore {
     }
 }
 
-/// A store that holds Goal's creation check — its one `branch/create` query —
-/// until the case lets it go, so a case can commit a change and have the fold
-/// consume it while that check waits; every other call delegates to a memory
-/// store. It also holds one publication or one read at a time, so a case can
-/// place a fact in a window a live system never shows it in.
 #[derive(Default)]
 pub struct GatedStore {
     memory: MemoryTimelineStore,
     entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-    /// A continuation input's publication, held until the case releases it.
     published: Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
-    /// A state record's publication and every publication after it, held until
-    /// the case releases them.
     state: Arc<Mutex<Option<StateHold>>>,
-    /// A read whose one kind matches, held until the case releases it.
     read: Mutex<Option<ReadHold>>,
     fail_read: AtomicBool,
 }
 
-/// One held read: its kind selection, the one branch it must not be on, and
-/// the case's ends of the gate.
 struct ReadHold {
     kinds: Vec<String>,
     not_branch: Option<String>,
@@ -615,23 +563,16 @@ struct ReadHold {
     release: tokio::sync::oneshot::Receiver<()>,
 }
 
-/// One held publication: the state record naming `after` and everything
-/// committed after it wait, in order, for the case's release (R2, R4).
 struct StateHold {
-    /// The state record's `after`, or `None` for the next state record.
     after: Option<u64>,
     entered: Option<tokio::sync::oneshot::Sender<()>>,
     release: Option<tokio::sync::oneshot::Receiver<()>>,
-    /// Set when the record's publication arrived: later ones queue behind it.
     triggered: bool,
-    /// Set when the case released the gate: the queue drains and later
-    /// publications run directly.
     released: bool,
     queue: VecDeque<Box<dyn FnOnce() + Send>>,
 }
 
 impl StateHold {
-    /// Whether one of `events` is a state record naming the held `after`.
     fn matches(&self, events: &[StoredEvent]) -> bool {
         events.iter().any(|stored| {
             let EventKind::InputMessage(data) = &stored.event.kind else {
@@ -654,9 +595,6 @@ impl GatedStore {
         self.fail_read.store(true, Ordering::SeqCst);
     }
 
-    /// The case's ends of the gate: it waits on the first until the creation
-    /// check runs, then writes its change and lets the second go once the
-    /// Dispatcher consumed it.
     pub fn gate(
         &self,
     ) -> (
@@ -670,9 +608,6 @@ impl GatedStore {
         (waiting, release)
     }
 
-    /// Holds the next continuation input's publication: the first end fires
-    /// once its append is committed, and sending on the second publishes it.
-    /// Until then the Dispatcher has not delivered the input to the fold.
     pub fn hold_continuation(
         &self,
     ) -> (
@@ -685,10 +620,6 @@ impl GatedStore {
         (written, release)
     }
 
-    /// Holds the publication of the state record naming `after` (`None`: the
-    /// next state record) and of every fact committed after it: the first end
-    /// fires once the record's append is committed, and sending on the second
-    /// publishes it and then the facts behind it.
     pub fn hold_state(
         &self,
         after: Option<u64>,
@@ -709,8 +640,6 @@ impl GatedStore {
         (written, release)
     }
 
-    /// Holds the next read whose single kind is `kind`: the first end fires
-    /// once the read starts, and sending on the second lets it answer.
     pub fn hold_query(
         &self,
         kind: &str,
@@ -721,9 +650,6 @@ impl GatedStore {
         self.hold_read(&[kind])
     }
 
-    /// Holds the next read whose kind selection is exactly `kinds`, whatever
-    /// its branch or direction: the first end fires once the read starts, and
-    /// sending on the second lets it answer.
     pub fn hold_read(
         &self,
         kinds: &[&str],
@@ -734,8 +660,6 @@ impl GatedStore {
         self.hold_read_other_than(kinds, None)
     }
 
-    /// [`Self::hold_read`] for a read on any branch but `branch`: the scan of a
-    /// branch that is still loading, while another branch's reads go through.
     pub fn hold_read_other_than(
         &self,
         kinds: &[&str],
@@ -873,13 +797,10 @@ impl TimelineStore for GatedStore {
             );
         }
         enum Held {
-            /// This append is the held record: its publication waits for the
-            /// case, then drains the queue in commit order.
             Trigger(
                 tokio::sync::oneshot::Sender<()>,
                 tokio::sync::oneshot::Receiver<()>,
             ),
-            /// A fact committed after the held record: it publishes behind it.
             Behind,
         }
         let held = {
@@ -962,7 +883,6 @@ impl TimelineStore for GatedStore {
     }
 }
 
-/// One Session over the part harness, and the handles a case needs.
 pub struct Env {
     host: MinimalHost,
     pub session: Session,
@@ -977,20 +897,14 @@ impl Env {
         Self::start_inner(None, None, None, false).await
     }
 
-    /// [`Self::start`] whose Loop state a case sets through
-    /// [`Probe::set_running`]: a Tool end of a running line is parked until its
-    /// turn ends.
     pub async fn start_controllable() -> Self {
         Self::start_inner(None, None, None, true).await
     }
 
-    /// [`Self::start`] on a store that records every read Goal issues and can
-    /// refuse one branch's queries; nothing is refused unless a case arms it.
     pub async fn start_refusing() -> Self {
         Self::start_inner(Some(Arc::new(RefusingStore::default())), None, None, false).await
     }
 
-    /// [`Self::start`] on a store that can hold Goal's creation check.
     pub async fn start_gated() -> Self {
         Self::start_inner(None, Some(Arc::new(GatedStore::default())), None, false).await
     }
@@ -999,7 +913,6 @@ impl Env {
         self.refusing.as_ref().expect("a refusing store")
     }
 
-    /// The reads the store recorded so far (empty on a store-less [`Self`]).
     pub fn reads(&self) -> Vec<Read> {
         self.refusing().reads()
     }
@@ -1127,7 +1040,6 @@ impl Env {
         &self.home
     }
 
-    /// The Settings document the Session reads `maxContinuations` from.
     pub fn set_limit(&self, limit: u64) {
         std::fs::write(
             self.home.join("goal.json"),
@@ -1140,8 +1052,6 @@ impl Env {
         self.probe.timeline(branch)
     }
 
-    /// The Session's router: the handle a routed-face case calls a line's
-    /// service through.
     pub fn scope(&self) -> Arc<dim_agent_runtime::SessionScope> {
         self.host
             .routed_session(self.session.id())
@@ -1150,7 +1060,6 @@ impl Env {
             .clone()
     }
 
-    /// Commits one fact on `branch`, as the runtime would.
     pub fn emit(&self, branch: &str, kind: EventKind) -> Arc<AgentEvent> {
         self.timeline(branch)
             .append(kind.into())
@@ -1161,8 +1070,6 @@ impl Env {
         self.probe.dispatcher(branch)
     }
 
-    /// Waits until the branch's Dispatcher delivered `sequence` to every
-    /// subscriber: the fold has consumed the fact.
     pub async fn dispatched(&self, branch: &str, sequence: u64) {
         let dispatcher = self.dispatcher(branch);
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -1174,22 +1081,24 @@ impl Env {
         .expect("the Dispatcher consumes the change");
     }
 
-    /// One `session.goal.*` call through the assembled SessionMethods.
     pub async fn goal(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let name = format!("session.goal.{method}");
         let methods = self
             .session
             .session_service::<SessionMethods>()
             .expect("SessionMethods");
-        let provider = methods.provider(&name).expect("the Goal method");
-        let accepted = provider
-            .accept(name, params, None, CancellationToken::new(), |_| {})
-            .expect("the method accepts");
+        let accepted = SessionMethods::call(
+            &methods,
+            name,
+            params,
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .expect("the method accepts");
         accepted.reply.await.expect("the method replies")
     }
 
-    /// Opens a real child branch of `parent` at its head, with `prompt` and
-    /// `source`, as the branch tool or Goal's own creation does.
     pub async fn open_branch(&self, parent: &str, prompt: &str, source: BranchSource) -> String {
         let id = self.create_branch(parent, prompt, source).await;
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -1202,9 +1111,6 @@ impl Env {
         id
     }
 
-    /// Opens a real child branch of `parent` and returns it before its parts
-    /// finish loading, so a case can act inside that window: the handle commits
-    /// through the branch's own Timeline.
     pub async fn create_branch(&self, parent: &str, prompt: &str, source: BranchSource) -> String {
         let at = self.timeline(parent).sequence();
         let command = self.probe.commands(parent);
@@ -1223,7 +1129,6 @@ impl Env {
             .expect("the branch opens")
     }
 
-    /// Ends `id` with `source`, as another line or the host does.
     pub async fn end_branch(&self, id: &str, source: BranchSource) {
         self.probe
             .commands("main")
@@ -1232,8 +1137,6 @@ impl Env {
             .expect("the branch ends");
     }
 
-    /// Closes the Session and restores it from its store: every part loads
-    /// again over the history it left, as a process restart does.
     pub async fn restore(self) -> Self {
         let Self {
             host,
@@ -1262,12 +1165,10 @@ impl Env {
         env
     }
 
-    /// The Session id the harness created.
     pub fn session_id(&self) -> &str {
         self.session.id()
     }
 
-    /// Restarts Goal's row and waits until its Session part and methods are back.
     pub async fn restart_goal(&self) {
         self.host
             .loader()
@@ -1277,8 +1178,6 @@ impl Env {
         self.await_parts().await;
     }
 
-    /// The copy of Goal's branch part `branch` mounts: taken once the next
-    /// generation is mounted, so `active_rows` can wait for its apply to return.
     pub fn branch_part(&self, branch: &str) -> rutis::host::FiberView {
         let diagnostics = self
             .session
@@ -1305,8 +1204,6 @@ impl Env {
             .expect("invalid durable recovery state must fail the Session restore")
     }
 
-    /// Starts a second Session record `id` in the shared store, to be filled
-    /// before anything loads it: the history a restore replays.
     pub async fn seed_new(&self, id: &str) -> Seed {
         let store = self.probe.store();
         let config = SessionConfig {
@@ -1326,7 +1223,6 @@ impl Env {
         }
     }
 
-    /// Closes this Session and restores the seeded Session `id` in its place.
     pub async fn restore_seeded(self, id: &str) -> Self {
         let Self {
             host,
@@ -1354,7 +1250,6 @@ impl Env {
         env
     }
 
-    /// Waits until the Session's parts are mounted and Goal's methods landed.
     async fn await_parts(&self) {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
@@ -1365,7 +1260,13 @@ impl Env {
                         .lock()
                         .unwrap()
                         .as_ref()
-                        .is_some_and(|tools| tools.contributed("goal_update").is_some())
+                        .is_some_and(|tools| {
+                            tools
+                                .declarations()
+                                .tools
+                                .iter()
+                                .any(|tool| tool.name == "goal_update")
+                        })
                 {
                     break;
                 }
@@ -1377,15 +1278,16 @@ impl Env {
         self.await_goal_methods().await;
     }
 
-    /// Waits until the `session.goal.*` methods are registered.
     pub async fn await_goal_methods(&self) {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let methods = self.session.session_service::<SessionMethods>();
-                if methods
-                    .as_ref()
-                    .is_ok_and(|methods| methods.provider("session.goal.set").is_some())
-                {
+                if methods.as_ref().is_ok_and(|methods| {
+                    methods
+                        .listed()
+                        .iter()
+                        .any(|m| m.name == "session.goal.set")
+                }) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1395,12 +1297,10 @@ impl Env {
         .expect("session.goal.* registers");
     }
 
-    /// Whether the harness has `id`'s Timeline: its parts are mounted.
     pub fn has_branch(&self, id: &str) -> bool {
         self.probe.has(id)
     }
 
-    /// The input message on `branch` whose first block contains `needle`.
     pub async fn written_input(&self, branch: &str, needle: &str) -> InputMessageData {
         self.all_events(branch)
             .await
@@ -1419,7 +1319,6 @@ impl Env {
             .expect("the input")
     }
 
-    /// The `branch/create` facts on `branch`, oldest first.
     pub async fn creates(&self, branch: &str) -> Vec<dim_agent_types::BranchCreateData> {
         self.all_events(branch)
             .await
@@ -1431,7 +1330,6 @@ impl Env {
             .collect()
     }
 
-    /// The `branch/ended` facts on `branch`, oldest first.
     pub async fn ended(&self, branch: &str) -> Vec<dim_agent_types::BranchEndedData> {
         self.all_events(branch)
             .await
@@ -1443,46 +1341,55 @@ impl Env {
             .collect()
     }
 
-    /// The `goal_update` tool through the assembled ToolRegistry.
     pub async fn tool(&self, branch: &str, input: Value) -> ToolResult {
-        self.probe
-            .tools()
-            .contributed("goal_update")
-            .expect("goal_update is registered")
-            .handler
-            .execute(
-                ToolCall {
-                    id: "goal-call".into(),
-                    name: "goal_update".into(),
-                    input: input.as_object().cloned().unwrap_or_default(),
+        let tools = self.probe.tools();
+        let declarations = tools.declarations();
+        let root = rutis::Ctx::root().unwrap();
+        let adoption = tools
+            .adopt(&root, declarations.tools, declarations.sources)
+            .expect("goal_update is adopted")
+            .adoption;
+        tools
+            .run(
+                dim_agent_capabilities::tool_registry::RunCall {
+                    adoption,
+                    call: ToolCall {
+                        id: "goal-call".into(),
+                        name: "goal_update".into(),
+                        input: input.as_object().cloned().unwrap_or_default(),
+                    },
+                    caller: ToolExecutionContext {
+                        turn_id: "turn".into(),
+                        request_id: "request".into(),
+                        branch_id: branch.into(),
+                    },
                 },
-                ToolExecutionContext {
-                    turn_id: "turn".into(),
-                    request_id: "request".into(),
-                    branch_id: branch.into(),
-                },
-                CancellationToken::new(),
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
             )
             .await
             .expect("the tool runs")
     }
 
-    /// The tool declarations the model would see.
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        self.probe.tools().definitions()
+        self.probe.tools().declarations().tools
     }
 
-    /// The guide entry composition for `branch`: what the model's System
-    /// carries.
     pub fn guide(&self, branch: &str) -> String {
-        self.probe.guide().compose(branch)
+        match self.probe.guide().compose(GuideComposeRequest {
+            branch: branch.into(),
+            base: None,
+        }) {
+            dim_agent_types::SystemPrompt::Text(text) => text,
+            dim_agent_types::SystemPrompt::Parts(parts) => parts
+                .into_iter()
+                .map(|part| match part {
+                    dim_agent_types::SystemPromptPart::Text { text, .. } => text,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        }
     }
 
-    /// The branch's live keyed blocks at its head, by the rule `session.keys`
-    /// serves (keyed-blocks §2.3; `scan_keys` at
-    /// crates/dim-app-server/src/connection/tree.rs:707): the newest live block
-    /// of each key on the branch's own segment, ascending by (sequence, block).
-    /// Returns each key with its raw block text.
     pub async fn keys(&self, branch: &str) -> Vec<(String, String)> {
         let mut found: HashMap<String, (u64, usize, String)> = HashMap::new();
         let mut closed: HashSet<String> = HashSet::new();
@@ -1529,7 +1436,6 @@ impl Env {
             .collect()
     }
 
-    /// The Goal inputs on `branch`, in order.
     pub async fn writes(&self, branch: &str) -> Vec<Block> {
         self.all_events(branch)
             .await
@@ -1552,7 +1458,6 @@ impl Env {
             .collect()
     }
 
-    /// Waits until a Goal write on `branch` names `needle`; returns it.
     pub async fn wait_for(&self, branch: &str, needle: &str) -> Block {
         let mut last = Vec::new();
         let found = tokio::time::timeout(Duration::from_secs(15), async {
@@ -1574,8 +1479,6 @@ impl Env {
         }
     }
 
-    /// The inputs on `branch` the Loop has neither consumed nor the operator
-    /// deleted: what a turn takes in, Append mode aside.
     pub async fn pending_inputs(&self, branch: &str) -> Vec<String> {
         use std::collections::HashSet;
         let events = self.all_events(branch).await;
@@ -1605,7 +1508,6 @@ impl Env {
             .collect()
     }
 
-    /// Every stored fact on `branch`, oldest first, with the batch each ended.
     pub async fn stored(&self, branch: &str) -> Vec<StoredEvent> {
         let backing = self.probe.store();
         let store: &dyn TimelineStore = if let Some(refusing) = &self.refusing {
@@ -1628,8 +1530,6 @@ impl Env {
             .expect("the branch's facts")
     }
 
-    /// Every fact on `branch`, oldest first, read from the store so an ended
-    /// line stays readable at its fixed head.
     pub async fn all_events(&self, branch: &str) -> Vec<Arc<AgentEvent>> {
         let backing = self.probe.store();
         let store: &dyn TimelineStore = if let Some(refusing) = &self.refusing {
@@ -1652,8 +1552,6 @@ impl Env {
             .expect("the branch's facts")
     }
 
-    /// The Goal writes after the branch has been quiet for a while: the way a
-    /// case asserts that a decision wrote nothing.
     pub async fn settled(&self, branch: &str) -> Vec<Block> {
         let mut last = Vec::new();
         let mut stable = 0;
@@ -1673,8 +1571,6 @@ impl Env {
         last
     }
 
-    /// `turn/start`, one `input/consumed` per input, `turn/end completed`:
-    /// what the Loop writes around a turn.
     pub fn turn(&self, branch: &str, inputs: &[&Block]) -> Arc<AgentEvent> {
         let ids: Vec<&str> = inputs.iter().map(|input| input.id.as_str()).collect();
         self.turn_ids(branch, &ids)
@@ -1694,9 +1590,6 @@ impl Env {
         self.turn_steps(branch, &turn_id, inputs, status, &[])
     }
 
-    /// `turn/start`, one `input/consumed` per input, each request's
-    /// `step/model-start` and text deltas, then `turn/end`: what the Loop
-    /// writes for the turn `turn_id`.
     pub fn turn_steps(
         &self,
         branch: &str,
@@ -1741,7 +1634,6 @@ impl Env {
         self.emit(branch, turn_end_with(turn_id, status))
     }
 
-    /// A turn that has not ended yet: `turn/start`.
     pub fn turn_start(&self, branch: &str, turn_id: &str) -> Arc<AgentEvent> {
         self.emit(
             branch,
@@ -1751,7 +1643,6 @@ impl Env {
         )
     }
 
-    /// `input/consumed`: the Loop took `input` into the open turn.
     pub fn consume(&self, branch: &str, input: &str) -> Arc<AgentEvent> {
         self.emit(
             branch,
@@ -1761,12 +1652,10 @@ impl Env {
         )
     }
 
-    /// `turn/end` for the open `turn_id`.
     pub fn end_turn(&self, branch: &str, turn_id: &str, status: &str) -> Arc<AgentEvent> {
         self.emit(branch, turn_end_with(turn_id, status))
     }
 
-    /// The `step/tool-call` a turn writes when the model calls a tool.
     pub fn tool_call(&self, branch: &str, turn_id: &str) -> Arc<AgentEvent> {
         self.emit(
             branch,
@@ -1782,7 +1671,6 @@ impl Env {
         )
     }
 
-    /// The `exec/started` a background tool writes for `task_id`.
     pub fn exec_started(&self, branch: &str, turn_id: &str, task_id: &str) -> Arc<AgentEvent> {
         self.emit(
             branch,
@@ -1798,7 +1686,6 @@ impl Env {
         )
     }
 
-    /// The `exec/ended` that closes `task_id` with `status`.
     pub fn exec_ended(&self, branch: &str, task_id: &str, status: &str) -> Arc<AgentEvent> {
         let status = match status {
             "completed" => dim_agent_types::ExecStatus::Completed,
@@ -1816,8 +1703,6 @@ impl Env {
         )
     }
 
-    /// A completed turn that takes in `inputs` and makes one tool call, as the
-    /// Loop writes a turn that used a tool.
     pub fn tool_turn(&self, branch: &str, inputs: &[&Block]) -> Arc<AgentEvent> {
         let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
         self.turn_start(branch, &turn_id);
@@ -1828,7 +1713,6 @@ impl Env {
         self.end_turn(branch, &turn_id, "completed")
     }
 
-    /// An input message of literal blocks, committed on `branch`.
     pub fn write_message(
         &self,
         branch: &str,
@@ -1852,7 +1736,6 @@ impl Env {
         self.delete_id(branch, &input.id);
     }
 
-    /// `input/deleted` for an input given by id.
     pub fn delete_id(&self, branch: &str, input: &str) {
         self.emit(
             branch,
@@ -1862,7 +1745,6 @@ impl Env {
         );
     }
 
-    /// A `set` through the Session method, waited for in the log.
     pub async fn set(&self, objective: &str) -> Block {
         self.goal("set", serde_json::json!({"objective": objective}))
             .await
@@ -1875,20 +1757,16 @@ impl Env {
         let _ = std::fs::remove_dir_all(&self.home);
     }
 
-    /// Closes a harness whose injected owner failure makes the Session close
-    /// report that failure; a case that asserted the failure still cleans up.
     pub async fn close_failed(self) {
         let _ = self.host.close().await;
         let _ = std::fs::remove_dir_all(&self.home);
     }
 }
 
-/// The `turn/end` fact a case writes.
 pub fn turn_end(status: &str) -> EventKind {
     turn_end_with(&format!("turn-{}", uuid::Uuid::new_v4()), status)
 }
 
-/// The `turn/end` fact of `turn_id` with `status`.
 pub fn turn_end_with(turn_id: &str, status: &str) -> EventKind {
     let outcome = match status {
         "completed" => dim_agent_types::TurnOutcome::Completed {
@@ -1908,14 +1786,10 @@ pub fn turn_end_with(turn_id: &str, status: &str) -> EventKind {
     })
 }
 
-/// One input message of literal blocks, the way a restored or foreign writer
-/// leaves one.
 pub fn message(blocks: Vec<InputBlock>, mode: InputMode) -> EventKind {
     EventKind::InputMessage(input_message(blocks, mode))
 }
 
-/// The [`InputMessageData`] behind [`message`], for committing through a
-/// [`dim_agent_runtime::Branch`] handle.
 pub fn input_message(blocks: Vec<InputBlock>, mode: InputMode) -> InputMessageData {
     InputMessageData {
         handover: None,
@@ -1927,7 +1801,6 @@ pub fn input_message(blocks: Vec<InputBlock>, mode: InputMode) -> InputMessageDa
     }
 }
 
-/// A raw block with literal text.
 pub fn raw(text: &str, key: Option<&str>, retire: bool) -> InputBlock {
     InputBlock::Raw {
         text: text.into(),
@@ -1936,7 +1809,6 @@ pub fn raw(text: &str, key: Option<&str>, retire: bool) -> InputBlock {
     }
 }
 
-/// A user input, the way the operator writes one.
 pub fn user(text: &str, mode: InputMode) -> EventKind {
     EventKind::InputMessage(InputMessageData {
         user: Some(dim_agent_types::UserInput {
@@ -1947,7 +1819,6 @@ pub fn user(text: &str, mode: InputMode) -> EventKind {
     })
 }
 
-/// A user input carrying extra blocks, the way another plugin writes one.
 pub fn user_with_blocks(text: &str, mode: InputMode, blocks: Vec<InputBlock>) -> EventKind {
     EventKind::InputMessage(InputMessageData {
         user: Some(dim_agent_types::UserInput {
@@ -1959,29 +1830,23 @@ pub fn user_with_blocks(text: &str, mode: InputMode, blocks: Vec<InputBlock>) ->
     })
 }
 
-/// One Goal input the branch holds.
 #[derive(Debug, Clone)]
 pub struct Block {
     pub id: String,
     pub sequence: u64,
-    /// The input's submission id (`goal:<uuid>` for every Goal write).
     pub submission_id: Option<String>,
-    /// The `<dim-goal ...>` marker line.
     pub marker: String,
     pub text: String,
-    /// Every block of the input, in order.
     pub blocks: Vec<String>,
     pub mode: InputMode,
 }
 
 impl Block {
-    /// The decoded value after `label`, up to the block's last blank line.
     pub fn value(&self, label: &str) -> String {
         let start = self.text.find(&format!("\n{label}\n")).unwrap() + label.len() + 2;
         let end = self.text.rfind("\n\n").unwrap();
         unescape(&self.text[start..end])
     }
-    /// The decoded body after `label`, up to the closing marker.
     pub fn body(&self, label: &str) -> String {
         let start = self.text.find(&format!("\n{label}\n")).unwrap() + label.len() + 2;
         let end = self.text.rfind("\n</dim-goal>").unwrap();
@@ -2004,8 +1869,6 @@ pub fn unescape(text: &str) -> String {
 fn home() -> PathBuf {
     let home = std::env::temp_dir().join(format!("dim-goal-parts-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
-    // FileStorage opens every path component with O_NOFOLLOW, and on macOS the
-    // temp directory sits below `/var`, a symbolic link.
     let home = home.canonicalize().unwrap();
     #[cfg(unix)]
     {
@@ -2019,9 +1882,6 @@ pub fn goal_state(objective: Option<&str>, state: Value, evaluator: bool) -> Eve
     EventKind::Extension(dim_agent_types::ExtensionEvent::new("goal", "state", serde_json::json!({"schema":"goal-state/v1", "operation":if objective.is_some(){"set"}else{"clear"}, "objective":objective, "state":state, "judge":if evaluator{"evaluator"}else{"model"}, "input_id":null})).unwrap())
 }
 
-/// A store that fails one armed call with the error a case chose, then
-/// delegates to a memory store. A case uses it to put a real owner failure on
-/// a Goal path: the next append, or the next query.
 #[derive(Default)]
 pub struct FailingStore {
     memory: MemoryTimelineStore,
@@ -2030,12 +1890,10 @@ pub struct FailingStore {
 }
 
 impl FailingStore {
-    /// Makes the next `append` answer `error` and write nothing.
     pub fn fail_next_append(&self, error: AgentError) {
         *self.next_append.lock().unwrap() = Some(error);
     }
 
-    /// Makes the next `query` answer `error`.
     pub fn fail_next_query(&self, error: AgentError) {
         *self.next_query.lock().unwrap() = Some(error);
     }

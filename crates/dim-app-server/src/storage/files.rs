@@ -1,17 +1,3 @@
-//! SessionStore's Session files ([design](../../../../docs/design/appserver/session-files.md)):
-//! immutable files at `<db>.session-files/<fileId>/<name>` on the Session's
-//! resource node, owned by `session_file_owners` rows in the native store.
-//!
-//! A put is two write transactions around the file write. Txn 1 records the
-//! file as pending under this SessionStore generation `G`; txn 2 makes it
-//! owned only while the Session exists and the row is still pending under
-//! `G`. The record store orders both against Session fork and delete, so no in-memory
-//! lock is needed.
-//!
-//! A background sweep removes what no row owns: rows pending under a dead
-//! generation, which it claims first, unowned rows, and directory entries
-//! with no row at all, such as a directory a power loss restored after its
-//! row was deleted.
 use super::{SqliteStorage, postgres::PostgresStorage, sqlite::error};
 use dim_agent_capabilities::{
     file_storage::{
@@ -40,7 +26,6 @@ use std::{
 use tokio::sync::Notify;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-/// One file's limit: a put is one message, and storage holds it in memory.
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[async_trait::async_trait]
@@ -68,25 +53,15 @@ pub(super) trait FileRecords: Send + Sync {
     async fn recorded_files(&self, names: Vec<OsString>) -> StoreResult<Vec<bool>>;
 }
 
-/// The `sessionFiles` service of one SessionStore generation.
 #[derive(Clone)]
 pub(super) struct Files {
     db: Arc<dyn FileRecords>,
     database_path: PathBuf,
-    /// SessionStore's own context: each call reads the node's FileStorage,
-    /// so a FileStorage reload reloads nothing above it.
     ctx: Ctx,
-    /// The FileStorage root of the database directory.
     root: usize,
-    /// `<db>.session-files`, the directory below that root.
     directory: OsString,
-    /// This generation's writer id.
     generation: String,
-    /// Schedules a sweep; a request during a sweep schedules one more pass.
     sweep: Arc<Notify>,
-    /// A sweep of this generation reached every row and entry. Until then
-    /// every put schedules one, so a sweep stopped by an unavailable node is
-    /// retried by the next put.
     swept: Arc<AtomicBool>,
     admission: Arc<Mutex<()>>,
     stopping: CancellationToken,
@@ -114,7 +89,6 @@ fn node_unavailable() -> SessionFileError {
         "the Session's resource node storage is unavailable",
     )
 }
-/// A FileStorage failure while the file is written.
 fn storage_failure(failure: FileError) -> SessionFileError {
     match failure {
         FileError::Closed { .. } => node_unavailable(),
@@ -123,9 +97,6 @@ fn storage_failure(failure: FileError) -> SessionFileError {
     }
 }
 
-/// `[A-Za-z0-9._-]{1,64}` without a leading dot, never FileStorage's account
-/// file or marker in any letter case: `auth.json` would switch replacement to
-/// the account-marker protocol.
 pub(super) fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && !name.starts_with('.')
@@ -136,7 +107,6 @@ pub(super) fn valid_name(name: &str) -> bool {
         && !name.eq_ignore_ascii_case("auth.json.lock")
 }
 
-/// Written once, read-only: a guard against `write` and `edit`, not isolation.
 fn session_exists(connection: &Connection, session_id: &str) -> rusqlite::Result<bool> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE session_id = ?1)",
@@ -145,9 +115,6 @@ fn session_exists(connection: &Connection, session_id: &str) -> rusqlite::Result
     )
 }
 
-/// The resolved form used by registration: the longest existing prefix is
-/// canonicalized and the remaining normal components are appended. A relative
-/// path, `.`, `..`, or an unresolvable prefix has no form (ADR 013 D3).
 fn resolve(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() || has_relative_component(path) {
         return None;
@@ -178,10 +145,6 @@ fn resolve(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The canonical form of an existing path that reaches its target without a
-/// symlink. `owns` uses it: a `..` or a symlinked component has no owned form
-/// (ADR 013 D3). Registration stores the canonical form, so `owns` receives
-/// one from a caller that resolved the path first.
 fn owned_path(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() || has_relative_component(path) {
         return None;
@@ -195,9 +158,6 @@ fn has_relative_component(path: &Path) -> bool {
         .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
 }
 
-/// `path` followed by `separator` and `%`, escaped for a `LIKE` pattern with
-/// `ESCAPE '\'`. The separator is escaped like any other literal: on Windows
-/// it is `\`, which would otherwise escape the wildcard (ADR 013 D4).
 fn like_prefix(path: &Path, separator: char) -> String {
     let mut prefix = String::new();
     for character in path.to_string_lossy().chars() {
@@ -215,28 +175,20 @@ fn push_like_literal(pattern: &mut String, character: char) {
     pattern.push(character);
 }
 
-/// How txn 2 ended.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Commit {
     Owned,
     SessionGone,
-    /// A sweep of a later generation claimed the row.
     Superseded,
 }
 
-/// S5c's fork step, run inside the fork's own transaction: the fork owns
-/// every file its source owns. No file is touched, so a fork succeeds while
-/// the node is offline.
 pub(super) fn share(connection: &Connection, source: &str, fork: &str) -> rusqlite::Result<usize> {
     connection.execute(
         "INSERT INTO session_file_owners (session_id, file_id) SELECT ?2, file_id FROM session_file_owners WHERE session_id = ?1",
         params![source, fork],
     )
 }
-/// ADR 013 D4: the fork copies the source's output rows in its transaction.
-/// A registered path need not exist yet: `run_background` registers an output
-/// path before the command writes it.
 pub(super) fn share_output(
     connection: &Connection,
     source: &str,
@@ -247,10 +199,6 @@ pub(super) fn share_output(
         params![source, fork],
     )
 }
-/// The delete and creation-rollback step, run inside their transaction
-/// before the Session's own rows: the Session stops owning its files. After
-/// the commit, a file whose last owner it was is unowned and the caller
-/// schedules a sweep. Returns the number of released files.
 pub(super) fn release(connection: &Connection, session_id: &str) -> rusqlite::Result<usize> {
     connection.execute(
         "DELETE FROM session_file_owners WHERE session_id = ?1",
@@ -306,8 +254,6 @@ impl Files {
         }
     }
 
-    /// Starts this generation's sweeper, which sweeps the control node
-    /// whenever a sweep is scheduled. At most one sweep runs at a time.
     pub(super) fn start(&self) {
         let files = self.clone();
         self.tasks.spawn(async move {
@@ -323,9 +269,6 @@ impl Files {
         });
     }
 
-    /// Cancels admitted puts and the sweep, and waits until each put has
-    /// committed or abandoned its file. Removal is retry-safe, so a sweep
-    /// cut short is resumed by a later one.
     pub(super) async fn close(&self) {
         {
             let _admission = self.admission.lock().unwrap();
@@ -335,15 +278,6 @@ impl Files {
         self.tasks.wait().await;
     }
 
-    /// S5c's delete step: removes every output directory the Session needs
-    /// (ADR 013 D4): its own `<database directory>/command-output/<session>`
-    /// and the directory of every path it has a row for, except one another
-    /// Session of this database still names a path under. An absent directory
-    /// counts as removed. Each removal is durable before the caller commits
-    /// the row deletion. Fails without the node's FileStorage, without
-    /// HostPlatform for a shell directory, or with `Locked` or
-    /// `DirectoryNotEmpty` while a writer outside the closed Session holds
-    /// an entry; the delete is then retried.
     pub(super) async fn remove_output(&self, session_id: &str) -> dim_agent_runtime::Result<()> {
         let session = session_id.to_owned();
         let own = self
@@ -411,9 +345,6 @@ impl Files {
         Ok(())
     }
 
-    /// ADR 013 D2: records `path` as output owned by `session_id` before the
-    /// tool result hands it to the model. A repeated path is a no-op; a
-    /// missing Session fails.
     pub(super) async fn register(
         &self,
         session_id: String,
@@ -439,10 +370,6 @@ impl Files {
         if registered { Ok(()) } else { Err(not_found()) }
     }
 
-    /// ADR 013 D3: resolves `path` and answers from both ownership tables.
-    /// An exact output row owns its path; a Session file path is owned while
-    /// it stays inside `<db>.session-files/<fileId>/` of an owned file id.
-    /// An unresolvable path is unowned.
     pub(super) async fn owns(
         &self,
         session_id: String,
@@ -496,8 +423,6 @@ impl Files {
             .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))
     }
 
-    /// ADR 013 D3: the directory of every Session file the Session owns and
-    /// every output path it owns.
     pub(super) async fn owned_paths(
         &self,
         session_id: String,
@@ -867,8 +792,6 @@ impl Files {
         }
     }
 
-    /// Makes a pending file of this generation unowned. If that fails too,
-    /// the row stays pending under this generation and the next one sweeps it.
     async fn abandon(&self, file_id: &str) {
         let abandoned = self
             .db
@@ -882,10 +805,6 @@ impl Files {
         }
     }
 
-    /// One sweep of the control node, whose rows have a NULL node. False if
-    /// it stopped early because the node's storage is unavailable or the
-    /// generation is unloading; the next sweep resumes. Rows and entries it
-    /// cannot remove now are kept for the next sweep.
     async fn sweep(&self) -> bool {
         let Some(storage) = self.ctx.get::<FileStorage>() else {
             return false;
@@ -959,10 +878,6 @@ impl Files {
         true
     }
 
-    /// Removes `<db>.session-files/<name>`; an absent entry counts as
-    /// removed. Breaks when the sweep must stop: the node's storage closed or
-    /// the generation is unloading. Other failures, such as `Locked`, keep the
-    /// entry for the next sweep.
     async fn remove(
         &self,
         storage: &Arc<FileStorage>,

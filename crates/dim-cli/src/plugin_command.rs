@@ -1,5 +1,3 @@
-//! `dimcode plugin`: PluginManager's `plugin.*` methods (PluginManager §6).
-
 use crate::model::session::PluginAction;
 use crate::{
     Result,
@@ -9,8 +7,6 @@ use crate::{
 use dim_client::Message;
 use serde_json::{Value, json};
 
-/// Parses `plugin ARGS...` into a method and its params. Relative paths are
-/// resolved against the working directory here, where the user typed them.
 pub fn parse(
     args: &mut dyn Iterator<Item = String>,
 ) -> std::result::Result<(String, Value), String> {
@@ -76,7 +72,6 @@ pub fn parse(
     Ok((format!("plugin.{command}"), strip_nulls(params)))
 }
 
-/// The method and params of a `/plugins` panel change.
 pub fn call(action: &PluginAction) -> (&'static str, Value) {
     match action {
         PluginAction::Enable(name) => ("plugin.enable", json!({"name": name})),
@@ -99,8 +94,6 @@ fn strip_nulls(mut value: Value) -> Value {
     value
 }
 
-/// Calls the method, showing install and update phases, and prints the
-/// result.
 pub async fn run(client: &mut Client, method: &str, params: Value) -> Result<i32> {
     let id = client.send(method, params).await?;
     let result = loop {
@@ -133,12 +126,6 @@ pub async fn run(client: &mut Client, method: &str, params: Value) -> Result<i32
     Ok(0)
 }
 
-/// After a successful `plugin.install`, reads `hooks.catalog` and prints
-/// the installed plugin's hook handlers whose state is not `ok` — the
-/// events and handler kinds Dim does not run — with one line pointing to
-/// `Hooks.md` Appendix G. A daemon that does not advertise `hooks.catalog`
-/// is not asked, and a read that fails reports that the handlers could not
-/// be checked without failing the install.
 async fn report_unrunnable_hooks(client: &mut Client, result: &Value) {
     let Some(id) = result["id"].as_str() else {
         return;
@@ -178,7 +165,6 @@ async fn report_unrunnable_hooks(client: &mut Client, result: &Value) {
     }
 }
 
-/// The reply to `hooks.catalog`, read past any notices.
 async fn read_catalog(client: &mut Client) -> Result<Value> {
     let request = client.send("hooks.catalog", json!({})).await?;
     loop {
@@ -195,7 +181,6 @@ fn text(value: &Value) -> String {
     safe(value.as_str().unwrap_or("-")).to_string()
 }
 
-/// One name: what it uses, its status and the other candidates.
 fn list_line(item: &Value) -> String {
     let mut line = format!("{}  use={}", text(&item["name"]), text(&item["use"]));
     let candidates: Vec<String> = item["candidates"]
@@ -204,8 +189,6 @@ fn list_line(item: &Value) -> String {
         .flatten()
         .map(|candidate| text(&candidate["id"]))
         .collect();
-    // An optional plugin the home does not have yet comes without a status:
-    // say what it is, and name the command that installs it below.
     let installable = item["optional"] == true && candidates.is_empty();
     if installable {
         line.push_str("  optional, not installed");
@@ -262,9 +245,6 @@ mod tests {
         parse(&mut args.iter().map(|arg| arg.to_string()))
     }
 
-    /// Each form in the usage string maps to its `plugin.*` method and params.
-    /// Each `/plugins` panel change calls its `plugin.*` method; install
-    /// takes the plugin as it is (enable defaults to on).
     #[test]
     fn panel_changes_call_their_plugin_methods() {
         use super::call;
@@ -367,7 +347,6 @@ mod tests {
         }
     }
 
-    /// The row names the plugin and says it is not installed.
     #[test]
     fn an_uninstalled_optional_item_shows_its_install_command() {
         let item = json!({
@@ -405,7 +384,6 @@ mod tests {
         assert!(!line.contains("update"), "{line}");
     }
 
-    /// No failed line appears when the update has no error.
     #[test]
     fn an_installed_item_with_an_update_shows_its_version() {
         let item = json!({
@@ -426,7 +404,6 @@ mod tests {
         );
     }
 
-    /// An update that failed keeps its version line and adds the error.
     #[test]
     fn a_failed_update_shows_both_lines() {
         let item = json!({

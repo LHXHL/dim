@@ -24,8 +24,6 @@ use uuid::Uuid;
 const FRESH_MS: u64 = 30_000;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_ATTEMPTS: usize = 32;
-/// One credential file is shared by every managed provider instance in this
-/// process. The queue serializes their read, token request and write.
 static QUEUE: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
 
@@ -104,7 +102,6 @@ pub struct DeviceBegin {
     pub interval_seconds: u64,
 }
 
-/// A one-request secret lease. It intentionally has no `Debug` or serialization.
 #[derive(Clone)]
 pub struct CredentialLease {
     access: String,
@@ -117,6 +114,10 @@ pub struct CredentialLease {
 impl CredentialLease {
     pub fn bearer(&self) -> &str {
         &self.access
+    }
+
+    pub fn generation(&self) -> String {
+        self.generation.to_string()
     }
 }
 
@@ -206,7 +207,6 @@ enum Revision {
     Legacy(Option<String>),
 }
 
-/// Decoded once at the file boundary; the raw document preserves other owners.
 struct Record {
     document: Map<String, Value>,
     tokens: Option<Tokens>,
@@ -260,7 +260,6 @@ pub struct Service {
     admission: std::sync::Mutex<()>,
 }
 impl Service {
-    /// Caller futures may disappear; the Plugin still owns admitted I/O.
     async fn owned<T, F, Fut>(self: &Arc<Self>, cancel: &CancellationToken, f: F) -> Result<T>
     where
         T: Send + 'static,
@@ -427,12 +426,10 @@ impl Service {
             })
             .await
     }
-    /// Feature `testing` only: whether a token operation has built the client.
     #[cfg(feature = "testing")]
     pub(crate) fn client_initialized(&self) -> bool {
         self.client.initialized()
     }
-    /// Feature `testing` only: fail the next HTTP client initialization.
     #[cfg(feature = "testing")]
     pub(crate) fn fail_next_client_build(&self) {
         self.fail_client_build
@@ -457,7 +454,6 @@ impl Service {
             .into_owned())
     }
 
-    /// Serializes this service's reads, token requests and writes.
     async fn acquire(
         &self,
         cancel: &CancellationToken,
@@ -469,8 +465,6 @@ impl Service {
         }
     }
 
-    /// Reads the current record; writes are atomic, so a fresh record needs
-    /// no marker.
     async fn read(&self, cancel: &CancellationToken) -> Result<Record> {
         let path = self.path().await?;
         let _ = cancel;
@@ -1139,9 +1133,6 @@ impl Service {
         rejected: Option<&CredentialLease>,
         cancel: &CancellationToken,
     ) -> Result<CredentialLease> {
-        // A fresh record is read without the queue, so another provider's
-        // refresh does not block it. Anything else re-reads under the queue,
-        // where the decision and any rotation are serialized.
         if let Ok(record) = self.read(cancel).await
             && let Some(lease) = self.reusable(&record, rejected)?
         {
@@ -1159,8 +1150,6 @@ impl Service {
         drop(_queue);
         result
     }
-    /// The record's credential lease when it needs no token request, after checking that
-    /// it still belongs to the rejected account.
     fn reusable(
         &self,
         record: &Record,

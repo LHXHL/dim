@@ -4,8 +4,6 @@ use dim_agent_runtime::SessionLines;
 use dim_agent_types::InputMode;
 use rutis::host::CtxHost;
 
-/// Registers one Session namespace with the Session's method table and
-/// records what the table answered: "" when it took the registration.
 struct Claim {
     namespace: &'static str,
     answer: Arc<std::sync::Mutex<Option<String>>>,
@@ -42,33 +40,29 @@ impl rutis::host::DynPlugin for Claim {
         Box::pin(async move {
             let methods = ctx.require_at(&self.methods)?;
             let called = self.called.clone();
-            let answer = methods
-                .register(
-                    ctx,
-                    self.namespace,
-                    vec![MethodDecl::new(
-                        &format!("{}.echo", self.namespace),
-                        false,
-                        Interruption::Drain,
-                    )],
-                    Arc::new(move |_, _, _| {
-                        called.store(true, std::sync::atomic::Ordering::SeqCst);
-                        Box::pin(async { Ok(json!({})) })
-                    }),
-                )
-                .err()
-                .map(|error| error.to_string())
-                .unwrap_or_default();
+            let answer = SessionMethods::register_handler(
+                &methods,
+                ctx,
+                self.namespace,
+                vec![MethodDecl::new(
+                    &format!("{}.echo", self.namespace),
+                    false,
+                    Interruption::Drain,
+                )],
+                Arc::new(move |_, _, _| {
+                    called.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async { Ok(json!({})) })
+                }),
+            )
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
             *self.answer.lock().unwrap() = Some(answer);
             Ok(rutis::host::Effect::Done)
         })
     }
 }
 
-/// Methods contract A.1: a Session namespace that equals, contains or lies
-/// inside a built-in, or lies in a reserved root, is refused when it
-/// registers; one under `session` that does neither registers and serves.
-/// (Management precedence: `management.rs`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_namespace_registers_unless_it_overlaps_a_builtin() {
     for (namespace, refused) in [
@@ -119,9 +113,6 @@ async fn a_session_namespace_registers_unless_it_overlaps_a_builtin() {
     }
 }
 
-/// Methods contract A.1: a name a management namespace holds is management's
-/// even when its params name a Session, so `session.methods` does not list
-/// it from a Session namespace whose calls would never reach that namespace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_methods_does_not_list_a_name_management_holds() {
     use std::os::unix::fs::PermissionsExt;
@@ -212,26 +203,16 @@ async fn session_methods_does_not_list_a_name_management_holds() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Contributes the `notes` Session methods from outside App Server, as any
-/// plugin does: a child plugin registers the namespace with the Session's
-/// method table, and a test restarts the child to reload the provider alone.
-/// Rpc never names it.
 #[derive(Clone, Default)]
 struct Notes(Arc<NotesState>);
 #[derive(Default)]
 struct NotesState {
-    /// The provider of each Session, most recent last.
     views: std::sync::Mutex<Vec<rutis::host::FiberView>>,
-    /// Holds the next provider start until notified.
     hold: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
-    /// `notes.wait` started, and later settled after its token fired.
     entered: tokio::sync::Notify,
     settled: tokio::sync::Notify,
-    /// Releases a held `notes.stream`; then it reports whether its token
-    /// fired.
     release: tokio::sync::Notify,
     streamed: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
-    /// `notes.flood` sent all its progress.
     flooded: tokio::sync::Notify,
 }
 impl Notes {
@@ -243,13 +224,11 @@ impl Notes {
             }),
         );
     }
-    /// The next provider start waits until the returned gate is notified.
     fn hold_next(&self) -> Arc<tokio::sync::Notify> {
         let gate = Arc::new(tokio::sync::Notify::new());
         *self.0.hold.lock().unwrap() = Some(gate.clone());
         gate
     }
-    /// Restarts the provider of the most recently created Session.
     async fn restart(&self) {
         let view = self.0.views.lock().unwrap().last().cloned().unwrap();
         view.restart().await.unwrap();
@@ -309,7 +288,8 @@ impl Plugin for NotesProvider {
             gate.notified().await;
         }
         let state = self.notes.0.clone();
-        self.methods.register(
+        SessionMethods::register_handler(
+            &self.methods,
             ctx,
             "notes",
             vec![
@@ -372,9 +352,6 @@ fn app_error(reply: &Value) -> &str {
         .unwrap_or_default()
 }
 
-/// Methods contract A.1 and Appendix C: Rpc routes a name that names a
-/// Session through that Session, which answers from the namespaces
-/// registered in it; a name that names no Session is `unknown_method`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contributed_session_methods_dispatch_through_the_session_they_name() {
     let notes = Notes::default();
@@ -415,6 +392,7 @@ async fn contributed_session_methods_dispatch_through_the_session_they_name() {
             {"name": "session.collaboration.history", "mutating": false},
             {"name": "session.collaboration.pending", "mutating": false},
             {"name": "session.input.pending", "mutating": false},
+            {"name": "session.input.update", "mutating": true},
             {"name": "session.input.withdraw", "mutating": true},
             {"name": "session.language.get", "mutating": false},
             {"name": "session.language.update", "mutating": true},
@@ -461,9 +439,6 @@ async fn contributed_session_methods_dispatch_through_the_session_they_name() {
         let reply = v2.rpc(method, json!({"sessionId": sid})).await;
         assert_eq!(app_error(&reply), "unknown_method", "{method}");
     }
-    // A Session recorded at an older version passes the version check from a
-    // newer connection, so the method dispatches through it. That is the
-    // direction a v2 connection could not reach before.
     let created = v2.rpc("session.create", create(json!([]))).await;
     let other = created["result"]["sessionId"].as_str().unwrap();
     let reply = client.rpc("notes.echo", json!({"sessionId": other})).await;
@@ -483,10 +458,6 @@ async fn contributed_session_methods_dispatch_through_the_session_they_name() {
     server.join().await.unwrap();
 }
 
-/// A reloading provider affects only its namespace: admitted `Report` calls
-/// are interrupted, and a withdrawn namespace is retryable until the next
-/// generation registers it again. Closing the Session
-/// interrupts its calls the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reloading_or_closed_session_namespace_answers_as_specified() {
     let notes = Notes::default();
@@ -520,7 +491,7 @@ async fn a_reloading_or_closed_session_namespace_answers_as_specified() {
             {"name": "session.collaboration.finished", "mutating": false},
             {"name": "session.collaboration.history", "mutating": false},
             {"name": "session.collaboration.pending", "mutating": false},
-            {"name": "session.input.pending", "mutating": false}, {"name": "session.input.withdraw", "mutating": true},
+            {"name": "session.input.pending", "mutating": false}, {"name": "session.input.update", "mutating": true}, {"name": "session.input.withdraw", "mutating": true},
             {"name": "session.language.get", "mutating": false}, {"name": "session.language.update", "mutating": true},
             {"name": "session.tool.get", "mutating": false},
             {"name": "session.tool_mode.get", "mutating": false}, {"name": "session.tool_mode.update", "mutating": true},
@@ -554,8 +525,6 @@ async fn a_reloading_or_closed_session_namespace_answers_as_specified() {
     server.join().await.unwrap();
 }
 
-/// Rpc acquires the Session through the index, which restores one that is
-/// not loaded, before it dispatches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_method_restores_an_unloaded_session() {
     let directory = std::env::temp_dir().join(format!("dim-methods-{}", uuid::Uuid::new_v4()));
@@ -589,8 +558,6 @@ async fn a_session_method_restores_an_unloaded_session() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// Reads frames until the reply to `id`, returning the progress of `id`
-/// received before it.
 async fn progress_until_reply(client: &mut Client, id: u64) -> (Vec<Value>, Value) {
     let mut progress = vec![];
     loop {
@@ -607,10 +574,6 @@ async fn progress_until_reply(client: &mut Client, id: u64) -> (Vec<Value>, Valu
     }
 }
 
-/// Methods contract A.2 `progress`: a method that declares it sends progress
-/// on its call, which reaches the calling connection only and before the
-/// reply. Undeclared progress and progress after a disconnect are dropped,
-/// and a disconnect cancels nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_progress_reaches_only_the_caller_before_its_reply() {
     let notes = Notes::default();
@@ -677,10 +640,6 @@ async fn call_progress_reaches_only_the_caller_before_its_reply() {
     server.join().await.unwrap();
 }
 
-/// Methods contract A.2: progress is best effort. A caller that reads nothing
-/// while its call floods progress keeps its connection: the progress the
-/// connection cannot queue is dropped, what arrives keeps its order before the
-/// reply, and the reply arrives. A notice over the frame limit is dropped too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn progress_a_caller_cannot_take_is_dropped_and_its_reply_arrives() {
     let notes = Notes::default();
@@ -729,9 +688,6 @@ async fn progress_a_caller_cannot_take_is_dropped_and_its_reply_arrives() {
     server.join().await.unwrap();
 }
 
-/// Session access A.4: InputQueue serves `session.input.withdraw` through
-/// `sessionMethods`; an applied or unknown input is `notHeld` and nothing
-/// is written, and v3 history shows the command.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn input_withdraw_answers_through_the_session_and_writes_only_commands() {
     let (server, _) = launch_with(Arc::new(MockTools), ServerConfig::default(), |_| {}).await;
@@ -1045,6 +1001,197 @@ async fn tool_origin_reads_complete_arguments_at_a_fixed_cut_without_executing_a
     );
     drop(client);
     drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_input_update_replaces_queued_message_in_order_and_rejects_races() {
+    let (server, mut requests, release) = session_typescript::start(ServerConfig::default()).await;
+    let mut first = Client::new_version(&server, false, 3).await;
+    let mut second = Client::new_version(&server, false, 3).await;
+    let mut params = create(json!(["native_slow"]));
+    params["permissionPolicy"]["allowedTools"] = json!(["native_slow"]);
+    let created = first.rpc("session.create", params).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let driving = first
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": sid, "branchId": "main", "text": "tool:native_slow {}"
+            }),
+        )
+        .await;
+    assert_ok(&driving);
+    let driving_id = driving["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    requests.recv().await.unwrap();
+
+    let mut queued_ids = Vec::new();
+    for text in ["keep first", "edit second", "keep third"] {
+        let reply = first
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": sid, "branchId": "main", "text": text, "mode": "queue"
+                }),
+            )
+            .await;
+        assert_ok(&reply);
+        queued_ids.push(reply["result"]["event"]["id"].as_str().unwrap().to_owned());
+    }
+
+    let update_req = |id: &str, text: &str| {
+        json!({
+            "sessionId": sid,
+            "branchId": "main",
+            "inputId": id,
+            "user": {"content": [{"type": "text", "text": text}]}
+        })
+    };
+
+    for invalid in [
+        json!({"sessionId": sid, "branchId": "main", "inputId": "", "user": {"content": [{"type": "text", "text": "x"}]}}),
+        json!({"sessionId": sid, "branchId": "main", "inputId": queued_ids[1], "user": {"content": []}}),
+        json!({"sessionId": sid, "branchId": "main", "inputId": queued_ids[1], "user": {"content": [{"type": "text", "text": ""}]}}),
+        json!({"sessionId": sid, "branchId": "main", "inputId": queued_ids[1], "user": {"content": [{"type": "text", "text": "x"}]}, "extra": 1}),
+    ] {
+        let reply = first.rpc("session.input.update", invalid).await;
+        assert!(reply.get("error").is_some(), "{reply}");
+    }
+
+    for id in [driving_id.as_str(), "unknown"] {
+        let reply = first
+            .rpc("session.input.update", update_req(id, "cannot update"))
+            .await;
+        assert_eq!(
+            reply["result"],
+            json!({"status": "notHeld"}),
+            "{id}: {reply}"
+        );
+    }
+
+    let (a, b) = tokio::join!(
+        first.rpc(
+            "session.input.update",
+            update_req(&queued_ids[1], "edited A")
+        ),
+        second.rpc(
+            "session.input.update",
+            update_req(&queued_ids[1], "edited B")
+        ),
+    );
+    assert_ok(&a);
+    assert_ok(&b);
+    let (winner, loser, winner_text) = if a["result"]["status"] == "updated" {
+        (&a, &b, "edited A")
+    } else {
+        (&b, &a, "edited B")
+    };
+    assert_eq!(loser["result"], json!({"status": "notHeld"}));
+    let edited_id = winner["result"]["inputId"].as_str().unwrap().to_owned();
+    assert_ne!(edited_id, queued_ids[1]);
+
+    let second_edit = first
+        .rpc(
+            "session.input.update",
+            update_req(&edited_id, "edited final"),
+        )
+        .await;
+    assert_eq!(second_edit["result"]["status"], "updated", "{second_edit}");
+    let final_edited_id = second_edit["result"]["inputId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let final_edited_seq = second_edit["result"]["sequence"].as_u64().unwrap();
+    assert_ne!(final_edited_id, edited_id);
+    assert_ne!(winner_text, "edited final");
+
+    let pending = first
+        .rpc(
+            "session.input.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&pending);
+    let held: Vec<_> = pending["result"]["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["applied"] == false)
+        .collect();
+    assert_eq!(held.len(), 3, "{pending}");
+    assert_eq!(
+        held[0]["inputId"], queued_ids[0],
+        "earlier item stays untouched"
+    );
+    assert_eq!(held[0]["user"]["content"][0]["text"], "keep first");
+    assert_eq!(held[1]["inputId"], final_edited_id);
+    assert_eq!(held[1]["sequence"], final_edited_seq);
+    assert_eq!(held[1]["user"]["content"][0]["text"], "edited final");
+    assert_eq!(held[2]["user"]["content"][0]["text"], "keep third");
+
+    let steer_from_batch = first
+        .rpc(
+            "session.input.withdraw",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "inputId": final_edited_id,
+                "steerSequence": final_edited_seq,
+            }),
+        )
+        .await;
+    assert_eq!(
+        steer_from_batch["result"]["status"], "deleted",
+        "steerSequence must read an updated input inside an atomic update batch: {steer_from_batch}"
+    );
+    let steered_id = steer_from_batch["result"]["steer"]["inputId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    release.notify_one();
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let consumed_texts: Vec<String> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::InputConsumed(data) => events.iter().find_map(|candidate| {
+                (candidate.id == data.input_id)
+                    .then(|| match &candidate.kind {
+                        EventKind::InputMessage(msg) => msg.user.as_ref().and_then(|u| {
+                            u.content.first().and_then(|block| match block {
+                                dim_agent_types::ContentBlock::Text { text } => Some(text.clone()),
+                                _ => None,
+                            })
+                        }),
+                        _ => None,
+                    })
+                    .flatten()
+            }),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        consumed_texts,
+        vec![
+            "tool:native_slow {}",
+            "edited final",
+            "keep first",
+            "keep third",
+        ]
+    );
+    assert!(events.iter().any(|event| {
+        matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == steered_id)
+    }));
+    assert!(!events.iter().any(|event| {
+        matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == queued_ids[1])
+    }));
     server.shutdown();
     server.join().await.unwrap();
 }

@@ -1,14 +1,13 @@
-//! A filterable, scrollable list panel (port of `ListPanel` + the list
-//! model of the scrollback panels): the sessions picker, the model picker.
-
 use std::cell::Cell;
 
 use crate::ui::i18n::t;
 use crate::ui::line_input::LineInput;
-use crate::ui::render::panel::{bordered, follow_window, key_hints, visible_width, wrap_words};
+use crate::ui::render::panel::{
+    CONTENT_PREFIX, bordered, follow_window, key_hints, strip_escapes, visible_width, wrap_words,
+};
 use crate::ui::rows::{Columns, Kind, Row, RowEdit, panel_row, panel_row_caret, title_plain};
 use crate::ui::terminal::{KeyCode, KeyEvent, Modifiers};
-use crate::ui::text::truncate_cells;
+use crate::ui::text::{display_width, truncate_cells};
 use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::fg;
 
@@ -17,13 +16,9 @@ pub struct Item {
     pub id: String,
     pub label: String,
     pub detail: String,
-    /// Extra text the filter matches besides the label.
     pub search: String,
-    /// A group header: drawn, never selected, hidden while filtering.
     pub heading: bool,
-    /// Stays in the list whatever the filter says.
     pub sticky: bool,
-    /// An open Session: drawn with a status dot in the picker's list.
     pub active: bool,
 }
 
@@ -53,75 +48,46 @@ impl Item {
     }
 }
 
-/// What a key did.
 #[derive(Debug, PartialEq)]
 pub enum Event {
     None,
     Close,
-    /// The selected row: its id, and the label it was drawn with, so a caller
-    /// that needs the row's text takes it from the event instead of reading
-    /// the selection again.
-    Pick {
-        id: String,
-        label: String,
-    },
+    Pick { id: String, label: String },
     Refresh,
 }
 
-/// The panel's title.
 enum Title {
-    /// English until it is drawn.
     Fixed(&'static str),
-    /// The caller's text, drawn as it is.
     Set(String),
 }
 
 pub struct ListPanel {
-    /// A fixed title is English until it is drawn, so a language preview
-    /// shows at once; a set title is drawn as it was given.
     title: Title,
     hint: String,
-    /// A section title above the filter, drawn before the list's own rows.
     lead: Option<String>,
-    /// A question with the key that answers it and the key that cancels it,
-    /// drawn in the hint's place until the next [`ListPanel::set_hint`].
     confirmation: Option<(String, String, String)>,
     loading_text: &'static str,
     empty_text: &'static str,
     no_match_text: &'static str,
-    /// The detail follows the label on one string (`name  detail`).
     inline_detail: bool,
     section_headings: bool,
-    /// Headings stay while filtering.
     all_rows: bool,
-    /// Typed characters filter the list.
     filterable: bool,
     remote_filter: bool,
     items: Vec<Item>,
     filter: LineInput,
-    /// Index among the *selectable* rows currently shown.
     selected: usize,
     loading: bool,
     error: Option<String>,
-    /// Rows the list may show; set from the screen height while rendering.
     page: Cell<usize>,
-    /// First row of the visible window, kept between frames.
     window: Cell<usize>,
-    /// The row the last render drew the `> query` line on, `None` when it
-    /// gave the line up.
     query_row: Cell<Option<usize>>,
-    /// A row's inline editor: the item it is bound to, its state, and the
-    /// caret's column the last render computed for it (#2235 PR 1b). The
-    /// editor consumes every key, so the selection cannot move away from
-    /// the row while it is open.
+    mouse_rows: std::cell::RefCell<Vec<(usize, std::ops::Range<usize>, String)>>,
     row_edit: std::cell::RefCell<Option<EditingRow>>,
     refreshable: bool,
     notes: Vec<String>,
 }
 
-/// A row with its inline editor open: the item the edit is bound to, the
-/// editor state, and the caret's column the last render computed (#2235 PR
-/// 1b).
 struct EditingRow(String, RowEdit, Cell<Option<(usize, usize)>>);
 
 impl ListPanel {
@@ -154,48 +120,39 @@ impl ListPanel {
             page: Cell::new(6),
             window: Cell::new(0),
             query_row: Cell::new(Some(2)),
+            mouse_rows: std::cell::RefCell::new(Vec::new()),
             row_edit: std::cell::RefCell::new(None),
             refreshable,
             notes: Vec::new(),
         }
     }
 
-    /// The provider list's layout: details inline, headings kept while
-    /// filtering.
     pub fn with_inline_rows(mut self) -> Self {
         self.inline_detail = true;
         self.all_rows = true;
         self
     }
 
-    /// A section title above the filter: the panel holds more than one part
-    /// and names the one its list is.
     pub fn with_lead(mut self, lead: impl Into<String>) -> Self {
         self.lead = Some(lead.into());
         self
     }
 
-    /// Emphasizes group headings and outdents them from selectable entries.
     pub fn with_section_headings(mut self) -> Self {
         self.section_headings = true;
         self
     }
 
-    /// A list that is only moved through (the theme picker).
     pub fn without_filter(mut self) -> Self {
         self.filterable = false;
         self
     }
 
-    /// The hint names the keys the selection offers; a panel that redraws it
-    /// when the selection moves sets it here. It replaces a confirmation.
     pub fn set_hint(&mut self, hint: String) {
         self.hint = hint;
         self.confirmation = None;
     }
 
-    /// A question with the key that answers it and the key that cancels it,
-    /// drawn in the hint's place until the next [`ListPanel::set_hint`].
     pub fn set_confirmation(
         &mut self,
         question: impl Into<String>,
@@ -205,23 +162,19 @@ impl ListPanel {
         self.confirmation = Some((question.into(), confirm.into(), cancel.into()));
     }
 
-    /// The title a caller draws in place of the panel's own.
     pub fn set_title(&mut self, title: impl Into<String>) {
         self.title = Title::Set(title.into());
     }
 
-    /// A list whose empty text follows the view it shows replaces it here.
     pub fn set_empty_text(&mut self, empty_text: &'static str) {
         self.empty_text = empty_text;
     }
 
-    /// Explanatory paragraphs below the choices, separate from keyboard hints.
     pub fn with_notes(mut self, notes: Vec<String>) -> Self {
         self.notes = notes;
         self
     }
 
-    /// Replaces the explanation when the focused entry changes.
     pub fn set_notes(&mut self, notes: Vec<String>) {
         self.notes = notes;
     }
@@ -255,7 +208,6 @@ impl ListPanel {
         self.error = None;
     }
 
-    /// A paste goes into the filter, on one line.
     pub fn paste(&mut self, text: &str) {
         if self.filterable {
             self.filter.paste(text);
@@ -263,7 +215,6 @@ impl ListPanel {
         }
     }
 
-    /// The id of the selected row.
     pub fn selected_id(&self) -> Option<String> {
         self.selected_item().map(|item| item.id.clone())
     }
@@ -273,6 +224,35 @@ impl ListPanel {
             .into_iter()
             .filter(|i| !i.heading)
             .nth(self.selected)
+    }
+
+    pub fn mouse_item(&self, row: usize) -> Option<(std::ops::Range<usize>, String)> {
+        if self.loading || self.error.is_some() || self.confirmation.is_some() {
+            return None;
+        }
+        self.mouse_rows
+            .borrow()
+            .iter()
+            .find(|(at, _, _)| *at == row)
+            .map(|(_, cells, id)| (cells.clone(), id.clone()))
+            .filter(|(_, id)| {
+                self.shown()
+                    .iter()
+                    .any(|item| !item.heading && item.id == *id)
+            })
+    }
+
+    pub fn select_mouse_item(&mut self, row: usize) -> bool {
+        let Some((_, id)) = self.mouse_item(row) else {
+            return false;
+        };
+        self.selected = self
+            .shown()
+            .into_iter()
+            .filter(|item| !item.heading)
+            .position(|item| item.id == id)
+            .expect("the rendered item is still shown");
+        true
     }
 
     pub fn set_items(&mut self, items: Result<Vec<Item>, String>, preselect: Option<&str>) {
@@ -297,16 +277,12 @@ impl ListPanel {
         self.selected = self.selected.min(count.saturating_sub(1));
     }
 
-    /// Replaces one row's detail, as a value read after the list was built.
     pub fn set_detail(&mut self, id: &str, detail: impl Into<String>) {
         if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
             item.detail = detail.into();
         }
     }
 
-    /// Drops the row `id`, keeping the selection on a row that is still
-    /// shown: the row at the same place takes over, and the last one keeps
-    /// the selection on the row before it.
     pub fn remove(&mut self, id: &str) {
         let Some(at) = self.items.iter().position(|item| item.id == id) else {
             return;
@@ -316,7 +292,6 @@ impl ListPanel {
         self.selected = self.selected.min(count.saturating_sub(1));
     }
 
-    /// Rows for the current filter: headings only while nothing is typed.
     fn shown(&self) -> Vec<&Item> {
         let query = self.filter.text().trim().to_lowercase();
         self.items
@@ -398,11 +373,6 @@ impl ListPanel {
         }
     }
 
-    /// Where the terminal cursor goes in the rendered rows of `width`
-    /// columns: after the filter text of the `> query` row, on the row the
-    /// last render drew it on. A list without a filter has none, unless a
-    /// row is inline-edited: then the caret the last render computed for
-    /// the draft, in the same coordinates (#2235 PR 1b).
     pub fn cursor(&self, width: usize) -> Option<(usize, usize)> {
         if let Some(EditingRow(_, _, caret)) = self.row_edit.borrow().as_ref()
             && let Some((row, column)) = caret.get()
@@ -415,32 +385,15 @@ impl ListPanel {
             .then(|| (row, 4 + self.filter.view(inner.saturating_sub(2)).1))
     }
 
-    /// Opens a row's inline editor on the item `id`, with the draft and its
-    /// cursor; `None` closes it. The editor draws in the detail column of
-    /// its row (#2235 PR 1b).
     pub fn set_row_edit(&self, id: &str, edit: Option<RowEdit>) {
         *self.row_edit.borrow_mut() =
             edit.map(|edit| EditingRow(id.to_owned(), edit, Cell::new(None)));
     }
 
-    /// `width` columns including borders; `rows` is the panel's row budget.
     pub fn render(&self, width: usize, rows: usize, p: &Palette) -> Vec<String> {
         self.render_with_footer(width, rows, p, &[])
     }
 
-    /// As [`ListPanel::render`], with `footer` lines above the bottom border:
-    /// the caller colours them, and they take their rows from the list.
-    ///
-    /// The panel never draws more than `rows` rows, and under two rows it
-    /// draws nothing: the two borders alone would take the budget. While the
-    /// list cannot draw its first three entries, the notes give up lines
-    /// from the end, the blank row going with the last line. When not even
-    /// one list row fits beside the other parts, it gives them up in this
-    /// order: the rest of the notes, the filter's padding (the row below the
-    /// query first), the lead, the footer's first line first, the hint's rows
-    /// above the border, the query row, and the list's last row. The selected
-    /// entry and the hint's closing key stay the longest; a confirmation
-    /// keeps its confirm key the longest instead.
     pub fn render_with_footer(
         &self,
         width: usize,
@@ -451,8 +404,6 @@ impl ListPanel {
         self.render_list(width, rows, p, footer, false, None)
     }
 
-    /// Fill the row budget without moving the query when the results or footer change.
-    /// If the footer is clipped, keep its focused row when one is supplied.
     pub fn render_filled(
         &self,
         width: usize,
@@ -473,6 +424,7 @@ impl ListPanel {
         fill: bool,
         focused_footer_row: Option<usize>,
     ) -> Vec<String> {
+        self.mouse_rows.borrow_mut().clear();
         if rows < 2 {
             self.query_row.set(None);
             self.page.set(0);
@@ -618,10 +570,20 @@ impl ListPanel {
                     } else {
                         (panel_row(row, is_selected, inner, columns, p), None)
                     };
-                    // The caret is a panel coordinate: the border's one
-                    // column and row, plus the row's place in the content.
                     if let (Some((_, _, cell)), Some(column)) = (editing, caret) {
                         cell.set(Some((content.len() + 1, column + 1)));
+                    }
+                    if editing.is_none() {
+                        let plain = strip_escapes(&drawn);
+                        let origin = display_width(CONTENT_PREFIX);
+                        let first =
+                            origin + display_width(&plain) - display_width(plain.trim_start());
+                        let end = origin + display_width(plain.trim_end());
+                        self.mouse_rows.borrow_mut().push((
+                            content.len() + 1,
+                            first..end,
+                            shown[start + offset].id.clone(),
+                        ));
                     }
                     content.push(drawn);
                 }
@@ -661,8 +623,6 @@ impl ListPanel {
         )
     }
 
-    /// The text the hint draws: a confirmation reads as its question, its
-    /// confirm key and its cancel key.
     fn hint_text(&self) -> String {
         match &self.confirmation {
             Some((question, confirm, cancel)) => format!("{question} {confirm} · {cancel}"),
@@ -670,8 +630,6 @@ impl ListPanel {
         }
     }
 
-    /// The hint shortened to the bottom border: a key hint keeps its closing
-    /// key, a confirmation its confirm key.
     fn short_hint(&self, hint: &str, width: usize) -> String {
         match &self.confirmation {
             Some((question, confirm, cancel)) => {
@@ -681,13 +639,6 @@ impl ListPanel {
         }
     }
 
-    /// The parts that fit `rows`. The list takes the space the other parts
-    /// leave; while it cannot draw its first three entries, the notes give up
-    /// lines from the end, the blank row going with the last line. When not
-    /// even one list row fits, the panel gives the rest up in order: the rest
-    /// of the notes, the filter's padding (the row below the query first),
-    /// the lead, the footer's first line first, the hint's rows above the
-    /// border, the query row, and the list's last row.
     fn fit(
         &self,
         rows: usize,
@@ -766,33 +717,18 @@ impl ListPanel {
     }
 }
 
-/// The parts of a panel's layout that survived the row budget.
 struct Fitted {
-    /// The section title above the filter.
     lead: bool,
-    /// The blank row above the `> query` line.
     above: bool,
-    /// The blank row below the `> query` line.
     below: bool,
     query: bool,
-    /// Note lines kept from the start; the blank row before them comes with
-    /// the first line.
     notes: usize,
-    /// Footer lines kept, taken from the end: the line nearest the hint
-    /// stays the longest.
     footer: usize,
-    /// The hint is drawn as rows above the bottom border.
     hint_above: bool,
-    /// List rows to draw.
     list: usize,
 }
 
-/// The hint as rows above the bottom border, when the border cannot hold it:
-/// its ` · ` parts joined into rows of the panel's content width. A part
-/// wider than a row wraps across rows, so nothing is cut.
 fn hint_rows(hint: &str, width: usize) -> Option<Vec<String>> {
-    // `bordered` puts a hint on the bottom border only while a dash still
-    // fits on either side of it.
     if visible_width(hint) + 6 <= width {
         return None;
     }
@@ -813,9 +749,6 @@ fn hint_rows(hint: &str, width: usize) -> Option<Vec<String>> {
     Some(rows)
 }
 
-/// `part` as rows of `room` columns, so no key or action is cut to fit. Its
-/// last two words are the key the part asks for and that key's action, and
-/// they stay on one row.
 fn wrapped_part(part: &str, room: usize) -> Vec<String> {
     let words: Vec<&str> = part.split(' ').collect();
     if visible_width(part) <= room || words.len() < 3 {
@@ -834,13 +767,7 @@ fn wrapped_part(part: &str, room: usize) -> Vec<String> {
     rows
 }
 
-/// `hint` shortened to fit the bottom border, keeping its closing key last:
-/// whole parts go from the one before the closing key leftwards until the
-/// rest fits, the first part and the closing key stay while they fit
-/// together, and a closing key too wide on its own is truncated with `…`.
 fn shorten_hint(hint: &str, width: usize) -> String {
-    // `bordered` puts a hint on the bottom border only while a dash still
-    // fits on either side of it.
     let room = width.saturating_sub(6).max(1);
     if visible_width(hint) <= room {
         return hint.to_owned();
@@ -861,13 +788,7 @@ fn shorten_hint(hint: &str, width: usize) -> String {
     truncate_cells(closing, room)
 }
 
-/// A confirmation shortened to fit the bottom border, keeping its confirm
-/// key the longest: the full text, then the question cut with `…` before the
-/// two keys, then the two keys, then the confirm key alone, and a confirm key
-/// too wide on its own truncated with `…`.
 fn shorten_confirmation(question: &str, confirm: &str, cancel: &str, width: usize) -> String {
-    // `bordered` puts a hint on the bottom border only while a dash still
-    // fits on either side of it.
     let room = width.saturating_sub(6).max(1);
     let keys = format!("{confirm} · {cancel}");
     let full = format!("{question} {keys}");
@@ -910,10 +831,6 @@ mod tests {
         Theme::system(ColorMode::TrueColor, Appearance::Dark, None).palette
     }
 
-    /// A panel draws no more rows than it is given, and nothing under two
-    /// rows: the two borders alone would take that budget. A confirmation
-    /// keeps its confirm key at every budget that draws, and its question
-    /// whole while the full text fits.
     #[test]
     fn a_list_panel_draws_within_its_row_budget() {
         let question = "Remove a job whose name is a long one?";
@@ -985,9 +902,6 @@ mod tests {
         }
     }
 
-    /// A part wider than a row wraps instead of being cut: the remove
-    /// confirmation keeps its keys and actions at 80 columns, with a long
-    /// name.
     #[test]
     fn a_hint_part_wider_than_a_row_wraps_whole() {
         let name = "a job whose name is exactly sixty cells long to wrap a hint!";

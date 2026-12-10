@@ -1,4 +1,3 @@
-//! MCP management wire boundary over the MCP and Settings owners.
 use super::auth::{AuthState, McpAuth, McpAuthError, credential_key, stored_key};
 use super::config::{
     self, BearerAuth, McpSecretEntry, McpServerSettings, McpSettings, RemoteTransport,
@@ -9,7 +8,7 @@ use super::{McpChange, McpError, McpService, McpSource};
 use crate::{
     methods::{ManagementMethods, SelectionScope},
     protocol::{canonical_cwd, optional_non_null},
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService},
+    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
@@ -24,7 +23,6 @@ use tokio_util::sync::CancellationToken;
 pub enum McpScope {
     User,
     Project,
-    /// Entries registered by plugins; they change only through their plugin.
     Plugin,
 }
 
@@ -96,7 +94,6 @@ impl std::fmt::Debug for PreviewImportMcp {
     }
 }
 
-/// `mcp.import.sources`: the known stores, with no document.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ImportSourcesMcp {
@@ -162,7 +159,6 @@ struct ConfigurationPatch {
     env: Option<std::collections::BTreeMap<String, Option<String>>>,
     #[serde(default, deserialize_with = "optional_non_null")]
     headers: Option<std::collections::BTreeMap<String, Option<String>>>,
-    /// A present `null` clears the entry's limit.
     #[serde(default, deserialize_with = "nullable_patch")]
     timeout: Option<Option<u64>>,
     #[serde(default, deserialize_with = "optional_non_null")]
@@ -232,7 +228,6 @@ fn patch_sets_secret(patch: &ConfigurationPatch, secret: &McpSecretEntry) -> boo
         )
 }
 
-/// A view shows `timeout` only when the entry states one.
 fn with_timeout(view: &mut serde_json::Value, timeout: Option<u64>) {
     if let Some(timeout) = timeout {
         view["timeout"] = timeout.into();
@@ -414,7 +409,6 @@ pub struct StartMcpAuth {
     pub cwd: Option<String>,
     pub id: String,
     pub source: McpScope,
-    /// A confidential client's secret, sent once; never returned or logged.
     #[serde(default, deserialize_with = "optional_non_null")]
     pub client_secret: Option<String>,
 }
@@ -427,7 +421,6 @@ impl std::fmt::Debug for StartMcpAuth {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompleteMcpAuth {
     pub attempt_id: String,
-    /// Carries the authorization code; never logged.
     pub callback_url: String,
 }
 
@@ -463,8 +456,6 @@ pub struct McpCatalogResult {
     pub plugin_application: crate::mcp::McpApplication,
     pub project_application: Option<crate::mcp::McpApplication>,
     pub servers: Vec<McpCatalogEntry>,
-    /// Entries that did not decode, listed apart from `servers` so a client
-    /// that knows only `servers` still reads every valid entry.
     pub invalid: Vec<McpInvalidCatalogEntry>,
 }
 #[derive(Debug, Serialize)]
@@ -477,7 +468,6 @@ pub struct McpInvalidCatalogEntry {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpConfigurationResult {
-    /// Absent for a plugin entry, which has no Settings source.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     pub enabled: bool,
@@ -491,13 +481,9 @@ pub struct McpCatalogEntry {
     pub source: McpScope,
     pub enabled: bool,
     pub transport: &'static str,
-    /// Absent for stdio and static-credential entries, and while Dim has
-    /// neither a credential nor a challenge for the server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<McpAuthStatus>,
-    /// Names only, sorted and deduplicated.
     pub referenced_variables: BTreeSet<String>,
-    /// Names only, sorted and deduplicated.
     pub unset_variables: BTreeSet<String>,
 }
 
@@ -549,20 +535,34 @@ pub(crate) fn error(error: McpError) -> RpcError {
     )
 }
 
-/// The authorized workspace of a request's `cwd`: its Settings root, its
-/// canonical path and the string the request named it by. Claude Code records
-/// its local store under either spelling, so both are carried.
 async fn authorized_workspace(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     cwd: Option<String>,
     stopping: &CancellationToken,
 ) -> Result<Option<(usize, discovery::Workspace)>, RpcError> {
     let Some(cwd) = cwd else { return Ok(None) };
     let canonical = canonical_cwd(&cwd).await?;
+    let canonical_str = canonical
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| error(SettingsError::Invalid("project cwd must be UTF-8").into()))?;
     let root = settings
-        .authorize_project(canonical.clone(), stopping)
+        .authorize_project(
+            crate::settings::AuthorizeProject { cwd: canonical_str },
+            dim_agent_capabilities::host::cancelled_on(stopping),
+        )
         .await
-        .map_err(|e| error(e.into()))?;
+        .map_err(|face| match face {
+            crate::settings::SettingsFaceError::Closed => RpcError::reloading(),
+            crate::settings::SettingsFaceError::Cancelled => {
+                RpcError::app(-32000, "operation_interrupted", face.to_string())
+            }
+            crate::settings::SettingsFaceError::Invalid
+            | crate::settings::SettingsFaceError::InvalidDocument { .. } => {
+                RpcError::app(-32000, "mcp_invalid_config", face.to_string())
+            }
+            _ => RpcError::app(-32000, "mcp_settings_read", face.to_string()),
+        })?;
     Ok(Some((
         root,
         discovery::Workspace {
@@ -573,7 +573,7 @@ async fn authorized_workspace(
 }
 
 async fn project(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     cwd: Option<String>,
     stopping: &CancellationToken,
 ) -> Result<Option<usize>, RpcError> {
@@ -582,9 +582,6 @@ async fn project(
         .map(|(root, _)| root))
 }
 
-/// The document an import request names: the client's own text, or one known
-/// store's converted text. A store document answers its digest, so an apply
-/// can require the text the preview read. Nothing is written here.
 async fn import_document(
     document: Option<String>,
     from: Option<String>,
@@ -602,8 +599,6 @@ async fn import_document(
             let workspace = workspace.map(|(_, workspace)| workspace.clone());
             let read = tokio::task::spawn_blocking(move || {
                 let environment = discovery::Environment::from_process();
-                // The identity row comes from the one read of the store the
-                // preview converts, so naming it reads nothing else.
                 discovery::document(store, &environment, workspace.as_ref())
             })
             .await
@@ -641,14 +636,12 @@ fn scope(source: McpSource) -> McpScope {
     }
 }
 
-/// The Settings source a write goes to; plugin entries are not written here.
 fn writable(source: McpSource) -> Result<SettingsScope, RpcError> {
     source
         .scope()
         .ok_or_else(|| RpcError::invalid("plugin MCP entries change through their plugin"))
 }
 
-/// The source an import writes: the user source or an authorized workspace.
 fn writable_scope(scope: WritableScope, project: Option<usize>) -> Result<SettingsScope, RpcError> {
     match scope {
         WritableScope::User => Ok(SettingsScope::User),
@@ -662,11 +655,12 @@ pub(super) fn provide(
     ctx: &Ctx,
     methods: &ManagementMethods,
     directory: Arc<McpService>,
-    settings: Arc<SettingsService>,
+    settings: Arc<Settings>,
     auth: Arc<McpAuth>,
 ) -> Result<(), Error> {
     let context = ctx.clone();
-    methods.register(
+    ManagementMethods::register_handler(
+        methods,
         ctx,
         "mcp",
         [
@@ -690,10 +684,28 @@ pub(super) fn provide(
             "mcp.auth.logout",
         ]
         .into_iter()
-        .map(|name| MethodDecl::new(name, !matches!(name, "mcp.catalog" | "mcp.configuration" | "mcp.inspect" | "mcp.temporary.capabilities" | "mcp.import.preview" | "mcp.import.sources"), Interruption::Report))
+        .map(|name| {
+            MethodDecl::new(
+                name,
+                !matches!(
+                    name,
+                    "mcp.catalog"
+                        | "mcp.configuration"
+                        | "mcp.inspect"
+                        | "mcp.temporary.capabilities"
+                        | "mcp.import.preview"
+                        | "mcp.import.sources"
+                ),
+                Interruption::Report,
+            )
+        })
         .collect(),
         Arc::new(move |call, stopping, _| {
-            let MethodCall { method, params: value, .. } = call;
+            let MethodCall {
+                method,
+                params: value,
+                ..
+            } = call;
             let directory = directory.clone();
             let settings = settings.clone();
             let auth = auth.clone();
@@ -732,7 +744,9 @@ pub(super) fn provide(
                         let source = source(p.source, project(&settings, p.cwd, &stopping).await?)?;
                         let configuration = if let Some(configuration) = p.configuration {
                             if !matches!(source, McpSource::User) || p.patch.is_some() {
-                                return Err(RpcError::invalid("A new test configuration must be user-supplied and cannot include a patch"));
+                                return Err(RpcError::invalid(
+                                    "A new test configuration must be user-supplied and cannot include a patch",
+                                ));
                             }
                             let configuration = config::decode_entry(&p.id, &configuration)
                                 .map_err(|entry| error(McpError::InvalidEntry(entry)))?;
@@ -756,8 +770,6 @@ pub(super) fn provide(
                             if !matches!(source, McpSource::User) && !entry.enabled {
                                 return Err(error(McpError::Disabled));
                             }
-                            // The members this patch sets are the user's own
-                            // text; the rest of a workspace entry is guarded.
                             let mut overlay = entry.secret.clone().unwrap_or_default();
                             if patch.url.is_some() {
                                 overlay.url = Some(String::new());
@@ -932,28 +944,13 @@ pub(super) fn provide(
                     }
                     "mcp.save" => {
                         let p: SaveMcp = params(value)?;
-                        let mcp_source = source(
-                            p.source,
-                            project(&settings, p.cwd, &stopping).await?,
-                        )?;
+                        let mcp_source =
+                            source(p.source, project(&settings, p.cwd, &stopping).await?)?;
                         let source = writable(mcp_source)?;
                         let configuration = config::decode_entry(&p.id, &p.configuration)
                             .map_err(|entry| error(McpError::InvalidEntry(entry)))?;
-                        // A broken project entry's record cannot apply to the
-                        // replacement, so a successful save deletes it at the
-                        // generation read here. A record that changed after
-                        // that read is kept.
                         let mut replaced_record = None;
                         if matches!(mcp_source, McpSource::Project(_)) {
-                            // A save replaces the whole entry, so an overlay
-                            // is refused while its entry exists, and a record
-                            // whose entry an external edit deleted is refused
-                            // rather than merged into the new entry. The save
-                            // deletes nothing else: a concurrent move may own
-                            // that record, and may have committed the entry
-                            // between the reads, so the entry read again after
-                            // the record decides the answer. An unreadable
-                            // overlay fails the save.
                             match directory
                                 .editable(mcp_source, p.id.clone(), &stopping)
                                 .await
@@ -962,8 +959,6 @@ pub(super) fn provide(
                                     return Err(error(McpError::CredentialsAreUserScoped));
                                 }
                                 Ok(_) => {}
-                                // A broken entry is replaceable; its kept
-                                // record belongs to the entry being replaced.
                                 Err(McpError::InvalidEntry(_)) => {
                                     replaced_record = directory
                                         .overlay(source, p.id.clone(), &stopping)
@@ -1089,8 +1084,7 @@ pub(super) fn provide(
                     }
                     "mcp.import.sources" => {
                         let p: ImportSourcesMcp = params(value)?;
-                        let workspace =
-                            authorized_workspace(&settings, p.cwd, &stopping).await?;
+                        let workspace = authorized_workspace(&settings, p.cwd, &stopping).await?;
                         let sources = tokio::task::spawn_blocking(move || {
                             let workspace = workspace.map(|(_, workspace)| workspace);
                             discovery::sources(
@@ -1106,12 +1100,9 @@ pub(super) fn provide(
                     }
                     "mcp.import.preview" => {
                         let p: PreviewImportMcp = params(value)?;
-                        let workspace =
-                            authorized_workspace(&settings, p.cwd, &stopping).await?;
-                        let source = writable_scope(
-                            p.source,
-                            workspace.as_ref().map(|(root, _)| *root),
-                        )?;
+                        let workspace = authorized_workspace(&settings, p.cwd, &stopping).await?;
+                        let source =
+                            writable_scope(p.source, workspace.as_ref().map(|(root, _)| *root))?;
                         let (document, source_revision, store) =
                             import_document(p.document, p.from, workspace.as_ref(), &stopping)
                                 .await?;
@@ -1139,12 +1130,9 @@ pub(super) fn provide(
                             }
                             _ => {}
                         }
-                        let workspace =
-                            authorized_workspace(&settings, p.cwd, &stopping).await?;
-                        let source = writable_scope(
-                            p.source,
-                            workspace.as_ref().map(|(root, _)| *root),
-                        )?;
+                        let workspace = authorized_workspace(&settings, p.cwd, &stopping).await?;
+                        let source =
+                            writable_scope(p.source, workspace.as_ref().map(|(root, _)| *root))?;
                         let (document, source_revision, _) =
                             import_document(p.document, p.from, workspace.as_ref(), &stopping)
                                 .await?;
@@ -1196,8 +1184,6 @@ pub(super) fn provide(
                             .map_err(error)?;
                         let (key, server) = credential_key(&p.id, &resolved.expanded)
                             .ok_or_else(|| error(McpAuthError::Unsupported.into()))?;
-                        // Sign-in contacts the server: only for an entry the
-                        // user enabled (ADR 003 D3).
                         if !resolved.entry.enabled() {
                             return Err(error(McpError::Disabled));
                         }
@@ -1224,7 +1210,9 @@ pub(super) fn provide(
                         let p: CancelMcpAuth = params(value)?;
                         let id = uuid::Uuid::parse_str(&p.attempt_id)
                             .map_err(|_| RpcError::invalid("attemptId must be a UUID"))?;
-                        auth.cancel_attempt(id, &stopping).await.map_err(|e| error(e.into()))?;
+                        auth.cancel_attempt(id, &stopping)
+                            .await
+                            .map_err(|e| error(e.into()))?;
                     }
                     "mcp.auth.complete" => {
                         let p: CompleteMcpAuth = params(value)?;
@@ -1278,9 +1266,6 @@ mod tests {
         }
     }
 
-    /// #952: a malformed endpoint without a reference keeps the view's error
-    /// and never reaches the client whole; a reference stays as written and a
-    /// parseable URL is reduced to its origin.
     #[test]
     fn a_configuration_view_errs_on_a_malformed_endpoint() {
         let (referenced, unset) = (BTreeSet::new(), BTreeSet::new());

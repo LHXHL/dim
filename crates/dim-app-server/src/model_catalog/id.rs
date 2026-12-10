@@ -1,37 +1,17 @@
-//! How a model id names a bundled model, and what numbers it takes from it.
-//!
-//! Identification runs first: a vendor's own entries name the model, by its
-//! declared id, by its own tokens, by the upstream canonical id it publishes
-//! or by the name it displays. Only when no step names one model do the
-//! aggregator rows that name it merge, in the safe direction.
-
 use super::tokens::{split_display, split_id, split_tokens};
 use super::*;
 
-/// Which step of the pipeline named the model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Rule {
-    /// The projection's own list carries this exact id.
     ProviderExact,
-    /// A bundled row carries the input's whole qualified id, and the id's
-    /// namespace names that row's provider.
     Qualified,
-    /// A vendor's row whose own tokens are the input's head.
     Token,
-    /// A vendor's row named through its upstream canonical id, its display
-    /// name, or both together. `narrowed` is the case the display name settled
-    /// several canonical hits.
     Canonical { narrowed: bool },
-    /// A row the `custom-provider` list declares.
     CustomProvider,
-    /// No step named one row, so the aggregator rows that join supply the
-    /// numbers: the smallest window, the smallest output cap and the
-    /// intersection of the efforts.
     Merge,
 }
 
 impl Rule {
-    /// The word `metadata.matchStrategy` carries for this rule.
     fn strategy(self, provider_id: &str, model_id: &str, input: &str) -> String {
         match self {
             Rule::ProviderExact => "provider-exact".into(),
@@ -52,7 +32,6 @@ impl Rule {
         }
     }
 
-    /// The step's own word, as `metadata.identification.rule` carries it.
     fn word(self) -> &'static str {
         match self {
             Rule::ProviderExact => "provider-exact",
@@ -65,7 +44,6 @@ impl Rule {
     }
 }
 
-/// One row a step considered, named the way a client can read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Candidate {
     pub(super) provider_id: String,
@@ -73,15 +51,12 @@ pub(super) struct Candidate {
     rule: Rule,
 }
 
-/// What identification found.
 enum Outcome {
     One(Box<Lookup>),
-    /// Several rows still disagree, so no row may supply numbers.
     Ambiguous(Vec<Candidate>),
     None,
 }
 
-/// A row with the provider it belongs to, as the steps compare them.
 #[derive(Clone, Copy)]
 pub(super) struct Row<'a> {
     provider_id: &'a str,
@@ -89,8 +64,6 @@ pub(super) struct Row<'a> {
     tokens: &'a [String],
 }
 
-/// The numbers a row declares. Two rows that agree on all three are one model,
-/// so they do not form a conflict.
 type Numbers = (Option<u64>, Option<u64>, Vec<String>);
 
 impl Row<'_> {
@@ -102,8 +75,6 @@ impl Row<'_> {
         }
     }
 
-    /// The numbers a row declares. Two rows that agree on all three are one
-    /// model, so they do not form a conflict.
     fn numbers(&self) -> Numbers {
         let mut efforts = self
             .entry
@@ -121,17 +92,12 @@ impl Row<'_> {
     }
 }
 
-/// The `(window, output)` pair a provider prints on many of its rows as a
-/// default rather than a declaration. The merge and the fill read the pairs
-/// here; the catalog keeps no record of its own for them.
 const PLACEHOLDER_LIMITS: &[(&str, u64, u64)] = &[
     ("tokenflux", 4096, 4096),
     ("aihubmix", 8192, 8192),
     ("siliconflow", 131072, 8192),
 ];
 
-/// Whether this row's limits are its provider's default rather than a
-/// declaration.
 pub(super) fn is_placeholder(provider_id: &str, entry: &ModelEntry) -> bool {
     let Some((_, window, output)) = PLACEHOLDER_LIMITS
         .iter()
@@ -143,22 +109,13 @@ pub(super) fn is_placeholder(provider_id: &str, entry: &ModelEntry) -> bool {
         && entry.capabilities.max_output_tokens == Some(*output)
 }
 
-/// The bundled row an id names, plus the step's strategy word and score.
 pub(super) struct Lookup {
     pub(super) provider_id: String,
     pub(super) entry: ModelEntry,
-    /// The word `metadata.matchStrategy` carries.
     pub(super) strategy: String,
     pub(super) score: f64,
-    /// The step that named the row, as `metadata.identification.rule` carries
-    /// it: `provider-exact`, `qualified`, `token`, `canonical`,
-    /// `custom-provider` or `merge`.
     pub(super) rule: &'static str,
-    /// Step 3's display name settled several canonical hits.
     pub(super) narrowed: bool,
-    /// For a merge, the row each adopted limit came from. Empty for every step
-    /// that named one row, whose own declaration supplies both limits. A
-    /// projection keeps only those its entry did not declare itself.
     pub(super) suppliers: Vec<FilledLimit>,
 }
 
@@ -183,27 +140,18 @@ impl Lookup {
     }
 }
 
-/// The identification index, built once at load: every row the steps read,
-/// its precomputed token tuple, canonical tokens and display tokens, and a
-/// map from each token tuple to the rows that carry it, per list.
 pub(super) struct IdIndex {
     vendor_tokens: HashMap<Vec<String>, Vec<usize>>,
     custom_tokens: HashMap<Vec<String>, Vec<usize>>,
-    /// Every row by its whole id, lowercased, for the qualified step that runs
-    /// before any step drops the namespace segments.
     qualified: HashMap<String, Vec<usize>>,
     rows: Vec<IndexedRow>,
 }
 
-/// One row of the index. `provider` and `model` address
-/// `providers[provider].models[model]`. `index` is the list whose token and
-/// name steps read the row; a row in neither list is only read by the merge.
 struct IndexedRow {
     provider: usize,
     model: usize,
     index: Option<Index>,
     tokens: Vec<String>,
-    /// The `:tag` the row's own id carries, lowercased.
     tag: Option<String>,
     canonical: Option<Vec<String>>,
     display: Vec<String>,
@@ -222,9 +170,6 @@ impl IdIndex {
                 .as_ref()
                 .and_then(|metadata| metadata.vendor_namespace.as_deref());
             let custom = catalog.provider_id == "custom-provider";
-            // Every row is indexed: the qualified step reads every row's whole
-            // id, steps 2 and 3 read vendor rows, step 4 the `custom-provider`
-            // rows, and step 7 every other aggregator row.
             for (model, entry) in catalog.models.iter().enumerate() {
                 let model_tokens = split_id(&entry.model_id);
                 let position = rows.len();
@@ -281,7 +226,6 @@ impl IdIndex {
         }
     }
 
-    /// The rows whose own id is the input's, whole, as positions.
     fn qualified_rows(&self, id: &str) -> &[usize] {
         self.qualified
             .get(&id.trim().to_lowercase())
@@ -289,8 +233,6 @@ impl IdIndex {
             .unwrap_or_default()
     }
 
-    /// The rows of one list whose own token tuple is a head of the input, as
-    /// positions, with the length of the longest such tuple.
     fn token_rows(&self, index: Index, query: &[String]) -> Option<(usize, &[usize])> {
         let map = match index {
             Index::Vendor => &self.vendor_tokens,
@@ -304,8 +246,6 @@ impl IdIndex {
         None
     }
 
-    /// The rows of one list whose canonical or display tokens name the
-    /// input, as positions.
     fn name_rows(&self, index: Index, query: &[String]) -> (Vec<usize>, Vec<usize>) {
         let mut canonical = Vec::new();
         let mut display = Vec::new();
@@ -329,12 +269,6 @@ impl IdIndex {
 }
 
 impl BundledCatalog {
-    /// The bundled row an id names, with the step that named it.
-    ///
-    /// `None` means no step named one model; the caller keeps its own
-    /// behaviour for that id. A step that finds several rows which still
-    /// disagree refuses the id instead of letting the next step answer
-    /// something weaker.
     pub(super) fn identify(
         &self,
         provider: &ProviderProjection,
@@ -357,14 +291,6 @@ impl BundledCatalog {
         self.identify_with_alias(provider, id, kind, true)
     }
 
-    /// The step list, with the alias step present or excluded. A target the
-    /// provider's alias names is resolved by the same list without the alias,
-    /// so an alias never chains to another one.
-    ///
-    /// A step that names one model answers at once. A step that refuses the id
-    /// leaves the refusal open to the alias step and then stands: the rules can
-    /// read the id to a disagreement, which is the case an alias exists for,
-    /// but no later step may answer over a refusal the first one made.
     fn identify_with_alias(
         &self,
         provider: &ProviderProjection,
@@ -376,9 +302,6 @@ impl BundledCatalog {
             let strategy = Rule::ProviderExact.strategy(&provider_id, &entry.model_id, id);
             return self.one(provider_id, entry, strategy, Rule::ProviderExact);
         }
-        // The qualified step reads the whole id, so it answers before the
-        // prefix can leave no query behind: on a relay whose prefix consumes
-        // the id, the stripped query is empty while the id still names a row.
         let query = Query::parse(id, provider.glued_prefix.as_deref());
         let found = match self.identify_qualified(id, namespace_of(id)) {
             Outcome::None => match &query {
@@ -403,8 +326,6 @@ impl BundledCatalog {
         }
     }
 
-    /// Steps 3 to 6 over one stripped id's tokens: the vendor rows by token
-    /// and by name, and the `custom-provider` rows by token and by name.
     fn identify_after_qualified(
         &self,
         provider: &ProviderProjection,
@@ -434,16 +355,6 @@ impl BundledCatalog {
         self.identify_by_names_in(Index::CustomProvider, query, provider, namespace, id)
     }
 
-    /// The second half of step 6: the provider's own statement that this id
-    /// stands for another one.
-    ///
-    /// The alias is keyed by the exact id the provider lists, because that id
-    /// is the provider's own spelling. Its target is resolved by the step list
-    /// without the alias step, so the answer carries the target row's rule,
-    /// score and numbers; an ambiguous target stays ambiguous rather than
-    /// letting the alias choose a side; and a target that names nothing falls
-    /// through to the refusal or the merge the id had without the alias, so a
-    /// stale alias never makes an id worse than it is.
     fn identify_alias(
         &self,
         provider: &ProviderProjection,
@@ -456,17 +367,7 @@ impl BundledCatalog {
         self.identify_with_alias(provider, target, kind, false)
     }
 
-    /// Step 2: the whole qualified id, before any step drops its namespace
-    /// segments. An aggregator's own house model is named this way, so a router
-    /// is never answered by the unrelated row its final token happens to name.
-    ///
-    /// The namespace is what makes the id an identity here: the step answers
-    /// only when the namespace names the provider whose row carries the whole
-    /// id. Without that, the id is a plain name for a model several providers
-    /// sell, and the steps after this one read it.
     fn identify_qualified(&self, id: &str, namespace: Option<&str>) -> Outcome {
-        // The identity this step reads is the id's own namespace, so an id
-        // without one has nothing here.
         let Some(namespace) = namespace else {
             return Outcome::None;
         };
@@ -477,8 +378,6 @@ impl BundledCatalog {
             .filter(|row| row.provider_id == namespace)
             .collect();
         let [row] = answering.as_slice() else {
-            // Nothing under the namespace carries it, or several of its rows
-            // still disagree: either way this step named no one model.
             return match answering.len() {
                 0 => Outcome::None,
                 _ => Outcome::Ambiguous(
@@ -498,10 +397,6 @@ impl BundledCatalog {
         )
     }
 
-    /// Step 1: what the provider declares for this id, by exact id. A builtin
-    /// provider's declarations are its bundled rows and the models the user
-    /// added, which the projection carries; a custom provider declares nothing,
-    /// so step 1 never answers for it.
     fn own_row(&self, provider: &ProviderProjection, id: &str) -> Option<(String, ModelEntry)> {
         if provider.source == Some(ModelSource::Custom) {
             return None;
@@ -514,9 +409,6 @@ impl BundledCatalog {
                 .cloned()
                 .map(|entry| (provider.provider_id.clone(), entry));
         }
-        // The bundled entry is the declaration for a builtin provider's model,
-        // so the model the user added to it is read through the bundle when the
-        // two name the same id.
         let entry = self.model(&provider.provider_id, id).or_else(|| {
             provider
                 .models
@@ -527,8 +419,6 @@ impl BundledCatalog {
         Some((provider.provider_id.clone(), entry))
     }
 
-    /// One row answered, with the strategy word, score and step that describe
-    /// how.
     fn one(&self, provider_id: String, entry: ModelEntry, strategy: String, rule: Rule) -> Outcome {
         let narrowed = matches!(rule, Rule::Canonical { narrowed: true });
         Outcome::One(Box::new(Lookup::new(
@@ -624,8 +514,6 @@ impl BundledCatalog {
         (find('n'), find('d'))
     }
 
-    /// Steps 2 and 4: a row whose own tokens are the input's head, with the
-    /// tail allowed to be a date, `latest`, a tag or a bracket modifier.
     fn identify_by_tokens(
         &self,
         index: Index,
@@ -638,8 +526,6 @@ impl BundledCatalog {
         let Some((longest, rows)) = self.token_rows(index, &query.tokens) else {
             return Outcome::None;
         };
-        // A tail the closed set does not allow is not this step's answer, so
-        // the id moves to the next step rather than reading as its family base.
         if !tail_allowed(&query.tokens[longest..]) {
             return Outcome::None;
         }
@@ -648,9 +534,6 @@ impl BundledCatalog {
         self.settle(rows, provider, namespace, rule, query, input)
     }
 
-    /// Step 3: the vendor's upstream canonical id and its display name, read
-    /// together. The display name narrows several canonical hits to one row,
-    /// and a disagreement between the two is an ambiguity, not a guess.
     fn identify_by_names(
         &self,
         query: &Query,
@@ -661,8 +544,6 @@ impl BundledCatalog {
         self.identify_by_names_in(Index::Vendor, query, provider, namespace, input)
     }
 
-    /// The canonical-id and display-name step over one index. Step 3 runs it
-    /// over vendor entries, step 4 over the `custom-provider` rows.
     fn identify_by_names_in(
         &self,
         index: Index,
@@ -730,17 +611,6 @@ impl BundledCatalog {
         )
     }
 
-    /// Collapse the rows that declare one set of numbers, then settle which
-    /// group answers. More than one group left is an ambiguity. A row that
-    /// declares no limit is still a candidate: the fill supplies the pair, and
-    /// refusing it here would send an id whose only row declares nothing to the
-    /// merge, where nothing else names it.
-    ///
-    /// Every token, canonical-id and display-name answer passes through here,
-    /// so the namespace binding is enforced once for all of them: when the
-    /// input's namespace names a bundled provider and none of the rows this
-    /// step found belongs to it, the id is not the other seller's model and
-    /// the refusal names the rows that would have answered.
     fn settle(
         &self,
         rows: Vec<Row<'_>>,
@@ -792,9 +662,6 @@ impl BundledCatalog {
         )
     }
 
-    /// The fixed priority of the design, in order: the projection's own
-    /// provider, then the API entry over a plan entry, then the vendor the
-    /// input names, then a plain vendor entry, then an exact token key.
     fn choose<'g>(
         &self,
         groups: &'g [Vec<Row<'g>>],
@@ -868,17 +735,6 @@ fn row_is_vendor(catalog: &BundledCatalog, row: &Row<'_>) -> bool {
     )
 }
 
-/// Whether a row is its provider's own declaration rather than a resale.
-///
-/// The role is a provider-level fact: only a `vendor` provider declares
-/// anything. The row decides the rest, because the catalog states the
-/// contradiction per row: a row whose canonical id names a namespace other
-/// than the provider's own belongs to that vendor: the steps that read vendor
-/// rows pass it over, and the merge reads it as it reads an aggregator row.
-/// Step 1 reads a provider's bundled rows whatever they resell, so this
-/// predicate decides only what the later steps index. A row that states no
-/// canonical id says nothing against the role, so the role's answer stands
-/// for it.
 fn is_declaration(
     role: Option<ProviderRole>,
     own_namespace: Option<&str>,
@@ -893,7 +749,6 @@ fn is_declaration(
     canonical_namespace(entry).is_none_or(|named| named == own)
 }
 
-/// The namespace a row's canonical id names.
 fn canonical_namespace(entry: &ModelEntry) -> Option<&str> {
     let canonical = entry
         .metadata
@@ -910,27 +765,15 @@ pub(super) enum Index {
     CustomProvider,
 }
 
-/// An id broken into the tokens a catalog name is compared with.
 struct Query {
     tokens: Vec<String>,
 }
 
 impl Query {
-    /// The id without its namespace segments, tag, bracket modifier and the
-    /// provider's glued prefix, lowercased and split on the separators a model
-    /// name uses.
-    ///
-    /// The prefix is the provider's statement about the ids it lists, so it is
-    /// stripped once, at the head of the name, and only when the name keeps a
-    /// token. A prefix that consumes the id leaves nothing to identify, and an
-    /// empty result tells the steps that no name is left.
     fn parse(id: &str, glued_prefix: Option<&str>) -> Option<Self> {
         let mut tokens = split_id(id);
         if let Some(glued_prefix) = glued_prefix {
             let prefix = split_tokens(&glued_prefix.to_lowercase());
-            // A prefix that consumes the whole name leaves none, so the strip
-            // keeps a statement about the ids a provider lists from turning
-            // one of them into no name at all.
             if !prefix.is_empty() && tokens.starts_with(&prefix) {
                 tokens.drain(..prefix.len());
             }
@@ -944,8 +787,6 @@ fn namespace_of(id: &str) -> Option<&str> {
     (segments.len() > 1).then(|| segments[segments.len() - 2])
 }
 
-/// Whether a catalog name names this input: equal, or one a head of the other
-/// with a tail the closed set allows.
 fn names_tokens<T: AsRef<str>>(tokens: &[T], input: &[String]) -> bool {
     if tokens.is_empty() {
         return false;
@@ -961,8 +802,6 @@ fn names_tokens<T: AsRef<str>>(tokens: &[T], input: &[String]) -> bool {
         && tail_allowed(&input[tokens.len()..])
 }
 
-/// The only tails a longer name may carry: `latest`, a date, a tag or a
-/// modifier. Nothing else means the name is a different model.
 fn tail_allowed<T: AsRef<str>>(tail: &[T]) -> bool {
     if tail.is_empty() {
         return true;
@@ -995,8 +834,6 @@ fn collapse(rows: Vec<Row<'_>>) -> Vec<Vec<Row<'_>>> {
 }
 
 impl BundledCatalog {
-    /// The bundled row an id names. Identification runs first; the merge
-    /// serves an id that no step named.
     pub(super) fn lookup(
         &self,
         provider: &ProviderProjection,
@@ -1005,21 +842,10 @@ impl BundledCatalog {
     ) -> Option<Lookup> {
         match self.identify(provider, id, kind) {
             Ok(Some(found)) => Some(found),
-            // Several rows claim the id and disagree, so none may supply
-            // numbers; the merge is not allowed to answer something weaker
-            // than the conflict it would be hiding.
             Err(_) | Ok(None) => None,
         }
     }
 
-    /// Step 7: every aggregator row whose own id names the same model with the
-    /// same tag joins, and only the safe direction is taken -- the smallest
-    /// window, the smallest output cap and the intersection of the efforts.
-    /// A row whose pair is its provider's default contributes to neither
-    /// minimum, but it still answers when it is the only row.
-    ///
-    /// The rows of that name are then kept by `joinable`, which is what stops a
-    /// media row from answering a chat id.
     fn merge_rows(&self, id: &str, query: &Query, kind: Option<&str>) -> Outcome {
         let input_tag = id.rsplit_once(':').map(|(_, tag)| tag.to_lowercase());
         let positions: Vec<_> = if let Some(data) = self.data {
@@ -1058,10 +884,6 @@ impl BundledCatalog {
         }
         let first = joining[0];
         let mut entry = first.entry.clone();
-        // The minimum over the rows that declare a limit. When none does, the
-        // joining row's own pair is the only number there is and answers as it
-        // does today, so the id is not left unselectable for want of a
-        // declaration that no seller ever made.
         let fallback = declaring.is_empty().then_some(&first.entry.capabilities);
         let window = minimum(&declaring, |capabilities| capabilities.context_window)
             .or_else(|| Some((first, fallback?.context_window?)));
@@ -1070,8 +892,6 @@ impl BundledCatalog {
         let efforts = intersection(declaring.iter());
         entry.capabilities.context_window = window.map(|(_, value)| value);
         entry.capabilities.max_output_tokens = output.map(|(_, value)| value);
-        // The intersection is the merged entry's own statement, so it is
-        // written even when the row the entry is copied from declares none.
         if let Some(efforts) = efforts {
             let metadata = entry.metadata.get_or_insert_default();
             metadata.reasoning.get_or_insert_default().effort_options = Some(efforts);
@@ -1101,9 +921,6 @@ impl BundledCatalog {
     }
 }
 
-/// The smallest value of one limit over the rows that declare it, with the row
-/// that declared that value: the first joining row carrying it, so the record
-/// names one seller rather than a set.
 fn minimum<'a>(
     rows: &[Row<'a>],
     limit: impl Fn(&CatalogCapabilities) -> Option<u64>,
@@ -1113,9 +930,6 @@ fn minimum<'a>(
         .min_by_key(|(_, value)| *value)
 }
 
-/// Whether an aggregator row's tokens name the same model as the input, with
-/// the same tag. A `:batch` row joins only a `:batch` input, and a `-fast` or
-/// `-highspeed` row joins nothing because the tail check rejects both sides.
 fn same_model_with_tag<T: AsRef<str>>(
     row_tokens: &[T],
     row_tag: Option<&str>,
@@ -1133,20 +947,6 @@ fn same_model_with_tag<T: AsRef<str>>(
         && tail_allowed(&input[row_tokens.len()..])
 }
 
-/// The rows of one name that join the merge, and which of them declare a
-/// limit. A joining row is kept when:
-///
-/// 1. the row states no kind: it joins any id;
-/// 2. the id states `chat`, and the row states `chat`;
-/// 3. the id states another kind `K`, and the row states exactly `K`;
-/// 4. the id states no kind: when any named row states `chat` only the rows
-///    stating `chat` or none are kept, and otherwise every named row is.
-///
-/// So an id that states no kind keeps the rows it merged before, media rows of
-/// several kinds included, and it takes its `type` from the first of them;
-/// that inherited kind is what keeps a media model out of conversations. An id
-/// stating a kind takes no row of another one, and an id left with no joining
-/// row stays unidentified.
 fn joinable<'a>(named: Vec<Row<'a>>, id_kind: Option<&str>) -> (Vec<Row<'a>>, Vec<Row<'a>>) {
     let kind = |row: &Row<'a>| entry_kind(row.entry);
     let kept: Vec<Row<'a>> = match id_kind {
@@ -1160,9 +960,6 @@ fn joinable<'a>(named: Vec<Row<'a>>, id_kind: Option<&str>) -> (Vec<Row<'a>>, Ve
             .collect(),
         None => named,
     };
-    // A provider's placeholder pair is its default, not a declaration, so the
-    // row contributes nothing to the minimum; neither does a row that declares
-    // no limit at all.
     let declaring = kept
         .iter()
         .filter(|row| {
@@ -1174,8 +971,6 @@ fn joinable<'a>(named: Vec<Row<'a>>, id_kind: Option<&str>) -> (Vec<Row<'a>>, Ve
     (kept, declaring)
 }
 
-/// The efforts every row that declares any agrees on, in the first row's
-/// order. Empty when at least one row declares any and none of them agree.
 fn intersection<'a>(rows: impl Iterator<Item = &'a Row<'a>>) -> Option<Vec<String>> {
     let declared: Vec<Vec<String>> = rows
         .filter_map(|row| {

@@ -1,4 +1,3 @@
-//! The process boundary the sandbox switch applies, before ordinary spawn/PTY.
 use super::{
     ENVIRONMENT, HostPlatform, Isolation, ProcessSpec, ProcessSpecError, SystemServices,
     TemporaryDirectory,
@@ -9,8 +8,6 @@ use std::{ffi::OsString, path::PathBuf};
 #[cfg(not(target_os = "macos"))]
 pub(super) const BWRAP_UNAVAILABLE: &str = "bubblewrap (bwrap) is not installed on the captured host PATH. Install bubblewrap, or select Off in /settings > Process isolation";
 
-/// The bubblewrap executable preparation would run, from the captured host
-/// `PATH`. The availability report and preparation share this resolution.
 #[cfg(not(target_os = "macos"))]
 pub(super) fn bubblewrap(env: &[(OsString, OsString)]) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
@@ -23,10 +20,6 @@ pub(super) fn bubblewrap(env: &[(OsString, OsString)]) -> Option<PathBuf> {
         })
 }
 
-/// Resolves the system roots once at the sandbox boundary, each with its
-/// requested path and canonical source. Returns the directories, parents
-/// before children, and the regular files, which only read-only roots
-/// (`files`) may name.
 pub(super) async fn roots(
     paths: Vec<PathBuf>,
     files: bool,
@@ -154,10 +147,6 @@ impl HostPlatform {
     }
 }
 
-/// The archive directory of each downloaded runtime: the read-only roots a
-/// confined command needs to run it. They are never the reported home, its
-/// `runtimes` directory, or writable; a `system` interpreter contributes none,
-/// because the user's own `PATH` already reaches it.
 fn toolchain_roots(platform: &HostPlatform) -> Vec<PathBuf> {
     let runtimes = platform.home.join("runtimes");
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -173,10 +162,6 @@ fn toolchain_roots(platform: &HostPlatform) -> Vec<PathBuf> {
     roots
 }
 
-/// The system roots installed on this host, with the developer directory that
-/// runs the `/usr/bin` shims: what a process may read to run a program. The
-/// sandbox switch grants them to agent commands, and a host-owned confined
-/// helper reads them without the switch.
 pub(super) async fn baseline_read_paths(
     platform: &HostPlatform,
     #[cfg_attr(
@@ -213,7 +198,6 @@ pub(super) async fn baseline_read_paths(
     Ok(installed)
 }
 
-/// A nonempty value that `environment` passes to the command from `env`.
 #[cfg(target_os = "macos")]
 fn received(environment: &[&str], env: &[(OsString, OsString)], name: &str) -> Option<PathBuf> {
     if !environment.contains(&name) {
@@ -226,10 +210,6 @@ fn received(environment: &[&str], env: &[(OsString, OsString)], name: &str) -> O
         .filter(|value| !value.as_os_str().is_empty())
 }
 
-/// The files git reads for its global configuration, excludes and attributes,
-/// where they exist, with their canonical paths. git exits when an existing
-/// configuration file cannot be read. The XDG git directory is not granted
-/// whole because git's credential store also reads it.
 #[cfg(target_os = "macos")]
 async fn git_configuration(
     environment: &[&str],
@@ -258,7 +238,6 @@ async fn git_configuration(
     files
 }
 
-/// A fresh, private directory under the service's system temporary directory.
 async fn temporary_directory() -> std::io::Result<TemporaryDirectory> {
     let parent = tokio::fs::canonicalize(std::env::temp_dir()).await?;
     let path = parent.join(format!("dim-isolated-{}", uuid::Uuid::new_v4().simple()));
@@ -321,8 +300,6 @@ pub(super) fn prepare(
                 if write { "file-write* " } else { "" }
             ));
             if write && services == SystemServices::OnDeviceRecognition {
-                // The framework hands its writable cache to the neural-engine
-                // compiler service as a read extension of that directory.
                 profile.push_str(&format!(
                     "(allow file-issue-extension (require-all (extension-class \
                      \"com.apple.app-sandbox.read\") (subpath (param \"{name}\"))))"
@@ -341,16 +318,12 @@ pub(super) fn prepare(
         }
     }
     if services == SystemServices::OnDeviceRecognition {
-        // The recognition runtime reads the directory holding the helper
-        // while it starts.
         if let Some(directory) = spec.executable.parent() {
             let mut parameter = OsString::from("EXECUTABLE_DIR=");
             parameter.push(directory);
             args.extend(["-D".into(), parameter]);
             profile.push_str("(allow file-read-data (literal (param \"EXECUTABLE_DIR\")))");
         }
-        // The services the Apple Vision engine reaches: the neural-engine
-        // daemon, and the GPU and neural-engine I/O clients it opens.
         profile.push_str(
             "(allow mach-lookup (global-name \"com.apple.appleneuralengine\"))\
              (allow iokit-open-user-client (iokit-user-client-class \"IOSurfaceRootUserClient\"))\
@@ -424,13 +397,6 @@ pub(super) fn prepare(
     Ok(spec)
 }
 
-/// bubblewrap's bind arguments, each from a root's canonical source at its
-/// requested destination. bubblewrap applies them in order, so a bind inside
-/// an earlier one covers that part of it, and creates a missing destination
-/// with its missing parents. Read-only directories come first, parents before
-/// children; then read-only files, which may lie inside those directories
-/// but never inside a writable root; then writable directories, parents
-/// before children, which may lie inside read-only directories.
 #[cfg(any(test, not(target_os = "macos")))]
 fn binds(
     read_only: &[(PathBuf, PathBuf)],
@@ -574,7 +540,6 @@ async fn seatbelt_allows_network_only_when_the_switch_is_on() {
     }));
 }
 
-/// The profile text of a prepared process.
 #[cfg(all(test, target_os = "macos"))]
 fn profile_text(spec: &ProcessSpec) -> String {
     spec.args
@@ -584,8 +549,6 @@ fn profile_text(spec: &ProcessSpec) -> String {
         .join(" ")
 }
 
-/// The on-device recognition variant adds exactly its closed rule set, and
-/// the default profile holds none of it.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn seatbelt_grants_on_device_recognition_services_only_when_asked() {

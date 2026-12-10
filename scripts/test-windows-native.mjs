@@ -18,6 +18,7 @@ export const flows = [
   {package: 'dim-agent-capabilities', target: 'capabilities_flow', tests: [
     'file_storage_flow::file_storage_flow',
     'host_platform_windows_flow::a_helper_without_a_backend_reports_no_confinement_and_keeps_every_limit',
+    'workspace_files::atomic_mutations_preserve_native_security',
   ]},
   {package: 'dim-app-server', target: 'app_server_flow', tests: [
     'named_pipe_flow::native_client_authenticates_before_rpc_and_exits_without_stdin_eof',

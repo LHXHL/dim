@@ -136,7 +136,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "そのメッセージはすでにキューから外れています。"
         }
         "Exported {format}: {path}" => "{format} をエクスポートしました: {path}",
-        // tui.rs
         "Enter output / interrupt member · x stop command · Esc close" => {
             "Enter 出力/メンバー中断 · x コマンド停止 · Esc 閉じる"
         }
@@ -459,7 +458,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thought" => "思考済み",
         "Thought for {duration}" => "{duration} 思考",
         "Welcome to DIM {version}!" => "DIM {version} へようこそ！",
-        "Type / for commands · Ctrl+O for the palette" => "/ でコマンド · Ctrl+O でパレット",
+        "Type / for commands · Ctrl+P for the palette" => "/ でコマンド · Ctrl+P でパレット",
         "Workspace" => "ワークスペース",
         "Git branch" => "Git ブランチ",
         "Bye!" => "さようなら！",
@@ -473,7 +472,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Feedback or ideas? Join us on Discord:" => "フィードバックやアイデアは Discord へ：",
         "To resume this session:" => "セッションの再開：",
 
-        // commands.rs: descriptions
         "start a new session" => "新規セッションを開始",
         "show or set the reasoning effort" => "推論強度を表示・設定",
         "show or set the priority service tier (on|off)" => {
@@ -504,7 +502,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "open settings" => "設定を開く",
         "exit" => "終了",
 
-        // composer/palette.rs
         "Default for new sessions in {folder}: {model}" => {
             "新規セッションの {folder} での既定モデル：{model}"
         }
@@ -523,14 +520,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No matches" => "一致なし",
         " (unavailable)" => "（利用不可）",
 
-        // composer/mod.rs
         "[Text: {preview} ({count} chars)]" => "[テキスト：{preview}（{count} 文字）]",
         "[... {count} lines]" => "[... {count} 行]",
         "pasted text" => "貼り付けテキスト",
 
-        // list_panel.rs
-
-        // settings_panel.rs
         "on" => "オン",
         "off" => "オフ",
         "Interface" => "UI",
@@ -554,18 +547,15 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "↑↓ 移動 · Enter 選択 · ←→/Space 変更 · Esc 閉じる"
         }
 
-        // language_panel.rs
         "↑↓ preview · Enter save · Esc restore" => "↑↓ プレビュー · Enter 保存 · Esc 復元",
         "System default ({locale})" => "システム既定（{locale}）",
 
-        // theme_panel.rs
         "↑↓ preview · Enter apply · Esc cancel" => {
             "↑↓ プレビュー · Enter 適用 · Esc キャンセル"
         }
         "System" => "システム",
         "Could not save the theme: {error}" => "テーマを保存できません：{error}",
 
-        // sessions_panel.rs
         "Sessions" => "セッション",
         "Recent sessions unavailable: {error}" => "最近のセッションを取得できません: {error}",
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
@@ -591,7 +581,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count}h ago" => "{count}時間前",
         "{count}d ago" => "{count}日前",
 
-        // models_panel.rs
         "Select a model" => "モデルを選択",
         "Loading models..." => "モデルを読込中…",
         "No models available. Connect a provider first." => {
@@ -692,7 +681,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Subagent model policy: {error}" => "サブエージェントモデル方針：{error}",
         "drawing diagram… {count} lines" => "図を描画中… {count} 行",
-        // notify.rs
         "Task complete" => "タスク完了",
         "Background task finished: {label}" => "バックグラウンドタスク完了：{label}",
         "Background task failed: {label}" => "バックグラウンドタスク失敗：{label}",
@@ -709,7 +697,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Suggestions are paused in this session because offers went unused. Turn them off and on in /settings to resume." => {
             "このセッションでは提案が使われなかったため、プロンプト候補を一時停止しました。再開するには /settings でオフにしてからオンにします。"
         }
-        // keys.rs
         "show the key bindings" => "キーバインドを表示",
         "check for a newer version" => "新しいバージョンを確認",
         "Application keys" => "アプリキー",
@@ -720,9 +707,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "実行中の下書き: Enter {default} · Ctrl+S {alternate}"
         }
         "Empty draft: {keys} steer first queued" => "下書きが空なら {keys} でキューの先頭を steer",
-        "Ctrl+O or Ctrl+P commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O/Ctrl+P コマンド · Esc 中断、キューのメッセージは入力欄へ戻る · Shift+← 最後のキューを編集"
+        "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+P コマンド · Ctrl+O でツールと思考を展開/折りたたみ · Esc 中断、キューのメッセージは入力欄へ戻る · Shift+← 最後のキューを編集"
         }
+        "Reading file" => "ファイルを読み取り中",
+        "Searching" => "検索中",
+        "Editing file" => "ファイルを編集中",
+        "Running command" => "コマンドを実行中",
+        "Running tool" => "ツールを実行中",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter で中断して即送信：下書きと保留中の全メッセージを 1 通にまとめます"
         }
@@ -850,11 +842,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc 戻る · ↑↓ PgUp PgDn スクロール · Home/End 移動"
         }
-        "Email text only · the purpose choice does not change the saved ZIP" => {
-            "メール文のみ · 用途の選択は保存する ZIP を変更しません"
-        }
-        "[x] Sensitive values are redacted" => "[x] 機密値は秘匿済みです",
-        "[ ] Sensitive values are not redacted" => "[ ] 機密値は秘匿されていません",
         "[x] Include chat context (redacted)" => "[x] チャットの文脈を含める（秘匿済み）",
         "[x] Include chat context (not redacted)" => "[x] チャットの文脈を含める（未秘匿）",
         "[ ] Include chat context" => "[ ] チャットの文脈を含める",
@@ -864,8 +851,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] エラーコードを省く",
         "[x] Omit correlation IDs" => "[x] 相関 ID を省く",
         "[ ] Omit correlation IDs" => "[ ] 相関 ID を省く",
-        "Save the report ZIP locally" => "レポートの ZIP をローカルに保存",
-        "Open an email draft (saves the ZIP first)" => "メール下書きを開く（先に ZIP を保存）",
+        "Save report ZIP locally" => "ZIP をローカルに保存",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "アプリのバージョン、システム情報、セッション診断を含みます。最近のアクティビティは取得できた場合に含まれます。"
         }
@@ -937,6 +923,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Refresh report plan" => "レポート計画を更新",
         "Report ready" => "レポートの準備ができました",
         "Create an error report" => "エラーレポートを作成",
+        "More options…" => "その他のオプション…",
+        "Collapse extra options" => "その他のオプションを閉じる",
+        "[x] Sensitive values are redacted (off = keep originals for evaluation)" => {
+            "[x] 機密値は秘匿済み（オフにすると原文を残して評価できます）"
+        }
+        "[ ] Not redacted — originals kept for evaluation" => {
+            "[ ] 未秘匿 — 原文を残して評価用にします"
+        }
+        "Save ZIP + email draft" => "ZIP 保存 + メール下書き",
+        "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
+            "機密情報は自動的に秘匿されます。レポートはこのコンピューター上で生成され、共有を選ぶまで何も送信されません。"
+        }
+        "The email draft is for investigating this issue only." => {
+            "メール下書きはこの問題の調査のみに使用します。"
+        }
+        "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
+            "秘匿はオフです — 原文を残して評価用になります。共有を選ぶまで何も送信されません。"
+        }
         "Create a session report" => "セッションレポートを作成",
         "Resetting {field}; the old text is kept in {path}" => {
             "{field} をリセットしています。元のテキストは {path} に保持されます"
@@ -984,16 +988,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Email unavailable without matching plan and ZIP previews." => {
             "レポート計画と ZIP のプレビューが一致しないとメールを利用できません。"
         }
-        "(o) Investigation only" => "(o) 調査のみ",
-        "( ) Investigation only" => "( ) 調査のみ",
-        "(o) Allow team-internal regression testing" => "(o) チーム内部での回帰テストを許可",
-        "( ) Allow team-internal regression testing" => "( ) チーム内部での回帰テストを許可",
         "Preview report files" => "レポートファイルをプレビュー",
         "Email is for investigating this report only, not regression testing." => {
             "このメールはこのレポートの調査専用で、回帰テストには使用しません。"
-        }
-        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
-            "この ZIP はチーム内部の回帰テストに使用できます。外部プロバイダーへの提供、トレーニングへの使用、公開は行いません。"
         }
         "Open email draft" => "メールの下書きを開く",
         "Email details" => "メールの詳細",

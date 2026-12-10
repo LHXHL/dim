@@ -1,7 +1,7 @@
 """Totals from a dimcode Timeline export (``dimcode export``).
 
 The export is dimcode's read path for complete runs
-(docs/design/appserver/timeline-export.md): one Session's whole Timeline,
+(see docs/decisions/observability.md): one Session's whole Timeline,
 every branch included. The parsing lives in its own module because the adapter
 that drives dimcode is imported into harbor's process, and harbor only exists on
 the eval machine. This module has no harbor dependency, which is what lets the

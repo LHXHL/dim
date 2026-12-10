@@ -1,6 +1,101 @@
 use crate::wire::{Event, EventContent, HistoryWindow};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
+
+pub const INITIAL_ENTRIES: u32 = 16;
+pub const INITIAL_ENTRIES_LIMIT: usize = 128;
+pub const EARLIER_ENTRIES: u32 = 32;
+pub const EARLIER_ENTRIES_LIMIT: usize = 256;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayMode {
+    #[default]
+    Legacy,
+    Tail,
+    Transcript,
+    Entries,
+}
+
+impl DisplayMode {
+    pub fn negotiate(offers: impl Fn(&str) -> bool) -> Self {
+        if !(offers("session.history.display") && offers("session.history.detail")) {
+            return Self::Legacy;
+        }
+        let tail = offers("session.history.display.tail");
+        let transcript = offers("session.history.display.transcript");
+        if tail && transcript && offers("session.history.display.entries") {
+            Self::Entries
+        } else if transcript {
+            Self::Transcript
+        } else if tail {
+            Self::Tail
+        } else {
+            Self::Legacy
+        }
+    }
+
+    pub fn is_transcript(self) -> bool {
+        matches!(self, Self::Transcript | Self::Entries)
+    }
+
+    pub fn page_params(
+        self,
+        session: &str,
+        branch: &str,
+        before: Option<u64>,
+        through: Option<u64>,
+        limit: usize,
+    ) -> Value {
+        let (latest_turn, tail, transcript, entries) = match self {
+            Self::Entries => (
+                None,
+                Some(true),
+                Some(true),
+                Some(if before.is_none() {
+                    INITIAL_ENTRIES
+                } else {
+                    EARLIER_ENTRIES
+                }),
+            ),
+            Self::Transcript => (None, Some(true), Some(true), None),
+            Self::Tail => (None, Some(true), None, None),
+            Self::Legacy => (before.is_none().then_some(true), None, None, None),
+        };
+        serde_json::to_value(WindowParams {
+            session_id: session,
+            branch_id: branch,
+            limit,
+            through,
+            before,
+            latest_turn,
+            tail,
+            transcript,
+            entries,
+        })
+        .expect("window params serialize")
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowParams<'a> {
+    session_id: &'a str,
+    branch_id: &'a str,
+    limit: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    through: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_turn: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tail: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcript: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entries: Option<u32>,
+}
 
 #[derive(Default)]
 struct ThoughtBoundary {
@@ -111,8 +206,6 @@ impl ThoughtBoundary {
     }
 }
 
-/// One bounded transcript load. The consumer takes and releases its raw pages
-/// after projecting them; this object is not a history cache.
 pub struct Window {
     pub before: Option<u64>,
     pub through: Option<u64>,
@@ -137,6 +230,21 @@ impl Default for Window {
     }
 }
 
+const INITIAL_PAGE_EVENTS: usize = 64;
+const EARLIER_PAGE_EVENTS: usize = 256;
+const INITIAL_TRANSCRIPT_PAGE_EVENTS: usize = 32;
+const MAX_PAGES_PER_LOAD: usize = 4;
+const LOAD_ROW_IDENTITY_LIMIT: usize = 100;
+const TAKE_ROW_IDENTITY_BUDGET: usize = 300;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RowIdentityKind {
+    Input,
+    Text,
+    Tool,
+    Compaction,
+}
+
 impl Window {
     pub fn earlier(before: u64, through: u64) -> Self {
         Self {
@@ -148,46 +256,38 @@ impl Window {
     }
 
     pub fn params(&self, session: &str, branch: &str) -> Value {
-        self.params_with_tail(session, branch, false)
+        self.params_with_display(session, branch, DisplayMode::Legacy)
     }
 
-    pub fn params_with_tail(&self, session: &str, branch: &str, tail: bool) -> Value {
-        let mut params =
-            json!({"sessionId":session,"branchId":branch,"limit":if self.initial {64} else {256}});
-        if let Some(through) = self.through {
-            params["through"] = json!(through);
-        }
-        if let Some(before) = self.before {
-            params["before"] = json!(before);
-        } else if !tail {
-            params["latestTurn"] = json!(true);
-        }
-        if tail {
-            params["tail"] = json!(true);
-        }
-        params
-    }
-
-    /// Selects indexed display kinds when the server advertises transcript pages.
-    pub fn params_with_display(
-        &self,
-        session: &str,
-        branch: &str,
-        tail: bool,
-        transcript: bool,
-    ) -> Value {
-        let mut params = self.params_with_tail(session, branch, tail || transcript);
-        if transcript {
-            params["transcript"] = json!(true);
-            if self.initial && self.pages.is_empty() {
-                params["limit"] = json!(32);
+    pub fn params_with_display(&self, session: &str, branch: &str, mode: DisplayMode) -> Value {
+        let limit = match mode {
+            DisplayMode::Entries => {
+                if self.before.is_none() {
+                    INITIAL_ENTRIES_LIMIT
+                } else {
+                    EARLIER_ENTRIES_LIMIT
+                }
             }
-        }
-        params
+            DisplayMode::Transcript => {
+                if self.initial && self.pages.is_empty() {
+                    INITIAL_TRANSCRIPT_PAGE_EVENTS
+                } else if self.initial {
+                    INITIAL_PAGE_EVENTS
+                } else {
+                    EARLIER_PAGE_EVENTS
+                }
+            }
+            DisplayMode::Tail | DisplayMode::Legacy => {
+                if self.initial {
+                    INITIAL_PAGE_EVENTS
+                } else {
+                    EARLIER_PAGE_EVENTS
+                }
+            }
+        };
+        mode.page_params(session, branch, self.before, self.through, limit)
     }
 
-    /// Consumes a wire page; true means this load has reached its budget or
-    /// the start of the branch, regardless of the latest-turn `done` flag.
     pub fn push(&mut self, page: HistoryWindow) -> crate::Result<bool> {
         let before = page.next(self.before, self.through)?;
         let events = page
@@ -205,15 +305,11 @@ impl Window {
             });
         }
         Ok(self.before.is_none()
-            || self.pages.len() >= 4
-            || rows.len() >= 100
+            || self.pages.len() >= MAX_PAGES_PER_LOAD
+            || rows.len() >= LOAD_ROW_IDENTITY_LIMIT
             || (self.initial && !rows.is_empty()))
     }
 
-    /// Releases whole wire pages in forward order under a 300-identity budget.
-    /// The newest page and, when found, the newest page with transcript rows
-    /// remain whole even above that budget. This does not read more pages.
-    /// The cursor remains at a server-provided position for earlier reads.
     pub fn take(&mut self) -> Vec<Event> {
         self.initial = false;
         let mut rows = HashSet::new();
@@ -225,7 +321,7 @@ impl Window {
                     rows.insert(row);
                 });
             }
-            if previous_rows > 0 && rows.len() > 300 {
+            if previous_rows > 0 && rows.len() > TAKE_ROW_IDENTITY_BUDGET {
                 break;
             }
             keep += 1;
@@ -246,11 +342,6 @@ impl Window {
             .collect()
     }
 
-    /// Events for a separately projected page. Apply and consume facts whose
-    /// input was written before the page travel back with the cursor until
-    /// the page containing that input can draw it. A settled thought travels
-    /// with its close time until its first delta is known. `at_start` is the
-    /// indexed transcript's explicit end of history. No extra page is read.
     pub fn take_transcript(&mut self, at_start: bool) -> Vec<Event> {
         let events = self.take();
         let mut events = self
@@ -274,28 +365,33 @@ impl Window {
         events
     }
 
-    /// Whether the last [`Window::take`] dropped the oldest page under the
-    /// retention budget: the events it returned then start above the oldest
-    /// page read, and `before` asks for the omitted history again.
     pub fn dropped_pages(&self) -> bool {
         self.dropped
     }
 }
 
-fn rows_of<'a>(event: &'a Event, mut row: impl FnMut((u8, &'a str, &'a str))) {
+fn rows_of<'a>(event: &'a Event, mut row: impl FnMut((RowIdentityKind, &'a str, &'a str))) {
     match &event.content {
-        EventContent::Input(data) if data.user.is_some() => row((0, &event.id, "")),
-        EventContent::Text(data) if !data.delta.is_empty() => row((1, &data.request_id, "")),
-        EventContent::ToolUse(data) => row((2, &data.request_id, &data.call.id)),
-        EventContent::ToolCompleted(data) => row((2, &data.request_id, &data.call_id)),
+        EventContent::Input(data) if data.user.is_some() => {
+            row((RowIdentityKind::Input, &event.id, ""))
+        }
+        EventContent::Text(data) if !data.delta.is_empty() => {
+            row((RowIdentityKind::Text, &data.request_id, ""))
+        }
+        EventContent::ToolUse(data) => {
+            row((RowIdentityKind::Tool, &data.request_id, &data.call.id))
+        }
+        EventContent::ToolCompleted(data) => {
+            row((RowIdentityKind::Tool, &data.request_id, &data.call_id))
+        }
         EventContent::ToolResult(data) => {
             for result in &data.results {
-                row((2, &data.request_id, &result.call_id));
+                row((RowIdentityKind::Tool, &data.request_id, &result.call_id));
             }
         }
         EventContent::CompactionStart(_)
         | EventContent::Compaction(_)
-        | EventContent::CompactionSummary(_) => row((3, &event.id, "")),
+        | EventContent::CompactionSummary(_) => row((RowIdentityKind::Compaction, &event.id, "")),
         _ => {}
     }
 }

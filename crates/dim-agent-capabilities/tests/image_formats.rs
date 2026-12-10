@@ -1,14 +1,8 @@
-//! The destination format rule a request, a standalone call and the provider
-//! encoder share: each protocol takes only the image formats its documents
-//! list, the vendor package a compatible destination names can narrow the
-//! protocol's four, and a destination whose protocol is unknown takes the four
-//! a request may carry.
 use dim_agent_capabilities::images::takes_image_format;
 use dim_agent_types::ModelProtocol;
 
 const REQUEST_FORMATS: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
-/// One destination: the formats it takes and the ones it must refuse.
 struct Destination {
     protocol: Option<ModelProtocol>,
     preset: Option<&'static str>,

@@ -1,15 +1,15 @@
-name: Build alpha release
+name: Build release
 on:
   push:
-    tags: ['v*.*.*-alpha.*']
+    tags: ['v*.*.*-alpha.*', 'v*.*.*-beta.*']
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing alpha tag (required for a build-only run on a feature branch)
+        description: Existing release tag (required for a build-only run on a feature branch)
         required: false
         type: string
       repair_nightly:
-        description: Allow npm tag repair and mirror sync when main already has a complete nightly
+        description: Allow npm tag repair and mirror sync when main already has a complete publication
         default: false
         type: boolean
 permissions:
@@ -27,6 +27,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag || steps.main.outputs.tag }}
       sha: ${{ steps.release.outputs.sha || github.sha }}
       version: ${{ steps.release.outputs.version || steps.main.outputs.version }}
+      channel: ${{ steps.release.outputs.channel || steps.main.outputs.channel }}
       stamp: ${{ steps.release.outputs.stamp == 'true' }}
       reused: ${{ steps.main.outputs.reused }}
     steps:
@@ -52,7 +53,7 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - name: Check the latest published source and allocate the next alpha
+      - name: Check the latest published source and allocate the next release
         if: github.event_name == 'workflow_dispatch' && inputs.tag == ''
         id: main
         env:
@@ -63,14 +64,16 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]] || { echo 'Dispatch again from the current main commit.' >&2; exit 1; }
-          jq -n --arg sourceCommit "$GITHUB_SHA" '{sourceCommit: $sourceCommit}' > nightly-source.json
+          channel=$(node scripts/alpha-version.mjs --print-channel)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          jq -n --arg sourceCommit "$GITHUB_SHA" --arg channel "$channel" '{sourceCommit: $sourceCommit, channel: $channel}' > nightly-source.json
           node scripts/check-alpha-registry.mjs nightly-source.json source
           previous=$(jq -r '.version // empty' nightly-source.json)
           if [[ -n "$previous" ]]; then
-            [[ "$REPAIR_NIGHTLY" == true ]] || { echo 'A complete nightly exists. Dispatch with repair_nightly=true to authorize tag repair and full acceptance; this build-only run cannot report a verified skip.' >&2; exit 1; }
+            [[ "$REPAIR_NIGHTLY" == true ]] || { echo "A complete $channel publication exists. Dispatch with repair_nightly=true to authorize tag repair and full acceptance; this build-only run cannot report a verified skip." >&2; exit 1; }
             echo "reused=$previous" >> "$GITHUB_OUTPUT"
           else
-            version=$(node scripts/alpha-version.mjs)
+            version=$(node scripts/alpha-version.mjs --channel "$channel" --no-open-prs)
             node scripts/alpha-version.mjs --verify "$version"
             echo "version=$version" >> "$GITHUB_OUTPUT"
             echo "tag=v$version" >> "$GITHUB_OUTPUT"
@@ -84,7 +87,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha\.(0|[1-9][0-9]*)$ ]]
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta)\.(0|[1-9][0-9]*)$ ]]
+          channel="${BASH_REMATCH[4]}"
+          if [[ "$channel" == beta ]]; then
+            major="${BASH_REMATCH[1]}"
+            minor="${BASH_REMATCH[2]}"
+            (( major > 0 || minor >= 6 )) || { echo "Beta release tag $RELEASE_TAG must be at least v0.6.0-beta.0." >&2; exit 1; }
+          fi
           source_sha=$(git rev-parse HEAD)
           [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$source_sha" ]]
           git merge-base --is-ancestor "$source_sha" origin/main
@@ -92,8 +101,9 @@ jobs:
             echo "tag=$RELEASE_TAG"
             echo "sha=$source_sha"
             echo "version=${RELEASE_TAG#v}"
+            echo "channel=$channel"
           } >> "$GITHUB_OUTPUT"
-          if [[ "$(git for-each-ref --format='%(objecttype) %(contents:subject)' "refs/tags/$RELEASE_TAG")" == "tag Dim CI alpha $RELEASE_TAG" ]]; then
+          if [[ "$(git for-each-ref --format='%(objecttype) %(contents:subject)' "refs/tags/$RELEASE_TAG")" == "tag Dim CI $channel $RELEASE_TAG" ]]; then
             echo 'stamp=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -145,6 +155,7 @@ jobs:
     uses: ./.github/workflows/npm-publish.yml
     with:
       source_commit: ${{ github.sha }}
+      channel: ${{ needs.preflight.outputs.channel }}
       publish: true
   build:
     needs: preflight
@@ -256,7 +267,7 @@ jobs:
           $script = Join-Path $env:RUNNER_TEMP 'ci-windows-native-tools.ps1'
           Invoke-WebRequest -UseBasicParsing -OutFile $script -Uri "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_WORKFLOW_SHA/scripts/ci-windows-native-tools.ps1"
           & $script
-      - name: Stamp the build checkout with the allocated alpha version
+      - name: Stamp the build checkout with the allocated release version
         if: needs.preflight.outputs.stamp == 'true'
         env:
           RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
@@ -390,7 +401,7 @@ jobs:
           pattern: release-*
           path: staging/platforms
           digest-mismatch: error
-      - name: Stamp the build checkout with the allocated alpha version
+      - name: Stamp the build checkout with the allocated release version
         if: needs.preflight.outputs.stamp == 'true'
         env:
           RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
@@ -459,16 +470,18 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.tag == ''
         env:
           GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ needs.preflight.outputs.channel }}
           RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
           SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
         shell: bash
         run: |
           set -euo pipefail
-          tag_object=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/tags" -f "tag=$RELEASE_TAG" -f "message=Dim CI alpha $RELEASE_TAG" -f "object=$SOURCE_SHA" -f type=commit --jq .sha)
+          [[ "$CHANNEL" == alpha || "$CHANNEL" == beta ]]
+          tag_object=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/tags" -f "tag=$RELEASE_TAG" -f "message=Dim CI $CHANNEL $RELEASE_TAG" -f "object=$SOURCE_SHA" -f type=commit --jq .sha)
           if ! gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$RELEASE_TAG" -f "sha=$tag_object" >/dev/null; then
             existing=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')
             gh api "repos/$GITHUB_REPOSITORY/git/tags/$existing" |
-              jq -e --arg sha "$SOURCE_SHA" --arg tag "$RELEASE_TAG" '.object.sha == $sha and .tag == $tag and (.message | rtrimstr("\n")) == ("Dim CI alpha " + $tag)' >/dev/null
+              jq -e --arg sha "$SOURCE_SHA" --arg tag "$RELEASE_TAG" --arg channel "$CHANNEL" '.object.sha == $sha and .tag == $tag and (.message | rtrimstr("\n")) == ("Dim CI " + $channel + " " + $tag)' >/dev/null
           fi
       - name: Create draft release and upload release packages
         env:

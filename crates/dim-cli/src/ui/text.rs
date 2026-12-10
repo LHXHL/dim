@@ -1,50 +1,28 @@
-//! Cell-accurate text measurement shared by every drawing layer: display
-//! width, truncation, tab expansion and wrapping by display columns. It
-//! depends on nothing else in the interface.
-
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// Gutter columns for a terminal of `width` (narrow terminals get one).
 pub fn gutter_width(width: usize) -> usize {
     if width < 40 { 1 } else { 2 }
 }
 
-/// The bar in front of a user message.
 pub const USER_MARK: &str = "\u{2503}";
-/// The mark in front of an assistant thought summary.
 pub const ASSISTANT_MARK: &str = "\u{25c6}";
-/// The bar in front of a thought shown whole.
 pub const THINKING_BAR: &str = "\u{2502}";
-/// The mark in front of an error row.
 pub const ERROR_MARK: &str = "\u{25a0}";
-/// The mark in front of a status or skipped row.
 pub const STATUS_MARK: &str = "\u{25e6}";
-/// The mark in front of a shell or command row.
 pub const SHELL_MARK: &str = "$";
-/// The mark in front of a running tool or compaction row.
 pub const RUNNING_MARK: &str = "\u{00b7}";
-/// The mark in front of a completed row.
 pub const DONE_MARK: &str = "\u{2713}";
-/// The mark in front of a failed row.
 pub const FAILED_MARK: &str = "\u{2717}";
-/// The mark in front of a load-earlier row.
 pub const LOAD_MORE_MARK: &str = "\u{2191}";
-/// The mark in front of a branch line.
 pub const LINE_MARK: &str = "\u{2442}";
 
-/// The gutter glyphs that count as chrome after a row's margin column. The
-/// others (`$`, `·`, `✓`, `✗`, `↑`, `⑂`) can start assistant prose, which has
-/// no gutter. Fullscreen copy retains these ambiguous marks on margin-prefixed
-/// rows, including shell and status rows, until rows report their own chrome.
 pub const MARGIN_MARKS: &[&str] = &[USER_MARK, ASSISTANT_MARK, ERROR_MARK, STATUS_MARK];
 
 pub fn display_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-/// Cuts `text` to `max_width` cells with a trailing ellipsis when it does
-/// not fit (grapheme-aware, the budget includes the ellipsis).
 pub fn truncate_cells(text: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
@@ -70,8 +48,6 @@ pub fn truncate_cells(text: &str, max_width: usize) -> String {
     out
 }
 
-/// Keeps the last `max_width` cells of `text` behind a leading ellipsis
-/// when it does not fit (grapheme-aware, the budget includes the ellipsis).
 pub fn truncate_cells_start(text: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
@@ -98,13 +74,8 @@ pub fn truncate_cells_start(text: &str, max_width: usize) -> String {
     out
 }
 
-/// Columns between tab stops, CommonMark's.
 const TAB_STOP: usize = 4;
 
-/// `text` with each tab turned into the spaces up to the next tab stop of
-/// its line. A tab never reaches the terminal (it would move the cursor
-/// over cells the row does not paint, and rows are scrubbed of it), so
-/// indentation made of tabs (Go, Makefiles) is kept this way.
 pub fn expand_tabs(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains('\t') {
         return text.into();
@@ -131,8 +102,6 @@ pub fn expand_tabs(text: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-/// Wraps `text` into rows of at most `width` cells, breaking only between
-/// grapheme clusters. A cluster wider than the row stays alone on its row.
 pub fn wrap_cells(text: &str, width: usize) -> Vec<String> {
     wrap_with_source(text, width)
         .into_iter()
@@ -140,21 +109,13 @@ pub fn wrap_cells(text: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
-/// One row of a wrapped text and, for each character it draws, the byte of the
-/// source it came from. Wrapping expands a tab, normalises a CRLF and drops the
-/// break after a row, so the row's characters no longer line up with the
-/// source: a caller that styles what it draws keeps its source spans here.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Wrapped {
     pub text: String,
-    /// One source byte per character of `text`, in order.
     pub source: Vec<usize>,
 }
 
 impl Wrapped {
-    /// One flag per character of `text`: whether the byte it came from is
-    /// inside one of `spans`. A tab's spaces all report the tab, so they are
-    /// covered together with it.
     pub fn covered(&self, spans: &[(usize, usize)]) -> Vec<bool> {
         self.source
             .iter()
@@ -162,10 +123,6 @@ impl Wrapped {
             .collect()
     }
 }
-/// `wrap_cells` with each row's source bytes kept: a tab becomes the spaces to
-/// the next tab stop of its line, a CRLF or CR is one break, and every drawn
-/// character remembers where it came from. Each of a tab's spaces is a cluster
-/// of its own, so it wraps like any other cell.
 pub fn wrap_with_source(text: &str, width: usize) -> Vec<Wrapped> {
     if width == 0 {
         return vec![Wrapped::default()];
@@ -246,7 +203,6 @@ mod tests {
         ));
     }
 
-    /// No width from zero up makes the four measuring functions panic.
     #[test]
     fn wrap_breaks_on_cells_not_chars() {
         assert_eq!(wrap_cells("中文中文", 4), vec!["中文", "中文"]);
@@ -273,8 +229,6 @@ mod tests {
         }
     }
 
-    /// The rows this wrap drew before it carried a tab's byte: an expanded
-    /// tab's spaces were ordinary cells and broke at the row edge.
     fn wrap_cells_expanding_tabs_first(text: &str, width: usize) -> Vec<String> {
         if width == 0 {
             return vec![String::new()];
@@ -302,7 +256,6 @@ mod tests {
         rows
     }
 
-    /// A tab's spaces break at the row edge like any other cells.
     #[test]
     fn wrap_cells_splits_a_tabs_spaces_at_the_row_edge() {
         assert_eq!(wrap_cells("\tX", 2), vec!["  ", "  ", "X"]);
@@ -344,8 +297,6 @@ mod tests {
         }
     }
 
-    /// Every space a tab expands to reports that tab's byte, on the row it was
-    /// drawn on, past a row break too.
     #[test]
     fn a_tabs_spaces_report_its_byte_on_the_next_row() {
         let drawn: Vec<(String, Vec<usize>)> = wrap_with_source("abcde\tX", 6)

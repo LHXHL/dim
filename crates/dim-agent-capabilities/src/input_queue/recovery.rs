@@ -84,7 +84,7 @@ impl InputQueue {
                 }
             }
         }
-        let events = self.timeline.append_batch_registered(drafts, |_| Ok(()))?;
+        let events = self.timeline.append_batch(drafts)?;
         Ok((
             events.last().expect("nonempty decisions").sequence,
             (
@@ -126,6 +126,63 @@ impl InputQueue {
         Ok(())
     }
 
+    pub(super) async fn load_original(&self, id: &str, sequence: u64) -> Result<InputMessageData> {
+        let reply = self
+            .timeline
+            .query(TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: Some(TimelinePosition {
+                    branch_id: self.timeline.branch_id(),
+                    sequence: sequence.saturating_sub(1).max(1),
+                }),
+                through: Some(sequence),
+                include_publishing: true,
+                query: QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Events,
+                    group_by: Vec::new(),
+                    pick: None,
+                    order_by: vec![dim_agent_runtime::QueryOrder {
+                        key: dim_agent_runtime::QueryOrderKey::Position,
+                        direction: dim_agent_runtime::TimelineQueryDirection::Descending,
+                    }],
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::new(2).unwrap(),
+                    after: None,
+                }),
+            })
+            .await?;
+        let QueryOutput::Events { events } = reply.result else {
+            unreachable!("original input selection")
+        };
+        let input = events
+            .first()
+            .map(|row| row.event.as_ref())
+            .filter(|event| event.id == id && event.sequence == sequence)
+            .ok_or_else(|| {
+                AgentError::fault(
+                    "InputQueue",
+                    format!("held input {id} missing at sequence {sequence}"),
+                )
+            })?;
+        let EventKind::InputMessage(data) = &input.kind else {
+            return Err(AgentError::fault(
+                "InputQueue",
+                format!("held input {id} at sequence {sequence} is not an input message"),
+            ));
+        };
+        let mut data = data.clone();
+        if let Some(refs) =
+            ReferencedAttachments::preceding(input, events.get(1).map(|row| row.event.as_ref()))
+                .map_err(|error| AgentError::Storage(error.to_string()))?
+        {
+            data.restore_attachment_refs(refs.attachments)
+                .map_err(|error| AgentError::fault("InputQueue", error))?;
+        }
+        Ok(data)
+    }
+
     async fn last(&self, mut request: TimelineQuery) -> Result<Option<Vec<QueryValue>>> {
         request.query.pick = Some(QueryPick::Last);
         request.page.as_mut().unwrap().limit = NonZeroU64::MIN;
@@ -136,16 +193,9 @@ impl InputQueue {
     }
 
     async fn await_publication(&self, through: u64) -> Result<()> {
-        let mut publication = self.timeline.watch();
-        while publication.borrow().0 < through {
-            if let Some(error) = self.timeline.failure() {
-                return Err(error);
-            }
-            tokio::select! {
-                changed = publication.changed() =>
-                    changed.map_err(|_| AgentError::Closed(self.timeline.branch_id()))?,
-                _ = self.lifecycle.cancelled() => return Err(AgentError::Closed("InputQueue".into())),
-            }
+        tokio::select! {
+            result = self.timeline.published(through) => result.map_err(AgentError::from)?,
+            _ = self.lifecycle.cancelled() => return Err(AgentError::Closed("InputQueue".into())),
         }
         Ok(())
     }
@@ -175,9 +225,9 @@ impl InputQueue {
                 if sequence > boundary {
                     boundary = sequence;
                     state.turn = if kind == "turn/start" {
-                        Some(decode(turn)?)
+                        TurnSlot::Open(decode(turn)?)
                     } else {
-                        None
+                        TurnSlot::Idle
                     };
                 }
             }
@@ -366,7 +416,7 @@ impl InputQueue {
                     }
                     if handover {
                         let turn_id: String = decode(target)?;
-                        if withdraw.is_some() || state.turn.as_ref() != Some(&turn_id) {
+                        if withdraw.is_some() || !state.turn.is_open_id(&turn_id) {
                             decisions.push((
                                 withdraw.as_ref().map_or(boundary, |(at, _)| *at),
                                 Decision::Delete(id, steer),
@@ -376,6 +426,7 @@ impl InputQueue {
                                 sequence,
                                 Entry {
                                     id,
+                                    sequence,
                                     kind: EntryKind::Handover { turn_id },
                                 },
                             ));
@@ -427,6 +478,7 @@ impl InputQueue {
                         sequence,
                         Entry {
                             id,
+                            sequence,
                             kind: EntryKind::Input { mode, released },
                         },
                     ));
@@ -435,7 +487,7 @@ impl InputQueue {
                 request.page.as_mut().unwrap().after = Some(next);
             }
         }
-        if state.turn.is_none() && latest_driver > boundary {
+        if state.turn.is_idle() && latest_driver > boundary {
             let interrupted = match self
                 .last(query(through, &["stop/interrupt"], &["position.sequence"]))
                 .await?
@@ -446,7 +498,9 @@ impl InputQueue {
                 }
                 None => 0,
             };
-            state.starting = latest_driver > interrupted;
+            if latest_driver > interrupted {
+                state.turn = TurnSlot::Starting;
+            }
         }
         entries.sort_by_key(|(sequence, _)| *sequence);
         state.entries = entries.into_iter().map(|(_, entry)| entry).collect();
@@ -463,7 +517,7 @@ impl InputQueue {
                     return None;
                 };
                 if mode == InputMode::Queue {
-                    if state.turn.is_some() || state.starting || held {
+                    if !state.turn.is_idle() || held {
                         return None;
                     }
                     held = true;

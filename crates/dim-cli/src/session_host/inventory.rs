@@ -4,9 +4,6 @@ use dim_client::wire::{
     PendingQuestions as Questions, PendingTasks as Tasks,
 };
 
-/// The current-state reads after a branch's transcript window. The two
-/// `finished` reads restore settled tasks whose start the window left out;
-/// a daemon without them is skipped like any other unlisted method.
 pub(super) const METHODS: [&str; 8] = [
     "session.question.pending",
     "session.input.pending",

@@ -7,44 +7,102 @@ use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_agent_types::EventKind;
 use dim_app_server::{ServerConfig, serve};
 use dim_client::Client;
-use rutis::host::CtxHost;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::{sync::Arc, time::Duration};
 use support::*;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 type Generation = (
-    dim_session_title::GenerateTitleRequest,
+    dim_app_server::account::TitleRequest,
     oneshot::Sender<Value>,
 );
 
 struct Generator(mpsc::UnboundedSender<Generation>);
-impl rutis_bridge::session::HostDispatch for Generator {
-    fn methods(&self) -> Option<Value> {
-        Some(json!({"generate":"async"}))
-    }
-    fn invoke(
+impl dim_app_server::account::AccountOperations for Generator {
+    fn availability(
         &self,
-        method: &str,
-        args: rutis_bridge::session::Value,
-    ) -> rutis_bridge::session::Reply {
-        use rutis_bridge::session::{Value as V, settle};
-        assert_eq!(method, "generate");
-        let mut args = args.list()?.into_iter();
-        let request = serde_json::from_value(args.next().unwrap().json()?).unwrap();
-        let cancellation = args.next().unwrap().reference()?;
+        _cancel: CancellationToken,
+    ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::AvailabilityReply>
+    {
+        Box::pin(async {
+            Err(dim_app_server::account::AccountError::unavailable(
+                "no account",
+            ))
+        })
+    }
+    fn subscribe(
+        &self,
+        _cancel: CancellationToken,
+    ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::AvailabilityReply>
+    {
+        Box::pin(async {
+            Err(dim_app_server::account::AccountError::unavailable(
+                "no account",
+            ))
+        })
+    }
+    fn catalog(
+        &self,
+        _cancel: CancellationToken,
+    ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::CatalogReply> {
+        Box::pin(async {
+            Err(dim_app_server::account::AccountError::unavailable(
+                "no catalog",
+            ))
+        })
+    }
+    fn credential(
+        &self,
+        _request: dim_app_server::account::CredentialRequest,
+        _cancel: CancellationToken,
+    ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::CredentialReply> {
+        Box::pin(async {
+            Err(dim_app_server::account::AccountError::unavailable(
+                "no credential",
+            ))
+        })
+    }
+    fn rejected(
+        &self,
+        _request: dim_app_server::account::RejectedRequest,
+        _cancel: CancellationToken,
+    ) -> dim_app_server::account::AccountFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn search(
+        &self,
+        _request: dim_app_server::managed_provider::WebSearchRequest,
+        _cancel: CancellationToken,
+    ) -> dim_app_server::account::AccountFuture<
+        '_,
+        dim_app_server::managed_provider::WebSearchResponse,
+    > {
+        Box::pin(async {
+            Err(dim_app_server::account::AccountError::unavailable(
+                "no search",
+            ))
+        })
+    }
+    fn title(
+        &self,
+        request: dim_app_server::account::TitleRequest,
+        cancel: CancellationToken,
+    ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::TitleReply> {
         let (release, reply) = oneshot::channel();
         self.0.send((request, release)).unwrap();
-        Ok(V::future(async move {
+        Box::pin(async move {
             tokio::select! {
-                reply = reply => Ok(reply.unwrap().into()),
-                _ = async {
-                    let returned = cancellation.call_async(V::List(vec![])).await?;
-                    settle(returned).await
-                } => Ok(json!({"kind":"cancelled"}).into()),
+                reply = reply => {
+                    let value = reply.unwrap();
+                    Ok(serde_json::from_value(value).unwrap())
+                }
+                _ = cancel.cancelled() => {
+                    Ok(dim_app_server::account::TitleReply::Cancelled)
+                }
             }
-        }))
+        })
     }
 }
 struct GeneratorPlugin(Arc<Generator>);
@@ -54,10 +112,7 @@ impl rutis::Plugin for GeneratorPlugin {
         "TitleGeneratorFixture"
     }
     async fn apply(&self, ctx: &rutis::Ctx, (): ()) -> rutis::Result {
-        ctx.provide_at(
-            rutis_bridge::session::host_key(dim_session_title::GENERATOR),
-            self.0.clone() as Arc<dyn rutis_bridge::session::HostDispatch>,
-        )?;
+        ctx.provide(dim_app_server::account::DimAccount::new(self.0.clone()))?;
         Ok(())
     }
 }
@@ -704,8 +759,6 @@ async fn optional_title_generation_routes_falls_back_and_cancels_without_gating_
         .await
         .unwrap()
         .unwrap();
-    // Punctuation only, so the reply carries text and still normalizes to no
-    // title (SessionTitle §3.3).
     release.send("???".into()).unwrap();
     titled(
         &mut client,
@@ -727,17 +780,11 @@ async fn optional_title_generation_routes_falls_back_and_cancels_without_gating_
         .unwrap()
         .unwrap();
     release.send(json!({"kind":"failed"})).unwrap();
-    // A whitespace answer has no text, so it is a malformed response the
-    // auxiliary model retries once (SessionTitle §3.3, model failures §4).
-    for attempt in 1..=2 {
-        let (_, release) = tokio::time::timeout(Duration::from_secs(10), requests.recv())
-            .await
-            .unwrap_or_else(|_| panic!("request {attempt} reaches the model"))
-            .unwrap();
-        release.send("   ".into()).unwrap();
-    }
-    // The helper's 10 s window, well inside the shared 30 s budget, fails this
-    // case if the excerpt waits for the deadline instead of the retry.
+    let (_, release) = tokio::time::timeout(Duration::from_secs(10), requests.recv())
+        .await
+        .expect("the one fallback request reaches the model")
+        .unwrap();
+    release.send("   ".into()).unwrap();
     titled(
         &mut client,
         &whitespace,
@@ -747,7 +794,7 @@ async fn optional_title_generation_routes_falls_back_and_cancels_without_gating_
     .await;
     assert!(
         requests.try_recv().is_err(),
-        "two empty answers spend the one malformed retry"
+        "a once invocation spends exactly one request"
     );
 
     let deadline = create(&mut client, &store.0, true).await;
@@ -840,4 +887,77 @@ async fn optional_title_generation_routes_falls_back_and_cancels_without_gating_
     server.shutdown();
     server.join().await.unwrap();
     http.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_title_renames_and_falls_back_to_excerpt_without_provider_service() {
+    let store = Store::new();
+    let mut builder = title_builder("018ec73f-0000-7000-8000-00000000000c");
+    builder.plugin(|names| {
+        Ok(Box::new(dim_app_server::settings::SettingsPlugin::new(
+            names,
+            0,
+            vec![],
+        )?))
+    });
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(
+                PathBuf::from("/tmp")
+                    .join(format!("dim-title-{}/server.sock", uuid::Uuid::new_v4())),
+            ),
+            product_home: None,
+            file_roots: vec![store.0.clone()],
+            ..store.config()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        !server
+            .diagnostics()
+            .plugins
+            .iter()
+            .any(|plugin| plugin.name == "Provider" || plugin.name == "Aimux"),
+        "ProviderService must be absent in this profile"
+    );
+    let mut client = client(&server).await;
+
+    let renamed_session = create(&mut client, &store.0, true).await;
+    let renamed = when_served(
+        &mut client,
+        "session.rename",
+        json!({"sessionId": renamed_session, "title": "Renamed without provider"}),
+    )
+    .await;
+    assert_eq!(renamed["title"], "Renamed without provider");
+    assert_eq!(renamed["titleSource"], "manual");
+    titled(
+        &mut client,
+        &renamed_session,
+        "Renamed without provider",
+        "manual",
+    )
+    .await;
+
+    let excerpt_session = create(&mut client, &store.0, true).await;
+    submit(
+        &mut client,
+        &excerpt_session,
+        "Fallback without provider service",
+    )
+    .await;
+    titled(
+        &mut client,
+        &excerpt_session,
+        "Fallback without provider service",
+        "auto",
+    )
+    .await;
+    idle(&mut client, &excerpt_session).await;
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
 }

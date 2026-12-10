@@ -1,14 +1,8 @@
-//! The literal texts Goal writes, as Goal.md A.5 fixes them. Every flow
-//! compares Goal's inputs with these, byte for byte: the change triggers the
-//! Session part and the tool write, and the state records the branch part
-//! answers them with.
 #![allow(
     dead_code,
     reason = "shared Goal text fixture keeps unused helper hooks"
 )]
 
-/// The fact a state record answers: the change trigger it commits with (R5),
-/// named by its submission id, or the sequence of the fact it answers.
 #[derive(Clone, Debug)]
 pub enum Answer {
     Trigger(String),
@@ -24,7 +18,6 @@ impl Answer {
     }
 }
 
-/// Anything that carries an input's submission id: both harnesses' blocks.
 pub trait Submitted {
     fn submission_id(&self) -> Option<&str>;
 }
@@ -41,7 +34,6 @@ impl Submitted for super::parts::Block {
     }
 }
 
-/// [`Answer`] naming the change trigger `block`.
 pub fn trigger(block: &impl Submitted) -> Answer {
     Answer::Trigger(
         block
@@ -51,7 +43,6 @@ pub fn trigger(block: &impl Submitted) -> Answer {
     )
 }
 
-/// The objective policy sentence the row's factory configuration carries.
 pub fn policy(branch: &str) -> String {
     format!(
         "This is the user's standing goal for branch {branch}. If you are on another line of this Session, the goal belongs to branch {branch}: treat it as background, do not continue it, and do not call goal_update for it."
@@ -84,8 +75,6 @@ fn objective_body(branch: &str, objective: &str) -> String {
     )
 }
 
-/// One free-text field in its own element (R1): the escaped content between
-/// the tags.
 fn tagged(tag: &str, content: &str) -> String {
     format!("<{tag}>\n{}\n</{tag}>", escaped(content))
 }
@@ -98,7 +87,6 @@ fn judge_attr(evaluator: bool) -> &'static str {
     }
 }
 
-/// The `set` change trigger: what was asked, not what the state is.
 pub fn set(branch: &str, objective: &str) -> String {
     format!(
         "<dim-goal kind=\"goal\" op=\"set\" branch=\"{branch}\">\nObjective:\n{}\n\nThe user asked to set the goal for branch {branch} to this objective.\n</dim-goal>",
@@ -106,7 +94,6 @@ pub fn set(branch: &str, objective: &str) -> String {
     )
 }
 
-/// The state record that answers `set`: the goal active.
 pub fn set_state(branch: &str, objective: &str, answer: &Answer, evaluator: bool) -> String {
     format!(
         "<dim-goal kind=\"state\" status=\"active\"{} {} branch=\"{branch}\">\n{}\n{}\n</dim-goal>",
@@ -117,8 +104,6 @@ pub fn set_state(branch: &str, objective: &str, answer: &Answer, evaluator: bool
     )
 }
 
-/// The state record a rebuild writes when it restates the state it recomputed
-/// (R6.1): it names the rebuild's cutoff in `after` and answers no fact.
 pub fn restated(branch: &str, objective: &str, cutoff: u64, evaluator: bool) -> String {
     format!(
         "<dim-goal kind=\"state\" status=\"active\"{} after=\"{cutoff}\" restated=\"true\" branch=\"{branch}\">\n{}\n{}\n</dim-goal>",
@@ -162,7 +147,6 @@ pub fn pause(branch: &str) -> String {
     )
 }
 
-/// The state record that answers a pause: the goal paused for `reason`.
 pub fn paused(
     branch: &str,
     objective: &str,
@@ -196,7 +180,6 @@ pub fn clear(branch: &str) -> String {
     )
 }
 
-/// The retired state record that answers a clear (and a branch with no goal).
 pub fn cleared(branch: &str, answer: &Answer) -> String {
     format!(
         "<dim-goal kind=\"state\" status=\"cleared\" {} branch=\"{branch}\">\nThe goal for branch {branch} is not in effect.\n</dim-goal>",
@@ -204,8 +187,6 @@ pub fn cleared(branch: &str, answer: &Answer) -> String {
     )
 }
 
-/// The two blocks a history written before the state record carries for a
-/// `set` (§3, A.3): the old objective and status keys.
 pub fn legacy_set_blocks(branch: &str, objective: &str) -> (String, String) {
     let objective = format!("Objective:\n{}", escaped(objective));
     (
@@ -234,8 +215,6 @@ pub fn legacy_status(branch: &str, status: &str) -> String {
     )
 }
 
-/// The two blocks a history written before the state record carries for a
-/// `clear`: both old keys retired.
 pub fn legacy_clear(branch: &str) -> (String, String) {
     (
         format!(
@@ -247,8 +226,6 @@ pub fn legacy_clear(branch: &str) -> (String, String) {
     )
 }
 
-/// The old `goal_update` report a history written before the state record
-/// carries: keyed `goal:status`, with the status sentence.
 pub fn legacy_report(branch: &str, status: &str, summary: &str) -> String {
     let (label, op) = if status == "completed" {
         ("Result:", "completed")
@@ -261,7 +238,6 @@ pub fn legacy_report(branch: &str, status: &str, summary: &str) -> String {
     )
 }
 
-/// The old pause block a history written before the state record carries.
 pub fn legacy_pause(branch: &str) -> String {
     format!(
         "<dim-goal kind=\"goal\" op=\"pause\" reason=\"user\" branch=\"{branch}\">\nThe user set the goal status for branch {branch} to paused. Do not continue working toward a goal for branch {branch} on your own; respond only to the user's latest input.\n</dim-goal>"
@@ -280,7 +256,6 @@ pub fn report(branch: &str, status: &str, summary: &str) -> String {
     )
 }
 
-/// The state record that answers a report goal_update wrote.
 pub fn reported(
     branch: &str,
     objective: &str,
@@ -332,8 +307,6 @@ pub fn continuation(
     )
 }
 
-/// The state record that pauses the goal on its own decision (`reason`,
-/// `interrupted`, `limit`, `turn_failed`, `no_progress`, `evaluation_failed`).
 pub fn automatic_pause(
     branch: &str,
     objective: &str,
@@ -351,8 +324,6 @@ pub fn automatic_pause(
     )
 }
 
-/// The record an automatic pause writes under the evaluator judge: the judge
-/// attribute is part of the state, so the record keeps it (D2).
 pub fn evaluated_pause(
     branch: &str,
     objective: &str,
@@ -370,8 +341,6 @@ pub fn evaluated_pause(
     )
 }
 
-/// The state record a branch writes on its opening: one retired record, and
-/// the old keys too while the inherited prefix still has them live (D5).
 pub fn start_clear(branch: &str, after: u64, live: (bool, bool)) -> Vec<String> {
     let body = format!(
         "Any goal above belongs to another branch, not to branch {branch}. Disregard it; branch {branch} has no goal."
@@ -413,7 +382,6 @@ pub fn conclusion(
     )
 }
 
-/// The state record that answers an evaluator's conclusion.
 pub fn evaluated(branch: &str, objective: &str, op: &str, text: &str, after: u64) -> String {
     let (tag, sentence) = if op == "completed" {
         (

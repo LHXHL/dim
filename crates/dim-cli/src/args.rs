@@ -2,8 +2,6 @@ use crate::{Result, export::Format, permission};
 use dim_agent_types::PermissionPreset;
 use std::path::{Path, PathBuf};
 
-/// What `--server` must name, shared by every error about the value it
-/// supplies.
 pub(crate) const SERVER_REQUIREMENT: &str = "--server must name a standalone dim-app-server binary";
 
 pub const HELP: &str = r#"dimcode [OPTIONS]
@@ -210,6 +208,11 @@ Commands:
                                   rewrite an offline database to reclaim
                                   space; --database defaults to the home's
                                   rust/dimcode.sqlite
+  daemon migrate [--database PATH]
+                                  Migrate an offline native database to the
+                                  current storage format via a verified copy
+                                  with backup; --database defaults to the
+                                  home's rust/dimcode.sqlite
   migration [run|inspect] [--source OLD_HOME]
                                   Import or inspect Global and CN separately;
                                   Global stays in ~/.dim, CN in ~/.dimcode;
@@ -362,37 +365,22 @@ Exit codes:
   3 interactive approval or answer required, 130 interrupted.
 "#;
 
-/// What `dimcode modality task` names.
 const USAGE_TASK: &str = "Use modality task list | status ID | wait ID [--out DIR] | cancel ID";
 
-/// What `dimcode modality` names.
 const USAGE_MODALITY: &str = "Use modality, modality set-default \
 <category>[.<operation>] <provider>/<model> | --clear, or modality task";
 
-/// What `dimcode session` names besides `export`.
 const USAGE_SESSION: &str =
     "Use session export, session rename, session delete or session cleanup; see --help";
 
-/// `mcp import PATH`, `mcp import --from ID` or `mcp import --discover`:
-/// preview a standard `mcpServers` document and, with `--yes`, apply the
-/// entries the flags select. With `--from`, the owner reads one known store of
-/// another local client and its text never reaches the client. Every status
-/// and refusal comes from the owner.
 #[derive(Clone, Debug)]
 pub struct McpImport {
-    /// The document, or `-` for stdin; absent with `--from` and `--discover`.
     pub path: Option<String>,
-    /// List the known stores instead of previewing one.
     pub discover: bool,
-    /// One known store id instead of a file.
     pub from: Option<String>,
-    /// Apply the selected entries after the preview.
     pub yes: bool,
-    /// Entries whose resolution replaces the target source's entry.
     pub replace: Vec<String>,
-    /// `OLD=NEW` resolutions that write the entry under a new id.
     pub rename: Vec<(String, String)>,
-    /// The only ids the import accepts; every other entry is skipped.
     pub only: Vec<String>,
 }
 
@@ -413,40 +401,31 @@ pub enum Action {
         format: Format,
         output: Option<PathBuf>,
     },
-    /// `session rename`: `title` sets the manual title, `clear` sends `null`.
     SessionRename {
         session_id: String,
         title: Option<String>,
         clear: bool,
     },
-    /// `session delete`: permanently delete the named Session.
     SessionDelete {
         session_id: String,
     },
-    /// `session cleanup`: delete the Sessions one selector names.
     SessionCleanup {
-        /// Sessions last active at least this long ago.
         older_than: Option<std::time::Duration>,
-        /// The newest Sessions to keep, leaving the rest to delete.
         keep: Option<usize>,
-        /// Delete without asking.
         yes: bool,
     },
-    /// `worktree ...`: one command over the managed worktrees under the
-    /// product home (#1451).
     Worktree(crate::worktree_command::Command),
-    /// `export`: the Session's whole Timeline (ADR 005 D3).
     Timeline {
         session_id: String,
         output: Option<PathBuf>,
         database: Option<PathBuf>,
     },
-    /// `daemon vacuum`: remove unreachable content rows, then rewrite an
-    /// offline database to reclaim space (#600, #1697).
     DaemonVacuum {
         database: Option<PathBuf>,
     },
-    /// `login [PROVIDER]`: without one, list the described accounts.
+    DaemonMigrate {
+        database: Option<PathBuf>,
+    },
     Login(Option<String>),
     Account(String),
     Logout(String),
@@ -460,80 +439,56 @@ pub enum Action {
     },
     McpDisconnect(String),
     McpImport(McpImport),
-    /// `<area> ...`: one request to a management area's owner.
     Management(crate::model::session::ManagementRequest),
-    /// `prompt ...`: the user's overrides of the built-in policy texts.
     Prompt(crate::prompt_command::Command),
-    /// `settings ...`: the declared Settings documents of the user scope.
     Settings(crate::settings_command::Command),
-    /// `<area> edit [ID]`: the area's document in the external editor, or one
-    /// entry's for an area whose documents are per entry.
     ManagementEdit {
         area: crate::model::session::Area,
         id: Option<String>,
     },
-    /// `<area> set [ID] PATH`: the same write from a file, or from stdin for
-    /// `-`.
     ManagementSet {
         area: crate::model::session::Area,
         id: Option<String>,
         path: std::path::PathBuf,
     },
-    /// `<area> add PATH`: a new entry from a file, or from stdin for `-`.
     ManagementAdd {
         area: crate::model::session::Area,
         path: std::path::PathBuf,
     },
-    /// `<area> start ID [PATH]`: run one entry, with its input from a file or
-    /// from stdin for `-`.
     ManagementStart {
         area: crate::model::session::Area,
         id: String,
         path: Option<std::path::PathBuf>,
     },
-    /// `workflow control RUN_ID ACTION`: pause, resume or stop one run.
     WorkflowControl {
         run_id: String,
         action: String,
     },
-    /// `recording [on|off]`: the daemon's model request record.
     Recording {
         enabled: Option<bool>,
     },
-    /// `plugin ...`: one of PluginManager's methods and its params.
     Plugin {
         method: String,
         params: serde_json::Value,
     },
-    /// `modality ...`: one Modality command (Modality A.5).
     Modality(crate::modality::Command),
-    /// `realtime`: one realtime session, with the operation to open.
     Realtime {
         operation: Option<String>,
     },
-    /// `runtime list`: the plugin runtimes and their state.
     RuntimeList,
-    /// `runtime install NAME`: turn a plugin runtime on and acquire it.
     RuntimeInstall(String),
-    /// `runtime config NAME [--source download|system] [--auto on|off]`:
-    /// write the runtime's configuration and apply it.
     RuntimeConfig {
         name: String,
         source: Option<String>,
         auto: Option<bool>,
     },
     DaemonStop,
-    /// `web`: hold the daemon's local web entry open in the foreground.
     Web {
         port: Option<u16>,
         open_browser: bool,
-        /// `--off`: clear the daemon-owned switch and exit.
         off: bool,
     },
-    /// `web install`: this version's Web workspace into `<home>/web`.
     WebInstall,
-    /// `--fullscreen default` / `--scrollback default`: save the terminal
-    /// UI mode used when neither flag is given.
     DefaultTerminalMode {
         fullscreen: bool,
     },
@@ -541,16 +496,10 @@ pub enum Action {
     Version,
 }
 
-/// The workspace every request names: the launch directory, resolved once as
-/// a UTF-8 string. A `Path` cannot stand in for it, so no request can carry a
-/// path serde refuses or one a lossy conversion would alter; the client's own
-/// file system work asks for [`Workspace::path`] instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Workspace(String);
 
 impl Workspace {
-    /// The workspace `path` names. A path that is not valid UTF-8 names none:
-    /// the refusal shows it with the invalid bytes replaced.
     fn resolve(path: &Path) -> Result<Self> {
         match path.to_str() {
             Some(text) => Ok(Self(text.to_owned())),
@@ -564,29 +513,19 @@ impl Workspace {
         &self.0
     }
 
-    /// The same workspace, for the client's own file system work.
     pub fn path(&self) -> &Path {
         Path::new(&self.0)
     }
 }
 
-/// The flags a Modality command takes (Modality A.5).
 #[derive(Clone, Debug, Default)]
 pub struct ModalityFlags {
-    /// `--out DIR`: where results are written; the current directory when
-    /// absent.
     pub out: Option<PathBuf>,
-    /// `--no-wait`: stop after the submission and print the id.
     pub no_wait: bool,
-    /// `task list --state STATE`: one task state.
     pub state: Option<String>,
-    /// `task list --category CATEGORY`: one category.
     pub category: Option<String>,
-    /// `task list --limit N`: at most N tasks; the daemon's default otherwise.
     pub limit: Option<u64>,
-    /// `task list --after ID`: the page after this task.
     pub after: Option<String>,
-    /// `ocr --output-mode text|layout`: what `ocr.recognize` returns.
     pub output_mode: Option<String>,
 }
 
@@ -599,18 +538,12 @@ pub struct Options {
     pub resume: Option<String>,
     pub home: PathBuf,
     pub home_explicit: bool,
-    /// The flags of a Modality command (A.5).
     pub modality: ModalityFlags,
-    /// The launch directory: where the daemon starts and what the client's
-    /// own file system work resolves against. Requests carry [`Self::workspace`]
-    /// instead.
     cwd: PathBuf,
     remote_workspace: Option<String>,
     pub(crate) endpoint: Option<PathBuf>,
     pub(crate) named_target: Option<(String, usize)>,
     pub(crate) cwd_explicit: bool,
-    /// The workspace the command names in its requests, resolved once the
-    /// options are complete; `None` for a command that names none.
     workspace: Option<Workspace>,
     pub server: Option<PathBuf>,
     pub model_config: Option<PathBuf>,
@@ -619,33 +552,22 @@ pub struct Options {
     pub effort: Option<String>,
     pub startup: Option<serde_json::Value>,
     pub permission: Option<PermissionPreset>,
-    /// `--worktree`: start the new Session in a managed worktree of the
-    /// workspace's repository (#1451).
     pub worktree: bool,
-    /// `--worktree-base REF`: the commit the worktree starts from.
     pub worktree_base: Option<String>,
-    /// `--worktree-branch NAME`: the branch its creation makes.
     pub worktree_branch: Option<String>,
     pub directory: Option<String>,
     pub device: bool,
-    /// Use the scrollback client instead of the full terminal UI.
     pub no_tui: bool,
-    /// Terminal UI mode for this run; `None` uses the saved default.
     pub fullscreen: Option<bool>,
     pub refresh: bool,
     pub clear_preferences: Option<String>,
-    /// The model whose limits `models --set-limits` declares.
     pub set_limits: Option<String>,
-    /// Declare both limits for every model whose limits are undeclared.
     pub set_missing_limits: bool,
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub redirect_uri: String,
     pub no_browser: bool,
     pub client_secret: bool,
-    /// The source an `mcp` command that names one stored entry settles:
-    /// `user`, `project` or `plugin`, as `mcp list` prints it. Without it the
-    /// id is that entry only when one source lists it.
     pub mcp_source: Option<String>,
 }
 
@@ -723,10 +645,6 @@ impl Options {
                 }
                 "--json" => options.json = true,
                 "--source" => {
-                    // What the value names is decided once the command is
-                    // known: a migration's old home, or the source an `mcp`
-                    // command's entry is in. The flag may stand on either
-                    // side of the command's own words.
                     if source.replace(value(&mut args)?).is_some() {
                         return Err("Supply --source only once".into());
                     }
@@ -761,8 +679,15 @@ impl Options {
                 "--database" => {
                     let database = match &mut options.action {
                         Action::Timeline { database, .. } => database,
-                        Action::DaemonVacuum { database } => database,
-                        _ => return Err("--database requires export or daemon vacuum".into()),
+                        Action::DaemonVacuum { database } | Action::DaemonMigrate { database } => {
+                            database
+                        }
+                        _ => {
+                            return Err(
+                                "--database requires export, daemon vacuum or daemon migrate"
+                                    .into(),
+                            );
+                        }
                     };
                     if database.replace(PathBuf::from(value(&mut args)?)).is_some() {
                         return Err("Supply the database path only once".into());
@@ -850,8 +775,6 @@ impl Options {
                                 return Err("Supply --older-than only once".into());
                             }
                         }
-                        // The daemon parses the same grammar, so the text the
-                        // flag was given is what it receives.
                         Action::Worktree(crate::worktree_command::Command::Prune {
                             older_than,
                             ..
@@ -1157,8 +1080,6 @@ impl Options {
                         None => Command::List,
                         Some("set-default") => {
                             let operation = value(&mut args)?;
-                            // The model is the next word unless the default is
-                            // being cleared by the flag the loop reads.
                             let model = match args.peek().map(String::as_str) {
                                 Some(next) if !next.starts_with("--") => Some(value(&mut args)?),
                                 _ => None,
@@ -1299,8 +1220,6 @@ impl Options {
                             path: value(&mut args)?.into(),
                         },
                         "import" => {
-                            // `--discover` and `--from` stand in place of the
-                            // path, so only a value that is not a flag is one.
                             let path = match args.peek().map(|next| next.starts_with("--")) {
                                 Some(false) => Some(value(&mut args)?),
                                 _ => None,
@@ -1650,8 +1569,12 @@ impl Options {
                     options.action = match value(&mut args)?.as_str() {
                         "stop" => Action::DaemonStop,
                         "vacuum" => Action::DaemonVacuum { database: None },
+                        "migrate" => Action::DaemonMigrate { database: None },
                         _ => {
-                            return Err("Use daemon stop or daemon vacuum [--database PATH]".into());
+                            return Err(
+                                "Use daemon stop, daemon vacuum [--database PATH] or daemon migrate [--database PATH]"
+                                    .into(),
+                            );
                         }
                     };
                 }
@@ -1754,15 +1677,10 @@ impl Options {
                 _ => return Err(format!("Unknown argument: {arg}; use --help").into()),
             }
         }
-        // `--source` names a migration's old home, or the source an `mcp`
-        // command's entry is in; the flag may stand on either side of the
-        // command's own words, so it is settled now that both are known.
         if let Some(source) = source {
             if let Action::Migration(command) = &mut options.action {
                 command.source = Some(PathBuf::from(source));
             } else if matches!(options.action, Action::McpImport(_)) {
-                // An import writes one writable source; a plugin entry is
-                // owned by its plugin.
                 match source.as_str() {
                     "user" | "project" => options.mcp_source = Some(source),
                     other => {
@@ -1830,8 +1748,6 @@ impl Options {
         if options.provider.is_some() && options.model.is_none() {
             return Err("--provider requires --model or DIM_MODEL".into());
         }
-        // `--model` names the realtime session's model, and is a chat option
-        // for every other command.
         let model_is_chat_option =
             options.model.is_some() && !matches!(options.action, Action::Realtime { .. });
         if !matches!(options.action, Action::Chat | Action::Tui | Action::Exec)
@@ -2161,16 +2077,11 @@ impl Options {
         }
     }
 
-    /// The preferences a creation states: only `--effort`. Every other field
-    /// the model has saved is applied by the server, from its own record.
     pub(crate) fn creation_preferences(&self) -> Option<serde_json::Value> {
         let effort = self.effort.as_ref()?;
         Some(serde_json::json!({"reasoningEffort":effort}))
     }
 
-    /// The `worktree` member `--worktree` asks for: `base` and `branch` only
-    /// when their flags named them, and nothing at all without `--worktree`,
-    /// so a creation that asks for no worktree sends none (#1451).
     pub(crate) fn creation_worktree(&self) -> Option<serde_json::Value> {
         if !self.worktree {
             return None;
@@ -2198,17 +2109,10 @@ fn startup_env(name: &str) -> Result<Option<String>> {
 }
 
 impl Options {
-    /// The launch directory, for the client's own file system work.
     pub fn launch_dir(&self) -> &Path {
         &self.cwd
     }
 
-    /// Resolves the workspace every request this command sends names, once
-    /// the options are complete. A prompt from `-p` is here at parse; one
-    /// read from stdin arrives before this step, so a Chat that resumes a
-    /// Session and runs headless is still known to name none. A command that
-    /// names one is refused here, before the daemon is contacted, when the
-    /// path is not valid UTF-8.
     pub fn resolve_workspace(&mut self) -> Result<()> {
         self.workspace = self
             .names_workspace()
@@ -2243,29 +2147,18 @@ impl Options {
         self.workspace = Some(Workspace(path));
     }
 
-    /// The workspace every request this command sends names, resolved once
-    /// the options were complete. Only a command that names one reaches a
-    /// request.
     pub fn workspace(&self) -> &Workspace {
         self.workspace
             .as_ref()
             .expect("a command that names the workspace resolved it")
     }
 
-    /// The workspace a request names, for a command that names one.
     pub fn named_workspace(&self) -> Option<&str> {
         self.workspace.as_ref().map(Workspace::as_str)
     }
 
-    /// Whether this command names the workspace in a request it sends. Such a
-    /// command resolves it once its options are complete, so a path that is
-    /// not valid UTF-8 is refused before the daemon is contacted.
     fn names_workspace(&self) -> bool {
         match &self.action {
-            // A Chat that resumes a Session and runs headless names none: it
-            // attaches, reads history and submits, and the composer never
-            // runs. A new Chat or Session still does, and so does an
-            // interactive one.
             Action::Chat => self.resume.is_none() || self.prompt.is_none(),
             Action::Tui => true,
             Action::Exec => self.resume.is_none(),
@@ -2294,6 +2187,7 @@ impl Options {
             | Action::Worktree(_)
             | Action::Timeline { .. }
             | Action::DaemonVacuum { .. }
+            | Action::DaemonMigrate { .. }
             | Action::Login(_)
             | Action::Account(_)
             | Action::Logout(_)
@@ -2315,9 +2209,6 @@ impl Options {
     }
 }
 
-/// Whether `action` is an `mcp` command that names one stored entry, which is
-/// what `--source` settles: remove, edit, set, test, inspect, disconnect,
-/// login, logout, enable and disable.
 fn names_one_mcp_entry(action: &Action) -> bool {
     use crate::model::session::{Area, ManagementAction};
     match action {
@@ -2341,8 +2232,6 @@ fn names_one_mcp_entry(action: &Action) -> bool {
     }
 }
 
-/// A model limit as `--set-limits` and `--set-missing-limits` take it: a
-/// positive integer a listed model's capacity can hold as a JSON number.
 fn parse_limit(flag: &str, value: &str) -> Result<u64> {
     let limit: u64 = value
         .parse()
@@ -2355,7 +2244,6 @@ fn parse_limit(flag: &str, value: &str) -> Result<u64> {
     Ok(limit)
 }
 
-/// `--older-than` takes a count and a unit, such as `30d`, `12h` or `45m`.
 fn parse_age(value: &str) -> Result<std::time::Duration> {
     const USAGE: &str = "--older-than takes a number and a unit d, h or m, such as 30d";
     let mut chars = value.chars();
@@ -2372,14 +2260,12 @@ fn parse_age(value: &str) -> Result<std::time::Duration> {
     Ok(std::time::Duration::from_secs(seconds))
 }
 
-/// `--keep` takes the number of Sessions to keep.
 fn parse_count(flag: &str, value: &str) -> Result<usize> {
     value
         .parse()
         .map_err(|_| format!("{flag} must be a whole number").into())
 }
 
-/// The product home: `DIMCODE_HOME`, else a separate home for alpha, nightly or release.
 pub fn default_home() -> PathBuf {
     let directory = match crate::update::channel(env!("CARGO_PKG_VERSION")) {
         "alpha" => ".dimcode-alpha",
@@ -2421,8 +2307,6 @@ mod workspace_tests {
         }
     }
 
-    /// Every parse that reaches a request takes the same step the CLI takes:
-    /// a piped prompt, when the row has one, then `resolve_workspace`.
     #[test]
     fn parsed_commands_resolve_only_workspaces_their_requests_name() {
         let home = tempfile::tempdir().unwrap();
@@ -2431,8 +2315,6 @@ mod workspace_tests {
         let document = home.path().join("job.json");
         std::fs::write(&document, "{}").unwrap();
         let document = document.to_str().unwrap();
-        // Each row is its arguments, the prompt a pipe would carry, and
-        // whether its requests name the workspace.
         let cases = [
             (vec!["scheduled", "list"], None, false),
             (vec!["scheduled", "enable", "job-1"], None, false),
@@ -2487,8 +2369,6 @@ mod workspace_tests {
                 .map(str::to_owned);
             let mut options =
                 Options::parse(args).unwrap_or_else(|error| panic!("{arguments:?}: {error}"));
-            // What `prepare` does with a prompt on stdin before it resolves
-            // the workspace.
             if let Some(prompt) = piped {
                 assert!(options.prompt.is_none(), "{arguments:?}");
                 options.prompt = Some(prompt.to_owned());
@@ -2505,9 +2385,6 @@ mod workspace_tests {
         }
     }
 
-    /// `realtime [--operation voice] [--model PROVIDER/MODEL]`: the operation
-    /// is optional (the dispatcher opens `voice`), the model is the CLI's
-    /// usual reference, and `--operation` belongs to no other command.
     #[test]
     fn realtime_takes_one_operation_and_one_model() {
         let parse = |arguments: &[&str]| {
@@ -2574,9 +2451,6 @@ mod workspace_tests {
 mod source_tests {
     use super::*;
 
-    /// Every `mcp` command that names one stored entry takes `--source`; a
-    /// command that names none refuses it, and so does a value `mcp list`
-    /// never prints. A migration's `--source` still names its old home.
     #[test]
     fn every_mcp_command_that_names_one_entry_takes_a_source() {
         let home = tempfile::tempdir().unwrap();
@@ -2603,7 +2477,6 @@ mod source_tests {
             vec!["mcp", "logout", "docs", "--source", "project"],
             vec!["mcp", "enable", "docs", "--source", "project"],
             vec!["mcp", "disable", "docs", "--source", "project"],
-            // The flag may stand before the command's own words.
             vec!["--source", "user", "mcp", "remove", "docs"],
         ] {
             let options =
@@ -2613,15 +2486,12 @@ mod source_tests {
                 "{arguments:?}"
             );
         }
-        // The flag names one stored entry: a command that names none has
-        // nothing for it to settle.
         for arguments in [
             vec!["mcp", "list", "--source", "user"],
             vec!["mcp", "add", patch, "--source", "user"],
         ] {
             assert!(parse(&arguments).is_err(), "{arguments:?}");
         }
-        // An import takes the one writable source it writes.
         for arguments in [
             vec!["mcp", "import", patch, "--source", "user"],
             vec!["mcp", "import", patch, "--source", "project", "--yes"],
@@ -2634,9 +2504,7 @@ mod source_tests {
             );
         }
         assert!(parse(&["mcp", "import", patch, "--source", "plugin"]).is_err());
-        // Its values are the sources `mcp list` prints.
         assert!(parse(&["mcp", "remove", "docs", "--source", "workspace"]).is_err());
-        // A migration's `--source` still names the old home.
         let options = parse(&["migration", "run", "--source", directory]).unwrap();
         match options.action {
             Action::Migration(command) => {
@@ -2646,9 +2514,6 @@ mod source_tests {
         }
     }
 
-    /// `mcp import` takes its selection flags only with `--yes`: they decide
-    /// what an apply writes, and a preview writes nothing. `--rename` is one
-    /// `OLD=NEW` pair per flag.
     #[test]
     fn mcp_import_takes_its_selection_flags_with_yes() {
         let home = tempfile::tempdir().unwrap();
@@ -2707,8 +2572,6 @@ mod source_tests {
         }
     }
 
-    /// `mcp import` reads one document: a path, a known store id or the list
-    /// of stores. A discovery prints no value, so it takes no selection.
     #[test]
     fn mcp_import_takes_exactly_one_source() {
         let home = tempfile::tempdir().unwrap();
@@ -2759,8 +2622,6 @@ mod source_tests {
 mod prompt_tests {
     use super::*;
 
-    /// `tui` takes the first prompt `-p` names, with images only for it;
-    /// `exec` and the bare chat keep their one-shot prompt.
     #[test]
     fn a_tui_invocation_takes_a_first_prompt_and_images_only_with_it() {
         let home = tempfile::tempdir().unwrap();
@@ -2814,9 +2675,6 @@ mod worktree_tests {
         }
     }
 
-    /// `worktree list`, `remove TASK_ID [--force]` and
-    /// `prune (--older-than DURATION | --keep N) [--yes] [--force]` reach
-    /// their commands, and no other command takes their flags.
     #[test]
     fn the_worktree_commands_parse_to_their_own_fields() {
         assert!(matches!(
@@ -2834,8 +2692,6 @@ mod worktree_tests {
             crate::worktree_command::Command::Remove { force, .. } => assert!(force),
             other => panic!("expected a removal, not {other:?}"),
         }
-        // The prune selector keeps the flag's own text, which the daemon
-        // parses with the same grammar.
         match command(&[
             "worktree",
             "prune",
@@ -2873,8 +2729,6 @@ mod worktree_tests {
                 .to_string(),
             "--older-than takes a number and a unit d, h or m, such as 30d"
         );
-        // A word the namespace does not have, and the namespace alone, are
-        // the same usage error.
         for arguments in [vec!["worktree"], vec!["worktree", "show"]] {
             assert_eq!(
                 parse(&arguments).err().unwrap().to_string(),
@@ -2882,7 +2736,6 @@ mod worktree_tests {
                 "{arguments:?}"
             );
         }
-        // `--force` and `--yes` belong to worktree commands alone.
         assert_eq!(
             parse(&["session", "cleanup", "--keep", "1", "--force"])
                 .err()
@@ -2899,8 +2752,6 @@ mod worktree_tests {
         );
     }
 
-    /// `worktree prune` takes exactly one selector, as `session cleanup`
-    /// does: neither is a list, and both are refused.
     #[test]
     fn prune_takes_exactly_one_selector() {
         for arguments in [
@@ -2931,8 +2782,6 @@ mod worktree_tests {
         assert!(parse(&["worktree", "prune", "--keep", "0"]).is_ok());
     }
 
-    /// `--json` prints a worktree command's reply, and stays a chat or
-    /// command flag everywhere else.
     #[test]
     fn json_belongs_to_the_worktree_commands() {
         assert!(parse(&["worktree", "list", "--json"]).unwrap().json);
@@ -2950,14 +2799,11 @@ mod worktree_tests {
         );
     }
 
-    /// `--worktree`, `--worktree-base REF` and `--worktree-branch NAME` ask
-    /// for a managed worktree at creation, and no other command takes them.
     #[test]
     fn creation_flags_ask_for_a_managed_worktree() {
         let options = parse(&["tui", "--worktree"]).unwrap();
         assert!(options.worktree);
         assert_eq!(options.creation_worktree(), Some(serde_json::json!({})));
-        // The bare chat entry is where the tui options live too.
         let options = parse(&["--worktree"]).unwrap();
         assert_eq!(options.creation_worktree(), Some(serde_json::json!({})));
         let options = parse(&[
@@ -2975,7 +2821,6 @@ mod worktree_tests {
             options.creation_worktree(),
             Some(serde_json::json!({"base": "main", "branch": "dim/fix"}))
         );
-        // A creation that asks for no worktree sends none.
         assert_eq!(
             parse(&["exec", "-p", "hello"]).unwrap().creation_worktree(),
             None

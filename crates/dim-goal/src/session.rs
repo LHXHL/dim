@@ -1,9 +1,3 @@
-//! Goal's Session part (design §1, A.1, A.2): the `goal_update` tool, the
-//! `session.goal.*` methods and the guide entry. It writes changes by branch
-//! id through the branch part's Owner, which composes their records, and never
-//! reads Goal's state to admit a change. `get` queries the committed Goal fields
-//! independently of the transcript window.
-
 use crate::branch::{Change, GoalLineFailure, TextError};
 use crate::text;
 use dim_agent_capabilities::{
@@ -70,7 +64,8 @@ impl DynPlugin for GoalSession {
                     text: text::ENTRY.into(),
                 },
             )?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: ToolDefinition {
@@ -89,7 +84,8 @@ impl DynPlugin for GoalSession {
                 },
             )?;
             let owner = Arc::new(Owner { tree, identity });
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 "session.goal",
                 ["set", "edit", "pause", "resume", "clear", "get"]
@@ -129,8 +125,6 @@ struct Owner {
 }
 
 impl Owner {
-    /// The line a call names: its own `branchId`, else the line the Session's
-    /// conversation is on (design §9, §15).
     fn branch_of(&self, params: &Value) -> Result<String, RpcError> {
         match named_branch(params)? {
             Some(branch) => Ok(branch),
@@ -138,13 +132,8 @@ impl Owner {
         }
     }
 
-    /// A change method asks the branch part for the batch (record, trigger)
-    /// and replies with the trigger's sequence; it keeps its own parameter
-    /// answers and never reads the fold. The branch owner holds every caller
-    /// to the same text contract (#2607).
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let branch = self.branch_of(&params)?;
-        // A change goes to a line that still takes one.
         if self
             .tree
             .line(branch.clone())
@@ -195,8 +184,6 @@ impl Owner {
             "clear" => Change::Clear,
             _ => return Err(RpcError::invalid(format!("unknown method {method}"))),
         };
-        // The branch is checked through the tree first, so a missing or ended
-        // branch answers as it does to every other write.
         self.tree.line(branch.clone()).map_err(RpcError::from)?;
         let written = serde_json::to_value(&change).expect("a change is data");
         let read = goal_line(&self.identity, &branch, "change", vec![written])
@@ -208,9 +195,6 @@ impl Owner {
     }
 }
 
-/// What `session.goal.get` answers for `id`: the face of a line that is open,
-/// and the committed Goal of one that ended or is gone. A line the call read
-/// as open, whose end commits before its routed lookup, answers the same.
 async fn read_goal(
     tree: &Arc<TimelineTree>,
     identity: &Arc<SessionScope>,
@@ -218,8 +202,6 @@ async fn read_goal(
     cancel: &CancellationToken,
 ) -> Result<dim_agent_types::GoalRead, AgentError> {
     match tree.line(id.clone()) {
-        // A line that ended keeps no live owner: its committed Goal is read
-        // from history.
         Ok(entry) if entry.state != dim_agent_runtime::BranchDirectoryState::Open => {
             crate::read::current(tree, &id, cancel).await
         }
@@ -235,10 +217,6 @@ async fn read_goal(
     }
 }
 
-/// One operation of `goalLine`, the branch part's data face (ADR 027): the
-/// routed call reaches the face the branch's instance serves, and the reply
-/// reads back as the operation's data. A face the line does not serve answers
-/// as the reloading generation it replaces.
 async fn goal_line(
     scope: &SessionScope,
     branch: &str,
@@ -262,9 +240,6 @@ async fn goal_line(
         })
 }
 
-/// The branch a change names: what the call's `branchId` holds, or none when
-/// the member is absent, in which case the caller names the line the Session's
-/// conversation is on. A present `null` is not an omitted member.
 fn named_branch(params: &Value) -> Result<Option<String>, RpcError> {
     match params.get("branchId") {
         None => Ok(None),
@@ -273,9 +248,6 @@ fn named_branch(params: &Value) -> Result<Option<String>, RpcError> {
     }
 }
 
-/// The `goal_update` tool (A.1): validate the parameters, ask the branch part
-/// for the (record, trigger) batch on the calling branch, and confirm the
-/// write.
 struct GoalUpdate {
     identity: Arc<SessionScope>,
 }

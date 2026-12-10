@@ -5,7 +5,7 @@ varies between them comes from the environment, so a run reproduced by hand is t
 same run the schedule performed. See benchmarks/README.md.
 
 The job config emitted here encodes three requirements from
-docs/eval/trigger-policy.md that are easy to lose:
+docs/requirements/eval-and-privacy.md §3 that are easy to lose:
 
 * Infra failures are retried and counted apart from task failures. Harbor raises a
   typed exception per provider error class; those types are listed in ``retry`` so a

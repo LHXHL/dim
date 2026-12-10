@@ -1,12 +1,3 @@
-//! `dimcode image|video|speech|music|audio|asset|motion`: one Modality
-//! submission per command line (Modality A.1, A.5).
-//!
-//! The CLI types only the inputs A.1 declares — the prompt or text, the input
-//! files, `image edit --mask` and `image enhance MODE`. Everything else an
-//! operation takes is an adapter parameter, sent through a repeatable
-//! `--param KEY=VALUE`, and the adapter's schema decides whether it is valid:
-//! a typed flag per parameter would restate every adapter's schema.
-
 use super::{Modality, task};
 use crate::Result;
 use crate::args::{ModalityFlags, Options};
@@ -14,14 +5,10 @@ use crate::client::Client;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
-/// The input A.1 declares before the files.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Positional {
-    /// `params.prompt`.
     Prompt,
-    /// `params.text`, for `speech.synthesize`.
     Text,
-    /// `params.mode`, for `image.enhance`.
     Mode,
 }
 
@@ -35,17 +22,14 @@ impl Positional {
     }
 }
 
-/// One operation as the CLI submits it (A.1).
 #[derive(Debug)]
 struct Shape {
     category: &'static str,
     operation: &'static str,
     positional: Option<Positional>,
-    /// How many input files the operation needs at least.
     files: usize,
 }
 
-/// A.1's categories and operations, in the order the help lists them.
 const SHAPES: &[Shape] = &[
     Shape {
         category: "image",
@@ -121,21 +105,16 @@ const SHAPES: &[Shape] = &[
     },
 ];
 
-/// One parsed submission.
 #[derive(Clone, Debug)]
 pub(crate) struct Submit {
     shape: &'static Shape,
-    /// The prompt, text or enhance mode the command line named.
     positional: Option<String>,
     files: Vec<PathBuf>,
     mask: Option<PathBuf>,
     model: Option<String>,
-    /// The `--param` values, already typed from their text (D4).
     params: Vec<(String, Value)>,
 }
 
-/// Parses `CATEGORY ARGS...` into a submission. `--json`, `--out` and
-/// `--no-wait` are the CLI's own flags and are recorded where they belong.
 pub(crate) fn parse(
     category: &str,
     args: &mut dyn Iterator<Item = String>,
@@ -187,8 +166,6 @@ pub(crate) fn parse(
     if submit.mask.is_some() && !(category == "image" && operation == "edit") {
         return Err("--mask applies to image edit".into());
     }
-    // A typed input is not repeatable through `--param`: the key would be
-    // written twice, and the daemon would have to guess which wins (D4).
     let typed = shape.positional.map(Positional::key).into_iter().chain(
         (submit.mask.is_some() || (category == "image" && operation == "edit")).then_some("mask"),
     );
@@ -200,7 +177,6 @@ pub(crate) fn parse(
     Ok(submit)
 }
 
-/// The usage line of a category's commands.
 fn usage(category: &str) -> String {
     let operations: Vec<String> = SHAPES
         .iter()
@@ -215,8 +191,6 @@ fn usage(category: &str) -> String {
     format!("Use {category} {}", operations.join(" | "))
 }
 
-/// One `--param KEY=VALUE`: the value is JSON when it parses as JSON, a
-/// string otherwise; a string that would parse as JSON is written quoted.
 fn param(text: &str) -> Result<(String, Value)> {
     let Some((key, value)) = text.split_once('=') else {
         return Err(format!("--param takes KEY=VALUE, not {text}").into());
@@ -229,7 +203,6 @@ fn param(text: &str) -> Result<(String, Value)> {
 }
 
 impl Submit {
-    /// The `modality.task.submit` params with local input paths.
     pub(crate) fn request(&self) -> Result<Value> {
         let mut params = Map::new();
         if let Some(positional) = &self.positional {
@@ -248,7 +221,6 @@ impl Submit {
             files.push((file_name(path)?, path));
         }
         if let Some(mask) = &self.mask {
-            // The mask is an input file, and its parameter names it (A.1).
             let name = file_name(mask)?;
             params.insert("mask".to_owned(), Value::String(name.clone()));
             files.push((name, mask));
@@ -276,8 +248,6 @@ impl Submit {
     }
 }
 
-/// Submits the operation, then waits and writes its results unless
-/// `--no-wait` (A.5).
 pub(crate) async fn run(
     client: &mut Client,
     submit: &Submit,
@@ -289,8 +259,6 @@ pub(crate) async fn run(
     task::submit(&mut modality, request, &options.modality, output).await
 }
 
-/// The name the submission gives `path`: its last component, which is what
-/// an adapter sees among the job's files.
 pub(crate) fn file_name(path: &Path) -> Result<String> {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -308,9 +276,6 @@ pub(crate) fn input(name: String, path: &Path) -> Result<Value> {
     Ok(json!({ "name": name, "media_type": media_type, "node_path": path }))
 }
 
-/// The media type of `path`, from its extension. The operation's accepted
-/// prefixes stay the daemon's rule: an input it does not take is its
-/// `invalid_input`, not a second table here.
 fn media_type(path: &Path) -> Result<String> {
     let extension = path
         .extension()
@@ -354,8 +319,6 @@ mod tests {
         )
     }
 
-    /// A `--param` value is JSON when it parses as JSON, and a string
-    /// otherwise, including a string that would parse as JSON when quoted.
     #[test]
     fn parameters_take_the_type_their_text_has() {
         let submit = parsed(&[
@@ -382,7 +345,6 @@ mod tests {
         );
     }
 
-    /// A typed input cannot be restated as a parameter.
     #[test]
     fn a_typed_input_cannot_be_restated_as_a_parameter() {
         assert!(parsed(&["generate", "a cat", "--param", "prompt=x"]).is_err());

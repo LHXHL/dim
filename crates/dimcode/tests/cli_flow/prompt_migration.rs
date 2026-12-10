@@ -1,5 +1,3 @@
-//! The legacy prompt-reference migration through the command the guard's own
-//! error names (`docs/design/prompt-state-read.md` "显式旧引用迁移入口").
 use super::*;
 use dim_agent_capabilities::{defaults, prompt::Prompt, prompt_state::PromptSnapshot};
 use dim_agent_runtime::{
@@ -27,13 +25,6 @@ fn open(
     (storage, store)
 }
 
-/// A Session whose `main` adopted one source twice and then lost every saved
-/// reference: the history the guard demands an explicit migration for.
-///
-/// The two adoptions are what makes the first `prompt/changed` differ from the
-/// last, which is the condition `Projection::load` refuses without a saved
-/// reference; dropping the recovery rows leaves the store a branch written
-/// before `prompt-state/v2` has.
 async fn legacy_session(database: &Path) -> String {
     let (storage, store) = open(database);
     let agent = dim_agent_runtime::testing::MinimalHost::start(&builder(&store))
@@ -44,7 +35,10 @@ async fn legacy_session(database: &Path) -> String {
         .await
         .unwrap();
     let id = session.id().to_owned();
-    let prompt = session.service::<Prompt>("main").unwrap();
+    let prompt = session
+        .line("main")
+        .and_then(|owner| owner.service::<Prompt>())
+        .unwrap();
     let scope = PromptScope::Branch {
         timeline: "main".into(),
     };
@@ -62,13 +56,17 @@ async fn legacy_session(database: &Path) -> String {
             order: 0,
         };
         assert_eq!(
-            dim_agent_capabilities::prompt::configure_loaded(
-                prompt.clone(),
-                None,
-                vec![(target.clone(), Some(entry))]
-            )
-            .await
-            .unwrap(),
+            prompt
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target: target.clone(),
+                        entry: Some(entry),
+                        version: None,
+                    }],
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
             ConfigureOutcome::Adopted
         );
     }
@@ -95,8 +93,6 @@ async fn legacy_session(database: &Path) -> String {
     id
 }
 
-/// Restores `id` into a fresh Agent and returns its prompt state, or the
-/// error the guard raised.
 async fn resume(database: &Path, id: &str) -> dim_agent_runtime::Result<PromptSnapshot> {
     let (storage, store) = open(database);
     let agent = dim_agent_runtime::testing::MinimalHost::start(&builder(&store))
@@ -109,7 +105,10 @@ async fn resume(database: &Path, id: &str) -> dim_agent_runtime::Result<PromptSn
     .await
     .expect("the branch settles");
     let snapshot = match restored {
-        Ok(session) => session.get::<PromptSnapshot>("main").unwrap(),
+        Ok(session) => session
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
+            .unwrap(),
         Err(error) => {
             let _ = agent.close().await;
             store.close().await.unwrap();
@@ -123,9 +122,6 @@ async fn resume(database: &Path, id: &str) -> dim_agent_runtime::Result<PromptSn
     Ok(snapshot.unwrap())
 }
 
-/// `dimcode --migrate-prompt-references ...` is the command the guard's error
-/// prints, so it is the one this flow drives: the shipped executable, not the
-/// App Server binary beside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dimcode_migrates_the_branch_its_error_told_the_user_to_migrate() {
     let home = Home::new();

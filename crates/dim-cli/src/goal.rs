@@ -1,5 +1,3 @@
-//! Goal command forms and presentation of the owner's current-state read.
-
 use crate::client::Client;
 
 pub use dim_agent_types::{GoalView as Goal, GoalViewStatus as Status};
@@ -14,14 +12,9 @@ fn status_words(status: &Status) -> String {
     }
 }
 
-/// The words after `/goal`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    /// The goal in force, or that the branch has none.
     Show,
-    /// An objective typed without a method: `edit` while the goal in force
-    /// is active or paused, so only the objective changes, and `set`
-    /// otherwise, which starts a new goal.
     Objective(String),
     Set(String),
     Edit(String),
@@ -30,7 +23,6 @@ pub enum Request {
     Clear,
 }
 
-/// The method a request writes through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Call {
     Set,
@@ -51,7 +43,6 @@ impl Call {
         }
     }
 
-    /// The word the command's output names the call with.
     pub fn words(self) -> &'static str {
         match self {
             Self::Set => "set",
@@ -63,11 +54,6 @@ impl Call {
     }
 }
 
-/// What `/goal` does with the words after it; `None` is a usage error.
-///
-/// `pause`, `resume` and `clear` name their method; `set` and `edit` name it
-/// and take the objective after it, so an objective that is one of those
-/// words is written as `/goal set pause`.
 pub fn request(words: &str) -> Option<Request> {
     let words = words.trim();
     if words.is_empty() {
@@ -87,7 +73,6 @@ pub fn request(words: &str) -> Option<Request> {
     })
 }
 
-/// The objective a writing request carries.
 pub fn objective(request: &Request) -> Option<&str> {
     match request {
         Request::Objective(text) | Request::Set(text) | Request::Edit(text) => Some(text),
@@ -95,11 +80,6 @@ pub fn objective(request: &Request) -> Option<&str> {
     }
 }
 
-/// The call a request makes, given the goal in force on the branch.
-///
-/// A typed objective edits only a goal that is still being worked toward
-/// (active or paused); with no goal, no status, or a finished one, it sets a
-/// new goal, which is what starts the branch working again (Goal §2).
 pub fn call(request: &Request, goal: Option<&Goal>) -> Option<Call> {
     Some(match request {
         Request::Show => return None,
@@ -117,10 +97,6 @@ pub fn call(request: &Request, goal: Option<&Goal>) -> Option<Call> {
     })
 }
 
-/// Whether this daemon installs Goal: the Session's method table
-/// (`session.methods`) lists `session.goal.set`, which Goal registers when
-/// its Session part is loaded. A daemon that does not advertise the table is
-/// trusted until the call itself answers `unknown_method`.
 pub async fn available(client: &mut Client, session_id: &str) -> bool {
     if !client.offers("session.methods") {
         return true;
@@ -140,15 +116,11 @@ pub async fn available(client: &mut Client, session_id: &str) -> bool {
     }
 }
 
-/// What `/goal` says when this daemon installs no Goal.
 pub const NOT_AVAILABLE: &str = "Goal is not available on this daemon.";
 
-/// The usage shown by bare `/goal` and invalid forms.
 pub const USAGE: &str =
     "Usage: /goal [OBJECTIVE | set OBJECTIVE | edit OBJECTIVE | pause | resume | clear]";
 
-/// Reports the call and resulting goal state for `branch`; the read form
-/// prefixes usage before the current state.
 pub fn report(branch: &str, call: Option<Call>, goal: Option<&Goal>) -> Vec<String> {
     let mut lines = if call.is_none() {
         vec![USAGE.to_owned()]

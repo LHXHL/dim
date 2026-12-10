@@ -1,4 +1,3 @@
-//! Credential-safe projections at PluginManager's client RPC boundary.
 use super::PluginError;
 use dim_agent_capabilities::methods::RpcError;
 use serde_json::{Map, Value};
@@ -7,9 +6,6 @@ pub(super) fn error(error: PluginError) -> RpcError {
     RpcError::service(error.code, description(error.code))
 }
 
-/// A.2: the static client description of a plugin error code. Every error
-/// text a client reads comes from here, so a path or a credential its raw
-/// message names stays inside.
 pub(super) fn description(code: &str) -> &'static str {
     match code {
         "invalid_params" => "Invalid plugin request; check the required fields",
@@ -73,8 +69,6 @@ fn outcome(fields: &mut Map<String, Value>) {
     if let Some(error) = fields.get_mut("error") {
         *error = Value::String("Plugin content or runtime failed".into());
     }
-    // A.2: a re-acquisition failure's client text is the static description
-    // of its code; the code member itself stays inside.
     if let Some(Value::Object(update)) = fields.get_mut("update")
         && let Some(Value::String(code)) = update.remove("reason")
     {
@@ -85,9 +79,6 @@ fn outcome(fields: &mut Map<String, Value>) {
             let Some(entry) = refusal.as_object_mut() else {
                 continue;
             };
-            // A refusal's owner-writable text is the static reason it
-            // carries (A.2); every other cause, and the position a
-            // document-shape refusal may hold, stays inside.
             let reason = entry.remove("reason");
             entry.insert(
                 "error".into(),
@@ -103,9 +94,6 @@ fn git_source(source: &mut Map<String, Value>) {
     }
 }
 
-/// Drops the internal `reason` member of every refusal (A.2): the `plugin`
-/// tool shows a refusal's raw error text, the same member a client never
-/// sees.
 pub(super) fn without_reasons(value: &mut Value) {
     match value {
         Value::Array(items) => items.iter_mut().for_each(without_reasons),

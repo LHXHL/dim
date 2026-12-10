@@ -1,4 +1,3 @@
-//! Server-owned stdio only; client-local processes require a separate bridge.
 use super::{DIAGNOSTIC_BYTES, McpServerError, Result};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use bytes::BytesMut;
@@ -21,9 +20,6 @@ use tokio_util::{
     sync::CancellationToken,
 };
 
-/// The last lines a server wrote to stderr, bounded so a chatty server cannot
-/// grow it without limit. It is shown in server status only, never in a model
-/// request.
 #[derive(Default)]
 struct StderrTail {
     lines: VecDeque<String>,
@@ -60,7 +56,6 @@ impl StderrTail {
     }
 }
 
-/// Reads the tail the owner kept, bounded to the same diagnostic budget.
 async fn read_stderr(bytes: &[u8], tail: &Mutex<StderrTail>) {
     let start = bytes.len().saturating_sub(DIAGNOSTIC_BYTES * 4);
     let mut tail = tail.lock().await;
@@ -105,9 +100,6 @@ impl Config {
         })
     }
 
-    /// Starts the entry on the host platform: stdout is a consumed byte
-    /// stream, stdin is its pipe, and stderr is a bounded tail this transport
-    /// reads for diagnostics.
     pub async fn spawn(
         &self,
         failure: Arc<StdMutex<Option<String>>>,
@@ -205,12 +197,10 @@ impl StdioTransport {
     fn wait_request(&self) -> WaitRequest {
         WaitRequest {
             task_id: self.task_id.clone(),
-            // stdout closes just before the process is reaped.
             timeout_ms: Some(500),
         }
     }
 
-    /// Records why the server's output closed and answers no more messages.
     async fn closed(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
         let status = match self
             .platform

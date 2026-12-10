@@ -1,8 +1,3 @@
-//! The `/tasks` panel: what runs apart from the turn, a background command,
-//! a member agent or a Workflow run, from the session's snapshot. Command
-//! details show the existing tail preview; members have a separate read-only
-//! conversation; Workflow details show the owner's stored stages and logs.
-
 use crate::model::view::{
     MemberConversationState, MemberTarget, RowKind, TaskKind, TaskOutcome, TaskOutputState,
     TaskTarget, TaskView, ViewSnapshot, WorkflowAction, WorkflowInventory, WorkflowView,
@@ -32,13 +27,11 @@ pub struct TasksPanel {
     history_incomplete: bool,
     workflow_incomplete: bool,
     workflow_control: bool,
-    /// The opened Workflow detail left the inventory.
     gone: bool,
     updated_second: u64,
     list: ListPanel,
     tasks: Vec<TaskView>,
     detail: Option<Box<Detail>>,
-    /// Opened directly: leaving the detail returns to the composer.
     from_card: bool,
 }
 
@@ -57,7 +50,6 @@ enum DetailBody {
     Member {
         snapshot: Box<ViewSnapshot>,
         state: MemberConversationState,
-        /// The member's adopted model as observed now, not the task's.
         model: Option<String>,
     },
     Result,
@@ -277,7 +269,6 @@ impl TasksPanel {
         }
     }
 
-    /// Whether `action` may be requested for this run now.
     fn workflow_controllable(
         &self,
         view: &WorkflowView,
@@ -298,7 +289,6 @@ impl TasksPanel {
         }
     }
 
-    /// The control a run's key requests now, if any.
     fn workflow_key(&self, task: &TaskView, key: KeyEvent) -> Option<Effect> {
         let TaskKind::Workflow(view) = &task.kind else {
             return None;
@@ -324,7 +314,6 @@ impl TasksPanel {
         })
     }
 
-    /// A paste edits the visible list filter.
     pub fn paste(&mut self, text: &str) {
         if self.detail.is_none() {
             self.list.paste(text);
@@ -409,7 +398,6 @@ impl TasksPanel {
         }
     }
 
-    /// Opens a transcript card or background row directly, without the list.
     pub fn open_card(&mut self, task: TaskView) -> Effect {
         self.from_card = true;
         self.open(task)
@@ -791,7 +779,37 @@ impl TasksPanel {
         self.detail.is_none()
     }
 
-    /// Whether the panel shows a member's conversation.
+    pub fn mouse_item(&self, row: usize) -> Option<(std::ops::Range<usize>, String)> {
+        self.shows_list()
+            .then(|| self.list.mouse_item(row))
+            .flatten()
+            .and_then(|(cells, id)| {
+                self.tasks
+                    .iter()
+                    .find(|task| task.id == id)
+                    .filter(|task| {
+                        task.finished.is_some()
+                            || !matches!(
+                                task.kind,
+                                TaskKind::Member(MemberTarget::Starting | MemberTarget::Provider)
+                            )
+                    })
+                    .map(|task| {
+                        (
+                            cells,
+                            format!(
+                                "{}/{}/{}/{}",
+                                self.session_id, self.projection_id, task.branch_id, id
+                            ),
+                        )
+                    })
+            })
+    }
+
+    pub fn select_mouse_item(&mut self, row: usize) -> bool {
+        self.shows_list() && self.list.select_mouse_item(row)
+    }
+
     pub fn shows_member(&self) -> bool {
         matches!(
             self.detail.as_deref(),
@@ -809,7 +827,6 @@ impl TasksPanel {
         }
     }
 
-    /// The boundary above the transcript and the read-only composer bar.
     pub fn member_chrome(&self, width: usize, p: &Palette) -> (String, Vec<String>) {
         let Some(Detail {
             task,
@@ -902,8 +919,6 @@ fn report_state(state: ReportState) -> &'static str {
     }
 }
 
-/// The run's activities, each call's stored output, the final result and the
-/// report settlement.
 fn workflow_lines(view: &WorkflowView, width: usize, p: &Palette) -> Vec<String> {
     let text = |text: &str| {
         wrap_cells(&safe(text), width)

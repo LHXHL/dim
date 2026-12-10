@@ -1,30 +1,3 @@
-//! Cold `session.attach` cost by stored size, over a disposable native store.
-//!
-//! ```text
-//! cargo run --release --locked -p dim-app-server --example attach_cost -- \
-//!     [plain|product] [1001,5001,6865] [7]
-//! ```
-//!
-//! The first phase serves a daemon on a fresh database in a temporary home and
-//! grows one Session per size on `main` through real mock-model turns: a plain
-//! turn submits text (one model call, 10 events); a product turn alternates text
-//! and `tool:echo` with 1,000 bytes, under the product context window and
-//! summary strategy, so the window compacts. The Sessions are left stored. The
-//! later phases are daemon restarts: each serves a new daemon on the same
-//! database, attaches every Session once (cold: the Session is not loaded in
-//! that process, and its store has not validated it), then attaches it again in
-//! the same process (warm: the Session stays loaded and leased). `attachMs` is
-//! `session.attach` from sending the request to reading its reply.
-//!
-//! The process is not new per restart, so the OS page cache and the allocator
-//! are warm; a real daemon start adds its own startup, which is outside the
-//! timed call.
-//!
-//! The home is a fresh directory under `ATTACH_COST_ROOT` (default
-//! `/tmp/dim-attach-<uuid>`, a short path for the Unix socket), removed at the
-//! end. Every cold attach appends one `branch/resume`, so later repetitions
-//! time a store one event larger per prior repetition; `events` is the head
-//! before the first cold attach.
 use dim_agent_capabilities::{adapters::MockTools, defaults};
 use dim_agent_runtime::*;
 use dim_app_server::{RunningServer, ServerConfig, serve};

@@ -1,6 +1,6 @@
-//! Product events and display items; positions are branch sequences.
+use dim_agent_capabilities::model_provider::ModelProgress;
 use dim_agent_capabilities::session_broadcast::SessionNotice;
-use dim_agent_runtime::{BranchDirectoryEntry, BranchDirectoryState, ModelProgress, TimelineInfo};
+use dim_agent_runtime::{BranchDirectoryEntry, BranchDirectoryState, TimelineInfo};
 use dim_agent_types::{AgentEvent, ApprovalDecision, BranchSource, EventKind, ModelFailureKind};
 use serde::Serialize;
 use std::sync::Arc;
@@ -21,8 +21,6 @@ pub struct BranchInfo {
     pub branch_point: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub create_event: Option<u64>,
-    /// The line's short name; absent for the root. The reply is v3 and later,
-    /// and `session.branch_create` clears it for a frozen v2 connection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
@@ -38,7 +36,6 @@ impl From<TimelineInfo> for BranchInfo {
     }
 }
 
-/// One branch directory record; `session.branch.get` also reads its display fields.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchDirectoryView {
@@ -51,7 +48,6 @@ pub struct BranchDirectoryView {
     pub cut_messages: Option<u64>,
     pub end: Option<dim_agent_types::BranchEndData>,
     pub head: u64,
-    /// The line's `branch/end` sequence; absent while open.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_event: Option<u64>,
 }
@@ -75,9 +71,6 @@ impl From<BranchDirectoryEntry> for BranchDirectoryView {
     }
 }
 
-/// `session.branches`: every line of the Session, and the one its conversation
-/// is on. `defaultBranchId` is top level rather than a flag on a row, because a
-/// row cannot express zero or two defaults (design §14).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchesResult {
@@ -85,7 +78,6 @@ pub struct BranchesResult {
     pub default_branch_id: String,
 }
 
-/// `session.branch_set_default`: the line the Session's conversation is on now.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetDefaultResult {
@@ -95,14 +87,10 @@ pub struct SetDefaultResult {
 #[derive(Debug)]
 pub struct ProductEvent {
     event: Arc<AgentEvent>,
-    /// The line's title a v3 or later envelope carries; `None` for every other
-    /// event and for a v2 connection, whose encoding is frozen.
     title: Option<String>,
     version: u32,
     identities: Option<Arc<ToolIdentities>>,
     mcp_identity: bool,
-    /// The connection declared `session.submit.webSearch`: `input/message`
-    /// then carries `web_search`.
     web_search: bool,
 }
 const PRODUCT_EVENT_KINDS: &[&str] = &[
@@ -152,14 +140,10 @@ const V3_EVENT_KINDS: &[&str] = &[
 ];
 
 impl ProductEvent {
-    /// `version` is the connection's protocol version (2, 3 or 4).
     pub fn new(event: Arc<AgentEvent>, version: u32) -> Option<Self> {
         Self::with_identities(event, version, None, false, false)
     }
 
-    /// The receipt of one written input, for the connection that wrote it.
-    /// `input/message` is always part of the product set, so no version check
-    /// can drop it.
     pub fn input_message(event: Arc<AgentEvent>, version: u32, web_search: bool) -> Self {
         Self {
             event,
@@ -171,9 +155,6 @@ impl ProductEvent {
         }
     }
 
-    /// [`Self::new`] with the adopted tool identities this event's projection
-    /// may name. `v2` and earlier never carry them. `web_search` is the
-    /// connection's declaration of `session.submit.webSearch`.
     pub fn with_identities(
         event: Arc<AgentEvent>,
         version: u32,
@@ -194,10 +175,6 @@ impl ProductEvent {
             return None;
         }
         let mut event = event;
-        // The `data` shape of `branch/create` predates the line's title, and
-        // the v3 and v4 clients this event reaches decode it with a type that
-        // refuses unknown fields. Those versions carry the title in the
-        // envelope instead; v2 keeps its frozen shape and carries none.
         let title = match &event.kind {
             EventKind::BranchCreate(data) => data.title.clone(),
             _ => None,
@@ -219,7 +196,6 @@ impl ProductEvent {
         })
     }
 
-    /// The visible facts of protocol v3 history; earlier protocols reject that method.
     pub(crate) fn query_filter() -> dim_agent_runtime::QueryFilter {
         use dim_agent_runtime::{QueryFilter, QueryOperand};
         QueryFilter::In {
@@ -277,9 +253,6 @@ impl Serialize for ProductEvent {
                     view["data"]["capability_snapshot"] =
                         serde_json::to_value(snapshot).map_err(serde::ser::Error::custom)?;
                 }
-                // The adopted startup compaction choice (#2235 PR 1b): clients
-                // resolve the session's effective window without re-deriving
-                // the startup exemption, on history the same as on the replies.
                 if let Some(startup) = configured
                     .settings
                     .metadata
@@ -343,9 +316,6 @@ impl Serialize for ProductEvent {
                 value.serialize(serializer)
             }
             _ => match &self.title {
-                // `title` is an additive envelope member: a client that does not
-                // know it ignores it, and an untitled event keeps the encoding it
-                // had.
                 Some(title) => {
                     let mut view =
                         serde_json::to_value(&*self.event).map_err(serde::ser::Error::custom)?;
@@ -358,8 +328,6 @@ impl Serialize for ProductEvent {
     }
 }
 
-/// The lightweight declaration `context/configured` projects beside its
-/// model fields; the model request's own schemas stay off the wire.
 #[derive(Serialize)]
 struct ConfiguredToolView<'a> {
     name: &'a str,
@@ -404,17 +372,12 @@ pub struct BranchState {
     pub branch_id: String,
     pub running: bool,
     pub stopping: bool,
-    /// The active turn's identity, on protocol v3 and later; absent while no
-    /// started turn is running or stopping.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct CreateResult {
     pub branch: BranchInfo,
-    /// Work the submit checks did not do, for the caller to show (Hooks
-    /// A.6.2). Only this reply carries them: a branch's first input is its
-    /// prompt, so no check's warning enters it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<dim_agent_types::SubmitWarning>,
 }
@@ -422,9 +385,6 @@ pub struct CreateResult {
 pub struct BarrierResult {
     pub sequence: u64,
 }
-/// `session.history`: a page of the branch's own facts. Each event is the
-/// encoded form the reply carries, so the byte budget in
-/// `connection::tree` counts the bytes the transport writes.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryResult {
@@ -520,9 +480,6 @@ pub struct DisplayNotice {
     pub item: CompactionItem,
 }
 
-/// `session.keys`: the live keyed blocks of one branch segment at `through`,
-/// ascending by the carrying input's sequence and by block order inside one
-/// input (keyed-blocks §2.2).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeysResult {
@@ -551,8 +508,6 @@ pub struct StateNotice {
     #[serde(flatten)]
     pub state: BranchState,
 }
-/// v3 `session.notice`: an owner's Session notice with its fields unchanged.
-/// No sequence and no replay (design: appserver/session-notices.md).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForwardedNotice {
@@ -560,8 +515,6 @@ pub struct ForwardedNotice {
     #[serde(flatten)]
     pub notice: Arc<SessionNotice>,
 }
-/// The branch's model output not yet written to the Timeline (ADR agent-029).
-/// Display state: no sequence, never persisted, each notice replaces the last.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelProgressNotice {
@@ -569,38 +522,31 @@ pub struct ModelProgressNotice {
     pub branch_id: String,
     pub turn_id: Option<String>,
     pub request_id: Option<String>,
-    /// Stable identity of the open text block, when one exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_part_id: Option<String>,
-    /// Stable identity of the open thinking block, when one exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_part_id: Option<String>,
-    /// Unix milliseconds at which the open thinking block started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_started_at: Option<u64>,
     pub text: String,
-    /// Unicode scalar values of this request's `step/text` deltas before `text`.
     pub text_offset: u64,
     pub thinking: String,
-    /// Unicode scalar values of this request's `step/thinking` deltas before `thinking`.
     pub thinking_offset: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_delta: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_base_length: Option<u64>,
     pub tools: Vec<ToolProgress>,
-    /// The retry this request is waiting to make, while it sleeps.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry: Option<RetryProgress>,
 }
-/// A retry a request is waiting for, shown while it sleeps.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RetryProgress {
-    /// The attempt about to run, at least 2.
     pub attempt: u8,
-    /// The total cap on attempts.
     pub max_attempts: u8,
-    /// Unix milliseconds at which the attempt starts.
     pub retry_at_ms: u64,
     pub kind: ModelFailureKind,
-    /// The failure's bounded reason.
     pub reason: Option<String>,
 }
 #[derive(Debug, Serialize)]
@@ -619,34 +565,49 @@ impl ModelProgressNotice {
         progress: ModelProgress,
         identities: Option<&Arc<ToolIdentities>>,
     ) -> Self {
+        Self::from_ref(session_id, branch_id, &progress, identities, None)
+    }
+    pub fn from_ref(
+        session_id: String,
+        branch_id: String,
+        progress: &ModelProgress,
+        identities: Option<&Arc<ToolIdentities>>,
+        thinking_delta: Option<(u64, String)>,
+    ) -> Self {
+        let (thinking, thinking_delta, thinking_base_length) = match thinking_delta {
+            Some((base_length, delta)) => (String::new(), Some(delta), Some(base_length)),
+            None => (progress.thinking.clone(), None, None),
+        };
         Self {
             session_id,
             branch_id,
-            turn_id: progress.turn_id,
-            request_id: progress.request_id,
-            text_part_id: progress.text_part_id,
-            thinking_part_id: progress.thinking_part_id,
+            turn_id: progress.turn_id.clone(),
+            request_id: progress.request_id.clone(),
+            text_part_id: progress.text_part_id.clone(),
+            thinking_part_id: progress.thinking_part_id.clone(),
             thinking_started_at: progress.thinking_started_at,
-            text: progress.text,
+            text: progress.text.clone(),
             text_offset: progress.text_offset,
-            thinking: progress.thinking,
+            thinking,
             thinking_offset: progress.thinking_offset,
+            thinking_delta,
+            thinking_base_length,
             tools: progress
                 .tools
-                .into_iter()
+                .iter()
                 .map(|tool| ToolProgress {
-                    call_id: tool.call_id,
+                    call_id: tool.call_id.clone(),
                     mcp: mcp_identity::identity(identities, &tool.name),
-                    name: tool.name,
-                    arguments: tool.arguments,
+                    name: tool.name.clone(),
+                    arguments: tool.arguments.clone(),
                 })
                 .collect(),
-            retry: progress.retry.map(|retry| RetryProgress {
+            retry: progress.retry.as_ref().map(|retry| RetryProgress {
                 attempt: retry.attempt,
                 max_attempts: retry.max_attempts,
                 retry_at_ms: retry.retry_at_ms,
                 kind: retry.kind,
-                reason: retry.reason,
+                reason: retry.reason.clone(),
             }),
         }
     }
@@ -671,11 +632,6 @@ pub struct ApprovalCancelled {
     pub request_id: String,
     pub reason: String,
 }
-/// A committed `approval/respond`, including losing responses answered `Unknown`.
-/// A notice after `approval.cancelled` for the same `requestId` is a losing
-/// response, even if it is the first resolved notice. Clients retire the question
-/// on its first terminal notice; this notice does not confirm acceptance or start.
-/// An `approval.cancelled` after an accepted allow means the call did not start.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalResolved {
@@ -690,7 +646,6 @@ mod tests {
     use super::*;
     use dim_agent_types::*;
 
-    /// A child batch reaches only v4; older clients keep their old projection.
     #[test]
     fn a_child_batch_parent_is_v4_only() {
         let event = Arc::new(AgentEvent {
@@ -715,8 +670,6 @@ mod tests {
         assert_eq!(v4["parent_call_id"], "c1");
     }
 
-    /// The v1 and v2 event encodings are frozen: a v2 connection reads the
-    /// `branch/create` shape that predates the line's title.
     #[test]
     fn a_v2_branch_create_carries_no_title() {
         let event = Arc::new(AgentEvent {
@@ -746,8 +699,6 @@ mod tests {
         );
     }
 
-    /// A v3 or v4 connection reads the legacy event data and finds the title in
-    /// the envelope; an untitled event keeps the encoding it had.
     #[test]
     fn a_v3_branch_create_carries_its_title_in_the_envelope() {
         let titled = Arc::new(AgentEvent {
@@ -1134,7 +1085,7 @@ mod tests {
             "session".into(),
             "main".into(),
             ModelProgress {
-                tools: vec![dim_agent_runtime::ToolProgress {
+                tools: vec![dim_agent_capabilities::model_provider::ToolProgress {
                     call_id: "call".into(),
                     name: "mcp_github_abc".into(),
                     arguments: "{".into(),

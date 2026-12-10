@@ -1,8 +1,3 @@
-//! The `recall` tool: the branch's history told to the model as an account of
-//! what happened. Design: `docs/design/plugins/Recall.md` §5 (tool contract);
-//! the account is the narrative projection of §3, told in the second
-//! person ([`crate::narrative`]). This part's page is
-//! `docs/architecture/rust-agent/plugins/Recall.md`.
 use crate::{
     host::{HostError, HostFuture, ToolExecutionContext},
     narrative::{self, Person, Query},
@@ -17,19 +12,15 @@ use serde_json::json;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// The projection behind `recall`, for flow tests that answer recorded
-/// histories. Feature `testing` only; production builds have none.
 #[cfg(feature = "testing")]
 pub use crate::narrative::testing;
 
 pub const RECALL_TOOL: &str = "recall";
 
-/// The Recall plugin: the Session tool.
 pub fn feature() -> Feature {
     Feature::new("Recall").session("Recall", |names| Ok(Box::new(RecallPlugin::new(names)?)))
 }
 
-/// Installs Recall in the profile, beside `wait`.
 pub fn install(builder: &mut AgentBuilder) {
     builder.require_feature(feature());
 }
@@ -74,7 +65,8 @@ impl DynPlugin for RecallPlugin {
         Box::pin(async move {
             let tree = ctx.require_at(&self.tree)?;
             let tools = ctx.require_at(&self.tools)?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: recall_definition(),
@@ -112,7 +104,6 @@ impl RecallTool {
 }
 
 impl ToolHandler for RecallTool {
-    /// Recall reads this branch's Timeline and changes nothing.
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
         ToolConcurrency::Concurrent
     }

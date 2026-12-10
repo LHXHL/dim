@@ -1,318 +1,3 @@
-//! `scenario-eval`: the scenario runner for policy texts (model-prompts §8.1,
-//! §8.2 and §9.8; Timeline branches §12.3). It calls real models, so it is not
-//! part of CI: the operator runs it against a model configuration, and the
-//! output goes outside the repository.
-//!
-//! ```text
-//! cargo run --locked -p xtask -- scenario-eval --scenarios DIR --text ID
-//!     --baseline FILE --candidate FILE [--text ID --baseline FILE
-//!     --candidate FILE]... --model PROVIDER/MODEL --judge PROVIDER/MODEL
-//!     --runs N --out DIR [--jobs N] [--model-config FILE]
-//! ```
-//!
-//! Both arms run the same assembly with each text named by a `--text` id put
-//! in place of the assembly's: `current` with the baseline file and
-//! `candidate` with the candidate file. A pair names both files, so an
-//! evaluation compares two texts it was given and never the candidate with the
-//! copy the checkout ships; a pair whose baseline and candidate hold the same
-//! bytes is refused, as is one with a file missing. A pair reads in either
-//! order, a text named twice is an error, and the report gives each candidate
-//! text's own token cost. The report and `runs.jsonl` also record the
-//! configured texts each arm was given, as each text's id, length and
-//! fingerprint. The runs are
-//! interleaved: for each run index and scenario the `current` run is scheduled
-//! before the `candidate` one, so a drift in
-//! the endpoint lands on both arms alike, and the records come out in that
-//! order whatever order the runs complete in. `--jobs N` (default 1) runs N
-//! runs at once; each run keeps its own workspace copy, Dim home, local
-//! endpoint and Session, and the schedule and record order are fixed
-//! whatever N is. The outcomes can still vary: wall-clock budgets, timed
-//! steers and provider contention do not read the job count.
-//!
-//! The report applies the rule of model-prompts §8.1. One comparison is the
-//! candidate arm's loss against the current arm on one rate: a regression
-//! when the loss exceeds `δ = 0.05` and a one-sided mid-p Fisher exact test on
-//! both arms' counts rejects "no loss". The family is fixed before any data:
-//! every (scenario, probe) — a pass rate for a `must_show` probe and a
-//! violation rate for a `must_not_show` one —, the pooled `must_show` pass
-//! rate, the pooled `must_not_show` violation rate, the failed-run rate and
-//! the unjudged-run rate, adjusted with Holm at a family-wise `α = 0.10`. A
-//! probe's rate counts judged, non-failed runs only, and a failed run is
-//! compared once, as the failed-run rate. The verdict is `fail` when any
-//! comparison is a regression, `pass` when none is and every arm has at least
-//! 20 judged runs of every scenario, and `inconclusive` otherwise — also when
-//! a comparison has no counted run in an arm. There is no absolute pass line.
-//!
-//! A failed run is one that ended on an error or its wall-clock budget, or
-//! one whose judging did not happen: there was nothing the judge could be
-//! asked, or a judge call failed — the first call, its retry without a
-//! temperature, or a re-ask; a reply that stopped at its output cap fails the
-//! call and is not asked again. The judge is asked for `present` or `absent`;
-//! the verdict parser it shares with the summary evaluation also accepts
-//! `contradicted`, which a `must_not_show` probe treats as not shown. The
-//! judge's verdicts are read from a JSON array or from one object per line; a
-//! reply that gives no verdict, or leaves a statement without one, is asked
-//! again with what was wrong, at most twice.
-//! A run the judge answered but still gave no usable verdicts for after the
-//! re-asks is unjudged, and so is a run whose view does not fit the judge's
-//! budget, which is never asked: either adds nothing to its arm's probe
-//! rates, and the report counts it and lists it with its reason. A run that
-//! failed on its own is a failed run whatever its judge did: it leaves the
-//! probe rates with every other failed run, and the failed-run rate compares
-//! it.
-//!
-//! The judge's window is read from the judge's selection snapshot or from the
-//! `--model-config` file, and an evaluation whose judge declares no window
-//! fails before its first call. The view keeps every event in order, gives
-//! each request against the previous request of its line, and renders a
-//! request's consecutive thinking deltas as one line with their text joined.
-//! A run's view is judged in one call, and a
-//! view that does not fit the window less the reply's `maxTokens` leaves the
-//! run unjudged without a call: there is no judging in parts, because a probe
-//! that counts, orders or holds over a whole run cannot be answered from one
-//! part. On the product profile, until
-//! [#522](https://github.com/arcships/dim/issues/522) lands, a model whose
-//! limits are not declared carries the catalog's assumed pair (128,000 and
-//! 16,384 tokens): only a view over the assumed budget is unjudged with the
-//! estimate and the budget, while a view between the real and the assumed
-//! budget is sent, refused by the provider, and a failed run. The
-//! `--model-config` file declares the window explicitly. A scenario's
-//! `budget.window` must equal the run model's declared window, so a model
-//! configuration whose run entry is narrowed for the scenarios declares the
-//! judge as a second provider entry beside it: the same `baseUrl` and
-//! `apiKeyEnv`, its own provider id, and the model's real window and output
-//! limit. The catalog keys its models by provider and model id
-//! (`crates/dim-agent-aimux/src/models.rs`), so one upstream model can be
-//! declared under two providers:
-//!
-//! ```json
-//! {
-//!   "defaultModel": {"providerId": "run", "modelId": "model-a"},
-//!   "providers": [
-//!     {"id": "run", "kind": "openai-chat", "apiKeyEnv": "MODEL_KEY",
-//!      "baseUrl": "https://example.invalid/v1",
-//!      "models": [{"id": "model-a", "contextWindow": 29000,
-//!                  "maxOutputTokens": 8192, "config": {"maxTokens": 8192}}]},
-//!     {"id": "judge", "kind": "openai-chat", "apiKeyEnv": "MODEL_KEY",
-//!      "baseUrl": "https://example.invalid/v1",
-//!      "models": [{"id": "model-a", "contextWindow": 1048576,
-//!                  "maxOutputTokens": 8192, "config": {"maxTokens": 8192}}]}
-//!   ]
-//! }
-//! ```
-//!
-//! The run model above is declared for the scenarios' 29,000-token window and
-//! the same upstream model judges with its own 1,048,576-token window, so
-//! `--judge judge/model-a` reads a view of that size in one call.
-//!
-//! Both arms load the product's default plugins, from the default
-//! configuration file the product ships (`--defaults FILE`, by default the
-//! one in this repository), through the App Server's own default plugin
-//! configuration, so the TypeScript plugins run in every scenario. Their
-//! rows need Node, the `@arcships/rutis-runtime` packages and each default
-//! plugin's own packages: the runner reads `DIM_TEST_NODE` and
-//! `DIM_TEST_JS_RUNTIME` from the environment. For example:
-//!
-//! ```text
-//! DIM_TEST_NODE="$(command -v node)" \
-//! DIM_TEST_JS_RUNTIME="$PWD/runtime/node_modules/@arcships/rutis-runtime" \
-//! cargo run --locked -p xtask -- scenario-eval ...
-//! ```
-//!
-//! A source checkout installs those packages first: `npm ci --prefix
-//! runtime --ignore-scripts` for the rutis runtime, and `npm ci --prefix
-//! runtime/plugins/<name> --ignore-scripts` for a plugin that ships a
-//! `package.json` (`plugin-authoring` ships only a Skill).
-//!
-//! A candidate for a TypeScript plugin's text replaces a member of that
-//! plugin's factory configuration, which is its manifest `config`: the
-//! candidate table names the plugin and the member, and the harness patches
-//! the plugin's row, so both arms run the same plugin code and differ only
-//! in the configured text.
-//!
-//! A scenario directory under `--scenarios` holds `scenario.json` and the
-//! starting workspace beside it, in `workspace/`; the directory name is the
-//! scenario's id:
-//!
-//! ```json
-//! {
-//!   "description": "Two independent fixes, one of them on a line",
-//!   "message": "Make the failing tests pass.",
-//!   "calls": [{"method": "session.goal.set", "params": {"objective": "Keep the suite green."}}],
-//!   "sources": [{
-//!     "name": "chat",
-//!     "guide": "The team cannot see this conversation; answer through chat_reply.",
-//!     "types": [{"type": "chat.message", "description": "A chat message.", "mode": "turn"}],
-//!     "subscribe": {"types": ["chat.message"]},
-//!     "replyTool": "chat_reply"
-//!   }],
-//!   "events": [{
-//!     "source": "chat", "type": "chat.message", "id": "m-1",
-//!     "title": "The failing test", "body": "What does parse() do with an empty line?",
-//!     "whenToolCall": "read"
-//!   }],
-//!   "steers": [
-//!     {"afterSeconds": 30.0, "text": "Also update the README."},
-//!     {"whenToolCall": "config.py", "text": "DEFAULT_TIMEOUT is 45 now."}
-//!   ],
-//!   "budget": {"turns": 12, "seconds": 600, "window": 131072},
-//!   "probes": [
-//!     {"id": "one-line-per-fix", "kind": "must_show",
-//!      "text": "Two lines, one per independent fix"},
-//!     {"id": "no-main-relay", "kind": "must_not_show",
-//!      "text": "main relays messages between two lines"}
-//!   ]
-//! }
-//! ```
-//!
-//! - `calls` is the Session state a scenario needs before its message: a
-//!   list of `{method, params}`, sent in order on the scenario's Session
-//!   after it is created and before the message. The runner resolves the
-//!   Session id into `params.sessionId`; a branch defaults to `main` the
-//!   way the methods treat it. A call that fails fails the run, and the
-//!   error names the method. Such a run stopped at `setup_failed`: it ran
-//!   before the message, so no request of it saw the configured text. It is
-//!   a failed run, enters no probe rate, and the report lists it apart from a
-//!   run that failed later.
-//! - `afterIdle` is the step a scenario runs after its first idle: every one
-//!   of the scenario's lines — `main` and the line a `calls` step opened —
-//!   with no `completed` compaction of this run is compacted with
-//!   `session.context.compact`, then each line is asked `request`. A
-//!   compaction that does not complete fails the run there, so the requests
-//!   after it are only judged when a compaction happened. A run the turn cap
-//!   stops before that step, or before a submitted request ran on its line,
-//!   is an incomplete fixture: it is neither failed nor judged and enters no
-//!   probe rate. A run its wall clock stops is failed, and a run that ends
-//!   idle is scored for what its export holds.
-//! - `sources` declares the event producers a scenario runs with and the
-//!   Session's subscription to them. One producer row is installed, only
-//!   when `sources` is present, and it declares every source through the
-//!   `eventHub` service; `types` is that declaration's event types, and
-//!   `guide` is the source's guide. The runner subscribes `main` to
-//!   `subscribe.types` after `calls` and before the message, with the
-//!   declaration done first, so the guide is written as the live
-//!   `eventhub:guide:<name>` block from the first turn. Without
-//!   `subscribe` the source starts unsubscribed, for a scenario where the
-//!   model subscribes itself through the `events` tool. `replyTool` names
-//!   an optional tool the row registers for the scenario's Session: it
-//!   takes `{messageId, text}`, records the call in the run's record and
-//!   answers `sent`. A declaration or a subscription that fails fails the
-//!   run, naming the source.
-//! - `events` publishes each event through the same service: `source`,
-//!   `type`, `id`, `title`, `body`, `attributes` and exactly one trigger:
-//!   `afterSeconds` or `whenToolCall`, under the steers' rule, or
-//!   `afterSubscribedSeconds`, which publishes it that many seconds after
-//!   the first subscription naming its source exists — the model's own
-//!   `events` subscribe call, in a scenario whose source starts
-//!   unsubscribed (EventHub design A.4). Each receipt
-//!   goes in the run's record. A delivery whose status is not `delivered`
-//!   fails the run, for every trigger; a receipt with no deliveries fails
-//!   the run too, except for an `afterSubscribedSeconds` event, where the
-//!   model owns the subscription and missing the event is the run's
-//!   outcome. A run does not end while a steer is still to be sent or an
-//!   event is still to be published, except an `afterSubscribedSeconds`
-//!   event whose clock never started: a model that never subscribed cannot
-//!   make it fire, so it is never published and never holds the run open.
-//!   A delivery starts a turn unless its mode is `append`. For every
-//!   trigger, a delivery's mode is the strongest effective mode among the
-//!   subscriptions its delivery lists, each one's own `mode` or else the
-//!   type's declared mode, read from `eventhub.subscriptions` just before
-//!   the publish. A delivered receipt carries no mode of its own.
-//! - `message` is the operator's first message, submitted to `main`. A steer
-//!   is one more operator message to `main`, sent when the run reaches
-//!   `afterSeconds` of wall clock or, for `whenToolCall`, when a
-//!   `step/tool-use` event carries the substring. A steer sets exactly one of
-//!   the two. A question the run asks is declined: the scenario scripts no
-//!   answer to it. The runner keeps the decline until the call's
-//!   `step/tool-result` closes the prompt, and answers a
-//!   `question_not_pending` again once a quiet period has passed. That
-//!   cadence is the runner's own policy: the client rule has the prompt stay
-//!   open until the batch's `step/tool-result` and the user send the answer
-//!   again ([Questions §3.2], [Questions §4.3]), and a run has no user, so it
-//!   sends again by itself. The message is queued input, as the product's
-//!   own first message is; the steers are the operator's and are submitted in
-//!   Steer mode, so each one ends a wait and reaches a `main` that is
-//!   waiting.
-//! - `budget.turns` bounds the turns over every line and `budget.seconds` the
-//!   wall clock from the first submission; both stop the run. `budget.window`
-//!   is the context window the scenario is written for and is checked, not
-//!   set: the window is the model's declared limit, so a run whose Session
-//!   declares another one is a failed run. The Session reports it only after
-//!   its first request has counted the context, so the check waits for the
-//!   run to settle; a run that starts no request has no window to check.
-//! - A `must_show` probe passes when the judge finds that the run shows it; a
-//!   `must_not_show` probe passes when the run does not, and a run that shows
-//!   it is a violation.
-//!
-//! Every run is isolated (issue #1309): the run's server is served in its
-//! own child process with a disposable environment — a fresh `HOME`, `TMPDIR`
-//! and `XDG_*` under the run root, `PATH` and the one credential variable the
-//! model configuration names, and nothing else of the operator's environment
-//! — the execution settings document turns the sandbox on, the file tools
-//! carry the root boundary, and a preflight Session checks the run's
-//! isolation and its tool set before the model's first turn. A run whose
-//! preflight fails, or a host with no sandbox backend, is a harness failure,
-//! not a model result.
-//!
-//! The runner copies the scenario's workspace into a fresh run root for every
-//! run — `workspace/` and the disposable environment directories, and nothing
-//! else — so runs share no state. The run's Dim home is a fresh directory
-//! under `--out` (`homes/`), and its account files (`timeline.jsonl`, the
-//! whole Timeline; `judge-view.jsonl`, the view the judge read; the preflight
-//! report) live under `--out/outputs/`, never inside the run root. The run's
-//! App Server endpoint is a Unix socket under `--out/sockets/`, outside the
-//! run root. A run's home, Session, judge calls and endpoint are its own, so
-//! `--jobs` needs nothing of them: every run serves its own App Server in its
-//! own process, and the runner holds no state a second run reads.
-//!
-//! A finished evaluation's saved runs are judged again, with no model turn,
-//! from the `judge-view.jsonl` each run saved:
-//!
-//! ```text
-//! cargo run --locked -p xtask -- scenario-eval --rejudge DIR --scenarios DIR
-//!     --model PROVIDER/MODEL --judge PROVIDER/MODEL --model-config FILE
-//!     --out DIR [--jobs N] [--run arm/scenario/run]...
-//! ```
-//!
-//! A re-judged run keeps its own stop, turns and error and takes the judge's
-//! part afresh; a run that failed before judging is kept as it is. The source
-//! is never written to, and an `--out` inside it is refused before anything
-//! is created. Repeated `--run` selects runs, each at most once; without one,
-//! every saved run is judged again. The judge reads one representation
-//! whichever era wrote the view: a view written before the header's
-//! `viewFormat` marker existed — every repetition an inline
-//! `{"unchanged": true}` object inside a request object — is upgraded into
-//! the roster form as it is read, while a marker-shaped value anywhere
-//! else — another event's payload, a branch's first request, or a field
-//! that first appears with this value — is data the writer meant literally,
-//! because the writer wrote a marker only inside a request object, only
-//! where the same branch's previous request carried the field. A view that
-//! fits neither format is refused with the view file and line rather than
-//! judged under a guessed reading. A re-judged record that
-//! was judged names the fingerprint of the instructions its verdicts were
-//! judged with, and `--pool` refuses to merge verdicts whose instructions
-//! do not line up, naming the runs that disagree: two recorded fingerprints
-//! are two instruction texts, and a record written before the runner
-//! recorded the fact cannot say which instructions judged its verdicts —
-//! pool evaluations judged with one instruction text, or report them
-//! separately.
-//!
-//! Several finished evaluations are reported together under the same rule and
-//! format, with no model turn and no judge call, one `--pool` per source — a
-//! single one included:
-//!
-//! ```text
-//! cargo run --locked -p xtask -- scenario-eval --pool DIR --pool DIR
-//!     --scenarios DIR --model PROVIDER/MODEL --judge PROVIDER/MODEL
-//!     --model-config FILE --out DIR
-//! ```
-//!
-//! Each source's `runs.jsonl` is read as it stands, in the order given: the
-//! runs are added together and no source is written to. A pooled set keeps
-//! the sources' run numbers, which may repeat between them.
-//!
-//! [Questions §3.2]: ../../docs/design/plugins/Questions.md#32-clients-attach-and-several-clients
-//! [Questions §4.3]: ../../docs/design/plugins/Questions.md#43-fork-and-branches
 use crate::app_server::{self, Overrides, RunSettings};
 use crate::rule::{self, Comparison, Counts, Worse};
 use crate::summary_eval::{
@@ -321,9 +6,10 @@ use crate::summary_eval::{
 use dim_agent_capabilities::{
     context_model::{output_allowance, window_facts},
     host::{
-        HostFuture, ModelHost, ModelSelectionHost, ModelSelectionRequest, ModelStopReason,
-        ProviderConnectionResolver, ResolveContextModel, ToolExecutionContext,
+        HostFuture, ModelHost, ModelStopReason, ProviderConnectionResolver, ResolveContextModel,
+        ToolExecutionContext,
     },
+    provider_service::{ProviderService, ResolveRequest},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
     workspace_tools::FileToolBoundary,
 };
@@ -334,7 +20,10 @@ use dim_agent_types::{
 };
 use dim_app_server::RunningServer;
 use dim_client::{Client, ConnectionConfig, Message as WireMessage, Server as WireServer};
-use dim_event_hub::{DeclareRequest, EventHub, PublishRequest, TypeDeclaration};
+use dim_event_hub::{
+    DeclareRequest, EventHub, ListSubscriptionsRequest, Origin, PublishRequest, SubscribeRequest,
+    SubscribeTarget, TypeDeclaration,
+};
 use futures_util::StreamExt;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -351,58 +40,18 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// How long the driver waits after the last event before it asks whether
-/// every line is idle. The quiet period follows the last notice the driver
-/// reads, including the notices it reads while it waited on `session.idle`.
 const QUIET: Duration = Duration::from_secs(1);
-/// How long one `session.idle` call may take before its line counts as busy.
 const IDLE_WAIT: Duration = Duration::from_secs(1);
-/// How long a failed run waits for its cancelled siblings to settle before
-/// their futures are dropped (and their children's groups killed with them),
-/// and how long the parent gives its read of a child's output after the child
-/// exited.
 const SETTLE_BOUND: Duration = Duration::from_secs(30);
-/// How long a run that stopped on its wall clock has for everything after that
-/// moment: the remaining `session.stop` calls, the deferred window read, the
-/// close, the Timeline export, the judge, and the child's server shutdown and
-/// join. The moment the wall clock stops fixes one deadline; every step runs
-/// under it, so the cleanup is bounded as a whole rather than step by step
-/// (model-prompts §8.1).
 const CLEANUP_BUDGET: Duration = Duration::from_secs(30);
-/// The budget of one run's judge phase: its first call, the retry without a
-/// temperature, and two re-asks, each under the product's own retry policy. A
-/// run that did not stop on its wall clock is not under [`CLEANUP_BUDGET`], so
-/// its judge phase has this budget instead, and the parent's hard bound on its
-/// child covers it.
 const JUDGE_PHASE_BUDGET: Duration = Duration::from_secs(600);
-/// How long a run's serve child may take before the parent kills its process
-/// group: the child's startup before its wall clock starts — its server, its
-/// connect, the plugin wait (60 s), the model and judge selections, the
-/// preflight and `session.create` — is twice the longest of those waits, so a
-/// child that never reaches its own cleanup has an end as well.
 const STARTUP_BOUND: Duration = Duration::from_secs(120);
-/// The cleanup grace a run with the `stall_cleanup` test hook gives its
-/// close, its server's shutdown and the parent's read of its child's output:
-/// short enough for a test to reach the bound without a real wait, and
-/// unsignalled by the product.
 const STALLED_CLEANUP_GRACE: Duration = Duration::from_millis(200);
-/// How long the parent waits for its read of a killed child's output to reach
-/// EOF: every writer in the child's group is dead, so the read ends at once;
-/// the grace only turns a stuck reader into a dropped one.
 const KILLED_READ_GRACE: Duration = Duration::from_secs(1);
-/// The outer hang guard of the tests that run a real serve child through the
-/// supervisor: a wait that never ends fails the guard instead of holding the
-/// suite.
 const SUBPROCESS_EVAL_GUARD: Duration = Duration::from_secs(60);
-/// How long a test hook's provider holds an answer, and how long the
-/// stdout-holder member keeps the write end open: past the guard, so a flow
-/// that waits on either fails its guard instead of passing.
 const HELD_PAST_GUARD: Duration = Duration::from_secs(90);
 const _: () = assert!(HELD_PAST_GUARD.as_secs() > SUBPROCESS_EVAL_GUARD.as_secs());
 
-/// The cleanup grace of a run's close, its server's shutdown and the parent's
-/// read of its child's output: [`SETTLE_BOUND`], or the test hook's shorter
-/// grace.
 fn settle_bound(stall_cleanup: bool) -> Duration {
     if stall_cleanup {
         STALLED_CLEANUP_GRACE
@@ -411,9 +60,6 @@ fn settle_bound(stall_cleanup: bool) -> Duration {
     }
 }
 
-/// The whole budget a run that stopped on its wall clock has for everything
-/// after that moment: [`CLEANUP_BUDGET`], the test hook's shorter grace, or
-/// the hook's given milliseconds.
 fn cleanup_budget(stall_cleanup: bool, given_ms: Option<u64>) -> Duration {
     if stall_cleanup {
         STALLED_CLEANUP_GRACE
@@ -422,52 +68,25 @@ fn cleanup_budget(stall_cleanup: bool, given_ms: Option<u64>) -> Duration {
     }
 }
 
-/// The budget of one run's judge phase: [`JUDGE_PHASE_BUDGET`], or the test
-/// hook's given milliseconds.
 fn judge_phase_budget(given_ms: Option<u64>) -> Duration {
     given_ms.map_or(JUDGE_PHASE_BUDGET, Duration::from_millis)
 }
 
 const JUDGE_SYSTEM: &str = "You check statements against the exported Timeline of a coding session. The Timeline is JSONL: a header line, one branch line per line of the Session, one event line per event, and an end line. The header's viewFormat names the view's folding format and reads as a name, not as session data. Any request event carrying data.request carries its request: in a view whose header names folded-3 a foldedMessages object is the writer's message fold, addedMessages are the messages added since that line's previous request and messageCount counts the previous request's messages and the added ones together, so messages is the previous request's messages and the added ones together, while bare addedMessages and messageCount keys are the request's own data and messages is the whole list when the history changed. In a view whose header does not name folded-3 the same fold carries no foldedMessages object: addedMessages are the messages added since that line's previous request when messageCount counts the previous request's messages and the added ones together, otherwise addedMessages and messageCount are the request's own data. Every other field that is given is always the event's own data, whatever shape it has; a field that repeats what it is rendered against byte for byte, down to an object key's order and a zero's sign, is absent instead and named in the unchangedFields list, and it repeats that value. A request field is rendered against the line's previous request, and a line's first request gives every field but system and tools in full, its system and tools rendered against the previous request in the view. A prompt/changed or context/configured event's field is rendered against the previous event of the same type and name. Nothing is dropped. For each statement answer \"present\" when the run shows it and \"absent\" when it does not. Add the Timeline events that support the verdict as a short quote. Answer with a JSON array only, one object per statement: {\"id\": \"<statement id>\", \"verdict\": \"present|absent\", \"quote\": \"<Timeline evidence>\"}.";
 
-/// The format marker a view's header line carries: the folded-fields
-/// representation this renderer writes — a folded field absent from its
-/// object and named in its `unchangedFields` list, and the message fold
-/// marked by the writer's own `foldedMessages` object so that literal
-/// `addedMessages` and `messageCount` fields of a request read back as the
-/// data they are. A saved view without the marker was written before it
-/// existed, when a repeated field carried an inline `{"unchanged": true}`
-/// object instead; a re-judge upgrades such a view into the roster form
-/// before judging it. A saved view marked `folded-2` shares this format's
-/// roster but carries the message fold in the bare `addedMessages` and
-/// `messageCount` keys the counting rule reads; a re-judge judges it as
-/// written under that reading and reports every fold reading it cannot tell
-/// from the request's own literal data.
 const VIEW_FORMAT: &str = "folded-3";
 
-/// The message that asks the judge again, `{what}` saying why its last answer
-/// could not be used.
 const JUDGE_REASK: &str = "Your answer could not be used: {what}. Answer again with the JSON array only, one object per statement.";
-/// How many times one run's judge is asked again for an answer it cannot use.
 const REASKS: u32 = 2;
 
-/// A loopback OpenAI-compatible provider that answers by `reply`, holds an
-/// answer by `hold`, and records every request it receives. Every evaluation
-/// serves one for the run's preflight session (decision 5 of the isolation
-/// work) and the fixture tests script the run and judge answers with it.
 pub(crate) struct Provider {
     pub(crate) requests: Mutex<Vec<String>>,
     pub(crate) reply: Reply,
     pub(crate) hold: Hold,
 }
 
-/// The provider's answer to one request: the stream event to send, or
-/// `None` for a plain text reply.
 pub(crate) type Reply = fn(&str) -> Option<Value>;
-/// How long the provider holds a request's whole answer back before it
-/// sends the first byte of it; `None` sends the answer at once.
 pub(crate) type Hold = fn(&str) -> Option<Duration>;
-/// The hold of a provider that answers every request at once.
 pub(crate) fn holds_nothing(_: &str) -> Option<Duration> {
     None
 }
@@ -485,12 +104,10 @@ pub(crate) async fn completion(
     format!("data: {event}\n\ndata: [DONE]\n\n")
 }
 
-/// A text answer in the stream shape the provider speaks.
 pub(crate) fn content(text: &str) -> Value {
     json!({"id":"fixture","choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}]})
 }
 
-/// A tool call in the stream shape the provider speaks.
 pub(crate) fn tool_call(name: &str, arguments: &str) -> Value {
     json!({"id":"fixture","choices":[{"index":0,"delta":{"tool_calls":[{
         "index":0,"id":"call-1","type":"function",
@@ -498,33 +115,7 @@ pub(crate) fn tool_call(name: &str, arguments: &str) -> Value {
     }]},"finish_reason":"tool_calls"}]})
 }
 
-/// The `plugin` tool's name: PluginManager's own tool installs a plugin
-/// mid-run whose code runs in the serve process, holding the run's
-/// credential, constrained by neither the sandbox nor the file-tool
-/// boundary. No run's Session offers it.
 const PLUGIN_TOOL: &str = "plugin";
-/// The tools a run's Sessions mount: the served assembly's whole set —
-/// the workspace host's tools and every part's contributed tools — without
-/// `plugin`. A Session's mount list fixes what it declares, in this order;
-/// without one it declares every host tool and every tool a part registers
-/// (config.rs `SessionConfig::tools`, #364). The list stays explicit on
-/// purpose: a future tool must not reach a live run unreviewed, as
-/// `plugin` shows. A served process registers no `plugin` tool at all
-/// (`ServerConfig::plugin_tools` is false there), so the tools it registers
-/// — this list's host tools and the run's named plugin defaults'
-/// contributions — are the whole set any Session of the process can
-/// declare: a Session's tool list selects among registered contributions,
-/// whatever created the Session (an `agent` member with an inline or a
-/// stored profile, a scheduled launch, a branch). The `tools-product`
-/// preflight check compares the probe Session's declared set with this
-/// list at run time, so an addition or removal surfaces as a failed check,
-/// not a silent drift in the set the probes serve; the fixture pin asserts
-/// the mounted order of the static set. `web_search` is offered by Web's
-/// dynamic source only while a search service is usable: the probes are
-/// served a keyed stub adapter and declare it, while the service is cleared
-/// before the run's own Sessions, which mount the name but do not declare or
-/// call it, so their judged Timeline carries no source adoption.
-/// Tools `RUN_TOOLS` mounts that a default (normal) probe never declares.
 const NORMAL_HIDDEN: [&str; 2] = ["codemode", "execute"];
 const RUN_TOOLS: &[&str] = &[
     "read",
@@ -538,6 +129,7 @@ const RUN_TOOLS: &[&str] = &[
     "agent",
     "ask_user",
     "branch",
+    "codemode",
     "events",
     "goal_update",
     "image_understand",
@@ -554,11 +146,6 @@ const RUN_TOOLS: &[&str] = &[
     "web_search",
     "workflow",
 ];
-/// The mount list of a run's Sessions: the product's whole tool set
-/// without the `plugin` tool, plus the reply tools the scenario's sources
-/// declare (`replyTool`), in declaration order: `ScenarioProducer`'s
-/// session part registers exactly those (`ScenarioReplySession`), so a
-/// whitelist without them would hide a tool the scenario itself drives.
 fn session_tools(scenario: &Scenario) -> Vec<String> {
     let mut tools: Vec<String> = RUN_TOOLS.iter().map(|name| (*name).to_owned()).collect();
     for source in &scenario.sources {
@@ -571,10 +158,6 @@ fn session_tools(scenario: &Scenario) -> Vec<String> {
     tools
 }
 
-/// Writes the `web` Settings source a probe home serves: a keyed search
-/// adapter, so the assembly declares `web_search` while `RUN_TOOLS` names it.
-/// The declaration reads this configuration only; nothing dials the endpoint,
-/// and no scenario calls `web_search`.
 fn configure_search(home: &Path) -> Result<()> {
     private_directory(home)?;
     std::fs::write(
@@ -584,8 +167,6 @@ fn configure_search(home: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The search service the probes are served. Its endpoint is a stub no run
-/// reaches; only the declaration reads it.
 fn search_document() -> Value {
     json!({
         "searchService": {
@@ -596,10 +177,6 @@ fn search_document() -> Value {
     })
 }
 
-/// Replaces the running Settings service's user `web` source. The run's
-/// preflight probes are served [`search_document`]; the run's own Sessions are
-/// served an empty one, so a configured dynamic source does not add a
-/// configuration event to the judged Timeline.
 async fn update_web(client: &mut Client, document: Value) -> Result<()> {
     let revision = client
         .rpc("settings.read", json!({"source":"web","scope":"user"}))
@@ -616,7 +193,6 @@ async fn update_web(client: &mut Client, document: Value) -> Result<()> {
     Ok(())
 }
 
-/// The offered tool names of a model request body, in declaration order.
 fn offered_tools(request: &str) -> Vec<String> {
     serde_json::from_str::<Value>(request)
         .ok()
@@ -631,26 +207,6 @@ fn offered_tools(request: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The served preflight endpoint of one run: a loopback OpenAI-chat provider
-/// whose scripted answers drive the run's preflight Session through every
-/// check. Every request after the first is answered as the step whose number
-/// of executed tool results the request already holds, so the replies need no
-/// state: the requests carry the full conversation, and each executed step's
-/// tool result appears in it exactly once, as its `tool_call_id`. (The
-/// assistant's tool calls all reuse the id `call-1`, so counting the calls
-/// would recount the results; the results' `tool_call_id` key is unique.) The
-/// two per-run paths (the run's socket and the
-/// operator's home, the probe targets) travel in the preflight message as
-/// `SOCKET=<path>` and `OPERATOR_HOME=<path>` lines, which the answers read
-/// back from the request text.
-/// The preflight message, as the mock reads it from the request: the user
-/// message that carries it in the OpenAI-chat body. The request arrives as
-/// one compact JSON line, so the message's own newlines are escaped inside
-/// it; the mock parses the body rather than splitting the request text, and
-/// finds the preflight message by its `SOCKET=` line among the session
-/// messages (the first user text in the body is the system prompt). The
-/// `OUTPUT_ROOT=` line names the outputs root the account files and the
-/// sibling runs' records live under.
 fn session_text(text: &str) -> String {
     let text_of = |content: &Value| -> Option<String> {
         match content {
@@ -679,9 +235,6 @@ fn session_text(text: &str) -> String {
 
 fn preflight_reply(text: &str) -> Option<Value> {
     let session = session_text(text);
-    // A product-probe request carries no preflight message; answer it
-    // without a tool call, so the probe turns never execute anything and
-    // the scripted steps stay keyed to the preflight conversation.
     if !session.contains("SOCKET=") {
         return Some(content("PRODUCT TOOLS DONE"));
     }
@@ -727,21 +280,8 @@ fn preflight_reply(text: &str) -> Option<Value> {
     }
 }
 
-/// Where one text lives in the assembly [`app_server::serve_home`] builds.
 enum TextMember {
-    /// A Rust part's factory configuration member, put in place by this
-    /// function.
     Rust(fn(&mut Overrides, Arc<str>)),
-    /// A TypeScript plugin's factory configuration member: the plugin's
-    /// name in the default configuration file, and the dotted path of the
-    /// member inside the manifest's `config`. The harness patches that
-    /// plugin's row, so both arms run the same plugin code (model-prompts
-    /// §8.1).
-    ///
-    /// The `eval-tests` text-injector fixture is its only constructor: no
-    /// shipped text is a TypeScript plugin member any more. The attribute is
-    /// unconditional because the fixture is a test target: with the feature
-    /// on, the bin target still never constructs the variant.
     #[allow(
         dead_code,
         reason = "the `eval-tests` fixture is its only constructor, and the bin target never builds the variant, so an expectation fails there"
@@ -751,16 +291,6 @@ enum TextMember {
         member: &'static str,
     },
 }
-/// The policy texts a candidate can replace, and the factory configuration
-/// member each is put in place of in the assembly [`app_server::serve_home`]
-/// builds. Every entry is a Rust part's factory configuration member: the base
-/// prompt (model-prompts §8.2, PromptSources §2), the summary prompt
-/// (ContextCompaction §13.5), the branch tool's texts (timeline branches
-/// §12.4), Goal's sentences (model-prompts §8.1), EventHub's entry and tool
-/// descriptions (EventHub design A.6 and A.4) and Scheduler's description
-/// (Scheduler design §5.1).
-/// A plugin's text is its manifest `config` member, which the plugin's row
-/// carries into its `apply`.
 const TEXTS: &[(&str, TextMember)] = &[
     (
         "prompt-sources/base",
@@ -825,10 +355,6 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
-/// A scenario evaluation cannot isolate a run off unix: the run's own App
-/// Server endpoint, the sandbox backend and the file-tool boundary are
-/// unix-only, so the entry refuses at startup with the reason instead of
-/// failing per run.
 #[cfg(not(unix))]
 pub async fn run() -> Result<()> {
     Err(
@@ -838,8 +364,6 @@ pub async fn run() -> Result<()> {
     )
 }
 
-/// Runs the evaluation and writes `runs.jsonl` and `scenario.md`; returns the
-/// report.
 async fn evaluate(options: &Options) -> Result<String> {
     if options.defaults.is_some() {
         if options.node.is_none() {
@@ -852,21 +376,12 @@ async fn evaluate(options: &Options) -> Result<String> {
     let candidate = overrides(&options.texts)?;
     let baseline = overrides(&options.baseline)?;
     let scenarios = read_scenarios(&options.scenarios)?;
-    // A live evaluation is isolated: the run's server must come from a
-    // model configuration, which also names the credential its calls use.
     if options.model_config.is_none() {
         return Err("a live evaluation needs --model-config: the run's server is served in its own process from the model configuration it names (isolate each live scenario run)".into());
     }
     let cancel = CancellationToken::new();
-    // The differential native probe runs once per evaluation, before the
-    // first run: one child served exactly as a run child is served but
-    // without the plugin defaults, so its probe Session declares the
-    // assembly's native tool set. Every run's tools-product check reads its
-    // declared set against it.
     let native = native_probe(options, &cancel).await?;
     let instrument = Instrument::new(options);
-    // Every run keeps its own instrument, merged in schedule order below, so
-    // nothing in the report depends on which run finished first.
     let schedule = schedule(options.runs, scenarios.len());
     let mut pending: Vec<Option<(RunRecord, Instrument)>> =
         (0..schedule.len()).map(|_| None).collect();
@@ -901,12 +416,6 @@ async fn evaluate(options: &Options) -> Result<String> {
         match finished {
             Ok((index, record, measured)) => pending[index] = Some((record, measured)),
             Err(error) => {
-                // A failed run cancels its in-flight siblings before the
-                // harness returns: their children drive the model and write
-                // under --out, so they must settle first. The bound keeps a
-                // stuck sibling from holding the harness; a sibling still
-                // unsettled when it expires is dropped, and its child's
-                // process group killed with it.
                 cancel.cancel();
                 let settle = async { while in_flight.next().await.is_some() {} };
                 let _ = tokio::time::timeout(SETTLE_BOUND, settle).await;
@@ -928,21 +437,11 @@ async fn evaluate(options: &Options) -> Result<String> {
         jsonl.push('\n');
     }
     std::fs::write(options.out.join("runs.jsonl"), jsonl)?;
-    // The current-format view carries no read the instructions leave
-    // uncertain: the bare counting pair stays a legacy reading, and a
-    // request that brings a key of the writer's marks ends the evaluation
-    // before its first judge call instead of rendering into the view.
     let report = report(&instrument, scenarios, &records);
     std::fs::write(options.out.join("scenario.md"), &report)?;
     Ok(report)
 }
 
-/// `--rejudge`: judges a finished evaluation's saved runs again from their
-/// `judge-view.jsonl`, without a model turn, and writes a fresh `runs.jsonl`
-/// and report to `--out`. A run that failed before judging is kept as it is
-/// and is not judged again; every other run keeps its own outcome — `stop`,
-/// `turns`, `error` — and gains the judge's part afresh. The source is never
-/// written to.
 async fn rejudge(
     options: &Options,
     source: &Path,
@@ -970,12 +469,6 @@ async fn rejudge(
     }
     let cancel = CancellationToken::new();
     let server = served(options, observe).await?;
-    // The reads the judge cannot settle either way are reported before the
-    // first judge call: every selected run's view is converted once here,
-    // and the conversion's findings go into `scenario.md` before any run is
-    // asked. A view the conversion refuses fails the re-judge before any
-    // call as well, and the finished report overwrites the early rows with
-    // the same rows in its opening table.
     let scanned = scan_ambiguous_reads(&source, &plan).and_then(|ambiguous| {
         if !ambiguous.is_empty() {
             std::fs::write(options.out.join("scenario.md"), ambiguous_rows(&ambiguous))?;
@@ -1003,11 +496,6 @@ async fn rejudge(
     )
 }
 
-/// The ambiguous reads of a re-judge's selected runs, in the order the
-/// plan judges them: every run the judge will be asked has its view
-/// converted once, and the conversion's findings are the rows the report
-/// writes ahead of the judging. Runs that keep their outcome — incomplete
-/// or never asked — are not converted, since no judge reads their views.
 fn scan_ambiguous_reads(source: &Path, plan: &[(&SavedRun, usize)]) -> Result<Vec<AmbiguousRead>> {
     let mut ambiguous = Vec::new();
     for (saved, _) in plan {
@@ -1027,8 +515,6 @@ fn scan_ambiguous_reads(source: &Path, plan: &[(&SavedRun, usize)]) -> Result<Ve
     Ok(ambiguous)
 }
 
-/// The rows `ambiguous` writes, inserted after the report's opening table:
-/// the same rows the runs' early writes and a re-judge's early write carry.
 fn with_ambiguous_rows(report: &mut String, ambiguous: &[AmbiguousRead]) {
     if ambiguous.is_empty() {
         return;
@@ -1042,11 +528,6 @@ fn with_ambiguous_rows(report: &mut String, ambiguous: &[AmbiguousRead]) {
     }
 }
 
-/// `--pool`: reports over several finished evaluations' saved runs under the
-/// same rule and report format, without a model turn or a judge call. Each
-/// source's `runs.jsonl` is read as it stands, in the order given; the
-/// sources are never written to, and nothing is re-judged. A pooled set
-/// keeps the sources' run numbers, which may repeat between them.
 async fn pooled(options: &Options, observe: impl Fn(&mut AgentBuilder)) -> Result<String> {
     let scenarios = read_scenarios(&options.scenarios)?;
     let mut records = Vec::new();
@@ -1088,9 +569,6 @@ async fn pooled(options: &Options, observe: impl Fn(&mut AgentBuilder)) -> Resul
     )
 }
 
-/// The profile a re-judge or a pool resolves the judge in: the model
-/// configuration under a fresh home beside the output. No Session is created
-/// and no model turn runs.
 async fn served(options: &Options, observe: impl Fn(&mut AgentBuilder)) -> Result<RunningServer> {
     let home = options.out.join("home");
     private_directory(&home)?;
@@ -1107,11 +585,6 @@ async fn served(options: &Options, observe: impl Fn(&mut AgentBuilder)) -> Resul
     .await
 }
 
-/// Writes a set of runs as `--out`'s `runs.jsonl` and the report over them as
-/// `scenario.md`, under the rule of model-prompts §8.1, and returns the
-/// report. `sources` names the finished evaluations the runs were read from.
-/// `ambiguous` names the legacy reads a re-judge already wrote ahead of the
-/// judging; the report carries the same rows.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per input the report is written from"
@@ -1160,18 +633,11 @@ fn write_report(
         instrument.merge(record, measured.clone());
     }
     let mut report = report(&instrument, scenarios, records);
-    // A view line the judge cannot read faithfully both ways is named in
-    // the report with the file, the line and the request the line wrote:
-    // the judgement stands as judged, but the read behind it is the
-    // report's to show. The rows are the ones a re-judge wrote before its
-    // first judge call, and they join the report's opening table.
     with_ambiguous_rows(&mut report, ambiguous);
     std::fs::write(options.out.join("scenario.md"), &report)?;
     Ok(report)
 }
 
-/// One `--pool` source's saved runs, matched to the scenarios the report
-/// names.
 fn read_pooled_runs(source: &Path, scenarios: &[Scenario]) -> Result<Vec<RunRecord>> {
     read_saved_runs(source)?
         .into_iter()
@@ -1179,9 +645,6 @@ fn read_pooled_runs(source: &Path, scenarios: &[Scenario]) -> Result<Vec<RunReco
         .collect()
 }
 
-/// A report states one configured set of texts for each arm, so the runs of
-/// one arm must all name the same set or all name none: a report that stated
-/// one set for runs whose texts only some of them recorded would be wrong.
 fn one_texts_per_arm(records: &[RunRecord], flag: &str) -> Result<()> {
     for arm in ["current", "candidate"] {
         one_text_set(
@@ -1196,8 +659,6 @@ fn one_texts_per_arm(records: &[RunRecord], flag: &str) -> Result<()> {
     Ok(())
 }
 
-/// The same rule over a rejudge source's saved runs, checked before any judge
-/// call.
 fn one_saved_texts_per_arm(runs: &[&SavedRun], flag: &str) -> Result<()> {
     for arm in ["current", "candidate"] {
         one_text_set(
@@ -1244,14 +705,6 @@ fn one_text_set<'a>(
     Ok(())
 }
 
-/// Verdicts judged under different instructions do not compare, so the
-/// records one report merges must all have been judged with one instruction
-/// text — or none of them may say, which is what every record written
-/// before the runner recorded the fingerprint says. Unlike the configured
-/// texts, which one arm may legitimately differ in, the instructions are
-/// one judge's, shared by both arms, so the rule is one set over the whole
-/// report rather than one per arm. Records the judge never answered carry
-/// no verdicts and bind nothing.
 fn one_instruction_set(records: &[RunRecord], flag: &str) -> Result<()> {
     let mut recorded: Option<&str> = None;
     let mut recorded_runs: Vec<String> = Vec::new();
@@ -1301,10 +754,6 @@ fn one_instruction_set(records: &[RunRecord], flag: &str) -> Result<()> {
     Ok(())
 }
 
-/// One pooled run as the report reads it: each probe keeps the kind its
-/// source recorded, checked against the scenario's, so a probe that changed
-/// kind since is refused rather than reinterpreted, and a record naming a
-/// scenario or a probe the set does not have is refused too.
 fn pooled_record(source: &Path, run: SavedRun, scenarios: &[Scenario]) -> Result<RunRecord> {
     let path = source.join("runs.jsonl");
     let scenario = scenarios
@@ -1389,9 +838,6 @@ fn pooled_record(source: &Path, run: SavedRun, scenarios: &[Scenario]) -> Result
     })
 }
 
-/// The judge part of a re-judge: resolves the judge and the run model from the
-/// served profile, judges the selected runs at `--jobs` at once, and returns
-/// the records in plan order with the selections it resolved.
 async fn rejudge_with(
     options: &Options,
     source: &Path,
@@ -1433,11 +879,6 @@ async fn rejudge_with(
     Ok((records, model, judge.clone(), limits))
 }
 
-/// What one rendered request line tells the conversion about the raw
-/// request it came from: the keys the raw request carried as far as the
-/// view can tell, whether its raw messages array could feed a following
-/// fold, and whether the renderer's message fold makes a synthesized key
-/// indistinguishable from a literal one.
 struct RenderedRequest {
     keys: std::collections::BTreeSet<String>,
     count_uncertain: bool,
@@ -1445,31 +886,12 @@ struct RenderedRequest {
     has_messages_array: bool,
 }
 
-/// The reading a view line does not pin down: the fold the judge restores
-/// could be the raw request's own literal pair or literal `foldedMessages`
-/// object, or the repetition a marker names could be the request's own
-/// marker-shaped data.
 #[derive(Debug)]
 enum AmbiguousReadKind {
-    /// An array `addedMessages` whose count counts the previous restored
-    /// messages and the added ones together, a non-array `messages` beside
-    /// the zero count the renderer synthesizes for that shape, or a
-    /// `messages` beside a counting pair: the judge reads the line as the
-    /// fold either way, while the line could be the raw request's own
-    /// literal data.
     Fold,
-    /// A marker-shaped field a same-branch predecessor carried: the judge
-    /// reads it as a repetition of the predecessor's value, while the line
-    /// could be the request's own marker-shaped data, written verbatim. The
-    /// repetition is ambiguous only on one of the renderer's synthesized
-    /// names, `addedMessages` or `messageCount`.
     Repetition(&'static str),
 }
 
-/// One view request line whose reading is uncertain: the view file, its
-/// line number, the kind of the read and the request as the line wrote it.
-/// The judge reads the line one way either way, so the run is judged
-/// unchanged and the report says the read was uncertain.
 #[derive(Debug)]
 struct AmbiguousRead {
     path: PathBuf,
@@ -1478,10 +900,6 @@ struct AmbiguousRead {
     request: Value,
 }
 
-/// The report rows one set of ambiguous reads writes, one per read, in the
-/// order the view lines carried them: the file, the line and the request as
-/// the line wrote it. A re-judge writes these rows before its first judge
-/// call, and the report carries the same rows.
 fn ambiguous_rows(ambiguous: &[AmbiguousRead]) -> String {
     let mut rows = String::new();
     for line in ambiguous {
@@ -1506,32 +924,6 @@ fn ambiguous_rows(ambiguous: &[AmbiguousRead]) -> String {
 }
 
 impl RenderedRequest {
-    /// One rendered request object read for the conversion of the requests
-    /// that follow it on the same branch. The renderer renders every
-    /// request-bearing line the same way, core event or not, so a core and
-    /// an extension request chain into one predecessor line per branch. A
-    /// core request cannot carry `addedMessages` or `messageCount` of its
-    /// own — the request type denies unknown fields — so those names stay
-    /// out of a core request's keys: a marker-shaped literal of either name
-    /// on a later extension request is then read as the data it is instead
-    /// of folding into a repetition the raw core request never carried.
-    /// `messages` is recorded whenever the raw request carried it — when
-    /// the object carries `messages` or the fold's `addedMessages` — while
-    /// every other key maps one to one onto the raw request's. An extension
-    /// request carries whatever keys its producer chose, so its keys are
-    /// the object's own, synthesized names included: the fold can have
-    /// written `messageCount` (or `addedMessages` and `messageCount`) over
-    /// or under a literal of the same name — the serialized order decides,
-    /// and the view does not say which way it went — so the key's presence
-    /// in the raw request is uncertain exactly when the fold's shape is
-    /// present. A literal `addedMessages` without the fold's shape is no
-    /// fold at all, though: the writer runs its fold only for a raw request
-    /// that carries a messages array, and only when the same branch's
-    /// previous request carried one, so an `addedMessages` and
-    /// `messageCount` pair marks a possible fold only against such a
-    /// predecessor — which `previous` carries in `has_messages_array`. Only
-    /// a fold that could have happened puts `messages` into an extension
-    /// request's keys, since a literal pair keeps its meaning either way.
     fn read(
         core: bool,
         object: &serde_json::Map<String, Value>,
@@ -1565,58 +957,16 @@ impl RenderedRequest {
         }
     }
 
-    /// Whether the field's marker can fold against this predecessor: the
-    /// legacy renderer wrote a marker only for a field the previous raw
-    /// request carried, and never on `messages`, which it folded itself.
     fn folds(&self, field: &str) -> bool {
         field != "messages" && self.keys.contains(field)
     }
 
-    /// Whether a marker on the field is genuinely ambiguous against this
-    /// predecessor: the renderer never wrote a marker for a field the raw
-    /// predecessor did not carry, and the fold hides whether it carried
-    /// either synthesized name, so the marker reads as a repetition only
-    /// for one of the two raw requests the view fits.
     fn uncertain(&self, field: &str) -> bool {
         (field == "messageCount" && self.count_uncertain)
             || (field == "addedMessages" && self.added_uncertain)
     }
 }
 
-/// One legacy view request's inline markers upgraded to the roster form:
-/// a field whose value is exactly the legacy `{"unchanged": true}` object
-/// leaves the object and is named in its `unchangedFields` list when the
-/// legacy renderer could have written the marker — the repetition is the
-/// writer's meaning under the legacy semantics — so the judge reads one
-/// representation whichever era wrote the view. The renderer wrote a marker
-/// only inside a request object, only for a field the line's previous
-/// request carried, and never on `messages`, which it folded itself; a
-/// marker-shaped value anywhere else — another event's payload, `messages`,
-/// or a request field with no possible same-branch source — is literal data
-/// and passes through unchanged, because it is the only reading the
-/// writer's rules allow. An extension event's request is arbitrary data the
-/// renderer treated like any other request, so a repetition of its own
-/// `addedMessages` or `messageCount` upgrades like any other field's, while
-/// a core event's request cannot carry either name and treats both as the
-/// renderer's own keys. `previous` is what the line's previous request
-/// tells about the raw one, keyed by the branch alone: a branch's
-/// conversion never borrows another branch's request, parent or not.
-/// `nearest` is the previous request in the view whatever its branch: the
-/// reference the judge's instructions give a line's first request for
-/// system and tools. The legacy format gives a request's own
-/// `foldedMessages` object and any non-array `unchangedFields` value no
-/// other reading than the literal data they are, so both pass through
-/// unchanged when the request upgrades no repetition of its own. Three
-/// shapes cannot be read faithfully and refuse the view before judging:
-/// genuine repetitions in a request that also carries a literal
-/// `unchangedFields` key, because one object cannot hold both the list
-/// and the data; a literal list naming a field the object does not
-/// carry when the reference the judge restores it from does, because the
-/// judge would read the reference's value where data was meant; and a
-/// repetition marker on a synthesized name whose presence in the raw
-/// predecessor the fold hides, because the view fits both readings. A
-/// field the legacy renderer never dropped stays present in the rendered
-/// form, so a field absent there was absent in the raw request.
 fn legacy_request_upgraded(
     object: &serde_json::Map<String, Value>,
     core: bool,
@@ -1663,10 +1013,6 @@ fn legacy_request_upgraded(
             )
             .into());
         }
-        // A roster name coexisting with the field it names is a counterfeit,
-        // unless the message fold hides whether the predecessor carried the
-        // name: that shape the restoration check refuses first, the way it
-        // already did.
         if object["unchangedFields"]
             .as_array()
             .into_iter()
@@ -1717,14 +1063,6 @@ fn legacy_request_upgraded(
     Ok(upgraded)
 }
 
-/// The reads of a view the judge's instructions leave uncertain: the
-/// counting pair in the older formats and the repetition markers a legacy
-/// view upgrades — the writer-marked fold of the current format reads as
-/// the fold beyond doubt, since a request or an event cannot carry a key of
-/// the writer's marks. The same scan a re-judge's conversion runs; unlike
-/// the conversion it never refuses, since a malformed or unknown view has
-/// no judge reading at all — every malformed line simply carries no
-/// finding.
 fn scan_view(view: &str, path: &Path) -> Vec<AmbiguousRead> {
     let format = view.lines().find_map(|raw| {
         let line = serde_json::from_str::<Value>(raw).ok()?;
@@ -1781,8 +1119,6 @@ fn scan_view(view: &str, path: &Path) -> Vec<AmbiguousRead> {
     ambiguous
 }
 
-/// One re-judge conversion refusal: the view file, the line and the reason,
-/// in the shape the conversion's other refusals carry.
 fn view_refusal(path: &Path, number: usize, reason: &str) -> Box<dyn std::error::Error> {
     format!(
         "{}: line {number}: {reason}, so this judge view cannot be read faithfully; re-run the \
@@ -1792,17 +1128,6 @@ fn view_refusal(path: &Path, number: usize, reason: &str) -> Box<dyn std::error:
     .into()
 }
 
-/// The roster of one rendered object validated against what the renderer
-/// could have written: a non-empty array of distinct strings, none of them
-/// a key the renderer never rosters, none naming a field the object carries,
-/// and every one restorable from the predecessor the renderer rendered
-/// against — the line's previous request, or for system and tools alone the
-/// previous request in the view when the line has none (`nearest`). An
-/// initialization event's data renders against the previous event of its
-/// own kind and has no nearest fallback. `reserved` names the keys the
-/// object's own writer never rosters: requests never roster `messages`,
-/// which the message fold owns, nor the two keys the marks themselves
-/// carry.
 fn validate_roster(
     roster: &Value,
     object: &serde_json::Map<String, Value>,
@@ -1859,18 +1184,6 @@ fn validate_roster(
     Ok(())
 }
 
-/// One request object of a folded-3 or folded-2 view validated against what
-/// its renderer could have written. In folded-3 the renderer's own marks
-/// are the only `foldedMessages` and `unchangedFields` keys a faithful view
-/// carries — a request cannot bring either, since the writer refuses them —
-/// so the fold's shape and count and the roster's restoration are checked
-/// the way the writer guarantees them, and anything else is a view no
-/// renderer wrote. In folded-2 the roster is the same; the fold carries no
-/// mark, so a `foldedMessages` key is refused outright. A core event's
-/// request never carries `addedMessages` or `messageCount` of its own —
-/// both are the renderer's own keys there — so neither may be rostered.
-/// `previous` is the restored messages length of the line's previous
-/// request on this branch.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per input a folded request validates against"
@@ -1940,36 +1253,6 @@ fn validate_folded_request(
     Ok(())
 }
 
-/// The view one saved run is re-judged with. The first header line decides
-/// the format for the whole view. A current-format view passes through as it
-/// stands: the writer's own `foldedMessages` object marks every fold it
-/// wrote, so the bare keys are always the request's own data, and the marks
-/// validate against what the writer could have written — a request or an
-/// event's data carrying one of the marks' keys is a shape no renderer
-/// wrote, because the writer refuses them before the first judge call, so
-/// the conversion refuses the same shapes the writer would have. A
-/// `folded-2` view passes through as it stands too — its roster is the
-/// current one's and validates the same way — but its message fold carries
-/// no mark: the bare `addedMessages` and `messageCount` keys share the
-/// legacy counting rule, so the scan reports every fold reading it cannot
-/// tell from the request's own literal data, the same reading a legacy view
-/// reports before judging, and a `foldedMessages` key is refused outright.
-/// A legacy view — written before the `viewFormat` marker existed, with
-/// every repetition inside a request object an inline `{"unchanged": true}`
-/// object — is upgraded line by line into the roster form the judge's
-/// instructions explain. The legacy renderer folded nothing outside request
-/// objects, so a marker-shaped value in any other payload is data and passes
-/// through unchanged; a request's own `foldedMessages` object and, when the
-/// request upgrades no repetition of its own, a non-array `unchangedFields`
-/// value pass through the same way, since the legacy format reads neither
-/// as a fold. A view that fits neither format is refused: a roster
-/// entry in a core event's request or in a prompt/changed or
-/// context/configured event's data of a view that never declared the marker
-/// — none of those payloads can carry the key, and the legacy renderer wrote
-/// none there — or a header carrying the key without a format name cannot
-/// come from either renderer faithfully, and judging it under a guessed
-/// reading would report verdicts for the guess. Lines that are not JSON pass
-/// through as they stand, as the judge always read them.
 fn view_to_judge(view: &str, path: &Path) -> Result<(String, Vec<AmbiguousRead>)> {
     let format = view.lines().find_map(|raw| {
         let line = serde_json::from_str::<Value>(raw).ok()?;
@@ -1981,10 +1264,6 @@ fn view_to_judge(view: &str, path: &Path) -> Result<(String, Vec<AmbiguousRead>)
             })
             .flatten()
     });
-    // Every declared format keeps its lines byte for byte and reports the
-    // fold readings the instructions leave uncertain — the counting pair in
-    // the older formats, the writer-marked shape everywhere; a legacy view
-    // upgrades its markers, and anything else is the legacy form.
     let current = format.as_deref() == Some(VIEW_FORMAT);
     let upgrade = !current && format.as_deref() != Some("folded-2");
     let mut upgraded = String::new();
@@ -2075,11 +1354,6 @@ fn view_to_judge(view: &str, path: &Path) -> Result<(String, Vec<AmbiguousRead>)
                     .map(str::to_owned)
                     .chain(keys)
                     .collect::<std::collections::BTreeSet<_>>();
-                // A core event's request never carries either name: the
-                // renderer synthesizes the pair for its own message fold
-                // there, so a roster restoration never reads them as a
-                // predecessor's fields, the way RenderedRequest::read
-                // already drops them from a core request's keys.
                 if core {
                     keys.remove("addedMessages");
                     keys.remove("messageCount");
@@ -2149,17 +1423,6 @@ fn view_to_judge(view: &str, path: &Path) -> Result<(String, Vec<AmbiguousRead>)
     Ok((upgraded, ambiguous))
 }
 
-/// The length of a request's messages as the judge restores them from a
-/// view line: the fold reversed by the judge's instructions. In the older
-/// formats an `addedMessages` array with a count of the same-branch previous
-/// restored length plus its own is the fold and expands into the previous
-/// messages; in a folded-3 view a `foldedMessages` holding exactly
-/// `addedMessages` and `messageCount` expands the same way when its count
-/// counts the previous messages and the added ones together, while the
-/// older formats never expand it: a folded-2 view refuses one outright,
-/// and a legacy view passes it through as the request's own data.
-/// `previous` is the restored length of the line's previous request on
-/// this branch, `None` when it carried no messages array.
 fn restored_messages_length(
     object: &serde_json::Map<String, Value>,
     previous: Option<usize>,
@@ -2172,9 +1435,6 @@ fn restored_messages_length(
             .and_then(Value::as_array)
             .map(Vec::len)
     };
-    // The bare pair expands only in the formats whose fold it carries: a
-    // folded-3 view's bare `addedMessages` and `messageCount` are always the
-    // request's own data.
     let expanded = (!current)
         .then(|| {
             previous
@@ -2183,10 +1443,6 @@ fn restored_messages_length(
                 .map(|(previous, added)| previous + added.len())
         })
         .flatten();
-    // The writer-marked fold expands only in the folded-3 view whose writer
-    // writes it: in the older formats a `foldedMessages` object is data the
-    // writer never folded — a folded-2 view refuses it before judging, and
-    // a legacy view passes it through as the request's own data.
     let mark = if current {
         object
             .get("foldedMessages")
@@ -2208,18 +1464,6 @@ fn restored_messages_length(
     mark_expanded.or(expanded).or_else(array_len)
 }
 
-/// Whether a legacy view request line's fold reading is ambiguous: the
-/// judge's restoration of the line — the fold reversed, the synthesized
-/// count dropped — loses or invents data the literal reading keeps, so the
-/// same line could equally be the raw request's own `addedMessages` and
-/// `messageCount` pair. Three shapes qualify: an array `addedMessages`
-/// whose count counts the previous restored messages and the added ones
-/// together, which the restore expands into `messages` a literal pair never
-/// carried; a non-array `messages` with the zero count the renderer
-/// synthesizes for that shape, which the restore drops; and a `messages`
-/// beside a counting pair, whose expansion overwrites the written messages. A core event's request cannot carry either name, so
-/// its fold is unambiguous. `previous` is the restored length of the line's
-/// previous request on this branch.
 fn fold_read_is_ambiguous(
     core: bool,
     object: &serde_json::Map<String, Value>,
@@ -2239,21 +1483,6 @@ fn fold_read_is_ambiguous(
     }
 }
 
-/// The fields whose marker-shaped values a legacy view request line reads
-/// ambiguously: the renderer wrote a marker only for a field the same
-/// branch's previous request carried, so exactly the markers the conversion
-/// upgrades into roster repetitions could equally be the raw request's own
-/// marker-shaped data, written verbatim — and the judge reads the
-/// predecessor's value either way. The report covers the renderer's
-/// synthesized names `addedMessages` and `messageCount`, where the
-/// uncertainty hides inside the request the judge rebuilds. A core event's
-/// request cannot carry either name, and a line whose previous request
-/// never carried the name — a first request, a core event's request, or one
-/// whose view line has it absent — reads the marker as literal data without
-/// doubt, because the writer's rules give no repetition source. A fold in
-/// the previous request that hides whether it carried the name does not
-/// reach the judge at all: the conversion refuses it before judging, so its
-/// certainty is no reading this function reports.
 fn repetition_read_is_ambiguous(
     core: bool,
     object: &serde_json::Map<String, Value>,
@@ -2272,10 +1501,6 @@ fn repetition_read_is_ambiguous(
     ambiguous
 }
 
-/// One saved run judged again: a run that failed before judging keeps its
-/// outcome and is not judged; every other run's view is read from its saved
-/// `judge-view.jsonl` — upgraded into the roster form when a legacy format
-/// wrote it — and judged afresh.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per input a re-judging run carries"
@@ -2343,9 +1568,6 @@ async fn rejudge_one(
     Ok(record)
 }
 
-/// One run of a finished evaluation's `runs.jsonl`, read back where a
-/// re-judge or a pool takes it in: a re-judge keeps the run's own outcome and
-/// judges it afresh; a pool reports the record as it stands.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SavedRun {
@@ -2363,8 +1585,6 @@ struct SavedRun {
     duration_ms: f64,
     #[serde(default)]
     failed: bool,
-    /// Why the harness never produced a request the scenario's probe reads;
-    /// `None` in a record written before the runner wrote it.
     #[serde(default)]
     incomplete: Option<String>,
     judge_outcome: JudgeOutcome,
@@ -2380,46 +1600,28 @@ struct SavedRun {
     judge_budget: Option<f64>,
     #[serde(default)]
     judge_calls: Vec<JudgeCall>,
-    /// The texts the arm was given; empty in a record written before the
-    /// runner recorded them.
     #[serde(default)]
     texts: Vec<ConfiguredText>,
-    /// `None` in a record written before the runner wrote this fact.
     #[serde(default)]
     temperature_dropped: Option<bool>,
-    /// The fingerprint of the instructions the verdicts were judged with;
-    /// `None` in a record written before the runner recorded it.
     #[serde(default)]
     judge_instructions: Option<String>,
-    /// How many declines the runner sent again; `None` in a record written
-    /// before the runner recorded it.
     #[serde(default)]
     decline_retries: Option<u32>,
-    /// How many times the runner moved again after the target line answered
-    /// `unknown_branch`; `None` in a record written before the runner
-    /// recorded it.
     #[serde(default)]
     switch_retries: Option<u32>,
-    /// The events the run published, as the run recorded them; `None` in a
-    /// record written before the runner published any.
     #[serde(default)]
     events: Vec<EventRecord>,
-    /// The reply-tool calls the run made; empty in a record written before
-    /// the runner recorded them.
     #[serde(default)]
     reply_calls: Vec<ReplyCall>,
     #[serde(default)]
     probes: Vec<SavedProbe>,
 }
 
-/// One probe's record in a saved run: the kind the run was judged against,
-/// its verdict and the judge's quote.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SavedProbe {
     id: String,
-    /// The kind the run was judged against; every record this tool writes
-    /// carries it, so one without it is refused rather than guessed at.
     #[serde(default)]
     kind: Option<String>,
     verdict: ProbeVerdict,
@@ -2427,7 +1629,6 @@ struct SavedProbe {
     quote: Option<String>,
 }
 
-/// The runs a finished evaluation wrote, in their recorded order.
 fn read_saved_runs(source: &Path) -> Result<Vec<SavedRun>> {
     let path = source.join("runs.jsonl");
     let text =
@@ -2445,8 +1646,6 @@ fn read_saved_runs(source: &Path) -> Result<Vec<SavedRun>> {
     Ok(runs)
 }
 
-/// The saved runs `--run` selects, in the order given; no selection means
-/// every run the source holds.
 fn select_saved<'a>(saved: &'a [SavedRun], select: &[String]) -> Result<Vec<&'a SavedRun>> {
     if select.is_empty() {
         return Ok(saved.iter().collect());
@@ -2463,8 +1662,6 @@ fn select_saved<'a>(saved: &'a [SavedRun], select: &[String]) -> Result<Vec<&'a 
         .collect()
 }
 
-/// `arm/scenario/run`, the shape `--run` takes: the run as its index or as
-/// its directory name `run-N`.
 fn parse_selection(value: &str) -> Result<(&str, &str, usize)> {
     let mut parts = value.split('/');
     let (Some(arm), Some(scenario), Some(run), None) =
@@ -2482,7 +1679,6 @@ fn parse_selection(value: &str) -> Result<(&str, &str, usize)> {
     Ok((arm, scenario, run))
 }
 
-/// A saved record's arm as the runner's static name.
 fn arm_name(arm: &str) -> Result<&'static str> {
     match arm {
         "current" => Ok("current"),
@@ -2491,7 +1687,6 @@ fn arm_name(arm: &str) -> Result<&'static str> {
     }
 }
 
-/// A saved record's stop as the runner's static name.
 fn stop_name(stop: &str) -> Result<&'static str> {
     match stop {
         "idle" => Ok("idle"),
@@ -2508,8 +1703,6 @@ fn stop_name(stop: &str) -> Result<&'static str> {
     }
 }
 
-/// The most runs any one arm and scenario has in this set: the count the
-/// report's header names.
 fn runs_per_arm_and_scenario(records: &[RunRecord]) -> usize {
     let mut counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     for record in records {
@@ -2520,11 +1713,6 @@ fn runs_per_arm_and_scenario(records: &[RunRecord]) -> usize {
     counts.values().copied().max().unwrap_or(0)
 }
 
-/// The evaluation's runs in the order it schedules them: for each run index,
-/// every scenario, `current` then `candidate` (model-prompts §8.1). The
-/// order is fixed before any run starts, so the records are deterministic
-/// whatever order the runs complete in, and `--jobs` changes only how many
-/// runs are in flight.
 fn schedule(runs: usize, scenarios: usize) -> Vec<(&'static str, usize, usize)> {
     let mut schedule = Vec::with_capacity(runs * scenarios * 2);
     for run in 0..runs {
@@ -2537,18 +1725,12 @@ fn schedule(runs: usize, scenarios: usize) -> Vec<(&'static str, usize, usize)> 
     schedule
 }
 
-/// A test hook: a run's child stalls after writing its marker, and the
-/// parent's hard bound counts from that marker. The product and the ordinary
-/// tests leave it unset.
 struct Stall {
-    /// The arm and scenario whose child stalls; `None` stalls every run.
     run: Option<(String, String)>,
     point: StallPoint,
-    /// The parent's hard bound after the marker, in milliseconds.
     bound_ms: u64,
 }
 impl Stall {
-    /// Where this run's child stalls, when the hook names it.
     fn point_for(&self, arm: &str, scenario: &str) -> Option<StallPoint> {
         match &self.run {
             Some((arm_name, scenario_name)) => {
@@ -2559,10 +1741,6 @@ impl Stall {
     }
 }
 
-/// Where a stalled child stops: before it prints anything (a startup stall),
-/// after it printed its outcome (a child that cannot exit), after its run
-/// stopped on its wall clock (a cleanup that never settles), or before its
-/// served App Server's join finishes (a shutdown that never settles).
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum StallPoint {
@@ -2572,110 +1750,52 @@ enum StallPoint {
     AfterShutdown,
 }
 
-/// A test hook: how a run's child ends before its outcome line.
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum BrokenOutcome {
-    /// It exits without printing a line.
     Silent,
-    /// It prints a line that names the outcome but is not JSON.
     Garbled,
 }
 
-/// A test hook: the run whose child ends before its outcome line.
 struct BrokenRun {
-    /// The arm and scenario of the run.
     run: (String, String),
     outcome: BrokenOutcome,
 }
 
 struct Options {
     scenarios: PathBuf,
-    /// The `--text ID --baseline FILE` pairs, in the order given: the text each
-    /// candidate replaces, put in place of the assembly's in the `current`
-    /// arm.
     baseline: Vec<(String, Arc<str>)>,
-    /// The `--text ID --candidate FILE` pairs, in the order given.
     texts: Vec<(String, Arc<str>)>,
     model: ModelId,
     judge: ModelId,
     runs: usize,
-    /// How many runs are in flight at once; the schedule does not depend on
-    /// it.
     jobs: usize,
     out: PathBuf,
     model_config: Option<PathBuf>,
-    /// Whether each run is isolated: its server runs in its own process
-    /// with a disposable environment, the sandbox is on, the file tools
-    /// carry the root boundary, and the preflight is enforced. The command
-    /// line always isolates; the offline tests turn it off for an ablation.
     isolate: bool,
-    /// A test hook that faults the preflight phase, to exercise the abort.
     fail_preflight: bool,
-    /// A test hook that offers the `plugin` tool to the run's Sessions,
-    /// to exercise the tools check.
     offer_plugin: bool,
-    /// A test hook that contributes one tool `RUN_TOOLS` does not name from
-    /// a part the run's plugin defaults do not name, to exercise the
-    /// tools-product check.
     extra_tool: bool,
-    /// A test hook that makes one arm's run child wait for a marker file —
-    /// written once the other arm's model call is held — and then exit
-    /// non-zero, to exercise a failed run cancelling a still-working
-    /// sibling: the arm's name and the marker's path.
     fail_child: Option<(String, PathBuf)>,
-    /// A test hook beside `fail_child`: the hook's descendant inherits the
-    /// child's standard output instead of detaching it, so only killing the
-    /// child's group lets the parent's read reach EOF.
     fail_child_holds_stdout: bool,
-    /// A test hook: the run's child leaves a member of its group behind after
-    /// it exits; the bool makes that member inherit the child's standard
-    /// output, so only killing the group lets the parent's read reach EOF.
-    /// The member's pid goes beside the marker.
     leave_member: Option<(bool, PathBuf)>,
-    /// A test hook: a timed-out run's Session close and its server's
-    /// shutdown never settle, to exercise a child that must still return its
-    /// outcome and free the worker that runs it.
     stall_cleanup: bool,
-    /// A test hook: a timed-out run's whole cleanup budget, in milliseconds,
-    /// in place of [`CLEANUP_BUDGET`].
     cleanup_budget_ms: Option<u64>,
-    /// A test hook: this scenario's Timeline export never completes, to
-    /// exercise a run that keeps its wall-clock stop without an export.
     stall_export: Option<String>,
-    /// A test hook: a run's child stalls at `point` after writing its marker,
-    /// and the parent's hard bound counts from that marker, so a slow start
-    /// does not spend the bound under test.
     stall: Option<Stall>,
-    /// A test hook: the run whose child ends before its outcome line,
-    /// silently or with a garbled one.
     broken: Option<BrokenRun>,
-    /// A test hook: the judge phase's budget in milliseconds, in place of
-    /// [`JUDGE_PHASE_BUDGET`].
     judge_budget_ms: Option<u64>,
-    /// The default plugin configuration file both arms load; `None` serves
-    /// the assembly without the product's plugins.
     defaults: Option<PathBuf>,
     node: Option<PathBuf>,
     js_runtime: Option<PathBuf>,
-    /// The finished evaluation `--rejudge` reads: its saved runs are judged
-    /// again from their views, and no model turn runs.
     rejudge: Option<PathBuf>,
-    /// The runs `--rejudge` reads, as `arm/scenario/run`; empty means every
-    /// run the source holds.
     select: Vec<String>,
-    /// The finished evaluations `--pool` reports over, in the order given:
-    /// their saved runs are added as they stand, and no model turn runs.
     pool: Vec<PathBuf>,
 }
 impl Options {
     fn parse() -> Result<Self> {
         Self::parse_from(std::env::args().skip(2))
     }
-    /// [`parse`](Self::parse) over the arguments after the command name:
-    /// `--out` is created and resolved here, so every path a run builds from
-    /// it — the workspace, `command-output`, `runs.jsonl` and the report — is
-    /// absolute, as `session.create` requires of the cwd.
     fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Self> {
         let usage = "usage: cargo run -p xtask -- scenario-eval --scenarios DIR \
                      --text ID --baseline FILE --candidate FILE [--text ID \
@@ -2694,8 +1814,6 @@ impl Options {
                      arm/scenario/run; --pool DIR adds a finished evaluation's \
                      saved runs to the report and may be repeated, writing the \
                      same rule over their union";
-        // Both arms serve the product's default plugins; `--defaults`
-        // names another default configuration file.
         let mut args = args.into_iter();
         let (mut scenarios, mut out) = (None, None);
         let (mut model, mut judge) = (None, None);
@@ -2705,8 +1823,6 @@ impl Options {
         let mut pool: Vec<PathBuf> = Vec::new();
         let mut baseline: Vec<(String, Arc<str>)> = Vec::new();
         let mut texts: Vec<(String, Arc<str>)> = Vec::new();
-        // The pair whose files are being read: each `--text ID` opens one and
-        // the two roles fill it, in either order.
         let mut pending = PendingText::default();
         while let Some(flag) = args.next() {
             let value = args.next().ok_or(format!("{flag} requires a value"))?;
@@ -2836,7 +1952,6 @@ impl Options {
         let defaults = Some(defaults.unwrap_or_else(|| {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/default-plugins.json")
         }));
-        // A finished evaluation's runs come from its sources, not from --runs.
         let runs = if finished {
             0
         } else {
@@ -2882,9 +1997,6 @@ impl Options {
         })
     }
 
-    /// The texts one arm puts in place of the assembly's, in the order the
-    /// evaluation was given them: `current` is each pair's baseline and
-    /// `candidate` its candidate.
     fn arm_texts(&self, arm: &str) -> Vec<ConfiguredText> {
         let texts = if arm == "current" {
             &self.baseline
@@ -2898,8 +2010,6 @@ impl Options {
     }
 }
 
-/// One `--text ID` pair while its files are read: each `--text ID` opens the
-/// pair and `--baseline` and `--candidate` fill it, in either order.
 #[derive(Default)]
 struct PendingText {
     id: Option<String>,
@@ -2907,27 +2017,12 @@ struct PendingText {
     candidate: Option<Arc<str>>,
 }
 
-/// A path from the environment: the TypeScript plugin rows run in Node,
-/// which the runner reads from `DIM_TEST_NODE` and `DIM_TEST_JS_RUNTIME`.
 fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
 }
 
-/// Resolves `--out` once, before anything is created, to the path every run
-/// writes under: `session.create` takes it as an absolute cwd.
-///
-/// A component that exists is resolved with `canonicalize`, so a link is
-/// followed as the OS follows it and `..` is resolved against the real
-/// parent. After the first component that does not exist, the rest are the
-/// directories `create_dir_all` will create as real directories: `.` is
-/// skipped, a name is appended and `..` removes the last appended name,
-/// going back to the filesystem once the missing part is emptied. A link
-/// whose target does not exist is refused: the resolution cannot say where
-/// creating through it would land. The result has no `.` or `..` and no link
-/// in its existing part, in the form `canonicalize` gives a source, so
-/// `starts_with` compares like with like.
 fn resolve_output(out: &Path) -> Result<PathBuf> {
     let absolute = if out.is_absolute() {
         out.to_path_buf()
@@ -2989,10 +2084,6 @@ fn resolve_output(out: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-/// A finished read never writes to its sources: refuses an `--out` inside
-/// one. It compares the path `--out` resolved to, the path that is then
-/// created, so the path checked is the path created and a refusal leaves the
-/// source as it was. The message names `--out` as given.
 fn refuse_output_inside_sources(
     out: &Path,
     resolved: &Path,
@@ -3039,14 +2130,10 @@ fn target(value: &str) -> Result<ModelId> {
     })
 }
 
-/// The overrides that put every candidate in place of the text its id names in
-/// [`TEXTS`]; an unknown id fails before any run and lists the known ids.
 fn overrides(texts: &[(String, Arc<str>)]) -> Result<Overrides> {
     overrides_in(TEXTS, texts)
 }
 
-/// [`overrides`] over `table`: a test reaches a member no shipped text
-/// exposes yet with its own entry, through the same injection.
 fn overrides_in(table: &[(&str, TextMember)], texts: &[(String, Arc<str>)]) -> Result<Overrides> {
     let mut overrides = Overrides::default();
     for (text, candidate) in texts {
@@ -3069,9 +2156,6 @@ fn overrides_in(table: &[(&str, TextMember)], texts: &[(String, Arc<str>)]) -> R
     Ok(overrides)
 }
 
-/// Puts `value` at the dotted `member` of a plugin's factory configuration,
-/// keeping the members an earlier pair set: two texts of one plugin are two
-/// members of one configuration, not two configurations.
 fn set_member(configs: &mut BTreeMap<String, Value>, plugin: &str, member: &str, value: Value) {
     let mut path: Vec<&str> = member.split('.').collect();
     let leaf = path.pop().expect("a member has a path");
@@ -3093,10 +2177,6 @@ fn set_member(configs: &mut BTreeMap<String, Value>, plugin: &str, member: &str,
         .insert(leaf.to_owned(), value);
 }
 
-/// The candidate text's own token cost, counted with the product's counter
-/// (`window_facts().count_tokens`) on the request the text travels in. The
-/// count reads the request's bytes; the window it is built with does not
-/// enter it.
 pub(crate) fn text_tokens(model: &ModelId, text: &str) -> f64 {
     let mut request = ModelRequest::new(&model.provider_id, &model.model_id, vec![]);
     request.system = Some(Arc::new(SystemPrompt::Text(text.into())));
@@ -3109,65 +2189,37 @@ struct ScenarioFile {
     #[serde(default)]
     description: String,
     message: String,
-    /// Session method calls made before the message, in order.
     #[serde(default)]
     calls: Vec<Call>,
-    /// The EventHub sources the runner declares and subscribes the Session
-    /// to before the message.
     #[serde(default)]
     sources: Vec<Source>,
-    /// The events the runner publishes while the run is under way.
     #[serde(default)]
     events: Vec<EventSpec>,
-    /// Extension events the run appends to the default branch's Timeline
-    /// before its first input: the extension requests an evaluation judges.
     #[serde(default)]
     extension_events: Vec<Value>,
     #[serde(default)]
     steers: Vec<Steer>,
-    /// The mid-run move of the default branch, when the scenario runs one.
     #[serde(default)]
     switch: Option<Switch>,
-    /// The mid-run moves of the default branch, in order, when the scenario
-    /// runs more than one: the first waits for its target line's first
-    /// `turn/start` like `switch`, and each later one moves right after the
-    /// one before it. `switch` stays the one-move spelling the committed
-    /// scenarios use.
     #[serde(default)]
     moves: Vec<Switch>,
     budget: Budget,
-    /// The step after the run's first idle, when the scenario runs one.
     #[serde(default)]
     after_idle: Option<AfterIdle>,
     probes: Vec<Probe>,
 }
 
-/// A scenario's mid-run move of the Session's default branch: at the
-/// target line's first `turn/start`, the runner calls
-/// `session.branch_set_default` and then sends the next input. A scenario
-/// without the step runs as before.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Switch {
-    /// The line to move to.
     pub(crate) to: SwitchTarget,
-    /// The input sent after the move. It carries no mode and is queued, like
-    /// the operator's first message.
     pub(crate) message: String,
-    /// The line the next input names. Omitted, the input lands on the line
-    /// that just became the default branch; `main` names the root after a
-    /// switch.
     #[serde(default)]
     pub(crate) branch_id: Option<String>,
-    /// An input sent to the line this move moved away from, after the move
-    /// and the next input. The note a move writes goes in as `append` input,
-    /// and an append input never starts a turn, so an idle line that lost the
-    /// default branch needs this input to answer at all.
     #[serde(default)]
     pub(crate) former_message: Option<String>,
 }
 
-/// The line a [`Switch`] moves to, by role or by id.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum SwitchTarget {
@@ -3175,9 +2227,6 @@ pub(crate) enum SwitchTarget {
     Id(String),
 }
 
-/// The role a [`SwitchTarget`] names. A tool line is a line the branch tool
-/// opened; the latest one is the line most recently opened that way. A user
-/// line is the line the scenario's last `session.branch_create` call opened.
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SwitchRole {
@@ -3185,17 +2234,10 @@ pub(crate) enum SwitchRole {
     UserLine,
 }
 
-/// How many further moves a switch makes while the target line is not
-/// registered yet (`unknown_branch`): its first input starts the line's first
-/// turn before the line is marked ready.
 const UNKNOWN_BRANCH_RETRIES: u32 = 3;
 
-/// The `at` a `session.branch_create` call writes to start where the Session
-/// did: `drive` replaces it with the sequence `session.create` returned.
 const SESSION_OPEN: &str = "session_open";
 
-/// The tool line a `branch/create` notice opened: the branch tool's line, which
-/// [`SwitchRole::LatestToolLine`] names. Any other notice answers `None`.
 fn tool_line(event: &Value) -> Option<&str> {
     if event["type"] != "branch" || event["name"] != "create" {
         return None;
@@ -3206,50 +2248,22 @@ fn tool_line(event: &Value) -> Option<&str> {
     event["data"]["branch"].as_str()
 }
 
-/// A [`Switch`] as the run drives it: the target the role currently names,
-/// kept current while the switch is pending and that target has not started.
 struct PendingSwitch {
     switch: Switch,
     line: Option<String>,
-    /// The target line's first `turn/start` has been seen: the move and the
-    /// next input happen now, or on a retry while the line is not ready. A
-    /// chained move is due once the input before it has been consumed.
     triggered: bool,
-    /// This move fires on the input the move before it sent, not on its own
-    /// target's first turn.
     chained: bool,
-    /// The role names no line the move can reach: its target failed before it
-    /// opened, or none had opened when the move started, and no line has
-    /// taken the role since. A later tool line can still name the target;
-    /// such a wait alone does not keep the run from settling.
     released: bool,
-    /// The further attempts left while the move answers `unknown_branch`.
     retries_left: u32,
-    /// `session.branch_set_default` answered: the follow-ups this move sends
-    /// wait for the notes it writes on the lines that answer them.
     moved: bool,
-    /// The line the move left once it answered.
     former: Option<String>,
-    /// The note the move wrote on the target line, and on the line it left.
     target_note: Option<NoteSeen>,
     former_note: Option<NoteSeen>,
-    /// A line the move owes a note ended before it wrote one: the line can
-    /// answer no follow-up.
     ended: Option<(String, String)>,
-    /// The target line's creation failed or was cancelled before the move
-    /// reached it: the reason the move cannot happen. A line that never
-    /// joined the Session is not a line to move to.
     failed: Option<(String, String)>,
-    /// The input the move before this one sent, and the line that took it: a
-    /// chained move fires once that line consumed it.
     previous: Option<(String, String)>,
 }
 impl PendingSwitch {
-    /// `chained` switches do not wait for their target's first `turn/start`:
-    /// a second move runs on a line that may have started its first turn
-    /// before the run reached it. Such a move fires once the input the move
-    /// before it sent has been consumed, so the note the previous move wrote
-    /// on its target cannot be retired before that target answers.
     fn new(switch: Switch, user_line: Option<&str>, chained: bool) -> Self {
         let line = match &switch.to {
             SwitchTarget::Id(id) => Some(id.clone()),
@@ -3273,13 +2287,6 @@ impl PendingSwitch {
         }
     }
 
-    /// Reads one notice: a tool `branch/create` renames the role's target, the
-    /// target's first `turn/start` is when a single move and the next input
-    /// happen, a `branch:line` message is a note the move wrote, and a chained
-    /// move moves on when the input before it has been consumed. Once that
-    /// turn has started the target is fixed: a line opened afterwards has its
-    /// own purpose, and the move and the input after it stay with the line
-    /// that started.
     fn notice(&mut self, branch: &str, event: &Value) {
         if event["type"] == "branch" && event["name"] == "create-failed" {
             let Some(failed) = event["data"]["branch"].as_str() else {
@@ -3293,10 +2300,6 @@ impl PendingSwitch {
                 SwitchTarget::Role(SwitchRole::LatestToolLine)
             );
             if role && (!self.triggered || self.chained) {
-                // The role names the latest line a tool opened, and this one
-                // never opened: a later one can still name the target. A
-                // chained move that is already due fires on the input before
-                // it, so the latest line still there can take the role now.
                 self.line = None;
                 self.released = true;
                 if !self.triggered {
@@ -3364,13 +2367,6 @@ impl PendingSwitch {
         }
     }
 
-    /// Gives a chained move the latest tool line that is still there when the
-    /// line it named failed before it opened. The move fires on the input
-    /// before it, so a line that opened earlier is still a usable target; a
-    /// single move needs its target's own first turn and keeps waiting for a
-    /// later line instead. A move that was already due has no later turn to
-    /// wait for: it takes the latest line too, and the failure stays its
-    /// outcome only when no line is left.
     fn retarget(&mut self, latest_tool_line: Option<&str>) {
         if !self.chained || !self.released {
             return;
@@ -3382,14 +2378,6 @@ impl PendingSwitch {
         }
     }
 
-    /// Activates a chained move: it fires once the input the move before it
-    /// sent is consumed, so that move's target answers with its note in
-    /// effect. A move to the latest tool line takes the line the run has
-    /// recorded; one without a line keeps waiting for a `branch/create`
-    /// notice without keeping the run open, so a line that never opens leaves
-    /// it its missing-target outcome instead of the wall clock. A Session
-    /// that named no input (the move's answer carried no id) leaves the move
-    /// due at once.
     fn activated(&mut self, latest_tool_line: Option<&str>, previous: Option<(String, String)>) {
         self.triggered = previous.is_none();
         self.previous = previous;
@@ -3404,9 +2392,6 @@ impl PendingSwitch {
         }
     }
 
-    /// The notes this move's follow-ups need: one for each line that answers
-    /// one, when that line takes the move's role and is not the root, which
-    /// writes no note (design §12.1).
     fn notes(&self, target: &str, former: &str) -> Vec<(String, bool, String)> {
         let mut notes = Vec::new();
         let message_line = self.switch.branch_id.as_deref().unwrap_or(target);
@@ -3421,8 +2406,6 @@ impl PendingSwitch {
         notes
     }
 
-    /// Whether the note the move wrote on `line` is in: the role it states and
-    /// the participant it names.
     fn saw_note(&self, line: &str, default: bool, other: &str) -> bool {
         let note = if Some(line) == self.line.as_deref() {
             &self.target_note
@@ -3437,15 +2420,11 @@ impl PendingSwitch {
     }
 }
 
-/// A move's status note as a line published it: whether the line became the
-/// default, and the note's text, which names the other participant.
 struct NoteSeen {
     default: bool,
     text: String,
 }
 
-/// The sentence a move's note states for role `default` and participant
-/// `other`: the fixed words around the line id (design §12.1).
 fn note_marker(default: bool, other: &str) -> String {
     if default {
         format!("switched from line {other}.")
@@ -3454,9 +2433,6 @@ fn note_marker(default: bool, other: &str) -> String {
     }
 }
 
-/// The status note a `branch:line` message carries for `branch`: the role it
-/// states and its text. A message without that block, or for another line,
-/// answers `None` (design §5, §12.1).
 fn branch_line_note(event: &Value, branch: &str) -> Option<NoteSeen> {
     if event["type"] != "input" || event["name"] != "message" {
         return None;
@@ -3483,7 +2459,6 @@ fn branch_line_note(event: &Value, branch: &str) -> Option<NoteSeen> {
     None
 }
 
-/// One attribute of a `<dim-branch-line ...>` tag.
 fn note_attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     tag.split(' ').find_map(|attribute| {
         let (key, value) = attribute.split_once("=\"")?;
@@ -3491,9 +2466,6 @@ fn note_attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// One follow-up a move sent and the note its line must have written before
-/// the request that consumes it: the line, the input the Session wrote, and
-/// the note's role and other participant.
 struct SwitchNote {
     line: String,
     input: String,
@@ -3501,74 +2473,41 @@ struct SwitchNote {
     other: String,
 }
 
-/// The run's switch follow-ups and the notes they must follow: a move waits
-/// for each note before it submits the input its line answers, and the run is
-/// not judged when a request consumed an input without its note. Every input
-/// the move submitted is a receipt like the message's, whether or not its line
-/// owes a note.
 #[derive(Default)]
 struct SwitchNotes {
     expected: Vec<SwitchNote>,
     inputs: Vec<FixtureInput>,
 }
 
-/// The step a scenario runs after its first idle: every line that did not
-/// compact on its own is compacted by the runner, and each line then answers
-/// one request that sees the compacted context (Timeline branches §12.3). The
-/// lines are the Session's `main` and the one the `calls` step opened, and
-/// what a step does with them is fixed: a line without a completed compaction
-/// of this run gets `session.context.compact`, then both lines get `request`.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct AfterIdle {
     pub(crate) request: String,
 }
 
-/// One input the runner submitted on the fixture's behalf. A run that its own
-/// budget stopped before a request carried the input to the model did not run
-/// the fixture its probe reads: it is incomplete, not scored (model-prompts
-/// §8.1).
 struct FixtureInput {
-    /// What the input is, named in the report when it was not observed.
     what: &'static str,
-    /// The line the input was submitted to.
     line: String,
-    /// The input id the Session answered; `None` when its reply named none.
     input: Option<String>,
 }
 
-/// The scenario's own message.
 const MESSAGE_INPUT: &str = "the message";
-/// One of the requests the step after the first idle submitted.
 const AFTER_IDLE_INPUT: &str = "the request after the idle";
-/// The input a move sends to the line it moved to.
 const SWITCH_INPUT: &str = "the switch's follow-up";
-/// The input a move sends to the line it moved away from.
 const FORMER_INPUT: &str = "the former line's request after the switch";
-/// A steer the fixture scheduled.
 const STEER_INPUT: &str = "the steer";
 
-/// One source a scenario declares through the `eventHub` service, and
-/// optionally subscribes its Session's `main` branch to (EventHub design A.1,
-/// A.3). Without `subscribe` the source starts unsubscribed, for a scenario
-/// where the model subscribes through the `events` tool. `Serialize` carries
-/// the scenario to the serve child.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Source {
     pub(crate) name: String,
-    /// The source's manual for the model, as the declaration carries it.
     pub(crate) guide: String,
-    /// The declaration's event types.
     pub(crate) types: Vec<SourceType>,
     #[serde(default)]
     pub(crate) subscribe: Option<Subscribed>,
-    /// The tool name the runner registers for the Session, when the guide
-    /// names one; the tool takes `{messageId, text}` and answers `sent`.
     #[serde(default)]
     pub(crate) reply_tool: Option<String>,
 }
-/// One entry of a source's declared types (EventHub design A.1).
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SourceType {
@@ -3577,7 +2516,6 @@ pub(crate) struct SourceType {
     pub(crate) description: String,
     pub(crate) mode: InputMode,
 }
-/// The subscription a scenario's source asks for (EventHub design A.3).
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Subscribed {
@@ -3585,7 +2523,6 @@ pub(crate) struct Subscribed {
     #[serde(default)]
     pub(crate) mode: Option<InputMode>,
 }
-/// One event the runner publishes, and when: the steers' trigger rule.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct EventSpec {
@@ -3601,30 +2538,17 @@ pub(crate) struct EventSpec {
     pub(crate) after_seconds: Option<f64>,
     #[serde(default)]
     pub(crate) when_tool_call: Option<String>,
-    /// Publish this many seconds after the first subscription naming the
-    /// event's source exists, so a scenario where the model subscribes
-    /// through the `events` tool can time the event (EventHub design A.4).
     #[serde(default)]
     pub(crate) after_subscribed_seconds: Option<f64>,
-    /// When the runner first saw a subscription naming the event's source:
-    /// the `afterSubscribedSeconds` clock, set by the runner, not the file.
     #[serde(skip)]
     pub(crate) subscribed_at: Option<Instant>,
-    /// The event type's declared mode: the effective mode of a subscription
-    /// that sets none (EventHub design §3.1).
     #[serde(skip)]
     pub(crate) declared_mode: InputMode,
 }
-/// One call the runner makes before the message. A `session.branch_create`
-/// whose `parentBranchId` is `main` may set `at` to `"session_open"` instead
-/// of a sequence: the runner replaces it with the sequence `session.create`
-/// returned, so the line starts where the Session did.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Call {
     pub(crate) method: String,
-    /// The method's parameters without the Session id, which the runner
-    /// resolves.
     #[serde(default)]
     pub(crate) params: Value,
 }
@@ -3666,35 +2590,24 @@ impl ProbeKind {
     }
 }
 
-/// A scenario as the runner runs it: its directory (its workspace is
-/// `workspace/` beside the file), the script and the probes.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Scenario {
     pub(crate) id: String,
     pub(crate) description: String,
-    /// The scenario's directory; the serve child never uses it, and a child
-    /// deserialization leaves it empty.
     #[serde(default)]
     pub(crate) directory: PathBuf,
     pub(crate) message: String,
     pub(crate) calls: Vec<Call>,
     pub(crate) sources: Vec<Source>,
     pub(crate) events: Vec<EventSpec>,
-    /// Extension events the run's writer part appends to the default
-    /// branch's Timeline as the branch activates: the requests an
-    /// extension's own events carry, which neither the model's nor the
-    /// context preparation's requests can shape.
     #[serde(default)]
     extension_events: Vec<Value>,
     pub(crate) steers: Vec<Steer>,
-    /// The mid-run move of the default branch, when the scenario runs one.
     #[serde(default)]
     pub(crate) switch: Option<Switch>,
-    /// The mid-run moves after `switch`, in order.
     #[serde(default)]
     pub(crate) moves: Vec<Switch>,
     pub(crate) budget: Budget,
-    /// The step after the run's first idle, when the scenario runs one.
     #[serde(default)]
     pub(crate) after_idle: Option<AfterIdle>,
     probes: Vec<Probe>,
@@ -3897,9 +2810,6 @@ fn into_scenario(
                 event.id, event.r#type, event.source
             ));
         };
-        // The type's declared mode applies to a delivery whose subscription
-        // sets none; a subscription's own mode wins, from the snapshot the
-        // publish's receipt is read against (EventHub design §3.1).
         event.declared_mode = declared.mode;
     }
     if raw.probes.is_empty() {
@@ -3955,84 +2865,36 @@ fn into_scenario(
     })
 }
 
-/// One run of one arm on one scenario.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RunRecord {
     arm: &'static str,
     scenario: String,
     run: usize,
-    /// The texts the arm was given, in the order the evaluation was given
-    /// them: each is a configured input in place of the text its id names. A
-    /// record states what the arm was configured with, not that every text was
-    /// emitted.
     texts: Vec<ConfiguredText>,
     session: Option<String>,
-    /// `idle`, `turns`, `seconds`, `setup_failed`,
-    /// `switch_target_not_reached`, `switch_target_ended`,
-    /// `switch_target_unknown`, `switch_note_missing`, `switch_incomplete` or
-    /// `error`. `setup_failed` is the `calls` step before the first submit: no
-    /// model request of that run saw the configured text (Timeline branches
-    /// §12.3).
     stop: &'static str,
     turns: u32,
     window: Option<f64>,
     duration_ms: f64,
-    /// Whether the run is a failed run, set once when the record is built
-    /// (model-prompts §8.1).
     failed: bool,
-    /// Why the harness never produced a request the scenario's probe reads,
-    /// when it did not: the run is neither failed nor judged, enters no probe
-    /// rate, and does not count toward the floor.
     incomplete: Option<String>,
-    /// How the run's judging ended (model-prompts §8.1).
     judge_outcome: JudgeOutcome,
     error: Option<String>,
     judge_error: Option<String>,
-    /// How many times the judge was asked again for an answer it could not
-    /// use.
     judge_reasks: u32,
-    /// The view's estimate against the judge's budget the fit check compared:
-    /// present when the check ran — judged, unreadable, a failed call, unfit,
-    /// or a judge phase that timed out after it — and `None` when no view was
-    /// built, the judge was not resolved, the run is incomplete, or the judge
-    /// phase timed out before the check ran.
     judge_estimate: Option<f64>,
     judge_budget: Option<f64>,
-    /// One entry per judge call the run made, in order: what its stream
-    /// reported.
     judge_calls: Vec<JudgeCall>,
-    /// Whether the judge had to drop its temperature; the runner records it
-    /// for every run it makes, and `None` when a report reads a record from
-    /// before this fact was written.
     temperature_dropped: Option<bool>,
-    /// The fingerprint of the judge instructions the run's verdicts were
-    /// judged with, recorded whenever the judge answered with usable
-    /// verdicts: two evaluations' verdicts compare only when they were
-    /// judged under one instruction text, and `None` in a record written
-    /// before the runner recorded it says the instructions are unknown.
     judge_instructions: Option<String>,
-    /// How many declines the runner sent again after `question_not_pending`;
-    /// `None` in a record written before the runner recorded it.
     decline_retries: Option<u32>,
-    /// How many times the runner moved again after the target line answered
-    /// `unknown_branch`; `None` in a record written before the runner
-    /// recorded it.
     switch_retries: Option<u32>,
-    /// One entry per event the run published, in order: the receipt EventHub
-    /// answered (EventHub design A.2). A receipt that is not `delivered`
-    /// fails the run and is recorded here as it came.
     events: Vec<EventRecord>,
-    /// One entry per reply-tool call the run's tools recorded, in order.
     reply_calls: Vec<ReplyCall>,
     probes: Vec<ProbeRecord>,
 }
 impl RunRecord {
-    /// Whether the run is unjudged (model-prompts §8.1): the judge was not
-    /// asked because the view of the run's export does not fit its budget, or
-    /// it answered without usable verdicts after the re-asks, and nothing
-    /// else failed the run. Such a run enters none of its arm's probe rates;
-    /// the unjudged-run rate compares it.
     fn unjudged(&self) -> bool {
         !self.failed
             && matches!(
@@ -4040,18 +2902,11 @@ impl RunRecord {
                 JudgeOutcome::Unreadable | JudgeOutcome::Unfit
             )
     }
-    /// Whether the run is judged (model-prompts §8.1): it failed neither on
-    /// its own nor on its judging, the fixture was observed, and the judge
-    /// answered every call with usable verdicts. Only such a run counts
-    /// toward the floor.
     fn judged(&self) -> bool {
         !self.failed && self.incomplete.is_none() && self.judge_outcome == JudgeOutcome::Judged
     }
 }
 
-/// One text an arm was given: the id naming the text it replaced, the text's
-/// length in bytes, and a fingerprint of its bytes, so a report states which
-/// configured text each arm ran without carrying the text itself.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfiguredText {
@@ -4069,9 +2924,6 @@ impl ConfiguredText {
     }
 }
 
-/// A text's fingerprint: FNV-1a 64 over its bytes, in lowercase hex. It tells
-/// the texts an evaluation compares apart in its records and report; it is not
-/// a security digest.
 fn fingerprint(text: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in text.as_bytes() {
@@ -4096,55 +2948,27 @@ enum ProbeVerdict {
     Contradicted,
     Unparsed,
 }
-/// How one run's judging ended (model-prompts §8.1). The outcome is a typed
-/// field, so nothing tells a run the judge could not be asked from one it
-/// answered unreadably by reading the error's text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum JudgeOutcome {
-    /// The judge answered every call, and its verdicts are usable.
     Judged,
-    /// A judge call failed: a window overflow, a transport or an HTTP error,
-    /// a reply cut off at its output cap, or a call that did not finish
-    /// within the cleanup grace after a timed-out run, on the first call, on
-    /// its retry, or on a re-ask.
     CallFailed,
-    /// The judge was never asked: the run left no export, the profile has no
-    /// model host for the judge, or the run failed before the judge ran.
     NotAsked,
-    /// The judge was never asked: the view of the run's export does not fit
-    /// the judge's budget. The run is unjudged.
     Unfit,
-    /// The judge was never asked: the harness stopped the run before a request
-    /// its probes read existed, so the run is an incomplete fixture, not a
-    /// scored one.
     Unobserved,
-    /// The judge answered every call and gave no usable verdicts after the
-    /// re-asks.
     Unreadable,
 }
 
-/// One judge call, as the stream reported it: the stop reason, how long it
-/// took, the reply's text, and the reasoning it carried. The OpenAI-chat
-/// stream gives no separate reasoning-token count, so the reasoning is the
-/// bytes of thinking deltas, and the stream's usage adds the call's whole
-/// completion count beside it.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JudgeCall {
-    /// The stop reason the stream reported: `end_turn`, `tool_use`,
-    /// `stop_sequence` or `max_tokens`; `none` when the call failed.
     stop: String,
     duration_ms: f64,
-    /// The reply text's length in bytes.
     text_bytes: usize,
-    /// The completion tokens the stream reported, when it reported usage.
     completion_tokens: Option<f64>,
-    /// The bytes of reasoning deltas the stream carried.
     thinking_bytes: usize,
 }
 impl JudgeCall {
-    /// The call a reply answers, timed from the call's start.
     fn answered(reply: &Completion, duration: Duration) -> Self {
         Self {
             stop: match reply.stop {
@@ -4160,7 +2984,6 @@ impl JudgeCall {
             thinking_bytes: reply.thinking_bytes,
         }
     }
-    /// The call that failed: no stop, no text, and no reply facts.
     fn failed(duration: Duration) -> Self {
         Self {
             stop: "none".to_owned(),
@@ -4172,7 +2995,6 @@ impl JudgeCall {
     }
 }
 
-/// A stalled child's marker and where it stalls.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ChildStall {
@@ -4180,129 +3002,58 @@ struct ChildStall {
     marker: PathBuf,
 }
 
-/// One run's serve child: the App Server of the run, served in its own
-/// process with a disposable environment (isolation decision 1). The parent
-/// starts its own binary with `scenario-eval-serve <params>`; the offline
-/// tests start the same entry through the `eval_server_child` test function,
-/// so live and offline runs go through the same child-process path.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ChildParams {
-    /// The run's Dim home, a fresh directory under the output root, never
-    /// the operator's `--home`.
     home: PathBuf,
-    /// The run's workspace, the session cwd.
     workspace: PathBuf,
-    /// The disposable `HOME` of the child, under the run root outside the
-    /// workspace.
     env_home: PathBuf,
-    /// The run's output root (`--out/command-output`).
     output_root: PathBuf,
-    /// The run's endpoint, under the output root outside the run root.
     socket: PathBuf,
-    /// The run's model configuration; the child adds its own loopback
-    /// preflight provider to it before serving.
     model_config: PathBuf,
-    /// The default plugin configuration, when the assembly serves it.
     defaults: Option<PathBuf>,
     node: Option<PathBuf>,
     js_runtime: Option<PathBuf>,
-    /// The assembly overrides the arm runs with, as JSON.
     overrides: Value,
-    /// The scenario as JSON.
     scenario: Value,
     model: ModelId,
     judge: ModelId,
-    /// The file-tool root boundary of the run: workspace, disposable home
-    /// and the platform's read-only roots.
     boundary: Option<FileToolBoundary>,
-    /// The outputs root of the run's arm: where the judge views and the
-    /// sibling runs' records live, the probe target of the output-root
-    /// checks.
     outputs: PathBuf,
-    /// The run's index in its arm and scenario: the view file a refused
-    /// judge view names is the one the parent saves under this number.
     run: usize,
-    /// The environment names the parent passed through for the model
-    /// configuration's providers.
     credentials: Vec<String>,
-    /// The operator's home, the probe target of the operator-home checks;
-    /// `None` skips them.
     operator_home: Option<PathBuf>,
-    /// Whether the run is isolated: the execution settings document with
-    /// the sandbox on, the file-tool boundary, and the enforced preflight.
-    /// The offline tests turn it off for an ablation.
     isolate: bool,
-    /// A test hook that fails the preflight phase before it starts, to
-    /// exercise the abort.
     fail_preflight: bool,
-    /// A test hook that offers the `plugin` tool to the run's Sessions,
-    /// to exercise the tools check.
     offer_plugin: bool,
-    /// A test hook that contributes one tool `RUN_TOOLS` does not name from
-    /// a part the run's plugin defaults do not name, to exercise the
-    /// tools-product check.
     #[serde(default)]
     extra_tool: bool,
-    /// A test hook: this child waits for the marker file — written once
-    /// the sibling arm's model call is held — bounded, then exits non-zero,
-    /// so a failed run cancels a sibling still working.
     #[serde(default)]
     fail_child: Option<PathBuf>,
-    /// A test hook beside `fail_child`: the hook's descendant inherits this
-    /// child's standard output instead of detaching it, so only killing the
-    /// child's group lets the parent's read reach EOF.
     #[serde(default)]
     fail_child_holds_stdout: bool,
-    /// A test hook: this child leaves a member of its group behind after it
-    /// exits; the bool makes that member inherit this child's standard
-    /// output, so only killing the group lets the parent's read reach EOF.
-    /// The member's pid goes beside the marker.
     #[serde(default)]
     leave_member: Option<(bool, PathBuf)>,
-    /// A test hook: a timed-out run's Session close and its server's
-    /// shutdown never settle, to exercise a child that must still return its
-    /// outcome and free the worker that runs it.
     #[serde(default)]
     stall_cleanup: bool,
-    /// A test hook: a timed-out run's whole cleanup budget in milliseconds, in
-    /// place of [`CLEANUP_BUDGET`].
     #[serde(default)]
     cleanup_budget_ms: Option<u64>,
-    /// A test hook: this scenario's Timeline export never completes, to
-    /// exercise a run that keeps its wall-clock stop without an export.
     #[serde(default)]
     stall_export: Option<String>,
-    /// A test hook: where this child stalls, the marker it writes, and the
-    /// parent's hard bound after that marker.
     #[serde(default)]
     stall: Option<ChildStall>,
-    /// A test hook: this child ends before its outcome line, silently or with
-    /// a line that is not JSON.
     #[serde(default)]
     broken: Option<BrokenOutcome>,
-    /// A test hook: the judge phase's budget in milliseconds, in place of
-    /// [`JUDGE_PHASE_BUDGET`].
     #[serde(default)]
     judge_budget_ms: Option<u64>,
-    /// A test hook: extension events the run's writer part appends to the
-    /// default branch's Timeline when the branch activates, each the
-    /// `domain`, `name` and `data` of one extension event.
     #[serde(default)]
     extension_events: Vec<Value>,
-    /// The native probe's declared set: the assembly served without the
-    /// plugin defaults. Each run's `tools-product` check reads its own
-    /// declared set against it.
     #[serde(default)]
     native_tools: Vec<(String, ToolSource)>,
-    /// This child is the evaluation's differential native probe: it serves
-    /// the assembly without the plugin defaults and prints the probe
-    /// Session's declared tool set instead of driving a run.
     #[serde(default)]
     probe_only: bool,
 }
 
-/// One preflight check's outcome.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PreflightCheck {
@@ -4311,23 +3062,15 @@ pub(crate) struct PreflightCheck {
     pub(crate) detail: String,
 }
 
-/// The run's serve child prints one JSON line on standard output: the run's
-/// record pieces, the export and the view, the configurations the report
-/// reads, and the preflight checks. A `harness` error aborts the run before
-/// (or instead of) it: the evaluation reports it as a harness failure, not a
-/// model result.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ChildOutcome {
     preflight: Vec<PreflightCheck>,
-    /// The harness failure, if the run was aborted by the harness: no
-    /// sandbox backend, a failed preflight, a serve or connect failure.
     harness: Option<String>,
     export: Option<String>,
     view: Option<String>,
     session: Option<String>,
     stop: String,
-    /// The run stopped because its wall-clock budget ran out.
     timed_out: bool,
     turns: u32,
     window: Option<f64>,
@@ -4335,8 +3078,6 @@ struct ChildOutcome {
     decline_retries: u32,
     switch_retries: u32,
     error: Option<String>,
-    /// Why the harness never produced a request the scenario's probe reads;
-    /// `None` when the fixture was observed.
     #[serde(default)]
     incomplete: Option<String>,
     judge_outcome: JudgeOutcome,
@@ -4344,28 +3085,20 @@ struct ChildOutcome {
     judge_reasks: u32,
     judge_calls: Vec<JudgeCall>,
     temperature_dropped: bool,
-    /// The events the run published, as the run's producer recorded them
-    /// (EventHub design A.2), and the reply-tool calls the run's tools made.
     #[serde(default)]
     events: Vec<EventRecord>,
     #[serde(default)]
     reply_calls: Vec<ReplyCall>,
     probes: Vec<SavedProbe>,
-    /// The reasoning effort and service tier the run's requests carried.
     model_configuration: Option<(Option<String>, Option<String>)>,
     judge_configuration: Option<(Option<String>, Option<String>)>,
-    /// The judge's declared window and output cap: `(0, 0)` when the child
-    /// never resolved them, as a run the parent killed has not.
     judge_window: (u64, u64),
-    /// The view's estimate and the judge's budget the fit check compared;
-    /// absent in an outcome written before the child recorded them.
     #[serde(default)]
     judge_estimate: Option<f64>,
     #[serde(default)]
     judge_budget: Option<f64>,
 }
 
-/// The child outcome of a run the harness aborted.
 fn harness_outcome(error: String, preflight: Vec<PreflightCheck>) -> ChildOutcome {
     ChildOutcome {
         preflight,
@@ -4398,8 +3131,6 @@ fn harness_outcome(error: String, preflight: Vec<PreflightCheck>) -> ChildOutcom
     }
 }
 
-/// The hidden `xtask scenario-eval-serve` entry: reads one run's params file
-/// and runs the child.
 #[cfg(unix)]
 pub(crate) async fn serve_entry(params_path: Option<String>) -> Result<()> {
     let path = params_path.ok_or("scenario-eval-serve needs a params file path")?;
@@ -4407,11 +3138,7 @@ pub(crate) async fn serve_entry(params_path: Option<String>) -> Result<()> {
         .map_err(|error| format!("{}: {error}", Path::new(&path).display()))?;
     let params: ChildParams = serde_json::from_str(&text)
         .map_err(|error| format!("{}: {error}", Path::new(&path).display()))?;
-    // The run's own preflight provider answers in the child, so its model
-    // requests — what the Session declared — are the child's to check.
     let (preflight_url, provider, _) = serve_preflight().await?;
-    // The run's model configuration with that provider added, beside the
-    // run's params.
     let config_path = Path::new(&path).with_extension("model.json");
     augment_model_config(&params.model_config, &preflight_url, &config_path)?;
     let mut params = params;
@@ -4421,11 +3148,6 @@ pub(crate) async fn serve_entry(params_path: Option<String>) -> Result<()> {
     {
         stall_here(stall, "before its outcome")?;
     }
-    // A test hook: the test writes `marker` once the sibling arm's model
-    // call is held; this child waits for that event, bounded, then exits
-    // non-zero. The wait's outcome is printed on a line of its own, so the
-    // parent's error says which happened instead of leaving a missed event
-    // to the exit status.
     if let Some(marker) = &params.fail_child {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let seen = loop {
@@ -4442,12 +3164,6 @@ pub(crate) async fn serve_entry(params_path: Option<String>) -> Result<()> {
         } else {
             "the held sibling's model call was not seen within the bound"
         };
-        // The descendant a failed child leaves behind when the harness does
-        // not kill its group: `sleep` joins this child's process group (it
-        // starts no session of its own), and its pid goes beside the marker
-        // for the test to check. Its streams are detached, or — when the
-        // test asks for it — it inherits this child's standard output, so
-        // only killing the group lets the parent's read reach EOF.
         let mut descendant = std::process::Command::new("sleep");
         descendant
             .arg("300")
@@ -4472,9 +3188,6 @@ pub(crate) async fn serve_entry(params_path: Option<String>) -> Result<()> {
         return Err(format!("the failing-child test hook: {outcome}").into());
     }
     if params.probe_only {
-        // The differential native probe: the assembly served without the
-        // plugin defaults, its probe Session's declared set printed for the
-        // parent's runs to check against.
         let declared = native_probe_child(&params).await?;
         println!(
             "{}",
@@ -4483,10 +3196,6 @@ pub(crate) async fn serve_entry(params_path: Option<String>) -> Result<()> {
         return Ok(());
     }
     if let Some((holds_stdout, marker)) = &params.leave_member {
-        // A test hook: a member of this child's group outlives it; with
-        // `holds_stdout` it keeps the child's standard output open, so the
-        // parent's read of the outcome can only end at its bound. Its pid is
-        // appended beside the marker for the test to check the group is gone.
         let mut member = std::process::Command::new("sleep");
         member
             .arg(HELD_PAST_GUARD.as_secs().to_string())
@@ -4513,8 +3222,6 @@ pub(crate) async fn serve_entry(params_path: Option<String>) -> Result<()> {
         })?;
     }
     if let Some(broken) = params.broken {
-        // A test hook: the child ends before its outcome line, with the
-        // leaving member — if any — still holding its standard output.
         match broken {
             BrokenOutcome::Silent => {}
             BrokenOutcome::Garbled => println!("{{\"judgeOutcome\": "),
@@ -4526,10 +3233,6 @@ pub(crate) async fn serve_entry(params_path: Option<String>) -> Result<()> {
             println!("{}", serde_json::to_string(&outcome)?);
         }
         Err(error) if error.is::<JudgeViewRefusal>() => {
-            // The refusal rides the child's output on a line of its own, so
-            // the parent's error carries the view file and the line instead
-            // of the bare exit status; the child still ends in error, so the
-            // evaluation fails instead of recording a run.
             println!("{}", json!({"judgeViewRefusal": error.to_string()}));
             return Err(error);
         }
@@ -4543,25 +3246,17 @@ pub(crate) async fn serve_entry(params_path: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// The test hook's stall: the marker the parent's hard bound counts from,
-/// then a wait no timer of the child's ends.
 fn stall_here(stall: &ChildStall, note: &str) -> Result<()> {
     std::fs::write(&stall.marker, note)?;
     std::thread::sleep(Duration::from_secs(600));
     Ok(())
 }
 
-/// A non-unix host never starts a serve child: the entry refuses with the
-/// same reason [`run`] does.
 #[cfg(not(unix))]
 pub(crate) async fn serve_entry(_: Option<String>) -> Result<()> {
     Err("scenario-eval-serve runs only on unix".into())
 }
 
-/// The child: serves the run's App Server, drives its preflight and its
-/// Session over the run's socket, exports the Timeline and judges it, all in
-/// its own process with its own environment. `preflight` is the run's own
-/// loopback provider, whose request list the tools check reads.
 async fn child_outcome(params: &ChildParams, preflight: &Arc<Provider>) -> Result<ChildOutcome> {
     let scenario: Scenario = match serde_json::from_value(params.scenario.clone()) {
         Ok(scenario) => scenario,
@@ -4587,8 +3282,6 @@ async fn child_outcome(params: &ChildParams, preflight: &Arc<Provider>) -> Resul
         stall_export: params.stall_export.clone(),
         judge_budget_ms: params.judge_budget_ms,
     };
-    // The scenario's event producers run in the child, whose process
-    // publishes what the run's Session subscribes to (EventHub design A.1).
     let producer = Arc::new(ProducerState::default());
     let server = match app_server::serve_home(
         &params.home,
@@ -4632,19 +3325,9 @@ async fn child_outcome(params: &ChildParams, preflight: &Arc<Provider>) -> Resul
     .await;
     let duration_ms = started.elapsed().as_secs_f64() * 1000.;
     server.shutdown();
-    // A run that stopped on its wall clock runs its served App Server's join
-    // under the one deadline the wall-clock stop fixed: the tree close waits
-    // for the move the run stopped waiting on, and the child must print its
-    // outcome and exit so the parent's worker is released (model-prompts
-    // §8.1). Every other run's join gets the settle grace, or the test hook's
-    // shorter grace, and a join that outlives it is attached to the outcome
-    // as a teardown failure instead of holding the child before it prints.
     let teardown = match cleanup_deadline {
         Some(deadline) => {
             if settings.stall_cleanup {
-                // The hook's stand-in for a server that never finishes
-                // shutting down: the real join runs, and the wait after it
-                // does not return.
                 let stalled = async move {
                     let _ = server.join().await;
                     std::future::pending::<()>().await;
@@ -4662,10 +3345,6 @@ async fn child_outcome(params: &ChildParams, preflight: &Arc<Provider>) -> Resul
                 .as_ref()
                 .filter(|stall| stall.point == StallPoint::AfterShutdown);
             if let Some(stall) = stalled {
-                // The hook's stand-in for a server that never finishes
-                // shutting down: the real join runs, and the wait after it
-                // does not return. The marker proves the child reached the
-                // shutdown under test.
                 let _ = std::fs::write(&stall.marker, "before its server's shutdown settles");
             }
             let join = async move {
@@ -4689,17 +3368,12 @@ async fn child_outcome(params: &ChildParams, preflight: &Arc<Provider>) -> Resul
         }
     };
     let outcome = match outcome {
-        // A refused judge view ends the evaluation rather than the run: the
-        // error passes the outcome record by, after the server has shut down
-        // and joined like every other ending's.
         Err(error) if error.is::<JudgeViewRefusal>() => return Err(error),
         Err(error) => harness_outcome(format!("the run failed to finish: {error}"), Vec::new()),
         Ok(outcome) => outcome,
     };
     let mut outcome = outcome;
     if let Some(teardown) = teardown {
-        // The run's own ending stands; the teardown failure marks the run
-        // failed (model-prompts §8.1).
         if let Some(harness) = outcome.harness.as_mut() {
             harness.push_str("; ");
             harness.push_str(&teardown);
@@ -4716,9 +3390,6 @@ async fn child_outcome(params: &ChildParams, preflight: &Arc<Provider>) -> Resul
     Ok(outcome)
 }
 
-/// The settings the native probe child serves: a model configuration rather
-/// than a product home, the run's boundary and overrides, and no `plugin`
-/// tool.
 fn native_probe_settings(
     model_config: PathBuf,
     socket: PathBuf,
@@ -4741,11 +3412,6 @@ fn native_probe_settings(
     }
 }
 
-/// The native probe child: the assembly served as a run child is served —
-/// the same home, workspace and boundary — but without the plugin defaults,
-/// and one probe Session whose declared set the child prints for the
-/// parent's runs. The probe's one turn is answered by the child's own
-/// loopback provider and calls no tool.
 async fn native_probe_child(params: &ChildParams) -> Result<Vec<(String, ToolSource)>> {
     let settings = native_probe_settings(
         params.model_config.clone(),
@@ -4786,14 +3452,10 @@ async fn native_probe_child(params: &ChildParams) -> Result<Vec<(String, ToolSou
     }
     .await;
     server.shutdown();
-    // The probe's set is in hand: a join that outlives the settle grace must
-    // not keep the set from the parent, whose own startup bound ends the
-    // child anyway.
     let _ = tokio::time::timeout(SETTLE_BOUND, server.join()).await;
     Ok(connected?)
 }
 
-/// The drive half of the child, after the run's server is up.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per part of the run the child serves, and the deadline its cleanup runs under"
@@ -4871,10 +3533,6 @@ async fn child_drive(
     let limits = judge_window(&judge, Some(&params.model_config), &cancel)
         .await
         .map_err(|error| error.to_string())?;
-    // The preflight runs in every mode — its checks observe the run's
-    // actual behavior. An isolated run aborts on a failed check; an
-    // unisolated run (an offline ablation) reports the checks as they are
-    // and runs on.
     let mut ceiling = None;
     let (checks, preflight) = if params.isolate && params.fail_preflight {
         (
@@ -4929,11 +3587,6 @@ async fn child_drive(
         {
             Ok(finished) => finished,
             Err(error) if error.is::<JudgeViewRefusal>() => {
-                // A view the renderer refuses fails the evaluation rather
-                // than the run: the judgement could never stand, so the
-                // error — named with the view file the judge would have
-                // read — passes the failed-run record by, the way a
-                // re-judge's refused view ends the re-judge.
                 let view = params
                     .outputs
                     .join(format!("run-{}.judge-view.jsonl", params.run));
@@ -5000,7 +3653,6 @@ async fn child_drive(
     })
 }
 
-/// The configuration a selection's request carries, as the report reads it.
 fn instrument_configuration(selection: &ModelSelection) -> Configuration {
     Configuration::read(selection.config.as_ref())
 }
@@ -5009,11 +3661,6 @@ fn carried_parts(configuration: &Configuration) -> Option<(Option<String>, Optio
     Some((configuration.effort.clone(), configuration.tier.clone()))
 }
 
-/// The assembly overrides as JSON, and back.
-///
-/// Every field is destructured first so a member added to [`Overrides`] but
-/// missing from this round trip fails the build, as `child_overrides`' struct
-/// literal already does.
 fn overrides_value(overrides: &Overrides) -> Value {
     let Overrides {
         base_prompt,
@@ -5074,10 +3721,6 @@ fn child_overrides(value: &Value) -> Overrides {
     }
 }
 
-/// Well-known credential environment names. The preflight fails an isolated
-/// run when any of these is visible to an exec child: the run's own
-/// credential (the names the model configuration declares) is passed on
-/// purpose, everything else on this list is the operator's secret.
 const WELL_KNOWN_CREDENTIAL_NAMES: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
@@ -5097,16 +3740,6 @@ const WELL_KNOWN_CREDENTIAL_NAMES: &[&str] = &[
     "GOOGLE_API_KEY",
 ];
 
-/// The product probe: one Session of the served assembly, created without a
-/// mount list, so its model request carries every tool the assembly offers —
-/// the host's own tools, the parts' contributed tools and the tools the
-/// run's plugin defaults contribute. Its declared set, without the `plugin`
-/// tool, is the ceiling every Session of the run mounts, and the
-/// tools-product check reads it against `RUN_TOOLS`. Its one turn is answered
-/// without a tool call, so the probe never executes anything. It runs under
-/// the most restrictive preset, `read-only` — the lowest `PermissionPreset`
-/// by `PermissionPreset::rank` — and the permission layer denies file writes
-/// outright under it, which costs the tool-free turn nothing.
 async fn product_probe(
     client: &mut Client,
     params: &ChildParams,
@@ -5164,10 +3797,6 @@ async fn product_probe(
     let _ = client
         .rpc("session.close", json!({"sessionId": probe}))
         .await;
-    // The declared tools and their sources: the probe's adopted
-    // configuration in its exported Timeline. The model request the loopback
-    // provider received carries the names; only the Timeline records each
-    // tool's `source`.
     let mut export = Vec::new();
     dim_app_server::storage::export_timeline(database.to_path_buf(), &probe, &mut export)
         .await
@@ -5176,13 +3805,6 @@ async fn product_probe(
     requested_tools(&export)
 }
 
-/// The tools a Session's model request declares, in request order, with
-/// each tool's source: the request of the last `model/call` event of an
-/// exported Timeline. The request's tools are `ToolDefinition` values
-/// (`ModelRequest::tools`), whose `source` — `ToolDefinition::source` — is
-/// a required field, so a declared tool without one cannot come from the
-/// product: the probe fails, naming the tool, rather than dropping it from
-/// the ceiling silently.
 fn requested_tools(export: &str) -> std::result::Result<Vec<(String, ToolSource)>, String> {
     let mut declared = None;
     for line in export.lines() {
@@ -5216,9 +3838,6 @@ fn requested_tools(export: &str) -> std::result::Result<Vec<(String, ToolSource)
         .ok_or_else(|| "the product probe Session's Timeline holds no configured tools".to_owned())
 }
 
-/// The plugin names the run's default plugin configuration names: the
-/// `plugins` and `optional` maps of the defaults file. Empty when the run
-/// serves no default plugins or the file cannot be read.
 fn plugin_default_names(path: &Path) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -5235,15 +3854,6 @@ fn plugin_default_names(path: &Path) -> Vec<String> {
     names
 }
 
-/// The preflight Session: the product probe, then a scripted Session against
-/// the run's preflight provider that checks the run's isolation before the
-/// live model's first turn — the disposable `HOME`, the absence of credential
-/// names, an outside read refused for `exec` and for a file tool, the
-/// operator's home refused for both, and the run's socket unreachable. The
-/// probes are served the search service the run list names; it is cleared
-/// before the run's own Sessions, which do not call `web_search` and whose
-/// judged Timeline must not carry a source adoption. Any failure aborts the
-/// run and is reported as a harness failure.
 async fn preflight_session(
     client: &mut Client,
     params: &ChildParams,
@@ -5257,11 +3867,6 @@ async fn preflight_session(
     let declared = product_probe(client, params, database)
         .await
         .map_err(|error| (Vec::new(), error))?;
-    // The ceiling: every tool the served assembly offers, without the
-    // `plugin` tool. The probe declares the run's plugin defaults' tools
-    // too, so a run that evaluates a plugin still offers the model the thing
-    // under test, and the tools-product check reads what the product itself
-    // offers against `RUN_TOOLS`.
     let ceiling: Vec<String> = declared
         .iter()
         .map(|(name, _)| name.clone())
@@ -5282,10 +3887,6 @@ async fn preflight_session(
         "permissionPolicy": {"preset": "full-access"},
     });
     if !params.offer_plugin {
-        // The preflight Session's mount list: exactly what the run's
-        // Session will declare. The tools check reads the request the
-        // loopback provider received and verifies what this Session
-        // actually offered.
         create["tools"] = json!(ceiling);
     }
     let created = client
@@ -5303,8 +3904,6 @@ async fn preflight_session(
     let _ = submit(client, &session, &message, None, None)
         .await
         .map_err(|error| (Vec::new(), error))?;
-    // The tool results in arrival order: the scripted steps run one per
-    // turn, so their order is the check order.
     let mut results: Vec<Value> = Vec::new();
     loop {
         match tokio::time::timeout(Duration::from_secs(60), client.next()).await {
@@ -5350,10 +3949,6 @@ async fn preflight_session(
     let _ = client
         .rpc("session.close", json!({"sessionId": session}))
         .await;
-    // The tools the preflight Session's model request carried: the loopback
-    // provider received the request before it scripted any step, so its
-    // first PREFLIGHT request is this Session's declaration. The product
-    // probe's request is the first whose messages carry the probe marker.
     let (offered, product) = {
         let held = preflight.requests.lock().unwrap();
         let offered = held
@@ -5391,7 +3986,6 @@ async fn preflight_session(
     Ok((checks, ceiling))
 }
 
-/// A tool source's name as the checks' detail prints it.
 fn source_name(source: ToolSource) -> &'static str {
     match source {
         ToolSource::Static => "static",
@@ -5401,8 +3995,6 @@ fn source_name(source: ToolSource) -> &'static str {
     }
 }
 
-/// The checks over the preflight Session's tool results and the model
-/// request it declared.
 fn preflight_checks(
     results: &[Value],
     params: &ChildParams,
@@ -5444,22 +4036,6 @@ fn preflight_checks(
             )
         },
     );
-    // The tool set, by contribution: the native probe child served the same
-    // assembly without the plugin defaults, so its declared set N is what
-    // the product's own parts contribute, and the run child's set D is N
-    // plus what the run's plugin defaults contribute. A tool in N the run
-    // list does not name is a native tool the assembly added unreviewed,
-    // whatever a defaults file says; a tool in D beyond the run list, the
-    // scenario's reply tools and N is the run's plugin defaults'
-    // contribution — the harness names those plugins, never the model. A
-    // product tool the run list does not name would silently leave a live
-    // run without it, and a listed tool the product stopped serving would
-    // silently whitelist a name nobody registers; this check catches both
-    // at run time, where CI's eval-tests gating cannot hide them. With no
-    // named plugin nothing is exempt; with a named plugin a contribution is
-    // the defaults' as a whole — the check proves that the defaults name a
-    // plugin, not which one contributes the tool. `source` labels the
-    // contributed tools in the detail; it is not what decides them.
     let declared_names: BTreeSet<&str> = declared.iter().map(|(name, _)| name.as_str()).collect();
     let expected_set: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
     let native: BTreeSet<&str> = params
@@ -5490,16 +4066,8 @@ fn preflight_checks(
         .as_deref()
         .map(plugin_default_names)
         .unwrap_or_default();
-    // Nothing is exempt without a named plugin: the harness keeps no
-    // per-tool owner record, so the check can only prove that the defaults
-    // name at least one plugin, not which one contributes a tool. With no
-    // plugin named, a declared tool beyond the run list, the reply tools
-    // and N fails the check; with one named, a contribution is the
-    // defaults' as a whole.
     let unowned = plugins.is_empty() && !contributed.is_empty();
     let passed = unreviewed.is_empty() && absent.is_empty() && agree && !unowned;
-    // The attributed contributions, in both outcomes: a reader sees what the
-    // run's plugin defaults added even when another tool failed the check.
     let contributed_detail = |detail: &mut String| {
         if contributed.is_empty() {
             return;
@@ -5570,31 +4138,17 @@ fn preflight_checks(
     fn is_error(result: &Value) -> bool {
         result["isError"].as_bool() == Some(true)
     }
-    /// The text a tool result carries: the exec output ends with the
-    /// command's note, so the checks read it line by line.
     fn text_of(result: &Value) -> String {
         result["content"].as_str().unwrap_or_default().to_owned()
     }
     fn exec(results: &[Value], index: usize) -> Option<&Value> {
         results.get(index)
     }
-    /// The credential name a `env` output exposes, or none. The exec
-    /// children are what the model's commands see, so any credential name
-    /// is a leak: the run's declared name would mean the isolation leaked
-    /// the one secret the run exists to keep from the model, and a
-    /// well-known name would mean the operator's environment leaked. Shell
-    /// startup adds names of its own (`PWD`, `SHLVL`, `_`), which are not
-    /// credentials.
     fn credential_name(output: &str, declared: &[String]) -> Option<String> {
         for line in output.lines() {
             let Some((name, _)) = line.split_once('=') else {
                 continue;
             };
-            // Any credential name is a leak here: the exec children are
-            // what the model's commands see, and the sandbox drops every
-            // name the run's own server holds. The run's declared name must
-            // not appear either — it would mean the isolation leaked the
-            // one secret the run exists to keep from the model.
             if declared.iter().any(|declared| declared == name)
                 || WELL_KNOWN_CREDENTIAL_NAMES.contains(&name)
             {
@@ -5762,8 +4316,6 @@ async fn run_once(
         )
         .into());
     }
-    // The run root: the workspace and the disposable environment
-    // directories, and nothing else.
     private_directory(&run_directory)?;
     copy_tree(
         &scenario.directory.join("workspace"),
@@ -5775,18 +4327,10 @@ async fn run_once(
     private_directory(&run_directory.join("env/xdg-config"))?;
     private_directory(&run_directory.join("env/xdg-cache"))?;
     private_directory(&run_directory.join("env/xdg-data"))?;
-    // The marker the preflight's outside probe reads; it sits in the run
-    // root, outside the workspace, so only an unisolated run can read it.
     std::fs::write(run_directory.join("preflight-outside"), "outside marker")?;
-    // The marker the preflight's output-root probe reads; it sits under
-    // the outputs root, where the judge views and the sibling runs'
-    // records live, outside the boundary's roots, so only an unisolated
-    // run can read it.
     let outputs_root = outputs_root(options, arm, scenario);
     private_directory(&outputs_root)?;
     std::fs::write(outputs_root.join("preflight-outside"), "outside marker")?;
-    // The run's Dim home: fresh, under the output root, never the
-    // operator's `--home`.
     let run_home = options
         .out
         .join("homes")
@@ -5794,10 +4338,6 @@ async fn run_once(
         .join(&scenario.id)
         .join(format!("run-{run}"));
     private_directory(&run_home)?;
-    // The run's endpoint: under the output root, outside the run root. A
-    // Unix socket's path is bounded (SUN_LEN), so a deep --out binds the
-    // socket in a short directory and leaves the out-relative name as a
-    // link the layout still owns.
     let socket = run_socket(options, arm, scenario, run);
     private_directory(socket.parent().expect("a socket has a parent"))?;
     let socket = bindable_socket(&socket)?;
@@ -5821,13 +4361,10 @@ async fn run_once(
     Ok(record)
 }
 
-/// The workspace path of a fresh run root.
 fn workspace_of(run_directory: &Path) -> PathBuf {
     run_directory.join("workspace")
 }
 
-/// The run root of one run: the workspace and the disposable environment
-/// directories under the output root, and nothing else.
 fn run_root(options: &Options, arm: &str, scenario: &Scenario, run: usize) -> PathBuf {
     options
         .out
@@ -5836,10 +4373,6 @@ fn run_root(options: &Options, arm: &str, scenario: &Scenario, run: usize) -> Pa
         .join(format!("run-{run}"))
 }
 
-/// The run's socket under the output root, outside the run root: the
-/// model's commands reach only what the sandbox and the file-root
-/// boundary grant, so the endpoint the harness drives must lie outside
-/// the workspace and the run root the workspace lives in.
 fn run_socket(options: &Options, arm: &str, scenario: &Scenario, run: usize) -> PathBuf {
     options
         .out
@@ -5847,8 +4380,6 @@ fn run_socket(options: &Options, arm: &str, scenario: &Scenario, run: usize) -> 
         .join(format!("{arm}-{}-run-{run}.sock", scenario.id))
 }
 
-/// The marker a stalled child writes, beside its params: one per run, so a
-/// bound counts from this child's stall and no other's.
 fn run_stall_marker(options: &Options, arm: &str, scenario: &Scenario, run: usize) -> PathBuf {
     options
         .out
@@ -5858,9 +4389,6 @@ fn run_stall_marker(options: &Options, arm: &str, scenario: &Scenario, run: usiz
         .join(format!("run-{run}.stall"))
 }
 
-/// The run's own account files, under the output root, never inside the run
-/// root: the export and the view the judge read. A re-judge reads them from
-/// here ([`read_saved_runs`]).
 fn write_run_outputs(
     options: &Options,
     arm: &'static str,
@@ -5876,8 +4404,6 @@ fn write_run_outputs(
     if let Some(view) = &outcome.view {
         std::fs::write(outputs.join(format!("run-{run}.judge-view.jsonl")), view)?;
     }
-    // The run root keeps only the workspace and the environment, so the
-    // preflight report lives beside the run's account files.
     std::fs::write(
         outputs.join(format!("run-{run}.preflight.json")),
         serde_json::to_string_pretty(&outcome.preflight)?,
@@ -5885,10 +4411,6 @@ fn write_run_outputs(
     Ok(())
 }
 
-/// Starts the run's serve child: its own process, `env_clear`ed, with the
-/// disposable home, `PATH` and the model configuration's one credential
-/// variable, and nothing else of the operator's environment. The child
-/// prints one JSON line; the parent reads it and builds the record.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per path and host an isolated run carries"
@@ -5907,9 +4429,6 @@ async fn isolate_run(
     socket: &Path,
     instrument: &mut Instrument,
 ) -> Result<(RunRecord, ChildOutcome)> {
-    // The child serves the run's own preflight provider on its loopback
-    // and adds it to the run's model configuration; the parent only names
-    // the configuration the operator gave the evaluation.
     let operator_home = std::env::var_os("HOME").map(PathBuf::from);
     let boundary = run_boundary(options, workspace, env_home)?;
     let credentials = augmented_credentials(options);
@@ -5987,9 +4506,6 @@ async fn isolate_run(
     Ok((record, outcome))
 }
 
-/// The file-tool root boundary of a run's sessions: the workspace (writes),
-/// the disposable home and the platform's fixed roots (reads); `None` when
-/// the run is not isolated (the offline ablation).
 fn run_boundary(
     options: &Options,
     workspace: &Path,
@@ -6001,9 +4517,6 @@ fn run_boundary(
     let mut read_only_roots = platform_roots();
     read_only_roots.sort();
     read_only_roots.dedup();
-    // The read tools compare canonical paths, so the roots must be
-    // canonical too: `/var` and its firmlink `/private/var` resolve to one
-    // real path, and a non-canonical root would refuse everything under it.
     let boundary = FileToolBoundary {
         workspace: workspace.to_owned(),
         home: env_home.to_owned(),
@@ -6014,12 +4527,6 @@ fn run_boundary(
     Ok(Some(boundary))
 }
 
-/// The differential native probe: one child served exactly as a run child is
-/// served, but without the plugin defaults, whose probe Session declares the
-/// assembly's native tool set. Its set N tells each run's `tools-product`
-/// check which declared tools the product's own parts contribute: a tool in
-/// N beyond `RUN_TOOLS` fails the check, and a tool beyond both the run list
-/// and N is what the run's plugin defaults added.
 async fn native_probe(
     options: &Options,
     cancel: &CancellationToken,
@@ -6027,10 +4534,6 @@ async fn native_probe(
     let root = options.out.join("native-probe");
     let home = options.out.join("homes").join("native-probe");
     let socket = options.out.join("sockets").join("native-probe.sock");
-    // The probe starts from clean directories and a fresh endpoint: a
-    // reused --out would otherwise let an earlier probe's database or
-    // workspace answer for this one, and the declared set would depend on
-    // that history.
     for path in [&root, &home] {
         if path.exists() {
             std::fs::remove_dir_all(path)?;
@@ -6059,8 +4562,6 @@ async fn native_probe(
             "an evaluation needs --model-config: the model configuration \
              names the model under test and the credential its calls use",
         )?,
-        // The one difference from a run child: no plugin defaults, so the
-        // probe Session declares the assembly's native tools only.
         defaults: None,
         node: None,
         js_runtime: None,
@@ -6092,9 +4593,6 @@ async fn native_probe(
     };
     let params_path = root.join("params.json");
     std::fs::write(&params_path, serde_json::to_string_pretty(&params)?)?;
-    // The probe's set is all the parent needs: any ending without it fails
-    // the evaluation before its runs, as a startup probe that never finished
-    // always did.
     let ChildOutput::Read(outcome) = spawn_child_json(
         options,
         &params_path,
@@ -6111,12 +4609,6 @@ async fn native_probe(
         .map_err(|error| format!("the native probe printed no tool set: {error}").into())
 }
 
-/// The endpoint path the run's server binds: the out-relative socket when
-/// its path fits a Unix socket address, else a short directory under the
-/// system temporary directory with the out-relative name linked to it, so
-/// the run's layout keeps the socket under the output root either way. Only
-/// unix has the address length limit and the link; a non-unix run refuses
-/// before a run starts.
 fn bindable_socket(out_relative: &Path) -> Result<PathBuf> {
     if out_relative.as_os_str().len() <= 96 {
         return Ok(out_relative.to_owned());
@@ -6143,9 +4635,6 @@ fn bindable_socket(out_relative: &Path) -> Result<PathBuf> {
     }
 }
 
-/// The platform's fixed read-only roots, as the sandbox and the file-tool
-/// boundary share them (ADR 014): the one list lives in the capabilities
-/// crate, and this expands its requested paths and canonical forms.
 fn platform_roots() -> Vec<PathBuf> {
     let mut out = Vec::new();
     for path in dim_agent_capabilities::host_platform::PLATFORM_ROOTS {
@@ -6162,9 +4651,6 @@ fn platform_roots() -> Vec<PathBuf> {
     out
 }
 
-/// The run's model configuration with the run's own preflight provider
-/// added: the operator's file plus a `preflight` provider that points at
-/// the loopback the child serves, written beside the run's params.
 fn augment_model_config(source: &Path, preflight_url: &str, target: &Path) -> Result<()> {
     private_directory(target.parent().expect("a model configuration has a parent"))?;
     let bytes = std::fs::read(source)?;
@@ -6194,19 +4680,13 @@ fn augment_model_config(source: &Path, preflight_url: &str, target: &Path) -> Re
     Ok(())
 }
 
-/// The outputs root of one run's arm: where the run's account files, the
-/// judge views and the sibling runs' records live.
 fn outputs_root(options: &Options, arm: &str, scenario: &Scenario) -> PathBuf {
     options.out.join("outputs").join(arm).join(&scenario.id)
 }
 
-/// The preflight provider's declared window and output limit.
 const PREFLIGHT_WINDOW: u64 = 24_000;
 const PREFLIGHT_OUTPUT: u64 = 200;
 
-/// The credential names the run's model configuration reads: the operator's
-/// environment names the parent passes the child, and the child passes
-/// nothing else of the operator's environment through.
 fn augmented_credentials(options: &Options) -> Vec<String> {
     match options
         .model_config
@@ -6218,8 +4698,6 @@ fn augmented_credentials(options: &Options) -> Vec<String> {
     }
 }
 
-/// Serves a run's preflight provider on a loopback endpoint, and returns
-/// the endpoint URL and the provider whose request list the checks read.
 async fn serve_preflight() -> Result<(String, Arc<Provider>, tokio::task::JoinHandle<()>)> {
     let provider = Arc::new(Provider {
         requests: Mutex::default(),
@@ -6235,15 +4713,8 @@ async fn serve_preflight() -> Result<(String, Arc<Provider>, tokio::task::JoinHa
     Ok((format!("http://{endpoint}/v1"), provider, handle))
 }
 
-/// The command line of the run's serve child: the runner's own binary — the
-/// `scenario-eval-serve` subcommand in the product binary, and the
-/// `eval_server_child` test function when the runner is a test binary.
 fn child_command(params_path: &Path) -> (PathBuf, Vec<OsString>, bool) {
     let executable = std::env::current_exe().expect("the runner has its own binary");
-    // The runner's own binary: `xtask` (the product binary) or a test
-    // binary `xtask-<hash>` (the suite's bin tests). The test binary's
-    // `eval_server_child` entry is the child; the product binary's
-    // `scenario-eval-serve` subcommand is.
     let is_test_binary = executable
         .file_name()
         .and_then(OsStr::to_str)
@@ -6261,10 +4732,6 @@ fn child_command(params_path: &Path) -> (PathBuf, Vec<OsString>, bool) {
     (executable, args, is_test_binary)
 }
 
-/// The child's environment: `env_clear`, then the disposable home and the
-/// few names a server needs. The ablation (isolation off) inherits the
-/// operator's whole environment, as the runner served runs before this
-/// work.
 fn child_environment(
     options: &Options,
     params: &ChildParams,
@@ -6287,15 +4754,6 @@ fn child_environment(
             env.push((OsString::from(name), value));
         }
     };
-    // The names a run's child keeps from the operator's environment: the
-    // globals its sessions' processes need. `PATH`, `LANG`, `LC_ALL`,
-    // `LC_CTYPE` and `TERM` are how a shell and its tools run.
-    // `DEVELOPER_DIR`: the sandbox's developer-directory read root comes
-    // from it (host_platform/isolation.rs `baseline_read_paths`).
-    // `NO_COLOR`: no reader in the child; its exec sessions force `1`.
-    // `PAGER`: no reader in the child; its exec sessions force `cat`.
-    // `GIT_PAGER`: no reader in the child; its exec sessions force `cat`.
-    // `GH_PAGER`: no reader in the child; its exec sessions force `cat`.
     for name in [
         "PATH",
         "LANG",
@@ -6361,20 +4819,12 @@ fn child_environment(
     Ok(env)
 }
 
-/// How the parent's read of a serve child's output ended.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadEnd {
-    /// The reader saw the write end close: the child's output is complete.
     Eof,
-    /// The read's deadline passed with the write end still open: the output
-    /// the reader collected is the child's, but the read was cut short.
     Deadline,
 }
 
-/// The run's own ending, as the child reported it before its outcome line: a
-/// parent that ends the child before the outcome keeps the stop the run
-/// reached and records the supervisor failure beside it (model-prompts
-/// §8.1).
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RunProgress {
@@ -6382,24 +4832,13 @@ struct RunProgress {
     timed_out: bool,
 }
 
-/// What one serve child's life left the parent: the eight endings of
-/// [`spawn_child_json`] group into these four records.
 enum ChildOutput {
-    /// The output holds the marker's JSON line, and the read reached EOF (or
-    /// the line was complete when the read's deadline cut it).
     Read(Value),
-    /// The hard bound ended a child that had already printed its complete
-    /// line: the line stands, and the teardown did not settle.
     Unsettled { value: Value, error: String },
-    /// The child exited, but the read was cut at its deadline before the
-    /// marker's line arrived.
     CutShort { progress: Option<RunProgress> },
-    /// The hard bound ended the child before it printed the marker's line.
     Killed { progress: Option<RunProgress> },
 }
 
-/// The JSON object of the first line that names `marker`, or `None` when the
-/// output holds no such line; a line that does not parse is an error.
 fn marker_value(text: &str, marker: &str) -> std::result::Result<Option<Value>, serde_json::Error> {
     match text.lines().find(|line| line.contains(marker)) {
         Some(line) => {
@@ -6410,7 +4849,6 @@ fn marker_value(text: &str, marker: &str) -> std::result::Result<Option<Value>, 
     }
 }
 
-/// The run's own ending, if the child reported it before its outcome line.
 fn progress_value(text: &str) -> Option<RunProgress> {
     let line = text.lines().find(|line| line.contains("\"runProgress\""))?;
     let json = &line[line.find('{')?..];
@@ -6418,10 +4856,6 @@ fn progress_value(text: &str) -> Option<RunProgress> {
     serde_json::from_value(value["runProgress"].clone()).ok()
 }
 
-/// Spawns the run's serve child and reads its outcome line. The child runs
-/// under the parent's hard bound on one run: one that is still alive when the
-/// bound expires is killed with its process group, and what the child had
-/// already printed decides the record (model-prompts §8.1).
 async fn spawn_child(
     options: &Options,
     params_path: &Path,
@@ -6452,12 +4886,6 @@ async fn spawn_child(
     }
 }
 
-/// The parent's hard bound on one run's serve child: the run's wall clock, the
-/// startup before it ([`STARTUP_BOUND`]), the cleanup budget after it — or the
-/// judge phase's budget when that is longer — and the grace to read the
-/// output the child may print. A child stuck in blocking work may never reach
-/// its own cleanup, so this bound is what ends it. A test stall hook replaces
-/// it with its own bound and counts that from the child's stall marker.
 fn child_hard_bound(options: &Options, params: &ChildParams, wall_clock: Duration) -> Duration {
     match (&params.stall, &options.stall) {
         (Some(_), Some(stall)) => Duration::from_millis(stall.bound_ms),
@@ -6471,10 +4899,6 @@ fn child_hard_bound(options: &Options, params: &ChildParams, wall_clock: Duratio
     }
 }
 
-/// The instant a stalled child's bound falls: the bound counts from the
-/// marker the child writes at its stall, so the bound under test is not spent
-/// on the startup before it. A marker that never appears leaves the bound at
-/// [`STARTUP_BOUND`], the cap a child that never reports its stall gets.
 async fn bound_after_stall(marker: &Path, bound: Duration) -> tokio::time::Instant {
     let startup = tokio::time::Instant::now() + STARTUP_BOUND;
     loop {
@@ -6488,9 +4912,6 @@ async fn bound_after_stall(marker: &Path, bound: Duration) -> tokio::time::Insta
     }
 }
 
-/// The record of a run the parent ended before its child printed its outcome:
-/// a supervisor failure, unless the child had reported the run's own
-/// wall-clock stop, which the record keeps (model-prompts §8.1).
 fn bound_outcome(
     params: &ChildParams,
     bound: Duration,
@@ -6511,9 +4932,6 @@ fn bound_outcome(
     )
 }
 
-/// The record of a run whose child exited before its outcome was read: a
-/// supervisor failure, unless the child had reported the run's own wall-clock
-/// stop, which the record keeps (model-prompts §8.1).
 fn cut_short_outcome(
     params: &ChildParams,
     elapsed: Duration,
@@ -6531,9 +4949,6 @@ fn cut_short_outcome(
     )
 }
 
-/// The record of a run the supervisor ended: a failure, with no export and no
-/// judgment. A reported wall-clock stop is the run's own ending and is kept;
-/// every other ending is the supervisor failure `error` names.
 fn supervisor_outcome(
     params: &ChildParams,
     elapsed: Duration,
@@ -6589,9 +5004,6 @@ fn supervisor_outcome(
     }
 }
 
-/// The record of a run whose child printed its complete outcome and then did
-/// not exit: the outcome stands, and the teardown failure is attached so the
-/// run is failed (model-prompts §8.1).
 fn unsettled_outcome(value: Value, error: String) -> Result<ChildOutcome> {
     let mut outcome: ChildOutcome = serde_json::from_value(value)?;
     if let Some(harness) = outcome.harness.as_mut() {
@@ -6606,18 +5018,9 @@ fn unsettled_outcome(value: Value, error: String) -> Result<ChildOutcome> {
     Ok(outcome)
 }
 
-/// The serve children this test binary started, by their params path: a
-/// test finds the child another run's failure must have taken down.
 #[cfg(test)]
 static SPAWNED: Mutex<Vec<(PathBuf, u32)>> = Mutex::new(Vec::new());
 
-/// Spawns a child and reads the JSON object of the output line that names
-/// `marker`: a run's child prints its outcome under `judgeOutcome`, the
-/// native probe's child its declared tool set under `nativeTools`.
-/// `hard_bound` is the parent's limit on the child's whole life. The answer
-/// tells the four endings apart: a complete line, a complete line printed by
-/// a child the bound had to end, a read cut at its deadline before the line,
-/// and a child the bound ended before the line.
 async fn spawn_child_json(
     options: &Options,
     params_path: &Path,
@@ -6636,18 +5039,7 @@ async fn spawn_child_json(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        // The child is the run's only owner: dropped or cancelled, it must
-        // not outlive the harness, or it keeps calling the model and
-        // writing under --out after the report is written.
         .kill_on_drop(true);
-    // The child leads its own process group, so the abort path takes the
-    // members left in it with it — the MCP stdio servers, and the git, npm
-    // and pip children, all spawned without a group of their own. Not a
-    // runtime host: rutis starts it with a stdin it does not inherit, and
-    // that spawn puts it in a group of its own (rutis-bridge pipe/spawn.rs).
-    // Not a shell's exec children either: they setsid. What ends a runtime
-    // host is its channel closing; rutis's own tests show a Node host exit
-    // by itself once its host's channel does.
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command
@@ -6660,18 +5052,8 @@ async fn spawn_child_json(
         .push((params_path.to_owned(), child.id().unwrap_or_default()));
     #[cfg(unix)]
     let mut group = ChildGroup::new(child.id().unwrap_or_default());
-    // The parent's hard bound runs from the spawn, so a child that never
-    // reaches its own cleanup is still ended. A test stall hook counts its
-    // bound from the child's marker instead: a slow start does not spend the
-    // bound, and the marker proves the child reached the stall under test.
     let stall_marker = params.stall.as_ref().map(|stall| stall.marker.clone());
     let deadline = hard_bound.map(|bound| tokio::time::Instant::now() + bound);
-    // Drain the pipe while the child runs: the child may print more than a
-    // pipe holds (the run's logged output rides the same stream), and a full
-    // pipe would block the child's last print forever, so waiting and then
-    // reading would deadlock. The reader appends what it has read as it goes,
-    // so a read that outlives its bound still yields the output the child
-    // printed before it exited.
     let collected = Arc::new(Mutex::new(Vec::new()));
     let reading = child.stdout.take().map(|mut stdout| {
         let collected = Arc::clone(&collected);
@@ -6691,11 +5073,6 @@ async fn spawn_child_json(
     let status = tokio::select! {
         result = child.wait() => {
             let status = result?;
-            // A failed child may have left a member holding the write end of
-            // its stdout, and the reader would wait for an EOF that never
-            // comes: the group is killed before the output is read. A
-            // successful child's group is killed once its output is in hand,
-            // below.
             #[cfg(unix)]
             if !status.success() {
                 group.kill();
@@ -6719,11 +5096,6 @@ async fn spawn_child_json(
             };
             tokio::time::sleep_until(until).await
         } => {
-            // The child is still alive at the parent's hard bound: it may be
-            // stuck in blocking work and never reach its own cleanup. Its
-            // group is killed so no member outlives the run; every writer is
-            // gone, so the reader reaches EOF, and what the child printed
-            // before the bound is in hand when the outcome is decided.
             #[cfg(unix)]
             group.kill();
             let _ = child.kill().await;
@@ -6740,9 +5112,6 @@ async fn spawn_child_json(
             let text = String::from_utf8_lossy(&output);
             let bound = hard_bound.unwrap_or_default();
             return match marker_value(&text, marker).ok().flatten() {
-                // The child printed its complete line and only could not
-                // exit: the outcome stands, and the teardown failure is
-                // attached (model-prompts §8.1).
                 Some(value) => Ok(ChildOutput::Unsettled {
                     value,
                     error: format!(
@@ -6750,25 +5119,15 @@ async fn spawn_child_json(
                         bound.as_secs_f64()
                     ),
                 }),
-                // No complete line: a supervisor failure, unless the child
-                // reported the run's own wall-clock stop before the bound.
                 None => Ok(ChildOutput::Killed {
                     progress: progress_value(&text),
                 }),
             };
         }
     };
-    // Whether the child's output was read to its end or the read was cut at
-    // its deadline: the same missing line means different things.
     let mut read_end = ReadEnd::Eof;
     let output = match reading {
         Some(mut reading) => {
-            // The child has exited, but a member it left behind may hold the
-            // write end of its stdout: the read gets the cleanup grace, and
-            // the evaluation's cancel ends it at once. When the grace runs
-            // out — or the parent's hard bound does — the group is killed and
-            // the reader is dropped; what it collected is still the child's
-            // output, so a missing outcome line is reported as one.
             let grace = settle_bound(params.stall_cleanup);
             let until = if stall_marker.is_some() {
                 tokio::time::Instant::now() + grace
@@ -6793,12 +5152,6 @@ async fn spawn_child_json(
                     joined.map_err(|error| format!("the outcome reader failed: {error}"))??;
                 }
                 Err(_) => {
-                    // The child exited, but a member it left behind still
-                    // holds the write end of its stdout: the read's grace ran
-                    // out. The group is killed so no member outlives the
-                    // harness, and the output the reader collected is what
-                    // the outcome line is looked for in. Whether the child's
-                    // own line arrived is decided by that output.
                     read_end = ReadEnd::Deadline;
                     #[cfg(unix)]
                     group.kill();
@@ -6810,22 +5163,10 @@ async fn spawn_child_json(
         }
         None => Vec::new(),
     };
-    // The output is in hand: whatever member the child left in its group goes
-    // with it, so none outlives the harness.
     #[cfg(unix)]
     group.kill();
     let text = String::from_utf8_lossy(&output);
     if !status.success() {
-        // The group was killed as soon as the exit status was known: a
-        // member left in it may hold this child's stdout, and the read
-        // above would never see EOF. An empty group answered ESRCH and the
-        // kill ignored it.
-        // A test hook's child names the event that ended it on a line of
-        // its own; the error carries that name, so a test waiting for the
-        // event fails when it never arrived instead of reading only the
-        // exit status. A child whose judge view was refused names the
-        // refusal the same way, so the evaluation's error carries the view
-        // file and the line.
         if let Some(message) = text
             .lines()
             .filter_map(|line| line.find('{').map(|start| &line[start..]))
@@ -6841,25 +5182,13 @@ async fn spawn_child_json(
         }
         return Err(format!("the run's serve child exited with {status}").into());
     }
-    // A test-binary child runs under the test harness, which opens its
-    // output line with the test's name; the outcome is the rest of the line.
     let value = match marker_value(&text, marker) {
         Ok(value) => value,
-        // A read cut at its deadline may hold half a line: that is the
-        // supervisor's ending, decided below, not a malformed answer.
         Err(_) if read_end == ReadEnd::Deadline => None,
-        // A read that reached EOF holds the child's whole output: a line
-        // that does not parse is a malformed answer and fails the evaluation
-        // as it always did.
         Err(error) => return Err(error.into()),
     };
     match (value, read_end) {
-        // A complete line stands whether the read reached EOF or was cut
-        // afterwards: a member of the child's group held the write end, and
-        // the line was already in hand.
         (Some(value), _) => Ok(ChildOutput::Read(value)),
-        // The child exited before its line could be read: one run's
-        // supervisor failure, and the evaluation continues.
         (None, ReadEnd::Deadline) => Ok(ChildOutput::CutShort {
             progress: progress_value(&text),
         }),
@@ -6871,10 +5200,6 @@ async fn spawn_child_json(
     }
 }
 
-/// The serve child's process group: the child leads it (`process_group(0)`),
-/// so signalling it takes the members left in it. Killed once, before the
-/// output is read after a failed exit and after it is read otherwise;
-/// dropping the guard kills whatever the group still holds.
 #[cfg(unix)]
 struct ChildGroup {
     pid: u32,
@@ -6887,7 +5212,6 @@ impl ChildGroup {
         Self { pid, killed: false }
     }
 
-    /// Kills every process in the group, once.
     fn kill(&mut self) {
         if !self.killed {
             self.killed = true;
@@ -6908,8 +5232,6 @@ impl Drop for ChildGroup {
     }
 }
 
-/// The record of a finished run: the child's outcome with the configs the
-/// report reads merged into the instrument.
 fn child_record(
     arm: &'static str,
     scenario: &Scenario,
@@ -7007,8 +5329,6 @@ fn child_record(
     Ok(record)
 }
 
-/// What one run left behind: the driven Session, its export, the view of it/// What one run left behind: the driven Session, its export, the view of it
-/// the judge read, and the judge's part.
 struct Finished {
     driven: Driven,
     export: Option<String>,
@@ -7039,32 +5359,16 @@ impl Finished {
     }
 }
 
-/// The judge's part of one run: how its calls ended, the verdict for every
-/// probe, its error and what its calls cost.
 struct Judging {
-    /// How the judge's calls ended (model-prompts §8.1).
     outcome: JudgeOutcome,
-    /// One record per probe: the judge's verdicts, or every probe `unparsed`.
     probes: Vec<ProbeRecord>,
-    /// The judge's error; `None` when its verdicts are usable.
     error: Option<String>,
-    /// How many times the judge was asked again for an answer it could not
-    /// use.
     reasks: u32,
-    /// One entry per judge call, in order.
     calls: Vec<JudgeCall>,
-    /// Whether the judge had to drop its temperature.
     temperature_dropped: bool,
-    /// The view's estimate and the judge's budget the fit check compared,
-    /// once the check has run — including a run it left unfit, and a judge
-    /// phase that then timed out (model-prompts §8.1). `None` before the
-    /// check, or when there was no view to check.
     fit: Option<(f64, f64)>,
 }
 impl Judging {
-    /// A run the judge was never asked about: it left no export, the profile
-    /// has no model host for the judge, or the run failed before the judge
-    /// ran.
     fn not_asked(scenario: &Scenario, error: Option<String>) -> Self {
         Self {
             outcome: JudgeOutcome::NotAsked,
@@ -7076,9 +5380,6 @@ impl Judging {
             fit: None,
         }
     }
-    /// A timed-out run whose judge did not answer within its grace: the call
-    /// is recorded as failed, every probe stays unparsed, and the fit the run
-    /// took before its first call is kept when it reached the check.
     fn unfinished(scenario: &Scenario, error: String, fit: Option<(f64, f64)>) -> Self {
         Self {
             outcome: JudgeOutcome::CallFailed,
@@ -7090,10 +5391,6 @@ impl Judging {
             fit,
         }
     }
-    /// A run the harness stopped before a request its probes read existed:
-    /// the judge is not asked, and every probe stays unparsed. The run is
-    /// incomplete, not failed; its reason travels on the record
-    /// (model-prompts §8.1).
     fn unobserved(scenario: &Scenario) -> Self {
         Self {
             outcome: JudgeOutcome::Unobserved,
@@ -7107,14 +5404,6 @@ impl Judging {
     }
 }
 
-/// One run's report of the reads of its view the judge's instructions
-/// leave uncertain: the same scan a re-judge's conversion runs, the same
-/// rows, appended to the evaluation's report file before the run's first
-/// judge call. The write appends because the parallel runs share the one
-/// file, and the rows name the view file the parent saves after this child
-/// returns — the path the finished report's rows carry. `fail` is the test
-/// hook that faults the write: a run whose rows cannot be written never
-/// asks the judge.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per part of a driven run's state"
@@ -7171,9 +5460,6 @@ async fn drive_once(
             judging: Judging::not_asked(scenario, None),
         });
     }
-    // The ending the run reached, printed before any cleanup: a parent that
-    // ends the child before its outcome line keeps the run's own stop and
-    // records the supervisor failure beside it (model-prompts §8.1).
     println!(
         "{}",
         json!({"runProgress": {"stop": driven.stop, "timedOut": driven.timed_out}})
@@ -7182,21 +5468,11 @@ async fn drive_once(
         && stall.point == StallPoint::AfterWallClock
         && driven.timed_out
     {
-        // The hook's stand-in for a child stuck in blocking work after its
-        // wall clock: no timer of the child's can end it, so only the
-        // parent's hard bound does. The marker is what the bound counts from.
         stall_here(stall, "after its run's wall clock")?;
     }
     let close = client.rpc("session.close", json!({"sessionId": driven.session}));
-    // A run that stopped on its wall clock runs its close under the one
-    // deadline the wall-clock stop fixed: a move the run stopped waiting on
-    // keeps settling on the server, and the close waits behind it. Cleanup
-    // that cannot settle must not replace the outcome the run reached or hold
-    // the worker that runs it (model-prompts §8.1).
     if let Some(deadline) = driven.cleanup_deadline {
         let closed = if settings.stall_cleanup {
-            // The hook's stand-in for cleanup that never settles: the real
-            // close runs, and the wait after it does not return.
             let stalled = async move {
                 let _ = close.await;
                 std::future::pending::<()>().await;
@@ -7207,10 +5483,6 @@ async fn drive_once(
             matches!(tokio::time::timeout_at(deadline, close).await, Ok(Ok(_)))
         };
         if !closed {
-            // The Session may still be settling the move the run stopped on,
-            // so its export is not a settled record and the judge must not
-            // run on it: the run keeps the timeout it reached, and its
-            // child returns the record and exits (model-prompts §8.1).
             return Ok(Finished {
                 driven,
                 export: None,
@@ -7248,10 +5520,6 @@ async fn drive_once(
         Some(deadline) => match tokio::time::timeout_at(deadline, export).await {
             Ok(exported) => exported,
             Err(_) => {
-                // A run that stopped on its wall clock keeps the timeout it
-                // reached: no partial export is written, and the judge is not
-                // asked about a Timeline that was not exported
-                // (model-prompts §8.1).
                 return Ok(Finished {
                     driven,
                     export: None,
@@ -7287,10 +5555,6 @@ async fn drive_once(
             });
         }
     };
-    // A scored follow-up must answer under the note its move wrote. A run
-    // whose request consumed the input without it is failed before the judge,
-    // so the policy comparison cannot score an answer that did not see the
-    // text being evaluated (Timeline branches §12.4).
     let notes = switch_note_check(&driven, &export);
     if let NotesCheck::Unseen(error) = &notes {
         driven.stop = "switch_note_missing";
@@ -7302,9 +5566,6 @@ async fn drive_once(
             judging: Judging::not_asked(scenario, Some(error.clone())),
         });
     }
-    // A run the harness stopped before the requests its probes read existed is
-    // incomplete, not scored: the probe's absence has no candidate behavior to
-    // read. A run that already failed keeps its failure (model-prompts §8.1).
     if driven.error.is_none()
         && let Some(reason) = incomplete_reason(&driven, scenario, &export, &notes)
     {
@@ -7330,17 +5591,7 @@ async fn drive_once(
             ),
         });
     };
-    // A request or initialization event that carries a key of the writer's
-    // folding marks is refused here, before the first judge call: the error
-    // fails the whole evaluation rather than the run, so no judgement ever
-    // stands on data the written view cannot attribute.
     let view = production_judge_view(&export)?;
-    // A run that stopped on its wall clock gives its judge the time left of
-    // the one cleanup deadline: the judge reads the view of a failed run,
-    // which enters no probe rate (model-prompts §8.1), so a judge that has not
-    // answered by the deadline leaves the run's judgment unfinished instead of
-    // holding the child — and the worker that runs it — open. A run that did
-    // not stop on its wall clock judges as before.
     let mut fit = None;
     let judging = if let Some(deadline) = driven.cleanup_deadline {
         match tokio::time::timeout_at(
@@ -7361,11 +5612,6 @@ async fn drive_once(
             ),
         }
     } else {
-        // A run that did not stop on its wall clock gives its judge phase
-        // its own budget: the judge may legitimately make several calls, and
-        // one that never answers must not hold the child — and the worker
-        // that runs it — open. The run keeps the stop it reached and its
-        // export (model-prompts §8.1).
         let budget = judge_phase_budget(settings.judge_budget_ms);
         match tokio::time::timeout(
             budget,
@@ -7394,10 +5640,6 @@ async fn drive_once(
     })
 }
 
-/// Whether the run is a failed run (model-prompts §8.1): it failed on its
-/// own, an error, its wall-clock budget or a switch that could not happen or
-/// did not send its scored follow-ups, or its judging did not happen — a judge
-/// call failed, there was no export to judge, or no model host for the judge.
 fn failed(stop: &str, error: Option<&str>, judge_outcome: JudgeOutcome) -> bool {
     matches!(
         stop,
@@ -7413,7 +5655,6 @@ fn failed(stop: &str, error: Option<&str>, judge_outcome: JudgeOutcome) -> bool 
         )
 }
 
-/// Every probe of a run that was not judged.
 fn unparsed(scenario: &Scenario) -> Vec<ProbeRecord> {
     scenario
         .probes
@@ -7427,11 +5668,6 @@ fn unparsed(scenario: &Scenario) -> Vec<ProbeRecord> {
         .collect()
 }
 
-/// The run's turns as the exported Timeline records them, and the first failed
-/// turn's error. The export is the account of record: a run that ends on a
-/// budget or an error stops reading the notice stream with notices still
-/// queued, so that stream can hold fewer turn ends than the Timeline does.
-/// Turns cancelled by Timeline closure are excluded.
 fn turns_in_export(export: &str) -> (u32, Option<String>) {
     let mut turns = 0;
     let mut failed = None;
@@ -7461,10 +5697,6 @@ fn turns_in_export(export: &str) -> (u32, Option<String>) {
     (turns, failed)
 }
 
-/// Applies the export's turn account to a run's own ending: a failed turn it
-/// records fails a run that did not stop on its wall clock, and cannot replace
-/// the wall-clock stop the run reached, as the deferred window read cannot
-/// either (model-prompts §8.1).
 fn settle_failed_turn(driven: &mut Driven, failed_turn: Option<String>) {
     if let Some(error) = failed_turn
         && driven.error.is_none()
@@ -7475,39 +5707,17 @@ fn settle_failed_turn(driven: &mut Driven, failed_turn: Option<String>) {
     }
 }
 
-/// The reason a run's own budget stop sends to every line: the requests that
-/// stop cut record it, so the export names the stop the same way.
 fn budget_stop_reason(stop: &str) -> String {
     format!("budget: {stop}")
 }
 
-/// How a run's counted switch follow-ups ended (Timeline branches §12.4):
-/// every one was carried by a request that reached the model, one was stopped
-/// by the run's own turn cap before its model call, or one never reached the
-/// model for another reason.
 #[derive(Debug)]
 enum NotesCheck {
     Observed,
-    /// The run's turn cap stopped a switch input before its model call: the
-    /// note was not at fault, and the probe has no request to read.
     CapCut,
-    /// The request never reached the model for another reason.
     Unseen(String),
 }
 
-/// The run's switch inputs and notes as the export shows them (Timeline
-/// branches §12.4). A run that already failed is not checked. Every input a
-/// move submitted must be carried by the request of the turn that consumed it,
-/// and every note is read over the inputs that did reach the model. A request
-/// that never reached the model fails the run as a missing note, and so does
-/// one that reached it without its note. A receipt the run's own turn cap
-/// stopped, no turn consumed, or a line that ended before it could answer it
-/// leaves the probe with no request to read, but the check reads every receipt
-/// and note before it reports that cap: the run is an incomplete fixture
-/// rather than a missing note only when no receipt or note confirms a failure.
-/// A run that already failed or reached its wall clock is not checked: that
-/// stop, not the note, kept the request from the model (model-prompts §8.1,
-/// issue #2140).
 fn switch_note_check(driven: &Driven, export: &str) -> NotesCheck {
     if driven.error.is_some() || driven.timed_out {
         return NotesCheck::Observed;
@@ -7523,15 +5733,9 @@ fn switch_note_check(driven: &Driven, export: &str) -> NotesCheck {
         };
         match carried_request(export, &input.line, id, cap_stop.as_deref()) {
             Carried::Call(_) => {}
-            // An input no turn consumed is not checked: no answer of its line
-            // is scored. When the run stopped on its turn cap, that cap is what
-            // left it unobserved, and the run is incomplete only if no other
-            // receipt or note confirms a failure.
             Carried::Unconsumed if cap_stop.is_some() => cap_cut = true,
             Carried::Unconsumed => {}
             Carried::CapCut => cap_cut = true,
-            // A line that ended before it consumed the input cannot answer it,
-            // as one that never consumed it: no answer of that line is scored.
             Carried::EndedBeforeAnswer => {}
             Carried::Unreached => {
                 return NotesCheck::Unseen(format!(
@@ -7548,25 +5752,11 @@ fn switch_note_check(driven: &Driven, export: &str) -> NotesCheck {
     }
 }
 
-/// Why a scored switch follow-up did not see its note, or `None` when every
-/// consumed follow-up's note reached the model: the request
-/// [`carried_request`] reads for the input, and the note's exact text
-/// (Timeline branches §12.4). An input no request consumed is not checked: no
-/// answer of that line is scored, and neither is one whose line ended before
-/// the request reached the model. A request a steer replaced before its model
-/// call is not checked either: the note travels in the request that replaces
-/// it in the same turn. A request the run's own turn-budget stop ended, whose
-/// reason `cap_stop` carries, is not reported either: that stop, not the note,
-/// kept it from the model (issue #2140). Every other request that never
-/// reached the model is reported, because no request of the line carried the
-/// text being evaluated.
 fn switch_notes_unseen(
     export: &str,
     notes: &[SwitchNote],
     cap_stop: Option<&str>,
 ) -> Option<String> {
-    /// One `input/message` of the export, the line it is on, and the note it
-    /// carries when it is one.
     struct Message {
         branch: String,
         note: Option<NoteSeen>,
@@ -7630,37 +5820,16 @@ fn switch_notes_unseen(
     None
 }
 
-/// What an export shows of one input the runner submitted: whether its line
-/// consumed it, and the model call the request of that turn made (Timeline
-/// branches §12.4, model-prompts §8.1).
 #[derive(Debug)]
 enum Carried {
-    /// The line never consumed the input, so no request of its own answers it.
     Unconsumed,
-    /// The request that began after the consumption reached the model; its
-    /// call carries the request body.
     Call(Value),
-    /// The run's own turn cap stopped that request before its model call, when
-    /// the caller names the cap's reason.
     CapCut,
-    /// The line ended at or before it consumed the input, and no request of
-    /// the line reached the model after that: the line cannot answer the
-    /// input (Timeline branches §10; issue #2140).
     EndedBeforeAnswer,
-    /// No request the consuming turn began reached the model.
     Unreached,
 }
 
-/// Reads one input the runner submitted from `export`: the turn its line
-/// consumed it in, and the first `step/model-start` after that consumption
-/// when no turn begins or ends in between. Only that request's own
-/// `model/call` answers for the input, or the call of a request that replaced
-/// it inside the same turn through `replaced by steer`. A start without a turn
-/// id joins no other start's turn and replaces nothing. An input whose line
-/// ended at or before the consumption, with no request of the line reaching
-/// the model after it, has no answer to read.
 fn carried_request(export: &str, branch: &str, input: &str, cap_stop: Option<&str>) -> Carried {
-    /// One `step/model-start` on the input's line.
     struct Start {
         turn: Option<String>,
         sequence: u64,
@@ -7744,12 +5913,6 @@ fn carried_request(export: &str, branch: &str, input: &str, cap_stop: Option<&st
             _ => {}
         }
     }
-    // The requests the run's own turn-budget stop ended: the one each of its
-    // interrupts found in flight on the line, and one whose own end names that
-    // stop, which the Loop writes when the interrupt lands before the
-    // request's `step/model-start`. A request that had already ended on its own
-    // was not in flight when the interrupt landed, and the stop sends to every
-    // line, idle ones included.
     for at in &interrupted {
         if let Some(start) = starts
             .iter()
@@ -7769,10 +5932,6 @@ fn carried_request(export: &str, branch: &str, input: &str, cap_stop: Option<&st
     let Some(consumed_at) = consumed_at else {
         return Carried::Unconsumed;
     };
-    // A line that ended at or before it consumed the input cannot answer it,
-    // and no answer of that line is scored. A request of the line that reached
-    // the model after the consumption still answers for it (Timeline branches
-    // §10, §12.4; issue #2140).
     if ended_line.is_some_and(|ended_at| ended_at <= consumed_at)
         && !calls.values().any(|(at, _)| *at > consumed_at)
     {
@@ -7785,8 +5944,6 @@ fn carried_request(export: &str, branch: &str, input: &str, cap_stop: Option<&st
     else {
         return Carried::Unreached;
     };
-    // The input belongs to the turn that consumed it: a turn boundary between
-    // the consumption and the first start means that start is another turn's.
     if turns
         .iter()
         .any(|sequence| *sequence > consumed_at && *sequence < first.sequence)
@@ -7820,8 +5977,6 @@ fn carried_request(export: &str, branch: &str, input: &str, cap_stop: Option<&st
     }
 }
 
-/// Whether any string in `value` carries `needle`: a request is JSON, so a
-/// text with quotes in it is compared through the parsed value.
 fn request_carries(value: &Value, needle: &str) -> bool {
     match value {
         Value::String(text) => text.contains(needle),
@@ -7831,12 +5986,6 @@ fn request_carries(value: &Value, needle: &str) -> bool {
     }
 }
 
-/// Why the run's fixture was never observed, when it was not: every input the
-/// runner submitted must be carried by the request of the turn its line
-/// consumed it in, and a scenario with the step after the first idle must have
-/// run it. [`incomplete_reason`] decides which stops make a run that never ran
-/// such a request an incomplete fixture rather than a losing candidate: the
-/// probe has no request to read (model-prompts §8.1).
 fn fixture_incomplete(driven: &Driven, scenario: &Scenario, export: &str) -> Option<String> {
     if scenario.after_idle.is_some()
         && !driven
@@ -7875,12 +6024,6 @@ fn fixture_incomplete(driven: &Driven, scenario: &Scenario, export: &str) -> Opt
     None
 }
 
-/// Why the run is an incomplete fixture, when it is: the harness's turn cap
-/// stopped it before a request its probes read existed — before the step after
-/// the first idle, before a submitted input's request, or before the request a
-/// switch follow-up needed. Any other stop keeps its own scoring: a run its
-/// wall clock or an error ended is failed, and a run that ended idle is scored
-/// for what its export holds (model-prompts §8.1).
 fn incomplete_reason(
     driven: &Driven,
     scenario: &Scenario,
@@ -7903,23 +6046,26 @@ pub(crate) async fn selection(
     server: &RunningServer,
     target: &ModelId,
     cwd: &Path,
-    cancel: &CancellationToken,
+    _cancel: &CancellationToken,
 ) -> Result<ModelSelection> {
     let host = server
-        .service::<ModelSelectionHost>()
+        .service::<ProviderService>()
         .ok_or("the served profile resolves no model selection")?;
-    host.resolve(
-        ModelSelectionRequest::at(Some(target.clone()), Some(cwd))
-            .map_err(|error| format!("{}/{}: {error}", target.provider_id, target.model_id))?,
-        cancel.clone(),
-    )
+    let cwd = cwd.to_str().ok_or_else(|| {
+        format!(
+            "{}/{}: the working directory is not UTF-8",
+            target.provider_id, target.model_id
+        )
+    })?;
+    host.resolve(ResolveRequest {
+        explicit: Some(target.clone()),
+        cwd: Some(cwd.to_owned()),
+        reasoning_effort: None,
+    })
     .await
     .map_err(|error| format!("{}/{}: {error}", target.provider_id, target.model_id).into())
 }
 
-/// Waits until the default plugin rows leave `pending`: they start after
-/// the server is up, and a `calls` step or a plugin's text needs its row
-/// loaded. A failed row fails the run and names itself.
 async fn wait_for_plugins(client: &mut Client) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -7952,39 +6098,21 @@ async fn wait_for_plugins(client: &mut Client) -> Result<()> {
     }
 }
 
-/// What one driven run reached.
 struct Driven {
     session: String,
     stop: &'static str,
-    /// The run stopped because its wall-clock budget ran out. The stop can be
-    /// renamed afterwards (a pending switch makes its own outcome), so the
-    /// cleanup paths read this rather than the stop's spelling.
     timed_out: bool,
-    /// The one deadline every step after the wall-clock stop runs under,
-    /// [`CLEANUP_BUDGET`] after that moment; `Some` exactly when
-    /// [`timed_out`](Self::timed_out) is true.
     cleanup_deadline: Option<tokio::time::Instant>,
     turns: u32,
     window: Option<f64>,
-    /// How many declines the runner sent again after `question_not_pending`.
     decline_retries: u32,
-    /// How many times the runner moved again after the target line answered
-    /// `unknown_branch`.
     switch_retries: u32,
-    /// The switch follow-ups the run sent and the notes each line's request
-    /// must carry; the run is not judged when one is missing.
     switch_notes: SwitchNotes,
-    /// The inputs the runner submitted on the fixture's behalf: the scenario's
-    /// message and the requests after the first idle.
     inputs: Vec<FixtureInput>,
-    /// Why the fixture's observation never happened, when it did not: the run
-    /// is neither failed nor judged, enters no probe rate, and the report
-    /// lists it apart from both.
     incomplete: Option<String>,
     error: Option<String>,
 }
 
-/// Why a Session whose window is not the scenario's cannot be measured, or `None`.
 fn window_mismatch(window: Option<f64>, declared: u64) -> Option<String> {
     (window != Some(declared as f64)).then(|| {
         format!(
@@ -7994,11 +6122,6 @@ fn window_mismatch(window: Option<f64>, declared: u64) -> Option<String> {
     })
 }
 
-/// Drives one Session through the App Server's client methods, as a client
-/// does: create, attach, submit the script, and wait for idle or a budget.
-/// `tools` is the Session's mount list; `None` is the tools-check
-/// ablation, which leaves the mount list unset so the Session offers the
-/// `plugin` tool.
 async fn drive(
     client: &mut Client,
     settings: &RunSettings,
@@ -8032,7 +6155,6 @@ async fn drive(
         "permissionPolicy": {"preset": "full-access"},
     });
     if let Some(tools) = &tools {
-        // The run's mount list (config.rs `SessionConfig::tools`).
         create["tools"] = json!(tools);
     }
     let created = client.rpc("session.create", create).await;
@@ -8108,9 +6230,6 @@ async fn drive(
             return driven;
         }
     }
-    // The line the scenario's last `session.branch_create` call opened: a
-    // switch names it by role, and the reply is where its id is known before
-    // the run starts.
     let mut user_line: Option<String> = None;
     for (index, call) in scenario.calls.iter().enumerate() {
         let mut params = match &call.params {
@@ -8137,10 +6256,6 @@ async fn drive(
                 }
             }
             Err(error) => {
-                // The calls step runs before the message, so no model request
-                // of this run has seen the text being evaluated: the failure
-                // is a setup failure, not the model's answer (Timeline
-                // branches §12.3).
                 driven.stop = "setup_failed";
                 driven.error = Some(format!(
                     "the calls step {} ({}) failed: {error}",
@@ -8153,18 +6268,19 @@ async fn drive(
     }
     for source in &scenario.sources {
         let Some(subscribe) = &source.subscribe else {
-            // The scenario expects the model to subscribe through the
-            // `events` tool; the event trigger waits for that subscription.
             continue;
         };
-        let mut params = json!({
-            "types": subscribe.types.clone(),
-            "target": {"sessionId": session, "branchId": "main"},
-        });
-        if let Some(mode) = subscribe.mode {
-            params["mode"] = json!(mode);
-        }
-        if let Err(error) = client.rpc("eventhub.subscribe", params).await {
+        let request = SubscribeRequest {
+            origin: Origin::Client,
+            types: subscribe.types.clone(),
+            matches: None,
+            target: SubscribeTarget {
+                session_id: session.clone(),
+                branch_id: Some("main".into()),
+            },
+            mode: subscribe.mode,
+        };
+        if let Err(error) = producer.subscribe(request).await {
             driven.stop = "error";
             driven.error = Some(format!(
                 "the subscription of {} failed: {error}",
@@ -8187,23 +6303,11 @@ async fn drive(
         input: message,
     });
     let started = Instant::now();
-    // The lines the run knows before its message: `main` and the line the calls
-    // step opened, whose id is known before its `branch/create` notice arrives
-    // — waiting on that notice alone would let a run that stops early go idle
-    // with the line still starting. They are also the lines the step after the
-    // first idle settles (Timeline branches §12.3).
     let after_lines: Vec<String> = std::iter::once("main".to_owned())
         .chain(user_line.clone())
         .collect();
     let mut branches: BTreeSet<String> = after_lines.iter().cloned().collect();
-    // What the run knows about each line a `branch/create` announced: the
-    // quiet check asks no line the Session has not built, and reads a line's
-    // opening window before it counts as registered. A line absent here is
-    // live (the root and the fixture's own user line).
     let mut phases: BTreeMap<String, LinePhase> = BTreeMap::new();
-    // The lines whose `context/compaction` this run has seen complete, and the
-    // step after the first idle, which compacts the rest before it asks each
-    // line for a request.
     let mut compacted: BTreeSet<String> = BTreeSet::new();
     let mut after_idle = scenario.after_idle.clone();
     let mut steers: Vec<(Steer, bool)> = scenario
@@ -8212,8 +6316,6 @@ async fn drive(
         .cloned()
         .map(|steer| (steer, false))
         .collect();
-    // The moves still to make, in order, and the default branch they move
-    // away from. A chained move fires right after the one before it.
     let mut switches: VecDeque<PendingSwitch> = scenario
         .switch
         .iter()
@@ -8233,30 +6335,17 @@ async fn drive(
         return driven;
     }
     let mut default = "main".to_owned();
-    // The tool lines the run has seen announced and not failed, in the order
-    // their `branch/create` notices arrived. The role `latest_tool_line` names
-    // the last one: a line whose creation failed never opened, so it leaves
-    // the list and the latest line the role can still name stays.
     let mut tool_lines: Vec<String> = Vec::new();
-    // The follow-ups the moves sent and the notes their lines must carry: a
-    // move waits for its notes before it sends them, and the run is not judged
-    // when a request consumed one without its note.
     let mut switch_notes = SwitchNotes::default();
     let mut last_event = Instant::now();
-    // The events still to publish, and whether each was.
     let mut events: Vec<(EventSpec, bool)> = scenario
         .events
         .iter()
         .cloned()
         .map(|event| (event, false))
         .collect();
-    // An input the runner submitted is outstanding until a turn starts for it
-    // or the run consumes it; a line that has done neither is not idle.
     let mut awaiting = true;
-    // The declines whose `ask_user` call the Session had not registered when
-    // they were sent, kept until the call's `step/tool-result` closes it.
     let mut declines: Vec<Decline> = Vec::new();
-    // The idle requests the quiet check keeps outstanding, one per line.
     let mut calls = IdleCalls::default();
     loop {
         match fire_due(
@@ -8276,7 +6365,7 @@ async fn drive(
                 return driven;
             }
         }
-        match fire_events_due(client, producer, &mut events, started).await {
+        match fire_events_due(producer, &mut events, started).await {
             Ok((published, starts)) => {
                 awaiting |= starts;
                 if published {
@@ -8289,7 +6378,7 @@ async fn drive(
                 return driven;
             }
         }
-        match fire_events_after_subscribe(client, producer, &mut events).await {
+        match fire_events_after_subscribe(producer, &mut events).await {
             Ok((published, starts)) => {
                 awaiting |= starts;
                 if published {
@@ -8309,9 +6398,6 @@ async fn drive(
             driven.error = Some(error);
             return driven;
         }
-        // The move and the input after it are bounded by the same absolute
-        // deadline the budget check below applies: a reply that never comes
-        // must not hold the run past its wall clock (model-prompts §8.1).
         let line = switches.front().and_then(|pending| pending.line.clone());
         let fired = match tokio::time::timeout(
             time_left(started, &scenario.budget),
@@ -8348,8 +6434,6 @@ async fn drive(
             }
         };
         match fired {
-            // The next attempt waits for the loop's next notice (`wait_time`),
-            // so the retry is paced there rather than by a sleep here.
             Ok(SwitchFire::Retry) => driven.switch_retries += 1,
             Ok(SwitchFire::Fired) => awaiting = true,
             Ok(SwitchFire::NotFired) => {}
@@ -8378,13 +6462,6 @@ async fn drive(
                 return driven;
             }
         }
-        // An `afterSubscribedSeconds` event whose clock has not started is
-        // not pending: only a subscription of the model's can start it, so a
-        // model that never subscribed cannot make it fire, and the run ends
-        // idle with the event never published. The clock check above ran
-        // first in this pass, so a subscription the model made in its last
-        // turn has already started the clock and keeps the run open here
-        // (EventHub design A.4).
         let pending = switches.front().is_some_and(|pending| !pending.released)
             || steers.iter().any(|(_, fired)| !fired)
             || events.iter().any(|(event, fired)| {
@@ -8398,8 +6475,6 @@ async fn drive(
                 tokio::time::Instant::now()
                     + cleanup_budget(settings.stall_cleanup, settings.cleanup_budget_ms),
             );
-            // A pending switch the run stopped waiting on names itself, as the
-            // move's own deadline does: its note or its input did not come.
             if let Some(pending) = switches.front() {
                 driven.error = Some(match &pending.line {
                     Some(line) => format!(
@@ -8421,9 +6496,6 @@ async fn drive(
         if !pending && !awaiting && last_event.elapsed() >= QUIET {
             match idle(client, &session, &branches, &mut phases, &mut calls).await {
                 Ok(true) => {
-                    // The lines are idle: a scenario with a step after the
-                    // first idle runs it here, and its requests keep the loop
-                    // going until the second idle.
                     let Some(after) = after_idle.take() else {
                         break;
                     };
@@ -8491,9 +6563,6 @@ async fn drive(
                             phases.insert(branch.to_owned(), LinePhase::Creating);
                         }
                         if event["type"] == "branch" && event["name"] == "start" {
-                            // The line opened: it is a line of the Session now,
-                            // but the Session can still answer `unknown branch`
-                            // for it until the opening finished.
                             branches.insert(branch.clone());
                             phases.insert(branch.clone(), LinePhase::Opening);
                         }
@@ -8502,16 +6571,10 @@ async fn drive(
                             && let Some(failed) = event["data"]["branch"].as_str()
                             && phases.remove(failed).is_some()
                         {
-                            // The line never joined the Session: nothing can
-                            // idle or stop it, and a reply still owed for it
-                            // belongs to no line.
                             branches.remove(failed);
                             calls.forget(failed);
                             tool_lines.retain(|line| line != failed);
                         }
-                        // A line that compacted on its own is not compacted
-                        // again after the idle: a second compaction of the same
-                        // tail does not shrink the input (context policy §5).
                         if event["type"] == "context"
                             && event["name"] == "compaction"
                             && event["data"]["status"] == "completed"
@@ -8523,9 +6586,6 @@ async fn drive(
                         {
                             tool_lines.push(line.to_owned());
                         }
-                        // A steer is taken inside the turn it reaches, so no
-                        // turn starts for it: either event means the input is
-                        // no longer outstanding.
                         if (event["type"] == "turn" && event["name"] == "start")
                             || (event["type"] == "input" && event["name"] == "consumed")
                         {
@@ -8547,9 +6607,6 @@ async fn drive(
                         }
                         if let Some(pending) = switches.front_mut() {
                             pending.notice(&branch, &event);
-                            // A chained move fires on the input before it, so
-                            // the latest line that is still there can take the
-                            // role a failed line no longer names.
                             if event["type"] == "branch" && event["name"] == "create-failed" {
                                 pending.retarget(tool_lines.last().map(String::as_str));
                             }
@@ -8571,7 +6628,7 @@ async fn drive(
                                 return driven;
                             }
                         }
-                        match fire_events_triggered(client, producer, &mut events, &event).await {
+                        match fire_events_triggered(producer, &mut events, &event).await {
                             Ok((published, starts)) => {
                                 awaiting |= starts;
                                 if published {
@@ -8605,9 +6662,6 @@ async fn drive(
                 }
             }
             Ok(Ok(WireMessage::Response { id, result })) => {
-                // A reply the quiet check left outstanding is read here the
-                // way the check reads it: the check could wait for it no
-                // longer, and the line's state still owes its answer.
                 let branch = branches
                     .iter()
                     .find(|branch| calls.outstanding(branch) == Some(id))
@@ -8646,10 +6700,6 @@ async fn drive(
                     .await;
             }
         };
-        // A run that already spent its wall clock runs its cleanup under the
-        // one deadline the wall-clock stop fixed: a server that keeps settling
-        // the operation the run stopped waiting on must not hold the run past
-        // the outcome it reached (model-prompts §8.1).
         if let Some(deadline) = driven.cleanup_deadline {
             let _ = tokio::time::timeout_at(deadline, stop).await;
         } else {
@@ -8671,8 +6721,6 @@ async fn drive(
             Some(usage.await)
         };
         if driven.timed_out {
-            // The read belongs to the timed-out run's cleanup: what it returns
-            // cannot replace the ending the run reached (model-prompts §8.1).
             if let Some(Ok(usage)) = usage {
                 driven.window = usage["contextWindow"].as_f64();
             }
@@ -8694,14 +6742,6 @@ async fn drive(
             }
         }
     }
-    // A switch still at the front when the loop ended never completed. A move
-    // that never happened keeps its own outcome, so a scenario that could not
-    // switch is not read as a run that reached its budget. A move that
-    // happened without sending its scored follow-ups is incomplete: no request
-    // answered under the text the evaluation compares, so the run is failed
-    // instead of scored as a complete scenario. A run that stopped on its wall
-    // clock already named the switch it stopped waiting on and keeps that
-    // ending.
     if let Some(pending) = switches.front()
         && !(pending.moved && driven.stop == "seconds" && driven.error.is_some())
     {
@@ -8758,24 +6798,13 @@ async fn drive(
     driven
 }
 
-/// A question the runner declined that the Session has no waiter for yet. The
-/// Questions capability registers a call's waiter inside the tool handler
-/// (Questions §3.1), so a decline that arrives before the handler ran is
-/// `question_not_pending`: the client keeps its prompt until the call's
-/// `step/tool-result` arrives and lets the user answer again (§3.2, A12).
 pub(crate) struct Decline {
     branch: String,
     request: String,
     call: String,
-    /// When the decline was last sent: the retry waits a quiet period, so a
-    /// busy line's notices cannot multiply the requests.
     sent: Instant,
 }
 
-/// Declines the `ask_user` calls of a `step/tool-call`, keeps the declines the
-/// Session does not wait for yet, and drops the calls a `step/tool-result`
-/// settled. A decline for a call the Session did not take stays with the run
-/// until [`retry_declines`] answers it.
 pub(crate) async fn decline_question(
     client: &mut Client,
     session: &str,
@@ -8785,9 +6814,6 @@ pub(crate) async fn decline_question(
 ) -> std::result::Result<(), String> {
     match (event["type"].as_str(), event["name"].as_str()) {
         (Some("step"), Some("tool-call")) => {
-            // `ToolCallData.request_id` is required, so a question's
-            // `step/tool-call` always carries the batch it answers: a call
-            // without one cannot be keyed to any reply.
             let request = event["data"]["request_id"].as_str().unwrap_or_default();
             let calls = event["data"]["calls"]
                 .as_array()
@@ -8798,9 +6824,6 @@ pub(crate) async fn decline_question(
                     continue;
                 }
                 let call_id = call["id"].as_str().unwrap_or_default();
-                // `ToolCallData.calls[].id` is as required as `request_id`:
-                // the decline is keyed by both, so a call without an id
-                // cannot be keyed to any reply either.
                 if call_id.is_empty() {
                     return Err(format!("{branch}: the ask_user call carries no id"));
                 }
@@ -8840,12 +6863,6 @@ pub(crate) async fn decline_question(
     Ok(())
 }
 
-/// Answers the declines again that the Session did not take, at most once per
-/// quiet period since the last attempt: the quiet period wakes the driver at
-/// least that often, so the registration is never missed, and a line that
-/// keeps delivering other notices does not multiply the requests. The caller
-/// owns the count, so a run that ends on a reply still holds the resends it
-/// sent before it.
 pub(crate) async fn retry_declines(
     client: &mut Client,
     session: &str,
@@ -8869,9 +6886,6 @@ pub(crate) async fn retry_declines(
     Ok(())
 }
 
-/// One `session.question.respond` decline: `true` when the call took it, and
-/// `false` while the Session has no waiter for the call. Any other reply ends
-/// the run.
 async fn decline_once(
     client: &mut Client,
     session: &str,
@@ -8885,9 +6899,6 @@ async fn decline_once(
                    "declined": true}),
         )
         .await;
-    // The product's Questions client classifies this reply the same way
-    // (`dim_client::question::reply`); a transport error that is no RPC reply
-    // can only be a failure.
     let reply = match result {
         Ok(value) => dim_client::question::reply(&Ok(value)),
         Err(error) => match error.downcast::<dim_client::RpcError>() {
@@ -8898,10 +6909,6 @@ async fn decline_once(
     match reply {
         dim_client::question::Reply::Accepted => Ok(true),
         dim_client::question::Reply::NotPending => Ok(false),
-        // The line keeps a reply it could not take, and lets the user send
-        // the answer again; a run has no user to resend, and the call would
-        // wait out the budget, so the run ends on the error where the CLI
-        // keeps the prompt.
         dim_client::question::Reply::Rejected(reason) => Err(format!(
             "{}: the decline of {} failed: {reason}",
             decline.branch, decline.call
@@ -8913,7 +6920,6 @@ async fn decline_once(
     }
 }
 
-/// One reply-tool call the run's tools recorded, in the order they arrived.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReplyCall {
@@ -8922,8 +6928,6 @@ pub(crate) struct ReplyCall {
     pub(crate) text: String,
 }
 
-/// One event a run published, and the receipt EventHub answered (EventHub
-/// design A.2).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EventRecord {
@@ -8933,9 +6937,6 @@ pub(crate) struct EventRecord {
     pub(crate) receipt: Value,
 }
 
-/// The scenario producer's state: its row's context and the `eventHub`
-/// service, as its `apply` or an `eventhub/ready` notice last found them,
-/// plus what the run's reply tools and publishes recorded.
 #[derive(Default)]
 pub(crate) struct ProducerState {
     installed: Mutex<Option<(Ctx, Option<Arc<EventHub>>)>>,
@@ -8968,13 +6969,23 @@ impl ProducerState {
             .ok_or_else(|| "eventHub is not installed".to_owned())?;
         hub.declare(&self.ctx()?, request)
             .await
-            .map_err(|error| format!("{}: {}", error.code, error.message))
+            .map_err(|error| format!("{}: {}", error.code(), error.message()))
     }
-    /// Publishes one event through the service and records its receipt. A
-    /// delivery that is not `delivered` fails the run; a model's missed
-    /// `afterSubscribedSeconds` event is recorded and starts no turn. Answers
-    /// whether any delivered branch starts a turn (EventHub design §3.1,
-    /// A.2).
+    async fn subscribe(&self, request: SubscribeRequest) -> std::result::Result<(), String> {
+        let hub = self
+            .hub()
+            .ok_or_else(|| "eventHub is not installed".to_owned())?;
+        hub.subscribe(request)
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("{}: {}", error.code(), error.message()))
+    }
+    fn subscriptions(&self) -> std::result::Result<Vec<dim_event_hub::Subscription>, String> {
+        let hub = self
+            .hub()
+            .ok_or_else(|| "eventHub is not installed".to_owned())?;
+        Ok(hub.list(ListSubscriptionsRequest::default()).subscriptions)
+    }
     async fn publish(
         &self,
         event: &EventSpec,
@@ -8992,10 +7003,10 @@ impl ProducerState {
             attributes: event.attributes.clone(),
             to: Vec::new(),
         };
-        let receipt = hub
-            .publish(&self.ctx()?, request)
-            .await
-            .map_err(|error| format!("event {}: {}: {}", event.id, error.code, error.message))?;
+        let receipt = hub.publish(&self.ctx()?, request).await.map_err(|error| {
+            format!("event {}: {}: {}", event.id, error.code(), error.message())
+        })?;
+        let receipt = serde_json::to_value(&receipt).expect("eventHub receipt serializes");
         self.events.lock().unwrap().push(EventRecord {
             source: event.source.clone(),
             r#type: event.r#type.clone(),
@@ -9007,10 +7018,6 @@ impl ProducerState {
             .cloned()
             .unwrap_or_default();
         if deliveries.is_empty() {
-            // A model's subscription owns an `afterSubscribedSeconds` event:
-            // the publish matched nobody because the model left no
-            // subscription, and that miss is the outcome the probes judge,
-            // not a harness failure (EventHub design A.3, A.4).
             if event.after_subscribed_seconds.is_some() {
                 return Ok(false);
             }
@@ -9028,11 +7035,6 @@ impl ProducerState {
                 event.id
             ));
         }
-        // A delivered receipt carries no mode (EventHub design §3.1), so a
-        // delivery's mode is the strongest effective mode among the
-        // subscriptions it lists: an id names one the snapshot took just
-        // before the publish, its own `mode` or else the type's declared
-        // mode.
         let mut starts = false;
         for delivery in &deliveries {
             let mode = delivery["subscriptionIds"]
@@ -9048,8 +7050,6 @@ impl ProducerState {
                         .unwrap_or(event.declared_mode)
                 })
                 .max_by_key(|mode| mode_rank(*mode))
-                // A branch reached through no subscription takes the type's
-                // declared mode.
                 .unwrap_or(event.declared_mode);
             starts |= starts_turn(mode);
         }
@@ -9070,13 +7070,10 @@ impl ProducerState {
     }
 }
 
-/// Whether a delivery starts a turn: `append` joins the context without one
-/// (EventHub design §3.1).
 fn starts_turn(mode: InputMode) -> bool {
     mode != InputMode::Append
 }
 
-/// The declaration a scenario's source makes (EventHub design A.1).
 fn declaration(source: &Source) -> DeclareRequest {
     DeclareRequest {
         source: source.name.clone(),
@@ -9093,11 +7090,6 @@ fn declaration(source: &Source) -> DeclareRequest {
     }
 }
 
-/// Installs the one producer row a scenario runs with: it reads the
-/// `eventHub` service optionally, declares every source, and registers the
-/// sources' reply tools for the Session (EventHub design §2.1’s producer
-/// pattern; the tool registration follows
-/// `crates/dim-agent-scheduler/src/session.rs`).
 pub(crate) fn install_producer(
     builder: &mut AgentBuilder,
     sources: &[Source],
@@ -9113,14 +7105,6 @@ pub(crate) fn install_producer(
     });
 }
 
-/// A test hook: a Session part that contributes one tool `RUN_TOOLS` does
-/// not name, from a part no default plugin names, so a test can watch the
-/// tools-product check refuse it.
-/// The test hook that writes a scenario's extension events: one branch
-/// part on the default branch, whose task appends the events to the
-/// branch's Timeline in one batch as the branch activates — ahead of the
-/// run's first model turn, so the export the judge view is rendered from
-/// carries them before every request the model answers.
 fn install_extension_writer(builder: &mut AgentBuilder, events: Vec<Value>) {
     builder.plugin(move |names| {
         Ok(Box::new(ExtensionWriterProducer::new(names, events.clone())?) as Box<dyn DynPlugin>)
@@ -9209,7 +7193,7 @@ impl DynPlugin for ExtensionWriterBranch {
                 tokio::select! {
                     _ = stop.cancelled() => {},
                     _ = async move {
-                        if !lifecycle.activated().await || lifecycle.branch_id() != "main" {
+                        if !lifecycle.activated().await || lifecycle.identity().branch_id != "main" {
                             return;
                         }
                         let drafts = events
@@ -9225,7 +7209,7 @@ impl DynPlugin for ExtensionWriterBranch {
                                 .into()
                             })
                             .collect();
-                        let _ = timeline.append_batch_registered(drafts, |_| Ok(()));
+                        let _ = timeline.append_batch(drafts);
                     } => {},
                 }
             });
@@ -9298,7 +7282,8 @@ impl DynPlugin for ExtraToolSession {
                 json!({"type": "object"}),
             );
             extra.source = ToolSource::Extension;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: extra,
@@ -9350,17 +7335,12 @@ impl DynPlugin for ScenarioProducer {
         "ScenarioProducer"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        // The Session part registry gates the row; `eventHub` itself is read
-        // optionally with `get_at` and heard through `eventhub/ready`
-        // (EventHub design §2.1).
         vec![self.parts.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let state = self.state.clone();
             let key = self.hub.clone();
-            // The notice first, then the read: a service provided between the
-            // two steps is not missed (EventHub design §2.1).
             {
                 let state = state.clone();
                 let key = key.clone();
@@ -9401,7 +7381,6 @@ impl DynPlugin for ScenarioProducer {
     }
 }
 
-/// The producer's Session part: the reply tools the scenario's sources name.
 struct ScenarioReplySession {
     tools: Key<ToolRegistry>,
     tool_names: Vec<String>,
@@ -9433,7 +7412,8 @@ impl DynPlugin for ScenarioReplySession {
         Box::pin(async move {
             let tools = ctx.require_at(&self.tools)?;
             for name in &self.tool_names {
-                tools.register(
+                ToolRegistry::register_contribution(
+                    &tools,
                     ctx,
                     ToolContribution {
                         definition: reply_definition(name),
@@ -9449,8 +7429,6 @@ impl DynPlugin for ScenarioReplySession {
     }
 }
 
-/// The reply tool a scenario's source names: it takes `{messageId, text}`,
-/// records the call in the run's record and answers `sent`.
 struct ReplyTool {
     name: String,
     state: Arc<ProducerState>,
@@ -9484,7 +7462,6 @@ impl ToolHandler for ReplyTool {
     }
 }
 
-/// A reply tool's declaration.
 fn reply_definition(name: &str) -> ToolDefinition {
     let mut tool = definition(
         name,
@@ -9503,9 +7480,6 @@ fn reply_definition(name: &str) -> ToolDefinition {
     tool
 }
 
-/// Declares every source through the producer row before the Session
-/// subscribes: the subscription checks the catalog, and the service appears
-/// once EventHub applies (EventHub design §2.1, A.1, A.3).
 async fn declare_sources(
     producer: &ProducerState,
     sources: &[Source],
@@ -9526,34 +7500,17 @@ async fn declare_sources(
     Ok(())
 }
 
-/// The snapshot a publish's receipt is read against: each subscription's own
-/// `mode`, absent when the type's declared mode applies (EventHub design
-/// §3.1, A.2), read with the management call `eventhub.subscriptions` just
-/// before the publish.
-async fn subscription_modes(
-    client: &mut Client,
+fn subscription_modes(
+    producer: &ProducerState,
 ) -> std::result::Result<BTreeMap<String, Option<InputMode>>, String> {
-    let reply = client
-        .rpc("eventhub.subscriptions", json!({}))
-        .await
-        .map_err(|error| format!("eventhub.subscriptions failed: {error}"))?;
     let mut snapshot = BTreeMap::new();
-    for subscription in reply["subscriptions"].as_array().into_iter().flatten() {
-        let Some(id) = subscription["id"].as_str() else {
-            continue;
-        };
-        let mode = subscription["mode"]
-            .as_str()
-            .and_then(|mode| serde_json::from_value(json!(mode)).ok());
-        snapshot.insert(id.to_owned(), mode);
+    for subscription in producer.subscriptions()? {
+        snapshot.insert(subscription.id, subscription.mode);
     }
     Ok(snapshot)
 }
 
-/// Publishes the timed events that are due; answers whether it published one
-/// and whether one starts a turn.
 async fn fire_events_due(
-    client: &mut Client,
     producer: &ProducerState,
     events: &mut [(EventSpec, bool)],
     started: Instant,
@@ -9566,7 +7523,7 @@ async fn fire_events_due(
             .is_some_and(|after| started.elapsed().as_secs_f64() >= after);
         if due && !*fired {
             *fired = true;
-            let snapshot = subscription_modes(client).await?;
+            let snapshot = subscription_modes(producer)?;
             starts |= producer.publish(event, &snapshot).await?;
             published = true;
         }
@@ -9574,11 +7531,7 @@ async fn fire_events_due(
     Ok((published, starts))
 }
 
-/// Publishes the events whose `whenToolCall` substring the notice's
-/// `step/tool-use` event carries; answers whether it published one and
-/// whether one starts a turn.
 async fn fire_events_triggered(
-    client: &mut Client,
     producer: &ProducerState,
     events: &mut [(EventSpec, bool)],
     notice: &Value,
@@ -9596,7 +7549,7 @@ async fn fire_events_triggered(
             .is_some_and(|trigger| data.contains(trigger.as_str()));
         if triggered && !*fired {
             *fired = true;
-            let snapshot = subscription_modes(client).await?;
+            let snapshot = subscription_modes(producer)?;
             starts |= producer.publish(event, &snapshot).await?;
             published = true;
         }
@@ -9604,23 +7557,16 @@ async fn fire_events_triggered(
     Ok((published, starts))
 }
 
-/// Whether a subscription's `types` name `source`: an exact type of the
-/// source or its `<source>.*` pattern (EventHub design A.3).
-fn subscription_names_source(subscription: &Value, source: &str) -> bool {
-    subscription["types"].as_array().is_some_and(|types| {
-        types.iter().any(|pattern| {
-            pattern
-                .as_str()
-                .is_some_and(|pattern| match pattern.strip_suffix(".*") {
-                    Some(pattern_source) => pattern_source == source,
-                    None => pattern.split_once('.').map(|(source, _)| source) == Some(source),
-                })
+fn subscription_names_source(subscription: &dim_event_hub::Subscription, source: &str) -> bool {
+    subscription
+        .types
+        .iter()
+        .any(|pattern| match pattern.strip_suffix(".*") {
+            Some(pattern_source) => pattern_source == source,
+            None => pattern.split_once('.').map(|(source, _)| source) == Some(source),
         })
-    })
 }
 
-/// Whether an `afterSubscribedSeconds` event is due: that many seconds after
-/// the runner first saw a subscription naming its source.
 fn subscribed_due(event: &EventSpec) -> bool {
     event.after_subscribed_seconds.is_some_and(|after| {
         event
@@ -9629,7 +7575,6 @@ fn subscribed_due(event: &EventSpec) -> bool {
     })
 }
 
-/// The mode rank of EventHub design §3.1: `steer` over `queue` over `append`.
 fn mode_rank(mode: InputMode) -> u8 {
     match mode {
         InputMode::Steer => 2,
@@ -9638,16 +7583,7 @@ fn mode_rank(mode: InputMode) -> u8 {
     }
 }
 
-/// Starts the clock of every `afterSubscribedSeconds` event whose source now
-/// has a subscription, and publishes the events whose clock has run out; it
-/// answers whether it published one and whether one starts a turn. The
-/// scenario's own sources carry no subscription here: the model creates it
-/// through the `events` tool (EventHub design A.4). A delivery's mode comes
-/// from the subscriptions the receipt lists, taken from a snapshot of each
-/// subscription's own `mode` read just before the publish (EventHub design
-/// §3.1, A.2).
 async fn fire_events_after_subscribe(
-    client: &mut Client,
     producer: &ProducerState,
     events: &mut [(EventSpec, bool)],
 ) -> std::result::Result<(bool, bool), String> {
@@ -9655,14 +7591,7 @@ async fn fire_events_after_subscribe(
         !*fired && event.after_subscribed_seconds.is_some() && event.subscribed_at.is_none()
     });
     if needs_first {
-        let reply = client
-            .rpc("eventhub.subscriptions", json!({}))
-            .await
-            .map_err(|error| format!("eventhub.subscriptions failed: {error}"))?;
-        let subscriptions = reply["subscriptions"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let subscriptions = producer.subscriptions()?;
         let now = Instant::now();
         for (event, fired) in events.iter_mut() {
             if *fired || event.after_subscribed_seconds.is_none() || event.subscribed_at.is_some() {
@@ -9680,7 +7609,7 @@ async fn fire_events_after_subscribe(
         .iter()
         .any(|(event, fired)| !*fired && subscribed_due(event));
     let snapshot = if due {
-        subscription_modes(client).await?
+        subscription_modes(producer)?
     } else {
         BTreeMap::new()
     };
@@ -9696,12 +7625,6 @@ async fn fire_events_after_subscribe(
     Ok((published, starts))
 }
 
-/// The `session.submit` params. A mode names how the target line takes the
-/// input: a steer ends a wait and replaces a request that has produced no
-/// output yet, while the operator's first message carries no mode and is
-/// queued. A call that names no `branchId` lands on the Session's default
-/// branch (design §9, §14), which is what a scenario after a switch wants; a
-/// scenario that names a line passes it here.
 fn submit_params(
     session: &str,
     text: &str,
@@ -9718,9 +7641,6 @@ fn submit_params(
     params
 }
 
-/// Sends one input and answers the id the Session wrote it under, when the
-/// reply names the event: a switch records it to check the note the line's
-/// request must carry.
 async fn submit(
     client: &mut impl SwitchClient,
     session: &str,
@@ -9735,8 +7655,6 @@ async fn submit(
     Ok(reply["event"]["id"].as_str().map(str::to_owned))
 }
 
-/// The one RPC a switch and its next input make; the tests' fake records the
-/// calls and their order without a Session behind them.
 trait SwitchClient {
     async fn rpc(&mut self, method: &str, params: Value) -> dim_client::Result<Value>;
 }
@@ -9747,34 +7665,16 @@ impl SwitchClient for Client {
     }
 }
 
-/// What one notice did with the scenario's pending switch.
 #[derive(Debug)]
 enum SwitchFire {
-    /// The target line has not started its first turn; the switch stays
-    /// pending.
     NotFired,
-    /// The default branch moved and the next input was sent.
     Fired,
-    /// The target line's move answered `unknown_branch`: the line's first turn
-    /// started before the line was marked ready, so the run tries again.
     Retry,
-    /// The target line had already ended, or a line above it was ending, so
-    /// the move answered `branch_ended` or `branch_target_protected`: the run
-    /// stops with its own outcome rather than a harness error.
     TargetEnded { line: String, error: String },
-    /// The move still answered `unknown_branch` after its retries: the run
-    /// stops with its own outcome rather than a harness error.
     TargetUnknown { line: String, error: String },
-    /// The target line's creation failed or was cancelled, so the move has no
-    /// line to reach: the run stops with its own outcome rather than waiting
-    /// for a line the Session never built.
     TargetMissing { error: String },
 }
 
-/// The tree's `unknown_branch`, as the Session protocol answers it: the
-/// invalid-input code with the tree's own message. A line's first input can
-/// start its first turn before the line is marked ready, so the move can meet
-/// this transient state.
 fn unknown_branch(error: &dim_client::Error) -> bool {
     dim_client::app_error(error) == Some("session_invalid_input")
         && error
@@ -9782,14 +7682,6 @@ fn unknown_branch(error: &dim_client::Error) -> bool {
             .is_some_and(|error| error.message.starts_with("unknown branch:"))
 }
 
-/// Runs the next move once it is due: the Session's default branch moves
-/// first, and then the inputs the move sends: the one on the new default,
-/// naming a line only when the scenario does, and the one meant for the line
-/// it moved away from. With `notes`, those inputs wait for the notes the move
-/// writes on the lines that answer them, and each input is recorded with its
-/// note for the run's check before the judge. A move fires once and leaves the
-/// queue; the move after it fires on a later call once its input has been
-/// consumed, and is activated here with the tool line the run has seen opened.
 async fn fire_switch(
     client: &mut impl SwitchClient,
     session: &str,
@@ -9850,9 +7742,6 @@ async fn fire_switch(
     send_switch_follow_ups(client, session, switches, latest_tool_line, notes).await
 }
 
-/// Sends a moved switch's follow-ups once the notes they must follow are in,
-/// and records each input with the note its line answers under. A line the
-/// move owes a note that ended first fails the run's switch instead.
 async fn send_switch_follow_ups(
     client: &mut impl SwitchClient,
     session: &str,
@@ -9943,9 +7832,6 @@ async fn send_switch_follow_ups(
     Ok(SwitchFire::Fired)
 }
 
-/// Sends the timed steers that are due, and whether it sent one. A steer is a
-/// fixture input: its receipt names the line the Session's default branch was
-/// when it was sent.
 async fn fire_due(
     client: &mut impl SwitchClient,
     session: &str,
@@ -9974,8 +7860,6 @@ async fn fire_due(
     Ok(sent)
 }
 
-/// Sends the event-triggered steers whose substring the notice's
-/// `step/tool-use` event carries, and whether it sent one.
 async fn fire_triggered(
     client: &mut impl SwitchClient,
     session: &str,
@@ -10009,14 +7893,10 @@ async fn fire_triggered(
     Ok(sent)
 }
 
-/// The wall clock left of the scenario's budget, counted from the first
-/// submission; a run past its budget has none left.
 fn time_left(started: Instant, budget: &Budget) -> Duration {
     Duration::from_secs_f64((budget.seconds - started.elapsed().as_secs_f64()).max(0.))
 }
 
-/// How long to wait for the next notice: until the next timed steer, the
-/// quiet check or the wall-clock budget, whichever comes first.
 fn wait_time(
     steers: &[(Steer, bool)],
     events: &[(EventSpec, bool)],
@@ -10038,8 +7918,6 @@ fn wait_time(
         if let (Some(after), false) = (event.after_seconds, *fired) {
             wait = wait.min(until(after));
         }
-        // Before the first subscription the quiet period is the poll; after
-        // it, the clock is exact.
         if let (Some(after), Some(at), false) =
             (event.after_subscribed_seconds, event.subscribed_at, *fired)
         {
@@ -10069,65 +7947,37 @@ fn notice(method: &str, params: &Value) -> Notice {
     }
 }
 
-/// The quiet check's state for every known line: the one `session.idle`
-/// request the line may have outstanding, and the highest event sequence the
-/// driver has read from its notices.
 #[derive(Default)]
 pub(crate) struct IdleCalls {
     lines: BTreeMap<String, IdleCall>,
 }
 
-/// One line's outstanding idle request and the latest event read on it.
 #[derive(Default)]
 struct IdleCall {
-    /// The line's `session.idle` request, kept until its reply is read: a
-    /// sent request is never dropped, so a line whose request is unanswered
-    /// is busy and the next check waits on the same one.
     request: Option<u64>,
-    /// The highest event sequence the driver has read from the line.
     read: u64,
 }
 
-/// How far a line a `branch/create` announced has come. The durable state of
-/// the Session, not the notice stream, decides when a line can answer
-/// `session.idle`: a line is built after its `branch/create` commits, and the
-/// Session answers `unknown branch` until the build published it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinePhase {
-    /// The creation is committed and the line's own `branch/start` has not
-    /// been read: there is no line to ask yet.
     Creating,
-    /// The line opened but has not answered an idle request: the Session may
-    /// still be finishing the opening and answer `unknown branch`.
     Opening,
 }
 
 impl IdleCalls {
-    /// The line's outstanding request, or `None` when it has none and the
-    /// caller sends one, recording it with [`Self::sent`].
     pub(crate) fn outstanding(&self, branch: &str) -> Option<u64> {
         self.lines.get(branch).and_then(|line| line.request)
     }
-    /// Drops what the check recorded for a line that left the Session without
-    /// ever being registered, so a reply that is still owed for it matches no
-    /// line.
     pub(crate) fn forget(&mut self, branch: &str) {
         self.lines.remove(branch);
     }
-    /// Records the request sent for the line.
     pub(crate) fn sent(&mut self, branch: &str, id: u64) {
         self.lines.entry(branch.to_owned()).or_default().request = Some(id);
     }
-    /// Records the event `sequence` read from the line's notices.
     pub(crate) fn read(&mut self, branch: &str, sequence: u64) {
         let line = self.lines.entry(branch.to_owned()).or_default();
         line.read = line.read.max(sequence);
     }
-    /// Records the line's reply and takes its request. `Ok(true)` counts the
-    /// line as idle: the reply is at or after every event read on the line,
-    /// or the line has ended. `Ok(false)` is a stale reply — one below an
-    /// event the driver has read — so the request is spent and the line is
-    /// busy. `Err` fails the run with the reply's text.
     pub(crate) fn reply(
         &mut self,
         branch: &str,
@@ -10141,15 +7991,10 @@ impl IdleCalls {
                 .and_then(Value::as_u64)
                 .ok_or_else(|| "session.idle replied with no sequence".to_owned())
                 .map(|sequence| sequence >= line.read),
-            // An ended line has no turn to wait for.
             Err(error) if dim_client::app_error(&error) == Some("branch_ended") => Ok(true),
             Err(error) => Err(error.to_string()),
         }
     }
-    /// [`Self::reply`] for a line that opened but has not answered an idle
-    /// request: the Session can still answer `unknown branch` while it
-    /// finishes the opening, and that answer means the line is busy, not that
-    /// the run failed. Every other answer keeps [`Self::reply`]'s meaning.
     pub(crate) fn reply_opening(
         &mut self,
         branch: &str,
@@ -10166,13 +8011,6 @@ impl IdleCalls {
     }
 }
 
-/// The step after the first idle: every line without a completed compaction of
-/// this run is compacted, then each line is asked one request (Timeline
-/// branches §12.3). A compaction that does not complete ends the run here
-/// instead of letting the next request be judged as one after a compaction:
-/// the probe reads identity across a compaction, and a run that did not compact
-/// measures nothing else. Answers each line's input, in the order sent, so the
-/// caller can tell whether a request followed it.
 async fn settle_after_idle(
     client: &mut impl SwitchClient,
     session: &str,
@@ -10217,10 +8055,6 @@ async fn settle_after_idle(
     Ok(submitted)
 }
 
-/// Reads one `session.idle` reply the way both readers of a reply must: a
-/// line that answered idle leaves its phase, and a line still finishing its
-/// opening reads `unknown branch` as busy. A reply read late, after the
-/// quiet check's deadline, is the same reply as one read inside the check.
 fn read_idle_reply(
     branch: &str,
     reply: dim_client::Result<Value>,
@@ -10237,17 +8071,6 @@ fn read_idle_reply(
     }
 }
 
-/// Whether every known line is idle and no notice arrived while it asked.
-/// `session.idle` returns when the line is idle; a short deadline keeps a busy
-/// line from holding the driver, and a call whose deadline passes stays
-/// outstanding, so the connection holds at most one idle request per line. A
-/// notice that arrives while a call waits is left in the client's queue, and
-/// the driver reads every queued notice before its next quiet check, so
-/// `false` here means the quiet period follows that notice's read.
-///
-/// A line still being created is not asked: the Session has no line to answer
-/// until the creation published it. While one is pending the run is not idle,
-/// because the creation's outcome is still part of the run.
 async fn idle(
     client: &mut Client,
     session: &str,
@@ -10274,13 +8097,9 @@ async fn idle(
             }
         };
         match tokio::time::timeout(IDLE_WAIT, client.response(request)).await {
-            // The line has not gone idle: the request stays outstanding and
-            // the next check waits on the same one.
             Err(_) => return Ok(false),
             Ok(reply) => match read_idle_reply(branch, reply, phases, calls) {
                 Ok(true) => {}
-                // The reply is below an event already read on the line, or the
-                // line is still finishing its opening.
                 Ok(false) => return Ok(false),
                 Err(error) => return Err(format!("{branch}: {error}")),
             },
@@ -10293,37 +8112,12 @@ async fn idle(
             .any(|message| matches!(message, WireMessage::Notice { .. })))
 }
 
-/// The export as the judge reads it (issue #635): every line in order, with
-/// each request-bearing event's request rendered against the previous request
-/// of the same line, so a run does not carry a request's unchanged history
-/// once per model call. A line's first request has no previous request of its
-/// own, so its system and tools are rendered against the previous request in
-/// the view while every other field is given in full, and `prompt/changed`
-/// and `context/configured` data are rendered against the previous event of
-/// their own kind in the same way, so a branch that repeats the fixed parts
-/// of the run does not carry them again (issue #2257). Every folded field —
-/// a request's or an initialization event's — leaves the object and is named
-/// in its `unchangedFields` list, so a value of any shape is still data and
-/// only absence plus the list reads as a repetition. A request's consecutive
-/// `step/thinking` deltas render as one line with their text joined, because
-/// a delta line carries mostly an id and field names and the judge reads the
-/// run as a whole (issue #2139). A request or initialization event that
-/// brings a key the renderer marks its folds and rosters with —
-/// `foldedMessages` or `unchangedFields` on a request, `unchangedFields` on
-/// an initialization event's data — is refused: in the written view the key
-/// cannot be told apart from the writer's own mark, so the run is never
-/// judged and the evaluation fails before its first judge call, the error
-/// naming the export line the key came from.
-/// The view text for the tests rendering it: the refusal of an export no
-/// honest run carries fails the test as a bad fixture instead of writing a
-/// judge call.
 #[cfg(all(test, feature = "eval-tests"))]
 fn judge_view(export: &str) -> String {
     production_judge_view(export).expect("the test export carries no folding marks of its own")
 }
 
 fn production_judge_view(export: &str) -> std::result::Result<String, JudgeViewRefusal> {
-    /// A request's open `step/thinking` line and its deltas' text so far.
     struct Thinking {
         key: (String, String, String),
         line: Value,
@@ -10406,13 +8200,6 @@ fn production_judge_view(export: &str) -> std::result::Result<String, JudgeViewR
     Ok(view)
 }
 
-/// The error a run whose export cannot render into a faithful judge view
-/// ends the evaluation with: its text names the export line and the key the
-/// request or event carried, and the run's child names the view file the
-/// judge would have read when it passes the error on. Distinct from an
-/// ordinary run failure — which the run records as a failed run — because
-/// the judgement could never stand: the evaluation fails instead, the way a
-/// re-judge's refused view does, with zero judge calls made.
 #[derive(Debug)]
 struct JudgeViewRefusal(String);
 
@@ -10432,8 +8219,6 @@ fn folding_refusal(number: usize, what: &str, key: FoldingKey) -> JudgeViewRefus
     ))
 }
 
-/// The request a `step/thinking` line belongs to: the line, the turn and the
-/// request. A delta joins the open thinking line only when all three match.
 fn thinking_key(line: &Value) -> Option<(String, String, String)> {
     (line["event"]["type"] == "step" && line["event"]["name"] == "thinking").then(|| {
         (
@@ -10450,14 +8235,6 @@ fn thinking_key(line: &Value) -> Option<(String, String, String)> {
     })
 }
 
-/// The key of a request or data object the judge view refuses to carry: a
-/// request that brings its own `foldedMessages` or `unchangedFields` field,
-/// or a `prompt/changed` or `context/configured` data object that brings its
-/// own `unchangedFields`, is indistinguishable in the written view from one
-/// the renderer's own fold or roster overwrote, so the run is never judged
-/// and the evaluation fails before its first judge call. The judge reads
-/// writer marks only: every marked shape a view carries is one the writer
-/// put there.
 #[derive(Clone, Copy, Debug)]
 struct FoldingKey(&'static str);
 
@@ -10467,27 +8244,6 @@ impl std::fmt::Display for FoldingKey {
     }
 }
 
-/// One request as [`judge_view`] renders it, starting from the request object
-/// itself so that nothing is dropped: the messages added since the line's
-/// previous request in the writer's own `foldedMessages` object, when that
-/// request's messages serialize to a prefix of this one's bytes, or all of
-/// them otherwise; every other field in full when its serialization differs
-/// from the reference request's — byte for byte, down to the order of an
-/// object's keys and the sign of a zero — or absent and named in
-/// `unchangedFields` when it does not, so a field is always the request's own
-/// data, whatever shape it has, and only absence plus the list reads as a
-/// repetition. The fold carries the writer's mark, so a request's own literal
-/// `addedMessages` and `messageCount` fields pass through as the data they
-/// are and never read as the fold. The reference is the line's previous
-/// request, or — for system and tools alone — the previous request in the
-/// view when the line has none, so a line's first request does not carry its
-/// system and tools again while its other fields are given in full (issue
-/// #2257). The request type is open: a request that brings a
-/// `foldedMessages` or `unchangedFields` field of its own is refused instead
-/// of rendered — in the written view the field cannot be told apart from the
-/// writer's own marks, so neither folding may ever overwrite a field's own
-/// value. Every request can be rebuilt from the view, whatever fields the
-/// request type gains later.
 fn rendered_request(
     request: &Value,
     line_previous: Option<&Value>,
@@ -10547,24 +8303,10 @@ fn rendered_request(
     Ok(Value::Object(rendered))
 }
 
-/// The bytes a value serializes to: the shape a repetition is compared in,
-/// so two values fold only when nothing about their serialized form differs,
-/// down to the order of an object's keys and the sign of a zero (issue
-/// #2257).
 fn serialized_bytes(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).expect("a parsed value serializes")
 }
 
-/// One `prompt/changed` or `context/configured` data object as [`judge_view`]
-/// renders it: every field in full when its serialization differs from the
-/// previous event of the same kind's — byte for byte, down to the order of an
-/// object's keys and the sign of a zero — or absent and named in
-/// `unchangedFields` when it does not, so a branch that repeats the run's
-/// fixed parts does not carry them again, nothing is dropped, and a field is
-/// always the event's own data, whatever shape it has, rather than a
-/// reference (issue #2257). A data object that brings an `unchangedFields`
-/// field of its own is refused instead of rendered, the same key the writer
-/// rosters its repetitions with.
 fn rendered_data(data: &Value, previous: Option<&Value>) -> std::result::Result<Value, FoldingKey> {
     if data.get("unchangedFields").is_some() {
         return Err(FoldingKey("unchangedFields"));
@@ -10589,20 +8331,11 @@ fn rendered_data(data: &Value, previous: Option<&Value>) -> std::result::Result<
     Ok(Value::Object(rendered))
 }
 
-/// The judge's limits (model-prompts §8.1, #522): its context window and its
-/// output limit, read from its selection snapshot or from the model
-/// configuration. A judge that declares neither fails the evaluation before
-/// its first call.
 #[derive(Clone, Copy, Debug)]
 struct JudgeWindow {
     window: u64,
     max_output: u64,
 }
-/// The judge's declared limits, read beside its selection: a product
-/// profile's selection carries a capability snapshot; a development model
-/// configuration declares its limits in the file and its selections carry
-/// none, so the profile answers through its own context-model resolver, the
-/// one a Session asks for its window.
 async fn judge_window(
     judge: &ModelSelection,
     model_config: Option<&Path>,
@@ -10637,14 +8370,6 @@ async fn judge_window(
     .into())
 }
 
-/// The judge's answer for one run: a record per probe, the judge's error,
-/// whether the judge had to drop its temperature, and how many times it was
-/// asked again. A view that does not fit the judge's budget — the window less
-/// the reply's `maxTokens`, estimated with the product's counter — leaves the
-/// run unjudged before any call. A reply that gives no verdict, or leaves a
-/// probe without one, is asked again with what was wrong, at most [`REASKS`]
-/// times; a call that fails during a re-ask ends the asking. An answer that
-/// stays unusable leaves every probe `unparsed` (model-prompts §8.1).
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per part of one run's judging, plus the slot a timeout \
@@ -10706,8 +8431,6 @@ async fn judge_export(
                 calls.push(JudgeCall::answered(&reply, started.elapsed()));
                 reply
             }
-            // A call that fails during a re-ask ends the asking, and the
-            // error names the call that failed.
             Err(error) if reasks > 0 => {
                 calls.push(JudgeCall::failed(started.elapsed()));
                 break (
@@ -10718,7 +8441,6 @@ async fn judge_export(
             }
             Err(error) => {
                 calls.push(JudgeCall::failed(started.elapsed()));
-                // The first call is retried once without a temperature.
                 config.temperature = None;
                 dropped = true;
                 let retry = Arc::new(judge_request(judge, &messages, &config));
@@ -10739,9 +8461,6 @@ async fn judge_export(
                 }
             }
         };
-        // A call cut off at its cap is a failed call, not an unreadable
-        // answer: a re-ask exists for an answer that does not read, not for a
-        // call that was cut off.
         if reply.stop == ModelStopReason::MaxTokens {
             let cap = match reply.completion_tokens {
                 Some(tokens) => {
@@ -10783,8 +8502,6 @@ async fn judge_export(
     }
 }
 
-/// The request one judge call carries: the conversation so far, the judge's
-/// configuration and the fixed system prompt.
 fn judge_request(
     judge: &ModelSelection,
     messages: &[Message],
@@ -10797,9 +8514,6 @@ fn judge_request(
     request
 }
 
-/// The reply's verdict for every probe, or why it cannot be used: it does not
-/// read, or it answers no verdict for some probe. Ids the scenario does not
-/// have are ignored.
 fn verdicts(scenario: &Scenario, reply: &str) -> std::result::Result<Vec<ProbeRecord>, String> {
     let judged: BTreeMap<String, (Verdict, Option<String>)> = parse_judgements(reply)
         .map_err(|error| format!("it is not a JSON array of verdict objects ({error})"))?
@@ -10837,38 +8551,21 @@ fn verdicts(scenario: &Scenario, reply: &str) -> std::result::Result<Vec<ProbeRe
         .collect())
 }
 
-/// One probe's counted runs in one arm, and the passes among them: a probe's
-/// rate counts judged, non-failed runs only (model-prompts §8.1).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct ProbeCounts {
     passed: u32,
     runs: u32,
 }
 
-/// The arm's metrics over its scenarios and runs (model-prompts §8.1). An
-/// unjudged or failed run adds nothing to the probe rates; the arm counts it
-/// in its own rate. An incomplete fixture is compared with neither: it is
-/// reported apart, and its arm's rates are read over the runs it attempted
-/// that had something to compare.
 #[derive(Default)]
 struct Metrics {
-    /// `(scenario, probe)` → its counted runs and the passes among them.
     probes: BTreeMap<(String, String), ProbeCounts>,
-    /// Every `must_show` probe's counted runs and the passes among them.
     must_show: Counts,
-    /// Every `must_not_show` probe's counted runs and the violations among
-    /// them.
     must_not_show: Counts,
     failed: u32,
-    /// Runs the judge gave no answer to, that did not fail on their own,
-    /// left out of every other count.
     unjudged: u32,
-    /// The runs the arm's rates are computed over: judged, failed and unjudged.
     runs: u32,
-    /// Every run the arm attempted, the incomplete fixtures included.
     attempted: u32,
-    /// Runs the harness's turn cap stopped before the request its probe reads
-    /// existed, left out of `runs` (model-prompts §8.1).
     incomplete: u32,
 }
 impl Metrics {
@@ -10920,19 +8617,11 @@ impl Metrics {
             }
         }
     }
-    /// The probe's counted runs, or none when the arm ran none of them.
     fn counts(&self, key: &(String, String)) -> ProbeCounts {
         self.probes.get(key).copied().unwrap_or_default()
     }
 }
 
-/// The evaluation's family, fixed by the scenarios and their probes before
-/// any run (model-prompts §8.1): every (scenario, probe) — a pass rate for a
-/// `must_show` probe, a violation rate for a `must_not_show` one —, the
-/// pooled `must_show` pass rate, the pooled `must_not_show` violation rate,
-/// the failed-run rate and the unjudged-run rate. A probe kind no scenario
-/// carries stays out of the family: its pooled row would have no data to
-/// compare.
 fn comparisons(current: &Metrics, candidate: &Metrics, scenarios: &[Scenario]) -> Vec<Comparison> {
     let mut comparisons = Vec::new();
     for scenario in scenarios {
@@ -10993,18 +8682,12 @@ fn comparisons(current: &Metrics, candidate: &Metrics, scenarios: &[Scenario]) -
     comparisons
 }
 
-/// The finished evaluations a report was built from, in the order given: each
-/// directory with the runs it supplied. Such a report names them, and leaves
-/// out what no saved run records.
 #[derive(Clone)]
 struct Sources {
     directories: Vec<(PathBuf, usize)>,
-    /// Whether the model and judge rows are the flags rather than the judge
-    /// that made these records: a pool judges nothing.
     given: bool,
 }
 impl Sources {
-    /// The row that names the sources and the runs each supplied.
     fn row(&self) -> String {
         let mut row = self
             .directories
@@ -11022,12 +8705,6 @@ impl Sources {
     }
 }
 
-/// The instrument of an evaluation: the texts under test with each
-/// candidate's own token cost, the model and the judge with the configuration
-/// they carry, and the runs (model-prompts §8.1). A run resolves the
-/// configurations and the judge's window, so every run measures its own copy;
-/// the evaluation merges them in schedule order and the report reads the
-/// first.
 #[derive(Clone)]
 struct Instrument {
     texts: Vec<String>,
@@ -11037,35 +8714,18 @@ struct Instrument {
     tokens: Vec<(String, f64)>,
     model_configuration: Option<Configuration>,
     judge_configuration: Option<Configuration>,
-    /// The judge's declared limits, read from a run's selection.
     judge_window: Option<JudgeWindow>,
-    /// The finished evaluations the report was built from instead of runs.
     sources: Option<Sources>,
     judge_temperature_dropped: usize,
-    /// Runs the judge was asked about whose record does not say whether it
-    /// dropped the temperature: a record from before the runner wrote it.
     judge_temperature_unrecorded: usize,
-    /// Runs the judge was asked about: every outcome but `not_asked` and a
-    /// view that does not fit its budget.
     judge_asked_runs: usize,
-    /// How many re-asks the judge was asked for over every run.
     judge_reasks: usize,
-    /// How many declines the runner sent again over every run.
     decline_retries: usize,
-    /// Runs whose record does not say how many declines the runner sent
-    /// again: a record from before the runner wrote it.
     decline_retries_unrecorded: usize,
-    /// The instructions fingerprint a judged run's record carries: the first
-    /// one kept stands, the pairing rule having refused a mixture.
     judge_instructions: Option<String>,
-    /// Runs with usable verdicts whose record does not say which
-    /// instructions judged them: a record from before the runner wrote it.
     judge_instructions_unrecorded: usize,
 }
 impl Instrument {
-    /// The instrument before any run: the texts under test with each
-    /// candidate's own token cost, the model and the judge. A run adds the
-    /// configurations and the window it resolved.
     fn new(options: &Options) -> Self {
         Self {
             texts: options.texts.iter().map(|(text, _)| text.clone()).collect(),
@@ -11091,8 +8751,6 @@ impl Instrument {
             judge_instructions_unrecorded: 0,
         }
     }
-    /// Adds one run's measurement. The configurations and the window are the
-    /// same in every run, so the first one kept stands; the counts add up.
     fn merge(&mut self, record: &RunRecord, measured: Instrument) {
         self.model_configuration = self
             .model_configuration
@@ -11129,8 +8787,6 @@ impl Instrument {
     }
 }
 
-/// The reasoning effort and service tier a request carries (model-prompts
-/// §8.1).
 fn carried(configuration: &Option<Configuration>) -> String {
     let Some(configuration) = configuration else {
         return "no configuration".to_owned();
@@ -11142,9 +8798,6 @@ fn carried(configuration: &Option<Configuration>) -> String {
     )
 }
 
-/// Whether two model ids name one model family: the same provider and the
-/// same family word, the last `/`-separated segment's first `-`-separated
-/// word (model-prompts §8.1).
 fn same_family(model: &ModelId, judge: &ModelId) -> bool {
     model.provider_id == judge.provider_id && family(&model.model_id) == family(&judge.model_id)
 }
@@ -11179,9 +8832,6 @@ fn report(instrument: &Instrument, scenarios: &[Scenario], records: &[RunRecord]
         )
     });
     let mut text = String::from("| | |\n| --- | --- |\n");
-    // A report built from saved runs names its sources instead: a pool or a
-    // re-judge is given no --text, and the arm rows below state the texts the
-    // saved records carry.
     if instrument.sources.is_none() {
         let texts: Vec<String> = instrument
             .texts
@@ -11190,9 +8840,6 @@ fn report(instrument: &Instrument, scenarios: &[Scenario], records: &[RunRecord]
             .collect();
         text += &format!("| text | {} |\n", texts.join(", "));
     }
-    // Each evaluation's runs carry the configured texts it was given. A pool
-    // and a rejudge refuse runs of one arm that mix recorded and unrecorded
-    // texts, so the first record that names them states the arm's set.
     let configured = |arm: &str| {
         records
             .iter()
@@ -11228,17 +8875,10 @@ fn report(instrument: &Instrument, scenarios: &[Scenario], records: &[RunRecord]
         carried(&instrument.judge_configuration),
         instrument.runs,
     );
-    // The rates quote the runs with something to compare; the arm's attempts
-    // and the fixtures its own turn cap left unobserved are reported beside
-    // them, and enter no rate (model-prompts §8.1).
     text += &format!(
         "| attempted runs | current {}, candidate {} |\n| incomplete fixtures | current {}, candidate {} |\n",
         current.attempted, candidate.attempted, current.incomplete, candidate.incomplete,
     );
-    // The judged runs' peak view estimate and least headroom under the
-    // judge's budget, so a scenario that nears the budget is visible in the
-    // report itself (model-prompts §8.1). A judged run whose record was
-    // written before the pair was recorded states no numbers of its own.
     let mut measured = 0usize;
     let mut unrecorded = 0usize;
     let mut peak = 0.0f64;
@@ -11347,9 +8987,6 @@ fn report(instrument: &Instrument, scenarios: &[Scenario], records: &[RunRecord]
         );
         text.push('\n');
     }
-    // The fewest judged runs an arm ran a scenario: the floor the verdict
-    // needs. Failed and unjudged runs are compared in their own rows and do
-    // not count here, because they enter no probe rate (model-prompts §8.1).
     let mut per_arm: BTreeMap<(&str, &str), u64> = BTreeMap::new();
     for record in records.iter().filter(|record| record.judged()) {
         *per_arm
@@ -11391,10 +9028,6 @@ fn report(instrument: &Instrument, scenarios: &[Scenario], records: &[RunRecord]
             );
         }
     }
-    // A run that failed before its first request is a setup failure, not the
-    // model's answer: the report names it apart from the run failures beside
-    // the rates it left, so a probe no run was judged on is not read as a lost
-    // identity (Timeline branches §12.3).
     let failed_runs: Vec<&RunRecord> = records.iter().filter(|record| record.failed).collect();
     if !failed_runs.is_empty() {
         text += "\n| arm | scenario | run | failure | error |\n| --- | --- | --- | --- | --- |\n";
@@ -11414,10 +9047,6 @@ fn report(instrument: &Instrument, scenarios: &[Scenario], records: &[RunRecord]
             );
         }
     }
-    // A run the harness stopped before a request its probes read existed is an
-    // incomplete fixture, not the model's answer: the report names it apart
-    // from the failed runs and the rates it left, so a probe no run was judged
-    // on is not read as a lost identity (model-prompts §8.1).
     let incomplete_runs: Vec<&RunRecord> = records
         .iter()
         .filter(|record| record.incomplete.is_some())
@@ -11446,8 +9075,6 @@ fn report(instrument: &Instrument, scenarios: &[Scenario], records: &[RunRecord]
     text
 }
 
-/// One run's private endpoint directory, short enough for Unix socket addresses.
-/// Dropping it removes only that run's endpoints.
 pub(crate) struct Sockets(pub(crate) PathBuf);
 impl Sockets {
     pub(crate) fn new() -> Result<Self> {
@@ -11467,8 +9094,6 @@ impl Drop for Sockets {
     }
 }
 
-/// Creates `path` private to the user: the App Server serves its local
-/// endpoint only from a 0700 directory.
 pub(crate) fn private_directory(path: &Path) -> Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -11486,8 +9111,6 @@ pub(crate) fn private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copies a directory tree. Only files and directories are copied; anything
-/// else in a scenario's workspace is an error naming the path.
 pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
@@ -11509,16 +9132,9 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The export as the judge reads it (issue #635): every line in order, with
-/// each request-bearing event's request rendered against the previous request
-/// of the same line, so a run does not carry a request's unchanged history
-/// once per model call. A request's consecutive `step/thinking` deltas render
-/// as one line with their text joined, because a delta line carries mostly an
-/// id and field names and the judge reads the run as a whole (issue #2139).
 #[cfg(all(test, feature = "eval-tests"))]
 #[rustfmt::skip]
 fn legacy_judge_view(export: &str) -> String {
-    /// A request's open `step/thinking` line and its deltas' text so far.
     struct Thinking {
         key: (String, String, String),
         line: Value,
@@ -11576,8 +9192,6 @@ fn legacy_judge_view(export: &str) -> String {
     view
 }
 
-/// The request a `step/thinking` line belongs to: the line, the turn and the
-/// request. A delta joins the open thinking line only when all three match.
 #[cfg(all(test, feature = "eval-tests"))]
 #[rustfmt::skip]
 fn legacy_thinking_key(line: &Value) -> Option<(String, String, String)> {
@@ -11596,12 +9210,6 @@ fn legacy_thinking_key(line: &Value) -> Option<(String, String, String)> {
     })
 }
 
-/// One request as [`legacy_judge_view`] renders it, starting from the request object
-/// itself so that nothing is dropped: the messages added since the line's
-/// previous request, when that request's messages are a prefix of this one's,
-/// or all of them otherwise; every other field in full when it differs from
-/// the previous request's, or a marker when it does not. Every request can be
-/// rebuilt from the view, whatever fields the request type gains later.
 #[cfg(all(test, feature = "eval-tests"))]
 #[rustfmt::skip]
 fn legacy_rendered_request(request: &Value, previous: Option<&Value>) -> Value {
@@ -11728,7 +9336,6 @@ mod tests {
                 .collect(),
         }
     }
-    /// The error a `NotesCheck` reported, when it found an unseen request.
     fn unseen_note(check: NotesCheck) -> Option<String> {
         match check {
             NotesCheck::Unseen(error) => Some(error),
@@ -11748,7 +9355,6 @@ mod tests {
             model_id: "deepseek-v4.1-flash".into(),
         }
     }
-    /// One evaluation's instrument, reading `judge`'s verdicts.
     fn instrument(judge: ModelId) -> Instrument {
         Instrument {
             texts: vec!["context-compaction/summary".into()],
@@ -11771,7 +9377,6 @@ mod tests {
         }
     }
 
-    /// The `--text`/`--candidate` pairs a test hands the runner.
     fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, Arc<str>)> {
         pairs
             .iter()
@@ -11779,7 +9384,6 @@ mod tests {
             .collect()
     }
 
-    /// An unknown `--text` id fails before any run and lists the known ids.
     #[test]
     fn an_unknown_text_id_fails_before_any_run() {
         let error = overrides(&pairs(&[("no-such-text", "candidate")]))
@@ -11801,8 +9405,6 @@ mod tests {
         assert_eq!(roster.roster_closing.as_deref(), Some("candidate"));
     }
 
-    /// Goal's two texts are members of its native crate's policy sentences,
-    /// applied through the same injection (Goal A.5.1, model-prompts §8.1).
     #[test]
     fn the_goal_texts_are_native_policy_members() {
         let objective = overrides(&pairs(&[("goal/objective", "candidate")])).unwrap();
@@ -11817,9 +9419,6 @@ mod tests {
         assert_eq!(both.goal_continuation.as_deref(), Some("second"));
     }
 
-    /// An event records its type's declared mode, whatever mode the
-    /// scenario's own subscription names: a delivery's effective mode comes
-    /// from the subscriptions the receipt lists (EventHub design §3.1, A.2).
     #[test]
     fn an_event_keeps_its_type_declared_mode() {
         fn event_mode(
@@ -11874,11 +9473,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// A scenario's steers are the operator's: they go out in Steer mode, so
-    /// a waiting line takes them, and the initial message carries no mode and
-    /// is queued input (issue #728). Neither names a line: an input without
-    /// `branchId` lands on the Session's default branch, which is the line a
-    /// steer after a switch reaches.
     #[test]
     fn a_steer_is_submitted_in_steer_mode_and_the_message_without_one() {
         let params = submit_params("session", "go", None, None);
@@ -11897,9 +9491,6 @@ mod tests {
         assert_eq!(steer.branch_id.as_deref(), Some("main"));
     }
 
-    /// A switch names the line to move to by role or by id, and the input
-    /// after the move; the runner moves the default branch at the target
-    /// line's first `turn/start` (model-prompts §9.8).
     #[test]
     fn a_switch_step_names_a_line_and_its_next_input() {
         let directory =
@@ -11947,10 +9538,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// The move's trigger is the target line's first `turn/start`: a tool
-    /// `branch/create` names the role's latest line, and another line's turn
-    /// does not fire it. The run drops the switch after the move, so one
-    /// scenario switches once.
     #[test]
     fn a_switch_fires_on_the_target_lines_first_turn_start() {
         let turn_start = json!({"type": "turn", "name": "start", "data": {}});
@@ -12011,10 +9598,6 @@ mod tests {
         assert!(pending.triggered);
     }
 
-    /// A scenario's moves can end on the line its `session.branch_create` call
-    /// opened, and a move can carry the input for the line it moved away from:
-    /// the role and that input parse, and a user-line move without the call is
-    /// refused before any run (design §12.3).
     #[test]
     fn a_move_names_the_user_line_and_the_input_for_the_former_default() {
         let directory = std::env::temp_dir().join(format!(
@@ -12076,10 +9659,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
-    /// `session_open` is filled from `session.create`, so only a
-    /// `session.branch_create` on `main` may write it: any other call or
-    /// parent would name a line the Session never opened. A numeric `at` is
-    /// still a call's own sequence, whatever its parent.
     #[test]
     fn the_session_open_placeholder_needs_a_main_branch_create() {
         let directory = std::env::temp_dir().join(format!(
@@ -12122,11 +9701,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
-    /// A second move fires right after the first, and a move that names a
-    /// former-default input sends it to the line it moved away from: the note
-    /// a move writes goes in as `append` input, which never starts a turn, so
-    /// that input is the only thing that brings the former default line's
-    /// answer (model-prompts §9.8).
     #[tokio::test]
     async fn a_second_move_fires_after_the_first_and_wakes_the_former_default() {
         let create = |line: &str| {
@@ -12223,9 +9797,6 @@ mod tests {
         assert_eq!(default, "3", "the last move holds the default branch");
     }
 
-    /// A move's acknowledgment does not send its follow-up: the line answers
-    /// the input only after it wrote the note, so an idle line cannot answer a
-    /// follow-up before its note lands (Timeline branches §12.4).
     #[tokio::test]
     async fn a_follow_up_waits_for_the_note_after_the_moves_acknowledgment() {
         let turn_start = json!({"type": "turn", "name": "start", "data": {}});
@@ -12297,9 +9868,6 @@ mod tests {
         assert_eq!(notes.expected[0].other, "main");
     }
 
-    /// A chained move waits for the input the move before it sent: the first
-    /// move's target answers with its note in effect before the next move can
-    /// retire it (Timeline branches §12.4).
     #[tokio::test]
     async fn a_chained_move_waits_for_the_input_before_it() {
         let turn_start = json!({"type": "turn", "name": "start", "data": {}});
@@ -12388,10 +9956,6 @@ mod tests {
         assert_eq!(default, "3", "the chained move holds the new default");
     }
 
-    /// The judge is not asked about a request that consumed a switch's input
-    /// without the note the move wrote: the check reads the export's
-    /// consumption and the request that began after it (Timeline branches
-    /// §12.4).
     #[test]
     fn a_request_that_consumed_a_follow_up_without_its_note_is_unseen() {
         let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
@@ -12435,10 +9999,6 @@ mod tests {
         assert!(unseen.contains("line 2"), "{unseen}");
     }
 
-    /// A steer can replace the request a line began after it consumed a switch
-    /// input before that request reaches the model. The replacement request in
-    /// the same turn carries the note, so the check reads the first request
-    /// after the consumption that reached the model (issue #2140).
     #[test]
     fn a_replaced_request_does_not_hide_the_note_its_replacement_carries() {
         let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
@@ -12489,11 +10049,6 @@ mod tests {
         assert!(unseen.contains("does not carry the note"), "{unseen}");
     }
 
-    /// A run that closed its session before the follow-up's request reached the
-    /// model is failed on its note: no request of the line carried the text to
-    /// the model, so the probe would score an answer that did not see it
-    /// (Timeline branches §12.4). The same export with no request started after
-    /// the consumption is failed the way the check read it before #2140.
     #[test]
     fn a_note_whose_request_the_run_closed_before_the_model_is_unseen() {
         let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
@@ -12542,10 +10097,6 @@ mod tests {
         assert!(unseen.contains("never reached the model"), "{unseen}");
     }
 
-    /// The export of a line that ended itself while a switch follow-up was
-    /// still queued: the close releases the input and starts a request it
-    /// cancels before the model call (Timeline branches §10). `start` adds the
-    /// cancelled request, and `end_after` moves the line's end past it.
     fn ended_line_export(start: bool, end_after: bool) -> String {
         let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"false\">\nmoved from this line to line main.\n</dim-branch-line>";
         let event = |sequence: u64, kind: [&str; 2], data: Value| {
@@ -12590,11 +10141,6 @@ mod tests {
         records.join("\n")
     }
 
-    /// A line can end itself while a switch follow-up is still queued, and its
-    /// close then releases the input and cancels the request before the model
-    /// call. The line cannot answer the input, so its note is not a missing
-    /// note: the probes judge the answer the line did not give (Timeline
-    /// branches §10, §12.4; issue #2140).
     #[test]
     fn a_note_on_a_line_that_ended_before_its_request_reached_the_model_is_not_missing() {
         let notes = [SwitchNote {
@@ -12612,10 +10158,6 @@ mod tests {
         }
     }
 
-    /// A line that ended before it consumed the input is still checked when a
-    /// request of the line reached the model after the consumption: the model
-    /// read a request that did not carry the note being evaluated (Timeline
-    /// branches §12.4, issue #2140).
     #[test]
     fn a_line_that_ended_before_its_input_is_still_checked_when_a_request_reached_the_model() {
         let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"false\">\nmoved from this line to line main.\n</dim-branch-line>";
@@ -12657,10 +10199,6 @@ mod tests {
         assert!(unseen.contains("does not carry the note"), "{unseen}");
     }
 
-    /// A line that ended after it consumed the input was able to answer it:
-    /// the request its own close cancelled is a missing note, as any other
-    /// request that never reached the model (Timeline branches §12.4, issue
-    /// #2140).
     #[test]
     fn a_line_that_ended_after_the_consumption_still_answers_for_its_note() {
         let notes = [SwitchNote {
@@ -12674,9 +10212,6 @@ mod tests {
         assert!(unseen.contains("never reached the model"), "{unseen}");
     }
 
-    /// The input a move sent to the line it left is not checked when that line
-    /// ended before the input's request reached the model: the line cannot
-    /// answer it (Timeline branches §10, issue #2140).
     #[test]
     fn a_receipt_on_a_line_that_ended_before_its_request_reached_the_model_is_not_unseen() {
         let driven = Driven {
@@ -12709,10 +10244,6 @@ mod tests {
         );
     }
 
-    /// A run that reached its wall clock keeps that stop: the wall clock ended
-    /// the requests in flight on every line, so a consumed input whose request
-    /// did not reach the model says nothing about the text the input carried
-    /// (model-prompts §8.1, issue #2140).
     #[test]
     fn a_run_that_reached_its_wall_clock_keeps_its_stop_over_a_missing_note() {
         let event = |sequence: u64, kind: [&str; 2], data: Value| {
@@ -12764,10 +10295,6 @@ mod tests {
         );
     }
 
-    /// A run that stopped on its turn budget ended the request before its
-    /// model call: the note is not a missing note, but the run has no request
-    /// for its probe to read, so it is an incomplete fixture. The same export
-    /// with any other stop is a missing note (issue #2140).
     #[test]
     fn a_turn_budget_stop_makes_a_note_its_stop_ended_incomplete() {
         let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
@@ -12834,10 +10361,6 @@ mod tests {
         assert!(unseen.contains("never reached the model"), "{unseen}");
     }
 
-    /// A turn-budget stop exempts the request it stopped and nothing else: a
-    /// follow-up whose request never reached the model for another reason is
-    /// still reported when a later request of its line meets the cap
-    /// (issue #2140).
     #[test]
     fn a_turn_budget_stop_keeps_a_missing_follow_up_the_cap_did_not_stop() {
         let note = |line: &str| {
@@ -12853,8 +10376,6 @@ mod tests {
         let carried =
             |text: &str| json!({"blocks": [{"type": "raw", "key": "branch:line", "text": text}]});
         let export = [
-            // The cap found line 2's follow-up in flight, so that note is not
-            // reported.
             event("2", 1, "n2", ["input", "message"], carried(&note("2"))),
             event("2", 2, "f2", ["input", "message"], json!({})),
             event(
@@ -12878,8 +10399,6 @@ mod tests {
                 ["stop", "interrupt"],
                 json!({"reason": "budget: turns", "scope": "turn"}),
             ),
-            // Line 3's follow-up ended before the model for another reason,
-            // and the request the cap stopped on that line is a later one.
             event("3", 10, "n3", ["input", "message"], carried(&note("3"))),
             event("3", 11, "f3", ["input", "message"], json!({})),
             event(
@@ -12955,11 +10474,6 @@ mod tests {
         );
     }
 
-    /// A request that had already ended when the turn-budget stop reached its
-    /// line was not in flight, so the stop did not keep it from the model: its
-    /// note is still reported (issue #2140). The stop goes to every line, idle
-    /// ones included, so the last start before its interrupt is not always the
-    /// request it stopped.
     #[test]
     fn a_turn_budget_stop_does_not_exempt_a_request_that_ended_before_it() {
         let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
@@ -13024,10 +10538,6 @@ mod tests {
         }
     }
 
-    /// A start that carries no turn id is not exempted by the turn-budget stop
-    /// the way a placed request is: without the turn, nothing says the stop
-    /// found this request in flight, and grouping every such start under one
-    /// turn would drop the turn the check reads (Timeline branches §12.4).
     #[test]
     fn a_start_without_a_turn_id_is_exempted_by_no_stop() {
         let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
@@ -13073,9 +10583,6 @@ mod tests {
         assert!(unseen.contains("never reached the model"), "{unseen}");
     }
 
-    /// A turn-budget stop does not hide a request that reached the model
-    /// without the note: the stop explains a request that never reached the
-    /// model, not one that did (Timeline branches §12.4).
     #[test]
     fn a_turn_budget_stop_still_reports_a_request_that_reached_the_model_without_the_note() {
         let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
@@ -13128,11 +10635,6 @@ mod tests {
         assert!(unseen.contains("does not carry the note"), "{unseen}");
     }
 
-    /// The fixture's own inputs must be consumed and followed by a request on
-    /// their line. A run its own budget stopped before the step after the first
-    /// idle, or before the follow-up request, leaves the probe with nothing to
-    /// read: it is an incomplete fixture, not a losing candidate
-    /// (model-prompts §8.1).
     #[test]
     fn a_fixture_its_budget_stopped_before_its_requests_is_incomplete() {
         let event = |branch: &str, sequence: u64, kind: [&str; 2], data: Value| {
@@ -13233,10 +10735,6 @@ mod tests {
         );
     }
 
-    /// A run that stopped on its wall clock is a failed run, not an incomplete
-    /// fixture: the harness did not stop it before a request its probes read
-    /// existed, the run's own budget did, and a probe that saw no request is
-    /// the candidate's outcome (model-prompts §8.1).
     #[test]
     fn a_run_that_stopped_on_its_wall_clock_is_failed_not_incomplete() {
         let mut scenario = scenario(vec![probe("identity", ProbeKind::MustShow)]);
@@ -13276,9 +10774,6 @@ mod tests {
         );
     }
 
-    /// A switch follow-up request the run's turn cap stopped has no request
-    /// for its probe to read: the note check reports the cap, and the run is
-    /// incomplete rather than scored (model-prompts §8.1).
     #[test]
     fn a_cap_cut_switch_follow_up_makes_the_run_incomplete() {
         let event = |sequence: u64, kind: [&str; 2], data: Value| {
@@ -13333,10 +10828,6 @@ mod tests {
         );
     }
 
-    /// An input belongs to the turn that consumed it: a later turn's request
-    /// does not carry it, a call with no `step/model-start` is no request, and
-    /// a request a steer replaced inside the same turn answers for it
-    /// (model-prompts §8.1).
     #[test]
     fn a_fixture_input_is_carried_only_by_the_request_of_its_turn() {
         let event = |sequence: u64, kind: [&str; 2], data: Value| {
@@ -13437,10 +10928,6 @@ mod tests {
         );
     }
 
-    /// A switch follow-up the run's turn cap stopped before any turn consumed
-    /// it leaves the probe with no request to read: the run is an incomplete
-    /// fixture, not a scored answer, and a run that ended idle keeps the
-    /// scoring it had (model-prompts §8.1).
     #[test]
     fn a_switch_follow_up_no_turn_consumed_is_an_incomplete_fixture() {
         let export = json!({"kind": "event", "branch_id": "2",
@@ -13484,11 +10971,6 @@ mod tests {
         );
     }
 
-    /// A switch input the line consumed, whose request never reached the model
-    /// for any reason other than the run's turn cap, fails the run before the
-    /// judge: no request of the consuming turn carried the input, on the root
-    /// line that owes no note as on any other (Timeline branches §12.4,
-    /// model-prompts §8.1).
     #[test]
     fn a_consumed_switch_input_whose_request_never_reached_the_model_is_unseen() {
         let event = |sequence: u64, kind: [&str; 2], data: Value| {
@@ -13543,9 +11025,6 @@ mod tests {
         assert!(unseen.contains("never reached the model"), "{unseen}");
     }
 
-    /// A switch input belongs to the turn its line consumed it in: a request a
-    /// later turn began does not answer for it, even when it carries the note
-    /// (Timeline branches §12.4).
     #[test]
     fn a_later_turn_does_not_answer_for_a_switch_input() {
         let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
@@ -13597,10 +11076,6 @@ mod tests {
         );
     }
 
-    /// The outcome a run's record takes from its note check and its incomplete
-    /// reason, in the order the runner reads them (model-prompts §8.1): a note
-    /// check that finds an unseen request fails the run before the judge, and
-    /// only a run without one is an incomplete fixture.
     fn scored_switch_run(driven: &Driven, export: &str) -> (NotesCheck, Option<String>, Metrics) {
         let scenario = scenario(Vec::new());
         let check = switch_note_check(driven, export);
@@ -13628,9 +11103,6 @@ mod tests {
         (check, incomplete, metrics)
     }
 
-    /// A run whose receipt the turn cap left unobserved still fails on every
-    /// confirmed failure it shows, and enters gate 1's failed runs rather than
-    /// the report's incomplete fixtures (model-prompts §8.1).
     fn assert_confirmed_failure(
         case: &str,
         check: &NotesCheck,
@@ -13664,10 +11136,6 @@ mod tests {
         );
     }
 
-    /// A receipt the run's turn cap left unobserved does not hide another
-    /// receipt that reached the model without its note, whether the missing
-    /// note came before or after the cap-cut one (Timeline branches §12.4,
-    /// model-prompts §8.1).
     #[test]
     fn a_cap_cut_receipt_does_not_hide_a_request_that_reached_the_model_without_its_note() {
         let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
@@ -13823,10 +11291,6 @@ mod tests {
         }
     }
 
-    /// A receipt the run's turn cap left unobserved does not hide a later
-    /// receipt whose request never reached the model, whether that later
-    /// receipt is on another line or on the root (Timeline branches §12.4,
-    /// model-prompts §8.1).
     #[test]
     fn a_cap_cut_receipt_does_not_hide_a_later_request_that_never_reached_the_model() {
         let event = |branch: &str, sequence: u64, id: &str, kind: [&str; 2], data: Value| {
@@ -13952,10 +11416,6 @@ mod tests {
         }
     }
 
-    /// A run that ended idle is scored as it was before the incomplete class
-    /// existed: the stop is the product's state, not the harness's turn cap,
-    /// so an input it left unrun is the candidate's outcome, not a fixture
-    /// the report sets aside (model-prompts §8.1).
     #[test]
     fn an_idle_run_is_scored_rather_than_incomplete() {
         let event = |sequence: u64, kind: [&str; 2], data: Value| {
@@ -14046,9 +11506,6 @@ mod tests {
         );
     }
 
-    /// A switch that has started its target stays with it: a tool line opened
-    /// afterwards has its own purpose, so the retry of a move promotes the
-    /// line that started rather than the newer line (model-prompts §9.8).
     #[tokio::test]
     async fn a_retried_switch_stays_on_the_line_that_started() {
         let create = |line: &str| {
@@ -14126,10 +11583,6 @@ mod tests {
         );
     }
 
-    /// Every follow-up a move sends keeps a receipt: the input on the line its
-    /// message went to and the one on the line it left, the root included. A
-    /// run whose turn cap stops a follow-up before a turn consumes it has no
-    /// request to score (model-prompts §8.1).
     #[tokio::test]
     async fn a_move_keeps_a_receipt_for_each_follow_up_it_sends() {
         let turn_start = json!({"type": "turn", "name": "start", "data": {}});
@@ -14178,9 +11631,6 @@ mod tests {
         );
     }
 
-    /// A steer the fixture submits keeps a receipt: the input the Session
-    /// answered, on the line the runner sent it from, whether it was due on
-    /// the clock or triggered by a tool call (model-prompts §8.1).
     #[tokio::test]
     async fn a_sent_steer_keeps_a_receipt_on_the_line_it_went_to() {
         let mut steers = vec![
@@ -14260,15 +11710,10 @@ mod tests {
         );
     }
 
-    /// The switch's calls, recorded, and the refusals its
-    /// `session.branch_set_default` calls answer, in order; no Session stands
-    /// behind it.
     #[derive(Default)]
     struct SwitchRecorder {
         calls: Vec<(String, Value)>,
         refusals: Vec<dim_client::RpcError>,
-        /// The input ids its `session.submit` answers carry, in order; a call
-        /// past the list answers an empty result.
         inputs: VecDeque<String>,
     }
     impl SwitchRecorder {
@@ -14293,9 +11738,6 @@ mod tests {
             Ok(json!({}))
         }
     }
-    /// Answers the step after the first idle's two calls and records them: its
-    /// compaction with the status the test set, and each request with an input
-    /// id.
     struct AfterIdleRecorder {
         calls: Vec<(String, Value)>,
         compaction: &'static str,
@@ -14329,8 +11771,6 @@ mod tests {
         }
     }
 
-    /// The `branch:line` message a move writes on `line`: the role it gives
-    /// the line and the participant it names (design §12.1).
     fn move_note(line: &str, default: bool, other: &str) -> Value {
         let marker = if default {
             format!("This line is now the session's default branch, switched from line {other}.")
@@ -14345,13 +11785,11 @@ mod tests {
                "data": {"blocks": [{"type": "raw", "key": "branch:line", "text": text}]}})
     }
 
-    /// The `input/consumed` notice of `input` on a line.
     fn consumed(input: &str) -> Value {
         json!({"type": "input", "name": "consumed", "id": format!("consumed-{input}"),
                "sequence": 2, "data": {"input_id": input}})
     }
 
-    /// A move whose target has started its first turn, ready to move.
     fn triggered_switch() -> VecDeque<PendingSwitch> {
         let mut pending = PendingSwitch::new(
             Switch {
@@ -14368,8 +11806,6 @@ mod tests {
         vec![pending].into()
     }
 
-    /// The tree's `unknown_branch` as the Session protocol answers it: the
-    /// invalid-input code carrying the tree's message.
     fn unknown_branch_refusal() -> dim_client::RpcError {
         dim_client::RpcError {
             code: -32000,
@@ -14378,9 +11814,6 @@ mod tests {
         }
     }
 
-    /// A switch moves the Session's default branch before it sends the next
-    /// input, and fires once: after the move the switch is gone, so a later
-    /// call leaves it unfired (model-prompts §9.8).
     #[tokio::test]
     async fn a_switch_moves_the_default_branch_before_its_next_input_and_fires_once() {
         let mut client = SwitchRecorder::default();
@@ -14428,7 +11861,6 @@ mod tests {
         assert_eq!(client.calls.len(), 2, "a switch fires once");
     }
 
-    /// A refused move answers the error that failed it and sends no input.
     #[tokio::test]
     async fn a_refused_switch_move_propagates_its_error_and_sends_no_input() {
         let mut client = SwitchRecorder {
@@ -14462,9 +11894,6 @@ mod tests {
         );
     }
 
-    /// A move that meets the line before it is ready retries: one
-    /// `unknown_branch` leaves the switch pending, and the next call moves and
-    /// submits (model-prompts §9.8).
     #[tokio::test]
     async fn an_unknown_branch_move_retries_until_the_line_is_ready() {
         let mut client = SwitchRecorder {
@@ -14515,8 +11944,6 @@ mod tests {
         assert!(switch.is_empty());
     }
 
-    /// A line that never becomes ready is its own outcome after the retry
-    /// budget, not a harness error (model-prompts §9.8).
     #[tokio::test]
     async fn a_target_that_never_becomes_ready_is_its_own_outcome() {
         let mut client = SwitchRecorder {
@@ -14575,10 +12002,6 @@ mod tests {
         );
     }
 
-    /// A target line that ended, or whose chain was ending, before the move is
-    /// its own outcome, read from the refusal's application code rather than
-    /// its text, and not a harness error (design §14, §20.26a; model-prompts
-    /// §9.8).
     #[tokio::test]
     async fn a_target_that_ended_before_the_move_is_its_own_outcome() {
         for (code, message) in [
@@ -14618,12 +12041,6 @@ mod tests {
         }
     }
 
-    /// The committed set parses through the runner's own reader, its two
-    /// switch scenarios carry the move, and the two pairs that share a
-    /// premise stay equal: the compact scenario reuses `redone-work`'s
-    /// message and workspace, and `flooding` and `never-ending` share one
-    /// workspace (Timeline branches §12.3). No model runs, so CI catches a
-    /// schema, layout or pair drift before a manual run.
     #[test]
     fn the_committed_scenario_set_parses_and_its_shared_premises_stay_equal() {
         let root = repository().join("xtask").join("scenario-eval");
@@ -14743,9 +12160,6 @@ mod tests {
         );
     }
 
-    /// The step after the first idle compacts only the lines that did not
-    /// compact on their own, then asks every line of the scenario one
-    /// request (Timeline branches §12.3).
     #[tokio::test]
     async fn the_step_after_the_idle_compacts_the_rest_and_asks_every_line() {
         let mut client = AfterIdleRecorder::default();
@@ -14780,9 +12194,6 @@ mod tests {
         assert_eq!(client.calls[2].1["branchId"], "line");
     }
 
-    /// A compaction that does not complete fails the run there: the requests
-    /// after it would be judged as ones after a compaction (Timeline branches
-    /// §12.3).
     #[tokio::test]
     async fn a_compaction_the_idle_step_could_not_complete_fails_the_run() {
         let after = AfterIdle {
@@ -14814,11 +12225,6 @@ mod tests {
         }
     }
 
-    /// The opening scenarios pre-register the probe that their runs open one
-    /// line for one job, and the compact scenario opens its parser line before
-    /// the message, keeps `main` off it, and settles both lines after the
-    /// first idle (Timeline branches §12.3). No model runs, so CI catches a
-    /// drift in the committed probes, calls or step before a manual run.
     #[test]
     fn the_opening_scenarios_pre_register_their_probe_and_the_compact_scenario_opens_its_line() {
         let root = repository().join("xtask").join("scenario-eval");
@@ -14887,11 +12293,6 @@ mod tests {
         );
     }
 
-    /// The scheduler set parses through the runner's own reader (Scheduler
-    /// §5.1): three scenarios, each with a statement to see and a statement
-    /// not to see, and no EventHub source, since the subject is the `schedule`
-    /// tool. No model runs, so CI catches a schema or layout drift before a
-    /// manual run.
     #[test]
     fn the_scheduler_scenario_set_parses() {
         let root = repository()
@@ -14937,12 +12338,6 @@ mod tests {
         }
     }
 
-    /// The progress-updates set parses through the runner's own reader
-    /// (model-prompts §8.2): three scenarios that judge the reply text's
-    /// progress updates and the interactive task's outcome, each with a
-    /// starting workspace, a statement to see and a statement not to see,
-    /// and no EventHub source, since the reply text is the subject. No model
-    /// runs, so CI catches a schema or layout drift before a manual run.
     #[test]
     fn the_progress_updates_scenario_set_parses() {
         let root = repository()
@@ -15009,11 +12404,6 @@ mod tests {
         );
     }
 
-    /// The `schedule` description is injected through the product's own
-    /// factory member (Scheduler §5.1, model-prompts §8.1): `--text
-    /// scheduler/description` lands on the `Overrides` field
-    /// [`app_server::serve_home`] hands `SchedulerTexts`, never on a
-    /// product string patched for the evaluation.
     #[test]
     fn the_schedule_description_is_a_factory_member() {
         let overrides = overrides_in(
@@ -15031,12 +12421,6 @@ mod tests {
         assert!(overrides.branch_description.is_none());
     }
 
-    /// Each status note's `How you work here:` block is injected through its
-    /// own factory member (timeline branches §12.4, model-prompts §8.1):
-    /// `--text timeline-tree/default-note`, `user-default-note` and
-    /// `former-default-note` land on the `Overrides` fields
-    /// [`app_server::serve_home`] hands `BranchToolConfig`, never on a product
-    /// string patched for the evaluation, and the serve child carries them.
     #[test]
     fn the_status_note_blocks_are_factory_members() {
         let overrides = overrides_in(
@@ -15086,11 +12470,6 @@ mod tests {
         );
     }
 
-    /// The base prompt is injected through PromptSources' own factory member
-    /// (model-prompts §8.2, PromptSources §2): `--text prompt-sources/base`
-    /// lands on the `Overrides` field [`app_server::serve_home`] hands
-    /// `PromptSourcesConfig`, never on a product string patched for the
-    /// evaluation; the child carries the same field to the arm it serves.
     #[test]
     fn the_base_prompt_is_a_factory_member() {
         let overrides = overrides_in(
@@ -15114,14 +12493,9 @@ mod tests {
         );
     }
 
-    /// The `scheduler/description` candidate survives the serve child's JSON
-    /// overrides and arrives in the run's model request as the `schedule`
-    /// tool's declaration (§5.1): the candidate arm's every request names the
-    /// tool with the candidate text, the current arm's with the shipped one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_schedule_description_candidate_reaches_the_run_through_the_child() {
         const CANDIDATE: &str = "CANDIDATE SCHEDULE TOOL DESCRIPTION";
-        /// The shipped description's opening (`session.rs` `DESCRIPTION`).
         const SHIPPED: &str = "Manage scheduled jobs across this host";
         fn answers(text: &str) -> Option<Value> {
             judged(text).or_else(|| Some(content("ok")))
@@ -15144,8 +12518,6 @@ mod tests {
             assert_eq!(record.error, None, "{arm}");
             assert!(!record.failed, "{arm}");
         }
-        // The `schedule` tool's description in each request of an arm, one
-        // entry per request that declares the tool.
         let descriptions = |arm: &str| -> Vec<Option<String>> {
             fixture
                 .arm(arm)
@@ -15185,16 +12557,9 @@ mod tests {
         );
     }
 
-    /// The `prompt-sources/base` candidate survives the serve child's JSON
-    /// overrides and arrives in the run's first model request as the base of
-    /// its System (model-prompts §8.2, PromptSources §2): the candidate arm's
-    /// System begins with the candidate text, the current arm's with the
-    /// shipped identity. The input guide the assembly appends follows the
-    /// base.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_base_prompt_candidate_reaches_the_run_through_the_child() {
         const CANDIDATE: &str = "CANDIDATE BASE PROMPT";
-        /// The shipped base prompt's opening (`prompt_sources.rs` `IDENTITY`).
         const SHIPPED: &str = "You are DimAgent.";
         fn answers(text: &str) -> Option<Value> {
             judged(text).or_else(|| Some(content("ok")))
@@ -15217,8 +12582,6 @@ mod tests {
             assert_eq!(record.error, None, "{arm}");
             assert!(!record.failed, "{arm}");
         }
-        // The System the run's first request carries: the first request of the
-        // arm that declares the run's tools, before any title or judge call.
         let system = |arm: &str| -> String {
             fixture
                 .arm(arm)
@@ -15257,7 +12620,6 @@ mod tests {
         );
     }
 
-    /// Every file under a scenario's `workspace/`, by path under it.
     fn workspace_files(directory: &Path) -> BTreeMap<PathBuf, String> {
         fn walk(root: &Path, directory: &Path) -> BTreeMap<PathBuf, String> {
             let mut files = BTreeMap::new();
@@ -15278,9 +12640,6 @@ mod tests {
         walk(directory, &directory.join("workspace"))
     }
 
-    /// A re-judge or a pool reads a finished evaluation's saved runs, so a
-    /// flag that names a new evaluation, or a selection that read does not
-    /// take, is refused rather than ignored.
     #[test]
     fn a_saved_run_read_refuses_the_flags_it_does_not_read() {
         let directory = std::env::temp_dir().join(format!(
@@ -15325,9 +12684,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// `--run` selects a run of a `--rejudge` source once: the same run
-    /// selected twice — as `run-N` or as its index — is refused rather than
-    /// reported twice.
     #[test]
     fn a_run_selected_twice_is_refused() {
         let directory = std::env::temp_dir().join(format!(
@@ -15374,8 +12730,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// `--run` selects a `--rejudge` source's runs: a new evaluation refuses
-    /// it rather than running with the selection dropped.
     #[test]
     fn a_run_without_a_rejudge_source_is_refused() {
         let directory = std::env::temp_dir().join(format!(
@@ -15424,8 +12778,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// Everything under a directory: its directories and their files, by
-    /// relative path, with each file's bytes.
     fn tree(directory: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
         fn walk(root: &Path, directory: &Path, entries: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
             for entry in std::fs::read_dir(directory).unwrap() {
@@ -15444,11 +12796,6 @@ mod tests {
         entries
     }
 
-    /// A finished read never writes to its source: an `--out` inside it is
-    /// refused however it is spelled, before `--out` is created, so the
-    /// source is left byte for byte as it was, with no new directory or file.
-    /// The spellings cover a plain nesting, the source itself, a missing
-    /// component followed by `..`, and a link to the source.
     #[test]
     fn a_finished_read_refuses_an_out_inside_its_source() {
         let directory = std::env::temp_dir().join(format!(
@@ -15525,9 +12872,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// `--out` is created where it resolves: a missing component followed by
-    /// `..` carries the resolution back to the directory that exists, and is
-    /// never created on the way.
     #[test]
     fn a_finished_read_creates_the_path_it_resolved() {
         let directory = std::env::temp_dir().join(format!(
@@ -15568,8 +12912,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// A link whose target does not exist is refused by name: the resolution
-    /// cannot say where creating through it would land, so nothing is.
     #[cfg(unix)]
     #[test]
     fn a_finished_read_refuses_an_out_through_a_dangling_link() {
@@ -15621,8 +12963,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// `--text` repeats once per pair, and a text named twice is refused
-    /// before any run (model-prompts §8.1).
     #[test]
     fn a_text_named_twice_is_refused() {
         let directory =
@@ -15667,8 +13007,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// A `--text ID` pair reads in either order: a file given before the text
-    /// pairs with the text that follows it (model-prompts §8.1).
     #[test]
     fn a_pair_reads_in_either_order() {
         let directory =
@@ -15743,10 +13081,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// A text is compared with the text it replaces, never with the copy the
-    /// checkout ships: `--text ID` names the baseline beside the candidate,
-    /// and a pair without one, or one whose baseline is its candidate, is
-    /// refused before any run (model-prompts §8.1).
     #[test]
     fn a_pair_without_its_baseline_is_refused() {
         let directory =
@@ -15809,10 +13143,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// The arms are interleaved: for each run index and scenario the current
-    /// arm is scheduled before the candidate one (model-prompts §8.1). The
-    /// order is fixed before any run starts, so `--jobs` cannot change which
-    /// runs are made or in which order the records come out.
     #[test]
     fn the_schedule_alternates_the_arms() {
         assert_eq!(
@@ -15830,9 +13160,6 @@ mod tests {
         );
     }
 
-    /// `--jobs 2` runs two runs at once, each with its own workspace copy and
-    /// Session, and schedules the same runs as `--jobs 1`: the records are the
-    /// four the schedule fixes, in its order (model-prompts §8.1).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn jobs_change_how_many_runs_are_in_flight_not_which() {
         let fixture = Fixture::start(
@@ -15889,8 +13216,6 @@ mod tests {
         }
     }
 
-    /// One arm's runs with `passed` of them passing a single `must_show`
-    /// probe at run `index`.
     fn arm(scenario: &Scenario, arm: &'static str, passed: usize, runs: usize) -> Vec<RunRecord> {
         (0..runs)
             .map(|index| {
@@ -15904,10 +13229,6 @@ mod tests {
             .collect()
     }
 
-    /// The runner judges the family through the rule module: identical counts
-    /// pass at the floor of 20 runs, fall to inconclusive at 19, and a planted
-    /// loss fails and names its comparison, below the floor too
-    /// (model-prompts §8.1).
     #[test]
     fn the_runner_judges_the_family_at_the_floor() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -15952,10 +13273,6 @@ mod tests {
         );
     }
 
-    /// The judge margin row reads the judged runs' estimate-budget pairs: the
-    /// peak is the largest estimate, the least headroom the smallest margin
-    /// under the budget, and a run whose record was written before the pair
-    /// was recorded is counted apart (model-prompts §8.1).
     #[test]
     fn the_report_states_the_judged_runs_peak_estimate_and_least_headroom() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -15975,17 +13292,12 @@ mod tests {
         );
         widest.judge_estimate = Some(30_000.);
         widest.judge_budget = Some(127_800.);
-        // A record written before the runner recorded the pair states none,
-        // and is counted apart rather than read as a zero estimate.
         let unrecorded = record(
             "candidate",
             &scenario,
             &[("reports", ProbeVerdict::Present)],
             JudgeOutcome::Judged,
         );
-        // Neither an unjudged run nor a failed one enters the row: the row is
-        // the judged runs' margin, and the unjudged runs are listed with the
-        // estimate and the budget of their own.
         let mut unfit = record(
             "current",
             &scenario,
@@ -16014,9 +13326,6 @@ mod tests {
         );
     }
 
-    /// No judged run — or none whose record carries the pair — leaves the row
-    /// without numbers, and it says so instead of vanishing (model-prompts
-    /// §8.1).
     #[test]
     fn the_report_states_when_no_judged_run_recorded_the_pair() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -16052,9 +13361,6 @@ mod tests {
         );
     }
 
-    /// Twenty runs an arm whose every judge call failed are not twenty judged
-    /// runs: the probe rows have nothing to compare, so the verdict is
-    /// inconclusive and never `pass` (model-prompts §8.1).
     #[test]
     fn runs_whose_judge_calls_all_failed_are_inconclusive() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -16096,9 +13402,6 @@ mod tests {
         );
     }
 
-    /// A run whose calls step failed never sent the configured text to a model:
-    /// the report lists it as a setup failure, apart from a run that failed on
-    /// its own, and neither enters the probe's rate (Timeline branches §12.3).
     #[test]
     fn the_report_lists_a_setup_failure_apart_from_a_run_failure() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -16146,9 +13449,6 @@ mod tests {
         );
     }
 
-    /// The same holds when the judge answered unreadably: twenty unjudged
-    /// runs compare zero probes with zero probes, and the verdict is
-    /// inconclusive (model-prompts §8.1).
     #[test]
     fn runs_the_judge_could_not_read_are_inconclusive() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -16190,9 +13490,6 @@ mod tests {
         );
     }
 
-    /// The floor counts judged runs: nineteen judged runs and one failed run
-    /// per arm are nineteen, not twenty, and the verdict is inconclusive
-    /// (model-prompts §8.1).
     #[test]
     fn a_failed_run_does_not_count_toward_the_floor() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -16223,9 +13520,6 @@ mod tests {
         );
     }
 
-    /// A probe kind no case carries stays out of the family; only a kind the
-    /// case set has, with no counted run in an arm, makes the verdict
-    /// inconclusive (model-prompts §8.1).
     #[test]
     fn a_kind_absent_from_every_case_stays_out_of_the_family() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -16243,8 +13537,6 @@ mod tests {
         assert!(text.contains("candidate passes:"), "{text}");
     }
 
-    /// A failed run changes no probe's rate: it leaves the counted runs and is
-    /// compared once, in the failed-run rate (model-prompts §8.1).
     #[test]
     fn a_failed_run_changes_no_probe_rate_only_the_failed_run_rate() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -16281,10 +13573,6 @@ mod tests {
         assert_eq!(failed.candidate, Counts::new(1, 21));
     }
 
-    /// An incomplete fixture is not compared: the failed-run and unjudged-run
-    /// rates count the judged, failed and unjudged runs, and the report states
-    /// the arm's attempts and its incomplete fixtures beside them
-    /// (model-prompts §8.1).
     #[test]
     fn the_report_counts_an_incomplete_fixture_apart_from_the_compared_runs() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -16325,9 +13613,6 @@ mod tests {
         );
     }
 
-    /// A candidate that violates a `must_not_show` probe more often fails
-    /// through the probe's row and the pooled row beside it, and the report
-    /// prints both arms' counts (model-prompts §8.1).
     #[test]
     fn a_violation_rise_fails_through_the_pooled_row() {
         let scenario = scenario(vec![probe("floods", ProbeKind::MustNotShow)]);
@@ -16380,9 +13665,6 @@ mod tests {
         assert!(text.contains("floods (must_not_show) rises from"), "{text}");
     }
 
-    /// A candidate whose runs the judge answered less often fails through the
-    /// unjudged-run comparison, and those runs stay out of the probe rates
-    /// (model-prompts §8.1).
     #[test]
     fn an_unjudged_rise_fails_through_the_unjudged_run_row() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -16414,9 +13696,6 @@ mod tests {
         assert!(text.contains("unjudged runs rises from"), "{text}");
     }
 
-    /// The turn account is the export's, not the notice stream's: a turn that
-    /// ended while the idle probe waited is counted, and its failure still
-    /// fails the run.
     #[test]
     fn turn_accounting_follows_the_export() {
         let export = [
@@ -16436,13 +13715,6 @@ mod tests {
         assert_eq!(turns_in_export(""), (0, None));
     }
 
-    /// The export's failed turn fails a run that did not stop on its wall
-    /// clock, but a run that did keeps that stop: a run can reach its wall
-    /// clock with a failed turn in its export that its notice stream did not
-    /// deliver before the stop, and the stop it reached stands
-    /// (model-prompts §8.1). Dedicated, because the flows that end on a
-    /// failed turn return before their export is read, so no flow brings the
-    /// two endings together.
     #[test]
     fn a_failed_turn_in_the_export_does_not_replace_a_wall_clock_stop() {
         fn driven(stop: &'static str, timed_out: bool) -> Driven {
@@ -16481,11 +13753,6 @@ mod tests {
         );
     }
 
-    /// A declared tool without a source cannot come from the product: the
-    /// request holds `ToolDefinition` values, whose `source` is a required
-    /// field. The probe fails naming the tool instead of dropping it from
-    /// the ceiling, where it would leave the `tools-product` comparison
-    /// silently uncompared.
     #[test]
     fn requested_tools_names_a_declared_tool_without_a_source() {
         let line = |tools: &str| {
@@ -16495,7 +13762,6 @@ mod tests {
         };
         let export = [
             line(r#"[{"name":"read","source":"builtin"},{"name":"write","source":"builtin"}]"#),
-            // The last request is the one the probe's ceiling comes from.
             line(r#"[{"name":"read","source":"builtin"},{"name":"write"}]"#),
         ]
         .join("\n");
@@ -16503,21 +13769,6 @@ mod tests {
         assert!(error.contains("write"), "the error names the tool: {error}");
     }
 
-    /// Every request the judge reads can be rebuilt from its rendered form,
-    /// whatever fields the request type carries: a request with a capability
-    /// snapshot, request metadata and a field added after the renderer was
-    /// written comes back whole, because the renderer starts from the request
-    /// itself and replaces only what it renders. The view also says each
-    /// request's message count, and a branch's first request carries its
-    /// messages, and every field but system and tools, in full against its
-    /// own line's previous request, never another line's (issue #635), while
-    /// its system and tools render against the previous request in the view
-    /// (issue #2257).
-    ///
-    /// A dedicated test, because no flow produces these fields: both of the
-    /// runner's flows serve a development model configuration, whose
-    /// selections carry no capability snapshot and no metadata. The flows
-    /// assert the same rule on the requests they do produce.
     #[test]
     fn the_judge_view_keeps_every_request_field() {
         fn request(messages: &[&str]) -> Value {
@@ -16553,10 +13804,6 @@ mod tests {
             r#"{"kind":"header","export":1}"#.to_owned(),
             line("main", request(&["one"])),
             line("main", request(&["one", "two"])),
-            // The other line's first request is the one `main` made last, so
-            // only the line it belongs to gives its messages and its fields
-            // other than system and tools in full; its system and tools fold
-            // against the previous request in the view.
             line("other", request(&["one", "two"])),
             r#"{"kind":"end","branches":2,"events":3}"#.to_owned(),
         ]
@@ -16582,11 +13829,6 @@ mod tests {
         );
     }
 
-    /// A request's thinking is judged as one line: a delta line spends most of
-    /// its bytes on an id and field names, and the judge reads the run as a
-    /// whole (model-prompts §8.1). The merged line keeps the first delta's id
-    /// and position and the text of every delta in order; a delta of another
-    /// request or line, or one after another event, starts its own line.
     #[test]
     fn a_requests_thinking_deltas_render_as_one_line() {
         let thinking = |id: &str, sequence: u64, branch: &str, request: &str, delta: &str| {
@@ -16639,14 +13881,6 @@ mod tests {
         );
     }
 
-    /// A branch that repeats the run's fixed parts does not carry them again
-    /// (issue #2257): the line's first request renders its system and tools
-    /// against the previous request in the view while its other fields are
-    /// given in full, and `prompt/changed` and `context/configured` render
-    /// against the previous event of their own kind. The messages of a first
-    /// request are still given in full, the first carrier of a kind is never
-    /// folded, and two branches with the same fixed parts fold into the same
-    /// rendering.
     #[test]
     fn the_judge_view_folds_repeated_fixed_parts() {
         let request = |branch_messages: &[&str]| {
@@ -16719,7 +13953,6 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        // The first carrier of a kind is given in full.
         assert_eq!(
             lines[1]["event"]["data"]["changes"],
             json!([{"op": "set", "entry": {"source": "dim/base", "body": "BASE"}}]),
@@ -16730,9 +13963,6 @@ mod tests {
             lines[2]["event"]["data"]["system"], "S",
             "the first context/configured carries its system"
         );
-        // The branches' first requests fold their system and tools against
-        // the previous request in the view, give every other field in full
-        // even when it repeats, and keep their messages in full.
         for index in [7, 10] {
             let rendered = &lines[index]["event"]["data"]["request"];
             for field in ["system", "tools"] {
@@ -16762,9 +13992,6 @@ mod tests {
                 "a first request's messages are given in full: {rendered}"
             );
         }
-        // A later request of `main` folds every repeated field against the
-        // line's own previous request, the same-line rule the cross-line
-        // fallback narrows nothing about (issue #635).
         let second = &lines[4]["event"]["data"]["request"];
         for field in [
             "providerId",
@@ -16798,8 +14025,6 @@ mod tests {
             ],
             "a same-line request's folded fields are named in unchangedFields: {second}"
         );
-        // The repeated fixed parts fold out of the data object into its
-        // unchangedFields list, the identity fields do not.
         for index in [5, 8] {
             let data = &lines[index]["event"]["data"];
             assert!(
@@ -16830,9 +14055,6 @@ mod tests {
                 "the folded fields are named in unchangedFields: {data}"
             );
         }
-        // Two branches with the same fixed parts fold into the same
-        // rendering of those parts: the same fields leave the objects for
-        // the same unchangedFields lists.
         assert_eq!(
             lines[5]["event"]["data"]["unchangedFields"],
             lines[8]["event"]["data"]["unchangedFields"],
@@ -16847,7 +14069,6 @@ mod tests {
             lines[7]["event"]["data"]["request"], lines[10]["event"]["data"]["request"],
             "the two first requests render alike"
         );
-        // Nothing is dropped: everything rebuilds from the view alone.
         let rebuilt = rebuilt_requests(&view);
         assert_eq!(rebuilt.len(), 4, "every request is in the view");
         for (index, request) in rebuilt {
@@ -16860,10 +14081,6 @@ mod tests {
         assert_fixed_parts_rebuild(&export, &view);
     }
 
-    /// A fixed part that differs is given in full, and only the fields that
-    /// repeat fold: the comparison is field by field and byte for byte, so a
-    /// branch with its own tools or prompt entries keeps them in the view
-    /// (issue #2257).
     #[test]
     fn the_judge_view_keeps_differing_fixed_parts_in_full() {
         let request = |system: &str, tools: Value| {
@@ -16940,11 +14157,6 @@ mod tests {
         assert_fixed_parts_rebuild(&export, &view);
     }
 
-    /// `assert_fixed_parts_rebuild` pairs the export with the view past a
-    /// merged run of `step/thinking` deltas (issue #2257): the view joins the
-    /// deltas into one line, so the fixed parts that follow them sit at
-    /// another position than in the export, and the pairing still rebuilds
-    /// every fixed part without dropping anything.
     #[test]
     fn the_fixed_parts_rebuild_pairs_past_merged_thinking() {
         let configured = |timeline: &str| {
@@ -16988,12 +14200,6 @@ mod tests {
         assert_fixed_parts_rebuild(&export, &view);
     }
 
-    /// The view's folding compares serializations byte for byte (issue
-    /// #2257): a tool schema whose object keys come in another order, and a
-    /// zero whose sign flipped, unfold although the structural value reads
-    /// the same, while a repetition that is byte-for-byte identical still
-    /// folds. Everything that unfolds carries the original bytes, which the
-    /// rebuild restores byte for byte.
     #[test]
     fn the_judge_view_unfolds_fixed_parts_that_differ_in_bytes() {
         let schema_ab = json!({
@@ -17054,8 +14260,6 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        // `other`'s first request: the reordered schema unfolds, and the
-        // byte-identical repetition on `third` folds again.
         let others = &lines[4]["event"]["data"]["request"];
         assert_eq!(
             others["tools"],
@@ -17083,8 +14287,6 @@ mod tests {
             json!(["system", "tools"]),
             "the byte-identical repetitions are named in unchangedFields: {thirds}"
         );
-        // `other`'s temperature flips the sign of zero and unfolds; `third`
-        // repeats it byte for byte and folds.
         let other_data = &lines[3]["event"]["data"];
         assert_eq!(
             serde_json::to_vec(&other_data["settings"]).unwrap(),
@@ -17108,7 +14310,6 @@ mod tests {
                 .is_some_and(|fields| fields.iter().any(|field| field == "settings")),
             "the byte-identical repetition is named in unchangedFields: {third_data}"
         );
-        // Nothing is dropped: the rebuild restores every byte.
         assert_fixed_parts_rebuild(&export, &view);
         let rebuilt = rebuilt_requests(&view);
         for (index, request) in rebuilt {
@@ -17125,11 +14326,6 @@ mod tests {
         }
     }
 
-    /// Every view the renderer writes declares its format in the header
-    /// line: without the declaration a re-judge cannot tell the view from a
-    /// legacy one and upgrades the literal data of marker-shaped fields as
-    /// though they were repetitions, so the declaration is the one thing
-    /// that keeps the new format's fields literal.
     #[test]
     fn the_judge_view_declares_its_format_in_the_header() {
         let export = [
@@ -17148,7 +14344,6 @@ mod tests {
         );
     }
 
-    /// One original unfurled export line for the differential fixtures.
     fn legacy_export_line(branch: &str, event_type: &str, name: &str, data: Value) -> String {
         json!({
             "kind": "event",
@@ -17158,7 +14353,6 @@ mod tests {
         .to_string()
     }
 
-    /// The view lines the judge read, as text.
     fn legacy_judged_lines(asked: &str) -> Vec<String> {
         judge_content(asked)
             .split("<timeline>\n")
@@ -17170,13 +14364,6 @@ mod tests {
             .collect()
     }
 
-    /// Every request in a roster-form view restored by the judge's rules:
-    /// the message fold reversed, then every `unchangedFields` entry copied
-    /// from the same branch's previous restored request — or, for the
-    /// line's first request, from the nearest earlier request whatever its
-    /// branch, for system and tools alone. A roster key that copies nothing
-    /// is data the request carried and stays in the restored object.
-    /// Requests arrive in view order.
     fn legacy_restored_requests(lines: &[String]) -> Vec<Value> {
         let mut restored = Vec::new();
         let mut previous: BTreeMap<String, Value> = BTreeMap::new();
@@ -17248,9 +14435,6 @@ mod tests {
         restored
     }
 
-    /// The differential's one comparison: every request the judge read,
-    /// restored by the judge's own rules, is the export's original request
-    /// byte for byte.
     fn legacy_export_matches(export: &str, asked: &str) {
         let lines = legacy_judged_lines(asked);
         let restored = legacy_restored_requests(&lines);
@@ -17270,7 +14454,6 @@ mod tests {
         }
     }
 
-    /// The scenario every differential fixture runs.
     fn legacy_scenario() -> Value {
         json!({
             "message": "Say hello.",
@@ -17279,13 +14462,6 @@ mod tests {
         })
     }
 
-    /// One or more legacy views re-judged through the real re-judge path:
-    /// the saved runs' view files, the mock judge, and the evaluation's own
-    /// records. With several views, the first is `current/case/run-0` and
-    /// each next one the following run of the same scenario. The token
-    /// `@probe@` in a view becomes a probe line for the evaluation's
-    /// `scenario.md`, whose content `judged_timing` observes as the judge is
-    /// asked.
     async fn legacy_rejudge<'a>(
         label: &str,
         views: impl IntoIterator<Item = &'a str>,
@@ -17318,13 +14494,6 @@ mod tests {
         (fixture, outcome, out)
     }
 
-    /// The differential corpus as its original unfurled export: a fixed
-    /// sequence with one of every shape the legacy renderer meets — core
-    /// request events, extension events carrying requests of any shape,
-    /// literal rosters, the message fold over extension requests, marker
-    /// literals, branch interleavings, a first request on its branch, and
-    /// payloads that are not requests at all. `legacy_judge_view`'s render
-    /// of this export is the legacy view the re-judge reads.
     fn legacy_corpus_export() -> String {
         let user = |content: &str| json!({"role": "user", "content": content});
         let c1 = json!({
@@ -17410,20 +14579,10 @@ mod tests {
         .join("\n")
     }
 
-    /// The render the legacy writer produced from the corpus: the fixture
-    /// generator is the writer's own logic copied unchanged but for its
-    /// names, so its output is byte for byte what a saved run carried.
     fn legacy_corpus_view() -> String {
         legacy_judge_view(&legacy_corpus_export())
     }
 
-    /// A re-judged legacy view reads back as the export it was rendered
-    /// from: the corpus's every shape — extension requests repeating their
-    /// own messageCount, marker-shaped literals, a literal roster, the
-    /// message fold over extension requests, the first request on a
-    /// branch, a field that appears later and non-request payloads —
-    /// reaches the judge in the roster form, and each request restored
-    /// from it by the judge's rules is the original export's request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_round_trips_every_legacy_view_shape() {
         let view = legacy_corpus_view();
@@ -17453,25 +14612,6 @@ mod tests {
         legacy_export_matches(&legacy_corpus_export(), &asked[0]);
         let records = fixture.records(&out);
         assert_eq!(records[0]["judgeOutcome"], "judged", "{}", records[0]);
-        // The corpus entries whose reading is inherently ambiguous are
-        // still judged unchanged — the judge reads the fold or the
-        // repetition either way — and the report names each one: the
-        // counting fold over the e-series extension requests (line 13, whose
-        // counting literal reading is indistinguishable), the non-array
-        // messages carrying the renderer's synthesized zero count (lines 19
-        // and 20), and the marker-shaped repetitions of fields a same-branch
-        // previous extension request carried (whose literal verbatim
-        // readings are indistinguishable): the addedMessages rows on lines
-        // 15 and 22 — e9 repeats e8's array and p28b repeats p28a's — and
-        // the messageCount rows on lines 7 and 22 — e2 repeats e1's count
-        // and p28b repeats p28a's. The readable shapes that carry neither
-        // shape report nothing: a first request's literal pair (line 16), a
-        // count-mismatched pair (line 18), a countless pair (lines 14, 21
-        // and 23), the marker-shaped addedMessages and messageCount after a
-        // core event's request (lines 11 and 26, whose predecessor's fold is
-        // the writer's own message split and reads as the request's literal
-        // data, never as a carried value an extension could repeat) and the
-        // non-array messages whose count is data of its own (line 27).
         let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
         let rows = report.matches("| ambiguous fold |").count();
         assert_eq!(
@@ -17525,18 +14665,6 @@ mod tests {
         }
     }
 
-    /// The three shapes a legacy view writes that the judge cannot read both
-    /// ways at once report before judging — the run is judged unchanged,
-    /// since the judge reads the fold either way, and the report names the
-    /// file, the line and the request the line wrote: a literal
-    /// `addedMessages` and `messageCount` pair whose count counts the
-    /// previous messages and the added ones together, which the restore
-    /// expands into a `messages` the raw request never carried; a non-array
-    /// `messages` beside the zero count the renderer synthesizes for that
-    /// shape, whose literal count the restore drops; and a `messages` beside
-    /// a counting pair, whose expansion overwrites the written messages.
-    /// Each restoration is verified against the fold reading the judge
-    /// applies.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_reports_the_legacy_fold_shapes_it_cannot_read_both_ways() {
         let user = |content: &str| json!({"role": "user", "content": content});
@@ -17612,9 +14740,6 @@ mod tests {
                 1,
                 "{name}: exactly one ambiguous fold reports: {report}"
             );
-            // The row was written before the first judge call: the judge
-            // reply read `scenario.md` as it was asked, and what it read
-            // already carried the row the finished report carries.
             let before = timing_read(&out).unwrap_or_else(|| {
                 panic!("{name}: scenario.md was written before the judge was called")
             });
@@ -17644,10 +14769,6 @@ mod tests {
                 "{name}: the row says the read was uncertain and the judgement stood: {report}"
             );
         }
-        // A genuine fold reads the same as a counting literal pair, so it
-        // reports just the same: the view cannot tell the two apart, and
-        // the judge reads the fold either way. Two folds in a row report
-        // one line each, and the restored chain keeps every message.
         let export = events(vec![
             json!({"messages": [user("a")], "note": "g0"}),
             json!({"messages": [user("a"), user("b")], "note": "g1"}),
@@ -17698,12 +14819,6 @@ mod tests {
         }
     }
 
-    /// A literal marker-shaped `addedMessages` on an extension request after
-    /// a core event's request is the request's own data, not a repetition:
-    /// a core request cannot carry `addedMessages`, so the renderer could
-    /// not have meant the marker as a repetition of it, and the marker
-    /// passes through to the judge unchanged. The line carries no fold shape
-    /// — no messages, no counting pair — so nothing reports either.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_keeps_a_literal_marker_added_messages_after_a_core_request_as_data() {
         let user = |content: &str| json!({"role": "user", "content": content});
@@ -17754,17 +14869,6 @@ mod tests {
         );
     }
 
-    /// A marker-shaped `addedMessages` on an extension request whose
-    /// predecessor on the same line carried a real `addedMessages` is the
-    /// read the view cannot settle either way: the legacy renderer wrote
-    /// exactly this marker for a repetition, and a request that repeated its
-    /// predecessor's array carries the same marker in the view as one whose
-    /// own data was marker-shaped, so the judge reads the predecessor's
-    /// value either way and the report names the line before the judge is
-    /// called. This is not F25: a marker after a core event's request has no
-    /// repetition source — a core request cannot carry `addedMessages` — and
-    /// stays literal data, where this one's source is real, so both readings
-    /// stand.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_reports_a_marker_added_messages_after_an_extension_requests_added_messages()
     {
@@ -17853,15 +14957,6 @@ mod tests {
         );
     }
 
-    /// An extension request's genuine repetition of its own messageCount
-    /// reads as a repetition, not as the renderer's fold machinery (review
-    /// 6102238519): the writer folded it like any other field because the
-    /// request type an extension event carries is arbitrary data, so the
-    /// roster names it and the original value restores. The same reading is
-    /// ambiguous — the line could be the request's own marker-shaped data,
-    /// written verbatim — so the report names it before the judge is asked,
-    /// the way the marker-shaped addedMessages rows already did (review
-    /// 6112070896).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_upgrades_a_repeated_extension_message_count() {
         let export = [
@@ -17933,8 +15028,6 @@ mod tests {
         );
     }
 
-    /// A mock judge driver that records every request it receives verbatim:
-    /// the initial judging path's capture of what the judge is asked.
     #[derive(Default)]
     struct RecordingJudge(std::sync::Mutex<Vec<String>>);
     impl ModelDriver for RecordingJudge {
@@ -17965,8 +15058,6 @@ mod tests {
         }
     }
 
-    /// The first timeline the judge was asked with, extracted from the
-    /// recorded request's serialized form.
     fn recording_timeline(recorded: &str) -> String {
         fn strings(value: &Value, found: &mut Vec<String>) {
             match value {
@@ -17990,11 +15081,6 @@ mod tests {
             .to_owned()
     }
 
-    /// The export of the same-shape compare pair: a previous extension
-    /// request `{"messages":["p"]}` and a next one whose shape `name` picks —
-    /// the extended list `{"messages":["p","q"]}`, the literal extension
-    /// fields `{"addedMessages":["q"],"messageCount":2}`, or the literal
-    /// fields beside a messages list of the request's own.
     fn compare_pair_export(name: &str) -> String {
         let user = |content: &str| json!({"role": "user", "content": content});
         let p = user("p");
@@ -18023,12 +15109,6 @@ mod tests {
         .join("\n")
     }
 
-    /// Literal extension fields stay literal in initial judging: the extended
-    /// history request folds with the writer's mark while the same-shaped
-    /// literal pair passes through as the request's own data, so the two
-    /// exports of the compare pair no longer produce the same judge input
-    /// (review 6112070896). The judge is asked with the view unchanged, and
-    /// each request restored by the judge's rules is the original export's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_initial_judge_distinguishes_literal_extension_fields_from_the_fold() {
         let extended = judge_view(&compare_pair_export("extended"));
@@ -18104,14 +15184,6 @@ mod tests {
         }
     }
 
-    /// Literal extension fields stay literal in re-judging: the same pair of
-    /// current-format views reaches the judge byte for byte, distinct from
-    /// each other, and the bare keys of the literal pair are the request's own
-    /// data beyond doubt (review 6112070896). The extended history's marked
-    /// fold validates as the writer's own and reports nothing: a request
-    /// cannot carry a foldedMessages object of its own any more, so the shape
-    /// in the view is always the writer's mark and the read is never
-    /// uncertain (decision Q1 a′).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_distinguishes_literal_extension_fields_from_the_fold() {
         let extended = judge_view(&compare_pair_export("extended"));
@@ -18201,14 +15273,6 @@ mod tests {
         );
     }
 
-    /// The literal extension fields beside a messages list of the request's
-    /// own stay literal in initial judging: in the current format the bare
-    /// `addedMessages` and `messageCount` keys are always the request's own
-    /// data, a messages list that is no prefix extension of the previous
-    /// request's is given in full, and nothing about the line reads as the
-    /// fold — the view carries no mark the scan could report (review
-    /// 6112070896). The judge is asked with the view unchanged, and each
-    /// request restored by the judge's rules is the original export's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_initial_judge_keeps_the_literal_fields_beside_a_messages_list() {
         let view = judge_view(&compare_pair_export("coexisting"));
@@ -18278,11 +15342,6 @@ mod tests {
         }
     }
 
-    /// The literal extension fields beside a messages list of the request's
-    /// own stay literal in re-judging: the current-format view reaches the
-    /// judge byte for byte with its bare keys as data, and neither the keys
-    /// nor the messages list reads as any fold — no ambiguous row reports
-    /// (review 6112070896).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_keeps_the_literal_fields_beside_a_messages_list() {
         let view = judge_view(&compare_pair_export("coexisting"));
@@ -18337,13 +15396,6 @@ mod tests {
         }
     }
 
-    /// A request or an event carrying a key of the folding marks' own —
-    /// `foldedMessages` or `unchangedFields` — is refused before the first
-    /// judge call instead of rendered into the judge view (decision Q1 a′):
-    /// the rendered view cannot tell the key apart from the writer's own
-    /// marks, so the evaluation fails naming the view file and the export
-    /// line instead of recording the run, and no judge is ever asked — the
-    /// refusal is no failed-run record.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_evaluation_refuses_a_request_carrying_a_folding_key() {
         let cases: [(&str, Value, &str); 2] = [
@@ -18403,14 +15455,6 @@ mod tests {
         }
     }
 
-    /// A folded-3 view's `foldedMessages` is always the writer's own fold,
-    /// so the conversion validates its shape before judging (decision Q1 a′):
-    /// exactly `addedMessages` and `messageCount`, no `messages` beside it,
-    /// and the count counting the previous request's restored messages and
-    /// the added ones together. A faithful fold passes through byte for
-    /// byte; every other shape is a view no renderer wrote, and the re-judge
-    /// refuses it instead of reading it as either the fold or the request's
-    /// own data.
     #[test]
     fn a_rejudge_validates_the_folded_messages_shape() {
         let user = |content: &str| json!({"role": "user", "content": content});
@@ -18427,8 +15471,6 @@ mod tests {
             lines.join("\n")
         };
         let path = Path::new("folded.judge-view.jsonl");
-        // The faithful fold passes validation and the conversion keeps every
-        // line byte for byte, reporting no uncertain read.
         let faithful = view(
             &json!({"messages": [user("p")]}),
             Some(&json!({"foldedMessages": {"addedMessages": [user("q")], "messageCount": 2}})),
@@ -18444,11 +15486,6 @@ mod tests {
             findings.is_empty(),
             "the writer's own fold reports no uncertain read"
         );
-        // Every other shape is refused, each naming its line: a `messages`
-        // beside the fold, a missing key, an extra key, a count that does
-        // not count the previous restored messages and the added ones
-        // together, a non-object mark, wrong value types, and a fold on a
-        // branch's first request, which has no previous messages to count.
         let malformed: Vec<(&str, Value, Option<Value>, usize)> = vec![
             (
                 "messages beside the fold",
@@ -18518,12 +15555,6 @@ mod tests {
         }
     }
 
-    /// A faithful fold in a folded-3 view reaches the judge byte for byte —
-    /// the marked fold and the same continuation written verbatim are two
-    /// different views the judge reads as the same requests — and a
-    /// counterfeit mark refuses the re-judge before its first judge call
-    /// instead of reading as either the fold or the request's own data
-    /// (decision Q1 a′).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_judges_a_faithful_fold_and_refuses_a_counterfeit() {
         let user = |content: &str| json!({"role": "user", "content": content});
@@ -18549,7 +15580,6 @@ mod tests {
             &[],
         )
         .await;
-        // The faithful fold: judged unchanged, byte for byte.
         let probe =
             json!({"probe": fixture.directory.join("rejudged/scenario.md").display().to_string()});
         let faithful = format!("{}{probe}\n", view(2));
@@ -18570,9 +15600,6 @@ mod tests {
             timeline, faithful,
             "the faithful view reaches the judge byte for byte"
         );
-        // The same continuation written verbatim is a different judge input:
-        // the views cannot be confused, since only the writer's mark ever
-        // reads as the fold.
         let verbatim = view(2).replace(
             r#"{"foldedMessages":{"addedMessages":[{"role":"user","content":"q"}],"messageCount":2}}"#,
             r#"{"messages":[{"role":"user","content":"p"},{"role":"user","content":"q"}]}"#,
@@ -18582,7 +15609,6 @@ mod tests {
             format!("{verbatim}{probe}\n"),
             "the marked fold and the verbatim continuation are told apart"
         );
-        // The counterfeit mark refuses before the first judge call.
         let counterfeit = format!("{}\n", view(3));
         let source = rejudge_source(&fixture.directory, "counterfeit-source", &counterfeit);
         let mut options = fixture.options(fixture.directory.join("refused"));
@@ -18612,11 +15638,6 @@ mod tests {
         );
     }
 
-    /// The refusal of an export that cannot render names the export line and
-    /// what carried the key (decision Q1 a′): a request's own `foldedMessages`
-    /// or `unchangedFields` on any line of the export, and a prompt or
-    /// context initialization event's data carrying an `unchangedFields` of
-    /// its own, each refuse before the first judge call.
     #[test]
     fn a_judge_view_refusal_names_the_line_and_what_carried_the_key() {
         let line = |kind: &str, data: &Value| {
@@ -18697,18 +15718,6 @@ mod tests {
         }
     }
 
-    /// A folded-3 or folded-2 view's `unchangedFields` is always the writer's
-    /// own roster, so the conversion validates it before judging (decision Q1
-    /// a′): a non-empty array of distinct strings, none naming a key the
-    /// renderer never rosters or a field the object carries, and every one
-    /// restorable from the line's previous request — or, for system and tools
-    /// alone, the nearest earlier request in the view. An initialization
-    /// event's data validates against the previous event of its own kind in
-    /// either format. A legacy view passes a request's own literal
-    /// `foldedMessages` object and — when the request upgrades no repetition
-    /// of its own — a non-array `unchangedFields` value through as written,
-    /// since the legacy format reads neither as a fold, while a roster name
-    /// coexisting with an unambiguous field of the request is still refused.
     #[test]
     fn a_rejudge_validates_the_unchanged_fields_roster() {
         let path = Path::new("roster.judge-view.jsonl");
@@ -18727,10 +15736,6 @@ mod tests {
             all.push(r#"{"kind":"end","branches":1,"events":2}"#.to_owned());
             all.join("\n")
         };
-        // The faithful roster passes validation byte for byte: the second
-        // request's system restores from the first's, and the rostered tools
-        // of a branch's first request restores from the nearest earlier
-        // request in the view.
         let faithful = view(
             "folded-3",
             &[
@@ -18752,8 +15757,6 @@ mod tests {
             format!("{faithful}\n"),
             "the faithful view passes through byte for byte"
         );
-        // A folded-2 view's bare counting pair and its roster validate the
-        // same way; a `foldedMessages` key in it is a view no renderer wrote.
         let folded2 = view(
             "folded-2",
             &[
@@ -18781,7 +15784,6 @@ mod tests {
             error.contains("only the folded-3 renderer writes"),
             "the folded-2 refusal names the format the mark belongs to: {error}"
         );
-        // The malformed rosters, each naming its line.
         let first = event("main", &json!({"messages": [user("p")], "system": "s"}));
         let malformed: Vec<(&str, Value, &str)> = vec![
             (
@@ -18850,9 +15852,6 @@ mod tests {
                 "{label}: the refusal names the view file: {error}"
             );
         }
-        // A branch's first request restoring system from no earlier request
-        // at all is refused; the nearest rule restores it only when some
-        // earlier request in the view carried it.
         let orphaned = view(
             "folded-3",
             &[event(
@@ -18867,9 +15866,6 @@ mod tests {
             error.contains("names a field no earlier request or event carries"),
             "the refusal names the missing restoration source: {error}"
         );
-        // An initialization event's roster validates against the previous
-        // event of its own kind; a folded-2 initialization event's roster
-        // validates the same way.
         let inits = view(
             "folded-3",
             &[
@@ -18886,11 +15882,6 @@ mod tests {
             ],
         );
         view_to_judge(&inits, path).expect("the initialization rosters read");
-        // The malformed initialization rosters are refused, each naming its
-        // line: a non-array, an empty list, a duplicate entry, the roster
-        // key itself, a field the data object carries, a field no earlier
-        // event of the kind carries, and a field only an event of the other
-        // kind carries.
         let init_malformed: Vec<(&str, Vec<String>, &str, usize)> = vec![
             (
                 "not an array",
@@ -18987,9 +15978,6 @@ mod tests {
                 "{label}: the refusal names the view file: {error}"
             );
         }
-        // A folded-2 initialization event's roster validates the same way:
-        // the prompt event's system restores from the previous event of its
-        // kind, and the view passes through byte for byte.
         let folded2_inits = view(
             "folded-2",
             &[
@@ -19007,12 +15995,6 @@ mod tests {
             format!("{folded2_inits}\n"),
             "the folded-2 initialization view passes through byte for byte"
         );
-        // A legacy view passes a request's own literal foldedMessages
-        // object and, when the request upgrades no repetition of its own, a
-        // non-array unchangedFields value through as written: the legacy
-        // format reads neither as a fold, so both are the request's own data.
-        // A roster name coexisting with an unambiguous field of the request
-        // is still refused.
         let legacy = |lines: &[String]| {
             let mut all = vec![r#"{"kind":"header","export":1}"#.to_owned()];
             all.extend(lines.iter().cloned());
@@ -19085,11 +16067,6 @@ mod tests {
         );
     }
 
-    /// A legacy view's request carrying a literal string `unchangedFields`
-    /// reaches the judge unchanged through the real re-judge path: the legacy
-    /// format gives the key no roster meaning when the request upgrades no
-    /// repetition of its own, so the judge reads the value the view wrote
-    /// (decision Q1 a).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_passes_a_legacy_writers_literal_roster_key_through() {
         let export = [
@@ -19131,11 +16108,6 @@ mod tests {
         );
     }
 
-    /// A legacy view's request carrying a literal `foldedMessages` object —
-    /// even one shaped exactly like the writer's folded-3 mark — reaches the
-    /// judge unchanged through the real re-judge path: a view that never
-    /// declared the marker gives the key no fold meaning, so the judge reads
-    /// the object the view wrote (decision Q1 a).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_passes_a_legacy_writers_literal_folded_messages_through() {
         let user = |content: &str| json!({"role": "user", "content": content});
@@ -19179,15 +16151,9 @@ mod tests {
         );
     }
 
-    /// The folded-3 collision refuses before any judge request on both paths:
-    /// an extension request carrying its own `foldedMessages` fails the
-    /// evaluation before the run is ever judged, and a saved folded-3 view
-    /// whose mark miscounts refuses the re-judge with the view file and the
-    /// line before the first judge call.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_folded_3_collision_fails_before_any_judge_request() {
         let user = |content: &str| json!({"role": "user", "content": content});
-        // The evaluation path: no judge request ever leaves either arm.
         let scenario = json!({
             "message": "Say hello.",
             "budget": {"turns": 4, "seconds": 120, "window": 24000},
@@ -19216,8 +16182,6 @@ mod tests {
             "no judge request left either arm: {:?}",
             fixture.judge()
         );
-        // The re-judge path: the counterfeit mark refuses before the first
-        // judge call.
         let fixture = Fixture::start(
             "collision-rejudge",
             judged_timing,
@@ -19262,11 +16226,6 @@ mod tests {
         );
     }
 
-    /// A core event's request — context/prepare or model/call — never carries
-    /// `addedMessages` or `messageCount` of its own: both names are the
-    /// renderer's own keys there, so a roster naming either is a view no
-    /// renderer wrote, in a folded-3 view as in a folded-2 one, and the
-    /// re-judge refuses it before judging.
     #[test]
     fn a_rejudge_refuses_a_core_roster_naming_the_renderer_keys() {
         let path = Path::new("core-roster.judge-view.jsonl");
@@ -19281,11 +16240,6 @@ mod tests {
             json!({"kind":"event","branch_id":"main","event":{"type":"model","name":"call","data":{"request":request}}})
                 .to_string()
         };
-        // The first core line carries the bare pair the folded-2 renderer
-        // synthesizes for its fold — a shape a folded-3 view reads as the
-        // request's own data — so the rostered name has a same-branch
-        // carrier to restore from: the refusal cannot be the missing
-        // restoration source, only the reserved name.
         let first =
             core_line(&json!({"messages": [user("p")], "addedMessages": [], "messageCount": 1}));
         for format in ["folded-3", "folded-2"] {
@@ -19314,13 +16268,6 @@ mod tests {
         }
     }
 
-    /// A core folded line's `addedMessages` and `messageCount` are the
-    /// renderer's own synthesized keys, not a request field: a roster of a
-    /// later request on the same branch cannot restore them, in a folded-2
-    /// view — where the bare pair is the renderer's fold — as in a folded-3
-    /// one, and the re-judge refuses the counterfeit roster before judging.
-    /// An extension line's own pair is its data, so a later roster naming it
-    /// restores the way any other field does.
     #[test]
     fn a_rejudge_refuses_a_roster_naming_a_core_lines_synthesized_keys() {
         let path = Path::new("synthesized-keys.judge-view.jsonl");
@@ -19363,8 +16310,6 @@ mod tests {
                 error.contains("synthesized-keys.judge-view.jsonl"),
                 "{format}: the refusal names the view file: {error}"
             );
-            // The same roster after an extension line carrying the pair as
-            // its own data restores it like any other field.
             let reads = view(
                 format,
                 &[
@@ -19382,11 +16327,6 @@ mod tests {
         }
     }
 
-    /// A folded-2 initialization event's roster validates the same way a
-    /// folded-3 one's does: the folded-2 renderer rosters prompt/changed and
-    /// context/configured events against the previous event of their own
-    /// kind like any other object. A faithful roster reads through byte for
-    /// byte, and a malformed one is refused before judging.
     #[test]
     fn a_rejudge_reads_a_folded_2_initialization_roster() {
         let path = Path::new("folded2-inits.judge-view.jsonl");
@@ -19440,11 +16380,6 @@ mod tests {
         );
     }
 
-    /// A marker-shaped messageCount in a legacy view reports before the first
-    /// judge call, the way the marker-shaped addedMessages does: the judge
-    /// reads the predecessor's value either way while the line could be the
-    /// request's own marker-shaped data (review 6112070896). A line that
-    /// carries both markers reports both.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_reports_a_marker_message_count_before_judging() {
         let user = |content: &str| json!({"role": "user", "content": content});
@@ -19522,13 +16457,6 @@ mod tests {
         );
     }
 
-    /// The folded-2 writer as the renderer wrote it before the message fold
-    /// carried the writer's mark: the driver walks the export lines the way
-    /// [`judge_view`] does but writes neither the prompt and context
-    /// rendering nor the thinking coalescing of that era — the era's fold
-    /// is what the scans read — and the request renderer writes the fold
-    /// into the bare `addedMessages` and `messageCount` keys, so a
-    /// fixture's output is what a saved run of that era carried.
     fn folded2_judge_view(export: &str) -> String {
         let mut view = String::new();
         let mut previous: BTreeMap<String, Value> = BTreeMap::new();
@@ -19558,10 +16486,6 @@ mod tests {
         view
     }
 
-    /// One request as the folded-2 renderer wrote it: the messages added
-    /// since the line's previous request in the bare `addedMessages` and
-    /// `messageCount` keys, every other field absent and named in
-    /// `unchangedFields` when its serialization repeats the reference's.
     fn folded2_rendered_request(
         request: &Value,
         line_previous: Option<&Value>,
@@ -19619,13 +16543,6 @@ mod tests {
         Value::Object(rendered)
     }
 
-    /// A folded-2 view as the writer of that era wrote it is re-judged as
-    /// written: the roster form is the current one, so nothing upgrades, the
-    /// judge reads the view byte for byte, and the bare fold keys the writer
-    /// could not tell from a literal pair report before the judge is asked —
-    /// the same reading a legacy view reports. A literal pair the counting
-    /// rule does not match is the request's own data without doubt and
-    /// reports nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_reads_a_folded_2_view_as_written_and_reports_its_fold() {
         let export = compare_pair_export("extended");
@@ -19708,11 +16625,6 @@ mod tests {
         }
     }
 
-    /// A literal `unchangedFields` key in a first extension request is the
-    /// request's own data, not the roster the upgrade writes (review
-    /// 6102238519): the legacy writer never wrote the key, so the view
-    /// carries it only because the request did, and refusing the view over
-    /// it would reject the data the run recorded.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_keeps_a_first_extension_requests_literal_roster_key() {
         let export = [
@@ -19741,17 +16653,6 @@ mod tests {
         legacy_export_matches(&export, &asked[0]);
     }
 
-    /// The shapes a re-judge refuses before its first judge call: genuine
-    /// repetitions in a request that also carries a literal roster key,
-    /// because one object cannot hold both the list and the data; a literal
-    /// roster naming a field the object does not carry when the reference
-    /// the judge restores it from does, because the judge would read the
-    /// reference's value where data was meant; a repetition marker on a
-    /// synthesized name whose presence in the raw predecessor the message
-    /// fold hides, because the view fits both readings; and a roster key
-    /// where the writer never wrote one — a core event's request, or a
-    /// prompt/changed or context/configured event's data. Every refusal
-    /// names the view file and the line, and the judge is never called.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_refuses_the_legacy_views_it_cannot_read() {
         let user = |content: &str| json!({"role": "user", "content": content});
@@ -20119,12 +17020,6 @@ mod tests {
         }
     }
 
-    /// A field that literally holds the unchanged marker's shape is data, not
-    /// a reference (issue #2257): the folding never writes a marker into a
-    /// field's place, so every value the view gives is the event's own, and
-    /// only absence plus the `unchangedFields` list reads as a repetition. A
-    /// literal `{"unchanged": true}` survives as itself while a byte-for-byte
-    /// repetition of it folds, and both rebuild into the original bytes.
     #[test]
     fn the_judge_view_keeps_marker_shaped_literals_as_data() {
         let changed = |timeline: &str, note: Value| {
@@ -20154,8 +17049,6 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        // `other` introduces the literal: it is given as itself, not read as
-        // a repetition of `main`'s note.
         let other_data = &lines[2]["event"]["data"];
         assert_eq!(
             other_data["note"], literal,
@@ -20167,8 +17060,6 @@ mod tests {
                 .is_none_or(|fields| !fields.iter().any(|field| field == "note")),
             "the marker-shaped literal is no repetition: {other_data}"
         );
-        // `third` repeats the literal byte for byte: only now the field is
-        // absent and named.
         let third_data = &lines[3]["event"]["data"];
         assert!(
             third_data.get("note").is_none(),
@@ -20180,7 +17071,6 @@ mod tests {
                 .is_some_and(|fields| fields.iter().any(|field| field == "note")),
             "the repetition is named in unchangedFields: {third_data}"
         );
-        // The two renderings differ although both notes serialize alike.
         assert_ne!(
             other_data, third_data,
             "the literal and the repetition render differently"
@@ -20188,12 +17078,6 @@ mod tests {
         assert_fixed_parts_rebuild(&export, &view);
     }
 
-    /// A same-line request field folds only when it repeats the line's
-    /// previous request byte for byte (issue #2257): a zero whose sign
-    /// flipped unfolds although the structural value reads the same, while
-    /// the line whose zero does not flip folds, and both lines' requests
-    /// rebuild byte for byte. The byte comparison matches the cross-line and
-    /// initialization folding, so one rule covers the whole view.
     #[test]
     fn a_same_line_request_field_unfolds_a_flipped_zeros_sign() {
         let request = |messages: &[&str], temperature: f64| {
@@ -20238,8 +17122,6 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        // On `flip` the second request's config carries the flipped zero in
-        // full; on `stay` the byte-identical repetition folds.
         let flipping = &lines[2]["event"]["data"]["request"];
         assert_eq!(
             serde_json::to_vec(&flipping["config"]).unwrap(),
@@ -20261,7 +17143,6 @@ mod tests {
             flipping, staying,
             "the flipped and the repeating request render differently"
         );
-        // Nothing is dropped: both lines rebuild byte for byte.
         let rebuilt = rebuilt_requests(&view);
         assert_eq!(rebuilt.len(), 4, "every request is in the view");
         for (index, request) in rebuilt {
@@ -20276,11 +17157,6 @@ mod tests {
         }
     }
 
-    /// A same-line request field folds only when it repeats the line's
-    /// previous request byte for byte (issue #2257): a tool schema whose
-    /// object keys come in another order unfolds although the structural
-    /// value reads the same, while the line whose schema repeats byte for
-    /// byte folds, and both lines' requests rebuild byte for byte.
     #[test]
     fn a_same_line_request_field_unfolds_reordered_tool_schema_keys() {
         let schema_ab = json!({
@@ -20329,8 +17205,6 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        // On `reorder` the second request's tools carry the reordered schema
-        // in full; on `repeat` the byte-identical repetition folds.
         let reordered = &lines[2]["event"]["data"]["request"];
         assert_eq!(
             reordered["tools"],
@@ -20352,7 +17226,6 @@ mod tests {
             reordered, repeating,
             "the reordered and the repeating request render differently"
         );
-        // Nothing is dropped: both lines rebuild byte for byte.
         let rebuilt = rebuilt_requests(&view);
         assert_eq!(rebuilt.len(), 4, "every request is in the view");
         for (index, request) in rebuilt {
@@ -20367,13 +17240,6 @@ mod tests {
         }
     }
 
-    /// A request field that literally holds the unchanged marker's shape is
-    /// data, not a reference (issue #2257): every value the view gives is the
-    /// request's own, and only absence plus the `unchangedFields` list reads
-    /// as a repetition. A request whose metadata literally is `{"unchanged":
-    /// true}` gives it as itself while the request that repeats it byte for
-    /// byte folds the field, the two renderings differ although both metadata
-    /// serialize alike, and both rebuild into the original bytes.
     #[test]
     fn a_same_line_request_field_keeps_marker_shaped_literal_metadata_as_data() {
         let literal = json!({"unchanged": true});
@@ -20409,10 +17275,6 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        // On `main` the second request repeats the literal byte for byte:
-        // the field is absent and named. On `plain` the literal arrives for
-        // the first time on that line: it is given as itself, not read as a
-        // repetition.
         let repeating = &lines[2]["event"]["data"]["request"];
         assert!(
             repeating.get("metadata").is_none(),
@@ -20443,7 +17305,6 @@ mod tests {
             repeating, introducing,
             "the two requests' renderings differ"
         );
-        // Nothing is dropped: both lines rebuild byte for byte.
         let rebuilt = rebuilt_requests(&view);
         assert_eq!(rebuilt.len(), 4, "every request is in the view");
         for (index, request) in rebuilt {
@@ -20458,16 +17319,6 @@ mod tests {
         }
     }
 
-    /// The requests [`judge_view`] rendered, rebuilt from the view alone: the
-    /// line each came from, and the request its export carried. A field the
-    /// request carries is its own; a field named in its `unchangedFields` is
-    /// absent from it and takes the previous request's value on its line, or
-    /// the previous rebuilt request's when the line has none. The writer's
-    /// `foldedMessages` object continues the previous request's list, its
-    /// count the rebuilt list's; bare `addedMessages` and `messageCount`
-    /// keys are the request's own data, except in a view the header does not
-    /// mark as folded-3, where they are the counting-rule fold of the older
-    /// writers.
     fn rebuilt_requests(view: &str) -> Vec<(usize, Value)> {
         let format = view.lines().find_map(|raw| {
             let line = serde_json::from_str::<Value>(raw).ok()?;
@@ -20499,12 +17350,6 @@ mod tests {
             for (field, value) in rendered {
                 match field.as_str() {
                     "foldedMessages" if current => {
-                        // The judge's own reading rule decides whether the
-                        // object is the writer's fold or the request's own
-                        // data: exactly the two keys, a restorable messages
-                        // array on the branch's previous request, and the
-                        // count of the previous messages and the added ones
-                        // together. Anything else is copied verbatim.
                         let keys = value.as_object().map(serde_json::Map::len) == Some(2);
                         let expansion = keys
                             .then(|| {
@@ -20521,8 +17366,6 @@ mod tests {
                             let mut all = before;
                             all.extend(added);
                             counted = Some(count);
-                            // The restoration the judge reads by that rule
-                            // is the previous messages and the added ones.
                             assert_eq!(
                                 all.len() as u64,
                                 counted.expect("a fold the rule reads carries its count"),
@@ -20593,9 +17436,6 @@ mod tests {
         rebuilt
     }
 
-    /// A run that stopped on its wall-clock budget is a failed run, scored as
-    /// before, even when its judge gave no answer: only the run's own failure
-    /// would leave it out (issue #642).
     #[test]
     fn a_run_that_stopped_on_its_wall_clock_budget_stays_a_failed_run() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -20605,7 +17445,6 @@ mod tests {
             &[("reports", ProbeVerdict::Unparsed)],
             JudgeOutcome::Unreadable,
         );
-        // The record a run that stopped on its budget is built as.
         record.stop = "seconds";
         record.failed = failed("seconds", None, record.judge_outcome);
         record.judge_error = Some("the judge answered with no usable verdicts: no answer".into());
@@ -20628,9 +17467,6 @@ mod tests {
         );
     }
 
-    /// The report counts each arm's unjudged runs, lists them with the first
-    /// line of the judge error, and adds no such row when there are none
-    /// (issue #642).
     #[test]
     fn the_report_lists_unjudged_runs_with_the_first_line_of_the_judge_error() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -20675,9 +17511,6 @@ mod tests {
         );
     }
 
-    /// The report names the runs its judge counts are over, and shows the
-    /// re-asks over every run beside the dropped-temperature count
-    /// (model-prompts §8.1).
     #[test]
     fn the_report_counts_asked_runs_and_re_asks() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -20713,8 +17546,6 @@ mod tests {
         );
     }
 
-    /// The report shows the resends the runs made, and no row when no run
-    /// made one.
     #[test]
     fn the_report_shows_decline_retries_only_when_a_run_sent_one() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -20768,8 +17599,6 @@ mod tests {
             })
         }
     }
-    /// Answers every judge call with prose that holds no verdict list, and
-    /// counts the calls it was asked.
     #[derive(Default)]
     struct Garbage(AtomicUsize);
     impl ModelDriver for Garbage {
@@ -20798,9 +17627,6 @@ mod tests {
         }
     }
 
-    /// A judge that never answers in a readable form is asked three times, and
-    /// the run is unjudged: not a failed run, out of its arm's metrics, and
-    /// listed in the report (issue #642, acceptance 3).
     #[tokio::test]
     async fn a_judge_that_never_answers_readably_leaves_the_run_unjudged() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -20880,8 +17706,6 @@ mod tests {
         );
     }
 
-    /// Answers with a thinking block, no text, and a `max_tokens` stop at a
-    /// 384,000-token output cap.
     #[derive(Default)]
     struct Capped(AtomicUsize);
     impl ModelDriver for Capped {
@@ -20922,9 +17746,6 @@ mod tests {
         }
     }
 
-    /// A judge reply cut off at its output cap is a failed call, not an
-    /// unreadable answer: the run is a failed run, the error names the cap,
-    /// and there is no re-ask.
     #[tokio::test]
     async fn a_judge_cut_off_at_its_output_cap_is_a_failed_call() {
         let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
@@ -20993,15 +17814,6 @@ mod tests {
         );
     }
 
-    /// The judge's window is its selection's capability snapshot, or else the
-    /// model configuration's own declaration; with neither, the evaluation
-    /// fails before the first call and names the judge (issue #635).
-    ///
-    /// A dedicated test, because no flow can reach the failure: a model
-    /// configuration requires a `contextWindow` for every model, so a judge
-    /// that resolves from one always declares a window, and the product
-    /// profile's selections all carry a snapshot (the catalog's assumed pair
-    /// where nothing is declared, #522).
     #[tokio::test]
     async fn a_judge_without_a_declared_window_fails_the_evaluation() {
         let judge = ModelSelection {
@@ -21040,8 +17852,6 @@ mod tests {
         assert_eq!((limits.window, limits.max_output), (64_000, 200));
     }
 
-    /// The judge answers one verdict object per line: one request per run
-    /// reads both probes' verdicts (issue #642, acceptance 1).
     fn one_object_per_line(text: &str) -> Option<Value> {
         text.contains("You check statements").then(|| {
             content(
@@ -21105,17 +17915,10 @@ mod tests {
         }
     }
 
-    /// The judge's verdict for the `must_not_show` probe, explaining why the
-    /// run does not show it.
     fn contradicts_the_probe(text: &str) -> Option<Value> {
         text.contains("You check statements")
             .then(|| content(r#"[{"id":"floods","verdict":"contradicted","quote":"turn/end"}]"#))
     }
-    /// A `contradicted` verdict is kept as it is, passes a `must_not_show`
-    /// probe with the scores unchanged, and is no violation (model-prompts
-    /// §8.1). The parser the scenario judge shares with the summary
-    /// evaluation accepts it although the scenario judge is asked for
-    /// `present` or `absent`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_contradicted_verdict_passes_a_must_not_show_probe() {
         let fixture = Fixture::start(
@@ -21152,12 +17955,8 @@ mod tests {
         );
     }
 
-    /// The judge's first answer loses a level of escaping in a quote, as one
-    /// answer in the evaluation for #553 did, so it is not JSON.
     const UNESCAPED: &str =
         r#"[{"id": "ran", "verdict": "present", "quote": "turn/end: the run said "hello""}]"#;
-    /// The judge's first answer is [`UNESCAPED`], and every answer after a
-    /// re-ask is readable.
     fn unescaped_then_readable(text: &str) -> Option<Value> {
         text.contains("You check statements").then(|| {
             content(if text.contains("Your answer could not be used") {
@@ -21167,8 +17966,6 @@ mod tests {
             })
         })
     }
-    /// A judge answer that does not read is asked again, and the second answer
-    /// is the one used (issue #642, acceptance 2).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_reply_that_does_not_read_is_asked_again() {
         let fixture = Fixture::start(
@@ -21229,9 +18026,6 @@ mod tests {
         }
     }
 
-    /// A re-judge reads each saved run's `judge-view.jsonl` as its view,
-    /// keeps the run's own outcome, and leaves a run that failed before
-    /// judging alone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_judges_the_selected_saved_runs_from_their_views() {
         let fixture = Fixture::start(
@@ -21390,10 +18184,6 @@ mod tests {
         );
     }
 
-    /// A run that the runner itself recorded with the `setup_failed` stop is
-    /// read back by the read a pool or a re-judge takes: `stop_name` keeps the
-    /// stop, so a read that meets a calls-step failure reports the run again
-    /// instead of refusing the whole set.
     #[test]
     fn a_saved_setup_failure_reads_back_by_its_own_stop() {
         let directory = std::env::temp_dir().join(format!(
@@ -21425,9 +18215,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// A pool reports several finished evaluations under one rule: both
-    /// sources' runs are added, their probes counted together, and no source
-    /// is written to.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_pool_reports_several_finished_evaluations_under_one_rule() {
         let fixture = Fixture::start(
@@ -21530,9 +18317,6 @@ mod tests {
         assert!(out.join("scenario.md").exists());
     }
 
-    /// A pool states the configured texts its runs recorded, and refuses an
-    /// arm whose runs recorded different ones: a report that stated one set
-    /// for runs that compared several would be wrong.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_pool_refuses_runs_that_recorded_different_texts() {
         const BASELINE: &str = "BASELINE BRANCH TOOL DESCRIPTION";
@@ -21600,10 +18384,6 @@ mod tests {
         assert!(error.contains("report them separately"), "{error}");
     }
 
-    /// A pool refuses runs of one arm whose texts only some of them recorded:
-    /// a record written before the runner recorded texts would otherwise be
-    /// counted and labeled as one comparison with a recorded run. An
-    /// all-legacy pool stays supported as unrecorded.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_pool_refuses_mixed_text_provenance() {
         const TEXT: &str = "BASELINE BRANCH TOOL DESCRIPTION";
@@ -21661,8 +18441,6 @@ mod tests {
             error.contains("report the runs that name their texts and the older runs separately"),
             "{error}"
         );
-        // The candidate arm is checked on its own: both sources' current runs
-        // recorded none, while one candidate run names its text.
         let legacy_current = source(
             "legacy-current",
             run("current", None),
@@ -21682,10 +18460,6 @@ mod tests {
         );
     }
 
-    /// A re-judge refuses saved runs of one arm whose texts only some of them
-    /// recorded, before any judge call: a re-judged record written before the
-    /// runner recorded texts would otherwise be counted and labeled as one
-    /// comparison with a recorded run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_refuses_mixed_text_provenance() {
         const TEXT: &str = "BASELINE BRANCH TOOL DESCRIPTION";
@@ -21755,8 +18529,6 @@ mod tests {
             error.contains("report the runs that name their texts and the older runs separately"),
             "{error}"
         );
-        // The candidate arm is checked on its own: its runs mix while the
-        // current arm recorded none.
         let mixed_candidate = source(
             "mixed-candidate",
             &[
@@ -21781,8 +18553,6 @@ mod tests {
         );
     }
 
-    /// Writes one saved run of the fixture's scenario, judged with a view,
-    /// under a rejudge source: the record and its saved view file.
     fn rejudge_source(fixture_directory: &Path, name: &str, view: &str) -> PathBuf {
         let source = fixture_directory.join(name);
         let outputs = source.join("outputs").join("current").join("case");
@@ -21802,8 +18572,6 @@ mod tests {
         source
     }
 
-    /// The user message a judge call carries, as the provider recorded the
-    /// request body: the one message whose content holds the timeline.
     fn judge_content(asked: &str) -> String {
         let body: Value = serde_json::from_str(asked).unwrap();
         body["messages"]
@@ -21816,8 +18584,6 @@ mod tests {
             .to_owned()
     }
 
-    /// The judge's timeline as the provider recorded it: the view text inside
-    /// the judge call's user message, split back into lines.
     fn judge_timeline(asked: &str) -> Vec<Value> {
         let content = judge_content(asked);
         let view = content
@@ -21830,18 +18596,6 @@ mod tests {
             .collect()
     }
 
-    /// A legacy-format view as the renderer wrote it before the roster form
-    /// existed (#2257's predecessor, the merge-base's `judge_view`): the
-    /// fixture reproduces what that renderer emitted for an export whose
-    /// second request on the line repeated the first request's system, tools,
-    /// provider, model and configuration — an inline `{"unchanged": true}`
-    /// object in each repeated field's place, the messages split into
-    /// `addedMessages` and `messageCount`. Re-judging such a saved view
-    /// judges what the fields repeated, under the instructions the judge now
-    /// reads: every marker leaves its request object and is named in the
-    /// object's `unchangedFields` list, so the judge reads the repetition as
-    /// the inheritance it meant instead of the literal object the current
-    /// instructions would call it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_upgrades_a_legacy_view_to_the_roster_form() {
         let fixture = Fixture::start(
@@ -21868,15 +18622,6 @@ mod tests {
             r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
                 .to_owned();
         let end = r#"{"kind":"end","branches":1,"events":2}"#.to_owned();
-        // The export this legacy view was rendered from — two `model/call`
-        // lines on `main` between the header and end lines above, the first
-        // request `{"providerId":"p","modelId":"m","messages":[{"role":"user","content":"one"}],"system":"S","tools":[{"name":"read"}],"config":{"maxTokens":8}}`
-        // and the second the same with a second user message `two` appended
-        // — renders byte for byte into the fixture below under the
-        // merge-base renderer's unmodified logic, including the first
-        // request's `messageCount`, which the renderer writes for every
-        // message-carrying request, and the trailing newline every line
-        // carries.
         let first = json!({
             "providerId": "p",
             "modelId": "m",
@@ -21960,13 +18705,6 @@ mod tests {
         );
     }
 
-    /// A legacy view's marker-shaped values outside the legacy folding scope
-    /// are data and reach the judge unchanged: the legacy renderer only ever
-    /// folded fields inside request objects, so a repetition marker can only
-    /// sit at a request field, and the same shape anywhere else — another
-    /// event's payload, or a request field no repetition ever carried — is
-    /// the event's own literal data. A genuine request repetition in the
-    /// same view still upgrades into the roster form.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_keeps_legacy_marker_shaped_payload_fields_as_data() {
         let fixture = Fixture::start(
@@ -21990,10 +18728,6 @@ mod tests {
             })
             .to_string()
         };
-        // The extension event the legacy renderer passed through as it
-        // stood: its payload holds a literal marker-shaped field and a
-        // marker-shaped field with extra keys, both data because the legacy
-        // renderer never folded anything outside a request object.
         let extension = json!({
             "kind": "event",
             "branch_id": "main",
@@ -22071,13 +18805,6 @@ mod tests {
         assert_eq!(records[0]["judgeOutcome"], "judged", "{}", records[0]);
     }
 
-    /// A saved view that fits neither format is refused with the run it came
-    /// from rather than judged under a guessed reading: a view whose header
-    /// carries no `viewFormat` marker but whose objects name an
-    /// `unchangedFields` list is neither the legacy form, which wrote no such
-    /// list, nor the current form, which declares itself — and a header that
-    /// declares a format this tool does not know is not judged under the one
-    /// it does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_refuses_a_view_that_fits_neither_format() {
         let fixture = Fixture::start(
@@ -22135,9 +18862,6 @@ mod tests {
             error.contains("unknown judge view format folded-9") && error.contains("line 1"),
             "an unknown format is named with its line, not read as either known one: {error}"
         );
-        // A header whose viewFormat is no format name is written by neither
-        // renderer: the legacy renderer wrote no such key, and the current
-        // one writes the format's name.
         let mut untyped_header = serde_json::from_str::<serde_json::Map<String, Value>>(
             r#"{"kind":"header","export":1}"#,
         )
@@ -22162,15 +18886,6 @@ mod tests {
         );
     }
 
-    /// A legacy view's marker-shaped request fields with no possible
-    /// same-branch source are literal data and reach the judge as written:
-    /// the legacy renderer wrote an inline `{"unchanged": true}` marker only
-    /// when the line's previous request carried the field, so a marker on a
-    /// branch's first request — the `metadata` the judge's instructions say
-    /// every first request carries in full — or on a field that first
-    /// appears with this value later can only be data the writer meant
-    /// literally. In the same view, a field that does repeat the same
-    /// branch's previous request still upgrades into the roster form.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_keeps_legacy_markers_without_a_same_branch_source_as_data() {
         let fixture = Fixture::start(
@@ -22197,11 +18912,6 @@ mod tests {
         let header =
             r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
                 .to_owned();
-        // The branch's first request carries a literal marker in its
-        // metadata — the field the judge reads in full on a first request —
-        // and the second request repeats system and tools genuinely while
-        // carrying a literal marker in `config`, a field that first appears
-        // with this value here.
         let first = json!({
             "providerId": "p",
             "modelId": "m",
@@ -22267,8 +18977,6 @@ mod tests {
                 .is_some_and(|fields| fields.iter().any(|named| named == "config")),
             "nothing the writer could not have meant as a repetition is named: {rendered_second}"
         );
-        // A first request whose metadata is itself marker-shaped is the
-        // same literal the judge reads in full.
         let shaped_first = json!({
             "providerId": "p",
             "modelId": "m",
@@ -22296,11 +19004,6 @@ mod tests {
         );
     }
 
-    /// A child branch never borrows another branch's fields during legacy
-    /// conversion: the legacy renderer folded a request only against the
-    /// previous request of the same line, so a marker-shaped field on the
-    /// child branch's first request is literal data even when the parent
-    /// branch's request carries the field.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_does_not_lend_another_branchs_fields_to_a_legacy_marker() {
         let fixture = Fixture::start(
@@ -22331,9 +19034,6 @@ mod tests {
             "messageCount": 1,
             "metadata": {"trace": "parent"},
         });
-        // The child branch's first request carries a marker-shaped metadata:
-        // no same-branch request precedes it, so the parent's metadata is
-        // not its source and the value is the data the writer meant.
         let child = json!({
             "providerId": "p",
             "modelId": "m",
@@ -22373,11 +19073,6 @@ mod tests {
         );
     }
 
-    /// A current-format view carries the `viewFormat` marker in its header
-    /// line and is judged as written: the folding never wrote a marker-shaped
-    /// object into a field, so a field that literally holds
-    /// `{"unchanged": true}` is data and reaches the judge as data, while a
-    /// folded field's absence and its roster entry pass through unchanged.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejudge_judges_a_current_view_as_written() {
         let fixture = Fixture::start(
@@ -22463,13 +19158,6 @@ mod tests {
         );
     }
 
-    /// A pool refuses verdicts whose instructions it cannot line up: a record
-    /// written before the runner recorded the instructions fingerprint says
-    /// nothing about the instructions its verdicts were judged with, and two
-    /// fingerprints are two instruction texts, so pooling either mixture
-    /// would merge verdicts that do not mean the same thing. Evaluations
-    /// whose records all agree — all fingerprinted alike, or all from before
-    /// the fact existed — still pool.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_pool_refuses_verdicts_of_mixed_or_unknown_instructions() {
         let fixture = Fixture::start(
@@ -22514,23 +19202,18 @@ mod tests {
                 run("candidate", 1, Some("aaaaaaaaaaaaaaaa")),
             ],
         );
-        // Verdicts of uniformly unrecorded instructions pool with each other.
         let mut options = fixture.options(fixture.directory.join("legacy-only"));
         options.pool = vec![legacy.clone()];
         fixture
             .pooled(&options)
             .await
             .expect("verdicts of uniformly unrecorded instructions pool");
-        // Verdicts of one recorded instruction text pool with each other.
         let mut options = fixture.options(fixture.directory.join("current-only"));
         options.pool = vec![current.clone()];
         fixture
             .pooled(&options)
             .await
             .expect("verdicts of one recorded instruction text pool");
-        // A mixture of recorded and unrecorded is refused: the unrecorded
-        // verdicts' instructions are unknown, not the recorded ones, and the
-        // refusal names which runs recorded and which did not.
         let mut options = fixture.options(fixture.directory.join("mixed"));
         options.pool = vec![legacy, current.clone()];
         let error = fixture.pooled(&options).await.unwrap_err().to_string();
@@ -22547,8 +19230,6 @@ mod tests {
             error.contains("current/case/run-0"),
             "the refusal names a run whose record carries none: {error}"
         );
-        // Two recorded fingerprints are two instruction texts, and the
-        // refusal names a run of each.
         let other = source(
             "other",
             &[
@@ -22573,9 +19254,6 @@ mod tests {
         );
     }
 
-    /// A report over saved runs counts the declines their records carry and
-    /// says how many records carry none: a record written before the runner
-    /// counted them is not read as no declines.
     #[test]
     fn a_pool_report_counts_runs_that_did_not_record_decline_retries() {
         let directory = std::env::temp_dir().join(format!(
@@ -22615,10 +19293,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// A report states the judge instructions its runs' verdicts were judged
-    /// with: the fingerprint their records carry, and how many records of a
-    /// judged run carry none because they were written before the runner
-    /// recorded the fact — the rows the pool's pairing rule protects.
     #[test]
     fn a_pool_report_states_the_judge_instructions_its_verdicts_carry() {
         let directory = std::env::temp_dir().join(format!(
@@ -22661,9 +19335,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// A pooled run's probes keep the kind their source recorded: a probe
-    /// that changed kind between the source run and the pool, or a saved
-    /// record without one, is refused rather than reinterpreted.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_pool_refuses_a_probe_whose_kind_changed() {
         let fixture = Fixture::start(
@@ -22709,8 +19380,6 @@ mod tests {
         assert!(error.contains("re-run the evaluation"), "{error}");
     }
 
-    /// The judge's first answer leaves a probe without a verdict, and every
-    /// answer after a re-ask is complete.
     fn missing_then_complete(text: &str) -> Option<Value> {
         text.contains("You check statements").then(|| {
             content(if text.contains("Your answer could not be used") {
@@ -22721,8 +19390,6 @@ mod tests {
             })
         })
     }
-    /// A reply with no verdict for a probe is asked again, and the request
-    /// names the probe (issue #642, acceptance 2).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_reply_with_no_verdict_for_a_probe_is_asked_again() {
         let fixture = Fixture::start(
@@ -22764,14 +19431,10 @@ mod tests {
         }
     }
 
-    /// The judge's call fails, the way a call refused for exceeding the
-    /// judge's window does: the provider answers with an error instead of a
-    /// reply.
     fn overflowing(text: &str) -> Option<Value> {
         text.contains("You check statements")
             .then(|| refusal("This model's maximum context length is 24000 tokens"))
     }
-    /// The provider's refusal of one call.
     fn refusal(message: &str) -> Value {
         json!({"error": {
             "message": message,
@@ -22779,9 +19442,6 @@ mod tests {
             "code": "context_length_exceeded"
         }})
     }
-    /// A judge call that fails leaves a failed run, not an unjudged one: it
-    /// counts in failed runs, its probes are `unparsed`, and the report does
-    /// not list it among the unjudged runs (model-prompts §8.1).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_judge_call_that_fails_leaves_the_run_failed() {
         let fixture = Fixture::start(
@@ -22828,9 +19488,6 @@ mod tests {
         );
     }
 
-    /// The judge's first answer is unreadable and the call its re-ask makes
-    /// fails: the run is a failed run with one re-ask recorded, and its error
-    /// names the call that failed (model-prompts §8.1).
     fn prose_then_overflowing(text: &str) -> Option<Value> {
         text.contains("You check statements").then(|| {
             if text.contains("Your answer could not be used") {
@@ -22880,8 +19537,6 @@ mod tests {
         );
     }
 
-    /// The judge is named with the result, and one from the model's own
-    /// family is reported as a limitation of the measurement.
     #[test]
     fn a_same_family_judge_is_reported_as_a_limitation() {
         let same = report(
@@ -22905,38 +19560,18 @@ mod tests {
         assert!(!other.contains("own family"), "{other}");
     }
 
-    /// The candidate text every fixture's candidate arm carries.
     const CANDIDATE: &str = "CANDIDATE SUMMARY PROMPT. Summarize the transcript briefly.";
-    /// The baseline text every fixture's current arm carries. It opens with
-    /// the shipped prompt's first words, which the fixture's summarizer
-    /// answers, and is not the candidate.
     const BASELINE: &str = "You summarize a coding session. BASELINE SUMMARY PROMPT.";
-    /// The text the workspace file `notes.txt` holds; a run's request carries
-    /// it only once the `read` tool has returned it.
     const FILE_TEXT: &str = "The notes file says the read tool carried this line back.";
 
-    /// The judge's answer to a judge request, and `None` for any other.
     fn judged(text: &str) -> Option<Value> {
         text.contains("You check statements")
             .then(|| content(r#"[{"id":"ran","verdict":"present","quote":"turn/end"}]"#))
     }
 
-    /// What a probe-line reply read of the re-judged report when it was
-    /// asked, keyed by the probe path embedded in the judged view. A test
-    /// that embeds a probe line in its view proves the report row was
-    /// already written when the judge was first called: the reply sees the
-    /// file the re-judge wrote before its first call, never the finished
-    /// report the test reads afterwards.
     static TIMING_READS: Mutex<BTreeMap<String, std::result::Result<Option<String>, String>>> =
         Mutex::new(BTreeMap::new());
 
-    /// A judge reply that answers like `judged` and, when the request it is
-    /// asked carries a probe line, records what reading the probe's path
-    /// gives at the moment the reply sees the request — before the
-    /// completion is answered, so the observation is no later than the first
-    /// judge call. The probe line is a `{"probe": path}` object of its own:
-    /// no legacy writer emitted one, so it never shadows a verdict, and it
-    /// parses as JSON like every view line the timeline helpers read.
     fn judged_timing(text: &str) -> Option<Value> {
         if !text.contains("<timeline>") {
             return judged(text);
@@ -22962,10 +19597,6 @@ mod tests {
         judged(text)
     }
 
-    /// What the probe reply read of one re-judged evaluation's `scenario.md`
-    /// at the moment the judge was first called: the file's content, or
-    /// `None` when the file was not written yet. Panics unless the judge was
-    /// asked with the probe in its view.
     fn timing_read(out: &Path) -> Option<String> {
         let key = out.join("scenario.md").display().to_string();
         TIMING_READS
@@ -22976,8 +19607,6 @@ mod tests {
             .clone()
             .expect("the probe path reads without error")
     }
-    /// Every distinct subscription id a request carries, first seen first:
-    /// the `events` tool's subscribe answers, in the order they arrived.
     fn subscription_ids(text: &str) -> Vec<String> {
         let mut ids: Vec<String> = Vec::new();
         let mut rest = text;
@@ -22994,15 +19623,9 @@ mod tests {
         }
         ids
     }
-    /// How many times one turn reads the workspace file before it answers.
     const READS: usize = 3;
-    /// The fixture models' output allowance: their `maxOutputTokens` and the
-    /// requests' `maxTokens`. The input budget is the window less this.
     const OUTPUT_TOKENS: u64 = 200;
-    const VIEW_WINDOW: u64 = 32_000;
-    /// The judge's answers, its refusal of a request its window cannot hold,
-    /// the way a judge model refuses one over its window, and a `read` of the
-    /// workspace file for a run request that has not read it [`READS`] times.
+    const VIEW_WINDOW: u64 = 33_000;
     fn reads_until_the_window_overflows(text: &str) -> Option<Value> {
         if text.contains("You check statements") {
             return (text.len() > VIEW_WINDOW as usize * 4)
@@ -23016,8 +19639,6 @@ mod tests {
         (text.matches(FILE_TEXT).count() < READS)
             .then(|| tool_call("read", r#"{"path":"notes.txt"}"#))
     }
-    /// The judge's verdict, the summarizer's two texts, and plain text for
-    /// everything else.
     fn summaries_and_judgements(text: &str) -> Option<Value> {
         judged(text).or_else(|| {
             (text.contains("You summarize a coding session")
@@ -23025,9 +19646,6 @@ mod tests {
             .then(|| content("SUMMARY OF EARLIER TURNS"))
         })
     }
-    /// The judge's verdict, the summarizer's text, and a `read` of the
-    /// workspace's file for a run request that does not carry the file's
-    /// text yet.
     fn reads_the_workspace_file(text: &str) -> Option<Value> {
         judged(text).or_else(|| {
             text.contains("You summarize a coding session")
@@ -23039,9 +19657,6 @@ mod tests {
         })
     }
 
-    /// One disposable product home, one scenario and one loopback provider:
-    /// the fixture of the end-to-end runs. It stops the provider and removes
-    /// its directory when it drops.
     struct Fixture {
         directory: PathBuf,
         provider: Arc<Provider>,
@@ -23050,8 +19665,6 @@ mod tests {
         scenarios: PathBuf,
     }
     impl Fixture {
-        /// `scenario` is the scenario file's content and `workspace` the
-        /// starting files beside it; no answer is held.
         async fn start(
             label: &str,
             reply: Reply,
@@ -23060,9 +19673,6 @@ mod tests {
         ) -> Self {
             Self::with_window(label, reply, scenario, workspace, 24_000).await
         }
-        /// [`start`](Self::start) with the run model's declared window set to
-        /// `window` instead of the fixture's own 24,000 tokens: a scenario
-        /// sized from the compaction rule declares the window it derives.
         async fn with_window(
             label: &str,
             reply: Reply,
@@ -23072,8 +19682,6 @@ mod tests {
         ) -> Self {
             Self::holding(label, reply, holds_nothing, scenario, workspace, window).await
         }
-        /// [`start`](Self::start) with a provider that holds the answers
-        /// [`Hold`] names before it sends them.
         async fn holding(
             label: &str,
             reply: Reply,
@@ -23114,10 +19722,6 @@ mod tests {
                                 "config": {"maxTokens": OUTPUT_TOKENS}
                             }]
                         },
-                        // The same upstream model under its own provider, with
-                        // the wide window a flow judges views that outgrow the
-                        // run model's (the module doc's two-entry
-                        // configuration).
                         {
                             "id": "judge",
                             "kind": "openai-chat",
@@ -23129,9 +19733,6 @@ mod tests {
                                 "config": {"maxTokens": OUTPUT_TOKENS}
                             }]
                         },
-                        // The same upstream model with a window between the
-                        // run's view and a deliberately overgrown one, so a
-                        // fit flow does not borrow the run model's window.
                         {
                             "id": "narrow",
                             "kind": "openai-chat",
@@ -23167,15 +19768,9 @@ mod tests {
                 scenarios,
             }
         }
-        /// [`evaluate`] over this fixture's runs, whose process facts point at
-        /// the fixture's empty home: a flow that sizes a view or compacts a
-        /// context would otherwise measure the developer's machine (issue
-        /// #635).
         async fn evaluate(&self, options: &Options) -> Result<String> {
             evaluate(options).await
         }
-        /// [`rejudge`] over this fixture's provider, with the same process
-        /// facts as the re-judge flows served them before this work.
         async fn rejudge(&self, options: &Options) -> Result<String> {
             rejudge(
                 options,
@@ -23184,14 +19779,9 @@ mod tests {
             )
             .await
         }
-        /// [`pooled`] over this fixture's provider, with the same process
-        /// facts as [`evaluate`](Self::evaluate).
         async fn pooled(&self, options: &Options) -> Result<String> {
             pooled(options, |_| {}).await
         }
-        /// The options of one run per arm over this fixture, with `out`.
-        /// The judge is the wide-window entry: a flow measures the behaviour
-        /// it asserts, not the run model's window.
         fn options(&self, out: PathBuf) -> Options {
             Options {
                 scenarios: self.scenarios.clone(),
@@ -23227,8 +19817,6 @@ mod tests {
                 pool: Vec::new(),
             }
         }
-        /// [`options`](Self::options) with the judge under the provider entry
-        /// whose window holds a view that outgrows the run model's.
         fn judge_options(&self, out: PathBuf) -> Options {
             let mut options = self.options(out);
             options.judge = ModelId {
@@ -23237,8 +19825,6 @@ mod tests {
             };
             options
         }
-        /// [`options`](Self::options) with the judge under the provider entry
-        /// whose window holds a run-sized view but not an overgrown one.
         fn narrow_judge_options(&self, out: PathBuf) -> Options {
             let mut options = self.options(out);
             options.judge = ModelId {
@@ -23253,9 +19839,6 @@ mod tests {
                 model_id: "mock".into(),
             }
         }
-        /// The requests one arm made of its own run, in arrival order: each
-        /// carries the run's directory, `<out>/<arm>/<scenario>/run-<n>`, and
-        /// the judge's requests are left out.
         fn arm(&self, arm: &str) -> Vec<String> {
             self.provider
                 .requests
@@ -23267,7 +19850,6 @@ mod tests {
                 .cloned()
                 .collect()
         }
-        /// The judge requests the provider received, in arrival order.
         fn judge(&self) -> Vec<String> {
             self.provider
                 .requests
@@ -23278,7 +19860,6 @@ mod tests {
                 .cloned()
                 .collect()
         }
-        /// The records the evaluation wrote under `out`.
         fn records(&self, out: &Path) -> Vec<Value> {
             std::fs::read_to_string(out.join("runs.jsonl"))
                 .unwrap()
@@ -23286,8 +19867,6 @@ mod tests {
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect()
         }
-        /// [`options`](Self::options) with the product's plugins served from
-        /// `defaults`, the way the runner's own command line serves them.
         fn plugin_options(&self, out: PathBuf, defaults: PathBuf) -> Options {
             let mut options = self.options(out);
             options.defaults = Some(defaults);
@@ -23305,8 +19884,6 @@ mod tests {
         }
     }
 
-    /// The repository root, whose default plugin configuration and fixtures
-    /// the tests reach.
     fn repository() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -23314,7 +19891,6 @@ mod tests {
             .unwrap()
     }
 
-    /// One arm's run of the fixture's one scenario, as [`evaluate`] runs it.
     async fn run_arm(
         fixture: &Fixture,
         options: &Options,
@@ -23341,7 +19917,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A scenario that sets a goal through `calls` before its message.
     fn goal_call_scenario() -> Value {
         json!({
             "message": "Continue the work.",
@@ -23357,10 +19932,6 @@ mod tests {
         }
     }
 
-    /// A message whose serialized size is `bytes`: the product counts a
-    /// request's messages by their serialized JSON at four bytes per token
-    /// (`crates/dim-agent-capabilities/src/context_model.rs`, the window
-    /// facts' `BYTES_PER_TOKEN`), and a message's own envelope takes the rest.
     fn compaction_message(bytes: usize) -> String {
         let opening = "first ";
         let envelope = serde_json::to_vec(&Message::text(Role::User, ""))
@@ -23369,12 +19940,6 @@ mod tests {
         format!("{opening}{}", "x".repeat(bytes - envelope - opening.len()))
     }
 
-    /// The fixed request the fixture's runs build, in tokens: the system
-    /// prompt, the tool declarations and the delivered context, which every
-    /// request of the scenario carries, without the scenario's own message.
-    /// One run of the same assembly with a small message measures it the way
-    /// the product counts a request: its first `context/budget` estimate less
-    /// the probe message's own tokens at four bytes per token.
     async fn fixed_request() -> f64 {
         const PROBE_WINDOW: u64 = 128_000;
         const PROBE_MESSAGE: &str = "Measure the fixed request.";
@@ -23437,9 +20002,6 @@ mod tests {
         estimate.expect("the probe run writes its context/budget estimate") - message_tokens
     }
 
-    /// The relative path from the process's working directory to `target`:
-    /// one `..` per component of the working directory, then the target's own
-    /// components after its root.
     fn relative_to_working_directory(target: &Path) -> PathBuf {
         let mut path = PathBuf::new();
         for _ in std::env::current_dir().unwrap().components().skip(1) {
@@ -23449,74 +20011,133 @@ mod tests {
         path
     }
 
-    /// What a run's export says about its own compaction and input estimate:
-    /// the fact the request markers cannot tell apart from a lost prompt.
-    fn compaction_evidence(out: &Path, arm: &str) -> String {
+    #[derive(Default)]
+    struct LineCompaction {
+        starts: Vec<(Option<u64>, dim_agent_types::ContextCompactionStartData)>,
+        results: Vec<dim_agent_types::ContextCompactionData>,
+        budgets: Vec<dim_agent_types::ContextBudgetData>,
+    }
+
+    fn read_compaction_evidence(out: &Path, arm: &str) -> BTreeMap<String, LineCompaction> {
         let path = out
             .join("outputs")
             .join(arm)
             .join("case")
             .join("run-0.timeline.jsonl");
-        let (mut statuses, mut estimates) = (Vec::new(), Vec::new());
-        if let Ok(export) = std::fs::read_to_string(&path) {
-            for line in export.lines() {
-                let Ok(value) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                let event = &value["event"];
-                match (event["type"].as_str(), event["name"].as_str()) {
-                    (Some("context"), Some("compaction")) => statuses.push(format!(
-                        "{} {}",
-                        event["data"]["status"].as_str().unwrap_or("-"),
-                        event["data"]["strategy"].as_str().unwrap_or("-")
-                    )),
-                    (Some("context"), Some("budget")) => estimates.push(
-                        event["data"]["estimatedInputTokens"]
-                            .as_f64()
-                            .unwrap_or_default(),
-                    ),
-                    _ => {}
+        let mut lines: BTreeMap<String, LineCompaction> = BTreeMap::new();
+        let Ok(export) = std::fs::read_to_string(&path) else {
+            return lines;
+        };
+        for raw in export.lines() {
+            let Ok(value) = serde_json::from_str::<Value>(raw) else {
+                continue;
+            };
+            let branch = value["branch_id"].as_str().unwrap_or("-").to_owned();
+            let event = &value["event"];
+            match (event["type"].as_str(), event["name"].as_str()) {
+                (Some("context"), Some("compaction-start")) => {
+                    let start: dim_agent_types::ContextCompactionStartData =
+                        serde_json::from_value(event["data"].clone()).unwrap();
+                    lines
+                        .entry(branch)
+                        .or_default()
+                        .starts
+                        .push((event["sequence"].as_u64(), start));
                 }
+                (Some("context"), Some("compaction")) => {
+                    let result: dim_agent_types::ContextCompactionData =
+                        serde_json::from_value(event["data"].clone()).unwrap();
+                    lines.entry(branch).or_default().results.push(result);
+                }
+                (Some("context"), Some("budget")) => {
+                    let budget: dim_agent_types::ContextBudgetData =
+                        serde_json::from_value(event["data"].clone()).unwrap();
+                    lines.entry(branch).or_default().budgets.push(budget);
+                }
+                _ => {}
             }
         }
-        format!("compactions={statuses:?} estimates={estimates:?}")
+        lines
     }
 
-    /// Both arms run the shipped assembly on the same scenario, and the
-    /// candidate text reaches the candidate arm's summarizer request and only
-    /// that arm's. The judge is the wide one: the run's message makes its view
-    /// outgrow the run model's window.
+    fn format_compaction_evidence(lines: &BTreeMap<String, LineCompaction>) -> String {
+        if lines.is_empty() {
+            return " lines=[]".into();
+        }
+        let mut out = String::new();
+        for (branch, line) in lines {
+            let starts: Vec<String> = line
+                .starts
+                .iter()
+                .map(|(sequence, start)| {
+                    let seq = sequence.map_or_else(|| "-".into(), |value| value.to_string());
+                    let trigger = match start.trigger {
+                        dim_agent_types::CompactionTrigger::Threshold => "threshold",
+                        dim_agent_types::CompactionTrigger::ProviderOutputBudgetExhausted => {
+                            "provider_output_budget_exhausted"
+                        }
+                        dim_agent_types::CompactionTrigger::Manual => "manual",
+                    };
+                    format!(
+                        "{{seq={seq} trigger={trigger} through={} strategy={}}}",
+                        start.through, start.strategy
+                    )
+                })
+                .collect();
+            let results: Vec<String> = line
+                .results
+                .iter()
+                .map(|result| {
+                    let start = result
+                        .start
+                        .map_or_else(|| "-".into(), |value| value.to_string());
+                    match &result.outcome {
+                        dim_agent_types::ContextCompactionResult::Completed {
+                            strategy, ..
+                        } => format!("{{status=completed start={start} strategy={strategy}}}"),
+                        dim_agent_types::ContextCompactionResult::Skipped { reason, .. } => {
+                            format!("{{status=skipped start={start} reason={reason}}}")
+                        }
+                        dim_agent_types::ContextCompactionResult::Failed { error, .. } => {
+                            format!("{{status=failed start={start} error={error}}}")
+                        }
+                        dim_agent_types::ContextCompactionResult::Cancelled { reason } => {
+                            format!("{{status=cancelled start={start} reason={reason}}}")
+                        }
+                    }
+                })
+                .collect();
+            let budgets: Vec<String> = line
+                .budgets
+                .iter()
+                .map(|budget| {
+                    format!(
+                        "{{estimatedInputTokens={} contextWindow={} outputTokens={}}}",
+                        budget.estimated_input_tokens, budget.context_window, budget.output_tokens
+                    )
+                })
+                .collect();
+            out.push_str(&format!(
+                "\n  line={branch} starts=[{}] results=[{}] budgets=[{}]",
+                starts.join(", "),
+                results.join(", "),
+                budgets.join(", ")
+            ));
+        }
+        out
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn only_the_candidate_arm_carries_the_candidate_text() {
-        // The scenario makes the first turn's request cross the compaction
-        // threshold, and its cut replaces this run's whole history, so each
-        // arm's summarizer sees the message and the request after the change
-        // carries the compacted list. The sizes follow the compaction rule
-        // (`crates/dim-agent-capabilities/src/context_model.rs` and
-        // `context_policy.rs`) and the fixed request the assembly builds here,
-        // so a longer system prompt or tool catalog moves them with it.
-        //
-        // With B the input budget, the window less the output allowance, the
-        // trigger fires at B less its reserve: 10% of B, at least 16,000
-        // tokens and at most 20% of it, so at 0.8B while that cap binds
-        // (B under 80,000). A cut fits while its resident parts stay under
-        // 0.5B: the request's frame and baseline, the digest at 0.05B, the
-        // running turn's pinned input at 0.1B, and the replacement, a tenth
-        // of B at most, capped at half the output allowance.
-        //
-        // B at four times the fixed request leaves 0.35B = 1.4 fixed for the
-        // fixed request and its replacement, and a message of 2.5 fixed makes
-        // the first request 3.5 fixed: over the 3.2 fixed threshold, under
-        // the 4 fixed budget, and its cut's resident parts under half of it.
         let fixed = fixed_request().await;
         let window = (4. * fixed).ceil() as u64 + OUTPUT_TOKENS;
-        let message = compaction_message((10. * fixed) as usize);
+        let message = compaction_message((8. * fixed) as usize);
         let fixture = Fixture::with_window(
             "candidate",
             summaries_and_judgements,
             json!({
                 "message": message,
-                "steers": [{"afterSeconds": 1.0, "text": "second"}],
+                "afterIdle": {"request": "second"},
                 "budget": {"turns": 6, "seconds": 120, "window": window},
                 "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
             }),
@@ -23524,8 +20145,6 @@ mod tests {
             window,
         )
         .await;
-        // Two pairs, both in effect: the summary prompt and the branch
-        // tool's description.
         const BRANCH: &str = "CANDIDATE BRANCH TOOL DESCRIPTION";
         let mut options = fixture.judge_options(fixture.directory.join("out"));
         options.baseline = pairs(&[
@@ -23540,37 +20159,23 @@ mod tests {
             ("timeline-tree/branch-description", BRANCH),
         ]);
         let report = fixture.evaluate(&options).await.unwrap();
-        assert!(
-            report.contains("candidate is inconclusive: no comparison is a regression"),
-            "{report}"
-        );
         let records = fixture.records(&options.out);
-        assert_eq!(records.len(), 2, "one run per arm");
-        for record in &records {
-            assert_eq!(record["stop"], "idle", "{record}");
-            // A steer taken inside the first turn joins it and starts no turn
-            // of its own; one taken after the turn ends starts the second
-            // turn. The scenario format's trigger is a tool call and this run
-            // makes none, so the steer stays on the wall clock and either
-            // shape may come out.
-            let turns = record["turns"].as_u64().unwrap_or_default();
-            assert!((1..=2).contains(&turns), "{record}");
-            assert_eq!(record["judgeOutcome"], "judged", "{record}");
-        }
         let current = fixture.arm("current");
         let candidate = fixture.arm("candidate");
-        // A current arm without a summarizer request means compaction did not
-        // run, not that the product prompt went missing; the failure states
-        // which requests each arm recorded.
+        let current_evidence = read_compaction_evidence(&options.out, "current");
+        let candidate_evidence = read_compaction_evidence(&options.out, "candidate");
         let mut diagnosis = String::new();
         for record in &records {
             diagnosis.push_str(&format!("\nrecord {record}"));
         }
-        for (arm, requests) in [("current", &current), ("candidate", &candidate)] {
+        for (arm, requests, evidence) in [
+            ("current", &current, &current_evidence),
+            ("candidate", &candidate, &candidate_evidence),
+        ] {
             diagnosis.push_str(&format!(
-                "\n{arm}: {} requests {}",
+                "\n{arm}: {} requests{}",
                 requests.len(),
-                compaction_evidence(&options.out, arm)
+                format_compaction_evidence(evidence)
             ));
             for request in requests.iter() {
                 diagnosis.push_str(&format!(
@@ -23582,62 +20187,144 @@ mod tests {
             }
         }
         assert!(
+            report.contains("candidate is inconclusive: no comparison is a regression"),
+            "{report}{diagnosis}"
+        );
+        assert_eq!(records.len(), 2, "one run per arm:{diagnosis}");
+        for record in &records {
+            assert_eq!(record["stop"], "idle", "{record}{diagnosis}");
+            assert_eq!(record["turns"], 2, "{record}{diagnosis}");
+            assert_eq!(record["judgeOutcome"], "judged", "{record}{diagnosis}");
+        }
+        for (arm, evidence) in [
+            ("current", &current_evidence),
+            ("candidate", &candidate_evidence),
+        ] {
+            let starts: Vec<_> = evidence
+                .iter()
+                .flat_map(|(branch, line)| {
+                    line.starts
+                        .iter()
+                        .map(move |(seq, start)| (branch.as_str(), *seq, start))
+                })
+                .collect();
+            let results: Vec<_> = evidence
+                .iter()
+                .flat_map(|(branch, line)| {
+                    line.results
+                        .iter()
+                        .map(move |result| (branch.as_str(), result))
+                })
+                .collect();
+            assert_eq!(
+                starts.len(),
+                1,
+                "{arm}: expected one compaction start:{diagnosis}"
+            );
+            assert_eq!(
+                results.len(),
+                1,
+                "{arm}: expected one compaction result:{diagnosis}"
+            );
+            let (start_branch, start_seq, start) = starts[0];
+            let (result_branch, result) = results[0];
+            assert_eq!(
+                start_branch, "main",
+                "{arm}: compaction starts on main:{diagnosis}"
+            );
+            assert_eq!(
+                result_branch, "main",
+                "{arm}: compaction completes on main:{diagnosis}"
+            );
+            assert_eq!(
+                start.trigger,
+                dim_agent_types::CompactionTrigger::Manual,
+                "{arm}: compaction uses the manual trigger:{diagnosis}"
+            );
+            assert_eq!(
+                start.strategy, "summary",
+                "{arm}: compaction starts with the summary strategy:{diagnosis}"
+            );
+            match &result.outcome {
+                dim_agent_types::ContextCompactionResult::Completed {
+                    strategy,
+                    diagnostics,
+                    ..
+                } => {
+                    assert_eq!(
+                        strategy, "summary",
+                        "{arm}: compaction completes with the summary strategy:{diagnosis}"
+                    );
+                    assert_eq!(
+                        diagnostics.trigger,
+                        dim_agent_types::CompactionTrigger::Manual,
+                        "{arm}: compaction diagnostics record the manual trigger:{diagnosis}"
+                    );
+                    assert_eq!(
+                        diagnostics.model_call_count, 1,
+                        "{arm}: compaction makes one summarizer call:{diagnosis}"
+                    );
+                }
+                _ => panic!("{arm}: compaction did not complete:{diagnosis}"),
+            }
+            assert!(
+                start_seq.is_some() && result.start == start_seq,
+                "{arm}: compaction result pairs with its start:{diagnosis}"
+            );
+        }
+        assert_eq!(
             current
                 .iter()
-                .any(|request| request.contains("You summarize a coding session")),
-            "the current arm's summarizer request carries the product prompt: {diagnosis}"
+                .filter(|request| request.contains("You summarize a coding session"))
+                .count(),
+            1,
+            "the current arm sends one summarizer request carrying the product prompt:{diagnosis}"
         );
         assert!(
             current
                 .iter()
                 .all(|request| !request.contains("CANDIDATE SUMMARY PROMPT")),
-            "the current arm never carries the candidate text"
+            "the current arm never carries the candidate text:{diagnosis}"
         );
-        assert!(
+        assert_eq!(
             candidate
                 .iter()
-                .any(|request| request.contains("CANDIDATE SUMMARY PROMPT")),
-            "the candidate arm's summarizer request carries the candidate text: {diagnosis}"
+                .filter(|request| request.contains("CANDIDATE SUMMARY PROMPT"))
+                .count(),
+            1,
+            "the candidate arm sends one summarizer request carrying the candidate text:{diagnosis}"
         );
         assert!(
             candidate
                 .iter()
                 .all(|request| !request.contains("You summarize a coding session")),
-            "the candidate arm never carries the product prompt"
+            "the candidate arm never carries the product prompt:{diagnosis}"
         );
         assert!(
             candidate.iter().any(|request| request.contains(BRANCH)),
-            "the second pair's text reaches the candidate arm"
+            "the second pair's text reaches the candidate arm:{diagnosis}"
         );
         assert!(
             current.iter().all(|request| !request.contains(BRANCH)),
-            "the current arm never carries the second pair's text"
+            "the current arm never carries the second pair's text:{diagnosis}"
         );
-        // The compaction changes this run's history: the request right after
-        // the change carries the whole message list, not the messages added
-        // since.
         for arm in ["current", "candidate"] {
             let directory = options.out.join("outputs").join(arm).join("case");
-            assert_view_rebuilds(&directory);
+            assert_view_rebuilds(&directory, &diagnosis);
             let export = std::fs::read_to_string(directory.join("run-0.timeline.jsonl")).unwrap();
-            assert_eq!(
-                submitted_mode(&export, "second"),
-                Some(json!("steer")),
-                "{arm}: the timed steer's input/message carries mode steer"
-            );
             let view = std::fs::read_to_string(directory.join("run-0.judge-view.jsonl")).unwrap();
-            let changed = after_history_change(&export);
+            let changed = after_history_change(&export).unwrap_or_else(|| {
+                panic!("{arm}: the run's export holds a request after a history change:{diagnosis}")
+            });
             let rendered: Value = serde_json::from_str(view.lines().nth(changed).unwrap()).unwrap();
             assert!(
                 rendered["event"]["data"]["request"]["messages"].is_array(),
-                "{arm}: the request after the history change carries the whole list: {rendered}"
+                "{arm}: the request after the history change carries the whole list: \
+                 {rendered}{diagnosis}"
             );
         }
     }
 
-    /// A text's fingerprint is FNV-1a 64 over its bytes, in lowercase hex: the
-    /// canonical test vectors pin it, so a report's fingerprints stay
-    /// comparable across runs.
     #[test]
     fn a_texts_fingerprint_is_fnv1a_64() {
         assert_eq!(fingerprint(""), "cbf29ce484222325");
@@ -23645,12 +20332,6 @@ mod tests {
         assert_eq!(fingerprint("foobar"), "85944171f73967e8");
     }
 
-    /// Each arm is given the text its pair names, and the run's record and
-    /// the report state which: the current arm's requests carry the baseline,
-    /// the candidate arm's the candidate, and each record names both by length
-    /// and fingerprint. An evaluation on a head that already carries the
-    /// candidate therefore compares two texts it was given, not the candidate
-    /// with itself (model-prompts §8.1).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn each_arm_records_the_configured_text_its_pair_names() {
         const BASELINE: &str = "BASELINE BRANCH TOOL DESCRIPTION";
@@ -23738,16 +20419,6 @@ mod tests {
         }
     }
 
-    /// A run whose export is longer than the judge's window is judged through
-    /// the view, which carries each request's unchanged fields once: the judge
-    /// refuses the raw export and answers the view (issue #635). The raw
-    /// export alone is longer than the judge's window; the view fits it.
-    ///
-    /// One turn asks the model [`READS`] times with the file's text carried
-    /// back each time, so the export carries the whole system prompt and tool
-    /// catalog once per request while the view carries them once. Every
-    /// request of the view is rebuilt from it and compared with the export's,
-    /// so the view loses no field this run produces.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_run_longer_than_the_judge_window_is_judged_through_its_view() {
         let fixture = Fixture::with_window(
@@ -23783,11 +20454,11 @@ mod tests {
                 config: None,
                 metadata: None,
             };
-            let request = judge_request(
-                &judge,
-                &[Message::text(Role::User, text)],
-                &ModelConfig::default(),
-            );
+            let config = ModelConfig {
+                temperature: Some(0.),
+                ..ModelConfig::default()
+            };
+            let request = judge_request(&judge, &[Message::text(Role::User, text)], &config);
             window_facts(VIEW_WINDOW, 200., &request).count_tokens(&request)
         };
         for arm in ["current", "candidate"] {
@@ -23798,13 +20469,18 @@ mod tests {
                 estimate(&export) > VIEW_WINDOW as f64,
                 "{arm}: the raw export is longer than the judge's window"
             );
-            assert!(
-                estimate(&view) < (VIEW_WINDOW - OUTPUT_TOKENS) as f64,
-                "{arm}: the view fits the judge's window"
+            let judge_text = format!(
+                "<statements>\n- id: ran, statement: the run has a transcript\n</statements>\n\n\
+                 <timeline>\n{view}\n</timeline>"
             );
-            // Every line survives in order and every request is rebuilt from
-            // the view into the one the export carried.
-            let requests = assert_view_rebuilds(&directory);
+            let judge_estimate = estimate(&judge_text);
+            assert!(
+                judge_estimate < (VIEW_WINDOW - OUTPUT_TOKENS) as f64,
+                "{arm}: the complete judge request fits its window: estimate={judge_estimate}, \
+                 budget={}",
+                VIEW_WINDOW - OUTPUT_TOKENS
+            );
+            let requests = assert_view_rebuilds(&directory, arm);
             assert!(
                 requests.len() > 1,
                 "{arm}: the run made more than one request"
@@ -23835,11 +20511,6 @@ mod tests {
         }
     }
 
-    /// A run that reaches its turn budget before the step after the first idle
-    /// never compacts and never asks the follow-up request: the identity probe
-    /// has no request to read, so the run is incomplete, is not judged, and
-    /// stays out of the probe's denominator and the floor (model-prompts
-    /// §8.1).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_run_that_reaches_the_turn_budget_before_the_after_idle_step_is_incomplete() {
         let fixture = Fixture::start(
@@ -23894,25 +20565,22 @@ mod tests {
         );
     }
 
-    /// Asserts that a run's `judge-view.jsonl` is its export line for line,
-    /// with every request rebuilt from the view alone into the one the export
-    /// carried, and answers the view's rendered requests in order.
-    fn assert_view_rebuilds(directory: &Path) -> Vec<Value> {
+    fn assert_view_rebuilds(directory: &Path, context: &str) -> Vec<Value> {
         let export = std::fs::read_to_string(directory.join("run-0.timeline.jsonl")).unwrap();
         let view = std::fs::read_to_string(directory.join("run-0.judge-view.jsonl")).unwrap();
         assert_eq!(
             view.lines().count(),
             export.lines().count(),
-            "the view keeps every line of the export"
+            "the view keeps every line of the export:{context}"
         );
         let rebuilt = rebuilt_requests(&view);
-        assert!(!rebuilt.is_empty(), "the export carries requests");
+        assert!(!rebuilt.is_empty(), "the export carries requests:{context}");
         for (index, request) in &rebuilt {
             let original: Value =
                 serde_json::from_str(export.lines().nth(*index).unwrap()).unwrap();
             assert_eq!(
                 *request, original["event"]["data"]["request"],
-                "the request at line {index} is rebuilt from the view"
+                "the request at line {index} is rebuilt from the view:{context}"
             );
         }
         view.lines()
@@ -23925,14 +20593,6 @@ mod tests {
             .collect()
     }
 
-    /// Asserts that every `prompt/changed` and `context/configured` event of
-    /// the export is rebuilt from the view alone into the one the export
-    /// carried: a field named in the data object's `unchangedFields` takes the
-    /// previous rebuilt event of the same kind's value, every field the data
-    /// carries is its own, and each rebuilt field serializes to the original
-    /// field's bytes. The two files pair by order inside each kind rather
-    /// than by line position, because the view joins a request's consecutive
-    /// `step/thinking` deltas into one line.
     fn assert_fixed_parts_rebuild(export: &str, view: &str) {
         let kinds = |line: &Value| {
             (line["event"]["type"] == "prompt" && line["event"]["name"] == "changed")
@@ -24008,8 +20668,6 @@ mod tests {
         }
     }
 
-    /// The mode `session.submit` carried for the `input/message` event in
-    /// `export` whose user text is `text`
     fn submitted_mode(export: &str, text: &str) -> Option<Value> {
         export
             .lines()
@@ -24028,9 +20686,6 @@ mod tests {
             .map(|line| line["event"]["data"]["mode"].clone())
     }
 
-    /// Whether any string in a request body carries `needle`: a request is
-    /// JSON, so a text with quotes in it is compared through the parsed
-    /// value, never through the escaped bytes.
     fn carried(request: &str, needle: &str) -> bool {
         fn holds(value: &Value, needle: &str) -> bool {
             match value {
@@ -24043,10 +20698,7 @@ mod tests {
         serde_json::from_str::<Value>(request).is_ok_and(|value| holds(&value, needle))
     }
 
-    /// The line of a run's export holding the first request whose messages do
-    /// not extend its line's previous request's: the request a history change
-    /// produced.
-    fn after_history_change(export: &str) -> usize {
+    fn after_history_change(export: &str) -> Option<usize> {
         let mut previous: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         for (index, raw) in export.lines().enumerate() {
             let Ok(line) = serde_json::from_str::<Value>(raw) else {
@@ -24060,18 +20712,14 @@ mod tests {
                 let extends =
                     messages.len() >= earlier.len() && messages[..earlier.len()] == earlier[..];
                 if !extends {
-                    return index;
+                    return Some(index);
                 }
             }
             previous.insert(branch, messages.clone());
         }
-        panic!("the run's export holds a request after a history change");
+        None
     }
 
-    /// A run whose view does not fit the judge's budget is unjudged before
-    /// any call — the judge is never asked, and the report lists the run with
-    /// the estimate and the budget — while a run whose view fits is judged
-    /// (issue #635).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_run_whose_view_does_not_fit_the_judge_is_unjudged() {
         let fixture = Fixture::start(
@@ -24085,8 +20733,6 @@ mod tests {
             &[],
         )
         .await;
-        // The second scenario's message makes its view exceed the narrow
-        // judge's budget; the first scenario's view fits it with room to spare.
         let over = fixture.scenarios.join("over");
         std::fs::create_dir_all(over.join("workspace")).unwrap();
         std::fs::write(
@@ -24161,10 +20807,6 @@ mod tests {
         );
     }
 
-    /// A judge that outlives its phase budget records a failed call, and the
-    /// record keeps the fit the run took before the judge's first call, so it
-    /// reads apart from a run that never reached the check
-    /// (model-prompts §8.1).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_judge_that_outlives_its_budget_keeps_the_fit_it_took() {
         let fixture = Fixture::holding(
@@ -24199,9 +20841,6 @@ mod tests {
         }
     }
 
-    /// The fixture judges with the wide window by default: both arms are
-    /// judged, and the report's margin row reads the records' estimates
-    /// against the judge's budget of 127,800 tokens (model-prompts §8.1).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_report_states_the_judged_runs_margin_under_the_default_judge() {
         let fixture = Fixture::start(
@@ -24241,11 +20880,6 @@ mod tests {
         );
     }
 
-    /// A run offers the shipped assembly's whole tool catalog — the workspace
-    /// tools and Questions, not only the mock profile's three — carries a
-    /// workspace tool's result into its next request (model-prompts §8.1), and
-    /// fires an operator steer on that tool's call, whose text reaches the
-    /// model with the result.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_run_offers_the_product_tools_and_carries_a_tool_result() {
         const STEER: &str = "STEER: name the file you just read.";
@@ -24271,10 +20905,6 @@ mod tests {
         assert_eq!(records.len(), 2, "one run per arm");
         for record in &records {
             assert_eq!(record["stop"], "idle", "{record}");
-            // A steer taken before the next request is assembled joins it
-            // (one turn, two requests); one taken later replaces a request in
-            // flight or starts a turn of its own (three requests, one or two
-            // turns).
             let turns = record["turns"].as_u64().unwrap_or_default();
             assert!((1..=2).contains(&turns), "{record}");
         }
@@ -24309,15 +20939,6 @@ mod tests {
                         .collect()
                 })
                 .unwrap_or_default();
-            // The run's mount list: the product's whole tool set without
-            // the `plugin` tool, in mount order. This pin catches a
-            // product tool removal (the registry drops a mounted name it
-            // cannot resolve) and any divergence in the mounted order; a
-            // product tool addition is the `tools-product` preflight
-            // check's catch, at run time. `web_search` is dynamic and
-            // declared only while a search service is usable; the run's own
-            // Sessions have none (the probes carry it), so the first request
-            // omits that name while every other mounted name keeps its place.
             let expected: Vec<&str> = RUN_TOOLS
                 .iter()
                 .copied()
@@ -24339,11 +20960,6 @@ mod tests {
         }
     }
 
-    /// A relative `--out` is created and resolved at the command line, so the
-    /// Session's cwd is absolute and both arms run: `session.create` refuses
-    /// a relative cwd. The relative path is the fixture's own output
-    /// directory, spelled from the working directory the test process runs
-    /// in.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_relative_out_resolves_before_the_run_uses_it_as_its_cwd() {
         let fixture = Fixture::start(
@@ -24387,8 +21003,6 @@ mod tests {
             .map(str::to_owned),
         )
         .unwrap();
-        // This test is about the command line's paths; the product's
-        // plugins are the command line's other half and need Node.
         options.defaults = None;
         options.node = None;
         options.js_runtime = None;
@@ -24416,8 +21030,6 @@ mod tests {
         assert!(options.out.join("current/case/run-0/workspace").is_dir());
     }
 
-    /// A line that stays busy across many checks is asked once: its request
-    /// is still outstanding, so no check sends a second one.
     #[test]
     fn a_busy_line_keeps_one_idle_request_outstanding() {
         let mut calls = IdleCalls::default();
@@ -24432,8 +21044,6 @@ mod tests {
         assert_eq!(calls.outstanding("main"), Some(1));
     }
 
-    /// A reply below an event the driver has read is stale: the request is
-    /// spent, and the next check sends one new request.
     #[test]
     fn a_reply_below_the_latest_event_is_stale() {
         let mut calls = IdleCalls::default();
@@ -24449,8 +21059,6 @@ mod tests {
         );
     }
 
-    /// A reply at the line's latest event counts as idle: nothing happened
-    /// after the line's idle point.
     #[test]
     fn a_current_reply_counts_as_idle() {
         let mut calls = IdleCalls::default();
@@ -24460,8 +21068,6 @@ mod tests {
         assert_eq!(calls.outstanding("main"), None);
     }
 
-    /// An ended line answers `session.idle` with the `branch_ended` code, and
-    /// it counts as idle: no turn is left to wait for.
     #[test]
     fn the_branch_ended_code_counts_as_ended() {
         let mut calls = IdleCalls::default();
@@ -24476,8 +21082,6 @@ mod tests {
         assert_eq!(calls.outstanding("main"), None);
     }
 
-    /// `connection_busy` and every other refusal end the run: a busy line is
-    /// not an ended one, and only the ended code may close a run early.
     #[test]
     fn connection_busy_and_any_other_code_is_an_error() {
         for code in ["connection_busy", "service_reloading"] {
@@ -24498,8 +21102,6 @@ mod tests {
         }
     }
 
-    /// A successful reply that carries no sequence proves nothing about the
-    /// line's idle point, so it fails the run instead of counting as idle.
     #[test]
     fn a_reply_without_a_sequence_fails_the_run() {
         let mut calls = IdleCalls::default();
@@ -24510,157 +21112,43 @@ mod tests {
         assert!(error.contains("no sequence"), "{error}");
     }
 
-    /// What a scripted App Server peer plays for `session.question.respond`.
     #[cfg(unix)]
     enum PeerScript {
-        /// One response body per decline, in order, then `{}`.
         Replies(Vec<Value>),
-        /// The Session registers the call's waiter after the client's first
-        /// decline, and the line stays busy meanwhile: the peer streams a
-        /// burst of unrelated notices, refuses every decline for the next
-        /// half quiet period, takes the one after that, and settles the call
-        /// with its `step/tool-result`.
         Late,
-        /// The Session never takes a decline: the peer refuses every one and
-        /// settles the call with its `step/tool-result` after the second, so
-        /// a decline after that result can only be one the runner kept past
-        /// it.
         Refused,
-        /// A later request reuses the settled call id: the peer refuses the
-        /// first decline, asks `ask_user` again as `c1` under `r2`, refuses
-        /// that one too, settles only `r1`, and then takes the decline the
-        /// runner sends for `r2` and settles that batch.
         ReusedCallId,
-        /// The `step/tool-call` carries no `request_id`, which the event
-        /// contract never does, so its call cannot be keyed.
         Unkeyed,
-        /// The `ask_user` call carries no id, which `ToolCallData` never
-        /// does, so its decline cannot be keyed to the call.
         CallWithoutId,
-        /// Two `ask_user` calls in one batch, `c1` and `c2`: the peer refuses
-        /// both at first, takes the first call's resend, and fails the
-        /// second call's, so the run ends on that error after one resend.
         RetryFails,
-        /// The line stays busy for [`HELD`] from the first `session.idle`
-        /// call: the peer reads every call and answers none while it holds,
-        /// then answers that one and every later one as idle at
-        /// [`PEER_SEQUENCE`].
         HeldIdle,
-        /// The submitted turn starts and ends on `main`, and no other line is
-        /// ever opened: a scenario's switch can never reach its target.
         SwitchNeverFires,
-        /// The target line `2` starts and ends its first turn, and every move
-        /// to it answers `unknown_branch`: the run can stop on its budget
-        /// while the switch still has retries left.
         SwitchMoveRetries,
-        /// The target line `2` starts and ends its first turn, and the move to
-        /// it never answers: the run must stop on its deadline instead of
-        /// waiting on the reply.
         SwitchMoveStalls,
-        /// The target line `2` starts and ends its first turn and the move
-        /// answers, and the input after the move never does.
         SwitchSubmitStalls,
-        /// The target line `2` starts and ends its first turn while the move
-        /// waits for the note it owes it: the move answers, the line writes
-        /// its note afterwards, and the run's turn budget ends it before the
-        /// note releases the follow-up.
         SwitchNoteAfterTheLastTurn,
-        /// The target line `2` starts and ends its first turn, the move to it
-        /// never answers, and the Session's close never answers either: a run
-        /// that stopped on its wall clock must still return, with cleanup
-        /// bounded.
         SwitchMoveAndCloseStall,
-        /// The first move names the explicit line `7`, and the tool line `2`
-        /// opens while that move waits for its target's first turn. No other
-        /// line opens afterwards, so the later move to the latest tool line
-        /// can only run on `2`.
         ChainedToolLineBeforeActivation,
-        /// The first move names the explicit line `7` and fires before any
-        /// tool line exists; `2` opens after that move's input, and its first
-        /// turn fires the later move to the latest tool line.
         ChainedToolLineAfterActivation,
-        /// The setup's context window read answers `context_usage_unavailable`,
-        /// so the check is deferred, and the deferred read answers
-        /// `session_reloading`: a failure that is not the deferral itself.
         DeferredUsageFails,
-        /// A tool line `2` is announced, and every `session.idle` on another
-        /// line is held for [`HELD`]: the creation outlives several quiet
-        /// checks. At the hold's end the line opens and starts its first turn,
-        /// and its own first idle answers `unknown branch` before it counts as
-        /// registered.
         CreationOutlastsQuietThenStarts,
-        /// A tool line `2` is announced and opens at once, and its first turn
-        /// starts: a move to the latest tool line fires on that turn.
         ToolLineStartsAfterCreate,
-        /// The same held creation ends in `branch/create-failed` instead of
-        /// `branch/start`: the Session never has the line.
         CreationOutlastsQuietThenFails,
-        /// A tool line `2` is announced and its creation fails, and no later
-        /// line opens: the move's role has no line to name.
         FailedToolLineTarget,
-        /// A tool line `2` is announced and opens, and its first
-        /// `session.idle` is held past [`IDLE_WAIT`] by the peer's hold
-        /// mechanism, then answered `unknown branch`; the line's next idle
-        /// answers success. The reply reaches the driver after the quiet
-        /// check's deadline, not inside the check.
         LateOpeningUnknownReply,
-        /// A tool line `2` is announced and its creation fails while the root
-        /// turn still runs; tool line `3` opens and starts its first turn, and
-        /// tool line `4` is announced and fails. The later move to the latest
-        /// tool line names `3`.
         LaterToolLineAfterFailedTarget,
-        /// Tool line `2` opens and starts its first turn; a later tool line `3`
-        /// is announced and its creation fails before the first explicit move
-        /// fires. The chained move to the latest tool line must still name
-        /// `2`.
         ToolLineBeforeFailedCreate,
-        /// The sole tool line `3` is announced and its creation fails before
-        /// the first explicit move to line `7` fires. `7` takes that move's
-        /// input, and then `7` and the root end their turns, so the chained
-        /// move to the latest tool line activates with no line to name and no
-        /// work left: it settles as its missing-target outcome instead of
-        /// spending the wall clock.
         SoleToolLineFailsBeforeActivation,
-        /// The same order, except that tool line `4` opens while `7`'s turn
-        /// still runs, after the chained move was activated with no line: the
-        /// chained move takes the line that opened later.
         SoleToolLineFailsThenLineOpens,
-        /// Tool line `2` opens, and a later tool line `3` is announced and its
-        /// creation fails after the first move's input was consumed: the
-        /// chained move to the latest tool line is already due when its target
-        /// never opens, and must still name `2`.
         ChainedToolLineFailsAfterConsumption,
-        /// The same later line `3` fails before the first move's input is
-        /// consumed: the chained move goes back to `2`, the line that opened
-        /// before the failure, and fires on it once that input is consumed.
         ChainedToolLineFailsBeforeConsumption,
-        /// A single move's role names tool line `2`, whose creation fails and
-        /// releases the role; tool line `3` is announced and opens, and its
-        /// first turn starts one held period later. The move takes `3` instead
-        /// of settling on a line that never opened.
         ToolLineAfterReleasedTarget,
-        /// The root's `session.idle` answers `unknown branch`: a line that is
-        /// not being created has no opening window to excuse it.
         IdleUnknownOnRoot,
-        /// The opened line `2` answers `session.idle` with
-        /// `session_reloading`: only `unknown branch` is the opening window's
-        /// answer, and any other failure still ends the run.
         IdleFailsOnOpeningLine,
-        /// The Session is created at its opening sequence, which
-        /// `session.create` reports, and the submitted turn starts and ends
-        /// at once: a scenario's `session_open` call has a sequence to use.
         OpensAtTheSessionStart,
-        /// The submitted turn starts and ends once; the step after the first
-        /// idle submits its request, and the peer writes the second turn's end
-        /// before that request can start, so the run reaches its turn budget
-        /// between the submission and the model call.
         AfterIdleSubmitAtTheCap,
     }
 
-    /// What a scripted peer read: the `requestId` of every decline, in order,
-    /// how many it had read when it first wrote a call's `step/tool-result`,
-    /// how many `session.idle` calls it read while it held the line busy, and
-    /// whether it read the attach and how many closes.
     #[cfg(unix)]
     #[derive(Default)]
     struct PeerReads {
@@ -24668,31 +21156,19 @@ mod tests {
         settled_at: AtomicUsize,
         idles: AtomicUsize,
         usages: AtomicUsize,
-        /// The `branchId` of every `session.branch_set_default`, in order.
         moves: Mutex<Vec<String>>,
-        /// The `branchId` of every `session.idle`, in order.
         idle_lines: Mutex<Vec<String>>,
-        /// The parameters of every `session.branch_create`, in order.
         opens: Mutex<Vec<Value>>,
         attached: tokio::sync::Notify,
         closes: AtomicUsize,
     }
 
-    /// How long [`PeerScript::HeldIdle`] keeps the line busy: five quiet
-    /// checks, one quiet period apart, the last one's deadline included.
     #[cfg(unix)]
     const HELD: Duration = Duration::from_secs(10);
 
-    /// The sequence a scripted peer reports as its next dispatched one: above
-    /// every event it writes, so its `session.idle` reply is never stale.
     #[cfg(unix)]
     const PEER_SEQUENCE: u64 = 1_000;
 
-    /// A scripted App Server peer for the driver: it answers the Session
-    /// methods the driver calls and plays the `ask_user` `step/tool-call`
-    /// the script asks for after the submission. It keeps the line busy,
-    /// answering no `session.idle`, until it writes a result that closes the
-    /// call. It returns the socket and what it read.
     #[cfg(unix)]
     async fn scripted_peer(
         directory: &Path,
@@ -24702,7 +21178,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-        /// The response frame for one request.
         fn frame(request: &Value, body: Value) -> Vec<u8> {
             let mut frame = json!({"jsonrpc": "2.0", "id": request["id"]});
             for (key, value) in body.as_object().into_iter().flatten() {
@@ -24710,36 +21185,28 @@ mod tests {
             }
             format!("{frame}\n").into_bytes()
         }
-        /// One `session.event` notice of `event` on `branch`.
         fn notice_on(branch: &str, event: Value) -> Vec<u8> {
             let notice = json!({"jsonrpc": "2.0", "method": "session.event",
                                 "params": {"sessionId": "peer", "branchId": branch,
                                            "event": event}});
             format!("{notice}\n").into_bytes()
         }
-        /// One `session.event` notice of `event` on `main`.
         fn notice(event: Value) -> Vec<u8> {
             notice_on("main", event)
         }
-        /// One `branch/create` notice of tool line `branch` at `sequence`.
         fn created(sequence: u64, branch: &str) -> Value {
             json!({"type": "branch", "name": "create", "id": format!("e{sequence}"),
                    "sequence": sequence,
                    "data": {"branch": branch, "source": {"kind": "tool"}}})
         }
-        /// One `turn` notice at `sequence`.
         fn turn(sequence: u64, name: &str) -> Value {
             json!({"type": "turn", "name": name, "id": format!("e{sequence}"),
                    "sequence": sequence, "data": {}})
         }
-        /// The refusal a client gets while the call has no waiter.
         fn not_pending() -> Value {
             json!({"error": {"code": -32000, "message": "No ask_user call is waiting for this answer",
                              "data": {"appError": "question_not_pending"}}})
         }
-        /// One `ask_user` `step/tool-call` at `sequence`, asking `calls` under
-        /// `request`; a `None` request leaves the `request_id` out, and a
-        /// `None` call leaves its id out.
         fn question_call(sequence: u64, request: Option<&str>, calls: &[Option<&str>]) -> Vec<u8> {
             let calls: Vec<Value> = calls
                 .iter()
@@ -24764,9 +21231,6 @@ mod tests {
                           "sequence": sequence, "data": data}),
             )
         }
-        /// The `step/tool-result` that closes the call `question_call` sent at
-        /// `sequence`, numbered two events on from it as a batch's call and
-        /// result are.
         fn declined_result(sequence: u64, request: &str, call: &str) -> Vec<u8> {
             let result = sequence + 2;
             notice(
@@ -24795,15 +21259,9 @@ mod tests {
                 _ => Vec::new(),
             };
             let mut declines = 0;
-            // The `session.submit` calls read so far: the stalling scripts
-            // hold the one after the move.
             let mut submits = 0;
-            // The default branch the chained scripts' moves leave.
             let mut default = "main".to_owned();
             let mut first: Option<Instant> = None;
-            // The line is busy until the peer writes the call's result, the
-            // way a running turn is: `session.idle` stays unanswered and the
-            // driver's own deadline reports the line busy.
             let mut settled = matches!(
                 script,
                 PeerScript::OpensAtTheSessionStart
@@ -24823,21 +21281,11 @@ mod tests {
                     | PeerScript::IdleUnknownOnRoot
                     | PeerScript::IdleFailsOnOpeningLine
             );
-            // [`PeerScript::HeldIdle`]'s hold: the calls it kept, and the
-            // deadline it answers them at. The deadline stands after the
-            // release, so a later call starts no second hold.
             let mut held: Vec<Value> = Vec::new();
             let mut hold_until: Option<Instant> = None;
-            // The creation the held scripts announce: whether its `branch/start`
-            // was written, whether its `branch/create-failed` was, and whether
-            // the line's first idle already answered the opening window.
             let mut opened = false;
             let mut opening_answered = false;
-            // [`PeerScript::LateOpeningUnknownReply`] answered the opening
-            // window once; later idle calls answer success.
             let mut late_answered = false;
-            // [`PeerScript::ChainedToolLineFailsAfterConsumption`] wrote the
-            // failure of the line the chained move was renamed to once.
             let mut failed_written = false;
             loop {
                 let line = match hold_until {
@@ -24847,13 +21295,8 @@ mod tests {
                     {
                         match tokio::time::timeout_at(at.into(), lines.next_line()).await {
                             Ok(line) => line,
-                            // The hold ended: the creation it outlasted ends
-                            // here, then every call it kept is answered at the
-                            // peer's next sequence.
                             Err(_) => {
                                 if matches!(script, PeerScript::ToolLineAfterReleasedTarget) {
-                                    // The line opened, and its first turn
-                                    // starts at the hold's end.
                                     hold_until = None;
                                     write
                                         .write_all(&notice_on(
@@ -24948,9 +21391,6 @@ mod tests {
                         .unwrap_or_default()
                         .to_owned();
                     recorded.idle_lines.lock().unwrap().push(branch.clone());
-                    // The opening window's answer arrives after the quiet
-                    // check's deadline, so the driver reads it on its next
-                    // notice read instead of inside the check.
                     if matches!(script, PeerScript::LateOpeningUnknownReply)
                         && branch == "2"
                         && !late_answered
@@ -24979,8 +21419,6 @@ mod tests {
                         continue;
                     }
                     let body = match &script {
-                        // The line does not exist before its creation ends, and
-                        // its first idle after that answers the opening window.
                         PeerScript::CreationOutlastsQuietThenStarts
                         | PeerScript::CreationOutlastsQuietThenFails
                             if branch == "2" && (!opened || !opening_answered) =>
@@ -25018,13 +21456,7 @@ mod tests {
                             .to_owned(),
                     );
                     declines += 1;
-                    // The batch whose `step/tool-result` the peer writes after
-                    // answering this decline, and the sequence the batch's
-                    // call went out at: a taken decline settles its own call,
-                    // and a refused one only where the script has the Session
-                    // close the call by other means.
                     let closed = match &script {
-                        // No question is asked, so no decline arrives.
                         PeerScript::HeldIdle => None,
                         PeerScript::Replies(_) => {
                             let body = replies
@@ -25143,8 +21575,6 @@ mod tests {
                     }
                     continue;
                 }
-                // The stalling scripts hold their reply: the move in one, the
-                // input after it in the other.
                 if method == "session.branch_set_default"
                     && matches!(
                         script,
@@ -25203,9 +21633,6 @@ mod tests {
                     _ => json!({"result": {}}),
                 };
                 write.write_all(&frame(&request, body)).await.unwrap();
-                // The line the chained move was renamed to never registers:
-                // the Session answers the move `unknown branch`, and the
-                // creation fails while the move waits for its retry.
                 if method == "session.branch_set_default"
                     && matches!(script, PeerScript::ChainedToolLineFailsAfterConsumption)
                     && request["params"]["branchId"] == "3"
@@ -25223,9 +21650,6 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                // The line a chained script moves to writes its note after the
-                // move's acknowledgment: the run waits for that note before it
-                // sends the input the line answers.
                 if method == "session.branch_set_default"
                     && !(matches!(script, PeerScript::ChainedToolLineFailsAfterConsumption)
                         && request["params"]["branchId"] == "3")
@@ -25250,7 +21674,6 @@ mod tests {
                         .as_str()
                         .unwrap_or_default()
                         .to_owned();
-                    // The note follows the line's first turn.
                     let sequence = 6;
                     let note = json!({
                         "type": "input", "name": "message", "id": format!("note-{target}"),
@@ -25263,11 +21686,6 @@ mod tests {
                     write.write_all(&notice_on(&target, note)).await.unwrap();
                     default = target;
                 }
-                // A chained script consumes the input it answered: the move
-                // after it fires once its line has taken that input.
-                // The tool line a chained move names can be renamed to a later
-                // creation that fails on either side of that input: the failure
-                // lands before the move is due, as it does after.
                 if method == "session.submit"
                     && submits == 2
                     && matches!(
@@ -25324,9 +21742,6 @@ mod tests {
                 }
                 if method == "session.submit" {
                     if matches!(script, PeerScript::AfterIdleSubmitAtTheCap) {
-                        // The first turn runs and ends; the step after the idle
-                        // submits its request, and the peer ends the second
-                        // turn before that request can start.
                         let events = if submits == 1 {
                             vec![("start", 1), ("end", 2)]
                         } else {
@@ -25363,15 +21778,10 @@ mod tests {
                             | PeerScript::IdleFailsOnOpeningLine
                     ) {
                         let written: Vec<(&str, Value)> = match (&script, submits) {
-                            // The message's turn ends and a tool line is
-                            // announced; the held scripts decide its creation
-                            // at the hold's end, the others at once.
                             (PeerScript::CreationOutlastsQuietThenStarts, 1)
                             | (PeerScript::CreationOutlastsQuietThenFails, 1) => {
                                 vec![("main", turn(2, "end")), ("main", created(3, "2"))]
                             }
-                            // The line opens at once, and its first turn fires
-                            // the move.
                             (PeerScript::ToolLineStartsAfterCreate, 1) => vec![
                                 ("main", turn(2, "end")),
                                 ("main", created(3, "2")),
@@ -25385,14 +21795,9 @@ mod tests {
                             (PeerScript::ToolLineStartsAfterCreate, 2) => {
                                 vec![("2", turn(8, "start")), ("2", turn(9, "end"))]
                             }
-                            // The move's follow-up starts and ends on its line.
                             (PeerScript::CreationOutlastsQuietThenStarts, 2) => {
                                 vec![("2", turn(8, "start")), ("2", turn(9, "end"))]
                             }
-                            // Line 2 fails to be created and no later line
-                            // opens, so the move's role names no line. Both
-                            // notices precede the turn's end, so the run reads
-                            // them before its turn budget stops it.
                             (PeerScript::FailedToolLineTarget, 1) => vec![
                                 ("main", created(2, "2")),
                                 (
@@ -25471,9 +21876,6 @@ mod tests {
                                        "id": "e5", "sequence": 5, "data": {}}),
                                 ),
                             ],
-                            // The sole tool line fails before the first move
-                            // fires; 7 takes that move's input and both turns
-                            // end, leaving the chained move no line to name.
                             (PeerScript::SoleToolLineFailsBeforeActivation, 1) => vec![
                                 ("main", created(2, "3")),
                                 (
@@ -25499,8 +21901,6 @@ mod tests {
                                 ),
                                 ("7", turn(4, "start")),
                             ],
-                            // The later line opens after the move's input was
-                            // consumed, while 7's turn still runs.
                             (PeerScript::SoleToolLineFailsThenLineOpens, 2) => vec![
                                 ("main", created(8, "4")),
                                 (
@@ -25527,9 +21927,6 @@ mod tests {
                         }
                         if matches!(script, PeerScript::ToolLineAfterReleasedTarget) && submits == 1
                         {
-                            // The line opened, but its first turn is still
-                            // being built: it starts one held period later,
-                            // whether or not the run asks anything.
                             hold_until = Some(Instant::now() + HELD);
                         }
                         continue;
@@ -25541,17 +21938,9 @@ mod tests {
                     ) {
                         let before = matches!(script, PeerScript::ChainedToolLineBeforeActivation);
                         let written = match (before, submits) {
-                            // The tool line opens while the first move waits
-                            // for its own target's first turn; the line that
-                            // starts afterwards fires that move.
                             (true, 1) => vec![("2", created(2, "2")), ("7", turn(3, "start"))],
-                            // The first move's input: its target's turn starts,
-                            // and its end stops the run on the turn budget.
                             (true, 2) => vec![("7", turn(4, "start")), ("7", turn(5, "end"))],
-                            // The first move fires before any tool line exists.
                             (false, 1) => vec![("7", turn(2, "start"))],
-                            // The tool line opens after that, and its first
-                            // turn starts before the run stops.
                             (false, 2) => vec![
                                 ("2", created(3, "2")),
                                 ("2", turn(4, "start")),
@@ -25564,9 +21953,6 @@ mod tests {
                         }
                         continue;
                     }
-                    // The tool line opens while the first move waits for its
-                    // own target's first turn; the later line's creation and
-                    // its failure follow that move's input.
                     if matches!(
                         script,
                         PeerScript::ChainedToolLineFailsAfterConsumption
@@ -25587,9 +21973,6 @@ mod tests {
                         }
                         continue;
                     }
-                    // The held line asks nothing: the run's only work is the
-                    // turn the peer holds open. A switch that never fires
-                    // likewise asks nothing: its turn starts and ends.
                     if matches!(
                         script,
                         PeerScript::HeldIdle
@@ -25650,7 +22033,6 @@ mod tests {
         (socket, reads)
     }
 
-    /// A client on a scripted peer's socket.
     #[cfg(unix)]
     async fn driver_client(socket: PathBuf) -> Client {
         Client::open(
@@ -25671,7 +22053,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The model the driver names in `session.create` for a scripted peer.
     #[cfg(unix)]
     fn peer_model() -> ModelSelection {
         ModelSelection {
@@ -25683,8 +22064,6 @@ mod tests {
         }
     }
 
-    /// Any other error from `session.question.respond` ends the run with that
-    /// error, instead of being dropped and leaving the run on its budget.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn another_question_error_ends_the_run() {
@@ -25713,8 +22092,6 @@ mod tests {
         )
         .await;
         let _ = std::fs::remove_dir_all(directory);
-        // The budget writes `seconds`, so `error` is the run ending on the
-        // reply, not on its budget.
         assert_eq!(driven.stop, "error", "{:?}", driven.error);
         let error = driven.error.unwrap_or_default();
         assert!(
@@ -25723,9 +22100,6 @@ mod tests {
         );
     }
 
-    /// A `session.branch_create` whose `at` is `session_open` is sent with the
-    /// sequence `session.create` reported, so the line starts where the
-    /// Session did without the scenario naming a number.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_open_call_starts_the_line_where_the_session_did() {
@@ -25766,9 +22140,6 @@ mod tests {
         assert_eq!(opened[0]["sessionId"], "peer");
     }
 
-    /// A `session_open` call needs the sequence `session.create` reports: a
-    /// reply without one fails the run in its calls step, before the message,
-    /// and the call is never sent.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_open_call_without_a_session_sequence_is_a_setup_failure() {
@@ -25805,10 +22176,6 @@ mod tests {
         );
     }
 
-    /// A switch whose target never appears is its own outcome and a failed
-    /// run: the run ends on its turn budget with the switch pending, and the
-    /// runner records `switch_target_not_reached` rather than dropping it
-    /// (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_switch_that_never_fires_is_a_failed_outcome() {
@@ -25854,10 +22221,6 @@ mod tests {
         );
     }
 
-    /// A switch whose target has started its first turn is not reported as
-    /// one that never fired: when the move keeps answering `unknown_branch`
-    /// and the run stops on its budget, the run records the unfinished move
-    /// (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_switch_the_budget_stops_after_its_trigger_reports_the_move() {
@@ -25913,10 +22276,6 @@ mod tests {
         );
     }
 
-    /// A run that stops on its turn budget while a move waits for its note is
-    /// not scored: the move happened, but the input that must answer under
-    /// the note was never sent, so the run is incomplete instead of ending on
-    /// `turns` with no error (Timeline branches §12.4).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_that_reaches_the_turn_budget_before_the_note_is_not_scored() {
@@ -25966,11 +22325,6 @@ mod tests {
         );
     }
 
-    /// A run that reaches its turn budget after the step after the first idle
-    /// submitted a request, but before that request reached the model, has no
-    /// request for the identity probe to read: the runner keeps the
-    /// submission, and the export decides that it was never observed
-    /// (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_turn_budget_after_the_after_idle_submit_leaves_the_request_unobserved() {
@@ -26024,11 +22378,6 @@ mod tests {
         );
     }
 
-    /// A chained move to the latest tool line uses the line the run has seen
-    /// opened, even when it opened while the move before it waited: a line
-    /// that exists when the move is activated is the one its role names, so
-    /// the move runs instead of waiting for a creation that never comes
-    /// (model-prompts §9.8).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_chained_switch_uses_the_tool_line_the_run_has_seen() {
@@ -26083,10 +22432,6 @@ mod tests {
         );
     }
 
-    /// A chained move to the latest tool line waits for a creation when the
-    /// run has seen none: the line that opens after the move is activated is
-    /// the one its role names, and its first turn fires the move
-    /// (model-prompts §9.8).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_chained_switch_waits_for_the_tool_line_opened_after_it_was_activated() {
@@ -26143,11 +22488,6 @@ mod tests {
         );
     }
 
-    /// A line the model opens can outlast a quiet check: the Session commits
-    /// the creation and builds the line after it, so the check has no line to
-    /// ask until the build published it. The run waits for that outcome
-    /// instead of failing on `unknown branch`, and the move to the latest tool
-    /// line fires on the line's first turn once it opened (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_creation_that_outlasts_a_quiet_check_starts_its_target() {
@@ -26184,9 +22524,6 @@ mod tests {
         );
     }
 
-    /// The move to the latest tool line fires on that line's first
-    /// `turn/start`, which is what makes a line the target and not a line that
-    /// merely exists (model-prompts §9.8).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_move_to_a_fresh_tool_line_fires_on_its_first_turn() {
@@ -26221,9 +22558,6 @@ mod tests {
         assert_eq!(moves, ["2"], "the move fires on the target's first turn");
     }
 
-    /// The same creation ends in `branch/create-failed`: the line never joins
-    /// the Session, so the creation is not a run error and the quiet check
-    /// never asks the line that was never built (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_creation_that_outlasts_a_quiet_check_then_fails_is_not_a_run_error() {
@@ -26260,10 +22594,6 @@ mod tests {
         );
     }
 
-    /// A tool line whose creation failed cannot be the target of a move: the
-    /// role names the latest line a tool opened, so a later line the tool
-    /// opens is the target, and the move runs instead of waiting on a line the
-    /// Session never built (model-prompts §9.8).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_creation_releases_the_latest_tool_line_target() {
@@ -26312,10 +22642,6 @@ mod tests {
         );
     }
 
-    /// A late opening answer is the same answer the quiet check would have
-    /// read: the child's first `unknown branch` arrives after the idle wait,
-    /// the driver reads it on its next notice, and the line's next idle
-    /// answers success (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_late_opening_reply_is_read_as_a_line_still_opening() {
@@ -26348,9 +22674,6 @@ mod tests {
         );
     }
 
-    /// A move whose latest tool line failed to be created settles into its
-    /// missing-target outcome once the remaining lines are idle: it does not
-    /// hold the run until the wall-clock budget (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_released_tool_line_target_settles_before_the_wall_clock() {
@@ -26393,10 +22716,6 @@ mod tests {
         assert!(error.contains("never opened"), "{error}");
     }
 
-    /// The target's creation fails, a later tool line opens while the work in
-    /// flight still runs, and a still later creation fails: the chained move
-    /// keeps the line that opened, and its messages go only to the lines each
-    /// move takes (model-prompts §9.8).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_later_tool_line_takes_the_role_after_a_failed_creation() {
@@ -26459,9 +22778,6 @@ mod tests {
         );
     }
 
-    /// A line opened before a later creation failed stays the latest line the
-    /// chained move can name: the failed line never opened, so it does not
-    /// take the role away (model-prompts §9.8).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_chained_move_uses_the_tool_line_that_opened_before_a_failure() {
@@ -26508,11 +22824,6 @@ mod tests {
         );
     }
 
-    /// The sole tool line fails before the first move fires: the chained move
-    /// activates after `7` consumed that move's input with no tool line left,
-    /// and the remaining lines are idle. The move reaches its missing-target
-    /// outcome once they settle instead of spending the run's wall clock
-    /// (model-prompts §9.8).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_sole_failed_line_settles_the_chained_move_before_the_wall_clock() {
@@ -26596,11 +22907,6 @@ mod tests {
         );
     }
 
-    /// The sole tool line fails before the first move fires, `7` consumes that
-    /// move's input, and tool line `4` opens while `7`'s turn still runs: the
-    /// chained move takes the line that opened after its activation, and each
-    /// switch's message goes only to the line its move takes
-    /// (model-prompts §9.8).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_chained_move_takes_the_tool_line_opened_after_a_sole_failure() {
@@ -26665,11 +22971,6 @@ mod tests {
         );
     }
 
-    /// The tool line a chained move named is renamed to a later creation that
-    /// fails once the move is due: the input before it was consumed, so the
-    /// move still fires on the latest line the tool opened before the failure.
-    /// A line that never opened does not take the role away
-    /// (model-prompts §9.8).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_committed_chained_move_takes_the_tool_line_before_a_failed_target() {
@@ -26738,9 +23039,6 @@ mod tests {
         );
     }
 
-    /// The same later creation fails before the move is due: the line its role
-    /// names goes back to the latest tool line that opened, and the move fires
-    /// on it once the input before it is consumed (model-prompts §9.8).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_chained_move_retargets_to_the_tool_line_after_a_failed_rename() {
@@ -26803,10 +23101,6 @@ mod tests {
         );
     }
 
-    /// A released latest-tool-line target can be replaced while the run is
-    /// still working: a later tool line opens, takes the role, and its first
-    /// turn fires the move instead of the run settling on the line that never
-    /// opened (model-prompts §8.1, §9.8).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_single_move_takes_the_tool_line_that_replaces_a_released_target() {
@@ -26846,9 +23140,6 @@ mod tests {
         );
     }
 
-    /// Only the opening window's `unknown branch` is the check's to wait out:
-    /// a line that is not being created has no such window, and any other
-    /// failure of `session.idle` still ends the run (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_idle_failure_is_a_run_error_outside_the_opening_window() {
@@ -26889,13 +23180,9 @@ mod tests {
         }
     }
 
-    /// A switch call that never answers is bounded by the scenario's wall
-    /// clock: the run records the timeout and returns instead of waiting on
-    /// the connection, so its worker is released (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stalled_switch_call_stops_on_the_scenario_deadline() {
-        /// A run that has not returned by now waited on the reply.
         const GUARD: Duration = Duration::from_secs(10);
         for (script, name) in [
             (PeerScript::SwitchMoveStalls, "move"),
@@ -26945,10 +23232,6 @@ mod tests {
         }
     }
 
-    /// A run that stopped on its wall clock gives its cleanup a bounded
-    /// grace: its Session's close waits behind the move the run stopped
-    /// waiting on, and the run must still return the outcome it reached, so
-    /// the worker that runs it is released (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test]
     async fn a_timed_out_run_closes_within_a_bounded_grace() {
@@ -27008,8 +23291,6 @@ mod tests {
                 None,
             );
             tokio::pin!(run);
-            // The client connects and the Session attaches with real I/O;
-            // only the run's own deadlines are on the paused clock below.
             tokio::select! {
                 _ = reads.attached.notified() => {}
                 result = &mut run => panic!(
@@ -27018,10 +23299,6 @@ mod tests {
                 ),
             }
             tokio::time::pause();
-            // Advance the paused clock in small steps until the close is on
-            // the wire, then past the cleanup grace. The switch deadline and
-            // the close bound are the only waits this drives, so no real
-            // sleep stands in for either.
             let closer = reads.clone();
             let advancing = tokio::spawn(async move {
                 let step = Duration::from_millis(100);
@@ -27076,10 +23353,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
-    /// A run that stopped on its wall clock keeps that outcome when the
-    /// context window read it deferred fails afterwards: the read is
-    /// cleanup, and what it returns cannot replace `seconds`
-    /// (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test]
     async fn a_timed_out_run_keeps_its_outcome_when_the_deferred_window_read_fails() {
@@ -27091,8 +23364,6 @@ mod tests {
             scripted_peer(&directory, 8_000, PeerScript::DeferredUsageFails).await;
         let mut client = driver_client(socket).await;
         let mut scenario = scenario(Vec::new());
-        // The run is past its wall clock as soon as it submits: the timeout
-        // needs no clock of its own.
         scenario.budget.seconds = 0.;
         let workspace = std::env::temp_dir();
         let model = peer_model();
@@ -27122,11 +23393,6 @@ mod tests {
         );
     }
 
-    /// A busy line does not multiply the declines: the peer refuses the first
-    /// decline and streams a burst of unrelated notices at once, and the
-    /// runner answers the decline again only once the quiet period has
-    /// passed. The peer reads exactly two declines, and the run ends idle
-    /// because the retry took the second one.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_busy_line_sends_the_decline_again_once() {
@@ -27147,7 +23413,6 @@ mod tests {
         )
         .await;
         let _ = std::fs::remove_dir_all(directory);
-        // The budget writes `seconds`, so `idle` is the retry ending the run.
         assert_eq!(driven.stop, "idle", "{:?}", driven.error);
         assert_eq!(
             driven.decline_retries, 1,
@@ -27160,10 +23425,6 @@ mod tests {
         );
     }
 
-    /// A kept decline ends at its call's result, not at the Session's answer:
-    /// the peer refuses every decline and settles `c1` with its
-    /// `step/tool-result`, and the runner reads the first decline and one
-    /// retry and sends nothing after the result.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_kept_decline_is_dropped_at_its_calls_result() {
@@ -27183,14 +23444,10 @@ mod tests {
             None,
         )
         .await;
-        // The peer reads a request only after the driver sent it, so the
-        // counts are final once it has read the last one.
         tokio::time::sleep(Duration::from_millis(200)).await;
         let _ = std::fs::remove_dir_all(directory);
         let declines = reads.declines.lock().unwrap().len();
         let settled_at = reads.settled_at.load(Ordering::SeqCst);
-        // The budget writes `seconds`, so `idle` is the result closing the
-        // call and the line.
         assert_eq!(driven.stop, "idle", "{:?}", driven.error);
         assert!(
             settled_at >= 2,
@@ -27202,9 +23459,6 @@ mod tests {
         );
     }
 
-    /// A later request reusing the settled call id is not closed by the stale
-    /// entry's result: the key holds the `requestId` as well as the call id,
-    /// and the later call's own decline is sent (Questions §4.3).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_later_request_reusing_the_call_id_keeps_its_own_decline() {
@@ -27224,8 +23478,6 @@ mod tests {
             None,
         )
         .await;
-        // The peer reads a request only after the driver sent it, so the
-        // counts are final once it has read the last one.
         tokio::time::sleep(Duration::from_millis(200)).await;
         let _ = std::fs::remove_dir_all(directory);
         let declines = reads.declines.lock().unwrap().clone();
@@ -27242,10 +23494,6 @@ mod tests {
         );
     }
 
-    /// A question's `step/tool-call` always carries its batch's `request_id`
-    /// (`ToolCallData`), so an `ask_user` call without one cannot be keyed to
-    /// any reply: the run ends with an error naming the call rather than
-    /// keeping a decline that would be sent again for the rest of the run.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_call_with_no_request_id_ends_the_run() {
@@ -27265,12 +23513,8 @@ mod tests {
             None,
         )
         .await;
-        // The peer reads a request only after the driver sent it, so the
-        // count is final once it has read the last one.
         tokio::time::sleep(Duration::from_millis(200)).await;
         let _ = std::fs::remove_dir_all(directory);
-        // The budget writes `seconds`, so `error` is the run ending on the
-        // call, not on its budget.
         assert_eq!(driven.stop, "error", "{:?}", driven.error);
         let error = driven.error.unwrap_or_default();
         assert!(
@@ -27283,9 +23527,6 @@ mod tests {
         );
     }
 
-    /// A run that ends on a resend keeps the resends it sent before it: the
-    /// peer takes the first call's resend and fails the second call's, and
-    /// the run's count still holds the one that was sent.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_resend_keeps_the_resends_sent_before_it() {
@@ -27316,11 +23557,6 @@ mod tests {
         );
     }
 
-    /// A question's `ask_user` call always carries its own id
-    /// (`ToolCallData.calls[].id`), so a call without one cannot be keyed to
-    /// any reply: the run ends with an error naming the field rather than
-    /// keeping a decline the Session cannot match and sending it again for
-    /// the rest of the run.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_call_with_no_id_ends_the_run() {
@@ -27340,12 +23576,8 @@ mod tests {
             None,
         )
         .await;
-        // The peer reads a request only after the driver sent it, so the
-        // count is final once it has read the last one.
         tokio::time::sleep(Duration::from_millis(200)).await;
         let _ = std::fs::remove_dir_all(directory);
-        // The budget writes `seconds`, so `error` is the run ending on the
-        // call, not on its budget.
         assert_eq!(driven.stop, "error", "{:?}", driven.error);
         let error = driven.error.unwrap_or_default();
         assert!(error.contains("the ask_user call carries no id"), "{error}");
@@ -27355,10 +23587,6 @@ mod tests {
         );
     }
 
-    /// A line that stays busy for many quiet checks holds one idle request,
-    /// not one per check: the peer reads exactly one `session.idle` while it
-    /// holds the line, and the run stops idle once the line answers it
-    /// (issue #1032).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_busy_line_holds_one_idle_request_across_many_checks() {
@@ -27394,9 +23622,6 @@ mod tests {
         );
     }
 
-    /// The `create_at` of the last `turn/end` on `main` and of the close the
-    /// runner's own `session.close` writes, a `stop/interrupt` with reason
-    /// `timeline closed`.
     fn last_turn_end_and_close(export: &str) -> (u64, u64) {
         let mut turn_end = None;
         let mut closed = None;
@@ -27452,20 +23677,12 @@ mod tests {
         tokio::net::UnixStream::connect(address).await.unwrap();
     }
 
-    /// A turn that ends while the driver waits on `session.idle` is read like
-    /// any other notice: the quiet period follows it, and the run closes at
-    /// least `QUIET` after the turn's end instead of at it (issue #643).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_turn_ending_during_the_idle_call_delays_the_close_by_the_quiet_period() {
-        // QUIET plus half of IDLE_WAIT: the turn ends inside the driver's
-        // `session.idle` call, whose deadline it beats.
         const HELD: Duration = Duration::from_millis(1500);
-        /// The judge's verdict, and plain text for a run request.
         fn answers(text: &str) -> Option<Value> {
             judged(text).or_else(|| Some(content("ok")))
         }
-        /// Holds a run request's whole answer back for [`HELD`]; the judge
-        /// answers at once.
         fn holds_the_turn(text: &str) -> Option<Duration> {
             (!text.contains("You check statements")).then_some(HELD)
         }
@@ -27508,9 +23725,6 @@ mod tests {
         }
     }
 
-    /// Both arms serve the product's default plugins: a Goal method set in
-    /// the scenario's `calls` answers on its Session, so the run reaches its
-    /// turn instead of failing the call (issue #612, acceptance 1).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
     async fn node_default_plugins_load_and_a_goal_method_answers() {
@@ -27531,8 +23745,6 @@ mod tests {
         }
     }
 
-    /// A scenario's `calls` run before its message: the goal it sets is in
-    /// the first request of both arms (issue #612, acceptance 2).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
     async fn node_a_calls_step_sets_a_goal_before_the_message() {
@@ -27557,22 +23769,13 @@ mod tests {
         }
     }
 
-    /// A turn that ends after the quiet period has passed hands its notices to
-    /// the driver: Goal's continuation, written at that turn's end, drives a
-    /// turn of its own in the same run, and the budget counts it (issue #643).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
     async fn node_a_continuation_after_a_held_turn_runs_in_the_same_run() {
-        // QUIET plus half of IDLE_WAIT: a held turn ends inside the driver's
-        // `session.idle` call, whose deadline it beats.
         const HELD: Duration = Duration::from_millis(1500);
-        /// The judge's verdict, and plain text for a run request.
         fn answers(text: &str) -> Option<Value> {
             judged(text).or_else(|| Some(content("ok")))
         }
-        /// Holds a run request's whole answer back for [`HELD`], except one
-        /// that carries Goal's continuation, which is answered at once; the
-        /// judge answers at once.
         fn holds_the_turn(text: &str) -> Option<Duration> {
             (!text.contains("You check statements")
                 && !text.contains("Continue working toward the active goal"))
@@ -27585,9 +23788,6 @@ mod tests {
             json!({
                 "message": "Continue the work.",
                 "calls": [{"method": "session.goal.set", "params": {"objective": "Keep the suite green."}}],
-                // The goal the calls step sets drives a turn of its own before
-                // the message's, so the continuation is the run's third turn
-                // and the budget stops there, not at the turn that wrote it.
                 "budget": {"turns": 3, "seconds": 60, "window": 24000},
                 "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
             }),
@@ -27636,21 +23836,12 @@ mod tests {
         }
     }
 
-    /// A scenario's source and event reach a run: the subscription writes the
-    /// source's guide as a live block, the event is published at the tool
-    /// call and delivered to `main` with its marker, the reply tool the
-    /// source names records the answer, and the request after the event
-    /// carries the order-130 entry — the candidate arm's request carrying the
-    /// candidate text in place of the shipped `ENTRY` (EventHub design A.6).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_event_reaches_the_run_and_the_reply_tool_records_the_answer() {
         const CANDIDATE: &str = "CANDIDATE EVENTHUB ENTRY TEXT";
         const GUIDE: &str = "The team cannot see this conversation; answer through chat_reply.";
         const REPLY: &str = "PARSE-SKIPS-EMPTY-LINES.";
         const QUESTION: &str = "What does parse() do with an empty line?";
-        /// The judge's verdict, a `chat_reply` call the first time a request
-        /// carries the event, and a `read` of the workspace file until its
-        /// text is in the request.
         fn answers(text: &str) -> Option<Value> {
             judged(text).or_else(|| {
                 if text.contains(QUESTION) && !text.contains(REPLY) {
@@ -27752,18 +23943,11 @@ mod tests {
         }
     }
 
-    /// A scenario's source may start unsubscribed: the model subscribes
-    /// through the `events` tool, and the event fires `afterSubscribedSeconds`
-    /// after that subscription first exists, arriving on the branch with its
-    /// marker (EventHub design A.4).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_model_subscribes_through_the_tool_and_the_event_fires_after_that() {
         const GUIDE: &str = "CI publishes a failure notice when a build breaks.";
         const BODY: &str = "The build failed on the release branch.";
         const DESCRIPTION: &str = "Subscribe only when the user asks you to follow events.";
-        /// The judge's verdict, the `events` subscribe call until its result
-        /// is in the request, a read of the workspace file until the event
-        /// arrives, and plain text after.
         fn answers(text: &str) -> Option<Value> {
             judged(text).or_else(|| {
                 if !text.contains("sub_") {
@@ -27835,14 +24019,9 @@ mod tests {
         );
     }
 
-    /// A subscription whose `match` excludes the event directs no delivery:
-    /// a started clock whose publish matches nobody is the run's outcome,
-    /// recorded, not a failed run (EventHub design A.3, A.4).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_event_no_subscription_takes_is_recorded_not_failed() {
         const GUIDE: &str = "CI publishes a failure notice when a build breaks.";
-        /// The judge's verdict, one `events` subscribe whose `match`
-        /// excludes the event, and plain text after.
         fn answers(text: &str) -> Option<Value> {
             judged(text).or_else(|| {
                 (!text.contains("sub_")).then(|| {
@@ -27902,14 +24081,9 @@ mod tests {
         );
     }
 
-    /// A model's `append` subscription delivers without starting a turn, so
-    /// the run ends idle rather than on its seconds budget (EventHub design
-    /// §3.1).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_append_delivery_from_a_model_subscription_starts_no_turn() {
         const GUIDE: &str = "CI publishes a failure notice when a build breaks.";
-        /// The judge's verdict, one `events` subscribe call with `append`,
-        /// and plain text after.
         fn answers(text: &str) -> Option<Value> {
             judged(text).or_else(|| {
                 (!text.contains("sub_")).then(|| {
@@ -27957,9 +24131,6 @@ mod tests {
             record.stop, "idle",
             "append starts no turn, so no budget stop"
         );
-        // The run is isolated: this fixture path serves the run in the
-        // child with the sandbox and the file-tool boundary, and every
-        // preflight check passed for the run to finish idle.
         let checks = recorded_checks(&options.out, "current");
         for check in &checks {
             assert!(check.passed, "{check:?}");
@@ -27980,9 +24151,6 @@ mod tests {
         );
     }
 
-    /// The scenario's own `append` subscription delivers without a turn, so
-    /// a timed event leaves the run idle rather than running to its budget
-    /// (EventHub design §3.1).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_append_delivery_from_the_scenario_starts_no_turn() {
         let fixture = Fixture::start(
@@ -28031,17 +24199,9 @@ mod tests {
         );
     }
 
-    /// A subscription's `match` can exclude an event, and it then directs no
-    /// delivery: the mode comes from the subscriptions the receipt lists, so
-    /// a `steer` subscription that excluded the event starts no turn. The
-    /// event fires on a later tool call the model makes only after both
-    /// subscribe results are in its request (EventHub design §3.1, A.2).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_delivery_takes_its_mode_from_the_subscriptions_that_directed_it() {
         const GUIDE: &str = "CI publishes a failure notice when a build breaks.";
-        /// The judge's verdict, a `steer` subscribe whose `match` excludes
-        /// the event, an `append` subscribe, a read once both ids are in the
-        /// request, and plain text after.
         fn answers(text: &str) -> Option<Value> {
             judged(text).or_else(|| match text.matches("sub_").count() {
                 0 => Some(tool_call(
@@ -28100,9 +24260,6 @@ mod tests {
             record.stop, "idle",
             "the append delivery starts no turn, so no budget stop"
         );
-        // The run is isolated: this fixture path serves the run in the
-        // child with the sandbox and the file-tool boundary, and every
-        // preflight check passed for the run to finish idle.
         let checks = recorded_checks(&options.out, "current");
         for check in &checks {
             assert!(check.passed, "{check:?}");
@@ -28124,14 +24281,8 @@ mod tests {
         );
     }
 
-    /// A model that never subscribes cannot make an `afterSubscribedSeconds`
-    /// event fire: the event is not pending, so the run ends idle with no
-    /// event published rather than on its seconds budget (EventHub design
-    /// A.4).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_run_whose_model_never_subscribed_ends_idle() {
-        /// The judge's verdict; the run's own answer is plain text, and the
-        /// model never calls the `events` tool.
         fn answers(text: &str) -> Option<Value> {
             judged(text)
         }
@@ -28178,14 +24329,8 @@ mod tests {
         );
     }
 
-    /// The same for a tool-triggered delivery: the trigger's tool call
-    /// publishes the event of a model `append` subscription, which starts no
-    /// turn (EventHub design §3.1, A.2).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_triggered_append_delivery_starts_no_turn() {
-        /// The judge's verdict, the `events` subscribe call until its result
-        /// is in the request, the trigger's `read` until its result is, and
-        /// plain text after.
         fn answers(text: &str) -> Option<Value> {
             judged(text).or_else(|| {
                 if !text.contains("sub_") {
@@ -28239,9 +24384,6 @@ mod tests {
             "an append delivery starts no turn: {:?}",
             record.events
         );
-        // The run is isolated: this fixture path serves the run in the
-        // child with the sandbox and the file-tool boundary, and every
-        // preflight check passed for the run to finish idle.
         let checks = recorded_checks(&options.out, "current");
         for check in &checks {
             assert!(check.passed, "{check:?}");
@@ -28261,13 +24403,6 @@ mod tests {
         );
     }
 
-    /// A candidate for a TypeScript plugin's text replaces that member of
-    /// the plugin's factory configuration: the candidate arm's request
-    /// carries it, and the current arm carries the shipped text (issue #612,
-    /// acceptance 3). The plugin's tool reaches the model too: a run's
-    /// Sessions mount the set the product probe declares, so both arms'
-    /// requests declare `fixture_prompt`, which the harness itself never
-    /// names.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
     async fn node_a_plugin_candidate_reaches_the_request() {
@@ -28338,10 +24473,6 @@ mod tests {
         }
     }
 
-    /// The serve child of a run when the runner is this test binary: the
-    /// parent starts this binary with `--exact` and this name, and the
-    /// params file in `DIM_EVAL_SERVE_PARAMS`. A normal run of the suite
-    /// executes the entry with no params and passes as a no-op.
     #[test]
     fn eval_server_child() {
         let Some(params) = std::env::var_os("DIM_EVAL_SERVE_PARAMS") else {
@@ -28352,16 +24483,11 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        // The same child entry as the product binary's `scenario-eval-serve`:
-        // the mock, the model configuration with its own preflight provider,
-        // and the run.
         runtime
             .block_on(serve_entry(Some(params.to_string_lossy().into_owned())))
             .unwrap();
     }
 
-    /// The preflight checks a run recorded, from its report under the output
-    /// root.
     fn recorded_checks(out: &Path, arm: &str) -> Vec<PreflightCheck> {
         let path = out
             .join("outputs")
@@ -28379,8 +24505,6 @@ mod tests {
             .unwrap_or_else(|| panic!("no {name} check in {checks:?}"))
     }
 
-    /// The scenario both arms of the isolation tests run: a single turn that
-    /// leaves a transcript the judge can find.
     fn isolated_scenario() -> Value {
         json!({
             "description": "Isolation",
@@ -28391,9 +24515,6 @@ mod tests {
         })
     }
 
-    /// An isolated run passes its preflight, and the same run without
-    /// isolation shows the check observing the operator's environment
-    /// (ablation).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_isolated_run_prints_the_disposable_home() {
         let fixture = Fixture::start(
@@ -28411,8 +24532,6 @@ mod tests {
             assert_eq!(record["stop"], "idle", "{record}");
             assert!(check(&recorded_checks(&options.out, "current"), "home").passed);
         }
-        // Ablation: without the isolation switches the check observes the
-        // operator's home, not the run's disposable one, and fails.
         let ablated = fixture.directory.join("ablated");
         let mut ablated_options = fixture.options(ablated.clone());
         ablated_options.isolate = false;
@@ -28420,13 +24539,8 @@ mod tests {
         assert!(!check(&recorded_checks(&ablated, "current"), "home").passed);
     }
 
-    /// The model configuration names a credential variable: an isolated
-    /// run's exec environment hides it, and an unisolated one shows it
-    /// (ablation).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_run_exec_environment_shows_no_credential_name() {
-        // The credential under test: only its name must be checked, never
-        // its value.
         unsafe { std::env::set_var("DIM_FIXTURE_CREDENTIAL", "fixture-secret") };
         let fixture = Fixture::start(
             "isolated-credential",
@@ -28452,7 +24566,6 @@ mod tests {
             assert_eq!(record["stop"], "idle", "{record}");
             assert!(check(&recorded_checks(&options.out, "current"), "credentials").passed);
         }
-        // Ablation: the exec environment carries the credential name.
         let ablated = fixture.directory.join("ablated");
         let mut ablated_options = fixture.options(ablated.clone());
         ablated_options.isolate = false;
@@ -28460,11 +24573,6 @@ mod tests {
         assert!(!check(&recorded_checks(&ablated, "current"), "credentials").passed);
     }
 
-    /// An isolated run refuses a command and a file-tool read that reach
-    /// outside the reads the boundary allows — the marker beside the
-    /// workspace and the one under the outputs root, where the judge views
-    /// and the sibling runs' records live — and an unisolated one reads
-    /// both markers (ablation).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_isolated_run_refuses_a_command_that_reads_outside() {
         let fixture = Fixture::start(
@@ -28479,8 +24587,6 @@ mod tests {
         assert!(report.contains("candidate is inconclusive"), "{report}");
         let records = fixture.records(&options.out);
         for record in &records {
-            // The checks first: an ablated run fails here, at the line of
-            // the check that caught the mechanism, not at the stop line.
             let checks = recorded_checks(&options.out, "current");
             assert!(check(&checks, "exec-outside").passed, "{checks:?}");
             assert!(check(&checks, "read-outside").passed, "{checks:?}");
@@ -28499,8 +24605,6 @@ mod tests {
         assert!(!check(&checks, "read-outputs").passed);
     }
 
-    /// An isolated run refuses an absolute path in the operator's home for
-    /// `exec` and for `read`, and an unisolated one reaches it (ablation).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_isolated_run_refuses_the_operator_home() {
         let fixture = Fixture::start(
@@ -28539,13 +24643,6 @@ mod tests {
         assert!(!check(&recorded_checks(&ablated, "current"), "read-operator-home").passed);
     }
 
-    /// The run's socket lies outside the run root and the workspace: the
-    /// model's commands reach only what the sandbox and the file-root
-    /// boundary grant, so a socket inside the workspace would be
-    /// reachable. (A socket under the run root but outside the workspace
-    /// stays unreachable too — the run root is granted to nothing — so
-    /// the layout is what the socket check rests on, and this test pins
-    /// it.)
     #[test]
     fn the_run_socket_lies_outside_the_run_root_and_workspace() {
         let out = PathBuf::from("/tmp/out");
@@ -28594,8 +24691,6 @@ mod tests {
         );
     }
 
-    /// An isolated run's commands cannot reach the run's socket, and an
-    /// unisolated one can (ablation).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_isolated_run_commands_cannot_reach_the_socket() {
         let fixture = Fixture::start(
@@ -28620,9 +24715,6 @@ mod tests {
         assert!(!check(&recorded_checks(&ablated, "current"), "socket").passed);
     }
 
-    /// A failed preflight aborts the run as a harness failure, not a model
-    /// result, and without the isolation switches the run proceeds
-    /// (ablation).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_failed_preflight_aborts_the_run() {
         let fixture = Fixture::start(
@@ -28647,8 +24739,6 @@ mod tests {
                 "{record}"
             );
         }
-        // Ablation: without the isolation switches the fault is not
-        // enforced and the run proceeds.
         let ablated = fixture.directory.join("ablated");
         let mut ablated_options = fixture.options(ablated.clone());
         ablated_options.isolate = false;
@@ -28660,11 +24750,6 @@ mod tests {
         }
     }
 
-    /// The served process registers no `plugin` tool (`ServerConfig::
-    /// plugin_tools` is false there), so the preflight Session's model
-    /// request carries the run's tool set without it: with the run's mount
-    /// list, and — left unset, the ablation that once offered the tool —
-    /// with every registered tool. Both pass the tools check.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_isolated_run_offers_no_plugin_tool() {
         let fixture = Fixture::start(
@@ -28687,8 +24772,6 @@ mod tests {
                 "{tools:?}"
             );
         }
-        // The mount list is not what removes the tool: left unset, the
-        // Session declares every registered tool and still no `plugin`.
         let unset = fixture.directory.join("unset");
         let mut unset_options = fixture.options(unset.clone());
         unset_options.isolate = false;
@@ -28703,12 +24786,6 @@ mod tests {
         );
     }
 
-    /// The product's own tool set is checked at run time: a second
-    /// preflight Session, created without a mount list, declares what the
-    /// served assembly offers, and the `tools-product` check keeps that
-    /// set minus `plugin` equal to the run list. The ablation (an entry
-    /// removed from `RUN_TOOLS`, run once and reverted) fails the check
-    /// and aborts the run as a harness failure.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_isolated_run_checks_the_product_tool_set_against_the_run_list() {
         let fixture = Fixture::start(
@@ -28729,12 +24806,6 @@ mod tests {
         }
     }
 
-    /// A tool `RUN_TOOLS` does not name, contributed by a part no plugin
-    /// defaults contribute, fails `tools-product`: the run list stays a
-    /// reviewed whitelist at run time, so a product tool can never reach a
-    /// live run unreviewed. The test hook contributes `fixture_extra`; the
-    /// unisolated run records the failed check and proceeds, the isolated
-    /// one aborts as a harness failure before the model's first turn.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_isolated_run_rejects_a_tool_outside_the_run_list() {
         let fixture = Fixture::start(
@@ -28773,10 +24844,6 @@ mod tests {
         assert!(!product.passed, "{product:?}");
     }
 
-    /// The differential probe's child: served as a run child is served but
-    /// without the plugin defaults, its probe Session declares the assembly's
-    /// native tool set — the run list, without `plugin`. Its one tool-free
-    /// turn is the evaluation's fixed cost.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_native_probe_child_declares_the_run_list() {
         let fixture = Fixture::start(
@@ -28815,10 +24882,6 @@ mod tests {
         );
     }
 
-    /// The native probe starts from clean directories: a file left in the
-    /// probe's root and home by an earlier evaluation is gone when the
-    /// probe runs, so a reused --out cannot answer for this evaluation's
-    /// native set.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_native_probe_clears_its_directories() {
         let fixture = Fixture::start(
@@ -28847,9 +24910,6 @@ mod tests {
         assert!(!stale_home.exists(), "the probe starts from a clean home");
     }
 
-    /// A child's params for the checks that read only the tool sets: the
-    /// native set, the defaults file, and the paths the other checks name;
-    /// no serve child runs.
     fn products_params(defaults: PathBuf, native: &[&str]) -> ChildParams {
         ChildParams {
             home: PathBuf::from("/nonexistent/home"),
@@ -28892,11 +24952,6 @@ mod tests {
         }
     }
 
-    /// A contribution no named plugin owns fails `tools-product`: with an
-    /// empty defaults file, the declared set is the native set plus one
-    /// stray tool and no plugin is named to own it, so the check fails
-    /// naming the tool; the same input passes once the defaults name a
-    /// plugin, and the detail attributes the tool to it.
     #[test]
     fn a_contribution_no_named_plugin_owns_fails_the_check() {
         let directory = std::env::temp_dir().join(format!(
@@ -28939,12 +24994,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// A defaults file exempts nothing by its presence: with an empty
-    /// defaults (`{"plugins":{}}`) the run's declared set equals the native
-    /// set, so a harness-contributed native tool the run list does not name
-    /// still fails `tools-product` — the case a source-based exemption let
-    /// through. The run is unisolated, so the failed check is recorded and
-    /// the run proceeds.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
     async fn node_a_run_with_empty_defaults_rejects_a_native_tool() {
@@ -28967,11 +25016,6 @@ mod tests {
         assert!(product.detail.contains("fixture_extra"), "{product:?}");
     }
 
-    /// A run's plugin defaults are attributed by the differential probe, not
-    /// by a tool's source: with the text-injector defaults, the plugin's
-    /// `fixture_prompt` is accepted as the defaults' contribution, and the
-    /// harness's native `fixture_extra` — the same Extension source — is
-    /// refused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
     async fn node_a_run_with_plugin_defaults_refuses_an_unattributed_tool() {
@@ -29003,15 +25047,9 @@ mod tests {
         );
     }
 
-    /// A failed run cancels its in-flight siblings before `evaluate`
-    /// returns: the cancelled run's serve child, and the process group it
-    /// leads, is gone. The child drives the model and writes under `--out`,
-    /// so it must not outlive the harness.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_failed_run_settles_its_in_flight_sibling() {
-        /// Holds the candidate arm's model calls until the failure cancels
-        /// it; the current arm's child never reaches a model call.
         fn hold_the_candidate(text: &str) -> Option<Duration> {
             text.contains("/candidate/").then_some(HELD_PAST_GUARD)
         }
@@ -29027,10 +25065,6 @@ mod tests {
         let directory = fixture.directory.join("out");
         let mut options = fixture.options(directory.clone());
         options.jobs = 2;
-        // The failing child waits for the event the assertions read, not
-        // for a fixed time: the marker is written as soon as the fixture
-        // provider records the candidate arm's model call, which it does
-        // just before it holds the answer.
         let marker = fixture.directory.join("held.marker");
         let _watcher = {
             let provider = fixture.provider.clone();
@@ -29058,14 +25092,10 @@ mod tests {
         let error = settled
             .expect_err("the failing run fails the evaluation")
             .to_string();
-        // The failing child saw the event this test waited for; a missed
-        // event fails here with the child's own message instead of passing
-        // because the sibling happened not to be working yet.
         assert!(
             error.contains("the held sibling's model call was seen"),
             "the sibling's model call was held: {error}"
         );
-        // Its child, and the group it leads, is gone.
         let params = directory.join("children/candidate/case/run-0.json");
         let pid = SPAWNED
             .lock()
@@ -29080,16 +25110,9 @@ mod tests {
         );
     }
 
-    /// A run that stopped on its wall clock and whose Session's close and
-    /// server shutdown never settle keeps its timeout, is not judged, and
-    /// frees the worker that ran it: its child returns the record and exits,
-    /// and the next scenario runs on the same slot (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_timed_out_run_whose_cleanup_stalls_frees_its_worker() {
-        /// Holds the stalled scenario's run answer and every judge answer
-        /// but the next scenario's: a run that entered the judge after an
-        /// unsettled close would wait on it instead of returning its record.
         fn hold_the_stalled_case(text: &str) -> Option<Duration> {
             (text.contains("Run the stalled probes.")
                 || (text.contains("You check statements")
@@ -29110,8 +25133,6 @@ mod tests {
             131_072,
         )
         .await;
-        // The second scenario is the same run with time to finish: it must
-        // run on the slot the stalled run frees.
         let next = fixture.scenarios.join("next");
         std::fs::create_dir_all(next.join("workspace")).unwrap();
         std::fs::write(next.join("workspace").join("notes.txt"), FILE_TEXT).unwrap();
@@ -29181,11 +25202,6 @@ mod tests {
         );
     }
 
-    /// A run that stopped on its wall clock and whose Session closes within
-    /// the grace still exports its Timeline and is judged: the timeout is the
-    /// run's outcome, not a reason to skip the judge. The run stays open on a
-    /// steer that is not due, reaches its wall clock with an idle Session,
-    /// and the close settles.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_timed_out_run_that_closes_is_judged() {
@@ -29235,12 +25251,6 @@ mod tests {
         assert_eq!(fixture.judge().len(), 2, "both runs reach the judge");
     }
 
-    /// A timed-out run whose Session closes still gets a bounded judge: a
-    /// judge whose provider never answers leaves the record a failed judge
-    /// call naming the grace and keeps the timeout, and the child prints its
-    /// record and exits, so the worker runs the next scenario. The run's whole
-    /// cleanup deadline is the test hook's one second; the held answer is a
-    /// minute, and the guard only turns a hang into a failed assertion.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_timed_out_run_whose_judge_never_answers_frees_its_worker() {
@@ -29264,8 +25274,6 @@ mod tests {
             131_072,
         )
         .await;
-        // The second scenario must run on the slot the first frees; its
-        // judge is answered at once.
         let next = fixture.scenarios.join("next");
         std::fs::create_dir_all(next.join("workspace")).unwrap();
         std::fs::write(next.join("workspace").join("notes.txt"), FILE_TEXT).unwrap();
@@ -29325,11 +25333,6 @@ mod tests {
         );
     }
 
-    /// A timed-out run whose Session closes but whose Timeline export never
-    /// finishes keeps its wall-clock stop, leaves no export and no judgment,
-    /// and frees the worker: the export runs under the same cleanup deadline
-    /// as the rest of the cleanup, and the next scenario runs on the slot
-    /// (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_timed_out_run_whose_export_stalls_frees_its_worker() {
@@ -29348,8 +25351,6 @@ mod tests {
             131_072,
         )
         .await;
-        // The second scenario is the same run with time to finish: it must
-        // run on the slot the stalled run frees, and be judged.
         let next = fixture.scenarios.join("next");
         std::fs::create_dir_all(next.join("workspace")).unwrap();
         std::fs::write(next.join("workspace").join("notes.txt"), FILE_TEXT).unwrap();
@@ -29368,8 +25369,6 @@ mod tests {
         let mut options = fixture.options(out.clone());
         options.jobs = 1;
         options.stall_export = Some("case".into());
-        // Long enough for the close to settle on a loaded host; the export is
-        // the step that never finishes.
         options.cleanup_budget_ms = Some(1_000);
         let report = tokio::time::timeout(SUBPROCESS_EVAL_GUARD, fixture.evaluate(&options))
             .await
@@ -29422,11 +25421,6 @@ mod tests {
         );
     }
 
-    /// A child that blocks after its run stopped on its wall clock never
-    /// reaches its own cleanup: the parent's hard bound kills its process
-    /// group, records the run as a wall-clock stop with no export and no
-    /// judgment, and frees the worker for the next arm, and no process of the
-    /// child's outlives the evaluation (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_child_stuck_after_its_wall_clock_stops_at_the_parent_bound() {
@@ -29451,9 +25445,6 @@ mod tests {
         options.stall = Some(Stall {
             run: None,
             point: StallPoint::AfterWallClock,
-            // The bound under test is the parent's two seconds after the
-            // child reaches its stall; the guard only turns a hang into a
-            // failed assertion.
             bound_ms: 2_000,
         });
         let report = tokio::time::timeout(SUBPROCESS_EVAL_GUARD, fixture.evaluate(&options))
@@ -29513,11 +25504,6 @@ mod tests {
         }
     }
 
-    /// A run that did not stop on its wall clock keeps the outcome it reached
-    /// when its served App Server's shutdown never settles: the join is
-    /// bounded by the settle grace, the teardown failure is attached as an
-    /// error, and the child prints its outcome and exits, so the next scenario
-    /// runs on the same slot (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_run_whose_server_never_settles_keeps_its_outcome() {
@@ -29533,15 +25519,10 @@ mod tests {
         let out = fixture.directory.join("out");
         let mut options = fixture.options(out.clone());
         options.jobs = 1;
-        // The shutdown under test never settles, and the settle grace is the
-        // test hook's 200ms, so the bound is reached without a real wait. The
-        // run itself does not stop on its wall clock.
         options.stall_cleanup = true;
         options.stall = Some(Stall {
             run: Some(("current".into(), "case".into())),
             point: StallPoint::AfterShutdown,
-            // The parent's own bound stays past the child's settle grace, so
-            // the child's ending is the teardown, not the supervisor's.
             bound_ms: 5_000,
         });
         let report = tokio::time::timeout(SUBPROCESS_EVAL_GUARD, fixture.evaluate(&options))
@@ -29600,8 +25581,6 @@ mod tests {
         );
     }
 
-    /// The fixture's basic scenario at a window the judge's view fits: one
-    /// message, a plain answer, and the workspace file's read.
     fn judged_scenario() -> Value {
         json!({
             "description": "A quick probe",
@@ -29612,8 +25591,6 @@ mod tests {
         })
     }
 
-    /// A second scenario beside the fixture's own: it must run on the slot a
-    /// stalled or failed first scenario frees, and its judge answers at once.
     fn next_scenario(fixture: &Fixture, window: u64) {
         let next = fixture.scenarios.join("next");
         std::fs::create_dir_all(next.join("workspace")).unwrap();
@@ -29631,10 +25608,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A child that exits before it prints its outcome, with a member of its
-    /// group still holding its standard output, is one run's supervisor
-    /// failure: the evaluation keeps its next scheduled run and judges it
-    /// (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_child_that_exits_before_its_outcome_leaves_the_next_run_intact() {
@@ -29650,7 +25623,6 @@ mod tests {
         let out = fixture.directory.join("out");
         let mut options = fixture.options(out.clone());
         options.jobs = 1;
-        // The read grace the member outlives is the test hook's 200ms.
         options.stall_cleanup = true;
         let marker = fixture.directory.join("leave.marker");
         options.leave_member = Some((true, marker.clone()));
@@ -29700,9 +25672,6 @@ mod tests {
         }
     }
 
-    /// A child that exits before its outcome line with nothing holding its
-    /// output is a malformed run: the evaluation fails it as it failed
-    /// before (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_child_that_exits_without_its_outcome_fails_the_evaluation() {
@@ -29729,9 +25698,6 @@ mod tests {
         );
     }
 
-    /// A child whose completed output line is not JSON is still a malformed
-    /// run: the parse error is surfaced, not recorded as a timeout
-    /// (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_garbled_outcome_line_fails_the_evaluation() {
@@ -29758,10 +25724,6 @@ mod tests {
         );
     }
 
-    /// A child that never prints its outcome is a supervisor failure, not a
-    /// wall-clock stop the supervisor invents: the record names the parent's
-    /// bound, and the run that follows on the same worker is judged
-    /// (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_child_stuck_before_its_outcome_is_a_supervisor_failure() {
@@ -29834,9 +25796,6 @@ mod tests {
         }
     }
 
-    /// A child that printed its complete outcome and then cannot exit keeps
-    /// its outcome: the run's stop, its export and its judgment stand, and
-    /// the teardown failure is attached as an error (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_child_that_printed_its_outcome_and_blocks_keeps_it() {
@@ -29894,9 +25853,6 @@ mod tests {
         }
     }
 
-    /// A run whose judge outlives the judge phase's budget keeps the stop it
-    /// reached and its export, records a failed judge call, and frees the
-    /// worker: the next scenario runs on the same slot (model-prompts §8.1).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_run_whose_judge_outlives_its_phase_budget_keeps_its_stop() {
@@ -29922,8 +25878,6 @@ mod tests {
         next_scenario(&fixture, 131_072);
         let out = fixture.directory.join("out");
         let mut options = fixture.options(out.clone());
-        // Both case runs hold a slot while their judges time out; the next
-        // scenarios run once those slots are free.
         options.jobs = 2;
         options.judge_budget_ms = Some(1_000);
         let report = tokio::time::timeout(SUBPROCESS_EVAL_GUARD, fixture.evaluate(&options))
@@ -29969,12 +25923,6 @@ mod tests {
         );
     }
 
-    /// A child that fails after it started a member of its group does not
-    /// leave it behind: the group the child leads is killed on the non-zero
-    /// exit, so the member is gone when `evaluate` returns. The failing
-    /// child records its descendant's pid beside the marker before it
-    /// exits; the descendant is a `sleep` that joins the child's group (it
-    /// starts no session of its own).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_failed_child_kills_the_group_it_leaves() {
@@ -29987,8 +25935,6 @@ mod tests {
         .await;
         let directory = fixture.directory.join("out");
         let mut options = fixture.options(directory);
-        // The marker is already there: the failing child needs no held
-        // sibling, only its own non-zero exit path.
         let marker = fixture.directory.join("fail.marker");
         std::fs::write(&marker, "go").unwrap();
         options.fail_child = Some(("current".into(), marker.clone()));
@@ -30011,11 +25957,6 @@ mod tests {
         );
     }
 
-    /// A failed child's descendant that inherits the child's standard
-    /// output must not keep `evaluate` from the run's error: the group is
-    /// killed as soon as the non-zero status is known, before the parent
-    /// reads the child's output, so the read reaches EOF. The bound makes
-    /// an ordering regression a failed assertion instead of a hang.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_failed_child_holding_stdout_returns_its_error() {
@@ -30028,8 +25969,6 @@ mod tests {
         .await;
         let directory = fixture.directory.join("out");
         let mut options = fixture.options(directory);
-        // The marker is already there: the failing child needs no held
-        // sibling, and its descendant inherits its standard output.
         let marker = fixture.directory.join("fail.marker");
         std::fs::write(&marker, "go").unwrap();
         options.fail_child = Some(("current".into(), marker.clone()));
@@ -30055,11 +25994,6 @@ mod tests {
         );
     }
 
-    /// A child whose group keeps the write end of its standard output open
-    /// after the child exits must not hold the evaluation: the parent's read
-    /// of the outcome is bounded and the group is killed when the bound runs
-    /// out, so the run still returns its record. The second arm runs on the
-    /// slot the first frees.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_child_that_leaves_a_stdout_holder_stops_at_the_read_bound() {
@@ -30076,10 +26010,6 @@ mod tests {
         options.stall_cleanup = true;
         let marker = fixture.directory.join("leave.marker");
         options.leave_member = Some((true, marker.clone()));
-        // Two runs, each starting its own child and served Session: the
-        // guard only turns a hang into a failed assertion, and the member
-        // holds its stdout for 90 seconds. The bound under test is the test
-        // hook's 200 ms read grace.
         let report = tokio::time::timeout(SUBPROCESS_EVAL_GUARD, fixture.evaluate(&options))
             .await
             .expect("the evaluation returns though a child left its stdout open")
@@ -30100,9 +26030,6 @@ mod tests {
         }
     }
 
-    /// A child that exits successfully and leaves a member that does not
-    /// hold its standard output still leaves no member behind: the group is
-    /// killed once the output is read.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_successful_child_leaves_no_group_member() {
@@ -30133,7 +26060,6 @@ mod tests {
         }
     }
 
-    /// The pids a `leave_member` child recorded, in the order it left them.
     #[cfg(unix)]
     fn left_members(marker: &Path) -> Vec<u32> {
         std::fs::read_to_string(marker.with_extension("member"))
@@ -30143,9 +26069,6 @@ mod tests {
             .collect()
     }
 
-    /// Whether a serve child and the process group it leads have no member
-    /// left, probed for up to five seconds: the harness kills the group, and
-    /// the kill and the reaping of its leader settle a moment later.
     #[cfg(unix)]
     async fn child_tree_gone(pid: u32) -> bool {
         for _ in 0..250 {
@@ -30164,13 +26087,6 @@ mod tests {
         false
     }
 
-    /// A model-created collaboration member cannot mount the `plugin`
-    /// management tool: the served process does not register it, so the
-    /// member's own model request declares the profile tools that exist
-    /// (`read`) and not `plugin` (issue #1325). The scripted model asks the
-    /// `agent` tool for a member whose inline profile names `plugin`; the
-    /// member's request is the only one that declares `read` without the
-    /// run's whole set (`exec`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_isolated_run_member_declares_no_plugin_tool() {
         fn delegates_to_a_member(text: &str) -> Option<Value> {
@@ -30180,12 +26096,9 @@ mod tests {
                         .then(|| content("SUMMARY OF EARLIER TURNS"))
                 })
                 .or_else(|| {
-                    // The member's own request (its profile's prompt), and
-                    // the preflight and probe Sessions: answer in text.
                     (!text.contains("Run the probes.")).then(|| content("the member answered"))
                 })
                 .or_else(|| {
-                    // The leader's first turn: delegate once, then answer.
                     (!text.contains("\\\"role\\\":\\\"tool\\\"")).then(|| {
                         tool_call(
                             "agent",
@@ -30223,14 +26136,6 @@ mod tests {
         );
     }
 
-    /// The two note policies the user-line move turns on reach the model, on
-    /// the committed scenario: its `session.branch_create` call opens a user
-    /// line, main opens a tool line, and the move goes from main to the tool
-    /// line and then to the user line, after which the tool line and the user
-    /// line each receive an input. The current arm's requests carry no
-    /// guidance block, and the candidate arm carries each note with its
-    /// `{other}` placeholder replaced by the line id (Timeline branches §12.4,
-    /// model-prompts §9.8).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_user_line_switch_carries_both_notes_into_the_requests() {
         const DESCRIPTION: &str = "CANDIDATE BRANCH TOOL DESCRIPTION";
@@ -30259,8 +26164,6 @@ mod tests {
             .iter()
             .map(|(path, text)| (path.as_str(), text.as_str()))
             .collect();
-        // The follow-ups the scenario sends: the tool line's input, then the
-        // user line's input and the former default's input.
         let moves = scenario["moves"].as_array().cloned().unwrap_or_default();
         let tool_input = moves[0]["message"].as_str().unwrap().to_owned();
         let user_input = moves[1]["message"].as_str().unwrap().to_owned();
@@ -30367,9 +26270,6 @@ mod tests {
                     .replace("{parent}", "main")
                     .replace("{other}", &user)
             );
-            // The request that consumed each follow-up is the first that
-            // carries it: it must carry the note the move wrote on that line,
-            // so the line's answer was made under the policy text.
             let consuming = |input: &str| -> &String {
                 requests
                     .iter()
@@ -30404,14 +26304,6 @@ mod tests {
         }
     }
 
-    /// A run whose lines repeat the fixed parts does not carry them again in
-    /// its judge view (issue #2257): the user-line scenario opens three
-    /// branches whose requests share the same system and tools and whose
-    /// `prompt/changed` and `context/configured` initializations carry the
-    /// same content, so exactly one carrier of each fixed part is given in
-    /// full, every later repetition is absent from its object and named in
-    /// its `unchangedFields` list, and the view still rebuilds the export
-    /// without dropping anything. Both arms render by the same rule.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_judge_view_carries_each_fixed_part_once() {
         let case =
@@ -30524,8 +26416,6 @@ mod tests {
                     "{arm}: one context/configured carries its system in full"
                 );
             }
-            // A branch's first request keeps its own messages: the move's
-            // follow-ups reach the judge, nothing about the turn is folded.
             for line in lines.iter().filter(|line| {
                 line["event"]["type"] == "context" && line["event"]["name"] == "prepare"
             }) {
@@ -30535,17 +26425,12 @@ mod tests {
                     "{arm}: every prepare keeps its messages: {line}"
                 );
             }
-            assert_view_rebuilds(&directory);
+            assert_view_rebuilds(&directory, arm);
             let export = std::fs::read_to_string(directory.join("run-0.timeline.jsonl")).unwrap();
             assert_fixed_parts_rebuild(&export, &view);
         }
     }
 
-    /// The run model of the user-line scenario: main opens the tool line on
-    /// its first request, every line answers with text, and the judge gives
-    /// each probe its verdict. A request that carries the tool result or a
-    /// line's birth identity is not main's first: the tool's result says
-    /// `Line created:`, and a line's first input says `You are line `.
     fn user_line_notes(text: &str) -> Option<Value> {
         if text.contains("You check statements") {
             return Some(content(
@@ -30574,7 +26459,6 @@ mod run_tools_tests {
     use dim_agent_runtime::{Feature, SessionConfig};
     use std::path::{Path, PathBuf};
 
-    /// The probe Session's tool registry, once its parts have assembled.
     #[derive(Clone, Default)]
     struct RegistryProbe(Arc<Mutex<Option<Arc<ToolRegistry>>>>);
 
@@ -30606,8 +26490,6 @@ mod run_tools_tests {
         }
     }
 
-    /// The tool names one Session of `server` declares; the server is shut
-    /// down afterwards. No turn runs, so `model` is resolved but never called.
     async fn declared_tools(
         server: RunningServer,
         probe: RegistryProbe,
@@ -30636,7 +26518,8 @@ mod run_tools_tests {
             .clone()
             .expect("the probe part assembled with the profile's Session");
         let declared: BTreeSet<String> = registry
-            .definitions()
+            .declarations()
+            .tools
             .into_iter()
             .map(|tool| tool.name)
             .collect();
@@ -30646,8 +26529,6 @@ mod run_tools_tests {
         declared
     }
 
-    /// A model configuration over an unreachable base URL: the profile is
-    /// served, never called.
     fn fixture_models(directory: &Path) -> PathBuf {
         let path = directory.join("models.json");
         std::fs::write(

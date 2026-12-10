@@ -1,5 +1,3 @@
-//! `write` (TS `write.ts`) and staged replacement shared with `edit`.
-
 use super::super::file_reads::{
     Bom, EncodingSource, FileReads, TextEncoding, TextFileBinding, WriteBinding,
 };
@@ -220,8 +218,6 @@ fn write_locked(
         })
         .filter(|diff| diff.len() <= WRITE_DIFF_MAX_BYTES);
     Cancelled::check(cancel)?;
-    // Path-based writes create missing parents here, as they always did; the
-    // bounded target created them during its walk, relative to the handles.
     if let Target::Path(target_path) = &target
         && let Some(parent) = target_path.parent()
         && let Err(error) = std::fs::create_dir_all(parent)
@@ -242,15 +238,19 @@ fn write_locked(
         #[cfg(test)]
         hooks,
     )?;
-    if let Err(result) = written {
-        return done(result);
-    }
+    let warning = match written {
+        Ok(warning) => warning,
+        Err(result) => return done(result),
+    };
     let raw_revision = revision(&bytes);
     let result = wrote(
         if diff.is_some() {
-            format!("Wrote {display}")
+            format!("Wrote {display}{}", warning.unwrap_or_default())
         } else {
-            format!("Wrote {display}\nBefore/after comparison omitted: size limit exceeded.")
+            format!(
+                "Wrote {display}\nBefore/after comparison omitted: size limit exceeded.{}",
+                warning.unwrap_or_default()
+            )
         },
         json!({ "path": display, "bytesWritten": bytes.len(), "revision": hex(&raw_revision), "diff": diff }),
         display,
@@ -263,7 +263,6 @@ fn write_locked(
     Ok((result, Some(binding)))
 }
 
-/// Fails closed: anything but the recorded bytes is a conflict.
 fn validated_bytes(
     target: &Target,
     expected: &[u8; 32],
@@ -292,12 +291,8 @@ fn validated_bytes(
     }
 }
 
-/// A named staged sibling. Its drop removes the name only while it still
-/// resolves to this file, so it never deletes an entry another writer created.
 struct Temporary<'a> {
     target: &'a Target,
-    /// The new file's held parent; `None` on the replacement path, which
-    /// stages and removes the sibling by the target's path.
     #[cfg(target_os = "linux")]
     below: Option<&'a NewFile<'a>>,
     name: std::ffi::OsString,
@@ -321,8 +316,6 @@ impl Temporary<'_> {
         self.target.remove_staged(&self.name);
     }
 
-    /// Removes the staging name now, before the directory sync, while the open
-    /// file stays available to check which path the publication reached.
     #[cfg(unix)]
     fn remove_name(&self) {
         if !self.staged_owned() {
@@ -346,15 +339,6 @@ impl Drop for Temporary<'_> {
     }
 }
 
-/// Stages complete bytes before touching the destination. Verification is not
-/// portable CAS: uncoordinated path/parent renames or metadata changes can still
-/// race the final syscall. Windows installs the owned handle, not a temp name.
-///
-/// With a boundary the target is a parent-directory handle, and the staged
-/// sibling, the verification and the install all run relative to it.
-///
-/// Cancellation is checked before the publish. After the publish the function
-/// must not return `Cancelled`: the destination may already have changed.
 pub(super) fn write_target(
     target: &Target,
     bytes: &[u8],
@@ -363,16 +347,21 @@ pub(super) fn write_target(
     expected: &[u8; 32],
     cancel: &CancellationToken,
     #[cfg(test)] hooks: super::MutationHooks,
-) -> Result<Result<(), ToolResult>, Cancelled> {
+) -> Result<Result<Option<String>, ToolResult>, Cancelled> {
     #[cfg(unix)]
     if original.is_none() {
-        return write_new_file(
-            target,
-            bytes,
-            display,
-            cancel,
-            #[cfg(test)]
-            hooks,
+        return Ok(
+            match write_new_file(
+                target,
+                bytes,
+                display,
+                cancel,
+                #[cfg(test)]
+                hooks,
+            )? {
+                Ok(()) => Ok(None),
+                Err(result) => Err(result),
+            },
         );
     }
     let path = target.path();
@@ -445,16 +434,24 @@ pub(super) fn write_target(
         hook(path);
     }
     Cancelled::check(cancel)?;
+    #[cfg(windows)]
+    let mut warning = None;
     if let Some(original) = original {
         if let Err(conflict) = validated_bytes(target, expected, display) {
             return Ok(Err(conflict));
         }
+        let current = match metadata_revision(original) {
+            Ok(current) => current,
+            Err(error) => return Ok(Err(write_failure(&error, display, false))),
+        };
         let same = target
             .open_regular()
             .ok()
             .and_then(Result::ok)
             .is_some_and(|current| same_identity(original, &current).unwrap_or(false))
-            && metadata_revision(original).ok().as_ref() == metadata_before.as_ref()
+            && metadata_before
+                .as_ref()
+                .is_some_and(|before| current == *before)
             && target.final_regular()
             && original
                 .metadata()
@@ -472,11 +469,32 @@ pub(super) fn write_target(
             )));
         }
         #[cfg(windows)]
-        if metadata_revision(&temporary.file).ok().as_ref() != metadata_before.as_ref() {
-            return Ok(Err(failed(
-                "Cannot preserve the file's owner, group or access control during replacement.",
-                json!({"code": "write_error"}),
-            )));
+        match crate::file_storage::windows::replacement_security(original, &temporary.file) {
+            Ok(crate::file_storage::windows::ReplacementSecurity::Preserved) => {}
+            Ok(crate::file_storage::windows::ReplacementSecurity::OwnerGroupChanged {
+                target_owner,
+                target_group,
+                staged_owner,
+                staged_group,
+            }) => {
+                let mut text = format!(
+                    "\n{display} kept its access control list, but its owner or group could not be preserved."
+                );
+                if target_owner != staged_owner {
+                    text.push_str(&format!("\nOwner: {target_owner} became {staged_owner}."));
+                }
+                if target_group != staged_group {
+                    text.push_str(&format!("\nGroup: {target_group} became {staged_group}."));
+                }
+                warning = Some(text);
+            }
+            Ok(crate::file_storage::windows::ReplacementSecurity::AccessControlChanged) => {
+                return Ok(Err(failed(
+                    "Cannot preserve the file's access control during replacement.",
+                    json!({"code": "write_error"}),
+                )));
+            }
+            Err(error) => return Ok(Err(write_failure(&error, display, false))),
         }
     }
     Cancelled::check(cancel)?;
@@ -503,17 +521,14 @@ pub(super) fn write_target(
     }
     drop(temporary);
     #[cfg(unix)]
-    return sync_parent(target, path, display);
+    return Ok(match sync_parent(target, path, display)? {
+        Ok(()) => Ok(None),
+        Err(result) => Err(result),
+    });
     #[cfg(not(unix))]
-    Ok(Ok(()))
+    Ok(Ok(warning))
 }
 
-/// Publishes a new file. Linux stages it as an unnamed `O_TMPFILE` inode and
-/// links it into place, so preparation has no directory entry; the fallback,
-/// and every other Unix platform, stages a named 0600 sibling and gives it the
-/// creation mode immediately before publication. Every step uses the one
-/// [`NewFile`] parent handle, so a parent swap cannot split the file from the
-/// directory that gave it its metadata.
 #[cfg(unix)]
 fn write_new_file(
     target: &Target,
@@ -566,19 +581,12 @@ fn write_new_file(
     )
 }
 
-/// The outcome of publishing a new file from an anonymous inode.
 #[cfg(target_os = "linux")]
 enum AnonymousPublication {
-    /// The inode is linked under the target's name.
     Published,
-    /// The filesystem or the process cannot link an anonymous inode through
-    /// `/proc/self/fd`; the named fallback publishes instead.
     Unsupported,
 }
 
-/// Whether a failed anonymous publication means the anonymous inode cannot be
-/// published at all, so the named fallback can take over. An existing target
-/// or an access failure is not unsupported and stays a failure.
 #[cfg(target_os = "linux")]
 fn anonymous_publication_unsupported(error: &std::io::Error) -> bool {
     matches!(
@@ -587,11 +595,6 @@ fn anonymous_publication_unsupported(error: &std::io::Error) -> bool {
     )
 }
 
-/// Publishes a new file from an anonymous inode: write, sync, then link the
-/// inode under the target's name. The link never replaces an entry, and the
-/// inode disappears with its descriptor if the call fails or is cancelled.
-/// An unsupported link returns [`AnonymousPublication::Unsupported`] so the
-/// named fallback can publish the same bytes.
 #[cfg(target_os = "linux")]
 fn publish_anonymous_new(
     new_file: &NewFile<'_>,
@@ -644,10 +647,6 @@ fn publish_anonymous_new(
     Ok(Ok(AnonymousPublication::Published))
 }
 
-/// Publishes a new file from a named 0600 sibling, the form every platform
-/// shares when no anonymous inode is available. A failed publication restores
-/// the sibling's private mode, so a parent that refuses the cleanup unlink
-/// cannot leave unpublished content with the wider creation mode.
 #[cfg(unix)]
 fn publish_named_new(
     new_file: &NewFile<'_>,
@@ -734,9 +733,6 @@ fn publish_named_new(
     Ok(Ok(()))
 }
 
-/// The failure for a publication that succeeded below the held parent while
-/// the requested path no longer names the written file, as after a parent
-/// rename: the call must not report or bind that path as written.
 #[cfg(unix)]
 fn path_not_written(display: &str) -> ToolResult {
     failed(
@@ -747,8 +743,6 @@ fn path_not_written(display: &str) -> ToolResult {
     )
 }
 
-/// Maps a failed directory sync: the entry is already published, so the
-/// result warns that the file may have been partially written.
 #[cfg(unix)]
 fn sync_failure(error: TargetError, path: &Path, display: &str) -> ToolResult {
     match error {
@@ -757,8 +751,6 @@ fn sync_failure(error: TargetError, path: &Path, display: &str) -> ToolResult {
     }
 }
 
-/// Flushes the published directory entry. A failure here warns that the file
-/// may have been partially written, as the replacement path does.
 #[cfg(unix)]
 fn sync_parent(
     target: &Target,
@@ -791,9 +783,6 @@ fn metadata_revision(file: &std::fs::File) -> std::io::Result<Vec<u8>> {
     crate::file_storage::windows::workspace_security_revision(file)
 }
 
-// The BSD flags Apple's copyfile does not copy (`COPYFILE_OMIT_FLAGS` in
-// copyfile_private.h): `UF_TRACKED`, `UF_DATAVAULT`, `SF_RESTRICTED` and
-// `SF_NOUNLINK`. They need entitlements or block unlinking.
 #[cfg(target_os = "macos")]
 const COPYFILE_OMIT_FLAGS: u32 = 0x0000_0040 | 0x0000_0080 | 0x0008_0000 | 0x0010_0000;
 
@@ -813,8 +802,6 @@ fn preserve_metadata(source: &std::fs::File, target: &std::fs::File) -> std::io:
         {
             return Err(std::io::Error::last_os_error());
         }
-        // Flags go last: `uchg` and `uappnd` block later metadata changes. A
-        // refused `fchflags` stays ignored, as it was in the metadata copy.
         let flags = source.metadata()?.st_flags() & !COPYFILE_OMIT_FLAGS;
         if flags != 0 {
             let _ = unsafe { libc::fchflags(target.as_raw_fd(), flags) };
@@ -959,9 +946,7 @@ fn write_failure(error: &std::io::Error, display: &str, may_have_modified: bool)
     result
 }
 
-/// Windows sharing violation, which Node reports as `EBUSY`.
 const ERROR_SHARING_VIOLATION: i32 = 32;
-/// Windows lock violation, which Node reports as `EBUSY`.
 const ERROR_LOCK_VIOLATION: i32 = 33;
 
 fn is_locked(error: &std::io::Error) -> bool {

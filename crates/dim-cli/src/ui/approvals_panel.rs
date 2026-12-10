@@ -1,5 +1,3 @@
-//! Session permission presets and links to user-wide settings.
-
 use dim_agent_types::{PermissionPolicy, PermissionPreset};
 
 use crate::model::session::Area;
@@ -12,8 +10,6 @@ use crate::ui::theme::Palette;
 
 pub struct ApprovalsPanel {
     list: ListPanel,
-    /// The preset the shown line is on; `None` when this client does not know
-    /// it, so no row claims to be the current mode.
     preset: Option<PermissionPreset>,
 }
 
@@ -134,7 +130,6 @@ fn preset_name(preset: PermissionPreset) -> &'static str {
     crate::permission::name(preset)
 }
 
-/// The preset's label, for this panel and the status line.
 pub(crate) fn preset_label(preset: PermissionPreset) -> &'static str {
     t(match preset {
         PermissionPreset::ReadOnly => "Read only",
@@ -162,8 +157,6 @@ mod tests {
     use crate::ui::theme::palette::terminal_palette;
     use crate::ui::theme::{Appearance, ColorMode};
 
-    /// The panel's title and its section headings follow the interface
-    /// language, not only the English defaults.
     #[test]
     fn the_panel_draws_its_title_and_rows_in_the_interface_language() {
         let previous = crate::ui::i18n::active();

@@ -1,17 +1,10 @@
-//! ToolBinding: a branch's adopted tool set and each request's tools, see
-//! `docs/architecture/rust-agent/plugins/ToolExecution.md#toolbinding` and
-//! `tool-contributions.md` §7.
-//!
-//! The branch adopts the registry's current tool set as the tool part of its
-//! configuration, pins the source sets its prefix may still declare, and
-//! fixes each request's handlers when Loop binds it, so a call always runs
-//! the implementation of the version its request declared.
 use crate::{
     context_preparation::ToolSetAdoption,
     host::{ModelSettings, ToolExecutionContext},
     prompt::{Prompt, ToolAdoptOutcome},
     tool_registry::{
-        ToolCallPublication, ToolClaim, ToolContribution, ToolRegistry, ToolSourceSet, project,
+        AdoptionId, ClaimCalls, ReleaseClaims, ToolCallPublication, ToolRegistry, ToolSourcesView,
+        project,
     },
 };
 use dim_agent_runtime::{
@@ -31,62 +24,136 @@ use std::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 struct Snapshot {
-    tools: HashMap<String, Arc<ToolContribution>>,
-    /// The request's declarations: top-level calls may name only these.
+    adoption: AdoptionId,
+    definitions: HashMap<String, ToolDefinition>,
     visible: HashSet<String>,
-    /// The names a Code Mode child may call; empty outside `codemode`.
     delegated: HashSet<String>,
-    /// Keeps the versions this request declared alive until it is released.
-    _sets: Vec<Arc<ToolSourceSet>>,
-    /// What the request's handlers claimed before their batch was published,
-    /// by call id, released with this snapshot.
-    claims: HashMap<String, Box<dyn ToolClaim>>,
+    legacy: HashMap<String, crate::mcp_names::LegacyAlias>,
+    claimed_calls: Vec<String>,
 }
 
 #[derive(Default)]
 struct State {
-    /// Sets this branch adopted at a local sequence (0: before this
-    /// generation) that a later request prefix may still declare.
-    pins: Vec<(u64, Vec<Arc<ToolSourceSet>>)>,
-    /// The tool part this branch adopted last.
+    pins: Vec<(u64, AdoptionId)>,
     adopted: Option<ToolSetAdoption>,
-    /// Whether the adopted configuration carries a tool part. Without one,
-    /// each request declares the registry's current host and contributed
-    /// tools (`bind_current`), so only another source's tools need adoption.
     declares_tools: bool,
     snapshots: HashMap<String, Snapshot>,
 }
 
+#[derive(Debug)]
+pub enum AdmitError {
+    Unbound(String),
+    Unoffered(String),
+}
+
+struct PinGuard<'a> {
+    registry: &'a ToolRegistry,
+    id: Option<AdoptionId>,
+}
+
+impl PinGuard<'_> {
+    fn keep(mut self) -> AdoptionId {
+        self.id.take().expect("pin is held")
+    }
+}
+
+impl Drop for PinGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.registry.release(id);
+        }
+    }
+}
+
 pub struct ToolBinding {
     registry: Arc<ToolRegistry>,
+    ctx: Ctx,
+    branch_id: String,
+    origins: Arc<crate::mcp_names::LegacyOrigins>,
     state: Mutex<State>,
     changed: tokio::sync::Notify,
 }
 
-/// The registry's tool part and the sets it was built from.
-fn current(registry: &ToolRegistry) -> (ToolSetAdoption, Vec<Arc<ToolSourceSet>>) {
-    let (tools, sets) = registry.snapshot();
-    let adoption = ToolSetAdoption {
-        tools,
-        tool_sources: sets
+const MIN_SUGGESTION_SEGMENT: usize = 3;
+const MAX_SUGGESTIONS: usize = 3;
+
+fn unknown_tool(name: &str, candidates: &HashSet<String>) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for boundary in ["__", "_"] {
+        let Some(index) = name.rfind(boundary) else {
+            continue;
+        };
+        let segment = &name[index + boundary.len()..];
+        if segment.len() >= MIN_SUGGESTION_SEGMENT && !segments.contains(&segment) {
+            segments.push(segment);
+        }
+    }
+    segments.sort_by_key(|segment| std::cmp::Reverse(segment.len()));
+    let mut matches: Vec<&str> = Vec::new();
+    for segment in segments {
+        let mut hits: Vec<&str> = candidates
             .iter()
-            .map(|set| ToolSourceVersion {
-                key: set.key.clone(),
-                version: set.version.clone(),
+            .map(String::as_str)
+            .filter(|candidate| {
+                *candidate != name
+                    && !matches.contains(candidate)
+                    && (*candidate == segment || candidate.ends_with(&format!("_{segment}")))
             })
-            .collect(),
-    };
-    (adoption, sets)
+            .collect();
+        hits.sort_unstable();
+        matches.extend(hits);
+    }
+    if let Some((prefix, _)) = name.rsplit_once('_') {
+        let mut hits: Vec<&str> = candidates
+            .iter()
+            .map(String::as_str)
+            .filter(|candidate| {
+                *candidate != name
+                    && !matches.contains(candidate)
+                    && candidate
+                        .rsplit_once('_')
+                        .is_some_and(|(head, _)| !head.is_empty() && head == prefix)
+            })
+            .collect();
+        hits.sort_unstable();
+        matches.extend(hits);
+    }
+    match matches.len() {
+        0 => format!("Unknown tool: {name}"),
+        1 => format!("Unknown tool: {name}. Did you mean {}?", matches[0]),
+        _ => format!(
+            "Unknown tool: {name}. Closest available: {}",
+            matches[..matches.len().min(MAX_SUGGESTIONS)].join(", ")
+        ),
+    }
 }
 
 impl ToolBinding {
-    /// The mode in force for a step with no open turn.
-    pub fn effective_mode(&self) -> ToolMode {
-        self.registry.effective_tool_mode_now()
+    fn current(&self) -> dim_agent_runtime::Result<(ToolSetAdoption, PinGuard<'_>)> {
+        let declared = self.registry.declarations();
+        let adoption = self
+            .registry
+            .adopt(&self.ctx, declared.tools.clone(), declared.sources.clone())
+            .map_err(|error| match error {
+                crate::tool_registry::ToolError::Closed { message } => AgentError::Closed(message),
+                other => AgentError::InvalidInput(other.to_string()),
+            })?;
+        Ok((
+            ToolSetAdoption {
+                tools: declared.tools,
+                tool_sources: declared.sources,
+            },
+            PinGuard {
+                registry: &self.registry,
+                id: Some(adoption.adoption),
+            },
+        ))
     }
 
-    /// Fixes the handlers of `request_id` to the tools its prefix (through
-    /// `through`) adopted, then releases the pins no later prefix declares.
+    pub fn effective_mode(&self) -> ToolMode {
+        self.registry.effective_mode()
+    }
+
     pub fn bind(
         &self,
         request_id: &str,
@@ -95,51 +162,63 @@ impl ToolBinding {
         tool_sources: &[ToolSourceVersion],
         mode: ToolMode,
     ) -> Result<Vec<ToolDefinition>, String> {
-        let sets = tool_sources
-            .iter()
-            .map(|source| {
-                self.registry
-                    .source(&source.key, &source.version)
-                    .ok_or_else(|| {
-                        format!(
-                            "tool source {}@{} is unavailable",
-                            source.key, source.version
-                        )
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         let mode = match mode.entry_tool() {
             Some(entry) if tools.iter().any(|tool| tool.name == entry) => mode,
             _ => ToolMode::Normal,
         };
         let (visible, delegated) = project(mode, tools);
-        self.bind_snapshot(request_id, &visible, &delegated, sets)?;
-        let mut state = self.state.lock().unwrap();
-        if let Some(newest) = state
-            .pins
-            .iter()
-            .map(|(sequence, _)| *sequence)
-            .filter(|sequence| *sequence <= through)
-            .max()
-        {
-            state.pins.retain(|(sequence, _)| *sequence >= newest);
+        self.bind_snapshot(request_id, &visible, &delegated, tool_sources)?;
+        let evicted = {
+            let mut state = self.state.lock().unwrap();
+            let mut evicted = Vec::new();
+            if let Some(newest) = state
+                .pins
+                .iter()
+                .map(|(sequence, _)| *sequence)
+                .filter(|sequence| *sequence <= through)
+                .max()
+            {
+                let mut kept = Vec::with_capacity(state.pins.len());
+                for (sequence, id) in std::mem::take(&mut state.pins) {
+                    if sequence >= newest {
+                        kept.push((sequence, id));
+                    } else {
+                        evicted.push(id);
+                    }
+                }
+                state.pins = kept;
+            }
+            evicted
+        };
+        for id in evicted {
+            self.registry.release(id);
         }
         Ok(visible)
     }
 
-    /// Binds a request whose configuration declares no tool part: declares
-    /// the registry's current tools, or checks `declared` against them.
-    /// Returns the declaration.
     pub fn bind_current(
         &self,
         request_id: &str,
         mode: ToolMode,
         declared: Option<&[ToolDefinition]>,
     ) -> Result<Vec<ToolDefinition>, String> {
-        let (definitions, sets) = self.registry.snapshot();
-        let tools = declared.unwrap_or(&definitions);
-        let (visible, delegated) = project(self.registry.effective_of_mode(mode), tools);
-        self.bind_snapshot(request_id, &visible, &delegated, sets)?;
+        let current = self.registry.declarations();
+        let pin = PinGuard {
+            registry: &self.registry,
+            id: Some(
+                self.registry
+                    .adopt(&self.ctx, current.tools.clone(), current.sources.clone())
+                    .map_err(|error| error.to_string())?
+                    .adoption,
+            ),
+        };
+        let effective = match mode.entry_tool() {
+            Some(entry) if current.tools.iter().any(|tool| tool.name == entry) => mode,
+            _ => ToolMode::Normal,
+        };
+        let tools = declared.unwrap_or(&current.tools);
+        let (visible, delegated) = project(effective, tools);
+        self.bind_from_pin(request_id, &visible, &delegated, &current.tools, pin)?;
         Ok(visible)
     }
 
@@ -149,11 +228,20 @@ impl ToolBinding {
         mode: ToolMode,
         prepare: impl FnOnce(&[ToolDefinition]) -> dim_agent_runtime::Result<ModelSettings>,
     ) -> dim_agent_runtime::Result<ModelSettings> {
-        let (definitions, sets) = self.registry.snapshot();
-        let (available, delegated) = project(mode, &definitions);
+        let current = self.registry.declarations();
+        let pin = PinGuard {
+            registry: &self.registry,
+            id: Some(
+                self.registry
+                    .adopt(&self.ctx, current.tools.clone(), current.sources.clone())
+                    .map_err(|error| AgentError::InvalidInput(error.to_string()))?
+                    .adoption,
+            ),
+        };
+        let (available, delegated) = project(mode, &current.tools);
         let settings = prepare(&available)?;
         let visible = settings.tools.as_deref().unwrap_or_default();
-        self.bind_snapshot(request_id, visible, &delegated, sets)
+        self.bind_from_pin(request_id, visible, &delegated, &current.tools, pin)
             .map_err(AgentError::InvalidInput)?;
         Ok(settings)
     }
@@ -163,53 +251,156 @@ impl ToolBinding {
         request_id: &str,
         visible: &[ToolDefinition],
         delegated: &[ToolDefinition],
-        sets: Vec<Arc<ToolSourceSet>>,
+        sources: &[ToolSourceVersion],
     ) -> Result<(), String> {
-        let mut bound = HashMap::new();
+        let mut bound = Vec::new();
+        let mut seen = HashSet::new();
         for tool in visible.iter().chain(delegated.iter()) {
-            let handler = self
-                .registry
-                .fixed(&tool.name)
-                .filter(|candidate| candidate.definition == *tool)
-                .or_else(|| {
-                    sets.iter()
-                        .flat_map(|set| set.tools.iter())
-                        .find(|candidate| candidate.definition == *tool)
-                        .cloned()
-                })
-                .ok_or_else(|| format!("tool {} has no handler", tool.name))?;
-            bound.insert(tool.name.clone(), handler);
+            if seen.insert(tool.name.as_str()) {
+                bound.push(tool.clone());
+            }
+        }
+        let adoption = self
+            .registry
+            .adopt(&self.ctx, bound, sources.to_vec())
+            .map_err(|error| error.to_string())?
+            .adoption;
+        let pin = PinGuard {
+            registry: &self.registry,
+            id: Some(adoption),
+        };
+        self.register_snapshot(request_id, visible, delegated, pin)
+    }
+
+    fn bind_from_pin(
+        &self,
+        request_id: &str,
+        visible: &[ToolDefinition],
+        delegated: &[ToolDefinition],
+        adopted_tools: &[ToolDefinition],
+        pin: PinGuard<'_>,
+    ) -> Result<(), String> {
+        for tool in visible.iter().chain(delegated.iter()) {
+            if !adopted_tools.iter().any(|candidate| candidate == tool) {
+                return Err(format!("tool {} has no handler", tool.name));
+            }
+        }
+        self.register_snapshot(request_id, visible, delegated, pin)
+    }
+
+    fn register_snapshot(
+        &self,
+        request_id: &str,
+        visible: &[ToolDefinition],
+        delegated: &[ToolDefinition],
+        pin: PinGuard<'_>,
+    ) -> Result<(), String> {
+        let adoption_id = pin.id.as_deref().expect("pin is held");
+        let source_tools = ToolRegistry::adoption_source_tools(&self.registry, adoption_id);
+        let mut definitions = HashMap::new();
+        let mut legacy = HashMap::new();
+        for tool in visible.iter().chain(delegated.iter()) {
+            if definitions.contains_key(&tool.name) {
+                continue;
+            }
+            let alias = match crate::mcp_names::identity(tool) {
+                Some((server, original)) => {
+                    let owners: Vec<(Option<&str>, &str)> = source_tools
+                        .iter()
+                        .filter_map(|(key, candidate)| {
+                            (crate::mcp_names::identity(candidate) == Some((server, original)))
+                                .then_some((Some(key.as_str()), candidate.name.as_str()))
+                        })
+                        .collect();
+                    let origin = self.origins.get(server, original);
+                    crate::mcp_names::legacy_alias(tool, owners, origin.as_ref())
+                }
+                None => crate::mcp_names::LegacyAlias::None,
+            };
+            legacy.insert(tool.name.clone(), alias);
+            definitions.insert(tool.name.clone(), tool.clone());
         }
         let mut state = self.state.lock().unwrap();
-        register(&mut state, request_id, bound, sets, visible, delegated)
+        if state.snapshots.contains_key(request_id) {
+            return Err(format!("request {request_id} is already bound"));
+        }
+        state.snapshots.insert(
+            request_id.to_owned(),
+            Snapshot {
+                adoption: pin.keep(),
+                definitions,
+                visible: visible.iter().map(|tool| tool.name.clone()).collect(),
+                delegated: delegated.iter().map(|tool| tool.name.clone()).collect(),
+                legacy,
+                claimed_calls: Vec::new(),
+            },
+        );
+        Ok(())
     }
 
-    /// The tool a call of `request_id` runs: its definition (for admission)
-    /// and its handler, from the request's snapshot only.
-    pub fn handler(&self, request_id: &str, name: &str) -> Result<Arc<ToolContribution>, String> {
+    pub fn adoption(&self, request_id: &str) -> Result<AdoptionId, String> {
         let state = self.state.lock().unwrap();
-        let snapshot = state
+        state
             .snapshots
             .get(request_id)
-            .ok_or_else(|| format!("request {request_id} has no active tool binding"))?;
-        snapshot
-            .tools
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("Unknown tool: {name}"))
+            .map(|snapshot| snapshot.adoption.clone())
+            .ok_or_else(|| format!("request {request_id} has no active tool binding"))
     }
 
-    /// Every visible declaration the request pinned, sorted by name, from the
-    /// request's snapshot only.
     pub fn definitions(&self, request_id: &str) -> Result<Vec<ToolDefinition>, String> {
         self.definitions_where(request_id, |snapshot, name| snapshot.visible.contains(name))
     }
 
-    /// Every delegated declaration the request pinned, sorted by name.
     pub fn delegated_definitions(&self, request_id: &str) -> Result<Vec<ToolDefinition>, String> {
         self.definitions_where(request_id, |snapshot, name| {
             snapshot.delegated.contains(name)
         })
+    }
+
+    pub(crate) fn bound_definitions(
+        &self,
+        request_id: &str,
+    ) -> Result<Vec<ToolDefinition>, String> {
+        self.definitions_where(request_id, |_, _| true)
+    }
+
+    pub(crate) fn legacy_alias(
+        &self,
+        request_id: &str,
+        name: &str,
+    ) -> crate::mcp_names::LegacyAlias {
+        let state = self.state.lock().unwrap();
+        state
+            .snapshots
+            .get(request_id)
+            .and_then(|snapshot| snapshot.legacy.get(name))
+            .cloned()
+            .unwrap_or(crate::mcp_names::LegacyAlias::None)
+    }
+
+    pub(crate) fn current_alias(&self, name: &str) -> crate::mcp_names::LegacyAlias {
+        let Some((definition, owners)) = ToolRegistry::owners_of(&self.registry, name) else {
+            return crate::mcp_names::LegacyAlias::None;
+        };
+        let Some((server, original)) = crate::mcp_names::identity(&definition) else {
+            return crate::mcp_names::LegacyAlias::None;
+        };
+        let origin = self.origins.get(server, original);
+        let owners: Vec<(Option<&str>, &str)> = owners
+            .iter()
+            .map(|(key, name)| (Some(key.as_str()), name.as_str()))
+            .collect();
+        crate::mcp_names::legacy_alias(&definition, owners, origin.as_ref())
+    }
+
+    pub(crate) fn origin_selects(&self, server: &str, original: &str, name: &str) -> bool {
+        let Some(origin) = self.origins.get(server, original) else {
+            return false;
+        };
+        origin.owns(
+            ToolRegistry::source_of(&self.registry, name).as_deref(),
+            name,
+        )
     }
 
     fn definitions_where(
@@ -223,23 +414,20 @@ impl ToolBinding {
             .get(request_id)
             .ok_or_else(|| format!("request {request_id} has no active tool binding"))?;
         let mut definitions = snapshot
-            .tools
+            .definitions
             .values()
-            .filter(|tool| include(snapshot, &tool.definition.name))
-            .map(|tool| tool.definition.clone())
+            .filter(|tool| include(snapshot, &tool.name))
+            .cloned()
             .collect::<Vec<_>>();
         definitions.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(definitions)
     }
 
-    /// Whether a call may name `name`: a top-level call only inside the
-    /// request's visible set, a Code Mode child only inside its delegated set.
-    pub fn admit(&self, request_id: &str, name: &str, child: bool) -> Result<(), String> {
+    pub fn admit(&self, request_id: &str, name: &str, child: bool) -> Result<(), AdmitError> {
         let state = self.state.lock().unwrap();
-        let snapshot = state
-            .snapshots
-            .get(request_id)
-            .ok_or_else(|| format!("request {request_id} has no active tool binding"))?;
+        let snapshot = state.snapshots.get(request_id).ok_or_else(|| {
+            AdmitError::Unbound(format!("request {request_id} has no active tool binding"))
+        })?;
         let allowed = if child {
             &snapshot.delegated
         } else {
@@ -248,11 +436,22 @@ impl ToolBinding {
         if allowed.contains(name) {
             Ok(())
         } else {
-            Err(format!("Unknown tool: {name}"))
+            Err(AdmitError::Unoffered(unknown_tool(name, allowed)))
         }
     }
 
-    /// Moves a request's snapshot to its budget recovery request.
+    pub fn constrain(&self, request_id: &str, tools: Option<&[ToolDefinition]>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(snapshot) = state.snapshots.get_mut(request_id) {
+            let offered: HashSet<&str> = tools
+                .map(|tools| tools.iter().map(|tool| tool.name.as_str()).collect())
+                .unwrap_or_default();
+            snapshot
+                .visible
+                .retain(|name| offered.contains(name.as_str()));
+        }
+    }
+
     pub fn transfer(&self, from: &str, to: &str) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         let snapshot = state
@@ -264,25 +463,45 @@ impl ToolBinding {
     }
 
     pub fn release(&self, request_id: &str) {
-        self.state.lock().unwrap().snapshots.remove(request_id);
+        let removed = self.state.lock().unwrap().snapshots.remove(request_id);
+        if let Some(snapshot) = removed {
+            self.release_snapshot(request_id.to_owned(), snapshot);
+        }
     }
 
-    /// Keeps only the snapshot of `request_id`.
     pub fn retain_only(&self, request_id: Option<&str>) {
-        self.state
-            .lock()
-            .unwrap()
-            .snapshots
-            .retain(|id, _| Some(id.as_str()) == request_id);
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            let mut removed = Vec::new();
+            let keys: Vec<String> = state
+                .snapshots
+                .keys()
+                .filter(|id| Some(id.as_str()) != request_id)
+                .cloned()
+                .collect();
+            for key in keys {
+                if let Some(snapshot) = state.snapshots.remove(&key) {
+                    removed.push((key, snapshot));
+                }
+            }
+            removed
+        };
+        for (id, snapshot) in removed {
+            self.release_snapshot(id, snapshot);
+        }
     }
 
-    /// Has each call's handler take what a client needs before the batch is
-    /// published, and holds the claims with the request's snapshot: every
-    /// release of that snapshot drops them.
-    ///
-    /// A call whose handler takes nothing, or whose handler is not in the
-    /// request's snapshot, takes nothing here. This does not admit execution:
-    /// ToolExecutor still checks the pinned handler and approval for a live call.
+    fn release_snapshot(&self, request_id: String, snapshot: Snapshot) {
+        if !snapshot.claimed_calls.is_empty() {
+            self.registry.release_claims(ReleaseClaims {
+                branch_id: self.branch_id.clone(),
+                request_id,
+                call_ids: snapshot.claimed_calls,
+            });
+        }
+        self.registry.release(snapshot.adoption);
+    }
+
     pub fn claim(
         &self,
         request_id: &str,
@@ -290,49 +509,171 @@ impl ToolBinding {
         context: &ToolExecutionContext,
     ) -> ToolCallPublication {
         let publication = ToolCallPublication::default();
-        let mut state = self.state.lock().unwrap();
-        let Some(snapshot) = state.snapshots.get_mut(request_id) else {
+        let target = {
+            let state = self.state.lock().unwrap();
+            state.snapshots.get(request_id).map(|snapshot| {
+                let visible: Vec<ToolCall> = calls
+                    .iter()
+                    .filter(|call| snapshot.visible.contains(&call.name))
+                    .cloned()
+                    .collect();
+                (snapshot.adoption.clone(), visible)
+            })
+        };
+        let Some((adoption, visible_calls)) = target else {
             return publication;
         };
-        let claims: Vec<_> = calls
-            .iter()
-            .filter_map(|call| {
-                if !snapshot.visible.contains(&call.name) {
-                    return None;
-                }
-                let tool = snapshot.tools.get(&call.name)?;
-                Some((
-                    call.id.clone(),
-                    tool.handler.claim_in_batch(call, context, &publication)?,
-                ))
-            })
-            .collect();
-        snapshot.claims.extend(claims);
+        if visible_calls.is_empty() {
+            return publication;
+        }
+        if let Ok(claimed) = ToolRegistry::claim_in_batch(
+            &self.registry,
+            &self.ctx,
+            ClaimCalls {
+                adoption,
+                calls: visible_calls,
+                context: context.clone(),
+            },
+            &publication,
+        ) && !claimed.claimed.is_empty()
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(snapshot) = state.snapshots.get_mut(request_id) {
+                snapshot.claimed_calls.extend(claimed.claimed);
+            } else {
+                drop(state);
+                self.registry.release_claims(ReleaseClaims {
+                    branch_id: context.branch_id.clone(),
+                    request_id: context.request_id.clone(),
+                    call_ids: claimed.claimed,
+                });
+            }
+        }
         publication
     }
 
-    /// The claim a handler made for `call`, if the request holds one. It is
-    /// removed: the claim keeps the registration until it settles.
-    pub fn take_claim(&self, request_id: &str, call_id: &str) -> Option<Box<dyn ToolClaim>> {
-        self.state
-            .lock()
-            .unwrap()
-            .snapshots
-            .get_mut(request_id)?
-            .claims
-            .remove(call_id)
+    async fn restore_origins(&self, timeline: &Timeline) -> dim_agent_runtime::Result<()> {
+        let through = timeline.sequence();
+        let mut after = None;
+        let mut origins = Vec::new();
+        let mut recorded: HashSet<(String, String)> = HashSet::new();
+        loop {
+            let reply = timeline
+                .query(TimelineQuery {
+                    scope: TimelineQueryScope::Chain,
+                    from: None,
+                    through: Some(through),
+                    include_publishing: false,
+                    query: QuerySpec {
+                        filter: Some(QueryFilter::In {
+                            value: QueryOperand::Field {
+                                path: "kind".into(),
+                            },
+                            values: vec!["context/configured".into()],
+                        }),
+                        select: QuerySelect::Fields {
+                            fields: [
+                                "data.settings.tools[].name",
+                                "data.settings.tools[].metadata.mcpServerId",
+                                "data.settings.tools[].metadata.mcpOriginalToolName",
+                                "data.settings.toolSources[].key",
+                            ]
+                            .map(String::from)
+                            .to_vec(),
+                        },
+                        group_by: vec![],
+                        pick: None,
+                        order_by: vec![],
+                    },
+                    page: Some(QueryPage {
+                        limit: std::num::NonZeroU64::new(128)
+                            .expect("a page keeps at least one event"),
+                        after,
+                    }),
+                })
+                .await?;
+            let QueryOutput::Rows { rows } = reply.result else {
+                unreachable!("field selection returns rows")
+            };
+            for row in rows {
+                let [names, servers, originals, sources]: [_; 4] =
+                    row.values.try_into().expect("configured identity fields");
+                let elements = |value: QueryValue| match value {
+                    QueryValue::Missing => Vec::new(),
+                    QueryValue::Elements { values } => values,
+                    _ => unreachable!("optional configured array"),
+                };
+                let names = elements(names);
+                let servers = elements(servers);
+                let originals = elements(originals);
+                let sources: Vec<String> = elements(sources)
+                    .into_iter()
+                    .map(|value| match value {
+                        QueryValue::Value {
+                            value: serde_json::Value::String(key),
+                        } => key,
+                        _ => unreachable!("a source key is a string"),
+                    })
+                    .collect();
+                let text = |value: &QueryValue| match value {
+                    QueryValue::Value {
+                        value: serde_json::Value::String(value),
+                    } => Some(value.clone()),
+                    QueryValue::Missing => None,
+                    _ => unreachable!("optional tool identity string"),
+                };
+                let mut owners: HashMap<(String, String), HashSet<&str>> = HashMap::new();
+                for (index, name) in names.iter().enumerate() {
+                    let QueryValue::Value {
+                        value: serde_json::Value::String(name),
+                    } = name
+                    else {
+                        unreachable!("tool name")
+                    };
+                    let server = servers.get(index).and_then(&text);
+                    let original = originals.get(index).and_then(&text);
+                    let Some((server, original)) = server.zip(original) else {
+                        continue;
+                    };
+                    owners
+                        .entry((server, original))
+                        .or_default()
+                        .insert(name.as_str());
+                }
+                for (identity, names) in owners {
+                    if !recorded.insert(identity.clone()) {
+                        continue;
+                    }
+                    let origin = if names.len() == 1 {
+                        backfilled_origin(
+                            &identity.0,
+                            &identity.1,
+                            names.into_iter().next().expect("one name"),
+                            &sources,
+                        )
+                    } else {
+                        crate::mcp_names::LegacyOrigin::Undetermined
+                    };
+                    origins.push((identity, origin));
+                }
+            }
+            after = reply.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        self.origins.restore(origins);
+        Ok(())
     }
 
-    /// Matches the adopted configuration's tool part with the registry once a
-    /// model configuration exists. Without one the branch prepares requests
-    /// through PrepareModelHost and binds them with `bind_current`.
     async fn reconcile(
         &self,
         prompt: &Prompt,
         timeline: &Timeline,
         cancel: &CancellationToken,
     ) -> dim_agent_runtime::Result<()> {
-        let (adoption, sets) = current(&self.registry);
+        self.restore_origins(timeline).await?;
+        let (adoption, pin) = self.current()?;
         let reply = timeline
             .query(TimelineQuery {
                 scope: TimelineQueryScope::Chain,
@@ -383,24 +724,24 @@ impl ToolBinding {
             let mut state = self.state.lock().unwrap();
             if state.adopted.is_none() {
                 if state.declares_tools {
-                    state.pins.push((0, sets));
+                    state.pins.push((0, pin.keep()));
                 }
                 state.adopted = Some(adoption);
             }
             Ok(())
         } else {
-            self.adopt(prompt, cancel).await
+            drop(pin);
+            self.adopt(prompt, timeline, cancel).await
         }
     }
 
-    /// Adopts the registry's current tool part when it differs from the last
-    /// adopted one, and pins its sets at the adoption's sequence.
     async fn adopt(
         &self,
         prompt: &Prompt,
+        timeline: &Timeline,
         cancel: &CancellationToken,
     ) -> dim_agent_runtime::Result<()> {
-        let (adoption, sets) = current(&self.registry);
+        let (adoption, pin) = self.current()?;
         {
             let mut state = self.state.lock().unwrap();
             if state.adopted.as_ref() == Some(&adoption) {
@@ -413,15 +754,22 @@ impl ToolBinding {
         }
         match crate::prompt::adopt_tools(prompt, adoption.clone(), cancel.clone()).await? {
             ToolAdoptOutcome::Adopted { sequence } => {
-                let mut state = self.state.lock().unwrap();
-                state.pins.push((sequence, sets));
-                state.adopted = Some(adoption);
-                state.declares_tools = true;
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.pins.push((sequence, pin.keep()));
+                    state.declares_tools = true;
+                    state.adopted = None;
+                }
+                self.restore_origins(timeline).await?;
+                self.state.lock().unwrap().adopted = Some(adoption);
             }
             ToolAdoptOutcome::Unchanged => {
-                let mut state = self.state.lock().unwrap();
-                state.pins.push((0, sets));
-                state.adopted = Some(adoption);
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.pins.push((0, pin.keep()));
+                }
+                self.restore_origins(timeline).await?;
+                self.state.lock().unwrap().adopted = Some(adoption);
             }
             ToolAdoptOutcome::Superseded => {}
         }
@@ -436,33 +784,44 @@ fn only_contributed(adoption: &ToolSetAdoption) -> bool {
         .all(|source| crate::tool_registry::is_contributed(&source.key))
 }
 
-fn register(
-    state: &mut State,
-    request_id: &str,
-    tools: HashMap<String, Arc<ToolContribution>>,
-    sets: Vec<Arc<ToolSourceSet>>,
-    visible: &[ToolDefinition],
-    delegated: &[ToolDefinition],
-) -> Result<(), String> {
-    if state.snapshots.contains_key(request_id) {
-        return Err(format!("request {request_id} is already bound"));
+fn backfilled_origin(
+    server: &str,
+    original: &str,
+    name: &str,
+    source_keys: &[String],
+) -> crate::mcp_names::LegacyOrigin {
+    let keys: Vec<&str> = source_keys
+        .iter()
+        .map(String::as_str)
+        .filter(|key| crate::tool_registry::source_key_matches(key, server))
+        .collect();
+    if name == crate::mcp_names::legacy(server, original) {
+        return match keys.as_slice() {
+            [key] => crate::mcp_names::LegacyOrigin::Bound {
+                source_key: Some((*key).to_owned()),
+                tool_name: crate::tool_registry::minted_for_source(key, server, original)
+                    .expect("a matched source key names one configured or temporary source"),
+            },
+            _ => crate::mcp_names::LegacyOrigin::Undetermined,
+        };
     }
-    state.snapshots.insert(
-        request_id.to_owned(),
-        Snapshot {
-            tools,
-            visible: visible.iter().map(|tool| tool.name.clone()).collect(),
-            delegated: delegated.iter().map(|tool| tool.name.clone()).collect(),
-            _sets: sets,
-            claims: HashMap::new(),
+    match keys.as_slice() {
+        [key] => crate::mcp_names::LegacyOrigin::Bound {
+            source_key: Some((*key).to_owned()),
+            tool_name: name.to_owned(),
         },
-    );
-    Ok(())
+        [] => crate::mcp_names::LegacyOrigin::Bound {
+            source_key: None,
+            tool_name: name.to_owned(),
+        },
+        _ => crate::mcp_names::LegacyOrigin::Undetermined,
+    }
 }
 
 pub struct ToolBindingPlugin {
     binding: Key<ToolBinding>,
     registry: Key<ToolRegistry>,
+    view: Key<ToolSourcesView>,
     prompt: Key<Prompt>,
     timeline: Key<Timeline>,
     phase: Key<BranchLifecycle>,
@@ -474,6 +833,7 @@ impl ToolBindingPlugin {
         Ok(Self {
             binding: names.key()?,
             registry: names.key()?,
+            view: names.key()?,
             prompt: names.key()?,
             timeline: names.key()?,
             phase: names.key()?,
@@ -489,6 +849,7 @@ impl DynPlugin for ToolBindingPlugin {
     fn injects(&self) -> Vec<TypeKey> {
         vec![
             self.registry.erase(),
+            self.view.erase(),
             self.prompt.erase(),
             self.timeline.erase(),
             self.phase.erase(),
@@ -499,6 +860,7 @@ impl DynPlugin for ToolBindingPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
+            let view = ctx.require_at(&self.view)?;
             let prompt = ctx.require_at(&self.prompt)?;
             let timeline = ctx.require_at(&self.timeline)?;
             let phase = ctx.require_at(&self.phase)?;
@@ -506,23 +868,37 @@ impl DynPlugin for ToolBindingPlugin {
             let opening = ctx.require_at(&self.opening)?;
             let binding = Arc::new(ToolBinding {
                 registry: registry.clone(),
+                ctx: ctx.clone(),
+                branch_id: phase.identity().branch_id,
+                origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
                 state: Mutex::default(),
                 changed: tokio::sync::Notify::new(),
             });
             let lifecycle = ctx.cancellation_token();
             let tasks = TaskTracker::new();
             let opening_tasks = tasks.clone();
-            let mut sources = registry.sources_state();
-            let (forward, forward_cancel) = (binding.clone(), lifecycle.clone());
+            let (forward, forward_view, forward_ctx, forward_cancel) = (
+                binding.clone(),
+                view.clone(),
+                ctx.clone(),
+                lifecycle.clone(),
+            );
             tasks.spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = forward_cancel.cancelled() => return,
-                        changed = sources.changed() => match changed {
-                            Ok(()) => forward.changed.notify_one(),
-                            Err(_) => return,
-                        },
-                    }
+                let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let notify = forward.clone();
+                let observing = forward_view.observe(&forward_ctx, move |_| {
+                    let notify = notify.clone();
+                    let emit = !first.swap(false, std::sync::atomic::Ordering::Relaxed);
+                    Box::pin(async move {
+                        if emit {
+                            notify.changed.notify_one();
+                        }
+                        Ok(())
+                    })
+                });
+                tokio::select! {
+                    _ = forward_cancel.cancelled() => {}
+                    _ = observing => {}
                 }
             });
             let (owner, opening_prompt, opening_timeline, opening_cancel) = (
@@ -531,11 +907,11 @@ impl DynPlugin for ToolBindingPlugin {
                 timeline.clone(),
                 lifecycle.clone(),
             );
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "ToolBinding",
-                &["branch/start", "branch/resume"],
-                move |_| {
+                "ToolBinding".to_owned(),
+                vec!["branch/start".to_owned(), "branch/resume".to_owned()],
+                Arc::new(move |_| {
                     let (owner, prompt, timeline, cancel) = (
                         owner.clone(),
                         opening_prompt.clone(),
@@ -565,11 +941,12 @@ impl DynPlugin for ToolBindingPlugin {
                             let _ = reply.send(result);
                         });
                     }
-                    Box::pin(async move { registered })
-                },
+                    Box::pin(async move { registered.map_err(Into::into) })
+                }),
             )?;
             binding.reconcile(&prompt, &timeline, &lifecycle).await?;
-            let (watcher, cancel) = (binding.clone(), lifecycle.clone());
+            let (watcher, watcher_timeline, cancel) =
+                (binding.clone(), timeline.clone(), lifecycle.clone());
             tasks.spawn(async move {
                 tokio::select! {
                     _ = cancel.cancelled() => return,
@@ -581,7 +958,7 @@ impl DynPlugin for ToolBindingPlugin {
                         _ = phase.closing() => return,
                         _ = watcher.changed.notified() => {},
                     }
-                    if let Err(error) = watcher.adopt(&prompt, &cancel).await {
+                    if let Err(error) = watcher.adopt(&prompt, &watcher_timeline, &cancel).await {
                         if matches!(error, AgentError::Closed(_)) {
                             return;
                         }
@@ -597,5 +974,254 @@ impl DynPlugin for ToolBindingPlugin {
             ctx.provide_at(self.binding.clone(), binding)?;
             Ok(Effect::Done)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dim_agent_runtime::Result as TimelineResult;
+    use dim_agent_runtime::{
+        MemoryTimelineStore, PublishCallback, QueryResult, SessionConfig, StoredBranch,
+        StoredEvent, TimelineKey, TimelineReadScope, TimelineStore, TimelineTrace,
+    };
+    use dim_agent_types::{
+        ContextConfiguredData, ModelConfiguration, RecoverySnapshot, ToolMetadata,
+        ToolSourceVersion,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn configured(
+        revision: u64,
+        tools: Option<Vec<ToolDefinition>>,
+        tool_sources: Vec<ToolSourceVersion>,
+    ) -> EventDraft {
+        EventKind::ContextConfigured(ContextConfiguredData {
+            timeline: ROOT_BRANCH_ID.into(),
+            revision: format!("revision-{revision}"),
+            previous: None,
+            prompt: None,
+            settings: Box::new(ModelConfiguration {
+                provider_id: "test".into(),
+                model_id: "test".into(),
+                capability_snapshot: None,
+                tools,
+                tool_sources,
+                config: None,
+                metadata: None,
+            }),
+            system: None,
+            system_source: None,
+        })
+        .into()
+    }
+
+    fn declared(name: &str, server: &str, original: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.into(),
+            description: original.into(),
+            input_schema: serde_json::from_value(serde_json::json!({"type":"object"})).unwrap(),
+            source: ToolSource::Dynamic,
+            risk: None,
+            file_changes: None,
+            metadata: Some(ToolMetadata {
+                mcp_server_id: Some(server.into()),
+                mcp_original_tool_name: Some(original.into()),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[derive(Default)]
+    struct PagedStore {
+        memory: MemoryTimelineStore,
+        armed: AtomicBool,
+        fired: AtomicBool,
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    impl PagedStore {
+        fn arm(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (entered, entered_rx) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            *self.entered.lock().unwrap() = Some(entered);
+            *self.release.lock().unwrap() = Some(release_rx);
+            self.armed.store(true, Ordering::SeqCst);
+            (entered_rx, release)
+        }
+    }
+
+    impl TimelineStore for PagedStore {
+        fn query<'a>(
+            &'a self,
+            scope: &'a TimelineReadScope,
+            query: &'a QuerySpec,
+            page: Option<&'a QueryPage>,
+        ) -> BoxFuture<'a, TimelineResult<QueryResult>> {
+            let first_configured_page = self.armed.load(Ordering::SeqCst)
+                && matches!(&query.select, QuerySelect::Fields { fields }
+                    if fields.iter().any(|field| field == "data.settings.tools[].name"))
+                && !self.fired.swap(true, Ordering::SeqCst);
+            if !first_configured_page {
+                return self.memory.query(scope, query, page);
+            }
+            let entered = self.entered.lock().unwrap().take();
+            let release = self.release.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(entered) = entered {
+                    let _ = entered.send(());
+                }
+                if let Some(release) = release {
+                    let _ = release.await;
+                }
+                self.memory.query(scope, query, page).await
+            })
+        }
+        fn create_session<'a>(
+            &'a self,
+            session_id: &'a str,
+            config: &'a SessionConfig,
+        ) -> BoxFuture<'a, TimelineResult<()>> {
+            self.memory.create_session(session_id, config)
+        }
+        fn rollback_session<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, TimelineResult<()>> {
+            self.memory.rollback_session(session_id)
+        }
+        fn release_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, TimelineResult<()>> {
+            self.memory.release_session(session_id)
+        }
+        fn session_config<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, TimelineResult<Option<SessionConfig>>> {
+            self.memory.session_config(session_id)
+        }
+        fn branches<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, TimelineResult<Vec<StoredBranch>>> {
+            self.memory.branches(session_id)
+        }
+        fn head<'a>(&'a self, key: &'a TimelineKey) -> BoxFuture<'a, TimelineResult<u64>> {
+            self.memory.head(key)
+        }
+        fn append(
+            &self,
+            key: TimelineKey,
+            events: Vec<StoredEvent>,
+            publish: PublishCallback,
+        ) -> TimelineResult<()> {
+            self.memory.append(key, events, publish)
+        }
+        fn batch_end<'a>(
+            &'a self,
+            key: &'a TimelineKey,
+            sequence: u64,
+        ) -> BoxFuture<'a, TimelineResult<()>> {
+            self.memory.batch_end(key, sequence)
+        }
+        fn trace<'a>(
+            &'a self,
+            key: &'a TimelineKey,
+            sequence: u64,
+        ) -> BoxFuture<'a, TimelineResult<Option<TimelineTrace>>> {
+            self.memory.trace(key, sequence)
+        }
+        fn save_snapshot<'a>(
+            &'a self,
+            key: &'a TimelineKey,
+            snapshot: RecoverySnapshot,
+        ) -> BoxFuture<'a, TimelineResult<()>> {
+            self.memory.save_snapshot(key, snapshot)
+        }
+        fn latest_snapshot<'a>(
+            &'a self,
+            key: &'a TimelineKey,
+            through: u64,
+            interpreter: &'a str,
+        ) -> BoxFuture<'a, TimelineResult<Option<RecoverySnapshot>>> {
+            self.memory.latest_snapshot(key, through, interpreter)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scan_reads_the_prefix_it_started_on_across_pages() {
+        let store = Arc::new(PagedStore::default());
+        store
+            .create_session("saved", &SessionConfig::default())
+            .await
+            .unwrap();
+        let timeline = Timeline::new(
+            rutis::Ctx::root().unwrap(),
+            TimelineKey {
+                session_id: "saved".into(),
+                branch_id: ROOT_BRANCH_ID.into(),
+            },
+            vec![],
+            store.clone(),
+        );
+        let minted = crate::mcp_names::mint("docs", "docs", "lookup/item");
+        let mut records = vec![configured(
+            0,
+            Some(vec![declared(&minted, "docs", "lookup/item")]),
+            vec![ToolSourceVersion {
+                key: "mcp:docs".into(),
+                version: "1".into(),
+            }],
+        )];
+        for revision in 1..=129 {
+            records.push(configured(revision, None, vec![]));
+        }
+        timeline.append_batch(records).unwrap();
+        let binding = Arc::new(ToolBinding {
+            registry: Arc::new(ToolRegistry::empty_for_test()),
+            ctx: rutis::Ctx::root().unwrap(),
+            branch_id: ROOT_BRANCH_ID.into(),
+            origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
+            state: Mutex::default(),
+            changed: tokio::sync::Notify::new(),
+        });
+        let (entered, release) = store.arm();
+        let scan = tokio::spawn({
+            let binding = binding.clone();
+            let timeline = timeline.clone();
+            async move { binding.restore_origins(&timeline).await }
+        });
+        entered.await.unwrap();
+        timeline
+            .append(configured(
+                130,
+                Some(vec![declared("rival_tool", "rival", "lookup/item")]),
+                vec![ToolSourceVersion {
+                    key: "mcp:rival".into(),
+                    version: "1".into(),
+                }],
+            ))
+            .unwrap();
+        release.send(()).unwrap();
+        scan.await
+            .unwrap()
+            .expect("the rebuild reads the prefix its scan started on");
+        assert_eq!(
+            binding.origins.get("docs", "lookup/item"),
+            Some(crate::mcp_names::LegacyOrigin::Bound {
+                source_key: Some("mcp:docs".into()),
+                tool_name: minted,
+            })
+        );
+        assert_eq!(
+            binding.origins.get("rival", "lookup/item"),
+            None,
+            "a declaration after the fixed prefix is not part of the rebuild"
+        );
     }
 }

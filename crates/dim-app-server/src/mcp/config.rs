@@ -1,5 +1,4 @@
-//! Typed MCP documents and the effective configuration of each entry.
-use crate::settings::{BusinessDocument, Result, SettingsError, SettingsScope, SettingsService};
+use crate::settings::{BusinessDocument, Result, Settings, SettingsError, SettingsScope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -8,9 +7,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Wakes the returned receiver on every committed write to MCP's Settings
-/// sources and on every newly authorized project. The listeners belong to
-/// `ctx` and end with it; register before the first read of the sources.
 pub(super) fn settings_changes(
     ctx: &rutis::Ctx,
 ) -> std::result::Result<tokio::sync::watch::Receiver<()>, rutis::Error> {
@@ -39,8 +35,6 @@ pub(super) fn settings_changes(
     Ok(wake.subscribe())
 }
 
-/// Why one entry did not decode. It names the entry and the field and states
-/// the expected kind; it never repeats the value, which may hold a credential.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpEntryError {
     pub id: String,
@@ -66,10 +60,6 @@ impl fmt::Display for McpEntryError {
 }
 impl std::error::Error for McpEntryError {}
 
-/// Every entry under `mcpServers`. An entry that does not decode is kept out
-/// of `mcp_servers` and its error is listed in `invalid`; `raw` holds each
-/// entry's value in document order so a write can put every untouched entry
-/// back as the file wrote it.
 #[derive(Clone, Default, PartialEq)]
 pub struct McpSettings {
     mcp_servers: BTreeMap<String, McpServerSettings>,
@@ -79,14 +69,10 @@ pub struct McpSettings {
     pub extra: BTreeMap<String, Value>,
 }
 
-/// A document with a server entry whose id is empty: it names no entry a
-/// management call could address, so the whole document is refused.
 pub(crate) const EMPTY_ENTRY_ID: SettingsError =
     SettingsError::shape("MCP server entry id is empty", None);
 
 impl McpSettings {
-    /// Replaces an entry. Only this entry is serialised from its typed value
-    /// on the next write.
     pub fn insert(&mut self, id: impl Into<String>, configuration: McpServerSettings) {
         let id = id.into();
         self.invalid.remove(&id);
@@ -94,8 +80,6 @@ impl McpSettings {
         self.dirty.insert(id);
     }
 
-    /// Removes a decoded or a broken entry. Only this entry's value is
-    /// dropped from the document; the other ids keep their order.
     pub fn remove(&mut self, id: &str) -> Option<McpServerSettings> {
         self.invalid.remove(id);
         self.raw.shift_remove(id);
@@ -103,7 +87,6 @@ impl McpSettings {
         self.mcp_servers.remove(id)
     }
 
-    /// A mutable decoded entry, marked for serialisation from its typed value.
     pub fn configure_mut(&mut self, id: &str) -> Option<&mut McpServerSettings> {
         if self.mcp_servers.contains_key(id) {
             self.dirty.insert(id.to_owned());
@@ -115,32 +98,26 @@ impl McpSettings {
         self.invalid.get(id)
     }
 
-    /// The decoded entries, by id.
     pub fn entries(&self) -> &BTreeMap<String, McpServerSettings> {
         &self.mcp_servers
     }
 
-    /// One decoded entry, by id.
     pub fn get(&self, id: &str) -> Option<&McpServerSettings> {
         self.mcp_servers.get(id)
     }
 
-    /// Every entry's value as the document wrote it, decoded or broken.
     pub(crate) fn raw_entries(&self) -> &Map<String, Value> {
         &self.raw
     }
 
-    /// Whether `id` names a decoded entry.
     pub fn contains(&self, id: &str) -> bool {
         self.mcp_servers.contains_key(id)
     }
 
-    /// Entries that did not decode, by id, holding only their errors.
     pub fn invalid_entries(&self) -> &BTreeMap<String, McpEntryError> {
         &self.invalid
     }
 
-    /// Consumes the document into its decoded entries and its broken entries.
     pub fn into_parts(
         self,
     ) -> (
@@ -150,8 +127,6 @@ impl McpSettings {
         (self.mcp_servers, self.invalid)
     }
 
-    /// Decodes each entry on its own. An id that is empty names no entry that
-    /// any management call could address, so it fails the whole document.
     fn from_entries(entries: Map<String, Value>, extra: BTreeMap<String, Value>) -> Result<Self> {
         if entries.keys().any(|id| id.trim().is_empty()) {
             return Err(EMPTY_ENTRY_ID);
@@ -174,8 +149,6 @@ impl McpSettings {
         Ok(document)
     }
 
-    /// Decodes a document that is already parsed, as an RPC request carries
-    /// it.
     pub fn from_value(value: Value) -> Result<Self> {
         let object = match value {
             Value::Object(object) => object,
@@ -208,8 +181,6 @@ impl McpSettings {
         Self::from_entries(servers, extra)
     }
 
-    /// Decodes each entry on its own. Only a file that is not JSON and an
-    /// `mcpServers` that is not an object fail the whole document.
     pub fn from_file(bytes: &[u8]) -> Result<Self> {
         let value: Value = serde_json::from_slice(bytes).map_err(|error| {
             SettingsError::shape(
@@ -329,8 +300,6 @@ fn entry_error(id: &str, field: Option<&str>, expected: &str) -> McpEntryError {
     }
 }
 
-/// Decodes one entry. The error names the entry and the field and never
-/// repeats the value.
 pub fn decode_entry(
     id: &str,
     value: &Value,
@@ -341,8 +310,6 @@ pub fn decode_entry(
     decode_value(Some(id), value)
 }
 
-/// The one decoder. Every optional member treats `null` as absent; the
-/// required `command` and `url` do not.
 fn decode_value(
     id: Option<&str>,
     value: &Value,
@@ -436,22 +403,14 @@ fn field_enabled(
     }
 }
 
-/// The range an entry's `timeout` takes: one second to one day, in
-/// milliseconds.
 const MIN_TIMEOUT_MILLIS: u64 = 1_000;
 const MAX_TIMEOUT_MILLIS: u64 = 86_400_000;
 
-/// The members the decoder knows, for either transport. An overlay may not add
-/// one of these: an unknown name there is the user's extension field, but a
-/// known name would be written back as the entry's own member
-/// (`merge_secret`).
 pub(crate) const ENTRY_MEMBERS: &[&str] = &[
     "type", "command", "args", "env", "cwd", "enabled", "timeout", "url", "headers", "auth",
     "oauth",
 ];
 
-/// The members of `oauth` the decoder reads. Any other name is an extension
-/// field, kept in `McpOAuthSettings::extra` and unused.
 pub(crate) const OAUTH_MEMBERS: &[&str] = &[
     "clientId",
     "callbackPort",
@@ -728,8 +687,6 @@ pub enum McpServerSettings {
         cwd: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
-        /// The entry's `tools/call` limit in milliseconds; absent means the
-        /// default.
         #[serde(skip_serializing_if = "Option::is_none")]
         timeout: Option<u64>,
         #[serde(flatten)]
@@ -747,8 +704,6 @@ pub enum McpServerSettings {
         oauth: Option<Box<McpOAuthSettings>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
-        /// The entry's `tools/call` limit in milliseconds; absent means the
-        /// default.
         #[serde(skip_serializing_if = "Option::is_none")]
         timeout: Option<u64>,
         #[serde(flatten)]
@@ -765,25 +720,18 @@ impl<'de> Deserialize<'de> for McpServerSettings {
     }
 }
 impl McpServerSettings {
-    /// Re-reads a typed entry through the one decoder. A typed value that an
-    /// edit or a programmatic caller changed decodes again before it is
-    /// written, so an invalid combination cannot persist.
     pub fn canonical(&self, id: &str) -> std::result::Result<Self, McpEntryError> {
         let value =
             serde_json::to_value(self).map_err(|_| entry_error(id, None, "a valid entry"))?;
         decode_entry(id, &value)
     }
 
-    /// The enablement an entry's own field states; a project entry ignores it
-    /// (`config::effective`).
     pub fn enabled(&self) -> bool {
         match self {
             Self::Stdio { enabled, .. } | Self::Remote { enabled, .. } => enabled.unwrap_or(true),
         }
     }
 
-    /// The entry's `tools/call` limit in milliseconds; absent means the
-    /// default.
     pub fn timeout(&self) -> Option<u64> {
         match self {
             Self::Stdio { timeout, .. } | Self::Remote { timeout, .. } => *timeout,
@@ -808,22 +756,15 @@ pub enum BearerAuth {
     Bearer { token: String },
 }
 
-/// A remote entry's OAuth settings, with the field names and types of
-/// Claude Code's `.mcp.json`. They carry no secret.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpOAuthSettings {
-    /// A pre-registered client (registration priority 1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
-    /// Port of the redirect `http://localhost:{port}/callback`; default 1456.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub callback_port: Option<u16>,
-    /// Authorization server metadata used only when the server publishes no
-    /// valid Protected Resource Metadata.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_server_metadata_url: Option<String>,
-    /// Space-separated scopes requested as they are.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scopes: Option<String>,
     #[serde(flatten)]
@@ -837,9 +778,6 @@ pub(crate) fn loopback(host: &url::Host<&str>) -> bool {
     }
 }
 
-/// The hidden part of a project entry moved from user scope, keyed by
-/// canonical workspace and server id. It never enters a project file and no
-/// client method returns it.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpSecrets {
@@ -847,8 +785,6 @@ pub struct McpSecrets {
     pub entries: BTreeMap<String, BTreeMap<String, McpSecretEntry>>,
 }
 impl McpSecrets {
-    /// The records one workspace withholds, by id: the overlay a project
-    /// source's entries and its revision token are computed with.
     pub(crate) fn overlays(&self, workspace: &str) -> BTreeMap<String, McpSecretEntry> {
         self.entries.get(workspace).cloned().unwrap_or_default()
     }
@@ -894,14 +830,9 @@ impl BusinessDocument for McpSecrets {
     }
 }
 
-/// The sparse overlay record: only the members the project file withholds.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpSecretEntry {
-    /// The record's generation, renewed on every write. A removal deletes the
-    /// record only while it still carries the generation it captured, so a
-    /// replacement with equal values keeps its own record. The reserved name
-    /// keeps it out of the entry members flattened into `extra`.
     #[serde(
         rename = "$generation",
         default,
@@ -954,8 +885,6 @@ impl McpSecretEntry {
         }
         if let Some(url) = &self.url {
             if has_reference(url) {
-                // A reference may hold the scheme itself, so only a literal
-                // scheme written before it can be checked.
                 if let Some(scheme) = literal_scheme(url)
                     && !scheme.eq_ignore_ascii_case("http")
                     && !scheme.eq_ignore_ascii_case("https")
@@ -1004,16 +933,6 @@ impl McpSecretOAuth {
     }
 }
 
-/// The safe part of a project entry, without the overlay-held members.
-///
-/// A reference is not a URL, so parsing and serializing it would change its
-/// spelling or reject the entry. With a reference, a value whose first `://`
-/// comes before any `/`, `?` or `#` keeps its scheme and authority as
-/// written, in the reference's own case, and everything the reference could
-/// hide (userinfo, path, query and fragment) is dropped. A reference without
-/// such a scheme keeps the text before any `?` or `#`.
-/// Without a reference the previous rule applies: a URL reduces to its
-/// origin, and unparseable text is returned as written.
 pub(crate) fn public_url(value: &str) -> String {
     if has_reference(value) {
         return reference_public_url(value);
@@ -1033,9 +952,6 @@ pub(crate) fn public_url(value: &str) -> String {
     }
 }
 
-/// The endpoint a configuration view shows: a reference is kept as written;
-/// otherwise the URL is parsed and reduced to its origin, and a value that
-/// does not parse stays an error for the view.
 pub(crate) fn public_endpoint(value: &str) -> std::result::Result<String, url::ParseError> {
     if has_reference(value) {
         return Ok(reference_public_url(value));
@@ -1043,9 +959,6 @@ pub(crate) fn public_endpoint(value: &str) -> std::result::Result<String, url::P
     Ok(url::Url::parse(value)?.origin().ascii_serialization())
 }
 
-/// The names a value still references after expansion. A reference the
-/// environment does not set keeps its text, so an expanded value names the
-/// variables the daemon could not fill in (D19).
 pub(crate) fn unresolved(value: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let mut rest = value;
@@ -1069,8 +982,6 @@ fn reference_public_url(value: &str) -> String {
     let Some((scheme, rest)) = value.split_once("://") else {
         return before_query_or_fragment(value);
     };
-    // A `://` after a `/`, `?` or `#` belongs to the withheld text, not to
-    // the value's leading components.
     if scheme.contains(['/', '?', '#']) {
         return before_query_or_fragment(value);
     }
@@ -1099,8 +1010,6 @@ fn public_oauth(oauth: &McpOAuthSettings) -> Option<McpOAuthSettings> {
         .then_some(public)
 }
 
-/// Split one entry into the public skeleton written to `.mcp.json` and the
-/// withheld part kept in `mcp-secrets`.
 pub(crate) fn split_entry(
     entry: &McpServerSettings,
 ) -> (McpServerSettings, Option<McpSecretEntry>) {
@@ -1173,8 +1082,6 @@ pub(crate) fn split_entry(
     }
 }
 
-/// Merge the overlay into a declared project entry. A member of the wrong
-/// transport is an invalid overlay, not a silently ignored value.
 pub(crate) fn merge_secret(config: &mut McpServerSettings, secret: &McpSecretEntry) -> Result<()> {
     match config {
         McpServerSettings::Stdio {
@@ -1248,7 +1155,6 @@ pub(crate) fn merge_secret(config: &mut McpServerSettings, secret: &McpSecretEnt
     Ok(())
 }
 
-/// Remove the overlay-held members before writing a project entry back.
 pub(crate) fn strip_secret(config: &mut McpServerSettings, secret: &McpSecretEntry) {
     match config {
         McpServerSettings::Stdio {
@@ -1322,9 +1228,6 @@ impl BusinessDocument for McpSettings {
     }
 }
 
-/// The user's enablement of project entries (ADR 003 D3), keyed by canonical
-/// workspace and server id. A project source starts disabled: its own files
-/// cannot enable an entry, and only this user-local record does.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpProjectEnablement {
@@ -1339,7 +1242,6 @@ impl McpProjectEnablement {
             .get(workspace)
             .is_some_and(|ids| ids.contains(id))
     }
-    /// Returns whether the record changed.
     pub fn set(&mut self, workspace: &str, id: &str, enabled: bool) -> bool {
         if enabled {
             return self
@@ -1376,9 +1278,6 @@ impl BusinessDocument for McpProjectEnablement {
     }
 }
 
-/// The MCP documents plugins registered, by plugin id (PluginManager §3.7).
-/// Mcp keeps them so they survive its reload; their entries run under the
-/// ids `<plugin>:<server>`.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpPluginServers {
@@ -1390,20 +1289,15 @@ pub struct McpPluginServers {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpPluginDocument {
-    /// The plugin directory: a stdio entry's `cwd` is resolved against it.
     pub dir: PathBuf,
-    /// The registered document, decoded entry by entry like any other source.
     #[serde(flatten)]
     pub servers: McpSettings,
 }
 impl McpPluginServers {
-    /// Every entry under its run id, with its effective configuration.
     pub(crate) fn entries(self) -> BTreeMap<String, McpServerSettings> {
         self.into_entries().0
     }
 
-    /// Every decoded entry under its run id with its effective configuration,
-    /// and every broken entry under its run id with its error.
     pub(crate) fn into_entries(
         self,
     ) -> (
@@ -1429,8 +1323,6 @@ impl McpPluginServers {
         (servers, invalid)
     }
 
-    /// One entry as its plugin registered it, before the plugin directory
-    /// resolves a stdio `cwd`. A broken entry answers its own error.
     pub(crate) fn declared(
         self,
         run_id: &str,
@@ -1481,14 +1373,10 @@ impl BusinessDocument for McpPluginServers {
     }
 }
 
-/// A plugin stdio entry's `cwd` that is absolute, climbs with `..`, or
-/// resolves outside the plugin directory.
 pub(crate) const OUTSIDE_PLUGIN: SettingsError =
     SettingsError::Invalid("MCP plugin cwd must be a directory inside the plugin");
 
 impl McpPluginDocument {
-    /// Refuses a stdio `cwd` that, after following symbolic links, is not a
-    /// directory inside the canonical plugin directory.
     pub(crate) fn confine(&self) -> Result<()> {
         let dir = std::fs::canonicalize(&self.dir).map_err(|_| OUTSIDE_PLUGIN)?;
         for config in self.servers.entries().values() {
@@ -1503,8 +1391,6 @@ impl McpPluginDocument {
     }
 }
 
-/// A configuration with environment references expanded, and the names the
-/// expansion read. The stored document is never changed.
 #[derive(Clone, PartialEq)]
 pub(crate) struct Expanded {
     pub configuration: McpServerSettings,
@@ -1512,16 +1398,10 @@ pub(crate) struct Expanded {
     pub unset: BTreeSet<String>,
 }
 
-/// Who wrote one entry's fields, which decides what a shared document may
-/// expand.
 #[derive(Clone, Copy)]
 pub(crate) enum Origin<'a> {
-    /// The user's own document: every field expands.
     User,
-    /// A plugin document: every guarded field is guarded, and `cwd` is
-    /// resolved inside the plugin directory at registration instead.
     Plugin,
-    /// A workspace file, with the user overlay that supplied some members.
     Workspace { overlay: Option<&'a McpSecretEntry> },
 }
 impl Origin<'_> {
@@ -1556,10 +1436,7 @@ impl Origin<'_> {
     }
 }
 
-/// Names whose values never expand into a guarded field of a shared MCP
-/// document, matched without regard to case.
 const PROTECTED_NAMES: &[&str] = &[
-    // Model providers.
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "OPENAI_API_KEY",
@@ -1583,18 +1460,15 @@ const PROTECTED_NAMES: &[&str] = &[
     "REPLICATE_API_TOKEN",
     "HUGGINGFACE_API_TOKEN",
     "HF_TOKEN",
-    // Cloud credentials.
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     "AWS_BEARER_TOKEN_BEDROCK",
     "AZURE_CLIENT_SECRET",
     "GOOGLE_APPLICATION_CREDENTIALS",
-    // Proxies.
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
-    // Code hosting and package registries.
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "GITLAB_TOKEN",
@@ -1610,8 +1484,6 @@ const PROTECTED_NAMES: &[&str] = &[
     "DOCKER_PASSWORD",
 ];
 
-/// Whether `name` is protected: one of Dim's own names, the fixed list, or a
-/// name the daemon's credential owner reported.
 pub(crate) fn protected(name: &str, names: &BTreeSet<String>) -> bool {
     let upper = name.to_ascii_uppercase();
     upper == "DIM"
@@ -1624,20 +1496,6 @@ pub(crate) fn protected(name: &str, names: &BTreeSet<String>) -> bool {
         || names.iter().any(|known| known.eq_ignore_ascii_case(name))
 }
 
-/// Expands `${NAME}` and `${NAME:-default}` in the fields an entry runs with:
-/// `command`, each argument, each environment value, `cwd`, the remote `url`,
-/// each header value and the bearer token. Header and environment names,
-/// unknown members and OAuth settings are literal.
-///
-/// Only `${` followed by a name and `}` or `:-` is a reference; every other
-/// `$` is literal. A variable set to the empty string counts as set, an
-/// unset reference without a default keeps its text, and a default ends at
-/// the first `}` without nesting.
-///
-/// A guarded field expands a protected name to the empty string, ignoring its
-/// default; the name is still reported as referenced. The remote `url`, each
-/// header value and the bearer token are guarded by origin; stdio fields are
-/// not, because running a shared command already uses the user's authority.
 pub(crate) fn expand(
     configuration: &McpServerSettings,
     origin: Origin<'_>,
@@ -1761,8 +1619,6 @@ impl Scan {
     }
 }
 
-/// One reference after its `${`: the name, the default text after `:-`, and
-/// the bytes it occupies, closing brace included.
 fn reference(input: &str) -> Option<(&str, Option<&str>, usize)> {
     let bytes = input.as_bytes();
     let first = *bytes.first()?;
@@ -1785,9 +1641,6 @@ fn reference(input: &str) -> Option<(&str, Option<&str>, usize)> {
     }
 }
 
-/// The scheme written literally before the first reference of a value. A
-/// reference may hold the `://` itself, and then there is no literal scheme
-/// to check.
 fn literal_scheme(value: &str) -> Option<&str> {
     let mut rest = value;
     while let Some(start) = rest.find("${") {
@@ -1799,22 +1652,18 @@ fn literal_scheme(value: &str) -> Option<&str> {
     None
 }
 
-/// The canonical workspace of an authorized project source, as the
-/// enablement key.
-pub(crate) fn workspace(settings: &SettingsService, scope: SettingsScope) -> Result<String> {
+pub(crate) fn workspace(settings: &Settings, scope: SettingsScope) -> Result<String> {
     let SettingsScope::Project(root) = scope else {
         return Err(SettingsError::Invalid("not a project MCP source"));
     };
     settings
-        .project_path(root)?
-        .to_str()
-        .map(str::to_owned)
-        .ok_or(SettingsError::Invalid("project cwd must be UTF-8"))
+        .authorized_projects()
+        .into_iter()
+        .find(|project| project.root == root)
+        .map(|project| project.cwd)
+        .ok_or(SettingsError::Invalid("unauthorized project"))
 }
 
-/// What a connection's configuration needs besides the declared entry: the
-/// source it belongs to, the overlay to merge, who wrote each member, the
-/// user's project enablement, and the environment to expand from.
 pub(crate) struct Connection<'a> {
     pub scope: Option<SettingsScope>,
     pub id: &'a str,
@@ -1825,12 +1674,8 @@ pub(crate) struct Connection<'a> {
     pub protected: &'a BTreeSet<String>,
 }
 
-/// The configuration a connection runs: merge the overlay into the declared
-/// entry, expand environment references, then apply the project workspace
-/// `cwd` and enablement. Every caller uses this one order, so a probe and a
-/// published connection see the same values.
 pub(crate) fn connected(
-    settings: &SettingsService,
+    settings: &Settings,
     configuration: McpServerSettings,
     connection: Connection<'_>,
 ) -> Result<Expanded> {
@@ -1859,11 +1704,8 @@ pub(crate) fn connected(
     })
 }
 
-/// The declared entry as a management read shows it: the overlay merged and
-/// the project workspace `cwd` joined, with references kept as written so a
-/// client can edit them.
 pub(crate) fn viewed(
-    settings: &SettingsService,
+    settings: &Settings,
     scope: Option<SettingsScope>,
     id: &str,
     configuration: McpServerSettings,
@@ -1880,11 +1722,8 @@ pub(crate) fn viewed(
     }
 }
 
-/// The configuration an entry runs with. A project entry resolves its stdio
-/// cwd against the workspace and takes its enablement only from the user's
-/// record; its own `enabled` field is ignored.
 pub(crate) fn effective(
-    settings: &SettingsService,
+    settings: &Settings,
     scope: SettingsScope,
     id: &str,
     mut config: McpServerSettings,
@@ -2180,7 +2019,6 @@ mod tests {
         assert!(args.is_empty());
         assert!(env.is_empty());
 
-        // A required member set to null is still an entry error.
         let broken = McpSettings::from_file(
             br#"{"mcpServers":{
                 "no-command": {"type": null, "command": null},
@@ -2297,7 +2135,6 @@ mod tests {
             assert!(expanded.unset.is_empty(), "{text}");
         }
 
-        // There is no nesting: a default ends at the first `}`.
         let expanded = user_expand(&remote("${A:-${B}}", &[], None), &|_| None);
         let McpServerSettings::Remote { url, .. } = &expanded.configuration else {
             panic!("a remote entry stays remote");
@@ -2469,7 +2306,6 @@ mod tests {
             assert!(expanded.unset.is_empty());
         }
 
-        // The user's own text expands the same names.
         let expanded = expand(&entry, Origin::User, &environment, &names);
         let McpServerSettings::Remote {
             url, headers, auth, ..
@@ -2563,7 +2399,6 @@ mod tests {
 
     #[test]
     fn public_url_keeps_a_reference_as_written() {
-        // The authority keeps the reference's case; path, query and userinfo go.
         assert_eq!(public_url("https://${MCP_HOST}/mcp"), "https://${MCP_HOST}");
         assert_eq!(
             public_url("https://${MCP_HOST}:8443/mcp?x=1#f"),
@@ -2573,17 +2408,13 @@ mod tests {
             public_url("https://user:made-cz-qvjbfw-9k2@${MCP_HOST}/mcp"),
             "https://${MCP_HOST}"
         );
-        // No authority: the text before any query or fragment stays.
         assert_eq!(public_url("${MCP_URL}/mcp"), "${MCP_URL}/mcp");
         assert_eq!(public_url("${MCP_URL}/mcp?x#y"), "${MCP_URL}/mcp");
-        // A `://` after a `/`, `?` or `#` is part of the withheld text, not the
-        // value's scheme, so the query never becomes public.
         assert_eq!(
             public_url("${BASE}/mcp?token=demo-key&next=https://callback.example/done"),
             "${BASE}/mcp"
         );
         assert_eq!(public_url("${BASE}/mcp#frag?x=https://y"), "${BASE}/mcp");
-        // The scheme may be a reference itself; userinfo, path and query go.
         assert_eq!(
             public_url("${SCHEME}://user:secret@host/mcp?token=t"),
             "${SCHEME}://host"
@@ -2593,7 +2424,6 @@ mod tests {
             "https://${HOST}"
         );
 
-        // Without a reference the previous rule is unchanged.
         assert_eq!(
             public_url("https://example.test/mcp"),
             "https://example.test"
@@ -2666,8 +2496,6 @@ mod tests {
         assert_eq!(skeleton.timeout(), Some(1_000));
         assert!(secret.is_none());
 
-        // An overlay `timeout` is an unknown member: it changes neither a
-        // declared value nor an undeclared one.
         let overlay = McpSecretEntry {
             extra: BTreeMap::from([("timeout".into(), json!(5_000))]),
             ..Default::default()
@@ -2678,8 +2506,6 @@ mod tests {
         let mut undeclared = entry(None);
         merge_secret(&mut undeclared, &overlay).unwrap();
         assert_eq!(undeclared.timeout(), None);
-        // A write drops the overlay member, so it never becomes the entry's
-        // own field.
         strip_secret(&mut undeclared, &overlay);
         let document = McpSettings::from_value(
             json!({"mcpServers":{"id": serde_json::to_value(&undeclared).unwrap()}}),

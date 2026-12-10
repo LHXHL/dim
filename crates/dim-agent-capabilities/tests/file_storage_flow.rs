@@ -339,7 +339,6 @@ async fn run_the_face_reads_writes_updates_lists_and_removes() {
     assert_eq!(fs::read(path.join("imported.bin")).unwrap(), b"host bytes");
 }
 
-/// Windows CI runs the two face flows under this name.
 #[cfg(windows)]
 #[test]
 fn file_storage_flow() {

@@ -1,6 +1,3 @@
-//! The delivery history file `scheduler/runs.json` (A.1, A.7): one inner v1
-//! JSON document inside the host's `{version, text}` envelope, which
-//! [`PluginFiles`] reads and writes.
 use crate::document::{canonical_instant, format_instant};
 use dim_agent_types::PermissionPolicy;
 use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
@@ -11,22 +8,198 @@ use serde::{Deserialize, Serialize};
 pub const RUNS_FILE: &str = "scheduler/runs.json";
 const FORMAT_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-#[error("{message}")]
-pub struct SchedulerError {
-    pub code: &'static str,
-    pub message: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SchedulerError {
+    #[error("{message}")]
+    ScheduleInvalid { message: String },
+    #[error("{message}")]
+    ScheduleNotFound { message: String },
+    #[error("{message}")]
+    ScheduleConflict { message: String },
+    #[error("{message}")]
+    InvalidData { message: String },
+    #[error("{message}")]
+    InvalidParams { message: String },
+    #[error("{message}")]
+    LoopInvalid { message: String },
+    #[error("{message}")]
+    LoopLimit { message: String },
+    #[error("{message}")]
+    LoopNotFound { message: String },
+    #[error("{message}")]
+    SessionClosed { message: String },
+    #[error("{message}")]
+    ServiceReloading { message: String },
+    #[error("{message}")]
+    ServiceUnavailable { message: String },
+    #[error("{message}")]
+    Io { message: String },
+    #[error("{message}")]
+    Unsynced { message: String },
+    #[error("{message}")]
+    Storage { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
 }
 
 impl SchedulerError {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::ScheduleInvalid { .. } => "schedule_invalid",
+            Self::ScheduleNotFound { .. } => "schedule_not_found",
+            Self::ScheduleConflict { .. } => "schedule_conflict",
+            Self::InvalidData { .. } => "invalid_data",
+            Self::InvalidParams { .. } => "invalid_params",
+            Self::LoopInvalid { .. } => "loop_invalid",
+            Self::LoopLimit { .. } => "loop_limit",
+            Self::LoopNotFound { .. } => "loop_not_found",
+            Self::SessionClosed { .. } => "session_closed",
+            Self::ServiceReloading { .. } => "service_reloading",
+            Self::ServiceUnavailable { .. } => "service_unavailable",
+            Self::Io { .. } => "io",
+            Self::Unsynced { .. } => "unsynced",
+            Self::Storage { .. } => "storage",
+            Self::Cancelled { .. } => "cancelled",
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::ScheduleInvalid { message }
+            | Self::ScheduleNotFound { message }
+            | Self::ScheduleConflict { message }
+            | Self::InvalidData { message }
+            | Self::InvalidParams { message }
+            | Self::LoopInvalid { message }
+            | Self::LoopLimit { message }
+            | Self::LoopNotFound { message }
+            | Self::SessionClosed { message }
+            | Self::ServiceReloading { message }
+            | Self::ServiceUnavailable { message }
+            | Self::Io { message }
+            | Self::Unsynced { message }
+            | Self::Storage { message }
+            | Self::Cancelled { message } => message,
+        }
+    }
+
+    pub fn schedule_invalid(message: impl Into<String>) -> Self {
+        Self::ScheduleInvalid {
             message: message.into(),
         }
     }
+
+    pub fn schedule_not_found(message: impl Into<String>) -> Self {
+        Self::ScheduleNotFound {
+            message: message.into(),
+        }
+    }
+
+    pub fn schedule_conflict(message: impl Into<String>) -> Self {
+        Self::ScheduleConflict {
+            message: message.into(),
+        }
+    }
+
     pub fn invalid_data(message: impl Into<String>) -> Self {
-        Self::new("invalid_data", message)
+        Self::InvalidData {
+            message: message.into(),
+        }
+    }
+
+    pub fn invalid_params(message: impl Into<String>) -> Self {
+        Self::InvalidParams {
+            message: message.into(),
+        }
+    }
+
+    pub fn loop_invalid(message: impl Into<String>) -> Self {
+        Self::LoopInvalid {
+            message: message.into(),
+        }
+    }
+
+    pub fn loop_limit(message: impl Into<String>) -> Self {
+        Self::LoopLimit {
+            message: message.into(),
+        }
+    }
+
+    pub fn loop_not_found(message: impl Into<String>) -> Self {
+        Self::LoopNotFound {
+            message: message.into(),
+        }
+    }
+
+    pub fn session_closed(message: impl Into<String>) -> Self {
+        Self::SessionClosed {
+            message: message.into(),
+        }
+    }
+
+    pub fn service_reloading(message: impl Into<String>) -> Self {
+        Self::ServiceReloading {
+            message: message.into(),
+        }
+    }
+
+    pub fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::ServiceUnavailable {
+            message: message.into(),
+        }
+    }
+
+    pub fn io(message: impl Into<String>) -> Self {
+        Self::Io {
+            message: message.into(),
+        }
+    }
+
+    pub fn unsynced(message: impl Into<String>) -> Self {
+        Self::Unsynced {
+            message: message.into(),
+        }
+    }
+
+    pub fn storage(message: impl Into<String>) -> Self {
+        Self::Storage {
+            message: message.into(),
+        }
+    }
+
+    pub fn cancelled(message: impl Into<String>) -> Self {
+        Self::Cancelled {
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn stored_reason(&self) -> &'static str {
+        match self {
+            Self::InvalidData { .. } => "scheduler",
+            other => other.code(),
+        }
+    }
+
+    pub fn from_stored(reason: &str, message: impl Into<String>) -> Self {
+        let message = message.into();
+        match reason {
+            "schedule_invalid" => Self::ScheduleInvalid { message },
+            "schedule_not_found" => Self::ScheduleNotFound { message },
+            "schedule_conflict" => Self::ScheduleConflict { message },
+            "invalid_params" => Self::InvalidParams { message },
+            "loop_invalid" => Self::LoopInvalid { message },
+            "loop_limit" => Self::LoopLimit { message },
+            "loop_not_found" => Self::LoopNotFound { message },
+            "session_closed" => Self::SessionClosed { message },
+            "service_reloading" => Self::ServiceReloading { message },
+            "service_unavailable" => Self::ServiceUnavailable { message },
+            "io" => Self::Io { message },
+            "unsynced" => Self::Unsynced { message },
+            "storage" => Self::Storage { message },
+            "cancelled" => Self::Cancelled { message },
+            _ => Self::InvalidData { message },
+        }
     }
 }
 
@@ -34,28 +207,17 @@ impl From<PluginFileError> for SchedulerError {
     fn from(error: PluginFileError) -> Self {
         match error {
             PluginFileError::InvalidData => Self::invalid_data(error.to_string()),
-            PluginFileError::Io(_) => Self::new("io", error.to_string()),
-            PluginFileError::Cancelled => Self::new("cancelled", error.to_string()),
-            PluginFileError::Rejected { reason, message } => SchedulerError::new(
-                match reason.as_str() {
-                    "loop_limit" => "loop_limit",
-                    "loop_not_found" => "loop_not_found",
-                    _ => "invalid_data",
-                },
-                message,
-            ),
-            PluginFileError::Unsynced(_) => Self::new("unsynced", error.to_string()),
+            PluginFileError::Io(_) => Self::io(error.to_string()),
+            PluginFileError::Cancelled => Self::cancelled(error.to_string()),
+            PluginFileError::Rejected { reason, message } => Self::from_stored(&reason, message),
+            PluginFileError::Unsynced(_) => Self::unsynced(error.to_string()),
             PluginFileError::Closed | PluginFileError::InvalidPath => {
-                Self::new("service_unavailable", error.to_string())
+                Self::service_unavailable(error.to_string())
             }
         }
     }
 }
 
-/// A delivery's state (design §2.2). `delivering`, `delivered`, `failed`,
-/// `lost` and `missed` are this design's vocabulary; `skipped`, `launching`,
-/// `submitted`, `running`, `completed`, `cancelled` and `timed_out` are
-/// decoded as they were written before the change (A.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryState {
@@ -74,25 +236,6 @@ pub enum DeliveryState {
 }
 
 impl DeliveryState {
-    /// The wire name, as the file and `schedule.history` spell it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Delivering => "delivering",
-            Self::Delivered => "delivered",
-            Self::Failed => "failed",
-            Self::Lost => "lost",
-            Self::Missed => "missed",
-            Self::Skipped => "skipped",
-            Self::Launching => "launching",
-            Self::Submitted => "submitted",
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Cancelled => "cancelled",
-            Self::TimedOut => "timed_out",
-        }
-    }
-
-    /// Terminal states carry `ended_at` (A.1).
     pub fn is_terminal(self) -> bool {
         !matches!(
             self,
@@ -101,8 +244,6 @@ impl DeliveryState {
     }
 }
 
-/// The launch origin of a delivery written before this change (A.7). A
-/// Session named by such a record is launch-owned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionOrigin {
@@ -110,8 +251,6 @@ pub enum SessionOrigin {
     Reuse,
 }
 
-/// The branch an earlier build reported a run's outcome to (A.1): decoded and
-/// preserved, never written by a delivery of this design.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportTo {
@@ -119,15 +258,11 @@ pub struct ReportTo {
     pub branch_id: String,
 }
 
-/// One delivery (A.1): a window's record. New records use §2.2's vocabulary
-/// and omit the fields that no longer apply; records written before the
-/// change keep their old state names and fields (A.7).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Delivery {
     pub run_id: String,
     pub job_id: String,
-    /// `manual` or a canonical instant.
     pub window: String,
     pub state: DeliveryState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,14 +286,8 @@ pub struct Delivery {
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts: Option<u32>,
-    /// A launch record whose Session a target-changing save or a delete
-    /// released (A.7): it keeps the origin it recorded and no longer carries
-    /// deletion authority for that Session.
     #[serde(default, skip_serializing_if = "omitted_when_false")]
     pub released: bool,
-    /// The job revision the delivery was due under (A.7): the target-gone
-    /// claim a failure carries is valid only against a job that still has
-    /// this revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_revision: Option<u64>,
 }
@@ -168,34 +297,10 @@ fn omitted_when_false(value: &bool) -> bool {
 }
 
 impl Delivery {
-    /// Whether the record is a launch window whose Session has a stop time
-    /// and therefore a stop timer (§3.2, A.7): a record this design wrote,
-    /// with the Session and the stop time the launch recorded, whatever its
-    /// state. The timer belongs to the launched Session until retention
-    /// removes the record, so a delivery that settled `lost` or `failed`
-    /// after its launch keeps it.
-    ///
-    /// An earlier build's launch records cannot satisfy this: `launching`,
-    /// `submitted` and `running` carry no `branch_id` and no `attempts`, the
-    /// only states they share with this design's vocabulary are `launching`
-    /// and `running`, and `written_here` excludes both, so they stay as
-    /// written (A.7). Its `skipped` window carries no Session.
     pub fn has_stop_timer(&self) -> bool {
         self.written_here() && self.deadline_at.is_some() && self.session_id.is_some()
     }
 
-    /// Whether this design wrote the record (A.7). The two writers' state
-    /// vocabularies overlap only on `delivering`, `delivered`, `failed`,
-    /// `lost` and `missed`, and an earlier build's record in those states
-    /// satisfies this design's invariants too, so classifying by shape is
-    /// safe: its `launch` records are `launching`, `submitted`, `running`,
-    /// `completed`, `cancelled`, `timed_out` or `skipped`, which carry
-    /// neither `delivering`/`delivered` nor a `branch_id`, so they fall to
-    /// `validate_legacy`; its `session` records do carry the overlapping
-    /// states and a `branch_id`, and pass `validate_own` because that path
-    /// writes `session_origin` and `policy` together or not at all.
-    /// `attempts` is this design's lookup pass alone. `job_revision` is not
-    /// evidence: every record an earlier build wrote carries it too.
     fn written_here(&self) -> bool {
         self.branch_id.is_some()
             || self.attempts.is_some()
@@ -205,8 +310,6 @@ impl Delivery {
             )
     }
 
-    /// The record invariants of A.1 and A.7. A violation makes the whole file
-    /// invalid, so the bytes stay unchanged.
     pub fn validate(&self) -> Result<(), String> {
         let timestamp = |text: &str| canonical_instant(text).is_some();
         if self.released && self.session_origin != Some(SessionOrigin::Launch) {
@@ -246,10 +349,6 @@ impl Delivery {
         }
     }
 
-    /// The invariants of a record this design writes: §2.2's five states, and
-    /// the target identity and launch authority each state carries (A.1). A
-    /// launch is `delivering` before its Session exists, so the identity and
-    /// the authority it observed arrive together and only then.
     fn validate_own(&self) -> bool {
         let named = self.session_id.is_some() == self.branch_id.is_some();
         let authority = self.session_origin.is_some() == self.policy.is_some();
@@ -275,8 +374,6 @@ impl Delivery {
         }
     }
 
-    /// The invariants the record was written under before this change
-    /// (A.7): a stored record is validated as it was.
     fn validate_legacy(&self) -> bool {
         if self.branch_id.is_some() || self.attempts.is_some() {
             return false;
@@ -320,8 +417,6 @@ struct DeliveryFile {
     runs: Vec<Delivery>,
 }
 
-/// Decodes the inner text of the file; `None` is a missing file, which holds
-/// no deliveries.
 fn decode(text: Option<&str>) -> Result<Vec<Delivery>, SchedulerError> {
     let Some(text) = text else {
         return Ok(Vec::new());
@@ -355,8 +450,6 @@ fn encode(runs: Vec<Delivery>) -> String {
     .expect("delivery records contain only serializable fields")
 }
 
-/// Reads the history. A file that is not valid v1 is an error, not an empty
-/// history.
 pub async fn read(files: &PluginFiles) -> Result<Vec<Delivery>, SchedulerError> {
     let caller =
         Ctx::root().map_err(|_| SchedulerError::invalid_data("scheduler has no runtime"))?;
@@ -375,8 +468,8 @@ pub async fn read(files: &PluginFiles) -> Result<Vec<Delivery>, SchedulerError> 
                                 .map_err(|error| PluginFileError::Io(error.to_string()))?,
                         })),
                         Err(error) => Err(PluginFileError::Rejected {
-                            reason: "scheduler".into(),
-                            message: error.to_string(),
+                            reason: error.stored_reason().into(),
+                            message: error.message().to_owned(),
                         }),
                     }
                 })
@@ -389,14 +482,9 @@ pub async fn read(files: &PluginFiles) -> Result<Vec<Delivery>, SchedulerError> 
 
 fn scheduler_error(error: PluginFileError) -> SchedulerError {
     match error {
-        PluginFileError::Rejected { reason, message } => SchedulerError::new(
-            match reason.as_str() {
-                "loop_limit" => "loop_limit",
-                "loop_not_found" => "loop_not_found",
-                _ => "invalid_data",
-            },
-            message,
-        ),
+        PluginFileError::Rejected { reason, message } => {
+            SchedulerError::from_stored(&reason, message)
+        }
         PluginFileError::InvalidData => {
             SchedulerError::invalid_data("the delivery history is not a version 1 record")
         }
@@ -404,8 +492,6 @@ fn scheduler_error(error: PluginFileError) -> SchedulerError {
     }
 }
 
-/// Applies `change` to the history under the file lock. `change` returns
-/// whether it modified the runs; an unmodified history is not written back.
 pub async fn update<R: Send + 'static>(
     files: &PluginFiles,
     change: impl FnOnce(&mut Vec<Delivery>) -> Result<(bool, R), SchedulerError> + Send + 'static,
@@ -430,8 +516,8 @@ pub async fn update<R: Send + 'static>(
                         Ok(runs) => runs,
                         Err(error) => {
                             return Err(PluginFileError::Rejected {
-                                reason: "scheduler".into(),
-                                message: error.to_string(),
+                                reason: error.stored_reason().into(),
+                                message: error.message().to_owned(),
                             });
                         }
                     };
@@ -440,8 +526,8 @@ pub async fn update<R: Send + 'static>(
                         Ok((false, value)) => (None, value),
                         Err(error) => {
                             return Err(PluginFileError::Rejected {
-                                reason: "scheduler".into(),
-                                message: error.to_string(),
+                                reason: error.stored_reason().into(),
+                                message: error.message().to_owned(),
                             });
                         }
                     };
@@ -458,11 +544,6 @@ pub async fn update<R: Send + 'static>(
     Ok(result.lock().unwrap().take().expect("one run change value"))
 }
 
-/// Marks the named records released: each keeps its place, its fields and the
-/// `session_origin: launch` it recorded, and stops carrying deletion
-/// authority for its Session (A.7). Idempotent; `true` when any record
-/// changed. An earlier build's reader refuses a file carrying `released` as
-/// invalid data and rewrites nothing (A.7).
 pub fn retire_launch_ownership(
     history: &mut [Delivery],
     retire: &std::collections::HashSet<String>,
@@ -480,7 +561,6 @@ pub fn retire_launch_ownership(
     changed
 }
 
-/// The timestamp field, rendered as the file stores it.
 pub fn stamp(instant: Timestamp) -> String {
     format_instant(instant)
 }
@@ -489,8 +569,6 @@ pub fn stamp(instant: Timestamp) -> String {
 mod tests {
     use super::*;
 
-    /// A record written before this change, with the launch origin and the
-    /// new `released` flag.
     fn launch_record() -> Delivery {
         serde_json::from_value(serde_json::json!({
             "run_id": "run-1",
@@ -511,8 +589,6 @@ mod tests {
         .unwrap()
     }
 
-    /// `released` is valid only on a record that recorded the launch origin
-    /// (A.7): a legacy launch record carries it, a reused one is invalid.
     #[test]
     fn released_is_valid_only_on_a_launch_origin_record() {
         let record = launch_record();
@@ -540,7 +616,7 @@ mod code_tests {
                 reason: code.into(),
                 message: "business refusal".into(),
             });
-            assert_eq!(error.code, code);
+            assert_eq!(error.code(), code);
         }
     }
 }

@@ -1,10 +1,3 @@
-//! Admission slots (#345): Agents keeps a Session's slot while something
-//! holds it, while the Session is loaded, and while it records the close of
-//! a Session whose rows remain (S5c D5); every other slot goes. Clients do
-//! not see slots, so these flows drive Sessions through Rpc and count the
-//! index's map here instead of through a test API. The grace period is
-//! longer than any test: each idle unload pass runs when the test calls it,
-//! so every count is exact.
 use super::{AgentIndex, builder, config};
 use crate::{RunningServer, ServerConfig, agents::SessionSlot};
 use dim_agent_runtime::testing::chain_events;
@@ -27,10 +20,8 @@ use tokio::{net::TcpStream, sync::Notify};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
 const DEADLINE: Duration = Duration::from_secs(20);
-/// The idle unload pass's marks, kept by the test between passes.
 type Marks = HashMap<String, (Arc<SessionSlot>, u64)>;
 
-/// A disposable native store.
 struct Store(PathBuf);
 impl Store {
     fn new() -> Self {
@@ -56,7 +47,6 @@ impl Drop for Store {
     }
 }
 
-/// A protocol v3 client over the WebSocket transport.
 struct Client(WebSocketStream<MaybeTlsStream<TcpStream>>, u64);
 impl Client {
     async fn new(server: &RunningServer) -> Self {
@@ -71,7 +61,6 @@ impl Client {
         assert_eq!(hello["result"]["protocolVersion"], 3, "{hello}");
         client
     }
-    /// The reply to one call; notices in between are skipped.
     async fn rpc(&mut self, method: &str, params: Value) -> Value {
         self.1 += 1;
         let request = json!({"jsonrpc":"2.0","id":self.1,"method":method,"params":params});
@@ -104,7 +93,6 @@ impl Client {
             .await;
         created["sessionId"].as_str().unwrap().to_owned()
     }
-    /// The ids `session.summaries` lists.
     async fn listed(&mut self, method: &str) -> Vec<String> {
         let mut ids: Vec<String> = self
             .ok(method, json!({}))
@@ -152,7 +140,6 @@ async fn a_lagging_attention_watch_can_refresh_without_attaching() {
     server.join().await.unwrap();
 }
 
-/// The slots the index keeps, and how many of them are closed.
 fn slots(index: &AgentIndex) -> (usize, usize) {
     let inner = index.directory.inner.lock().unwrap();
     let closed = inner
@@ -162,7 +149,6 @@ fn slots(index: &AgentIndex) -> (usize, usize) {
         .count();
     (inner.sessions.len(), closed)
 }
-/// The leases on Session `id`, as the pass reads them from its slot.
 fn uses(index: &AgentIndex, id: &str) -> Option<usize> {
     let inner = index.directory.inner.lock().unwrap();
     inner
@@ -170,8 +156,6 @@ fn uses(index: &AgentIndex, id: &str) -> Option<usize> {
         .get(id)
         .map(|slot| slot.uses.load(Ordering::Acquire))
 }
-/// Idle unload passes until `loaded` Sessions remain loaded. A Session that
-/// was just loaded can refuse once while its resume is dispatched.
 async fn settle(index: &AgentIndex, marks: &mut Marks, loaded: usize) {
     tokio::time::timeout(DEADLINE, async {
         loop {
@@ -186,11 +170,6 @@ async fn settle(index: &AgentIndex, marks: &mut Marks, loaded: usize) {
     .unwrap_or_else(|_| panic!("deadline: {loaded} Sessions loaded"));
 }
 
-/// The acceptance flow of #345: many Sessions created, listed, unloaded,
-/// closed and deleted. At every step the slots are those of the loaded
-/// Sessions, of the closed Sessions whose rows remain, and of what a caller
-/// still holds; listing creates none. The closes outlive every pass, and a
-/// Session whose slot went loads again on its next use.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slots_stay_bounded_by_loaded_sessions_and_kept_closes() {
     const N: usize = 12;
@@ -264,12 +243,6 @@ async fn slots_stay_bounded_by_loaded_sessions_and_kept_closes() {
     server.join().await.unwrap();
 }
 
-/// Idle unload §6.1 proves "no lease since the mark" by an unchanged acquire
-/// count, which only holds while the marked slot stays the same: a slot
-/// made anew restarts its count. A Session released outside the pass after
-/// its mark, as a fault or another caller of `unload_if_idle` releases it,
-/// is not loaded, yet its mark keeps the slot through a prune. Restored
-/// within the grace, it is not unloaded by the next pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_mark_keeps_the_slot_of_a_session_released_outside_the_pass() {
     let store = Store::new();
@@ -306,10 +279,6 @@ async fn a_mark_keeps_the_slot_of_a_session_released_outside_the_pass() {
     server.join().await.unwrap();
 }
 
-/// A pass while a restore holds a Session's gate: the Session is not loaded
-/// yet, and only the restoring `acquire` holds its slot. The pass keeps the
-/// slot, so the lease the restore ends with is on the slot the pass reads,
-/// and it holds the Session until the client detaches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pass_during_a_restore_keeps_the_slot_the_restore_holds() {
     let store = Store::new();
@@ -400,11 +369,6 @@ async fn a_cancelled_restore_waiter_does_not_make_the_daemon_idle() {
     server.join().await.unwrap();
 }
 
-/// S5c §3.2 step 1 and idle unload §6.4: a delete that refuses a Session
-/// leaves no slot behind. The leader is unloaded when the delete names it,
-/// so the slot that call would create is one nothing keeps: the refusal
-/// sweeps it like any other unused slot. Its member is loaded, which an
-/// attached client uses, and keeps its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_delete_leaves_no_slot_for_a_session_it_did_not_load() {
     let store = Store::new();
@@ -471,8 +435,6 @@ async fn a_refused_delete_leaves_no_slot_for_a_session_it_did_not_load() {
     server.join().await.unwrap();
 }
 
-/// The member of the leader's delivered request, once the reply reached the
-/// leader.
 async fn poll_member(agent: &dim_agent_runtime::Agent, lead: &str) -> String {
     let session = agent.get_session(lead).unwrap();
     tokio::time::timeout(DEADLINE, async {
@@ -516,9 +478,6 @@ async fn poll_member(agent: &dim_agent_runtime::Agent, lead: &str) -> String {
     .expect("the member reported to the leader")
 }
 
-/// Holds the next restore of one Session in its Session part's apply,
-/// while `acquire` holds the Session's gate and slot. A refused hold fails
-/// the part once released, so the restore loads no Session.
 #[derive(Clone, Default)]
 struct HeldRestore(Arc<HeldState>);
 #[derive(Default)]
@@ -596,13 +555,9 @@ impl DynPlugin for HeldRestorePart {
     }
 }
 
-/// A Session that is being restored owns its project's root from the load that
-/// authorizes that project, so a close of another Session on the same cwd does
-/// not release the root before the restore finishes: the release follows the
-/// last owner's settlement, not a snapshot of the loaded Sessions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closing_session_does_not_release_the_root_a_restore_owns() {
-    use crate::settings::SettingsService;
+    use crate::settings::Settings;
     use dim_agent_capabilities::file_storage::{FileStorage, testing};
 
     let store = Store::new();
@@ -633,24 +588,24 @@ async fn a_closing_session_does_not_release_the_root_a_restore_owns() {
     .unwrap();
     let index = server.root.get::<AgentIndex>().unwrap();
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = store.0.canonicalize().unwrap();
     let first = super::launch(&index, None, &project).await;
     let second = super::launch(&index, None, &project).await;
     let root = settings
-        .project_root(&project)
+        .authorized_projects()
+        .into_iter()
+        .find(|authorized| std::path::Path::new(&authorized.cwd) == project)
+        .map(|authorized| authorized.root)
         .expect("the launches authorized the project");
     assert!(testing::root_held(&files, root));
 
-    // The first Session stays in use, so the idle pass unloads only the second.
     let using = index.acquire(&first).await.unwrap();
     let mut marks = Marks::new();
     settle(&index, &mut marks, 1).await;
     assert!(server.agent().unwrap().get_session(&second).is_none());
     assert!(testing::root_held(&files, root));
 
-    // The second Session restores while the first closes: the restore owns the
-    // cwd before it loads, so the root stays.
     held.hold(&second);
     let restoring = tokio::spawn({
         let index = index.clone();
@@ -678,13 +633,9 @@ async fn a_closing_session_does_not_release_the_root_a_restore_owns() {
     server.join().await.unwrap();
 }
 
-/// A restore whose caller stops waiting still ends the ownership its load
-/// registered once the restore itself is refused: the rollback belongs to the
-/// restore task, before it gives up the Session's gate, not to the caller that
-/// dropped the handle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_restore_settles_the_ownership_of_its_cancelled_caller() {
-    use crate::settings::SettingsService;
+    use crate::settings::Settings;
     use dim_agent_capabilities::file_storage::{FileStorage, testing};
 
     let stored = super::stored().await;
@@ -696,7 +647,7 @@ async fn a_refused_restore_settles_the_ownership_of_its_cancelled_caller() {
         .unwrap();
     let index = server.root.get::<AgentIndex>().unwrap();
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = stored.directory.canonicalize().unwrap();
 
     held.hold(&stored.session);
@@ -708,7 +659,10 @@ async fn a_refused_restore_settles_the_ownership_of_its_cancelled_caller() {
     });
     held.entered().await;
     let root = settings
-        .project_root(&project)
+        .authorized_projects()
+        .into_iter()
+        .find(|authorized| std::path::Path::new(&authorized.cwd) == project)
+        .map(|authorized| authorized.root)
         .expect("the restore authorized the project");
     assert!(testing::root_held(&files, root));
     assert!(

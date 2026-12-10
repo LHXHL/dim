@@ -1,15 +1,3 @@
-//! The MCP area: the effective catalog and the configuration behind each
-//! entry (`mcp.catalog`, `mcp.configuration`, `mcp.update`, `mcp.save`,
-//! `mcp.remove`, `mcp.set_enabled`, `mcp.test`, `mcp.inspect`).
-//!
-//! An entry is one server, named by its id. The catalog reports the effective
-//! configuration, one entry per id, so the adapter groups its servers by
-//! source and reads each entry's configuration once: that read supplies both
-//! the detail lines and the edit document. The edit document is the
-//! `mcp.update` patch — whose omitted fields keep their stored values — never
-//! the projection, which cannot be written back. A plugin entry has no
-//! Settings source, so it has no document and offers no write.
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -25,13 +13,8 @@ use crate::model::session::{
 use crate::sanitize::safe_line;
 use crate::ui::i18n::{t, tf};
 
-/// The owner's sentence for a write against a plugin entry: the client
-/// refuses one before it sends anything, and relays the same words an owner
-/// would.
 const PLUGIN: &str = "plugin MCP entries change through their plugin";
 
-/// One entry's `mcp.configuration` reply: the revision a write takes (absent
-/// for a plugin entry) and the projection a client may show.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Editable {
@@ -40,8 +23,6 @@ pub struct Editable {
     pub configuration: Value,
 }
 
-/// The projection, typed: what a client may show of an entry, with every
-/// secret withheld.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Configuration {
@@ -53,8 +34,6 @@ pub enum Configuration {
         cwd: Option<String>,
         #[serde(rename = "envNames")]
         env_names: Vec<String>,
-        /// The entry's `tools/call` limit in milliseconds; absent means the
-        /// default.
         #[serde(default)]
         timeout: Option<u64>,
         #[serde(rename = "referencedVariables", default)]
@@ -75,8 +54,6 @@ pub struct Remote {
     oauth_configured: bool,
     #[serde(default)]
     oauth: Option<OAuthView>,
-    /// The entry's `tools/call` limit in milliseconds; absent means the
-    /// default.
     #[serde(default)]
     timeout: Option<u64>,
     #[serde(default)]
@@ -112,8 +89,6 @@ impl Configuration {
         }
     }
 
-    /// The configuration lines below the list, as the projection reports
-    /// them: no stored value a secret hides, and no value inferred.
     fn lines(&self) -> Vec<String> {
         let mut lines = match self {
             Self::Stdio {
@@ -207,11 +182,6 @@ impl Configuration {
     }
 }
 
-/// The `mcp.update` patch, mirroring the owner's `ConfigurationPatch`
-/// (`crates/dim-app-server/src/mcp/management.rs`): a field left out keeps
-/// its stored value, a present value replaces it, and a map changes only the
-/// keys it names. The owner's real-daemon test in
-/// `crates/dimcode/tests/cli_flow/mcp.rs` keeps the two in step.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Patch {
@@ -257,7 +227,6 @@ pub struct Patch {
         skip_serializing_if = "Option::is_none"
     )]
     bearer: Option<BearerPatch>,
-    /// A present `null` clears the entry's limit.
     #[serde(
         default,
         deserialize_with = "nullable",
@@ -272,8 +241,6 @@ pub struct Patch {
     oauth: Option<OAuthPatch>,
 }
 
-/// A field the owner takes as a value, never as `null`: present `null` is a
-/// refusal, as it is for the owner's decoder.
 fn non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -282,7 +249,6 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-/// A field the owner takes as nullable: present `null` clears it.
 fn nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -333,8 +299,6 @@ enum OAuthPatch {
     Remove,
 }
 
-/// The add document: the id, the source it saves to, and the definition
-/// `mcp.save` takes.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NewEntry {
@@ -343,9 +307,6 @@ pub struct NewEntry {
     pub configuration: Value,
 }
 
-/// One entry's enablement, as `mcp enable|disable` and the panel's toggle
-/// report it: the source the write went to, the sentence naming the entry,
-/// and what the owner's rules add.
 pub struct Enabled {
     pub source: String,
     pub id: String,
@@ -354,7 +315,6 @@ pub struct Enabled {
 }
 
 impl Enabled {
-    /// The line the standalone command and both `/mcp` clients print.
     pub fn sentence(&self) -> String {
         tf(
             if self.enabled {
@@ -369,7 +329,6 @@ impl Enabled {
         )
     }
 
-    /// What the panel shows as its message: the sentence, then the notes.
     pub fn note(&self) -> String {
         let mut text = self.sentence();
         for note in &self.notes {
@@ -380,15 +339,6 @@ impl Enabled {
     }
 }
 
-/// Enables or disables one entry, as `mcp enable|disable`, both `/mcp`
-/// clients and the panel's toggle do: one owner operation, one set of rules.
-///
-/// `source` is the source the command named or the row reported; without one
-/// the entry is the only one the catalog lists for `id`, and an id more than
-/// one source lists is refused rather than guessed. A disable withdraws the
-/// workspace's enablement when the catalog cannot be read, and a project
-/// enable says what it turned on. A plugin entry is refused before the
-/// write, since its source has no Settings document.
 pub async fn set_enabled(
     client: &mut Client,
     cwd: &str,
@@ -396,9 +346,6 @@ pub async fn set_enabled(
     source: Option<&str>,
     enabled: bool,
 ) -> crate::Result<Enabled> {
-    // Only the workspace's own record can be withdrawn without a readable
-    // source, so a named source that is not the project's cannot take this
-    // path.
     let withdraws_workspace = !enabled && source.is_none_or(|source| source == "project");
     let catalog: Catalog = match client.typed("mcp.catalog", json!({"cwd": cwd})).await {
         Ok(catalog) => catalog,
@@ -424,8 +371,6 @@ pub async fn set_enabled(
     let entry = match resolve(&catalog, id, source) {
         Ok(Some(entry)) => entry,
         Err(sources) => return Err(more_than_one(id, &sources).into()),
-        // A disable of an id no source lists withdraws this workspace's
-        // record and nothing else.
         Ok(None) if withdraws_workspace => {
             let Some(expected) = catalog.project_revision.clone() else {
                 return Err(format!("No MCP server {id:?} in mcp list").into());
@@ -456,7 +401,6 @@ pub async fn set_enabled(
             }
             server.source
         }
-        // A broken entry is not enableable; its own error says why.
         Resolved::Broken(entry) => return Err(entry.error.into()),
     };
     let expected = if source == "project" {
@@ -484,9 +428,6 @@ pub async fn set_enabled(
     })
 }
 
-/// Withdraws this workspace's enablement of `id` at `expected`: the one
-/// write a disable makes without the entry, since only the project record
-/// needs none.
 async fn withdraw(client: &mut Client, cwd: &str, id: &str, expected: String) -> crate::Result<()> {
     client
         .rpc(
@@ -497,18 +438,15 @@ async fn withdraw(client: &mut Client, cwd: &str, id: &str, expected: String) ->
     Ok(())
 }
 
-/// Why an MCP action did not happen.
 pub enum Failure {
-    /// The stored settings changed since they were read: nothing was
-    /// written, and this is the area as it now is, or why the read that
-    /// reports it failed.
     Conflict {
         message: String,
         catalog: Result<Box<Catalog>, String>,
     },
-    /// The action was applied and the read that reports the area failed.
-    ReadFailed { note: Option<String>, error: String },
-    /// The daemon or the owner refused it: nothing was written.
+    ReadFailed {
+        note: Option<String>,
+        error: String,
+    },
     Refused(String),
 }
 
@@ -526,20 +464,18 @@ impl std::fmt::Display for Failure {
     }
 }
 
-/// What an MCP action came to.
 pub enum Answer {
-    /// The area after the action, and what the owner's reply adds beyond it.
     Area {
         catalog: Box<Catalog>,
         note: Option<String>,
     },
-    /// A test's tools, typed, so each surface formats them itself.
-    Tools { id: String, tools: Vec<Tool> },
-    /// An inspect: a detail, not a view.
+    Tools {
+        id: String,
+        tools: Vec<Tool>,
+    },
     Detail(ManagementDetail),
 }
 
-/// What an import does with one entry of the document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportAction {
     Import,
@@ -559,12 +495,10 @@ impl ImportAction {
     }
 }
 
-/// One entry's resolution in `mcp.import.apply`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportResolution {
     pub id: String,
     pub action: ImportAction,
-    /// The id a rename writes under; absent for every other action.
     pub new_id: Option<String>,
 }
 
@@ -578,9 +512,6 @@ impl ImportResolution {
     }
 }
 
-/// One known store `mcp.import.sources` reports. It carries the store's
-/// identity, the file read, its state and how many entries it holds or the
-/// owner's message; never an entry id or a value.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportSource {
@@ -596,8 +527,6 @@ pub struct ImportSource {
 }
 
 impl ImportSource {
-    /// How many entries the store holds, or the owner's message for a store
-    /// that is not ready.
     pub fn detail(&self) -> String {
         match (&self.entries, &self.error) {
             (Some(entries), _) => entries.to_string(),
@@ -633,29 +562,19 @@ struct ImportSources {
     sources: Vec<ImportSource>,
 }
 
-/// The preview `mcp.import.preview` reports: what importing the document
-/// would do to one source, read at `revision`. It names fields and kinds,
-/// never a value.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportPreview {
     pub revision: String,
     pub entries: Vec<ImportEntryPreview>,
-    /// Top-level members other than `mcpServers`; an import does not carry
-    /// them.
     #[serde(default)]
     pub unknown_top_level: Vec<String>,
-    /// With `from`: the digest of the store document the preview read; absent
-    /// for a client-supplied `document`, which the apply carries itself.
     #[serde(default)]
     pub source_revision: Option<String>,
-    /// With `from`: the known store the preview read, named as
-    /// `mcp.import.sources` names it; absent for a client-supplied document.
     #[serde(default)]
     pub store: Option<ImportSourceRef>,
 }
 
-/// One known store's identity and display path, without its entries or state.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportSourceRef {
@@ -665,7 +584,6 @@ pub struct ImportSourceRef {
     pub path: String,
 }
 
-/// One entry's place in the preview.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportEntryPreview {
@@ -673,31 +591,22 @@ pub struct ImportEntryPreview {
     #[serde(default)]
     pub transport: Option<String>,
     pub status: ImportStatus,
-    /// The fields a write would change, with the kind each holds.
     #[serde(default)]
     pub changes: Vec<ImportField>,
-    /// Members the decoder keeps unused or drops.
     #[serde(default)]
     pub unsupported: Vec<ImportUnsupported>,
-    /// How many field names the owner's cap left out of `changes` and
-    /// `unsupported`.
     #[serde(default)]
     pub omitted: usize,
     #[serde(default)]
     pub error: Option<String>,
 }
 
-/// What an import would do with one entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ImportStatus {
-    /// The source already holds this entry and equal content.
     Identical,
-    /// The source would gain this entry.
     Changed,
-    /// The source holds this id with different content.
     Conflict,
-    /// The entry does not decode.
     Invalid,
 }
 
@@ -711,34 +620,27 @@ impl ImportStatus {
         }
     }
 
-    /// Whether an entry with this status is accepted without a flag. A
-    /// conflict or an invalid entry is skipped until a flag names it.
     pub fn imports(self) -> bool {
         matches!(self, Self::Identical | Self::Changed)
     }
 }
 
-/// One field a write would change, with the kind of value it holds.
 #[derive(Debug, Deserialize)]
 pub struct ImportField {
     pub field: String,
     pub kind: String,
 }
 
-/// One entry member the decoder does not act on.
 #[derive(Debug, Deserialize)]
 pub struct ImportUnsupported {
     pub field: String,
     pub effect: UnsupportedEffect,
 }
 
-/// What the decoder does with a member it does not act on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UnsupportedEffect {
-    /// Kept in the entry's extension members and not acted on.
     KeptUnused,
-    /// Dropped by the decoder.
     Dropped,
 }
 
@@ -751,14 +653,11 @@ impl UnsupportedEffect {
     }
 }
 
-/// The apply's reply: the source revision the import wrote.
 #[derive(Debug, Deserialize)]
 pub struct ImportApplied {
     pub revision: String,
 }
 
-/// The known stores of other local clients, read at most once per call. The
-/// owner reads the files; the reply carries no entry and no value.
 pub async fn import_sources(client: &mut Client, cwd: &str) -> crate::Result<Vec<ImportSource>> {
     let reply: ImportSources = client
         .typed("mcp.import.sources", json!({"cwd": cwd}))
@@ -766,8 +665,6 @@ pub async fn import_sources(client: &mut Client, cwd: &str) -> crate::Result<Vec
     Ok(reply.sources)
 }
 
-/// Where an import's document comes from: the client's own text, or one known
-/// store of another local client that the owner reads.
 #[derive(Clone, Copy)]
 pub enum ImportInput<'a> {
     Document(&'a str),
@@ -783,8 +680,6 @@ impl ImportInput<'_> {
     }
 }
 
-/// The entries the request names, previewed against the source `source`
-/// names. It writes and executes nothing.
 pub async fn preview_import(
     client: &mut Client,
     cwd: &str,
@@ -796,10 +691,6 @@ pub async fn preview_import(
     client.typed("mcp.import.preview", params).await
 }
 
-/// Writes the entries `resolutions` accept into `source`, all or nothing, at
-/// the revision the preview read (`expected`). With `from`, it also carries
-/// the store digest the preview answered, so the owner applies the text it
-/// previewed and nothing else. It answers the new revision.
 pub async fn apply_import(
     client: &mut Client,
     cwd: &str,
@@ -823,9 +714,6 @@ pub async fn apply_import(
     Ok(applied.revision)
 }
 
-/// Why an import did not happen, in the CLI's words. A refused entry or
-/// document keeps the owner's sentence, which names the entry and the next
-/// step; the other codes say what the caller must do differently.
 pub fn import_failure(error: crate::Error) -> crate::Error {
     match crate::client::app_error(&error) {
         Some("mcp_settings_conflict") => t(
@@ -840,7 +728,6 @@ pub fn import_failure(error: crate::Error) -> crate::Error {
     }
 }
 
-/// The catalog as its owner reports it.
 pub async fn catalog(client: &mut Client, cwd: &str) -> Result<Catalog, String> {
     client
         .typed("mcp.catalog", json!({"cwd": cwd}))
@@ -848,12 +735,6 @@ pub async fn catalog(client: &mut Client, cwd: &str) -> Result<Catalog, String> 
         .map_err(|error| error.to_string())
 }
 
-/// The effective entry `(id, source)` names, or why the area has none.
-///
-/// `source` is the source the command named or the row reported; without one
-/// the entry is the only one the catalog lists for `id`. A broken entry
-/// answers with its own error: it has no effective configuration to test or
-/// inspect.
 pub async fn target(
     client: &mut Client,
     cwd: &str,
@@ -868,8 +749,6 @@ pub async fn target(
     }
 }
 
-/// The params `mcp.auth.*` and `mcp.disconnect` take for the entry `id`
-/// names: the source a command named or the only one the catalog lists.
 pub async fn target_params(
     client: &mut Client,
     cwd: &str,
@@ -880,7 +759,6 @@ pub async fn target_params(
     Ok(json!({"id": server.id, "source": server.source, "cwd": cwd}))
 }
 
-/// One entry's configuration as its owner reports it.
 pub async fn editable(client: &mut Client, cwd: &str, server: &Server) -> Result<Editable, String> {
     client
         .typed(
@@ -891,10 +769,6 @@ pub async fn editable(client: &mut Client, cwd: &str, server: &Server) -> Result
         .map_err(|error| error.to_string())
 }
 
-/// The edit document, seeded from one configuration read: what the
-/// projection may show, with an empty map for the secrets it withholds.
-/// Stored names are not seeded, since a patch's `null` removes and a
-/// placeholder would be written literally.
 pub fn seed(configuration: &Value) -> Result<Value, String> {
     Ok(match Configuration::decode(configuration)? {
         Configuration::Stdio {
@@ -937,8 +811,6 @@ pub fn seed(configuration: &Value) -> Result<Value, String> {
     })
 }
 
-/// Which conflict a refused write was, since the message names what the
-/// client did not do.
 #[derive(Clone, Copy)]
 enum Conflict {
     Toggle,
@@ -947,9 +819,6 @@ enum Conflict {
     Remove,
 }
 
-/// The area after a refusal, when the owner refused because the settings
-/// changed; any other refusal leaves the draft where it is. A read that
-/// fails is still a conflict, and says why it cannot show the area.
 async fn refused(client: &mut Client, cwd: &str, error: &crate::Error, kind: Conflict) -> Failure {
     if crate::client::app_error(error) != Some("mcp_settings_conflict") {
         return Failure::Refused(error.to_string());
@@ -968,8 +837,6 @@ async fn refused(client: &mut Client, cwd: &str, error: &crate::Error, kind: Con
     }
 }
 
-/// The refusal for an id more than one source lists: it names every source
-/// and the flag that settles one.
 fn more_than_one(id: &str, sources: &[String]) -> String {
     tf(
         "{id} is in more than one MCP source: {sources}. Name one with --source.",
@@ -977,8 +844,6 @@ fn more_than_one(id: &str, sources: &[String]) -> String {
     )
 }
 
-/// The refusal for an id no source lists, or that the source a reader named
-/// does not.
 fn unlisted(id: &str, source: Option<&str>) -> String {
     match source {
         Some(source) => tf(
@@ -992,22 +857,9 @@ fn unlisted(id: &str, source: Option<&str>) -> String {
     }
 }
 
-/// The refusal for an action on one entry that names no source: a row always
-/// carries the source its owner reported, and the adapter never searches the
-/// catalog for one.
 const NO_SOURCE: &str =
     "The action names no MCP source; a row carries the source its owner reported.";
 
-/// Performs `action` for the row it came from, then reads the area back as
-/// its owner reports it.
-///
-/// A toggle and a remove write at the source revision the catalog reports
-/// immediately before them, so the compare-and-swap covers that window only;
-/// both are targeted at one id, so a change elsewhere in the source is not
-/// overwritten. An add checks the id against the same read that supplies its
-/// revision, so a concurrent add of that id fails the swap instead of being
-/// replaced. The write's own answer is kept when the read after it fails; a
-/// read that fails is the answer itself, since nothing was applied.
 pub async fn apply(
     client: &mut Client,
     action: &ManagementAction,
@@ -1016,9 +868,6 @@ pub async fn apply(
     perform(client, action, cwd, row_source(action)?).await
 }
 
-/// Performs `action` for a command line that named `source`, or none: the
-/// resolver then settles the id, and one more than a source lists is refused
-/// rather than guessed.
 pub async fn apply_named(
     client: &mut Client,
     action: &ManagementAction,
@@ -1028,8 +877,6 @@ pub async fn apply_named(
     perform(client, action, cwd, source).await
 }
 
-/// The source of the row `action` came from. A row always carries one, so an
-/// action without it is refused instead of searched for.
 fn row_source(action: &ManagementAction) -> Result<Option<&str>, Failure> {
     let source = match action {
         ManagementAction::Toggle { source, .. }
@@ -1046,8 +893,6 @@ fn row_source(action: &ManagementAction) -> Result<Option<&str>, Failure> {
         .ok_or_else(|| Failure::Refused(t(NO_SOURCE).to_owned()))
 }
 
-/// `apply` for one row or one command line, with the source already decided:
-/// `None` leaves the resolver to settle the id.
 async fn perform(
     client: &mut Client,
     action: &ManagementAction,
@@ -1121,8 +966,6 @@ async fn perform(
             }
             let catalog = catalog(client, cwd).await.map_err(Failure::Refused)?;
             if let Some(existing) = catalog.servers.iter().find(|server| server.id == entry.id) {
-                // A plugin entry is removed through its plugin, so the only
-                // step left is another id.
                 let message = if existing.source == "plugin" {
                     tf(
                         "{id} is already in mcp list; choose another id, or change it through its plugin.",
@@ -1143,7 +986,6 @@ async fn perform(
             } else {
                 catalog.user_revision
             };
-            // Saving over a broken entry of the same source replaces it.
             let replaced = catalog
                 .invalid
                 .iter()
@@ -1171,8 +1013,6 @@ async fn perform(
         }
         ManagementAction::Remove { id, .. } => {
             let catalog = catalog(client, cwd).await.map_err(Failure::Refused)?;
-            // A broken entry is removable, so only a plugin entry is refused
-            // here.
             let source = match resolved(&catalog, id, source)? {
                 Resolved::Server(server) => {
                     if server.source == "plugin" {
@@ -1204,10 +1044,7 @@ async fn perform(
                 return Err(refused(client, cwd, &error, Conflict::Remove).await);
             }
         }
-        // A test executes the stored entry and writes nothing the area
-        // lists, so it answers with its tools and the area is not re-read.
         ManagementAction::Run { id, document, .. } => {
-            // No entry carries a test document and neither client sends one.
             if document.is_some() {
                 return Err(Failure::Refused(
                     t("An MCP server's test takes no input document.").to_owned(),
@@ -1222,8 +1059,6 @@ async fn perform(
             catalog: Box::new(catalog),
             note,
         }),
-        // A read applied nothing, so its failure is the answer itself, not a
-        // report that follows a write.
         Err(error) if matches!(action, ManagementAction::List | ManagementAction::Reload) => {
             Err(Failure::Refused(error))
         }
@@ -1231,7 +1066,6 @@ async fn perform(
     }
 }
 
-/// One entry as a `mcp.test` probe reports it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Probe {
@@ -1253,8 +1087,6 @@ pub struct Tool {
     pub description: Option<String>,
 }
 
-/// One tool as a detail line: its name, then its description when it has
-/// one.
 fn tool_line(tool: &Tool) -> String {
     let name = safe_line(&tool.name);
     match tool.description.as_deref().map(safe_line) {
@@ -1263,8 +1095,6 @@ fn tool_line(tool: &Tool) -> String {
     }
 }
 
-/// The panel's detail for a test's tools: one line per tool, or the
-/// sentence that says there are none.
 pub fn tools_detail(id: &str, tools: &[Tool]) -> ManagementDetail {
     let lines = if tools.is_empty() {
         vec![t("The server exposes no tools.").to_owned()]
@@ -1277,8 +1107,6 @@ pub fn tools_detail(id: &str, tools: &[Tool]) -> ManagementDetail {
     }
 }
 
-/// One tool as the CLI's report row: `name\tdescription` when it has one,
-/// its name alone otherwise.
 pub fn tool_row(tool: &Tool) -> String {
     let name = safe_line(&tool.name);
     match tool.description.as_deref().map(safe_line) {
@@ -1287,7 +1115,6 @@ pub fn tool_row(tool: &Tool) -> String {
     }
 }
 
-/// Why a probe did not connect, in the owner's words when it has them.
 fn probe_failure(probe: &Probe) -> String {
     if let Some(message) = &probe.message {
         return safe_line(message);
@@ -1310,17 +1137,12 @@ fn probe_failure(probe: &Probe) -> String {
     }
 }
 
-/// The one entry `(id, source)` names in `catalog`, or why the area has
-/// none. The answer is kept as one entry so a remove can take a broken one
-/// while every other action refuses it with its own error.
 fn resolved(catalog: &Catalog, id: &str, source: Option<&str>) -> Result<Resolved, Failure> {
     resolve(catalog, id, source)
         .map_err(|sources| Failure::Refused(more_than_one(id, &sources)))?
         .ok_or_else(|| Failure::Refused(unlisted(id, source)))
 }
 
-/// `mcp.test`: the tools a temporary connection found, typed for each
-/// surface to format.
 async fn test(
     client: &mut Client,
     cwd: &str,
@@ -1346,8 +1168,6 @@ async fn test(
     })
 }
 
-/// One entry's `mcp.inspect` reply: the effective configuration and the
-/// Session's live connections. It is a report and is never written back.
 #[derive(Debug, Deserialize)]
 struct Inspection {
     enabled: bool,
@@ -1371,7 +1191,6 @@ struct ConnectionState {
     expired: Option<bool>,
 }
 
-/// `mcp.inspect`: the effective entry and its connections, as a detail.
 async fn inspect(
     client: &mut Client,
     cwd: &str,
@@ -1432,17 +1251,12 @@ async fn inspect(
     }))
 }
 
-/// The entries as the effective catalog reports them, grouped by source and
-/// each with the kinds its source allows.
 pub(super) async fn view(
     client: &mut Client,
     cwd: &str,
     catalog: &Catalog,
     available: &[ActionKind],
 ) -> ManagementView {
-    // A daemon older than `mcp.configuration` lists what its catalog carries:
-    // no entry detail and no edit, and no entry is invalid for the read it
-    // cannot serve.
     let configurations = client.supports(&["mcp.configuration"]);
     let mut groups = Groups::default();
     for source in ["user", "project", "plugin"] {
@@ -1461,8 +1275,6 @@ pub(super) async fn view(
                 None
             };
             match edition {
-                // The daemon cannot read a configuration: the entry is listed
-                // as the catalog reports it.
                 None => lines.push(header(
                     &server.source,
                     &server.transport,
@@ -1478,8 +1290,6 @@ pub(super) async fn view(
                             None,
                         ));
                         lines.extend(configuration.lines());
-                        // A plugin entry has no Settings source, so the
-                        // owner reports no revision for it.
                         if let (Some(revision), false) = (&edition.revision, plugin) {
                             match seed(&edition.configuration) {
                                 Ok(document_value) => {
@@ -1506,8 +1316,6 @@ pub(super) async fn view(
                         lines.push(error);
                     }
                 },
-                // A failed configuration read leaves the entry listed with
-                // what the catalog says, and no edit.
                 Some(Err(error)) => {
                     states.push(EntryState::Invalid);
                     lines.push(header(
@@ -1539,8 +1347,6 @@ pub(super) async fn view(
                 },
             );
         }
-        // A broken entry has no configuration to toggle, edit, test or
-        // inspect. It can be removed, and an add of the same id replaces it.
         for entry in catalog
             .invalid
             .iter()
@@ -1579,9 +1385,6 @@ pub(super) async fn view(
     }
 }
 
-/// The kinds one entry offers: no write for a plugin entry, an edit only
-/// when its configuration read carried a revision, and a test only for a
-/// user entry or an enabled one, as the owner requires.
 fn offers(server: &Server, has_document: bool, available: &[ActionKind]) -> Vec<ActionKind> {
     let plugin = server.source == "plugin";
     let mut kinds = Vec::new();
@@ -1602,8 +1405,6 @@ fn offers(server: &Server, has_document: bool, available: &[ActionKind]) -> Vec<
     kinds
 }
 
-/// One entry's first line: its source, transport and authorization, with
-/// the enablement an inspect runs it with when that differs from the list.
 fn header(source: &str, transport: &str, auth: Option<&Auth>, enabled: Option<bool>) -> String {
     let mut line = format!("{} · {}", safe_line(source), safe_line(transport));
     if let Some(enabled) = enabled {
@@ -1632,8 +1433,6 @@ fn header(source: &str, transport: &str, auth: Option<&Auth>, enabled: Option<bo
     line
 }
 
-/// What each source's application row could not use, as the catalog reports
-/// it.
 fn issues(catalog: &Catalog) -> Vec<String> {
     let mut issues = Vec::new();
     for (source, application) in [
@@ -1663,9 +1462,6 @@ fn issues(catalog: &Catalog) -> Vec<String> {
     issues
 }
 
-/// The document an add starts from: the owner's create shape, filled with
-/// example values. The editor has no transport picker, so the document shows
-/// the stdio form and the design text says how to switch.
 fn create() -> Value {
     json!({
         "id": "example",
@@ -1680,7 +1476,6 @@ fn create() -> Value {
     })
 }
 
-/// Names the owner reports, joined; `—` when it reports none.
 fn names(values: &[String]) -> String {
     if values.is_empty() {
         "—".to_owned()

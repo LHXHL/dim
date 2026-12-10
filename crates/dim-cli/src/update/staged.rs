@@ -1,12 +1,3 @@
-//! The staged npm update. The manager installs the new version into a
-//! directory beside the live package; the update proves the staged tree,
-//! exchanges the two package folders in one atomic call, points the commands at
-//! the new package and asks the new entry point for its version. A failure
-//! before the exchange leaves the live package exactly as it was, so an
-//! interrupted update cannot take the command away, and a manager that reports
-//! success without writing anything fails before the switch rather than after
-//! it.
-
 use super::{Install, run_manager};
 use dim_agent_capabilities::host_platform::ProcessTree;
 use std::path::{Component, Path, PathBuf};
@@ -14,28 +5,16 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
-/// Where an installation keeps staging, inside the installation prefix so that
-/// the staged and live packages share a filesystem and can be exchanged. Each
-/// package identity has its own directory inside it, so an update never reads
-/// or removes what the other one left.
 const STAGING: &str = ".dimcode-staging";
 
-/// What an interruption during the post-switch check reports.
 const INTERRUPTED: &str = "Update interrupted while checking the installed commands";
 
-/// What one staged update left behind.
 enum Outcome {
-    /// The new version is live and verified, with what the update could not do.
     Switched(Vec<String>),
-    /// The previous version is live and staging holds nothing it needs.
     Failed(String),
-    /// A tree exists only in staging, so staging is kept and the message says
-    /// where each version is.
     Stranded(String),
 }
 
-/// Installs the new version beside the live package and switches it in, or
-/// leaves the live package as it was.
 pub(super) async fn update(
     install: &Install,
     cancel: &CancellationToken,
@@ -56,8 +35,6 @@ pub(super) async fn update(
         .map_err(|error| format!("Cannot create {}: {error}", staging.display()))?;
     match replace(install, &staging, cancel).await {
         Outcome::Switched(warnings) => {
-            // A staging directory left behind costs space, not correctness:
-            // the next update clears it.
             finished(&root, &kept);
             Ok(warnings)
         }
@@ -69,21 +46,11 @@ pub(super) async fn update(
     }
 }
 
-/// Drops this package's staging root, and the parent once no package leaves
-/// anything in it. The parent is shared with the other package identity, so it
-/// goes only when it is empty.
 fn finished(root: &Path, kept: &Path) {
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir(kept);
 }
 
-/// Removes what an earlier update of this package staged.
-///
-/// Call it only while holding the installation's exclusive update lease: it
-/// deletes everything under the package's staging root, including the tree a
-/// failed exchange left there, and only that lease ensures no other update of
-/// this prefix is using the root. When that tree is the only copy of the
-/// package, the error names it and the one move that restores it.
 fn clear(install: &Install, root: &Path) -> Result<(), String> {
     if !root.exists() {
         return Ok(());
@@ -105,8 +72,6 @@ fn clear(install: &Install, root: &Path) -> Result<(), String> {
         .map_err(|error| format!("Cannot clear {}: {error}", root.display()))
 }
 
-/// The package folder the two-rename fallback retired, in a staging directory an
-/// earlier update did not finish clearing.
 fn retired(root: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(root).ok()?;
     entries.flatten().find_map(|entry| {
@@ -115,13 +80,10 @@ fn retired(root: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The package directory of `install` under `prefix`.
 fn package_at(prefix: &Path, package: &str) -> PathBuf {
     prefix.join("lib").join("node_modules").join(package)
 }
 
-/// Runs the manager into `staging`, proves the staged tree, switches it in and
-/// proves the result.
 async fn replace(install: &Install, staging: &Path, cancel: &CancellationToken) -> Outcome {
     if let Err(error) = run_manager(install, install.staging_command(staging), cancel.clone()).await
     {
@@ -143,9 +105,6 @@ async fn replace(install: &Install, staging: &Path, cancel: &CancellationToken) 
     if let Err(error) = check_ownership(install, &new) {
         return Outcome::Failed(error);
     }
-    // A live manifest that cannot be read names no command to retire. The
-    // update still replaces the package, which is what repairs such an
-    // installation, and says what it left alone.
     let (retire, warnings) = match declared_commands(&live) {
         Ok(previous) => (
             live_commands(&install.directory, &install.package)
@@ -182,18 +141,11 @@ async fn replace(install: &Install, staging: &Path, cancel: &CancellationToken) 
     Outcome::Switched(warnings)
 }
 
-/// A command an installation provides: the name of one link directly inside a
-/// `bin` directory, and the file inside the package that it runs.
 struct Command {
-    /// One ordinary path component, so every live link is a direct child of the
-    /// installation's `bin` directory.
     name: String,
-    /// Relative to the package directory.
     file: String,
 }
 
-/// The staged package, once it names a newer version of this build's own
-/// channel and has the platform package an installation needs.
 fn staged_version(install: &Install, staged: &Path) -> Result<String, String> {
     let version = manifest_version(staged).map_err(incomplete)?;
     let current = dim_agent_capabilities::build::VERSION;
@@ -212,18 +164,10 @@ fn staged_version(install: &Install, staged: &Path) -> Result<String, String> {
     Ok(version)
 }
 
-/// The one wording every incomplete staged tree reports.
 fn incomplete(error: String) -> String {
     format!("The package manager reported success but the staged package is incomplete: {error}")
 }
 
-/// What only a newer-store startup recovery asks of the staged tree: the
-/// launcher it restarts, a payload that declares support for the store format
-/// the running binary refused, and a release the user did not skip. A
-/// user-initiated update asks for none of them. The version the payload
-/// declares is the one the manager installed, so every check is bound to the
-/// staged tree rather than to a version resolved beforehand: the tag the
-/// manager resolves can name a different release than the registry did.
 fn verify_recovery(
     install: &Install,
     staged: &Path,
@@ -245,7 +189,6 @@ fn verify_recovery(
     verify_store_format(staged, version, recovery.store_format)
 }
 
-/// The version a package's `package.json` declares.
 fn manifest_version(package: &Path) -> Result<String, String> {
     let path = package.join("package.json");
     let text = std::fs::read_to_string(&path)
@@ -259,10 +202,6 @@ fn manifest_version(package: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("{} has no version", path.display()))
 }
 
-/// The commands the manager linked into the staging prefix. npm normalizes a
-/// package's `bin` keys before linking them (`npm-normalize-package-bin`), so
-/// the link names, and not the manifest keys, are what a shell runs: a package
-/// that declares `../bin2/escape` is installed as `bin/escape`.
 fn staged_commands(staging: &Path, staged: &Path) -> Result<Vec<Command>, String> {
     let bin = staging.join("bin");
     let entries = match std::fs::read_dir(&bin) {
@@ -312,8 +251,6 @@ fn no_command(bin: &Path) -> String {
     ))
 }
 
-/// The name of the entry at `path`, which must be one ordinary path component
-/// directly inside its directory.
 fn single(path: &Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?;
     let mut components = Path::new(name).components();
@@ -321,8 +258,6 @@ fn single(path: &Path) -> Option<&str> {
         .then_some(name)
 }
 
-/// `link` with `target` applied, without touching the filesystem, so a link that
-/// leaves its directory is seen for what it is before anything moves.
 fn resolve(link: &Path, target: &Path) -> PathBuf {
     let mut resolved = if target.is_absolute() {
         PathBuf::from("/")
@@ -341,10 +276,6 @@ fn resolve(link: &Path, target: &Path) -> PathBuf {
     resolved
 }
 
-/// The commands the package's own `package.json` declares, normalized the way
-/// npm normalizes them before it links them: `npm-normalize-package-bin` reads
-/// a string as the package name, an array as the basename of each entry, and an
-/// object through the same two steps.
 fn declared_commands(package: &Path) -> Result<Vec<String>, String> {
     let path = package.join("package.json");
     let text = std::fs::read_to_string(&path)
@@ -355,10 +286,6 @@ fn declared_commands(package: &Path) -> Result<Vec<String>, String> {
     Ok(normalized_commands(&value, name))
 }
 
-/// The command names npm installs for a manifest's `bin` field. Mirrors
-/// `npm-normalize-package-bin` 5.0.0 `lib/index.js`: the dispatch at `:5-10`,
-/// the string form at `:12-18`, the array form at `:20-26`, and the key and
-/// target rules of `normalizeObject` at `:33-58`.
 fn normalized_commands(manifest: &serde_json::Value, name: Option<&str>) -> Vec<String> {
     let mut declared: Vec<(String, String)> = Vec::new();
     match manifest.get("bin") {
@@ -392,17 +319,11 @@ fn normalized_commands(manifest: &serde_json::Value, name: Option<&str>) -> Vec<
         .collect()
 }
 
-/// The last component of `path`, with `separator` splitting it, as npm's
-/// `basename` does: a trailing separator is dropped first, and an empty result
-/// means the name normalizes to nothing.
 fn basename(path: &str, separator: char) -> String {
     let path = path.trim_end_matches(separator);
     path.rsplit(separator).next().unwrap_or_default().to_owned()
 }
 
-/// `path` resolved from `/`, as `join('/', path).slice(1)` resolves it: empty
-/// and `.` segments are dropped, and `..` pops one segment without going above
-/// the root.
 fn resolve_from_root(path: &str) -> String {
     let mut resolved: Vec<&str> = Vec::new();
     for segment in path.split('/') {
@@ -417,8 +338,6 @@ fn resolve_from_root(path: &str) -> String {
     resolved.join("/")
 }
 
-/// The commands the live package is installed as: every link in the
-/// installation's `bin` directory that resolves inside it.
 fn live_commands(prefix: &Path, package: &str) -> Vec<String> {
     let live = package_at(prefix, package);
     let Ok(entries) = std::fs::read_dir(prefix.join("bin")) else {
@@ -480,8 +399,6 @@ fn verify_store_format(staged: &Path, version: &str, format: u32) -> Result<(), 
     Ok(())
 }
 
-/// Whether a platform package, which holds the binary behind an entry point,
-/// sits beside the staged package.
 fn platform_package(package: &str, staged: &Path) -> bool {
     let family = package
         .rsplit_once('-')
@@ -499,11 +416,6 @@ fn platform_package(package: &str, staged: &Path) -> bool {
     })
 }
 
-/// Refuses an update that would take a command another package owns. A live
-/// link that exists but does not resolve inside this package belongs to
-/// someone else, and installing over it would remove their command; npm
-/// refuses that install with `EEXIST`. The update fails the same way, before
-/// the switch, and the live tree keeps every link it had.
 fn check_ownership(install: &Install, new: &[Command]) -> Result<(), String> {
     let live = package_at(&install.directory, &install.package);
     let bin = install.directory.join("bin");
@@ -532,16 +444,14 @@ fn check_ownership(install: &Install, new: &[Command]) -> Result<(), String> {
     Ok(())
 }
 
-/// How the live package folder was replaced, so the update can put the
-/// previous one back and say what a failure left behind.
 enum Switch {
-    /// The live folder did not exist, so the staged one was placed.
-    Placed { live: PathBuf },
-    /// The two folders were exchanged in one call, which left the previous one
-    /// in staging.
-    Exchanged { live: PathBuf, staged: PathBuf },
-    /// The filesystem refused the exchange, so the previous folder was retired
-    /// and the staged one renamed into place.
+    Placed {
+        live: PathBuf,
+    },
+    Exchanged {
+        live: PathBuf,
+        staged: PathBuf,
+    },
     Renamed {
         live: PathBuf,
         staged: PathBuf,
@@ -549,7 +459,6 @@ enum Switch {
     },
 }
 
-/// Places the staged package at the live path.
 fn switch_in(live: &Path, staged: &Path, retired: PathBuf) -> Result<Switch, Outcome> {
     if !live.exists() {
         return match std::fs::rename(staged, live) {
@@ -601,8 +510,6 @@ fn switch_in(live: &Path, staged: &Path, retired: PathBuf) -> Result<Switch, Out
 }
 
 impl Switch {
-    /// Puts the previous package back at the live path, and says what the
-    /// installation is left with.
     fn revert(self) -> Result<String, String> {
         match self {
             Switch::Placed { live } => std::fs::remove_dir_all(&live)
@@ -633,8 +540,6 @@ impl Switch {
     }
 }
 
-/// Whether the filesystem or the kernel refused the exchange itself, leaving
-/// both paths as they were, rather than failing to move anything.
 fn refused(error: &std::io::Error) -> bool {
     matches!(
         error.raw_os_error(),
@@ -642,8 +547,6 @@ fn refused(error: &std::io::Error) -> bool {
     )
 }
 
-/// Exchanges two directories in one step, so no observer sees either name
-/// missing.
 #[cfg(target_os = "macos")]
 fn exchange(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
@@ -683,25 +586,16 @@ fn exchange(from: &Path, to: &Path) -> std::io::Result<()> {
     Err(std::io::Error::last_os_error())
 }
 
-/// A platform without a directory exchange keeps the two-rename switch, which
-/// has a window between its two steps.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn exchange(_from: &Path, _to: &Path) -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
-/// A command link the bin pass changed, and what putting it back takes.
 enum BinChange {
-    /// The link was created, so putting it back removes it.
     Added(PathBuf),
-    /// The link pointed at this target, so putting it back relinks it there.
     Replaced(PathBuf, PathBuf),
 }
 
-/// Points every command the new version installs at the new package and drops a
-/// command only the old version installed. A link with the target the new
-/// version needs is left alone, so commands both versions install keep their
-/// inode across the switch.
 fn link_bins(
     prefix: &Path,
     package: &str,
@@ -748,10 +642,6 @@ fn link_bins(
     Ok(())
 }
 
-/// Writes a link to `target` beside `path` and renames it over `path`, so no
-/// observer sees a command that names a link still being written. The link is
-/// written under `staging`, which is on the same filesystem and not on `PATH`:
-/// a crash between the two steps leaves nothing a shell could run.
 fn place_link(path: &Path, target: &str, staging: &Path) -> Result<(), String> {
     let name = path
         .file_name()
@@ -767,7 +657,6 @@ fn place_link(path: &Path, target: &str, staging: &Path) -> Result<(), String> {
     })
 }
 
-/// Puts the command links back the way the switch found them.
 fn undo(changes: &[BinChange], staging: &Path) -> Vec<String> {
     let mut notes = Vec::new();
     for change in changes.iter().rev() {
@@ -786,9 +675,6 @@ fn undo(changes: &[BinChange], staging: &Path) -> Vec<String> {
     notes
 }
 
-/// Runs every command the new version installs and checks that it reports the
-/// version the package declares, which is the proof the switch left a working
-/// command rather than a folder of files.
 async fn verify_entries(
     prefix: &Path,
     new: &[Command],
@@ -809,14 +695,8 @@ async fn verify_entries(
     Ok(())
 }
 
-/// How long a switched-in command gets to answer `--version`: the switch runs to
-/// its end, so the check carries its own bound rather than waiting on one.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What a command reports for `--version`: the last word of its last line. The
-/// check runs in its own process tree, so an interruption or the timeout ends
-/// every process the command started and waits for them before the update rolls
-/// back, releases the lease and exits.
 async fn reported_version(command: &Path, cancel: &CancellationToken) -> Result<String, String> {
     let mut request = tokio::process::Command::new(command);
     request.arg("--version").stdin(std::process::Stdio::null());
@@ -871,7 +751,6 @@ async fn reported_version(command: &Path, cancel: &CancellationToken) -> Result<
         .ok_or_else(|| format!("{} --version printed nothing", command.display()))
 }
 
-/// Joins rollback failures onto the message that caused the rollback.
 fn notes(notes: Vec<String>) -> String {
     if notes.is_empty() {
         String::new()
@@ -894,16 +773,12 @@ mod tests {
         normalized_commands(&manifest, name.as_deref())
     }
 
-    /// The commands as a sorted set: an object map keeps no order, and the
-    /// package manager links them in whatever order it reads the keys.
     fn set(manifest: serde_json::Value) -> Vec<String> {
         let mut commands = declared(manifest);
         commands.sort();
         commands
     }
 
-    /// A staged tree a recovery proof reads: a platform package declaring
-    /// `store_formats`, and the launcher the manager linked.
     fn staged_payload(staged: &Path, version: &str, store_formats: &[u32]) -> Vec<Command> {
         let platform = match std::env::consts::OS {
             "macos" => "darwin",
@@ -1017,8 +892,6 @@ mod tests {
         );
     }
 
-    /// npm drops a key that resolves to `.` or `..`, and an array entry that
-    /// does the same.
     #[test]
     fn a_dot_key_normalizes_to_nothing() {
         assert_eq!(
@@ -1034,8 +907,6 @@ mod tests {
         );
     }
 
-    /// npm resolves the target from `/`, so a path that climbs above the root
-    /// or ends in `..` has nothing left and is dropped.
     #[test]
     fn a_target_that_resolves_to_nothing_is_dropped() {
         assert_eq!(

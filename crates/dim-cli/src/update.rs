@@ -1,9 +1,3 @@
-//! The update check: whether this build's npm channel has a newer version,
-//! and how to install it the way this copy was installed. Alphas follow the
-//! `alpha` dist-tag, betas `beta` and releases `latest`, so a channel only
-//! ever upgrades within itself, as the publish scripts guarantee from the
-//! other side.
-
 #[cfg(unix)]
 mod staged;
 
@@ -14,15 +8,11 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 const PACKAGE: &str = "dimcode";
-/// Alphas ship as their own package with the `dima` command, so they install
-/// beside `dimcode`'s `dim`.
 const ALPHA_PACKAGE: &str = "dimcode-alpha";
 const ALPHA_COMMAND: &str = "dima";
 const REGISTRY: &str = "https://registry.npmjs.org";
 const TIMEOUT: Duration = Duration::from_secs(4);
 
-/// The registry deadline; a debug build takes `DIM_TEST_UPDATE_TIMEOUT_MS` so
-/// a flow can keep it past a loaded runner's scheduling delay.
 fn timeout() -> Duration {
     #[cfg(debug_assertions)]
     if let Some(millis) = std::env::var_os("DIM_TEST_UPDATE_TIMEOUT_MS")
@@ -32,76 +22,48 @@ fn timeout() -> Duration {
     }
     TIMEOUT
 }
-/// The version the user chose to skip, shared with the TypeScript CLI.
 const SKIP_FILE: &str = "upgrade-skip.json";
 
-/// A newer version on this build's channel.
 #[derive(Debug, Clone)]
 pub struct Offer {
     pub current: String,
     pub version: String,
-    /// The command to run: `update` for a recognised installation, else the
-    /// package manager's own command.
     pub manual: String,
-    /// Whether the terminal UI may run the update itself: a recognised
-    /// installation whose server the client manages.
     pub direct: bool,
 }
 
-/// What only a newer-store startup recovery asks of the staged tree.
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recovery {
-    /// The native store format the running binary refused to read and the
-    /// staged release must declare support for.
     pub store_format: u32,
-    /// The version the user skipped, which the recovery must never install:
-    /// the tag the manager resolves can name it even when the registry
-    /// answered a newer one.
     pub skipped: Option<String>,
 }
 
-/// An install of a version with the package manager this copy came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Install {
     pub version: String,
     pub program: PathBuf,
     pub manager: Manager,
-    /// The manager's installation root, outside the packages it replaces.
     pub directory: PathBuf,
-    /// The package this copy was installed from, which names the directory the
-    /// manager installs it into and the commands that start it.
     pub package: String,
-    /// Set only by a newer-store startup recovery; a user-initiated update
-    /// leaves it `None` and so ignores skips by design.
     #[cfg(unix)]
     recovery: Option<Recovery>,
 }
 
-/// How the manager installs the new version.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Manager {
-    /// The manager installs under any prefix it is given, so the update installs
-    /// the new version beside the live package and switches it in afterwards.
-    /// Only unix exchanges the package folder without touching a running image.
     #[cfg(unix)]
     Staged,
-    /// The manager installs only into the layout the update replaces, with
-    /// these arguments before the package.
-    InPlace { arguments: Vec<String> },
+    InPlace {
+        arguments: Vec<String>,
+    },
 }
 
 impl Install {
-    /// The package and channel tag the manager installs.
     fn spec(&self) -> String {
         format!("{}@{}", self.package, self.version)
     }
 
-    /// The manager's arguments for installing the new version into `prefix`
-    /// when that is a staging directory. `--globalconfig` keeps the global npm
-    /// configuration of the live installation: `--prefix` alone points npm at
-    /// `<prefix>/etc/npmrc` and would drop the registry, mirror and credentials
-    /// an operator saved with `npm config set -g`.
     #[cfg(unix)]
     fn staging_command(&self, prefix: &Path) -> Vec<String> {
         let globalconfig = self.directory.join("etc").join("npmrc");
@@ -117,7 +79,6 @@ impl Install {
         ]
     }
 
-    /// The manager's arguments for installing the version where it lives now.
     fn in_place_command(&self) -> Vec<String> {
         match &self.manager {
             #[cfg(unix)]
@@ -138,8 +99,6 @@ impl Install {
     }
 }
 
-/// Whether to check at all: `DIMCODE_UPDATE_CHECK=0` skips it, as do the
-/// TypeScript CLI's `DIMCODE_DISABLE_AUTOUPDATE=1` and `DIMCODE_AUTOUPDATE=0`.
 pub fn enabled() -> bool {
     let is = |name: &str, value: &str| std::env::var_os(name).is_some_and(|v| v == value);
     !is("DIMCODE_UPDATE_CHECK", "0")
@@ -147,14 +106,12 @@ pub fn enabled() -> bool {
         && !is("DIMCODE_AUTOUPDATE", "0")
 }
 
-/// The npm registry, or the mirror named in `DIMCODE_NPM_REGISTRY`.
 pub fn registry() -> String {
     std::env::var("DIMCODE_NPM_REGISTRY")
         .map(|registry| registry.trim_end_matches('/').to_owned())
         .unwrap_or_else(|_| REGISTRY.to_owned())
 }
 
-/// The npm package this copy was started from; the launcher names it.
 fn package() -> Result<String, String> {
     if channel(env!("CARGO_PKG_VERSION")) == "nightly" {
         return Err("To update this nightly, run: curl -fsSL https://raw.githubusercontent.com/arcships/dim/main/scripts/install-nightly.sh | sh".to_owned());
@@ -170,8 +127,6 @@ fn package() -> Result<String, String> {
     Ok((if alpha { ALPHA_PACKAGE } else { PACKAGE }).to_owned())
 }
 
-/// The dist-tag a version upgrades along: its prerelease identifier, or
-/// `latest` for a release.
 pub fn channel(version: &str) -> &str {
     match prerelease(version) {
         Some((identifier, _)) => identifier,
@@ -179,14 +134,12 @@ pub fn channel(version: &str) -> &str {
     }
 }
 
-/// `(identifier, number)` of `X.Y.Z-identifier.N`, `None` for a release.
 fn prerelease(version: &str) -> Option<(&str, u64)> {
     let (_, tail) = version.split_once('-')?;
     let (identifier, number) = tail.split_once('.')?;
     Some((identifier, number.parse().ok()?))
 }
 
-/// `X.Y.Z` of a version; `None` for anything else.
 fn release(version: &str) -> Option<[u64; 3]> {
     let core = version.split('-').next()?;
     let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
@@ -198,7 +151,6 @@ fn release(version: &str) -> Option<[u64; 3]> {
     Some([a, b, c])
 }
 
-/// Whether `candidate` is a newer version of the same channel as `current`.
 pub fn newer(current: &str, candidate: &str) -> bool {
     let (Some(now), Some(next)) = (release(current), release(candidate)) else {
         return false;
@@ -212,7 +164,6 @@ pub fn newer(current: &str, candidate: &str) -> bool {
     }
 }
 
-/// The install by hand from this build's channel.
 fn manual(package: &str, current: &str) -> String {
     match channel(current) {
         "latest" => format!("npm i -g {package}"),
@@ -220,11 +171,6 @@ fn manual(package: &str, current: &str) -> String {
     }
 }
 
-/// How the package manager that installed `exe` installs `version`, told
-/// by where it keeps its global packages; `None` for any other source, such
-/// as a build from this repository. npm uses the command in the prefix that
-/// holds this copy and passes `--prefix`, so the install lands there even
-/// when another Node comes first on `PATH`.
 fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
     let path = exe.to_string_lossy().replace('\\', "/");
     let (program, manager, directory) =
@@ -277,13 +223,8 @@ fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
                 Path::new(prefix).join("bin").join("npm")
             };
             let npm = if npm.is_file() { npm } else { "npm".into() };
-            // Windows npm installs under `<prefix>\node_modules` with command
-            // shims in `<prefix>`, and this process runs from inside the folder
-            // an exchange would replace, so it keeps the in-place install there.
             #[cfg(windows)]
             let manager = in_place(&["install", "-g", "--prefer-online", "--prefix", prefix]);
-            // No unix system keeps an image mapped, so the package folder can be
-            // replaced while this process runs from inside it.
             #[cfg(unix)]
             let manager = Manager::Staged;
             (npm, manager, PathBuf::from(prefix))
@@ -299,7 +240,6 @@ fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
     })
 }
 
-/// How a manager without a staging step is told to install.
 fn in_place(arguments: &[&str]) -> Manager {
     Manager::InPlace {
         arguments: arguments
@@ -309,15 +249,10 @@ fn in_place(arguments: &[&str]) -> Manager {
     }
 }
 
-/// The dist-tag a build upgrades along, `None` when it has none: only a build
-/// the release flow produced upgrades, since a source build's version is the
-/// last released one rather than its own.
 fn upgrade_tag(version: &str, release: bool) -> Option<&str> {
     release.then_some(channel(version))
 }
 
-/// A newer version on the channel of `current` the user has not skipped, or
-/// `None` when there is none or the registry did not answer.
 pub async fn available(home: &Path, current: &str) -> Option<Offer> {
     let tag = upgrade_tag(current, dim_agent_capabilities::build::release())?;
     let package = package().ok()?;
@@ -343,9 +278,6 @@ fn offer(exe: &Path, package: &str, current: &str, version: String) -> Offer {
     }
 }
 
-/// `/update`: a newer version on this build's channel, skipped or not;
-/// `Ok(None)` when this build is the newest. `Err` explains why nothing can
-/// be offered: a source build, or a registry that did not answer.
 pub async fn check(current: &str) -> Result<Option<Offer>, String> {
     let package = package()?;
     let Some(tag) = upgrade_tag(current, dim_agent_capabilities::build::release()) else {
@@ -423,9 +355,6 @@ pub(crate) async fn recover_startup(
         if !newer(current, &version) {
             return Err(format!("The {tag} channel has no release newer than {current}").into());
         }
-        // A shortcut that avoids staging a release already known to be skipped.
-        // The manager resolves the tag again on its own registry, so only the
-        // check against the staged version below decides what gets installed.
         if skipped.as_deref() == Some(version.as_str()) {
             return Err(format!("{version} is marked as skipped").into());
         }
@@ -458,8 +387,6 @@ fn entry_point(package: &str) -> &str {
     }
 }
 
-/// The command word that runs this copy, for a shell: the installation's own
-/// entry point when `exe` is inside an npm package, else its path.
 pub(crate) fn entry(exe: &std::path::Path) -> String {
     let Ok(package) = package() else {
         return exe.display().to_string();
@@ -470,14 +397,10 @@ pub(crate) fn entry(exe: &std::path::Path) -> String {
     }
 }
 
-/// The command that updates this installation: its own entry point, which the
-/// operator runs once every client has exited and the server stopped.
 fn update_command(package: &str) -> String {
     format!("{} update", entry_point(package))
 }
 
-/// What an installation the updater does not recognise may do instead: the
-/// package manager's own command, and a rebuild for a source checkout.
 fn not_installable(package: &str, current: &str) -> String {
     format!(
         "Cannot update this installation automatically. For a package install, run: {}. For a source build, pull and rebuild the source.",
@@ -485,11 +408,6 @@ fn not_installable(package: &str, current: &str) -> String {
     )
 }
 
-/// Updates this installation's package on its current channel, independently
-/// of automatic-check preferences and skipped versions. Unknown installation
-/// layouts return a manual command without installing anything. `invocation`
-/// starts this CLI on the selected home in the commands an error names, and
-/// `signals` cancel the update.
 pub async fn run(invocation: &str, signals: &mut crate::plugins::Signals) -> crate::Result<i32> {
     let package = package()?;
     let current = dim_agent_capabilities::build::VERSION;
@@ -501,9 +419,6 @@ pub async fn run(invocation: &str, signals: &mut crate::plugins::Signals) -> cra
     Ok(0)
 }
 
-/// What starts the updated build in place of this process: the
-/// installation's own entry point, when the update exchanged the package
-/// folder under it. `None` for any other layout, whose user starts it again.
 pub fn restart_launcher() -> Option<PathBuf> {
     let package = package().ok()?;
     let executable = std::env::current_exe().ok()?;
@@ -520,7 +435,6 @@ pub fn restart_launcher() -> Option<PathBuf> {
     })
 }
 
-/// The command word that starts this installation for a shell.
 pub fn entry_command() -> String {
     std::env::current_exe().map_or_else(|_| PACKAGE.to_owned(), |exe| entry(&exe))
 }
@@ -593,13 +507,9 @@ async fn run_install(
 }
 
 const LOCK_FILE: &str = ".dimcode-update.lock";
-/// What a cancelled update reports.
 const INTERRUPTED: &str = "Update interrupted";
-/// How long an update waits for the lock before it refuses: a server that just
-/// stopped can close its connection before the OS releases its lease.
 const LOCK_GRACE: Duration = Duration::from_secs(2);
 
-/// The shared lock this process holds on its installation for its lifetime.
 static LEASE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
 
 fn open_lock(directory: &Path, create: bool) -> std::io::Result<std::fs::File> {
@@ -644,12 +554,6 @@ fn shared(directory: &Path) -> Result<Option<std::fs::File>, String> {
     }
 }
 
-/// Registers this process as a live consumer of the installation it runs
-/// from, in any home, until it exits. An update refuses while any consumer
-/// holds the lease. Does nothing for a source build, a layout the updater
-/// does not recognise, or an installation no update has locked yet. Fails
-/// when the lock file exists but cannot be opened, and while an update is
-/// replacing the installation.
 pub fn hold_installation() -> Result<(), String> {
     let Ok(package) = package() else {
         return Ok(());
@@ -665,12 +569,6 @@ pub fn hold_installation() -> Result<(), String> {
     Ok(())
 }
 
-/// Runs `install`; failures report the last nonempty stderr line.
-/// Cancellation terminates and waits for the installer's process tree.
-///
-/// The installation lock is taken exclusively, so it fails while any other
-/// process (client, server or installer, in any home) uses the installation.
-/// This process's own lease is released for the duration and restored after.
 pub async fn install(
     install: Install,
     invocation: &str,
@@ -700,8 +598,6 @@ async fn install_exclusive(
     result
 }
 
-/// Takes the installation's exclusive lease, returning the lock so it is held
-/// for as long as the caller needs it. Cancellation ends the wait for it.
 async fn lease(
     install: &Install,
     invocation: &str,
@@ -733,7 +629,6 @@ async fn lease(
     }
 }
 
-/// Runs the manager and waits for it, ending its process tree on cancellation.
 async fn run_manager(
     install: &Install,
     args: Vec<String>,
@@ -787,14 +682,11 @@ struct Skipped {
     version: String,
 }
 
-/// The version the user skipped, if any.
 fn skipped(home: &Path) -> Option<String> {
     let text = std::fs::read_to_string(home.join(SKIP_FILE)).ok()?;
     Some(serde_json::from_str::<Skipped>(&text).ok()?.version)
 }
 
-/// Remembers `version` as skipped: only it stays silent, a newer one is
-/// offered again.
 pub fn skip(home: &Path, version: &str) -> std::io::Result<()> {
     let text = serde_json::to_string(&Skipped {
         version: version.to_owned(),
@@ -897,8 +789,6 @@ mod tests {
         assert!(installer(Path::new("/u/dim/target/debug/dimcode"), "dimcode", spec).is_none());
     }
 
-    /// Windows replaces the package folder in place, so its command stays the
-    /// one it always was: no staging prefix and no `--globalconfig`.
     #[cfg(windows)]
     #[test]
     fn the_install_keeps_the_in_place_command_on_windows() {

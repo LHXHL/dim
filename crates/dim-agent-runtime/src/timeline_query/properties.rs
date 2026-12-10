@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{cmp::Ordering, num::NonZeroU64, sync::Arc};
 
-/// A property read at a fixed branch boundary (ADR 022).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimelineQuery {
@@ -106,9 +105,6 @@ pub enum QueryFilter {
         value: QueryOperand,
         text: String,
     },
-    /// A superset of rows whose partition's concatenated property contains every term
-    /// after Unicode lowercasing. Missing partition keys never join different events.
-    /// Consumers must verify their own text; this condition cannot be negated.
     TextCandidate {
         field: String,
         partition_by: Vec<String>,
@@ -132,7 +128,6 @@ pub enum QueryFilter {
     },
 }
 
-/// Missing properties and array projections retain their shape independently of JSON null.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QueryValue {
@@ -142,7 +137,6 @@ pub enum QueryValue {
 }
 
 impl QueryValue {
-    /// Scalar type order; structured values have no scalar order.
     pub fn scalar_kind(&self) -> Option<u8> {
         match self {
             Self::Missing => Some(0),
@@ -160,7 +154,6 @@ impl QueryValue {
         }
     }
 
-    /// Compares scalar properties without converting integers to floating point.
     pub fn scalar_cmp(&self, other: &Self) -> Result<Ordering> {
         let (Some(left_kind), Some(right_kind)) = (self.scalar_kind(), other.scalar_kind()) else {
             return invalid("ordering and grouping require scalar properties");
@@ -194,8 +187,6 @@ impl QueryValue {
         })
     }
 
-    /// A lexicographic key for scalar ordering and grouping, preserving integer precision.
-    /// Objects and array projections cannot be ordered or grouped.
     pub fn scalar_key(&self) -> Result<Vec<u8>> {
         match self {
             Self::Missing => Ok(vec![0]),
@@ -263,7 +254,6 @@ impl QueryValue {
 }
 
 impl QueryComparison {
-    /// Missing, structured and differently typed operands do not match any comparison.
     pub fn matches(self, left: &QueryValue, right: &QueryValue) -> bool {
         let Some(kind) = left.scalar_kind() else {
             return false;
@@ -325,7 +315,6 @@ pub struct QueryPage {
     pub after: Option<QueryCursor>,
 }
 
-/// Continuation data bound to the query and logical scope, without server-side state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryCursor {
@@ -373,7 +362,6 @@ pub struct TimelineQueryReply {
 }
 
 impl QuerySpec {
-    /// Rejects invalid expression combinations before any store work starts.
     pub fn validate(&self, page: Option<&QueryPage>) -> Result<()> {
         let scalar = self.group_by.is_empty()
             && matches!(
@@ -584,16 +572,11 @@ fn invalid<T>(message: &str) -> Result<T> {
     Err(AgentError::InvalidInput(message.into()))
 }
 
-/// Pins the equivalence a store relies on when it compares properties by
-/// `query_match_key` instead of `query_compare` per candidate: `Eq` holds
-/// exactly when both sides hold a match key and the keys are equal (#1473).
 #[cfg(test)]
 mod match_key_proof {
     use super::*;
     use serde_json::{Value, json};
 
-    /// Values that stress integer/float equality, signed zero, precision
-    /// boundaries and text that is not ASCII.
     fn candidates() -> Vec<Value> {
         let mut values = vec![
             Value::Null,
@@ -633,7 +616,6 @@ mod match_key_proof {
         ] {
             values.push(Value::from(integer));
         }
-        // Above `i64::MAX` a JSON number is a `u64`, and `scalar_key` keeps it exact.
         for unsigned in [(1u64 << 63) + 1, u64::MAX, 1u64 << 63] {
             values.push(Value::from(unsigned));
         }
@@ -747,7 +729,6 @@ mod match_key_proof {
         );
     }
 
-    /// The pairs most likely to drift apart, spelled out so a failure is readable.
     #[test]
     fn the_named_edge_pairs_agree() {
         for (left, right, equal) in [
@@ -771,7 +752,6 @@ mod match_key_proof {
                 "{left} = {right}: keys disagree with the comparison"
             );
         }
-        // A missing operand never matches, even against a missing one.
         assert!(!QueryComparison::Eq.matches(&QueryValue::Missing, &QueryValue::Missing));
         assert!(!QueryComparison::Ne.matches(&QueryValue::Missing, &QueryValue::Missing));
         assert_eq!(key(&json!(null)), Some(vec![1]));

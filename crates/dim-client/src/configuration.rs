@@ -1,14 +1,9 @@
-//! One line's adopted configuration, read through `session.model.get`.
 use crate::{
     Client, Result,
     wire::{AdoptedConfiguration, Configuration},
 };
 use serde_json::json;
 
-/// The configuration `branch` adopted at `through`, or at its head when
-/// omitted, with that line's own committed cutoff. The cutoff is the
-/// watermark a client follows from: only that line's later
-/// `context/configured` events apply to it (design §14).
 pub async fn adopted(
     client: &mut Client,
     session_id: &str,

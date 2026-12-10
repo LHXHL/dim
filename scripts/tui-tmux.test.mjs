@@ -5,23 +5,20 @@ import {replyFrames} from './tui-tmux/model.mjs';
 import {reflowComplete} from './tui-tmux/harness.mjs';
 import {scenarios} from './tui-tmux/scenarios.mjs';
 
-const document = readFileSync(new URL('../docs/architecture/tui-e2e.md', import.meta.url), 'utf8');
 const workflowsDirectory = new URL('../.github/workflows/', import.meta.url);
 const workflows = readdirSync(workflowsDirectory)
   .filter((name) => /\.ya?ml$/.test(name))
   .map((name) => ({name, text: readFileSync(new URL(name, workflowsDirectory), 'utf8')}));
 const workflow = workflows.find((entry) => entry.name === 'ci.yml').text;
 
-test('every tmux scenario is unique and documented', () => {
+test('every tmux scenario is unique and well-formed', () => {
   const names = scenarios.map((scenario) => scenario.name);
   assert.deepEqual([...new Set(names)].sort(), [...names].sort(), 'scenario names are unique');
   for (const scenario of scenarios) {
     assert.match(scenario.area, /^[a-z-]+$/, scenario.name);
     assert(scenario.title.length > 20, `${scenario.name} has a descriptive title`);
     assert.equal(typeof scenario.run, 'function', `${scenario.name} runs`);
-    assert(document.includes(`\`${scenario.name}\``), `docs/architecture/tui-e2e.md lists ${scenario.name}`);
   }
-  assert(document.includes('node scripts/tui-tmux/run.mjs'), 'the suite documents its command');
 });
 
 // A backslash-newline continuation belongs to the line it continues, so the

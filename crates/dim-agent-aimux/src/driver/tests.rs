@@ -13,8 +13,6 @@ use serde_json::{Value, json};
 
 use super::*;
 
-/// A transport the test answers itself: the exchange waits for the reply the
-/// test releases, and the reply's body yields the bytes the test pushes.
 struct ScriptedFetch {
     reply: Mutex<Option<tokio::sync::oneshot::Receiver<ScriptedReply>>>,
 }
@@ -111,8 +109,6 @@ fn driver_with(fetch: FetchFunction) -> AimuxDriver {
     }
 }
 
-/// A transport whose reply body is already closed: an exchange that reads a
-/// non-2xx body completes in the poll that produced the headers.
 struct EndedBodyFetch {
     reply: Mutex<Option<tokio::sync::oneshot::Receiver<EndedBodyReply>>>,
 }
@@ -142,8 +138,6 @@ impl Fetch for EndedBodyFetch {
     }
 }
 
-/// A transport the test fails itself: the exchange reports the error the test
-/// releases, and no response headers were produced to report.
 struct FailingFetch {
     reply: Mutex<Option<tokio::sync::oneshot::Receiver<FetchError>>>,
 }
@@ -194,9 +188,6 @@ impl Wake for WakeFlag {
     }
 }
 
-/// Polls `future` the way an executor would and stops at the first `Pending`
-/// poll that woke nothing: the future then waits only for the test's next
-/// signal, so the clock can move without skipping work that was already ready.
 fn poll_until_idle<F: Future + ?Sized>(mut future: Pin<&mut F>) -> Option<F::Output> {
     let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
     let waker = Waker::from(flag.clone());
@@ -211,8 +202,6 @@ fn poll_until_idle<F: Future + ?Sized>(mut future: Pin<&mut F>) -> Option<F::Out
     }
 }
 
-/// Polls `future` once and leaves any wake-up it registers to the next poll:
-/// the task is not run again until the test says so.
 fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
     let waker = Waker::from(Arc::new(WakeFlag(AtomicBool::new(false))));
     future.poll(&mut Context::from_waker(&waker))
@@ -223,9 +212,6 @@ fn next_chunk(stream: &mut ModelStream) -> Option<Result<ModelChunk, HostError>>
     poll_until_idle(next.as_mut()).flatten()
 }
 
-/// Headers inside the header allowance and a first event after the whole
-/// request allowance still starts: the wait for the headers and the wait for
-/// the first event are bounded separately.
 #[tokio::test(start_paused = true)]
 async fn a_delayed_header_reply_still_gets_its_first_event_allowance() {
     let (fetch, reply) = scripted();
@@ -274,9 +260,6 @@ async fn a_delayed_header_reply_still_gets_its_first_event_allowance() {
     assert!(matches!(text, ModelChunk::Text(text) if text == "hello"));
 }
 
-/// Headers inside the allowance and no first event inside its own allowance:
-/// the reply fails as a network failure naming the missing event, not the
-/// headers.
 #[tokio::test(start_paused = true)]
 async fn a_first_event_past_its_own_allowance_fails_as_a_network_failure() {
     let (fetch, reply) = scripted();
@@ -323,9 +306,6 @@ async fn a_first_event_past_its_own_allowance_fails_as_a_network_failure() {
     );
 }
 
-/// A non-2xx response whose error body stalls is read under its own allowance:
-/// the request fails with the HTTP status and the kind that status names, not
-/// as an idle network failure that discards a known status.
 #[tokio::test(start_paused = true)]
 async fn a_stalled_error_body_keeps_the_response_status() {
     let (fetch, reply) = scripted();
@@ -377,10 +357,6 @@ async fn a_stalled_error_body_keeps_the_response_status() {
     assert_eq!(model.status, Some(401));
 }
 
-/// The transport produces the headers at 299 seconds but the task is not
-/// polled again until after the header allowance: the report carries the
-/// instant it was written, so the reply starts and its first event is
-/// measured from that instant.
 #[tokio::test(start_paused = true)]
 async fn a_header_report_read_past_its_allowance_is_on_time() {
     let (fetch, reply) = scripted();
@@ -403,8 +379,6 @@ async fn a_header_report_read_past_its_allowance_is_on_time() {
             body: body.clone(),
         })
         .unwrap();
-    // One poll lets the transport report the headers at 299 seconds; the task
-    // is not polled again until 301, past the header allowance.
     assert!(
         poll_once(invoke.as_mut()).is_pending(),
         "the exchange must stop after the headers"
@@ -431,9 +405,6 @@ async fn a_header_report_read_past_its_allowance_is_on_time() {
     assert!(matches!(text, ModelChunk::Text(text) if text == "hello"));
 }
 
-/// A 401 produced at 299 seconds and read after the header allowance keeps
-/// its status: the report is on time, and the stalled error body still ends
-/// under its own allowance.
 #[tokio::test(start_paused = true)]
 async fn a_header_report_read_past_its_allowance_keeps_the_response_status() {
     let (fetch, reply) = scripted();
@@ -491,9 +462,6 @@ async fn a_header_report_read_past_its_allowance_keeps_the_response_status() {
     assert_eq!(model.status, Some(401));
 }
 
-/// The stream allowance runs from the instant the transport reported the
-/// headers, not from the poll that read the report: headers reported at 299
-/// seconds and read at 301 end the wait at 599, not at 601.
 #[tokio::test(start_paused = true)]
 async fn a_header_report_starts_the_stream_allowance_at_its_instant() {
     let (fetch, reply) = scripted();
@@ -547,9 +515,6 @@ async fn a_header_report_starts_the_stream_allowance_at_its_instant() {
     );
 }
 
-/// The OpenAI Responses startup scan decodes response metadata before it
-/// returns the stream. The wait after the headers ends when the stream
-/// starts, and its failure says so instead of reporting a missing event.
 #[tokio::test(start_paused = true)]
 async fn a_responses_startup_past_its_allowance_names_the_stream_start() {
     let (fetch, reply) = scripted();
@@ -605,8 +570,6 @@ async fn a_responses_startup_past_its_allowance_names_the_stream_start() {
     );
 }
 
-/// A Responses reply that decodes metadata first and delivers output inside
-/// the allowance starts and delivers that output.
 #[tokio::test(start_paused = true)]
 async fn a_responses_start_inside_its_allowance_delivers_the_output() {
     let (fetch, reply) = scripted();
@@ -659,16 +622,10 @@ async fn a_responses_start_inside_its_allowance_delivers_the_output() {
     assert_eq!(text, "hello");
 }
 
-/// The timer that ends the header allowance fires on its next millisecond
-/// tick, so a report written just after the allowance can be read before the
-/// timer fires. It is late by its own instant there too: the wait ends as
-/// missing headers instead of starting a fresh window from a late report.
 #[tokio::test(start_paused = true)]
 async fn a_header_report_written_after_its_allowance_is_late() {
     let (fetch, reply) = scripted();
     let driver = driver(fetch);
-    // Half a tick puts the allowance between two ticks, so the timer fires up
-    // to one tick after it.
     tokio::time::advance(Duration::from_micros(500)).await;
     let mut invoke = driver.invoke(
         Arc::new(request()),
@@ -679,7 +636,6 @@ async fn a_header_report_written_after_its_allowance_is_late() {
         poll_until_idle(invoke.as_mut()).is_none(),
         "the request must wait for its response headers"
     );
-    // The exchange is polled 0.2 ms after the allowance, before its timer.
     tokio::time::advance(stream::STREAM_IDLE_TIMEOUT + Duration::from_micros(200)).await;
     reply
         .send(ScriptedReply {
@@ -714,9 +670,6 @@ async fn a_header_report_written_after_its_allowance_is_late() {
     );
 }
 
-/// The same late report read after the timer tick: the deadline arm rejects a
-/// report stamped after the allowance, so a report's classification does not
-/// depend on which arm polls it first.
 #[tokio::test(start_paused = true)]
 async fn a_header_report_written_after_its_allowance_is_late_after_the_tick() {
     let (fetch, reply) = scripted();
@@ -765,15 +718,10 @@ async fn a_header_report_written_after_its_allowance_is_late_after_the_tick() {
     );
 }
 
-/// A 401 written after the header allowance is late as well: read before the
-/// timer fires, it ends the wait as missing headers, the failure the deadline
-/// arm gives the same report, and it does not keep its status.
 #[tokio::test(start_paused = true)]
 async fn a_late_error_report_fails_as_a_network_failure() {
     let (fetch, reply) = scripted();
     let driver = driver(fetch);
-    // Half a tick puts the allowance between two ticks, so the timer fires up
-    // to one tick after it.
     tokio::time::advance(Duration::from_micros(500)).await;
     let mut invoke = driver.invoke(
         Arc::new(request()),
@@ -784,7 +732,6 @@ async fn a_late_error_report_fails_as_a_network_failure() {
         poll_until_idle(invoke.as_mut()).is_none(),
         "the request must wait for its response headers"
     );
-    // The exchange is polled 0.2 ms after the allowance, before its timer.
     tokio::time::advance(stream::STREAM_IDLE_TIMEOUT + Duration::from_micros(200)).await;
     reply
         .send(ScriptedReply {
@@ -820,8 +767,6 @@ async fn a_late_error_report_fails_as_a_network_failure() {
     );
 }
 
-/// A report written exactly at the allowance is on time in either arm: the
-/// comparison includes the instant, and the reply starts from it.
 #[tokio::test(start_paused = true)]
 async fn a_header_report_written_at_the_allowance_stays_on_time() {
     let (fetch, reply) = scripted();
@@ -837,7 +782,6 @@ async fn a_header_report_written_at_the_allowance_stays_on_time() {
         poll_until_idle(invoke.as_mut()).is_none(),
         "the request must wait for its response headers"
     );
-    // The exchange is polled exactly at the allowance, still before its timer.
     tokio::time::advance(stream::STREAM_IDLE_TIMEOUT).await;
     reply
         .send(ScriptedReply {
@@ -872,15 +816,10 @@ async fn a_header_report_written_at_the_allowance_stays_on_time() {
     assert!(matches!(text, ModelChunk::Text(text) if text == "hello"));
 }
 
-/// The compatible provider returns its stream at the headers, so the exchange
-/// completes in the poll that publishes a report written after the allowance:
-/// the exchange arm must judge that report before it returns the stream.
 #[tokio::test(start_paused = true)]
 async fn a_compatible_exchange_completing_after_its_allowance_is_late() {
     let (fetch, reply) = scripted();
     let driver = driver(fetch);
-    // Half a tick puts the allowance between two ticks, so the timer fires up
-    // to one tick after it.
     tokio::time::advance(Duration::from_micros(500)).await;
     let mut invoke = driver.invoke(
         Arc::new(request()),
@@ -891,7 +830,6 @@ async fn a_compatible_exchange_completing_after_its_allowance_is_late() {
         poll_until_idle(invoke.as_mut()).is_none(),
         "the request must wait for its response headers"
     );
-    // The exchange is polled 0.2 ms after the allowance, before its timer.
     tokio::time::advance(stream::STREAM_IDLE_TIMEOUT + Duration::from_micros(200)).await;
     reply
         .send(ScriptedReply {
@@ -900,8 +838,6 @@ async fn a_compatible_exchange_completing_after_its_allowance_is_late() {
             body: ScriptedBody::default(),
         })
         .unwrap();
-    // One poll reports the headers and returns the stream: there is no second
-    // exchange poll to read the report in.
     let error = match poll_once(invoke.as_mut()) {
         Poll::Ready(Err(error)) => error,
         Poll::Ready(Ok(_)) => panic!("a reply must not start from a late report"),
@@ -923,10 +859,6 @@ async fn a_compatible_exchange_completing_after_its_allowance_is_late() {
     );
 }
 
-/// A non-2xx reply whose error body is already at EOF reads that body and
-/// fails in the poll that publishes its report: while still awaiting headers,
-/// the late report ends the wait as missing headers even though the exchange
-/// is ready in that same poll.
 #[tokio::test(start_paused = true)]
 async fn a_late_error_report_with_a_finished_body_fails_as_missing_headers() {
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -972,9 +904,6 @@ async fn a_late_error_report_with_a_finished_body_fails_as_missing_headers() {
     );
 }
 
-/// An exchange failure with no header report keeps its own classification:
-/// while the task still awaits headers, a transport failure released after the
-/// allowance is not mistaken for missing headers.
 #[tokio::test(start_paused = true)]
 async fn an_exchange_failure_without_a_report_keeps_its_error() {
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -1021,9 +950,6 @@ async fn an_exchange_failure_without_a_report_keeps_its_error() {
     assert_eq!(model.reason.as_deref(), Some("the connection was refused"));
 }
 
-/// A compatible exchange that completes exactly at the allowance is on time:
-/// the comparison includes the instant, so the reply still starts and delivers
-/// its text.
 #[tokio::test(start_paused = true)]
 async fn a_compatible_exchange_completing_at_the_allowance_starts() {
     let (fetch, reply) = scripted();
@@ -1039,7 +965,6 @@ async fn a_compatible_exchange_completing_at_the_allowance_starts() {
         poll_until_idle(invoke.as_mut()).is_none(),
         "the request must wait for its response headers"
     );
-    // The exchange is polled exactly at the allowance, still before its timer.
     tokio::time::advance(stream::STREAM_IDLE_TIMEOUT).await;
     reply
         .send(ScriptedReply {
@@ -1067,7 +992,6 @@ async fn a_compatible_exchange_completing_at_the_allowance_starts() {
     assert!(matches!(text, ModelChunk::Text(text) if text == "hello"));
 }
 
-/// A transport that records every request body and answers from a script.
 struct RecordedFetch {
     replies: Mutex<std::collections::VecDeque<String>>,
     requests: Arc<Mutex<Vec<Value>>>,
@@ -1144,8 +1068,6 @@ async fn chunks(mut stream: ModelStream) -> Vec<Result<ModelChunk, HostError>> {
     chunks
 }
 
-/// The scripted search reply: reasoning with a signature, text with a
-/// non-ASCII citation, a completed web search, and the terminal output array.
 fn search_reply() -> String {
     let citation = json!({
         "type": "url_citation",
@@ -1339,9 +1261,6 @@ async fn official_deepseek_search_projects_provider_output_and_replays_it_in_ord
     );
 }
 
-/// A reply that carries only a URL citation still completes: the source is
-/// model output, and the empty-reply check belongs to a stream with no output
-/// at all.
 #[tokio::test]
 async fn official_deepseek_source_only_reply_completes_with_its_citation() {
     let citation = json!({
@@ -1498,12 +1417,9 @@ async fn an_oversized_response_record_fails_and_is_not_truncated() {
     );
 }
 
-/// The locked aimux release rejects the legacy provider tool combined with the
-/// switch before any exchange; Dim never sends provider tools, so this pins
-/// the dependency contract this route relies on.
 #[tokio::test]
 async fn the_locked_provider_rejects_the_legacy_web_search_tool_with_the_switch() {
-    use aimux_core::{
+    use aimux_provider::{
         LanguageModel as _,
         options::CallOptions,
         shared::provider_namespace,
@@ -1518,7 +1434,7 @@ async fn the_locked_provider_rejects_the_legacy_web_search_tool_with_the_switch(
     .unwrap();
     let model = provider.responses("deepseek-flash");
     let mut options = CallOptions::new(vec![
-        aimux_core::language_model_message::LanguageModelMessage::user_text("q"),
+        aimux_provider::language_model_message::LanguageModelMessage::user_text("q"),
     ]);
     options.provider_options =
         Some(provider_namespace("deepseek", json!({"deepseekWebSearch": true})).unwrap());
@@ -1535,7 +1451,6 @@ async fn the_locked_provider_rejects_the_legacy_web_search_tool_with_the_switch(
     assert!(error.to_string().contains("cannot be combined"), "{error}");
 }
 
-/// One completed reply with no output, enough to drive one exchange.
 fn completed_reply() -> String {
     sse(&[json!({
         "type": "response.completed",
@@ -1565,10 +1480,6 @@ async fn recorded_body(request: ModelRequest, connection: ModelConnection) -> Va
     requests.lock().unwrap()[0].clone()
 }
 
-/// On the official route with the switch on and no function tools, the whole
-/// request body declares `deepseek_web_search` and omits `tool_choice`, which
-/// the official API treats as the automatic selection; a `none` would disable
-/// every tool, search included.
 #[tokio::test]
 async fn official_route_search_without_function_tools_omits_tool_choice() {
     let body = recorded_body(
@@ -1588,8 +1499,6 @@ async fn official_route_search_without_function_tools_omits_tool_choice() {
     );
 }
 
-/// A turn that offers function tools keeps its previous `auto` choice and
-/// declares both its function and the provider search tool.
 #[tokio::test]
 async fn official_route_search_with_function_tools_keeps_auto_choice() {
     let mut request = search_request(Some(true), vec![Message::text(Role::User, "查一下")]);
@@ -1607,9 +1516,6 @@ async fn official_route_search_with_function_tools_keeps_auto_choice() {
     assert_eq!(body["tools"][0]["type"], "function");
 }
 
-/// A search-off turn keeps its exact pre-change body: no search tool is
-/// declared, and `tool_choice` stays `none` without function tools and `auto`
-/// with them.
 #[tokio::test]
 async fn official_route_without_search_keeps_the_exact_request() {
     let without_tools = recorded_body(
@@ -1641,8 +1547,6 @@ async fn official_route_without_search_keeps_the_exact_request() {
     );
 }
 
-/// A non-official Responses endpoint keeps its previous bodies: `none` without
-/// function tools, `auto` with them, and never a provider search tool.
 #[tokio::test]
 async fn non_official_routes_keep_their_exact_requests() {
     let without_tools = recorded_body(
@@ -1669,9 +1573,6 @@ async fn non_official_routes_keep_their_exact_requests() {
     );
 }
 
-/// The suggestion after a search turn clears the one-turn switch the finished
-/// turn left in the cloned metadata: its full body declares no search tool and
-/// keeps the search-off shape.
 #[tokio::test]
 async fn a_suggestion_request_after_a_search_turn_declares_no_search_tool() {
     let turn = search_request(Some(true), vec![Message::text(Role::User, "查一下")]);
@@ -1702,4 +1603,106 @@ async fn a_suggestion_request_after_a_search_turn_declares_no_search_tool() {
             "stream": true
         })
     );
+}
+
+#[tokio::test]
+async fn a_request_started_while_polling_the_stream_is_recorded_once() {
+    use aimux_provider::language_model_message::LanguageModelMessage;
+    use aimux_provider::options::CallOptions;
+    use aimux_provider_utils::observe_leaf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingFetch {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Fetch for CountingFetch {
+        async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(FetchResponse::from_bytes(
+                http::StatusCode::OK,
+                http::HeaderMap::new(),
+                request.url,
+                Bytes::from_static(b"{}"),
+            ))
+        }
+    }
+
+    struct Recording {
+        directory: std::path::PathBuf,
+    }
+
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            let _ = crate::recording::set_request_recording(None);
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    let recording = Recording {
+        directory: std::env::temp_dir()
+            .join(format!("dim-recording-lazy-{}", uuid::Uuid::new_v4())),
+    };
+    crate::recording::set_request_recording(Some(&recording.directory)).unwrap();
+    let capture =
+        crate::recording::capture("lazy-call".into(), false).expect("recording is enabled");
+    capture.input(
+        &CallOptions::new(vec![LanguageModelMessage::user_text("recorded")]),
+        "recording.test",
+        "test-model",
+    );
+    let mut pending = capture.pending();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetch: FetchFunction = Arc::new(CountingFetch {
+        calls: calls.clone(),
+    });
+    let fetch = observe_leaf(Some(fetch));
+    let url = url::Url::parse("http://recording.test/v1/chat/completions").unwrap();
+    let lazy = futures_util::stream::once(async move {
+        let mut response = fetch
+            .fetch(FetchRequest::new(http::Method::POST, url))
+            .await
+            .expect("the counted exchange succeeds");
+        while let Some(chunk) = response.body.next().await {
+            chunk.expect("the counted response body reads");
+        }
+        Ok::<_, AiMuxError>(response.status.as_u16())
+    })
+    .boxed();
+    let mut stream = capture.scope_stream(lazy);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the request must start only when the stream is polled"
+    );
+    assert_eq!(stream.next().await.unwrap().unwrap(), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    pending.cancelled();
+    drop(pending);
+    drop(stream);
+    capture.recorder.try_flush().unwrap();
+    drop(capture);
+
+    let content = std::fs::read_to_string(recording.directory.join("recordings.jsonl")).unwrap();
+    let lines: Vec<Value> = content
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| line["callId"] == "lazy-call")
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "one cancelled lazy call keeps one line: {content}"
+    );
+    assert_eq!(lines[0]["callId"], "lazy-call");
+    assert_eq!(lines[0]["outcome"]["status"], "cancelled");
+    assert_eq!(lines[0]["exchanges"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        lines[0]["exchanges"][0]["request"]["url"],
+        "http://recording.test/v1/chat/completions"
+    );
+    assert_eq!(lines[0]["exchanges"][0]["response"]["status"], 200);
+    assert!(lines[0]["complete"].as_bool().unwrap());
 }

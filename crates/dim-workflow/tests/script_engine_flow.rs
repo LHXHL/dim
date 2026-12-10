@@ -116,7 +116,6 @@ struct FakeState {
     starter_checks: Mutex<usize>,
 }
 
-/// What the fake runner saw when it was asked to deliver one stage input.
 #[derive(Clone, Debug, PartialEq)]
 struct Delivery {
     session_id: String,
@@ -156,8 +155,6 @@ impl Fake {
         *self.state.fail_next.lock().unwrap() += 1;
     }
 
-    /// The statuses the runner answers for successive starting-branch checks;
-    /// absent: present.
     fn starter_statuses(&self, statuses: Vec<StarterStatus>) {
         let mut queue = self.state.starter.lock().unwrap();
         queue.clear();
@@ -184,16 +181,12 @@ impl Fake {
         *self.state.hold.lock().unwrap() = true;
     }
 
-    /// The effective policies created stage Sessions report back, one per
-    /// launch.
     fn policies(&self, policies: [PermissionPolicy; 2]) {
         let mut queue = self.state.policies.lock().unwrap();
         queue.clear();
         queue.extend(policies);
     }
 
-    /// Holds every launch until [`Fake::release_launch`], as a launch the
-    /// Session service has not answered yet.
     fn hold_launch(&self) {
         *self.state.launch_hold.lock().unwrap() = true;
     }
@@ -213,7 +206,6 @@ impl Fake {
         panic!("the stage runner never reached {count} launching stages");
     }
 
-    /// The run's recorded policy each launch read, in launch order.
     fn observed(&self) -> Vec<Option<PermissionPolicy>> {
         self.state.observed.lock().unwrap().clone()
     }
@@ -226,15 +218,11 @@ impl Fake {
         *self.state.archive.lock().unwrap() = Some(archive);
     }
 
-    /// Makes the Running activity write fail by replacing its path with a
-    /// directory, which the release next to the failure removes.
     fn block_activity_write(&self, archive: &Arc<RunArchive>) {
         self.watching(archive.clone());
         *self.state.block_activity.lock().unwrap() = true;
     }
 
-    /// Makes the effective-policy write fail by replacing `run.json` with a
-    /// directory until the runner releases the child.
     fn block_run_write(&self, archive: &Arc<RunArchive>) {
         self.watching(archive.clone());
         *self.state.block_run.lock().unwrap() = true;
@@ -248,7 +236,6 @@ impl Fake {
         self.state.released.lock().unwrap().clone()
     }
 
-    /// Whether each launch carried a reserved prior, in launch order.
     fn priors(&self) -> Vec<bool> {
         self.state.priors.lock().unwrap().clone()
     }
@@ -617,8 +604,6 @@ async fn a_script_runs_stages_and_returns_its_result() {
     ));
 }
 
-/// Records what was announced and, for each announcement, the state the
-/// archive already held when the sink saw it.
 #[derive(Default)]
 struct Announced {
     product: PathBuf,
@@ -875,8 +860,6 @@ async fn a_failed_first_launch_does_not_release_siblings_without_a_policy() {
     );
 }
 
-/// A queued record of the first stage, as a crash between its launch and its
-/// running write leaves it.
 fn queued_activity(prompt: &str, reserved: bool) -> ActivityRecord {
     ActivityRecord {
         format: ACTIVITY_FORMAT.to_string(),
@@ -1255,7 +1238,6 @@ async fn an_uncertain_delivery_is_recorded_as_lost_with_its_child() {
     assert_eq!(activity.error.unwrap().code, "stage_lost");
 }
 
-/// A runner whose child is created and whose input cannot be confirmed.
 struct UncertainDelivery {
     session: StageSession,
 }
@@ -1629,7 +1611,6 @@ async fn a_failed_reservation_write_still_releases_its_child() {
     assert_eq!(activity.session_id.as_deref(), Some("session-0"));
 }
 
-/// A runner whose launch fails after it created the child.
 struct LostLaunch {
     session: StageSession,
 }
@@ -2104,9 +2085,6 @@ async fn a_lost_stage_session_is_recorded_and_not_dispatched_again() {
     assert_eq!(activities[0].error.as_ref().unwrap().code, "stage_lost");
 }
 
-/// A resumed stage whose starting branch closed before it could reconcile
-/// keeps the child Session its `running` record names and releases it, so no
-/// Session outlives the record that points at it.
 #[tokio::test]
 async fn a_resumed_stage_keeps_its_child_when_the_starter_closed() {
     let temp = tempfile::tempdir().unwrap();
@@ -2166,9 +2144,6 @@ async fn a_resumed_stage_keeps_its_child_when_the_starter_closed() {
     assert_eq!(stored.report.state, ReportState::None);
 }
 
-/// A tool-started run that fails before its attempt starts is stopped when
-/// its starting branch is already gone: the failure is not written and no
-/// report is armed.
 #[tokio::test]
 async fn a_failing_tool_run_is_stopped_when_its_starter_is_gone() {
     let temp = tempfile::tempdir().unwrap();
@@ -2193,8 +2168,6 @@ async fn a_failing_tool_run_is_stopped_when_its_starter_is_gone() {
     assert_eq!(stored.report.state, ReportState::None);
 }
 
-/// Startup recovery does not complete a tool-started run whose starting
-/// branch is gone, even when its result committed before its terminal record.
 #[tokio::test]
 async fn startup_recovery_stops_a_tool_run_whose_starter_is_gone() {
     let temp = tempfile::tempdir().unwrap();
@@ -2350,9 +2323,6 @@ async fn the_script_result_must_be_json() {
     );
 }
 
-/// The process `sessions` service as a stage sees it while the line keeps
-/// answering a reloading error: the input is written and publication never
-/// completes.
 #[derive(Default)]
 struct Reloading {
     attempts: Mutex<usize>,
@@ -2461,8 +2431,6 @@ async fn a_cancelled_delivery_stops_retrying_publication() {
     );
 }
 
-/// The process `sessions` service while the first `lookup` never answers, so
-/// the launch is cancelled while locating the input it accepted.
 #[derive(Default)]
 struct LookupHangs {
     lookups: Mutex<usize>,
@@ -2608,8 +2576,6 @@ async fn a_release_the_owner_cannot_confirm_is_recorded_as_lost() {
     assert_eq!(delivered, Err(StageError::Lost));
 }
 
-/// The existence answer of the process `sessions` service about one recorded
-/// child.
 #[derive(Clone, Copy)]
 enum ChildAnswer {
     Present,
@@ -2750,8 +2716,6 @@ async fn a_confirmed_absent_child_answers_absent() {
     assert_eq!(*service.launches.lock().unwrap(), 0);
 }
 
-/// The process `sessions` service that accepted one input and then cannot say
-/// whether the line published it.
 #[derive(Default)]
 struct UnknownPublication {
     launches: Mutex<usize>,
@@ -2860,8 +2824,6 @@ async fn an_accepted_input_with_unknown_publication_is_reconciled_not_failed() {
     );
 }
 
-/// The routed envelope the Sessions face answers for a target owner's failure:
-/// the face's `routed` code beside the code the owner itself reports.
 fn routed(owner_code: &str) -> Value {
     json!({
         "ok": false,
@@ -2875,8 +2837,6 @@ fn routed(owner_code: &str) -> Value {
     })
 }
 
-/// The process `sessions` service of a stage whose routed calls the target
-/// owner refuses.
 #[derive(Default)]
 struct OwnerRefuses {
     lookup: Option<&'static str>,
@@ -2990,9 +2950,6 @@ async fn a_routed_owner_refusal_of_the_input_is_lost_with_its_child() {
     }
 }
 
-/// A tool-started run belongs to the branch that started it: once that branch
-/// is gone, the next stage is refused and the run stops without a result or a
-/// report.
 #[tokio::test]
 async fn a_tool_run_stops_before_the_next_stage_when_its_starting_branch_closes() {
     let temp = tempfile::tempdir().unwrap();
@@ -3030,8 +2987,6 @@ async fn a_tool_run_stops_before_the_next_stage_when_its_starting_branch_closes(
     );
 }
 
-/// A stage already running when the starting branch closes settles first; the
-/// run then stops instead of completing.
 #[tokio::test]
 async fn a_run_whose_starting_branch_closes_during_a_stage_settles_stopped_after_it() {
     let temp = tempfile::tempdir().unwrap();
@@ -3057,8 +3012,6 @@ async fn a_run_whose_starting_branch_closes_during_a_stage_settles_stopped_after
     assert_eq!(activities[0].state, ActivityState::Completed);
 }
 
-/// A management-started run has no starting branch, so it never consults one
-/// and completes even when every branch the runner could name is gone.
 #[tokio::test]
 async fn a_management_run_is_not_stopped_by_a_branch_close() {
     let temp = tempfile::tempdir().unwrap();

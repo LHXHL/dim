@@ -1,12 +1,3 @@
-//! The Workflow area: its saved scripts and the kinds the client can do on
-//! them (`workflow.list`, `workflow.save`, `workflow.enable`,
-//! `workflow.start`, `workflow.status` and `workflow.control`).
-//!
-//! A script is one `.js` file: a user script is enabled by its file, a project
-//! script only after the workspace enables it. The owner parses and validates
-//! every script at the write boundary, so this adapter sends the text and the
-//! name it was asked for and never reads a definition itself.
-
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -20,11 +11,9 @@ use crate::model::session::{
 };
 use crate::ui::i18n::{t, tf};
 
-/// One saved script as `workflow.list` reports it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Entry {
     pub name: String,
-    /// `user` or `project`.
     pub source: String,
     pub enabled: bool,
     #[serde(default)]
@@ -33,47 +22,34 @@ pub struct Entry {
     pub when_to_use: Option<String>,
     #[serde(default)]
     pub phases: Vec<String>,
-    /// Why the owner cannot read the script as a definition.
     #[serde(default)]
     pub problem: Option<Problem>,
 }
 
-/// Why one saved script is not a usable definition.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Problem {
     pub code: String,
     pub message: String,
 }
 
-/// The `workflow.list` reply: the scripts of the user source and of this
-/// workspace's project source.
 #[derive(Debug, Deserialize)]
 struct Catalog {
     #[serde(default)]
     scripts: Vec<Entry>,
 }
 
-/// The scripts as their owner reports them.
 pub struct Listing {
     pub entries: Vec<Entry>,
 }
 
 impl Listing {
-    /// The entry `id` names: one of the panel's ids (`user:<name>`,
-    /// `project:<name>`), or a bare name.
-    ///
-    /// A bare name prefers a user script, then the workspace's project script,
-    /// and an enabled entry first, which is the order the owner starts them in.
     pub fn find(&self, id: &str) -> Option<&Entry> {
         named(&self.entries, id)
     }
 }
 
-/// Why a Workflow action did not produce a view.
 pub enum Failure {
-    /// The action was applied and the read that follows failed.
     ReadFailed { note: Option<String>, error: String },
-    /// The daemon or the owner refused it: nothing was written.
     Refused(String),
 }
 
@@ -85,19 +61,14 @@ impl std::fmt::Display for Failure {
     }
 }
 
-/// What a Workflow action came to.
 pub enum Answer {
-    /// The scripts after the action, and what the owner answered when that is
-    /// more than the list.
     Scripts {
         listing: Listing,
         note: Option<String>,
     },
-    /// An inspect: one script's detail, not a view.
     Detail(ManagementDetail),
 }
 
-/// One run as the recent-run index lists it.
 #[derive(Debug, Deserialize)]
 pub struct Run {
     pub run_id: String,
@@ -109,23 +80,19 @@ pub struct Run {
 }
 
 impl Run {
-    /// When the run ended, or when it was created while it still runs.
     fn instant(&self) -> &str {
         self.ended_at.as_deref().unwrap_or(&self.created_at)
     }
 }
 
-/// `workflow.status` without a run id: the recent runs the index holds.
 #[derive(Debug, Deserialize)]
 struct Recent {
     #[serde(default)]
     runs: Vec<Run>,
 }
 
-/// How many recent runs an inspect lists.
 const RECENT_RUNS: usize = 10;
 
-/// Performs `action`, then reads the area back as its owner reports it.
 pub async fn apply(
     client: &mut Client,
     action: &ManagementAction,
@@ -165,8 +132,6 @@ pub async fn apply(
             ));
         }
         ManagementAction::Inspect { id, .. } => return inspect(client, id, cwd).await,
-        // `management::supported` refuses a kind this area does not offer
-        // before the adapter runs.
         ManagementAction::Remove { .. } => {
             return Err(Failure::Refused(
                 "The Workflow area has no such action.".to_owned(),
@@ -181,7 +146,6 @@ pub async fn apply(
     }
 }
 
-/// The scripts as their owner reports them.
 pub async fn read(client: &mut Client, cwd: &str) -> Result<Listing, String> {
     let catalog: Catalog = client
         .typed("workflow.list", json!({"cwd": cwd}))
@@ -192,11 +156,8 @@ pub async fn read(client: &mut Client, cwd: &str) -> Result<Listing, String> {
     })
 }
 
-/// Enables or disables the project script `id` names in this workspace.
 async fn toggle(client: &mut Client, id: &str, enabled: bool, cwd: &str) -> Result<(), Failure> {
     let name = id.trim_prefix("project:");
-    // The CLI's name is typed, so it is checked against the owner's list
-    // rather than trusted.
     let entries = read(client, cwd).await.map_err(Failure::Refused)?.entries;
     if !entries
         .iter()
@@ -216,7 +177,6 @@ async fn toggle(client: &mut Client, id: &str, enabled: bool, cwd: &str) -> Resu
     Ok(())
 }
 
-/// Creates a script from the add document `{source, name, script}`.
 async fn add(client: &mut Client, input: &Value, cwd: &str) -> Result<(String, String), Failure> {
     let Some(object) = input.as_object() else {
         return Err(Failure::Refused(
@@ -245,7 +205,6 @@ async fn add(client: &mut Client, input: &Value, cwd: &str) -> Result<(String, S
     Ok((source.to_owned(), saved))
 }
 
-/// Replaces the script `id` names from a document `{script}`.
 async fn save_document(
     client: &mut Client,
     id: &str,
@@ -263,7 +222,6 @@ async fn save_document(
     write_script(client, cwd, &source, &name, script, true).await
 }
 
-/// Writes one script through `workflow.save` and answers the name it saved.
 pub async fn write_script(
     client: &mut Client,
     cwd: &str,
@@ -288,21 +246,16 @@ pub async fn write_script(
     Ok(saved.name)
 }
 
-/// What `workflow.save` answers.
 #[derive(Debug, Deserialize)]
 struct Saved {
     name: String,
 }
 
-/// What `workflow.start` answers.
 #[derive(Debug, Deserialize)]
 struct Started {
     run_id: String,
 }
 
-/// The entry `id` names: `source:name`, or a bare name in the owner's start
-/// order (an enabled user script, a user script, an enabled project script,
-/// a project script).
 fn named<'a>(entries: &'a [Entry], id: &str) -> Option<&'a Entry> {
     let find = |source: &str, name: &str, enabled: Option<bool>| {
         entries.iter().find(|entry| {
@@ -324,14 +277,11 @@ fn named<'a>(entries: &'a [Entry], id: &str) -> Option<&'a Entry> {
     .find_map(|(source, enabled)| find(source, id, Some(enabled)))
 }
 
-/// Why `id` names no script.
 fn not_found(id: &str) -> Failure {
     let name = id.rsplit(':').next().unwrap_or(id);
     Failure::Refused(format!("No workflow script is named {name}."))
 }
 
-/// Starts the script `id` names with `args`, and answers the name and the run
-/// the owner started.
 async fn start(
     client: &mut Client,
     id: &str,
@@ -347,8 +297,6 @@ async fn start(
         "cwd": cwd,
         "args": args.cloned().unwrap_or_else(|| json!({})),
     });
-    // A panel start reports to the Session's line, which is how `/tasks` finds
-    // the run; the command line has no Session and reports nowhere.
     if let Some(line) = line {
         request["report_to"] = json!({
             "session_id": line.session_id,
@@ -362,7 +310,6 @@ async fn start(
     Ok((entry.name.clone(), started.run_id))
 }
 
-/// One script's recent runs, or its detail when the owner lists none.
 async fn inspect(client: &mut Client, id: &str, cwd: &str) -> Result<Answer, Failure> {
     let entries = read(client, cwd).await.map_err(Failure::Refused)?.entries;
     let entry = named(&entries, id).ok_or_else(|| not_found(id))?;
@@ -393,7 +340,6 @@ async fn inspect(client: &mut Client, id: &str, cwd: &str) -> Result<Answer, Fai
     }))
 }
 
-/// The scripts as entries, with the kinds the daemon can serve.
 pub(super) fn view(listing: &Listing, available: &[ActionKind], cwd: &str) -> ManagementView {
     let mut groups = Groups::default();
     for entry in &listing.entries {
@@ -432,14 +378,10 @@ pub(super) fn view(listing: &Listing, available: &[ActionKind], cwd: &str) -> Ma
     }
 }
 
-/// The id a panel action carries back: the source and the name.
 fn id_of(entry: &Entry) -> String {
     format!("{}:{}", entry.source, entry.name)
 }
 
-/// The kinds one entry offers before the daemon's advertisement is applied:
-/// an invalid script never starts, and a project script starts only after it
-/// is enabled.
 fn kinds(entry: &Entry) -> &'static [ActionKind] {
     match (
         entry.source.as_str(),
@@ -453,8 +395,6 @@ fn kinds(entry: &Entry) -> &'static [ActionKind] {
     }
 }
 
-/// What a script says about itself: its description, the phases it declares,
-/// where it is saved and why it cannot be run.
 fn detail_lines(entry: &Entry, cwd: &Path) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(description) = &entry.description
@@ -485,23 +425,18 @@ fn detail_lines(entry: &Entry, cwd: &Path) -> Vec<String> {
     lines
 }
 
-/// Where a project script is saved: the fixed project layout of
-/// `docs/design/plugins/Workflow.md` §4.
 pub fn project_path(cwd: &Path, name: &str) -> PathBuf {
     cwd.join(".dimcode")
         .join("workflows")
         .join(format!("{name}.js"))
 }
 
-/// Where a user script is saved under the product home.
 pub fn user_path(home: &Path, name: &str) -> PathBuf {
     home.join("workflow")
         .join("scripts")
         .join(format!("{name}.js"))
 }
 
-/// The add document: a new script in the user source, with the metadata an
-/// author starts from.
 fn create() -> Value {
     json!({
         "source": "user",
@@ -529,8 +464,6 @@ mod tests {
         }
     }
 
-    /// A project script is toggleable in every state, starts only when it is
-    /// valid and enabled, and an invalid script is never started.
     #[test]
     fn kinds_follow_validity_and_enablement() {
         assert_eq!(
@@ -548,7 +481,6 @@ mod tests {
         );
     }
 
-    /// A bare name prefers the user script, then the workspace's project one.
     #[test]
     fn a_bare_name_prefers_the_user_script() {
         let listing = Listing {

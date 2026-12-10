@@ -1,6 +1,3 @@
-//! The sessionless workspace file search `workspace.files.search`
-//! (WorkspaceTools §1): the same candidates as `session.files.search` over one
-//! shared index, its limits, its `cwd` rule, and its local-only admission.
 use super::*;
 use dim_agent_capabilities::{
     model_provider::ModelProviderPlugin, timeline_tree::BranchToolConfig,
@@ -8,8 +5,6 @@ use dim_agent_capabilities::{
 };
 use std::path::{Path, PathBuf};
 
-/// A product home, so `HostPlatform`, Settings and the Web entry are
-/// assembled beside the search's own row.
 fn home() -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let home = std::env::temp_dir().join(format!("dim-workspace-files-{}", uuid::Uuid::new_v4()));
@@ -18,8 +13,6 @@ fn home() -> PathBuf {
     home
 }
 
-/// The model catalog the mock hosts serve: one selectable model, so
-/// `session.create` resolves without a model file. No request reaches it.
 fn configured_models() -> Arc<dim_agent_aimux::AimuxModels> {
     Arc::new(
         dim_agent_aimux::AimuxModels::from_config(
@@ -42,8 +35,6 @@ fn config(home: &Path) -> ServerConfig {
     ServerConfig {
         model_catalog: Some(models),
         target_home: Some(home.to_owned()),
-        // Under /tmp so the socket path stays below SUN_LEN; the server
-        // creates the missing parent 0700.
         unix_path: Some(
             PathBuf::from("/tmp").join(format!("dws-{}/server.sock", uuid::Uuid::new_v4())),
         ),
@@ -62,9 +53,6 @@ fn config(home: &Path) -> ServerConfig {
     }
 }
 
-/// The local execution assembly: the WorkspaceTools Session part provides the
-/// Session `ToolHost`, so this launcher installs no `tool_host` value of its
-/// own (`shell_input.rs`'s launcher, without its probe parts).
 async fn launch_server(home: &Path, web_assets: Option<PathBuf>) -> RunningServer {
     let mut config = config(home);
     config.web_assets = web_assets;
@@ -83,13 +71,10 @@ async fn launch_server(home: &Path, web_assets: Option<PathBuf>) -> RunningServe
     serve(builder, config).await.unwrap()
 }
 
-/// A server whose Sessions mount WorkspaceTools, so `session.files.search`
-/// and `workspace.files.search` can be compared over the same tree.
 async fn launch(home: &Path) -> RunningServer {
     launch_server(home, None).await
 }
 
-/// A tree with several ranks of one query, plus one file outside it.
 fn tree() -> PathBuf {
     let root = std::env::temp_dir().join(format!("dim-workspace-tree-{}", uuid::Uuid::new_v4()));
     for (path, content) in [
@@ -112,10 +97,6 @@ fn candidates(value: &Value) -> &Vec<Value> {
         .unwrap_or_else(|| panic!("{value}"))
 }
 
-/// Without a Session the method answers exactly what `session.files.search`
-/// answers for a Session on the same tree, and both read one index: a file
-/// that appears after the Session's walk is not offered by the second
-/// method's first call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workspace_search_matches_the_session_search_and_shares_its_index() {
     let home = home();
@@ -156,9 +137,6 @@ async fn workspace_search_matches_the_session_search_and_shares_its_index() {
     assert_ok(&session_search);
     assert!(!candidates(&session_search).is_empty(), "{session_search}");
 
-    // The Session's walk is the index's walk. A file written after it is not
-    // offered by the second method before the TTL expires, so a second index
-    // (the Session part building its own) would fail here.
     std::fs::write(root.join("late-notes.txt"), "late").unwrap();
     let late = client
         .rpc(
@@ -185,7 +163,6 @@ async fn workspace_search_matches_the_session_search_and_shares_its_index() {
         "the same tree and query rank the same"
     );
 
-    // Both entry points share the limit rule: 0 answers the first candidate.
     let zero = client
         .rpc(
             "session.files.search",
@@ -201,8 +178,98 @@ async fn workspace_search_matches_the_session_search_and_shares_its_index() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `limit` defaults to 20 and clamps to `1..=50` on both methods, so 0 answers
-/// one candidate; a negative value is the caller's error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_changes_lists_only_modified_and_added_paths_inside_its_workspace() {
+    let home = home();
+    let server = launch(&home).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let root = tree();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    let cwd = root.join("src");
+    let created = client.rpc("session.create", json!({"cwd": cwd})).await;
+    assert_ok(&created);
+    let session = &created["result"]["sessionId"];
+    let method = "session.files.changes";
+    let params = json!({"sessionId": session});
+    let outside_git = client.rpc(method, params.clone()).await;
+    assert_eq!(
+        outside_git["result"],
+        json!({"kind": "not_repository"}),
+        "{outside_git}"
+    );
+
+    git(&["init"]);
+    std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+    std::fs::write(root.join(".gitattributes"), "*.rs filter=test\n").unwrap();
+    std::fs::write(cwd.join("deleted.txt"), "to delete").unwrap();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "-m",
+        "Initial",
+    ]);
+    let clean = client.rpc(method, params.clone()).await;
+    assert_eq!(
+        clean["result"],
+        json!({"kind": "repository", "files": []}),
+        "{clean}"
+    );
+
+    std::fs::write(cwd.join("notes/main.rs"), "unstaged").unwrap();
+    std::fs::write(cwd.join("notes_helper.rs"), "staged").unwrap();
+    std::fs::write(cwd.join("notes/new file.rs"), "staged new").unwrap();
+    git(&["add", "src/notes_helper.rs", "src/notes/new file.rs"]);
+    std::fs::write(cwd.join("scratch.rs"), "untracked").unwrap();
+    std::fs::write(cwd.join("ignored.txt"), "ignored").unwrap();
+    std::fs::write(root.join("notes.txt"), "outside workspace").unwrap();
+    std::fs::remove_file(cwd.join("deleted.txt")).unwrap();
+    git(&["config", "filter.test.clean", "touch git-filter-ran; cat"]);
+
+    let changes = client.rpc(method, params).await;
+    assert_ok(&changes);
+    assert!(!root.join("git-filter-ran").exists());
+    assert!(!cwd.join("git-filter-ran").exists());
+    assert_eq!(changes["result"]["kind"], "repository");
+    let mut files = changes["result"]["files"].as_array().unwrap().clone();
+    files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    assert_eq!(
+        files,
+        vec![
+            json!({"path":"notes/main.rs", "status":"modified"}),
+            json!({"path":"notes/new file.rs", "status":"added"}),
+            json!({"path":"notes_helper.rs", "status":"modified"}),
+            json!({"path":"scratch.rs", "status":"added"}),
+        ]
+    );
+    let refused = client
+        .rpc(method, json!({"sessionId": session, "cwd": root}))
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "invalid_params",
+        "{refused}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn search_limit_defaults_clamps_and_refuses_a_negative() {
     let home = home();
@@ -241,7 +308,6 @@ async fn search_limit_defaults_clamps_and_refuses_a_negative() {
     assert_ok(&zero);
     assert_eq!(candidates(&zero).len(), 1, "{zero}");
 
-    // The Session method keeps the answer it always had on the same tree.
     let created = client.rpc("session.create", json!({"cwd": root})).await;
     assert_ok(&created);
     let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
@@ -271,8 +337,6 @@ async fn search_limit_defaults_clamps_and_refuses_a_negative() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `cwd` must be absolute, canonical and a directory; a refusal registers no
-/// project with Settings, and a successful search does not either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workspace_search_requires_an_absolute_existing_directory() {
     let home = home();
@@ -325,12 +389,22 @@ async fn workspace_search_requires_an_absolute_existing_directory() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `hello.features` lists the method on a local v3 connection; the Web entry
-/// does not serve it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn workspace_search_is_local_only() {
+async fn web_can_search_only_an_authorized_project_without_starting_a_session() {
     let home = home();
     let assets = super::web_entry::frontend_fixture();
+    let root = tree().canonicalize().unwrap();
+    let other = tree().canonicalize().unwrap();
+    let previous = launch_server(&home, Some(assets.clone())).await;
+    let mut previous_client = Client::new_version(&previous, false, 3).await;
+    let created = previous_client
+        .rpc("session.create", json!({"cwd": root}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap();
+    previous.shutdown();
+    previous.join().await.unwrap();
+
     let server = launch_server(&home, Some(assets.clone())).await;
     let mut local = Client::new_version(&server, false, 3).await;
     assert!(
@@ -408,8 +482,51 @@ async fn workspace_search_is_local_only() {
         "{refused}"
     );
 
+    std::fs::write(root.join(".env"), "private").unwrap();
+    std::fs::write(other.join("outside-only.txt"), "outside").unwrap();
+    std::os::unix::fs::symlink(&other, root.join("outside")).unwrap();
+    std::os::unix::fs::symlink(other.join("outside-only.txt"), root.join("linked.txt")).unwrap();
+    let search = "workspace.files.search_project";
+    assert!(web.features.as_array().unwrap().contains(&json!(search)));
+    let before = local.rpc("settings.projects", json!({})).await;
+    assert_eq!(before["result"], json!({"projects": []}));
+    let summaries = web.rpc("session.summaries", json!({})).await;
+    assert_ok(&summaries);
+    assert_eq!(summaries["result"][0]["sessionId"], session_id);
+    let nested = web
+        .rpc(search, json!({"cwd": root, "query": "main.rs"}))
+        .await;
+    assert_eq!(
+        candidates(&nested),
+        &vec![json!({
+            "relativePath": "src/notes/main.rs", "absolutePath": root.join("src/notes/main.rs"), "dir": false
+        })]
+    );
+    for query in ["outside", "linked.txt", ".env", "../", "outside/"] {
+        let excluded = web.rpc(search, json!({"cwd": root, "query": query})).await;
+        assert!(candidates(&excluded).is_empty(), "{excluded}");
+    }
+    let projects = local.rpc("settings.projects", json!({})).await["result"].clone();
+    for cwd in [other.clone(), root.join("docs"), root.join("outside")] {
+        let denied = web.rpc(search, json!({"cwd": cwd, "query": "notes"})).await;
+        assert_eq!(
+            denied["error"]["data"]["appError"], "project_not_authorized",
+            "{denied}"
+        );
+    }
+    assert_eq!(
+        web.rpc("session.summaries", json!({})).await["result"],
+        summaries["result"]
+    );
+    assert_eq!(
+        local.rpc("settings.projects", json!({})).await["result"],
+        projects
+    );
+
     server.shutdown();
     server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&other);
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&assets);
 }

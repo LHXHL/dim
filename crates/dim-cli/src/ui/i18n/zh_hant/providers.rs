@@ -25,7 +25,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Model list refreshed" => "模型清單已重新整理",
         "Model list refresh failed: {reason}" => "無法重新整理模型清單：{reason}",
         "Refreshing model list… · esc close" => "正在重新整理模型清單… · Esc 關閉",
-        // providers_panel.rs
         "Providers" => "模型供應商",
         "Enter open · Esc clear/close" => "Enter 開啟 · Esc 清除/關閉",
         "↑↓/Tab move · Enter activate · Ctrl+R reread · Esc back" => {
@@ -52,7 +51,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "error" => "錯誤",
         "not connected" => "未連線",
         "Add custom provider" => "新增自訂模型供應商",
-        // oauth_view.rs
         "Checking account…" => "正在查詢帳號…",
         "Not signed in" => "未登入",
         "Signed in as {account}" => "已登入：{account}",

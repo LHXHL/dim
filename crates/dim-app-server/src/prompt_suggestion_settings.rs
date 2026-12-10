@@ -1,18 +1,43 @@
-//! The `prompt-suggestion` Settings source.
-//!
-//! The source is a declared Settings document (`prompt-suggestion.json`, user
-//! scope only) with the feature's switch and its length limit. The App Server
-//! owns the source; PromptSuggestion's Session part reads the host port at
-//! each decision ([PromptSuggestion](../../../docs/design/plugins/PromptSuggestion.md)).
-use crate::settings::{Settings, SettingsScope, SourceDeclaration};
+use crate::settings::{
+    ReadSettings, Settings, SettingsFaceError, SettingsScope, SourceDeclaration, SourceId,
+};
+use dim_agent_capabilities::host::{HostError, HostFuture, cancelled_on};
 use dim_agent_capabilities::prompt_suggestion::{
-    PromptSuggestionSettingsError, PromptSuggestionSettingsHost, SOURCE,
+    PromptSuggestionConfig, PromptSuggestionSettings, PromptSuggestionSettingsRead, SOURCE,
 };
 use dim_agent_runtime::Names;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::json;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+struct PromptSuggestionSettingsOwner {
+    settings: Arc<Settings>,
+    source: SourceId,
+}
+
+impl PromptSuggestionSettingsRead for PromptSuggestionSettingsOwner {
+    fn read(&self, cancel: CancellationToken) -> HostFuture<'_, PromptSuggestionConfig> {
+        Box::pin(async move {
+            let document = self
+                .settings
+                .read(
+                    ReadSettings {
+                        source: self.source.clone(),
+                        scope: SettingsScope::User,
+                    },
+                    cancelled_on(&cancel),
+                )
+                .await
+                .map_err(|error| match error {
+                    SettingsFaceError::Cancelled => HostError::Cancelled(error.to_string()),
+                    error => HostError::failed(error.to_string()),
+                })?;
+            serde_json::from_value(document).map_err(|error| HostError::failed(error.to_string()))
+        })
+    }
+}
 
 pub struct PromptSuggestionSettingsPlugin {
     settings: Key<Settings>,
@@ -36,7 +61,7 @@ impl DynPlugin for PromptSuggestionSettingsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
-            settings.register(
+            let source = settings.register(
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),
@@ -58,23 +83,10 @@ impl DynPlugin for PromptSuggestionSettingsPlugin {
                     user_only: Vec::new(),
                 },
             )?;
-            let host = PromptSuggestionSettingsHost::new(Arc::new(move |cancel| {
-                let settings = settings.clone();
-                Box::pin(async move {
-                    let snapshot = settings
-                        .read(SOURCE, SettingsScope::User, &cancel)
-                        .await
-                        .map_err(|error| PromptSuggestionSettingsError::Failed {
-                            message: error.to_string(),
-                        })?;
-                    serde_json::from_value(snapshot.document).map_err(|error| {
-                        PromptSuggestionSettingsError::Failed {
-                            message: error.to_string(),
-                        }
-                    })
-                })
-            }));
-            dim_agent_capabilities::prompt_suggestion::provide_settings(ctx, &host)?;
+            let owner = Arc::new(PromptSuggestionSettingsOwner { settings, source });
+            ctx.provide_as::<PromptSuggestionSettings>(Arc::new(PromptSuggestionSettings::new(
+                owner,
+            )))?;
             Ok(Effect::Done)
         })
     }

@@ -9,7 +9,6 @@ const SESSIONS: u64 = 100;
 const STEPS: u64 = 3;
 const EPOCH_MS: u64 = 1_700_000_000_000;
 
-/// The same schedule and payloads generate both the input and the reopen oracle.
 fn session_events(index: u64) -> Vec<StoredEvent> {
     let mut events = Vec::new();
     let mut messages = Vec::new();
@@ -95,7 +94,6 @@ fn session_events(index: u64) -> Vec<StoredEvent> {
             }],
         }));
         messages.push(Message::text(Role::Assistant, text));
-        // Prepare and call publish atomically; the trace names its original opaque event ID.
         let prepare = &mut events[first as usize + 1];
         prepare.batch_end += 1;
         prepare.trace = Some(TimelineTrace {
@@ -197,7 +195,6 @@ pub(super) async fn run() -> std::result::Result<(), Error> {
     Ok(())
 }
 
-/// Isolate the existing public decode/write cost ahead of a format conversion decision.
 async fn copy_sessions(source: &Path) -> std::result::Result<f64, Error> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("copy.sqlite");
@@ -253,8 +250,6 @@ async fn check_events(path: &Path) -> std::result::Result<serde_json::Value, Err
         count += actual.len();
     }
     let reads = durable_vfs::take_read_bytes();
-    // Traces and batch ends are separate store facts after #2622 removed the
-    // single full-record range read; verify them outside the measured window.
     for index in 0..SESSIONS {
         let expected = session_events(index);
         let key = key(&format!("replay-{index}"));
@@ -333,7 +328,6 @@ pub(super) async fn identity_reads() -> std::result::Result<(), Error> {
                 store.close().await?;
                 db.close().await?;
             }
-            // Compare a cold full read followed by the reference interpreter's exact filter.
             let db = SqliteStorage::open(path.clone())?;
             let store = SqliteTimelineStore::new(db.clone());
             let oracle = MemoryTimelineStore::default();

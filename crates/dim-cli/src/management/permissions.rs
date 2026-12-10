@@ -1,11 +1,3 @@
-//! The Command rules area: the user's command rules through the same
-//! operations the line prompt uses (`permission.rules`, `permission.set_rules`).
-//!
-//! A rule has no id of its own, so its id and label are its value,
-//! `DECISION MATCH COMMAND`. A remove therefore acts on exactly the rule the
-//! user saw; a change to some other rule is not a conflict, and only a rule
-//! that vanished or a write the owner raced is (§ The command rules area).
-
 use dim_agent_types::{CommandMatch, CommandRule, CommandRuleDecision};
 
 use super::Groups;
@@ -16,8 +8,6 @@ use crate::model::session::{
 use crate::permission::{self, Added, Removed, Rules};
 use crate::ui::i18n::{t, tf};
 
-/// The rule a panel entry, a remove and the CLI's argument name:
-/// `DECISION MATCH COMMAND`.
 fn rule_id(rule: &CommandRule) -> String {
     format!(
         "{} {} {}",
@@ -27,7 +17,6 @@ fn rule_id(rule: &CommandRule) -> String {
     )
 }
 
-/// The rule `id` names, checked as the line prompt's add checks one.
 fn parse_rule(id: &str) -> Result<CommandRule, Failure> {
     let words: Vec<&str> = id.split_whitespace().collect();
     let Some((decision, matching, command)) = permission::parse_rule_words(&words) else {
@@ -43,23 +32,15 @@ fn named_rule() -> Failure {
     )
 }
 
-/// What a Command rules action came to.
 pub enum Answer {
-    /// The owner's list after the action, with the note an add or a remove
-    /// leaves.
     Rules { rules: Rules, note: Option<String> },
 }
 
-/// What a request the adapter cannot do came to.
 pub enum Failure {
-    /// The remove could not act on the list as it is now, and nothing was
-    /// removed. `rules` is the list read when the change was found.
     Conflict { message: String, rules: Rules },
-    /// Nothing was written, and this is why.
     Refused(String),
 }
 
-/// Performs `action` on the user's command rules.
 pub async fn apply(client: &mut Client, action: &ManagementAction) -> Result<Answer, Failure> {
     match action {
         ManagementAction::List | ManagementAction::Reload => read(client).await,
@@ -79,9 +60,6 @@ async fn read(client: &mut Client) -> Result<Answer, Failure> {
     Ok(Answer::Rules { rules, note: None })
 }
 
-/// Appends one rule. An equal rule writes nothing and says so; a revision
-/// conflict re-reads and retries inside [`permission::add_rule`], because an
-/// append overwrites nothing.
 async fn add(client: &mut Client, document: &serde_json::Value) -> Result<Answer, Failure> {
     let rule: CommandRule = serde_json::from_value(document.clone())
         .map_err(|error| Failure::Refused(error.to_string()))?;
@@ -93,8 +71,6 @@ async fn add(client: &mut Client, document: &serde_json::Value) -> Result<Answer
             rules,
             note: Some(tf("Rule added: {rule}.", &[("rule", &described)])),
         }),
-        // Nothing was written; the list the note comes with is the owner's
-        // list now, so it is read once more.
         Added::Present => {
             let rules = permission::rules(client).await.map_err(refused)?;
             Ok(Answer::Rules {
@@ -105,10 +81,6 @@ async fn add(client: &mut Client, document: &serde_json::Value) -> Result<Answer
     }
 }
 
-/// Removes the rule `id` names. The adapter reads the list first, finds the
-/// rule by value and writes at that read's revision: a rule that is gone, or
-/// a write another client raced, writes nothing and reports the conflict
-/// with the list just read.
 async fn remove(client: &mut Client, id: &str) -> Result<Answer, Failure> {
     let wanted = parse_rule(id)?;
     let seen = permission::rules(client).await.map_err(refused)?;
@@ -145,8 +117,6 @@ fn refused(error: crate::Error) -> Failure {
     Failure::Refused(error.to_string())
 }
 
-/// The area as its owner reports it: one entry per rule under the one scope
-/// it has, with the kinds the daemon advertises.
 pub(super) fn view(rules: &Rules, actions: &[ActionKind]) -> ManagementView {
     let mut groups = Groups::default();
     for rule in &rules.command_rules {
@@ -158,7 +128,6 @@ pub(super) fn view(rules: &Rules, actions: &[ActionKind]) -> ManagementView {
                 source: None,
                 label: id,
                 detail: detail(rule),
-                // A rule has a decision, not an on/off state.
                 enabled: None,
                 states: Vec::new(),
                 actions: super::entry_kinds(actions),
@@ -169,13 +138,8 @@ pub(super) fn view(rules: &Rules, actions: &[ActionKind]) -> ManagementView {
         );
     }
     ManagementView {
-        // The panel keeps the title its area names.
         title: None,
-        // Nothing in this area writes at the view's revision: the one write
-        // replaces the whole list, and a remove re-reads before it.
         revision: None,
-        // The owner's one write replaces the whole list; an area-level edit
-        // would be a whole-list editor, which only the Web page is.
         document: None,
         create: Some(create()),
         actions: super::area_kinds(actions),
@@ -184,10 +148,6 @@ pub(super) fn view(rules: &Rules, actions: &[ActionKind]) -> ManagementView {
     }
 }
 
-/// What a new rule starts from: the owner's write unit with a command no one
-/// would keep, so a document left as it is reads as the example it is rather
-/// than as a rule the user meant. The other two members are valid values, so
-/// the document decodes and a user who types only the command still denies.
 fn create() -> serde_json::Value {
     serde_json::json!({
         "command": "replace-with-a-command",
@@ -196,8 +156,6 @@ fn create() -> serde_json::Value {
     })
 }
 
-/// What the selected rule says about itself: the command in full, how it
-/// matches, what it decides, and where it applies.
 fn detail(rule: &CommandRule) -> Vec<String> {
     let matching = match rule.matching {
         CommandMatch::Exact => t("Matches only this command."),
@@ -208,8 +166,6 @@ fn detail(rule: &CommandRule) -> Vec<String> {
         CommandRuleDecision::Deny => t("Denies the command under every preset."),
     };
     vec![
-        // The row is one line and the confirmation repeats it, so the
-        // command in full is here, where the footer wraps it.
         tf("Command: {command}", &[("command", &rule.command)]),
         matching.to_owned(),
         decision.to_owned(),

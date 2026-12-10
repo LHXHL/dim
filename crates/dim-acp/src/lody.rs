@@ -1,4 +1,3 @@
-//! Lody Core 0.2.0 boundary controls and snapshot-only delegation projection.
 use crate::projection::tool_id;
 use agent_client_protocol::Error;
 use dim_agent_types::{

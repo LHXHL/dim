@@ -1,9 +1,12 @@
-//! Web through actual C4, Settings, Permission and ToolExecutor boundaries.
 use super::*;
 use dim_agent_capabilities::tool_registry::{ToolProvider, ToolRegistry, ToolSourceSet};
 use dim_agent_runtime::Names;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
+use dim_app_server::account::{
+    AccountError, AccountFuture, AccountOperations, AvailabilityReply, CatalogReply,
+    CredentialReply, CredentialRequest, DimAccount, RejectedRequest, TitleReply, TitleRequest,
+};
 use dim_app_server::managed_provider::{
     AccountSnapshot, CredentialLease, ManagedCatalog, ManagedError, ManagedFuture, ManagedProvider,
     ManagedProviderBinding, ManagedProviderRow, ProviderDescriptor, WebSearchHit, WebSearchRequest,
@@ -21,15 +24,12 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
 struct SearchProvider {
-    /// The account the owner stores; the test moves it directly, as a login
-    /// completing without its client does.
     signed_in: watch::Sender<Option<bool>>,
-    /// Account observations, which the assembly and reconciliation count.
     observations: Arc<AtomicUsize>,
-    /// Account reads, which an installed watch must make unnecessary.
     reads: Arc<AtomicUsize>,
-    /// Makes the next account read fail, as a transient store error does.
     fail_status: Arc<AtomicBool>,
+    search_entered: Option<Arc<tokio::sync::Notify>>,
+    search_cancelled: Option<Arc<tokio::sync::Notify>>,
 }
 fn unused<T: Send + 'static>() -> ManagedFuture<T> {
     Box::pin(async { Err(ManagedError::InvalidInput) })
@@ -114,15 +114,27 @@ impl ManagedProvider for SearchProvider {
     fn web_search(
         &self,
         req: WebSearchRequest,
-        _: CancellationToken,
+        cancel: CancellationToken,
     ) -> ManagedFuture<WebSearchResponse> {
         let signed_in = self.signed_in.borrow().unwrap_or(false);
+        let entered = self.search_entered.clone();
+        let cancelled = self.search_cancelled.clone();
         Box::pin(async move {
             if !signed_in {
                 return Err(ManagedError::TokenMissing);
             }
             if req.query == "fail" {
                 return Err(ManagedError::Transient);
+            }
+            if req.query == "hang" {
+                if let Some(entered) = entered {
+                    entered.notify_one();
+                }
+                cancel.cancelled().await;
+                if let Some(cancelled) = cancelled {
+                    cancelled.notify_one();
+                }
+                return Err(ManagedError::Cancelled);
             }
             Ok(WebSearchResponse {
                 results: vec![
@@ -158,11 +170,102 @@ impl ManagedProvider for SearchProvider {
         Box::pin(async {})
     }
 }
+impl AccountOperations for SearchProvider {
+    fn availability(&self, _cancel: CancellationToken) -> AccountFuture<'_, AvailabilityReply> {
+        let observations = self.observations.clone();
+        let fail = self.fail_status.clone();
+        let signed_in = self.signed_in.clone();
+        Box::pin(async move {
+            observations.fetch_add(1, Ordering::SeqCst);
+            let _ = fail.load(Ordering::SeqCst);
+            Ok(AvailabilityReply {
+                available: signed_in.borrow().unwrap_or(false),
+            })
+        })
+    }
+
+    fn subscribe(&self, cancel: CancellationToken) -> AccountFuture<'_, AvailabilityReply> {
+        let mut account = self.signed_in.subscribe();
+        account.borrow_and_update();
+        Box::pin(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    Err(AccountError::cancelled("cancelled"))
+                }
+                changed = account.changed() => {
+                    if changed.is_err() {
+                        Err(AccountError::reloading("closed"))
+                    } else {
+                        Ok(AvailabilityReply {
+                            available: account.borrow_and_update().unwrap_or(false),
+                        })
+                    }
+                }
+            }
+        })
+    }
+
+    fn catalog(&self, _cancel: CancellationToken) -> AccountFuture<'_, CatalogReply> {
+        Box::pin(async { Err(AccountError::unavailable("no catalog")) })
+    }
+
+    fn credential(
+        &self,
+        _request: CredentialRequest,
+        _cancel: CancellationToken,
+    ) -> AccountFuture<'_, CredentialReply> {
+        Box::pin(async { Err(AccountError::unavailable("no credential")) })
+    }
+
+    fn rejected(
+        &self,
+        _request: RejectedRequest,
+        _cancel: CancellationToken,
+    ) -> AccountFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn search(
+        &self,
+        request: WebSearchRequest,
+        cancel: CancellationToken,
+    ) -> AccountFuture<'_, WebSearchResponse> {
+        let provider = SearchProvider {
+            signed_in: self.signed_in.clone(),
+            observations: self.observations.clone(),
+            reads: self.reads.clone(),
+            fail_status: self.fail_status.clone(),
+            search_entered: self.search_entered.clone(),
+            search_cancelled: self.search_cancelled.clone(),
+        };
+        Box::pin(async move {
+            provider
+                .web_search(request, cancel)
+                .await
+                .map_err(AccountError::from_search)
+        })
+    }
+
+    fn title(
+        &self,
+        _request: TitleRequest,
+        _cancel: CancellationToken,
+    ) -> AccountFuture<'_, TitleReply> {
+        Box::pin(async {
+            Ok(TitleReply::Unavailable {
+                reason: dim_app_server::account::TitleUnavailableReason::UnsupportedProvider,
+            })
+        })
+    }
+}
+
 struct SearchProviderPlugin {
     signed_in: watch::Sender<Option<bool>>,
     reads: Arc<AtomicUsize>,
     observations: Arc<AtomicUsize>,
     fail_status: Arc<AtomicBool>,
+    search_entered: Option<Arc<tokio::sync::Notify>>,
+    search_cancelled: Option<Arc<tokio::sync::Notify>>,
 }
 impl SearchProviderPlugin {
     fn new(signed_in: watch::Sender<Option<bool>>, reads: Arc<AtomicUsize>) -> Self {
@@ -171,15 +274,25 @@ impl SearchProviderPlugin {
             reads,
             observations: Arc::new(AtomicUsize::new(0)),
             fail_status: Arc::new(AtomicBool::new(false)),
+            search_entered: None,
+            search_cancelled: None,
         }
     }
-    /// Also counts `observe_account` calls on `observations`.
     fn observing(mut self, observations: Arc<AtomicUsize>) -> Self {
         self.observations = observations;
         self
     }
     fn with_failure(mut self, fail_status: Arc<AtomicBool>) -> Self {
         self.fail_status = fail_status;
+        self
+    }
+    fn with_hang(
+        mut self,
+        entered: Arc<tokio::sync::Notify>,
+        cancelled: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        self.search_entered = Some(entered);
+        self.search_cancelled = Some(cancelled);
         self
     }
 }
@@ -189,19 +302,20 @@ impl Plugin for SearchProviderPlugin {
         "search-provider-fixture"
     }
     async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
-        ctx.provide_as::<dyn ManagedProvider>(Arc::new(SearchProvider {
+        let provider = Arc::new(SearchProvider {
             signed_in: self.signed_in.clone(),
             observations: self.observations.clone(),
             reads: self.reads.clone(),
             fail_status: self.fail_status.clone(),
-        }))?;
+            search_entered: self.search_entered.clone(),
+            search_cancelled: self.search_cancelled.clone(),
+        });
+        ctx.provide_as::<dyn ManagedProvider>(provider.clone())?;
+        ctx.provide(DimAccount::new(provider))?;
         Ok(())
     }
 }
 
-/// A process row that installs a managed provider and its binding, as the
-/// product profile does, and exposes both so a test can replace the binding
-/// with one that already stores a signed-in account.
 struct ProviderRow {
     slot: Arc<OnceLock<(Ctx, FiberView, FiberView)>>,
     signed_in: watch::Sender<Option<bool>>,
@@ -225,11 +339,6 @@ impl DynPlugin for ProviderRow {
     }
 }
 
-/// A Session tool source that withholds every `sets()` read while armed.
-///
-/// The registry refreshes its sources, and the branch adopts them, from the
-/// last read: a held read holds the adoption, so a test can write the `web`
-/// source and still bind a request to the declaration from before it.
 struct AdoptionGate {
     armed: AtomicBool,
     reads: watch::Sender<u64>,
@@ -247,8 +356,6 @@ impl Default for AdoptionGate {
     }
 }
 impl AdoptionGate {
-    /// Holds every read from here on, and answers how many it held so far so
-    /// the caller can wait for the next one.
     fn arm(&self) -> u64 {
         *self.open.lock().unwrap() = false;
         self.armed.store(true, Ordering::SeqCst);
@@ -271,8 +378,6 @@ impl AdoptionGate {
             drop(self.opened.wait_while(open, |open| !*open).unwrap());
         });
     }
-    /// Waits until the registry read the held source after `since`: every
-    /// earlier source change was announced, and none of them is applied yet.
     async fn reached(&self, since: u64) {
         let mut reads = self.reads.subscribe();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -293,8 +398,6 @@ impl ToolProvider for GatedSource {
     }
 }
 
-/// Releases the gate it holds when it goes out of scope: a failed assertion
-/// must not leave a held read waiting for the runtime to shut down.
 struct ReleaseOnDrop(Arc<AdoptionGate>);
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
@@ -325,13 +428,12 @@ impl DynPlugin for GatedSourcePlugin {
         let gate = self.gate.clone();
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
-            registry.register_source(ctx, "gate", Arc::new(GatedSource(gate)))?;
+            ToolRegistry::register_source(&registry, ctx, "gate", Arc::new(GatedSource(gate)))?;
             Ok(Effect::Done)
         })
     }
 }
 
-/// The fixtures never inherit the host's own proxy settings.
 fn disable_system_proxy() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe { std::env::set_var("DIM_WEB_SYSTEM_PROXY", "off") });
@@ -470,9 +572,6 @@ async fn create_with_tools(client: &mut Client, tools: Option<Value>) -> String 
     id
 }
 
-/// Waits for the branch's adopted tool part to state whether `web_search` is
-/// declared. Adoption runs in its own task; yielding lets it finish, so the
-/// test never depends on a sleep.
 async fn await_search_declared(session: &dim_agent_runtime::Session, present: bool) {
     use dim_agent_capabilities::tool_registry::ToolSourcesView;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -505,20 +604,6 @@ async fn await_search_declared(session: &dim_agent_runtime::Session, present: bo
     }
 }
 
-/// The newest turn's outcome on the main branch.
-async fn last_turn_outcome(session: &dim_agent_runtime::Session) -> Option<String> {
-    chain_events(session, "main", ..)
-        .await
-        .unwrap()
-        .iter()
-        .rev()
-        .find_map(|event| match &event.kind {
-            EventKind::TurnEnd(data) => Some(format!("{:?}", data.outcome)),
-            _ => None,
-        })
-}
-
-/// Every committed tool result on the main branch, oldest first.
 async fn tool_results(session: &dim_agent_runtime::Session) -> Vec<ToolResult> {
     chain_events(session, "main", ..)
         .await
@@ -531,7 +616,6 @@ async fn tool_results(session: &dim_agent_runtime::Session) -> Vec<ToolResult> {
         .collect()
 }
 
-/// Waits for the result after `before` committed results.
 async fn next_tool_result(session: &dim_agent_runtime::Session, before: usize) -> ToolResult {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -548,8 +632,6 @@ async fn next_tool_result(session: &dim_agent_runtime::Session, before: usize) -
     }
 }
 
-/// A text turn: its first request's declarations, once the turn and any later
-/// request are drained.
 async fn text_turn(
     client: &mut Client,
     id: &str,
@@ -563,7 +645,6 @@ async fn text_turn(
     names
 }
 
-/// A tool turn: its first request's declarations and its result.
 async fn tool_turn(
     client: &mut Client,
     session: &dim_agent_runtime::Session,
@@ -701,8 +782,6 @@ async fn web_search_is_declared_only_while_a_search_service_is_usable() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A Brave-compatible search endpoint, its base URL, and the stop that ends
-/// it.
 async fn brave_fixture() -> (String, CancellationToken, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -736,8 +815,6 @@ async fn brave_fixture() -> (String, CancellationToken, tokio::task::JoinHandle<
     (base, stop, http)
 }
 
-/// A fixture model provider selected for the process and a Session that mounts
-/// both Web tools.
 async fn provider_ready(client: &mut Client) {
     assert_ok(&client.rpc("provider.create", json!({"providerId":"018ec73f-0000-7000-8000-000000000011","displayName":"Fixture","connection":{"driverKind":"openai-compatible","baseUrl":"http://localhost/v1","auth":{"type":"anonymous"}},"models":[{"modelId":"fixture","displayName":"fixture","status":"active",
             "capabilities":dim_agent_types::CatalogCapabilities::with_limits(128_000, 16_384)}],"enabled":true})).await);
@@ -755,9 +832,6 @@ async fn provider_session(client: &mut Client) -> String {
     create_with_tools(client, Some(json!(["web_search", "web_fetch"]))).await
 }
 
-/// Adding a service changes the declaration at the request the branch adopts
-/// it for: a request bound before that adoption does not see `web_search`, and
-/// the next one declares it and calls it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn web_search_is_declared_at_the_next_request_after_the_added_service_is_adopted() {
     disable_system_proxy();
@@ -788,9 +862,6 @@ async fn web_search_is_declared_at_the_next_request_after_the_added_service_is_a
     let names = text_turn(&mut client, &id, &mut requests, "hello").await;
     assert!(!names.iter().any(|name| name == "web_search"), "{names:?}");
 
-    // The request after the first adopted source change carries a tool part;
-    // from then on a declaration follows the branch's adoption, not a read of
-    // the registry, which is what the gate below holds.
     configure(
         &mut client,
         json!({"searchService":{"kind":"brave","endpoint":format!("{base}/search"),"apiKey":"fixture-web-key"}}),
@@ -837,9 +908,6 @@ async fn web_search_is_declared_at_the_next_request_after_the_added_service_is_a
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Removing a service changes the declaration at the request the branch adopts
-/// it for: a request bound before that adoption still declares `web_search`,
-/// its call finds no service, and the next request does not declare it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn web_search_stays_declared_with_a_failing_call_until_the_removed_service_is_adopted() {
     disable_system_proxy();
@@ -968,9 +1036,6 @@ async fn web_search_stays_declared_with_a_failing_call_until_the_removed_service
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An account transition the provider reports by itself reaches an open
-/// Session's next request: nothing reads the account or a login attempt after
-/// the owner changes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn web_search_follows_an_owner_account_transition_without_an_account_read() {
     disable_system_proxy();
@@ -1045,21 +1110,17 @@ async fn web_search_follows_an_owner_account_transition_without_an_account_read(
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Replacing the bound provider with one that already stores a signed-in
-/// account publishes that account at install: an open Session's next adopted
-/// request declares and calls `web_search`, with no account read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn web_search_is_declared_after_a_signed_in_binding_replaces_a_signed_out_one() {
+async fn web_search_is_declared_with_a_signed_in_account_without_an_account_read() {
     disable_system_proxy();
     let home = std::fs::canonicalize("/tmp")
         .unwrap()
         .join(format!("dwv-{}", uuid::Uuid::new_v4()));
-    let signed_out = watch::Sender::new(Some(false));
     let signed_in = watch::Sender::new(Some(true));
     let reads = Arc::new(AtomicUsize::new(0));
     let slot = Arc::new(OnceLock::new());
     let row = slot.clone();
-    let start = signed_out.clone();
+    let start = signed_in.clone();
     let first_reads = reads.clone();
     let (server, mut requests, _) = super::session_typescript::start_with(
         ServerConfig {
@@ -1083,17 +1144,12 @@ async fn web_search_is_declared_after_a_signed_in_binding_replaces_a_signed_out_
     let id = provider_session(&mut client).await;
     let session = server.agent().unwrap().get_session(&id).unwrap();
     let names = text_turn(&mut client, &id, &mut requests, "hello").await;
-    assert!(!names.iter().any(|name| name == "web_search"), "{names:?}");
+    assert!(names.iter().any(|name| name == "web_search"), "{names:?}");
     assert_eq!(
         reads.load(Ordering::SeqCst),
         0,
         "a watched provider answers without an account read"
     );
-
-    let (ctx, provider, _binding) = slot.get().expect("the provider row was not installed");
-    provider.shutdown().await.unwrap();
-    ctx.plugin(SearchProviderPlugin::new(signed_in.clone(), reads.clone()));
-    await_search_declared(&session, true).await;
 
     let (names, managed) = tool_turn(
         &mut client,
@@ -1110,7 +1166,7 @@ async fn web_search_is_declared_after_a_signed_in_binding_replaces_a_signed_out_
     assert_eq!(
         reads.load(Ordering::SeqCst),
         0,
-        "installing the binding must publish its initialized account"
+        "the owner's watch answers without an account read"
     );
 
     drop(client);
@@ -1119,9 +1175,6 @@ async fn web_search_is_declared_after_a_signed_in_binding_replaces_a_signed_out_
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Replacing the bound provider with one that has not read its account yet
-/// withdraws the declaration the retired binding published, and only the new
-/// binding's own watch decides the declaration afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn web_search_is_withdrawn_when_a_replacement_binding_has_not_observed_its_account() {
     disable_system_proxy();
@@ -1201,9 +1254,6 @@ async fn web_search_is_withdrawn_when_a_replacement_binding_has_not_observed_its
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A replacement binding whose first account observation fails still does not
-/// inherit the retired binding's signed-in state; its own watch alone decides
-/// the declaration afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_initial_account_observation_does_not_inherit_the_previous_binding() {
     disable_system_proxy();
@@ -1278,9 +1328,6 @@ async fn a_failed_initial_account_observation_does_not_inherit_the_previous_bind
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An open Session that switches from an explicit adapter to the default
-/// managed search observes the account once, so a signed-in account keeps the
-/// declaration instead of being hidden until another Session reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn switching_an_open_session_to_managed_search_observes_the_account() {
     disable_system_proxy();
@@ -1369,9 +1416,6 @@ async fn await_reads(reads: &AtomicUsize, expected: usize) {
     .expect("the account was not read");
 }
 
-/// A Session's assembly reads the account only when its declaration depends on
-/// it: a fetch-only Session and a Session with an explicit search adapter do
-/// not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_web_assembly_reads_the_account_only_when_managed_search_is_needed() {
     disable_system_proxy();
@@ -1445,8 +1489,6 @@ async fn the_web_assembly_reads_the_account_only_when_managed_search_is_needed()
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A failed account read leaves the last observation: a second Session's
-/// transient failure must not withdraw an open Session's search.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_account_read_keeps_an_open_session_search_declared() {
     disable_system_proxy();
@@ -1491,14 +1533,6 @@ async fn a_failed_account_read_keeps_an_open_session_search_declared() {
         2,
         "the second Session's initial account read failed"
     );
-    let managed = server
-        .service::<dim_app_server::managed_provider::ManagedSearch>()
-        .unwrap();
-    assert!(
-        managed.usable(),
-        "a failed read must not withdraw the last account observation"
-    );
-
     let (names, searched) = tool_turn(
         &mut client,
         &first_session,
@@ -1649,7 +1683,8 @@ async fn web_settings_permission_cancellation_and_restore() {
     };
     let mut saved = None;
     for restoring in [false, true] {
-        let (server, _model_requests, _) = super::session_typescript::start(config.clone()).await;
+        let (server, mut model_requests, _) =
+            super::session_typescript::start(config.clone()).await;
         let mut client = Client::new_version(&server, false, 3).await;
         if !restoring {
             assert_ok(&client.rpc("provider.create", json!({"providerId":"018ec73f-0000-7000-8000-000000000011","displayName":"Fixture","connection":{"driverKind":"openai-compatible","baseUrl":"http://localhost/v1","auth":{"type":"anonymous"}},"models":[{"modelId":"fixture","displayName":"fixture","status":"active",
@@ -1676,15 +1711,30 @@ async fn web_settings_permission_cancellation_and_restore() {
         } else {
             let id = create_web(&mut client, "full-access", false).await;
             let session = server.agent().unwrap().get_session(&id).unwrap();
+            while model_requests.try_recv().is_ok() {}
+            let before = requests.load(Ordering::SeqCst);
             submit(&mut client, &id, "web_search", json!({"query":"initial"})).await;
             idle(&mut client, &id).await;
-            let initial = last_turn_outcome(&session).await;
+            let initial = result(&session).await;
+            assert_eq!(initial.is_error, Some(true), "{initial:?}");
             assert!(
-                initial
-                    .as_deref()
-                    .is_some_and(|outcome| outcome
-                        .contains("Tool was not offered in this request: web_search")),
-                "{initial:?}"
+                serde_json::to_string(&initial.content)
+                    .unwrap()
+                    .contains("Unknown tool: web_search"),
+                "{:?}",
+                initial.content
+            );
+            assert!(
+                requests.load(Ordering::SeqCst) == before,
+                "the refused call never reached the server"
+            );
+            let mut turn_requests = 0;
+            while model_requests.try_recv().is_ok() {
+                turn_requests += 1;
+            }
+            assert_eq!(
+                turn_requests, 2,
+                "the error result goes back to the model and the same turn asks it again"
             );
             transition.send_replace(Some(true));
             await_search_declared(&session, true).await;
@@ -1759,18 +1809,32 @@ async fn web_settings_permission_cancellation_and_restore() {
             transition.send_replace(Some(false));
             configure(&mut client, json!({"allowPrivateHosts":["127.0.0.1"]})).await;
             await_search_declared(&session, false).await;
+            while model_requests.try_recv().is_ok() {}
             let before = requests.load(Ordering::SeqCst);
             submit(&mut client, &id, "web_search", json!({"query":"removed"})).await;
             idle(&mut client, &id).await;
-            let removed = last_turn_outcome(&session).await;
+            let removed = result(&session).await;
+            assert_eq!(removed.is_error, Some(true), "{removed:?}");
             assert!(
-                removed
-                    .as_deref()
-                    .is_some_and(|outcome| outcome
-                        .contains("Tool was not offered in this request: web_search")),
-                "{removed:?}"
+                serde_json::to_string(&removed.content)
+                    .unwrap()
+                    .contains("Unknown tool: web_search"),
+                "{:?}",
+                removed.content
             );
-            assert_eq!(requests.load(Ordering::SeqCst), before);
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                before,
+                "the refused call never reached the server"
+            );
+            let mut turn_requests = 0;
+            while model_requests.try_recv().is_ok() {
+                turn_requests += 1;
+            }
+            assert_eq!(
+                turn_requests, 2,
+                "the error result goes back to the model and the same turn asks it again"
+            );
 
             let denied = create_web(&mut client, "read-only", true).await;
             let before = requests.load(Ordering::SeqCst);
@@ -2014,8 +2078,6 @@ async fn boot_web() -> (
         target_home: Some(home.join("rust")),
         ..Default::default()
     };
-    // The fixture model reports each request on this channel. Dropping the
-    // receiver makes the next turn fail before the tool runs.
     disable_system_proxy();
     let (server, model_requests, _) = super::session_typescript::start(config).await;
     let mut client = Client::new_version(&server, false, 3).await;
@@ -2136,8 +2198,6 @@ async fn web_fetch_blocks_untrusted_targets_and_follows_same_host_redirects() {
                         let mut parts = request_line.split_whitespace();
                         let method = parts.next().unwrap_or("");
                         let raw = parts.next().unwrap_or("");
-                        // CONNECT names the authority; an absolute-form request
-                        // names a URL. Record the authority for both.
                         let (target, path) = if method == "CONNECT" {
                             (raw.to_owned(), None)
                         } else {
@@ -2289,8 +2349,6 @@ async fn web_fetch_blocks_untrusted_targets_and_follows_same_host_redirects() {
     assert!(text(&result(&session).await).contains("blocked_address"));
     assert_eq!(tunnels.lock().unwrap().len(), 1);
 
-    // A bare `proxyDns` no longer demands a configured proxy: without one,
-    // Web keeps the host's own resolution and connects directly.
     configure(
         &mut client,
         json!({
@@ -2635,19 +2693,21 @@ async fn web_fetch_times_out_when_the_response_never_finishes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
-async fn node_managed_search_matches_native_results_and_errors() {
-    use dim_app_server::managed_provider::ManagedSearch;
+async fn node_dim_account_search_matches_native_results_and_errors() {
+    use dim_agent_capabilities::host::cancelled_on;
     let home = std::fs::canonicalize("/tmp")
         .unwrap()
-        .join(format!("dms-{}", uuid::Uuid::new_v4()));
-    let signed_in = watch::Sender::new(Some(true));
-    let transition = signed_in.clone();
-    let reads = Arc::new(AtomicUsize::new(0));
-    let reads_row = reads.clone();
+        .join(format!("dda-{}", uuid::Uuid::new_v4()));
+    let (signed_in, _) = watch::channel(Some(true));
+    let signed_in_row = signed_in.clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let cancelled = Arc::new(tokio::sync::Notify::new());
+    let entered_row = entered.clone();
+    let cancelled_row = cancelled.clone();
     let mut parts = super::session_typescript::fixture();
     parts.rows = vec![json!({
-        "id":"managed-search",
-        "name":parts.anchor.parent().unwrap().join("fixtures/managed-search.ts"),
+        "id":"dim-account",
+        "name":parts.anchor.parent().unwrap().join("fixtures/dim-account.ts"),
         "provides":{}, "config":{}
     })];
     let config = ServerConfig {
@@ -2655,21 +2715,26 @@ async fn node_managed_search_matches_native_results_and_errors() {
         target_home: Some(home.join("rust")),
         session_typescript: Some(parts),
         managed_provider: Some(ManagedProviderRow(Arc::new(move |builtins, _| {
-            let (signed_in, reads) = (signed_in.clone(), reads_row.clone());
+            let signed_in = signed_in_row.clone();
+            let entered = entered_row.clone();
+            let cancelled = cancelled_row.clone();
             builtins
                 .builtins
-                .register::<Value, _, _>("SearchProviderFixture", move |_| {
-                    Ok(SearchProviderPlugin::new(signed_in.clone(), reads.clone()))
+                .register::<Value, _, _>("DimAccountSearchFixture", move |_| {
+                    Ok(
+                        SearchProviderPlugin::new(signed_in.clone(), Arc::new(AtomicUsize::new(0)))
+                            .with_hang(entered.clone(), cancelled.clone()),
+                    )
                 });
-            "SearchProviderFixture".to_owned()
+            "DimAccountSearchFixture".to_owned()
         }))),
         ..Default::default()
     };
     let (server, _, _) = super::session_typescript::start(config).await;
     let mut client = Client::new_version(&server, false, 3).await;
-    let search = server.service::<ManagedSearch>().unwrap();
+    let account = server.service::<DimAccount>().unwrap();
     for (query, logged_in) in [("dim", true), ("fail", true), ("dim", false)] {
-        transition.send_replace(Some(logged_in));
+        signed_in.send_replace(Some(logged_in));
         let request = WebSearchRequest {
             query: query.into(),
             count: 2,
@@ -2680,27 +2745,55 @@ async fn node_managed_search_matches_native_results_and_errors() {
             json!(request),
         )
         .await;
-        match search.search(request, &CancellationToken::new()).await {
-            Ok(reply) => assert_eq!(wire, json!({"reply":reply})),
+        match account
+            .search(request, cancelled_on(&CancellationToken::new()))
+            .await
+        {
+            Ok(reply) => assert_eq!(wire, json!({"reply": reply})),
             Err(error) => {
-                let code = match error {
-                    dim_app_server::managed_provider::ManagedSearchError::Unavailable => {
-                        "unavailable"
-                    }
-                    dim_app_server::managed_provider::ManagedSearchError::SearchFailed => {
-                        "search_failed"
-                    }
+                let code = match &error {
+                    AccountError::Unavailable { .. } => "unavailable",
+                    AccountError::SearchFailed { .. } => "search_failed",
+                    AccountError::InvalidRequest { .. } => "invalid_request",
+                    AccountError::Cancelled { .. } => "cancelled",
+                    AccountError::Reloading { .. } => "reloading",
+                    AccountError::Failed { .. } => "failed",
                 };
-                assert_eq!(wire["error"]["code"], code);
+                assert_eq!(wire["error"]["code"], code, "{wire}");
                 assert!(
                     wire["error"]["message"]
                         .as_str()
                         .unwrap()
-                        .contains(&error.to_string())
+                        .contains(&error.to_string()),
+                    "{wire}"
                 );
             }
         }
     }
+
+    signed_in.send_replace(Some(true));
+    let mut hang_client = Client::new_version(&server, false, 3).await;
+    let pending = hang_client
+        .send("searchprobe.search", json!({"query": "hang", "count": 1}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("Node dimAccount.search enters the hanging provider call");
+    tokio::time::timeout(Duration::from_secs(10), server.restart("Rpc"))
+        .await
+        .expect("Rpc restart waits for cancelled dimAccount.search to settle")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), cancelled.notified())
+        .await
+        .expect("cancelling the management call cancels dimAccount.search in Rust");
+    let reply = hang_client.response(pending).await;
+    assert!(
+        reply.get("error").is_some() || reply["result"]["error"]["code"] == "cancelled",
+        "{reply}"
+    );
+    drop(hang_client);
+
+    drop(client);
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

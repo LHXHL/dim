@@ -1,5 +1,3 @@
-//! Broadcasts every dispatched event of one branch on its Session channel,
-//! which also carries owners' notices about the Session's process-level state.
 use dim_agent_runtime::{BranchLifecycle, Dispatcher, Names, SessionLifecycle, SessionScope};
 use dim_agent_types::AgentEvent;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -7,24 +5,18 @@ use rutis::{Ctx, Event};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// A record on one Session's channel; the channel name identifies the Session.
 pub enum SessionBroadcastEvent {
-    /// One event dispatched by its branch.
     Event {
         branch_id: String,
         event: Arc<AgentEvent>,
     },
-    /// A committed change of process-level state about this Session.
     Notice(Arc<SessionNotice>),
-    /// A host observation fence. Tokens have no Agent or wire semantics.
-    Fence { recipient: String, token: u64 },
-    /// The last event record: every branch has stopped dispatching. Host
-    /// fences and notices racing the close may follow; listeners can settle
-    /// fences from this end record.
+    Fence {
+        recipient: String,
+        token: u64,
+    },
     Closed,
 }
-/// A record sent on one Session's channel ([`session_channel`]). It
-/// serializes as its record: the channel is the name it is sent under.
 pub struct SessionBroadcast {
     channel: String,
     pub record: SessionBroadcastEvent,
@@ -58,10 +50,6 @@ impl<'de> Deserialize<'de> for SessionBroadcast {
     }
 }
 
-/// The public serde form of a [`SessionBroadcastEvent`], which every runtime
-/// listening to `session/{id}` receives: `{kind: "event", branchId, event}`,
-/// `{kind: "notice", notice}`, `{kind: "fence", recipient, token}` or
-/// `{kind: "closed"}`. A notice keeps its own `kind` field inside `notice`.
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum WireRef<'a> {
@@ -121,7 +109,6 @@ impl<'de> Deserialize<'de> for SessionBroadcastEvent {
     }
 }
 
-/// Invalidates a Session's live approval/question summary on the process bus.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttentionChanged {
@@ -154,27 +141,17 @@ impl AttentionSource {
     }
 }
 
-/// The rutis channel shared by the broadcaster and every listener.
 pub fn session_channel(session_id: &str) -> String {
     format!("session/{session_id}")
 }
 
-/// An owner's announcement that its process-level state about a Session
-/// changed. The broadcast and Rpc never interpret the fields; it has no
-/// sequence and is never replayed.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SessionNotice {
-    /// The owner, such as `SessionStore`.
     pub source: String,
-    /// The owner's kind of change, such as `title`.
     pub kind: String,
-    /// The owner's data for that kind.
     pub data: serde_json::Value,
 }
 
-/// Announces a committed change on the Session's channel, from the owner's
-/// own context after the commit. It does not wait for listeners: without one
-/// (the Session is not loaded or not observed) the notice is dropped.
 pub fn notify(ctx: &Ctx, session_id: &str, notice: SessionNotice) {
     let notice = SessionBroadcastEvent::Notice(Arc::new(notice));
     if let Err(error) = ctx.emit(SessionBroadcast::new(session_id, notice)) {
@@ -205,23 +182,26 @@ impl DynPlugin for SessionBroadcastPlugin {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
-            let session_id = lifecycle.session_id();
-            let branch_id = lifecycle.branch_id().clone();
+            let session_id = lifecycle.identity().session_id;
+            let branch_id = lifecycle.identity().branch_id;
             let emitter = ctx.clone();
-            dispatcher.subscribe_all(ctx, "SessionBroadcast", move |event| {
-                let record = SessionBroadcastEvent::Event {
-                    branch_id: branch_id.clone(),
-                    event,
-                };
-                let _ = emitter.emit(SessionBroadcast::new(&session_id, record));
-                Box::pin(async { Ok(()) })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "SessionBroadcast".to_owned(),
+                vec!["*".to_owned()],
+                Arc::new(move |event| {
+                    let record = SessionBroadcastEvent::Event {
+                        branch_id: branch_id.clone(),
+                        event,
+                    };
+                    let _ = emitter.emit(SessionBroadcast::new(&session_id, record));
+                    Box::pin(async { Ok(()) })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
 }
-/// Ends the Session channel. Session capabilities unload after every branch
-/// closed, so this record follows every broadcast event.
 pub struct SessionBroadcastEndPlugin {
     identity: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,

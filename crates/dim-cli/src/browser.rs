@@ -1,12 +1,9 @@
-//! Opening the system browser for sign-in links and transcript links.
-
 fn allowed(url: &str, manual: bool) -> bool {
     !manual
         && !url.chars().any(char::is_control)
         && url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto"))
 }
 
-/// Starts the browser detached; `false` when it could not be launched.
 pub fn open(url: &str) -> bool {
     let manual = std::env::var("DIMCODE_OAUTH_MANUAL").is_ok_and(|v| v == "1");
     if !allowed(url, manual) {

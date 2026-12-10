@@ -1,7 +1,3 @@
-//! `dimcode web install`: the Web workspace of this build's version from the
-//! npm registry into `<home>/web`, verified against the registry's integrity
-//! (web-workspace.md §2.4).
-
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -12,10 +8,6 @@ use sha2::{Digest, Sha512};
 const PACKAGE: &str = "dimcode-web";
 const TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Installs `dimcode-web@version` from `registry` into `<home>/web`, replacing
-/// what was there only once the new tree is complete, and reports to `out`.
-/// `assets` is the frontend the caller found before installing: one in an
-/// earlier source still comes first, and the report names it.
 pub async fn install(
     home: &Path,
     version: &str,
@@ -100,8 +92,6 @@ pub async fn install(
     Ok(0)
 }
 
-/// The package's `web/` files and directories under `into`; any other entry
-/// is skipped, and a path leaving `web/` is refused.
 fn unpack(tarball: &[u8], into: &Path) -> crate::Result<()> {
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tarball));
     for entry in archive.entries()? {
@@ -141,8 +131,6 @@ mod tests {
         net::TcpListener,
     };
 
-    /// A gzip'd `dimcode-web` tarball holding `web/index.html` and
-    /// `web/assets/app-1.js` beside a package manifest outside `web/`.
     fn tarball() -> Vec<u8> {
         let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
@@ -171,7 +159,6 @@ mod tests {
         )
     }
 
-    /// A registry serving `version`'s metadata and one tarball; its base URL.
     fn registry(version: &'static str, tarball: Vec<u8>, integrity: String) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());

@@ -1,15 +1,3 @@
-//! Runs the App Server session for the interactive interface on a worker thread.
-//!
-//! The terminal loop is synchronous; the client is async. The worker owns the
-//! connection and the projection, receives commands, and publishes view
-//! snapshots: one a frame interval after the first change, however fast the
-//! stream runs, so text arrives steadily and a burst of events costs one
-//! snapshot. Snapshot rows are shared with the projection, not copied.
-//!
-//! Features the protocol v3 App Server does not offer yet (provider
-//! management, usage, approval preferences) answer with an explicit "not
-//! available" update instead of failing silently.
-
 use rutis::host::CtxHost;
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -65,7 +53,6 @@ use workflow::WorkflowReads;
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(16);
 const OUTPUT_INTERVAL: Duration = Duration::from_secs(1);
 const STARTUP_PREVIEW_BUDGET: Duration = Duration::from_secs(5);
-/// The complete Provider editing interface, without legacy write fallbacks.
 const PROVIDER_METHODS: [&str; 5] = [
     "provider.management",
     "provider.management.list",
@@ -99,7 +86,6 @@ struct ManagementUpdateSummary {
     info: ManagementInfo,
     models_listed: Option<ModelsListed>,
 }
-/// `provider.management`'s safe account descriptor.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ManagementAccount {
@@ -131,8 +117,6 @@ enum AccountRead {
     Providers(String),
     Status(String),
 }
-/// `provider.update`'s answer to what it did with the record's models when
-/// the patch changed its connection.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ModelsListed {
@@ -167,7 +151,6 @@ struct ManagementError {
     provider_id: String,
     message: String,
 }
-/// The subagent model policy's management methods (`/models`).
 const MODEL_POLICY_METHODS: [&str; 2] = [
     "collaboration.model_policy",
     "collaboration.set_model_policy",
@@ -217,10 +200,6 @@ struct ToolModeState {
 }
 
 impl SessionHost {
-    /// Runs the session on `client`, the connection the composition root
-    /// took from the client tree, composing management text in `language`,
-    /// the interface's language code. `notice` is shown once before the
-    /// Session opens; it says a daemon of another build was kept in use.
     pub fn start(
         options: Options,
         client: Client,
@@ -264,9 +243,6 @@ impl SessionHost {
         }
     }
 
-    /// Closes the command channel. The worker is not joined: it may still be
-    /// inside the App Server start (seconds), and leaving the interface must
-    /// not wait for that. The process exit reaps the thread.
     pub fn shutdown(mut self) {
         drop(std::mem::replace(&mut self.commands, unbounded_channel().0));
         if let Some(thread) = self.thread.take() {
@@ -315,7 +291,6 @@ fn transcript_mut<'a>(
     (branch == ROOT_BRANCH_ID).then_some(main)
 }
 
-/// The session the worker is attached to and what the screen shows of it.
 struct Worker {
     options: Options,
     client: Client,
@@ -324,40 +299,24 @@ struct Worker {
     leaf_end: Option<tokio::sync::oneshot::Sender<()>>,
     ui_identity: Option<crate::leaf::Opened>,
     session_id: String,
-    /// The Session's stored title, when it has a real one, and the newest
-    /// `titleRevision` this client has: the attach record's or a later
-    /// SessionStore notice's.
     session_title: Option<String>,
     title_revision: u64,
-    /// The attached Session's workspace, which the management panels work on.
-    /// A server older than the record leaves it unset, and the directory the
-    /// client started in stands.
     session_cwd: Option<String>,
-    /// The Session `/new` left: still attached until the next one is entered.
     parked: String,
     projection: Projection,
     retired_inputs: std::collections::HashMap<String, bool>,
     question_responses: Vec<(u64, String, crate::question::Call)>,
     approval_details: std::collections::BTreeMap<u64, MemberDetailRead>,
-    /// Highest event sequence applied; replayed or duplicate events are skipped.
     cursors: std::collections::HashMap<String, u64>,
     tool_origins: std::collections::VecDeque<(String, String, String)>,
     projection_id: u64,
-    /// Bumped when an `/earlier` page prepends older rows: a duplicated row's
-    /// head is rewritten in place, so streaming planners can no longer trust
-    /// the bytes they already consumed (`ViewSnapshot::stream_revision`).
     stream_revision: u64,
-    /// The line the Session's conversation is on: the target a request that
-    /// names no line reaches, and the line the top bar folds (design §4, §14).
     default_branch: String,
     focus: String,
-    /// The line the side panel follows.
     side: Option<String>,
-    /// One transcript per line the user opened, folded from its events.
     lines: std::collections::BTreeMap<String, LineProjection>,
     task_history: std::collections::HashMap<String, BranchHistory>,
     task_history_queue: std::collections::VecDeque<String>,
-    /// A stale request still occupies this slot until its reply arrives.
     task_history_request: Option<HistoryRequest>,
     methods: std::collections::HashSet<String>,
     report_generations: std::collections::HashMap<u64, u64>,
@@ -370,74 +329,35 @@ struct Worker {
     members: Members,
     compaction: compaction::CompactionReads,
     output: Option<OutputWatch>,
-    /// The admitted read can outlive its detail; false discards that old reply.
     output_request: Option<(u64, bool)>,
     repository_request: Option<(u64, uuid::Uuid)>,
     catalog_request: Option<(u64, String, bool, SessionsScope, bool)>,
     account_read: Option<(u64, AccountRead)>,
     account_expiration_request: Option<(u64, Instant, tokio::sync::oneshot::Sender<()>)>,
     expired_account: Option<AccountGeneration>,
-    /// When the next snapshot goes out; set by the first unpublished change.
     publish_at: Option<tokio::time::Instant>,
-    /// The `shell.run` in flight: its request id and run id.
     shell: Option<(u64, String)>,
-    /// This interface's id in the daemon's UI registry (`ui.attach`), when
-    /// the daemon keeps one.
     ui_id: Option<String>,
-    /// `shell.stop` requests awaiting their replies.
     shell_stops: Vec<u64>,
-    /// The model the session adopted, for the preference commands.
     model: Option<Configuration>,
-    /// The configuration each line folded from its own events, with the
-    /// sequence of the fact: the bar shows the default branch's own when the
-    /// conversation moves (design §14).
     line_configurations: std::collections::HashMap<String, LineConfiguration>,
-    /// The line this entry already reported a missing configuration for: the
-    /// window that follows a move stays quiet, and a later entry reports again
-    /// (design §14).
     unreadable_line: Option<String>,
-    /// The model Home previews, which the first message's Session adopts.
     preview: Option<Configuration>,
-    /// The shaping-floor notice this client already showed (#2235): the Home
-    /// preview and the first Session's creation raise the same startup
-    /// window, and the one-time notice fires once for equal raises.
     elevation_noticed: Option<crate::wire::AutoCompactWindowElevation>,
-    /// The preference Home chose for that model: the members it named, which
-    /// the server applies over the model's saved values. Dropped once Home
-    /// shows another model or the Session starts.
     pending: Option<(ModelId, ModelPreferences)>,
     model_session: Option<String>,
-    /// The MCP sign-in waiting for its callback.
     mcp_attempt: Option<McpAttempt>,
-    /// Callbacks the local listener captured.
     mcp_callbacks: (UnboundedSender<McpCallback>, UnboundedReceiver<McpCallback>),
-    /// Servers already reported as needing sign-in.
     mcp_required: std::collections::HashSet<String>,
-    /// The managed-provider sign-in of the `/login` panel.
     login: Option<Login>,
-    /// Browser callbacks its local listener captured.
     login_callbacks: (UnboundedSender<McpCallback>, UnboundedReceiver<McpCallback>),
     opening_reads: Vec<(u64, OpeningRead)>,
-    /// The centre handoffs since this interface started: an opening read that
-    /// left before the last one describes a line that is no longer the
-    /// conversation's (design §14).
     moves: u64,
-    /// The composer's context reading is out of date: a model request on main
-    /// finished, a run on main ended, a compaction result arrived on main, or
-    /// the session or its model changed.
     context_stale: bool,
     context_request: Option<(u64, bool)>,
-    /// The last `model/usage` on main, folded from the events so `/usage`
-    /// can report its cache read share.
     last_usage: Option<LastUsage>,
-    /// The outstanding `session.context.compact` requests (`/compact`).
     compact_requests: Vec<u64>,
-    /// Whether this Session's method table lists `session.suggestion.request`:
-    /// `None` until the first completed turn reads it, and again after a
-    /// Session switch.
     suggestion_methods: Option<bool>,
-    /// Whether this Session already said that the unused count paused its
-    /// suggestions, so later refusals stay quiet; a switch starts over.
     suggestion_throttle_noted: bool,
 }
 
@@ -455,12 +375,7 @@ struct OutputWatch {
 
 enum OpeningRead {
     Catalog(ModelId),
-    /// The policy of `line` as of the move `generation`: a reply that arrives
-    /// after the conversation moved on is stale (design §14).
-    Permissions {
-        line: String,
-        generation: u64,
-    },
+    Permissions { line: String, generation: u64 },
     Skills,
 }
 
@@ -483,17 +398,12 @@ fn catalog_features(entry: Option<CatalogModel>) -> Update {
 }
 
 struct Login {
-    /// The panel's attempt tag for its updates.
     tag: u64,
     migrate_legacy: bool,
     provider_id: String,
-    /// The account namespace the attempt's methods belong to.
     namespace: String,
     attempt_id: String,
-    /// Device login: when its status is asked next.
     poll_at: Option<tokio::time::Instant>,
-    /// Browser login: the local listener on the redirect address, when the
-    /// port was free. A pasted callback works either way.
     listener: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -512,7 +422,6 @@ struct McpAttempt {
     listener: Option<tokio::task::JoinHandle<()>>,
 }
 
-/// What the local callback listener heard for `attempt_id`.
 struct McpCallback {
     attempt_id: String,
     callback: crate::Result<(String, tokio::net::TcpStream)>,
@@ -660,9 +569,6 @@ async fn run(
         tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else { break };
-                // The command is judged against the centre it was typed on
-                // before Home can start a Session: a send left over from a
-                // Session a handoff replaced starts nothing.
                 let Some(command) = worker.typed_command(command) else { continue };
                 if worker.session_id.is_empty()
                     && matches!(
@@ -831,7 +737,6 @@ impl ContextUsage {
         tokens(self.context_window)
     }
 
-    /// `/usage`'s one line.
     fn describe(&self) -> String {
         let (input, window) = (self.input(), self.window());
         let percent = (input * 100).checked_div(window).unwrap_or(0);
@@ -853,15 +758,11 @@ fn tokens(value: f64) -> u64 {
     value.max(0.0).round() as u64
 }
 
-/// One line's adopted configuration and the sequence of the fact that carried
-/// it: what the top bar shows while the conversation is on that line.
 struct LineConfiguration {
     sequence: u64,
     configuration: Configuration,
 }
 
-/// The last `model/usage` fact on `main`: the counters `/usage` reports the
-/// cache read share of.
 #[derive(Clone, Copy)]
 struct LastUsage {
     prompt_tokens: u64,
@@ -869,19 +770,11 @@ struct LastUsage {
 }
 
 impl LastUsage {
-    /// The share `/usage` prints, or `None` when the counters cannot
-    /// produce one.
     fn percent(&self) -> Option<String> {
         cache_hit_rate(self.prompt_tokens, self.cache_read_tokens)
     }
 }
 
-/// The cache read share of one request, floored at every step so the figure
-/// never flatters: `100%` only when every prompt token was a cache read, one
-/// decimal rounded down between 99% and 100%, an integer rounded down below
-/// that, and `<1%` for a positive share too small for an integer. `None` when
-/// the request reported no cache read count, its cache reads exceed its
-/// prompt, or its prompt is zero, so a reported zero stays `0%`.
 fn cache_hit_rate(prompt_tokens: u64, cache_read_tokens: Option<u64>) -> Option<String> {
     let cache_read_tokens = cache_read_tokens?;
     if prompt_tokens == 0 || cache_read_tokens > prompt_tokens {
@@ -1062,13 +955,10 @@ impl Worker {
         Ok(())
     }
 
-    /// The catalog `cwd` for `scope`: the launch workspace, the git set (which
-    /// may hold one entry), or none.
     fn scope_cwd(&self, scope: &SessionsScope) -> Option<serde_json::Value> {
         scope_cwd(self.options.workspace().as_str(), scope)
     }
 
-    /// Resumes the requested Session; an ordinary startup stays at Home.
     async fn open(&mut self) -> crate::Result<()> {
         if let Some(id) = self.options.resume.clone() {
             if self.options.permission.is_some()
@@ -1079,19 +969,12 @@ impl Worker {
                         .into(),
                 );
             }
-            // A launch preset or model is applied to the line the attach reply
-            // names, after the attachment. Registering this interface first
-            // would make the resumed leaf observable, and addressable for
-            // approvals, while the old policy or model is still in force; it
-            // therefore registers once they are applied (design §14).
             let deferred = self.options.permission.is_some()
                 || self.options.startup.is_some()
                 || self.options.effort.is_some()
                 || self.options.model.is_some();
             self.attach(id.clone(), SwitchKind::Resumed, !deferred)
                 .await?;
-            // The preset belongs to the line the attach reply named
-            // (design §14); a directory read would be one round trip older.
             if let Some(preset) = self.options.permission {
                 let branch = self.default_branch.clone();
                 permission::select(&mut self.client, &id, &branch, preset)
@@ -1158,9 +1041,6 @@ impl Worker {
         Ok(())
     }
 
-    /// Shows the shaping-floor notice once per distinct raise (#2235): the
-    /// Home preview and the creations that follow it carry the same startup
-    /// window, and only a different raise reports again.
     fn notice_elevation(&mut self, elevation: Option<crate::wire::AutoCompactWindowElevation>) {
         let Some(elevation) = elevation else {
             return;
@@ -1186,9 +1066,7 @@ impl Worker {
             let mut params = session_create_from_options(&mut self.client, &self.options).await?;
             let object = params.as_object_mut().expect("creation parameters");
             object.remove("permissionPolicy");
-            // Creation-only member: `session.model.preview` denies it.
             object.remove("worktree");
-            // Creation-only member: `session.model.preview` denies it.
             object.remove("toolMode");
             self.client.typed("session.model.preview", params).await
         })
@@ -1208,8 +1086,6 @@ impl Worker {
         Ok(())
     }
 
-    /// Creates Home's first Session using the launch settings or the model
-    /// selected or inherited there.
     async fn start_session(&mut self) -> crate::Result<()> {
         let attached_session = self.invalidate_projection();
         let initial = self.model.is_none() && self.model_session.is_none();
@@ -1218,15 +1094,9 @@ impl Worker {
         } else {
             let mut params = session_create_params(&self.options);
             crate::add_creation_tool_mode(&self.client, &self.options, &mut params);
-            // `session_create_params` contacts no daemon, so the member
-            // `--worktree` asks for is added here; the initial path adds it
-            // in `session_create_from_options`.
             crate::add_creation_worktree(&self.client, &self.options, &mut params)?;
             params
         };
-        // A choice made at Home came after the launch flag, so it replaces
-        // that flag's member and leaves the rest of the creation's
-        // preferences alone. `modelFromSession` denies the member entirely.
         let from_session =
             self.model_session.is_some() && self.client.offers("session.create.modelFromSession");
         if let (false, Some((_, pending))) = (from_session, &self.pending) {
@@ -1348,8 +1218,6 @@ impl Worker {
             }
             Err(error) => return Err(error),
         };
-        // Without a record, find the model in the catalog: this is the only
-        // caller of `list()` besides `/resume`, and only for an older server.
         let model_preferences = attached.model_preferences;
         let model = match attached.model.or(model) {
             Some(model) => model,
@@ -1369,9 +1237,6 @@ impl Worker {
         self.session_id = session_id.clone();
         self.model_session = Some(session_id.clone());
         self.unreadable_line = None;
-        // The method table is read once per Session, before anything can ask
-        // for an offer or probe the settings source: a Session that does not
-        // list the methods is never asked.
         self.methods.clear();
         let offered = self.suggestion_offered().await;
         self.suggestion_methods = Some(offered);
@@ -1382,8 +1247,6 @@ impl Worker {
             self.register_ui().await?;
         }
         self.mcp_required.clear();
-        // The reply's record is the root's adopted configuration, the model the
-        // conversation keeps when it moves back to the root (design §14).
         self.line_configurations.insert(
             ROOT_BRANCH_ID.into(),
             LineConfiguration {
@@ -1393,10 +1256,6 @@ impl Worker {
         );
         self.preview = None;
         self.pending = None;
-        // The Session's conversation starts where its default branch is
-        // (design §4): the attach reply names that line beside the root's
-        // `sequence`, and the directory answers for a server that predates the
-        // field (§14).
         self.default_branch = attached
             .default_branch
             .as_ref()
@@ -1423,8 +1282,6 @@ impl Worker {
                 }
             }
         }
-        // This attachment's centre is the first move of this interface; the
-        // reads it starts belong to this generation (design §14).
         self.moves += 1;
         self.focus = self.default_branch.clone();
         self.reset_loops();
@@ -1444,12 +1301,6 @@ impl Worker {
                 .window
                 .through = Some(cursor);
         }
-        // A conversation on the root takes the reply's configuration as its
-        // own; one on a line reads that line's adopted configuration at its
-        // cursor (a display transcript omits the fact, and a bounded window can
-        // start after it). A reply that names no line comes from a server that
-        // cannot move the default branch, so its model is the Session's
-        // (design §14).
         let seeded = attached.default_branch.is_none() || conversation_line == ROOT_BRANCH_ID;
         self.model_through = if seeded {
             conversation_cursor.unwrap_or(0)
@@ -1471,11 +1322,6 @@ impl Worker {
             kind,
             cwd: self.session_cwd.clone(),
         });
-        // The policy shown belonged to the Session this interface left; this
-        // Session's own read publishes its own, and a refused or failed read
-        // leaves it unknown rather than showing the outgoing preset (design
-        // §14). A daemon that serves no preset read cannot report one, and the
-        // launch preset stays the only policy this client knows.
         let mut reads = Vec::new();
         if self.client.offers("provider.catalog") {
             reads.push((
@@ -1604,12 +1450,6 @@ impl Worker {
             .find(|entry| entry.id == model.model_id)
     }
 
-    /// The context window the model `provider_id`/`model_id` shapes its
-    /// compaction with, for the settings row's one-time floor report (#2235
-    /// PR 1b): the attached Session's adopted snapshot, then the provider
-    /// catalog — where DIM_MAX_CONTEXT_TOKENS declares the startup window
-    /// the launch's own value takes — then the usage fact of a session
-    /// whose configuration declares no snapshot.
     async fn compaction_window(&mut self, provider_id: &str, model_id: &str) -> Option<u64> {
         if let Some(model) = self
             .model
@@ -1699,8 +1539,6 @@ impl Worker {
         self.client.typed("session.summaries", json!({})).await
     }
 
-    /// The model of one Session, found in the catalog. Only a server whose
-    /// `session.attach` reply carries no record needs this.
     async fn model_of(&mut self, session_id: &str) -> crate::Result<ModelId> {
         let sessions = self.list().await?;
         sessions
@@ -1723,16 +1561,12 @@ impl Worker {
         self.report_failure(result);
     }
 
-    /// Shows the submit checks' warnings, which a successful reply carries
-    /// when a check did not do its own work (Hooks A.6.2): one warning row
-    /// per element, for a submit, a steer and a new line alike.
     fn report_warnings(&mut self, warnings: &[dim_agent_types::SubmitWarning]) {
         for warning in warnings {
             self.report(warning.message.clone(), true);
         }
     }
 
-    /// The same for a reply the worker decoded as a bare value.
     fn report_value_warnings(&mut self, result: &crate::Result<serde_json::Value>) {
         if let Ok(reply) = result {
             self.report_warnings(&crate::wire::warnings(reply));
@@ -1817,18 +1651,6 @@ impl Worker {
             .await
     }
 
-    /// A command typed for a Session and line only runs while it still names
-    /// that pair: the shown line for a submit, a draft, a goal, a loop, a
-    /// configuration, a compaction, an earlier read or a shell command, and
-    /// the Session's default branch for `/usage` and a permission change,
-    /// which act on it. A move or a Session handoff the key could not see
-    /// cancels the command and returns what it carried to the draft, instead
-    /// of writing it into another line or Session. Home is its own origin: a
-    /// command typed there keeps the startup path it belongs to and never
-    /// reaches a Session that an attachment brought in. The stop gestures name
-    /// the Session and line they were pressed on: a handoff cancels them, while
-    /// a move within the same Session still stops the line the key saw (design
-    /// §14).
     fn typed_command(&mut self, command: Command) -> Option<Command> {
         const KEPT: &str = "The centre moved before the command ran; the draft was kept";
         let (origin, line, draft, cancelled) = match &command {
@@ -1975,9 +1797,6 @@ impl Worker {
         None
     }
 
-    /// Whether `origin` is the centre this worker shows: Home while it has no
-    /// Session, else that Session. A command read at another origin has been
-    /// overtaken by a handoff and is cancelled.
     fn typed_at(&self, origin: &Origin) -> bool {
         match origin {
             Origin::Home => self.session_id.is_empty(),
@@ -2148,8 +1967,6 @@ impl Worker {
                     "branchId": line,
                     "reason": crate::model::view::INTERRUPT_REASON,
                 });
-                // `session.stop` replies once the turn has settled, so its
-                // reply is the point the held draft may start a run.
                 let error = self
                     .client
                     .rpc("session.stop", params)
@@ -2199,8 +2016,6 @@ impl Worker {
                         self.send(Update::Toast(format!("Grant not saved: {error}")));
                     }
                 }
-                // "Always" saves the exact allow rule first (F2 §5.4); the
-                // call is allowed once either way, as the user asked.
                 if allow && remember {
                     let rule = self
                         .projection
@@ -2239,8 +2054,6 @@ impl Worker {
                     self.changed();
                 }
             }
-            // Home, not a Session: the first message creates one. Every
-            // `/new` ends here, including the one that was already Home.
             Command::NewSession => {
                 self.home().await;
                 self.send(Update::NewSessionDone);
@@ -2248,9 +2061,6 @@ impl Worker {
             Command::DeleteSession { session_id, name } => {
                 let outcome = self.delete_session(&session_id).await;
                 let shown = session_id == self.session_id;
-                // The shown Session leaves with the close: the notices queued
-                // behind the reply then match no Session and are ignored, so
-                // they raise no disconnect report.
                 if shown && outcome.ends_session() {
                     self.home().await;
                 }
@@ -2266,8 +2076,6 @@ impl Worker {
                 if let Some(preset) = self.options.permission
                     && self.client.supports(&permission::PRESET_METHODS)
                 {
-                    // The preset lands on the line the attach reply named,
-                    // which this Home was not (design §14).
                     let branch = self.default_branch.clone();
                     if let Err(error) =
                         permission::select(&mut self.client, &session_id, &branch, preset).await
@@ -2675,10 +2483,6 @@ impl Worker {
                         .await
                         .map_err(|error| error.to_string())
                         .and_then(compaction_setting);
-                    // The read resolves the row against the current model:
-                    // its capacity — the snapshot first, then the catalog
-                    // (#2235 PR 1b r4) — shapes the floor and capacity
-                    // labels before the row ever draws them.
                     let result = match result {
                         Ok(mut setting) => {
                             if let Some(model) = self.model.as_ref() {
@@ -2701,10 +2505,6 @@ impl Worker {
                 model_id,
                 entry,
             } => {
-                // The model's window shapes the one-time floor raise report
-                // and the row the write answers with; one read serves both
-                // (#2235 PR 1b). Without a window the document writes as-is
-                // and shows its literal.
                 let capacity = self.compaction_window(&provider_id, &model_id).await;
                 let raised = match (entry, capacity) {
                     (Some(spec), Some(context_window)) => {
@@ -3029,15 +2829,10 @@ impl Worker {
                 });
             }
             Command::Management(request) => {
-                // The Session's workspace, not the directory the client
-                // started in: a resumed Session may live elsewhere.
                 let cwd = self
                     .session_cwd
                     .as_deref()
                     .unwrap_or(self.options.workspace().as_str());
-                // A run a panel starts reports to the line the transcript
-                // shows, the line a submit goes to. Home has no Session yet,
-                // so it has no line to report to.
                 let line = (!self.session_id.is_empty()).then(|| crate::management::SessionLine {
                     session_id: self.session_id.clone(),
                     branch_id: self.focus.clone(),
@@ -3049,8 +2844,6 @@ impl Worker {
                     request,
                     result: applied.result,
                 }));
-                // The palette lists the same entries the panel's view was
-                // built from.
                 if let Some(entries) = applied.skills {
                     self.send(Update::Skills(entries));
                 }
@@ -3300,8 +3093,6 @@ impl Worker {
             )
     }
 
-    /// The context reading of `line`, the Session's default branch; `report`
-    /// also prints it as `/usage`'s report.
     async fn request_context(&mut self, report: bool, line: &str) {
         if let Some((_, requested_report)) = &mut self.context_request {
             *requested_report |= report;
@@ -3326,8 +3117,6 @@ impl Worker {
         }
     }
 
-    /// Refreshes the composer's context reading once it is stale; a session
-    /// whose usage is unknown shows none.
     async fn poll_context(&mut self) {
         if self.context_stale && !self.session_id.is_empty() && self.context_request.is_none() {
             let line = self.default_branch.clone();
@@ -3335,7 +3124,6 @@ impl Worker {
         }
     }
 
-    /// Asks `line` to compact; committed outcomes reach its transcript.
     async fn compact(&mut self, line: &str) {
         let params = json!({"sessionId": self.session_id, "branchId": line});
         match self.client.send("session.context.compact", params).await {
@@ -3344,10 +3132,6 @@ impl Worker {
         }
     }
 
-    /// A SessionStore title commit, generated or a rename from any client.
-    /// The newest revision wins, and a title that is only the `New session`
-    /// placeholder is no title. A notice for another Session never reaches
-    /// here: the caller checks the shown Session's id.
     fn title_notice(&mut self, data: &serde_json::Value) {
         let Some(revision) = data["titleRevision"].as_u64() else {
             return;
@@ -3360,8 +3144,6 @@ impl Worker {
         self.publish();
     }
 
-    /// `/rename`: sets the shown Session's manual title, or clears it when
-    /// `title` is `None`. The text is a command, never an input.
     async fn rename(&mut self, title: Option<String>) {
         let reply =
             crate::session_command::set_title(&mut self.client, &self.session_id, title.as_deref())
@@ -3369,9 +3151,6 @@ impl Worker {
         self.send(Update::Renamed(reply));
     }
 
-    /// Home, not a Session: the first message creates one. `/new`, and a
-    /// delete of the shown Session, leave to it the same way, so the composer
-    /// and the `─ new session ─` boundary are what `/new` leaves.
     async fn home(&mut self) {
         if self.session_id.is_empty() {
             return;
@@ -3393,14 +3172,6 @@ impl Worker {
         self.read_skills().await;
     }
 
-    /// `session.delete {sessionId}` for one row of `/resume`, without
-    /// `requireInactive`: the issue asks the picker to delete a Session a
-    /// turn is running in, which the close in the delete settles.
-    ///
-    /// A `-32603` does not confirm deletion or whether the Session closed:
-    /// storage operations can fail before or after close. The picker keeps
-    /// the row for reconciliation and leaves an affected current Session
-    /// (session-deletion-and-fork §3.5).
     async fn delete_session(&mut self, session_id: &str) -> DeleteOutcome {
         if !self.client.supports(&["session.delete"]) {
             return DeleteOutcome::Unsupported;
@@ -3493,7 +3264,6 @@ impl Worker {
         }
     }
 
-    /// Executes `/loop` on the shown line and prints the owner's report.
     async fn loop_command(&mut self, request: crate::loop_view::Request) {
         if self.session_id.is_empty() {
             self.report(format!("Loop: {NO_SESSION}"), true);
@@ -3569,15 +3339,12 @@ impl Worker {
         }
     }
 
-    /// Whether a request made from a snapshot still addresses this
-    /// attachment.
     fn attached(&self, session_id: &str, projection_id: u64) -> bool {
         !self.session_id.is_empty()
             && session_id == self.session_id
             && projection_id == self.projection_id
     }
 
-    /// Reports an error as a notice and returns true only on success.
     fn report_failure<T>(&self, result: crate::Result<T>) -> bool {
         match result {
             Ok(_) => true,
@@ -3588,8 +3355,6 @@ impl Worker {
         }
     }
 
-    /// Opens this process's leaf on its first Session, then registers its
-    /// interface. Older daemons use the connection registration.
     async fn register_ui(&mut self) -> crate::Result<()> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -3647,8 +3412,6 @@ impl Worker {
         Ok(())
     }
 
-    /// Put the browser on this Session's chat while keeping the bootstrap
-    /// fragment (the sign-in token) last.
     fn web_url(&self, url: &str) -> String {
         if self.session_id.is_empty() {
             return url.to_owned();
@@ -3707,8 +3470,6 @@ impl Worker {
                     serde_json::from_value(params)?
                 };
                 if notice.session_id == self.session_id {
-                    // Live only: history pages arrive as `session.history`
-                    // replies applied by `apply`, so they spend no read.
                     if notice.branch_id == self.default_branch
                         && matches!(notice.event.content, EventContent::ModelEnd(_))
                     {
@@ -4036,10 +3797,6 @@ impl Worker {
         self.send(Update::Report { text, warning });
     }
 
-    /// `/mcp [list]`, `/mcp login [--no-browser] ID`, `/mcp callback URL`,
-    /// `/mcp logout ID`, `/mcp disconnect ID`, `/mcp enable ID`,
-    /// `/mcp disable ID`; every command that names one entry takes
-    /// `--source SOURCE`.
     async fn mcp(&mut self, args: &str) -> crate::Result<()> {
         const USAGE: &str = "Usage: /mcp [list|login [--no-browser] ID|callback URL|logout ID|disconnect ID|enable ID|disable ID] [--source SOURCE]";
         let cwd = self
@@ -4053,8 +3810,6 @@ impl Worker {
                 let (rows, notes) = mcp::catalog_report(&mut self.client, &cwd).await?;
                 let mut lines = rows;
                 lines.extend(notes);
-                // Without a Session there are no connections to report; the
-                // catalog is the whole report, as it is for `mcp list`.
                 if !self.session_id.is_empty() {
                     lines.extend(mcp::session_report(&mut self.client, &self.session_id).await?);
                 }
@@ -4097,7 +3852,6 @@ impl Worker {
                     false,
                 );
             }
-            // The ID is the rest of the line, spaces included.
             ["disconnect", rest @ ..] => {
                 let (source, rest) = crate::mcp::take_source(rest)?;
                 let id = rest.join(" ");
@@ -4113,7 +3867,6 @@ impl Worker {
                     false,
                 );
             }
-            // The ID is the rest of the line, spaces included.
             ["enable", rest @ ..] | ["disable", rest @ ..] => {
                 let (source, rest) = crate::mcp::take_source(rest)?;
                 let id = rest.join(" ");
@@ -4228,7 +3981,6 @@ impl Worker {
         Ok(())
     }
 
-    /// Forgets the sign-in, closing its listener.
     fn end_mcp_attempt(&mut self) {
         if let Some(listener) = self.mcp_attempt.take().and_then(|attempt| attempt.listener) {
             listener.abort();
@@ -4313,7 +4065,6 @@ impl Worker {
         }
     }
 
-    /// The `/plugins` list: every name `plugin.list` returns.
     async fn plugins(&mut self) -> Result<Vec<PluginItem>, String> {
         if !self.client.supports(&["plugin.list"]) {
             return Err("This daemon cannot manage plugins".into());
@@ -4324,7 +4075,6 @@ impl Worker {
             .map_err(|error| error.to_string())
     }
 
-    /// The `/runtime` rows: what `runtime.list` reports.
     async fn runtimes(&mut self) -> Result<Vec<RuntimeItem>, RuntimesError> {
         if !self.client.supports(&["runtime.list"]) {
             return Err(RuntimesError::Unsupported {
@@ -4337,7 +4087,6 @@ impl Worker {
             .map_err(|error| RuntimesError::Failed(error.to_string()))
     }
 
-    /// A `/runtime` change: the calls it makes, in order, are the change.
     async fn runtime_change(&mut self, action: &RuntimeAction) -> Result<(), String> {
         for (method, params) in runtime_calls(action) {
             self.client
@@ -4457,7 +4206,6 @@ impl Worker {
         Ok(providers)
     }
 
-    /// Probe a new connection, then create once using the form's retained UUID.
     async fn create_provider(
         &mut self,
         provider_id: String,
@@ -4513,7 +4261,6 @@ impl Worker {
         result.map_err(|error| error.to_string())
     }
 
-    /// The form's original version guards only the fields the user changed.
     async fn provider_action(&mut self, action: ProviderAction) -> Result<String, String> {
         if let ProviderAction::Create {
             provider_id,
@@ -4547,8 +4294,6 @@ impl Worker {
                     patch["enabled"] = json!(enabled);
                 }
                 if let Some(prefix) = glued_prefix {
-                    // The patch's own "clear it" is a null, and its "leave it
-                    // alone" is the omitted field.
                     patch["gluedPrefix"] = match prefix {
                         Some(prefix) => json!(prefix),
                         None => json!(null),
@@ -4759,8 +4504,6 @@ impl Worker {
         })
     }
 
-    /// Reads the `prompts` source, replaces or removes one field, and writes
-    /// the whole document with the revision it read.
     async fn write_prompt(
         &mut self,
         field: PromptField,
@@ -4804,7 +4547,6 @@ impl Worker {
             .map_err(|error| error.to_string())
     }
 
-    /// Reports the subagent model policy, only to a daemon that manages it.
     async fn read_model_policy(&mut self, saved: bool) {
         #[derive(Deserialize)]
         struct Read {
@@ -4829,8 +4571,6 @@ impl Worker {
         self.send(Update::ModelPolicy(update));
     }
 
-    /// Saves `effort` when it differs from the stored reasoning effort.
-    /// A daemon without management keeps the choice on this adoption only.
     async fn save_reasoning_effort(
         &mut self,
         provider_id: &str,
@@ -4878,12 +4618,6 @@ impl Worker {
         Ok(())
     }
 
-    /// `/effort`, `/reasoning` and `/fast` at Home: the configuration
-    /// commands act on the model the footer shows, which is the one the first
-    /// message's Session adopts. A value is held as that model's pending
-    /// `modelPreferences` member for `start_session`; it sends no RPC and
-    /// writes no default. Bare `/agent` lists profiles, which names no
-    /// Session, so it keeps the ordinary path.
     async fn configure_home(&mut self, text: &str) {
         let command = text.split_whitespace().next().unwrap_or_default();
         let bare_effort = matches!(text, "/effort" | "/reasoning");
@@ -4896,8 +4630,6 @@ impl Worker {
         }
         let shown = self.model.clone().or_else(|| self.preview.clone());
         let Some(shown) = shown else {
-            // Home shows no model, so the dialog says what to do instead of
-            // waiting for choices that cannot come.
             if bare_effort {
                 self.send(Update::EffortChoices(Err(configure::NO_MODEL.into())));
             } else {
@@ -4926,9 +4658,6 @@ impl Worker {
         let preferences = match result {
             Ok(configure::Preference::List { line, .. }) => return self.report(line, false),
             Ok(configure::Preference::Apply { preferences, value }) => {
-                // `/new` after a Session inherits that Session's model
-                // through `modelFromSession`, which a creation's preferences
-                // cannot accompany: the choice would silently never arrive.
                 if self.model_session.is_some()
                     && self.client.offers("session.create.modelFromSession")
                 {
@@ -4953,8 +4682,6 @@ impl Worker {
             }
             Err(error) => return self.report(error.to_string(), true),
         };
-        // The other member keeps what the shown model already carries: the
-        // saved value the preview reported, else the choice Home made before.
         let held = self
             .pending
             .as_ref()
@@ -4987,19 +4714,12 @@ impl Worker {
             ..shown
         };
         self.preview = Some(configuration.clone());
-        // Home's shown model may be the one `/models` picked, which the first
-        // creation reads; its label draws the pending choice too.
         if self.model.is_some() {
             self.model = Some(configuration.clone());
         }
         self.send(Update::Ready(configuration));
     }
 
-    /// Switches the session's model, or at home the one the first message
-    /// starts a session on, then makes it the default for new ones.
-    /// A cycled `reasoning_effort` is saved first, so the server reads it when
-    /// it adopts the model. `label` is the picker row's text, which the
-    /// default's confirmation names back.
     async fn select_model(
         &mut self,
         provider_id: String,
@@ -5017,9 +4737,6 @@ impl Worker {
         }
         let model = if self.session_id.is_empty() {
             self.model_session = None;
-            // `/models` at Home may have saved an effort for the model it
-            // picked; that value is the new model's saved one, and the choice
-            // Home held belonged to the model it replaced.
             self.pending = None;
             let model = ModelId {
                 provider_id,
@@ -5055,9 +4772,6 @@ impl Worker {
                 }
             };
             let features = self.model_features(&updated.model).await;
-            // Re-picking the model the label already shows keeps its
-            // preferences: an `unchanged` outcome publishes no fact, and when
-            // the model changed the adopted fact draws the new ones.
             let model_preferences = self
                 .model
                 .as_ref()
@@ -5066,10 +4780,6 @@ impl Worker {
                         && shown.model_id == updated.model.model_id
                 })
                 .and_then(|shown| shown.model_preferences.clone());
-            // The server carries the adopted startup compaction choice over
-            // a model-only switch (#2235 PR 1b), so the configuration it is
-            // about to be replaced by keeps it until the adopted fact reads
-            // the exact fields back.
             let inherited = self.model.as_ref().map(|shown| {
                 (
                     shown.auto_compact_window,
@@ -5106,10 +4816,6 @@ impl Worker {
         Ok(())
     }
 
-    /// Writes `model` as the default the next Session in the launch workspace
-    /// reads: the workspace's own row when the folder has one, else `global`.
-    /// Each scope is read for the version `provider.select` replaces, and the
-    /// interface names the scope it wrote.
     async fn make_default(&mut self, model: &ModelId, label: &str) -> crate::Result<()> {
         let workspace = self.options.workspace().as_str().to_owned();
         let folder_request = self
@@ -5250,7 +4956,6 @@ impl Worker {
         });
     }
 
-    /// Begins a browser or device sign-in, replacing one still pending.
     async fn login_start(&mut self, start: OauthStart) {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -5417,8 +5122,6 @@ impl Worker {
         }
     }
 
-    /// Abandons the pending sign-in. An exchange the plugin already accepted
-    /// stays its own.
     async fn login_cancel(&mut self) {
         if let Some(login) = self.login.take() {
             let _ = self
@@ -5431,8 +5134,6 @@ impl Worker {
         }
     }
 
-    /// The browser reached the local listener: complete with its callback.
-    /// A failed listener leaves the pasted callback to finish sign-in.
     async fn login_callback(&mut self, callback: McpCallback) {
         let Some(login) = self.login.as_mut() else {
             return;
@@ -5446,8 +5147,6 @@ impl Worker {
         }
     }
 
-    /// Completes a browser sign-in with its callback URL, pasted or caught
-    /// by the listener (whose browser tab is then answered).
     async fn login_complete(&mut self, callback: String, browser: Option<tokio::net::TcpStream>) {
         let Some(login) = self.login.take() else {
             return;
@@ -5474,7 +5173,6 @@ impl Worker {
         }
     }
 
-    /// Asks how the device sign-in is going.
     async fn poll_login(&mut self) {
         #[derive(Deserialize)]
         #[serde(tag = "status", rename_all = "lowercase")]
@@ -5565,7 +5263,6 @@ impl Worker {
         }
     }
 
-    /// A reply to a request sent without waiting for it.
     async fn reply(
         &mut self,
         id: u64,
@@ -5917,13 +5614,10 @@ impl Worker {
         Ok(())
     }
 
-    /// Applies an event the live stream carried: a task it ends is news.
     fn apply(&mut self, branch_id: &str, event: Event) {
         self.fold(branch_id, event, false);
     }
 
-    /// Applies an event a read of recorded history replayed: a task it ends
-    /// had already ended, so it is history (`Projection::replay`).
     fn replay(&mut self, branch_id: &str, event: Event) {
         self.fold(branch_id, event, true);
     }
@@ -5975,8 +5669,6 @@ impl Worker {
         let cursor = self.cursors.entry(branch_id.to_owned()).or_default();
         if event.sequence <= *cursor {
             if replayed {
-                // A cut read moves the cursor to a line's head without
-                // replaying its events; the line list still counts them.
                 self.projection.line_event(branch_id, &event);
             }
             return;
@@ -6087,9 +5779,6 @@ impl Worker {
         lines
     }
 
-    /// `session.branch_set_default`, then shows the line the Session's
-    /// conversation is on now; a refusal goes back to the panel that asked
-    /// (design §14).
     async fn set_default_line(
         &mut self,
         session_id: String,
@@ -6128,10 +5817,6 @@ impl Worker {
         }
     }
 
-    /// Shows the line the Session's conversation is on now: its transcript,
-    /// and its own model, permission and context in the top bar (design §14).
-    /// A line numbers its own events, so the model watermark starts from that
-    /// line's own last fact, whatever its sequence (timeline UI §5).
     async fn continue_on_line(&mut self) {
         self.side = None;
         self.last_usage = None;
@@ -6168,10 +5853,6 @@ impl Worker {
         if self.model.is_none() {
             self.send(Update::NoModel);
         }
-        // The policy shown belonged to the line that is no longer the centre;
-        // this line's own read publishes its own, and a refused or failed read
-        // leaves it unknown rather than showing the outgoing preset (design
-        // §14).
         self.send(Update::PermissionsUnknown);
         self.focus_line(line).await;
         if self.client.supports(&permission::PRESET_METHODS) {
@@ -6191,18 +5872,11 @@ impl Worker {
         self.request_context(false, &line).await;
     }
 
-    /// One line's adopted configuration through `session.model.get`, at
-    /// `through` or at the line's head, with the line's own cutoff. A server
-    /// without that read cannot name this line's configuration, and the attach
-    /// reply's is the root's, so the line reports that and carries no model
-    /// (design §14).
     async fn line_configuration(
         &mut self,
         line: &str,
         through: Option<u64>,
     ) -> Option<(u64, Option<Configuration>)> {
-        // The window that follows an entry asks again; the user hears the
-        // limitation once per entry, not once per page (design §14).
         let reported = self.unreadable_line.as_deref() == Some(line);
         if !self.client.offers("session.model.get") {
             if !reported {
@@ -6265,18 +5939,20 @@ impl Worker {
 
     async fn last_assistant_message(&mut self) -> crate::Result<Option<String>> {
         let branch = &self.focus;
-        // A bounded window can omit the newest body or start halfway through it.
-        // Read backward at a fixed head, replaying one turn at a time without
-        // changing the shown window. Only the facts that form assistant rows
-        // need to travel across page boundaries.
         let mut window = dim_client::window::Window::default();
         let display = self
             .client
             .supports(&["session.history.display", "session.history.detail"]);
-        let indexed = self.client.offers("session.history.display.transcript");
+        let mode =
+            match dim_client::window::DisplayMode::negotiate(|feature| self.client.offers(feature))
+            {
+                dim_client::window::DisplayMode::Tail => dim_client::window::DisplayMode::Legacy,
+                mode => mode,
+            };
+        let indexed = mode.is_transcript();
         let mut turn = Vec::new();
         loop {
-            let params = window.params_with_display(&self.session_id, branch, false, indexed);
+            let params = window.params_with_display(&self.session_id, branch, mode);
             let (page, at_start): (dim_client::wire::HistoryWindow, bool) = if display {
                 let page: dim_client::wire::DisplayPage =
                     self.client.typed("session.history.display", params).await?;
@@ -6323,12 +5999,10 @@ impl Worker {
             .map(|row| row.text.clone())
     }
 
-    /// The transcript the screen shows: the focused line's, or `main`'s.
     fn shown(&self) -> &Projection {
         self.projection_on(&self.focus)
     }
 
-    /// The projection that draws `branch`, when the interface opened it.
     fn projection_on(&self, branch: &str) -> &Projection {
         self.lines
             .get(branch)
@@ -6336,7 +6010,6 @@ impl Worker {
             .map_or(&self.projection, |line| &line.projection)
     }
 
-    /// Schedules a snapshot a frame interval after the first change.
     fn changed(&mut self) {
         self.publish_at
             .get_or_insert_with(|| tokio::time::Instant::now() + PUBLISH_INTERVAL);
@@ -6416,7 +6089,6 @@ impl Worker {
     }
 }
 
-/// Answers the browser tab the local listener caught a callback from.
 pub(crate) async fn answer_browser(mut stream: tokio::net::TcpStream, completed: bool) {
     use tokio::io::AsyncWriteExt;
     let page = if completed {
@@ -6431,7 +6103,6 @@ pub(crate) async fn answer_browser(mut stream: tokio::net::TcpStream, completed:
     let _ = stream.write_all(response.as_bytes()).await;
 }
 
-/// `12345` reads `12,345`.
 fn group(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
@@ -6444,12 +6115,6 @@ fn group(n: u64) -> String {
     out
 }
 
-/// What identification made of one entry's id, in the words its row shows.
-///
-/// A merge is the one rule whose numbers come from several rows rather than
-/// from one declaration, so it reads as inferred from them; every other rule
-/// named one row, and the entry's `matchedProviderId` and `matchedModelId` say
-/// which.
 fn model_outcome(
     metadata: Option<&crate::wire::CatalogPreferences>,
     listed_by: &str,
@@ -6507,9 +6172,6 @@ pub(crate) async fn adopt_startup(
     if options.startup.is_none() && options.effort.is_none() && options.model.is_none() {
         return Ok(None);
     }
-    // The update names the line the attach reply named: a move between attach
-    // and this write must not apply the startup configuration to another line
-    // (design §9, §14).
     let mut params = json!({"sessionId":session_id,"branchId":branch});
     if let Some(startup) = &options.startup {
         params["startup"] = startup.clone();
@@ -6541,8 +6203,6 @@ pub(crate) async fn adopt_startup(
     Ok(updated.auto_compact_window_elevation)
 }
 
-/// The version of a `provider.selection` reply's row, `None` when the scope
-/// holds none: the value `provider.select` replaces for that same scope.
 fn selection_version(reply: serde_json::Value) -> crate::Result<Option<u32>> {
     #[derive(Deserialize)]
     struct Selection {
@@ -6592,21 +6252,11 @@ pub(crate) async fn clear_saved_model_preferences(
     clear_model_preferences(client, provider_id, model_id, version).await
 }
 
-/// The models `dimcode models PROVIDER --set-limits` declares limits for.
 pub(crate) enum LimitTarget {
-    /// The one model the command names.
     Model(String),
-    /// Every model `dimcode models` marks `undeclared`: an enabled model whose
-    /// missing limits are its only blocker.
     Missing,
 }
 
-/// Declares a context window and maximum output for the target models
-/// through `provider.models.edit`, sending each model only the limits its
-/// catalog entry reports missing, so a declared value is never overwritten.
-/// The catalog reply carries the record version, and each write uses the
-/// version the previous reply returned. A conflict stops the run and keeps
-/// the server's reread requirement.
 pub(crate) async fn declare_model_limits(
     client: &mut Client,
     provider_id: &str,
@@ -6684,7 +6334,6 @@ pub(crate) async fn declare_model_limits(
     Ok(())
 }
 
-/// The notice when no Session could be started.
 fn no_session(error: &crate::Error) -> String {
     match error.downcast_ref::<client::RpcError>().and_then(app_error) {
         Some("provider_failed") => NO_SESSION.to_owned(),
@@ -6700,7 +6349,6 @@ fn app_error(error: &client::RpcError) -> Option<&str> {
         .and_then(serde_json::Value::as_str)
 }
 
-/// What a `session.context.compact` reply came to.
 fn compact_reply(result: Result<serde_json::Value, client::RpcError>) -> Option<CompactReply> {
     #[derive(Deserialize)]
     #[serde(tag = "status", rename_all = "snake_case")]
@@ -6726,8 +6374,6 @@ fn compact_reply(result: Result<serde_json::Value, client::RpcError>) -> Option<
     }
 }
 
-/// The catalog `cwd` for `scope`: the launch workspace, the git set (which
-/// may hold one entry), or none.
 fn scope_cwd(workspace: &str, scope: &SessionsScope) -> Option<serde_json::Value> {
     match scope {
         SessionsScope::Local(None) => Some(json!(workspace)),
@@ -6746,7 +6392,6 @@ struct SessionSummary {
     #[serde(default)]
     preview: Option<String>,
     title: Option<String>,
-    /// The creation origin, from a daemon that reports one (#557).
     #[serde(default)]
     origin: Option<String>,
     #[serde(default)]
@@ -6773,9 +6418,6 @@ fn execution_snapshot(value: serde_json::Value) -> Result<ExecutionSnapshot, Str
     })
 }
 
-/// The `prompt-suggestion` source as `settings.read` and `settings.update`
-/// answer it, in the capability's own document type: a missing or malformed
-/// document, or a missing member, is an error rather than an invented value.
 fn suggestion_setting(value: serde_json::Value) -> Result<SuggestionSetting, String> {
     let revision = value
         .get("revision")
@@ -6791,8 +6433,6 @@ fn suggestion_setting(value: serde_json::Value) -> Result<SuggestionSetting, Str
     Ok(SuggestionSetting { revision, document })
 }
 
-/// The `compaction` source as `settings.read` and `settings.update` answer
-/// it, in the source's own document type.
 fn compaction_setting(value: serde_json::Value) -> Result<CompactionSetting, String> {
     let revision = value
         .get("revision")
@@ -6812,8 +6452,6 @@ fn compaction_setting(value: serde_json::Value) -> Result<CompactionSetting, Str
     })
 }
 
-/// The `runtime.*` calls a change makes, in order: the configuration write
-/// first when it has one, then the apply (RuntimeManager §5).
 fn runtime_calls(action: &RuntimeAction) -> Vec<(&'static str, serde_json::Value)> {
     match action {
         RuntimeAction::Install(name) => vec![("runtime.install", json!({"name": name}))],
@@ -6825,15 +6463,11 @@ fn runtime_calls(action: &RuntimeAction) -> Vec<(&'static str, serde_json::Value
             if let Some(auto) = auto {
                 configure["auto"] = json!(auto);
             }
-            // `runtime.configure` applies what it wrote; installing again
-            // would only re-read the same file.
             vec![("runtime.configure", configure)]
         }
     }
 }
 
-/// The methods every test worker's daemon advertises: enough for `hello`, and
-/// a bounded window read.
 #[cfg(all(test, unix))]
 const TEST_FEATURES: [&str; 4] = [
     "session.create",
@@ -6842,10 +6476,6 @@ const TEST_FEATURES: [&str; 4] = [
     "session.input.pending.blockPresence",
 ];
 
-/// A worker on a daemon that advertises `features` and answers only
-/// `session.attach` and `session.detach`: the test supplies every other reply
-/// itself, through `Worker::message`. Every request the worker sends is
-/// recorded, in order, for the tests that assert on one.
 #[cfg(all(test, unix))]
 async fn test_worker(
     features: &[&str],
@@ -6857,8 +6487,6 @@ async fn test_worker(
     test_worker_answering(features, false, None).await
 }
 
-/// [`test_worker`] with a daemon that refuses `session.fork` with an RPC error
-/// when `fail_fork` is set, and refuses `session.attach` for `refuse_attach`.
 #[cfg(all(test, unix))]
 async fn test_worker_answering(
     features: &[&str],
@@ -6982,10 +6610,6 @@ async fn test_worker_answering(
     (worker, receiver, sent)
 }
 
-/// A test daemon that serves the compaction settings surface: `settings`
-/// reads and writes against an in-memory document, `session.context.usage`
-/// reporting the window it was launched with, and — with a catalog window —
-/// `provider.catalog` declaring it for the queried model (#2235 PR 1b).
 #[cfg(all(test, unix))]
 async fn test_worker_compaction(
     window: Option<f64>,
@@ -7163,9 +6787,6 @@ mod tests {
         assert!(call.get("mcp").is_none(), "no mcp was invented: {call}");
     }
 
-    /// The `prompt-suggestion` document is the capability's own type: a
-    /// missing or malformed document, or a missing member, is an error rather
-    /// than an invented value.
     #[test]
     fn a_malformed_suggestion_setting_is_an_error_not_a_default() {
         for value in [
@@ -7189,9 +6810,6 @@ mod tests {
         assert_eq!(setting.document.max_chars, 120);
     }
 
-    /// The `compaction` document is the capability's own type: a missing or
-    /// malformed document, or an unknown member, is an error rather than an
-    /// invented value.
     #[test]
     fn a_malformed_compaction_setting_is_an_error_not_a_default() {
         for value in [
@@ -7217,10 +6835,6 @@ mod tests {
         );
     }
 
-    /// A save answers the written document's revision and reports a floor
-    /// raise against the window `session.context.usage` publishes: the
-    /// host's only window source without an attached snapshot or a catalog
-    /// (#2235 PR 1b B3).
     #[cfg(unix)]
     #[tokio::test]
     async fn a_compaction_save_writes_the_document_and_reports_a_floor_raise() {
@@ -7267,12 +6881,9 @@ mod tests {
             setting.document.models["prov/mod"],
             CompactionWindowSpec::Percent(4.0)
         );
-        // 4% of 512k is 20,480, below the 32,000 floor.
         assert_eq!(raised, Some((20_480, 32_000)));
     }
 
-    /// A value above the capacity is the soft cap: the write is not a raise,
-    /// it falls back to the model-derived window (#2235 PR 1b).
     #[cfg(unix)]
     #[tokio::test]
     async fn a_compaction_save_above_the_capacity_reports_no_raise() {
@@ -7305,8 +6916,6 @@ mod tests {
         assert_eq!(raised, None, "the soft cap is no raise");
     }
 
-    /// Without any window source the document still writes as-is and no
-    /// raise is reported (#2235 PR 1b B3).
     #[cfg(unix)]
     #[tokio::test]
     async fn a_compaction_save_without_a_window_writes_as_is() {
@@ -7339,10 +6948,6 @@ mod tests {
         assert_eq!(raised, None, "no window, no raise report");
     }
 
-    /// A floor raise is reported against the current model's adopted
-    /// snapshot, not another line's: the save names `prov`/`mod` while the
-    /// adopted configuration declares a snapshot for it, and a different
-    /// line's 128k window must not shape the report (#2235 PR 1b F4).
     #[cfg(unix)]
     #[tokio::test]
     async fn a_compaction_save_shapes_against_the_current_models_snapshot() {
@@ -7368,9 +6973,6 @@ mod tests {
             auto_compact_window: None,
             auto_compact_window_explicit: false,
         });
-        // A different line's wider window is not the current model's: with a
-        // 128k line window 4% of it is 5,120 and the floor is 12,800; the
-        // adopted snapshot's 64k gives 2,560 raised to 6,400 instead.
         worker.line_configurations.insert(
             "main".into(),
             LineConfiguration {
@@ -7424,9 +7026,6 @@ mod tests {
         );
     }
 
-    /// Without an adopted snapshot the catalog declares the window the raise
-    /// is measured against: 4% of the catalog's 512k is 20,480, below the
-    /// 32,000 floor (#2235 PR 1b).
     #[cfg(unix)]
     #[tokio::test]
     async fn a_compaction_save_shapes_against_the_catalog_without_a_snapshot() {
@@ -7464,9 +7063,6 @@ mod tests {
         );
     }
 
-    /// The adopted snapshot takes the catalog's place: a current model with
-    /// its own 64k snapshot does not read the catalog's 512k window (#2235
-    /// PR 1b).
     #[cfg(unix)]
     #[tokio::test]
     async fn a_compaction_save_prefers_the_snapshot_over_the_catalog() {
@@ -7542,9 +7138,6 @@ mod tests {
         );
     }
 
-    /// A switch publishes the empty projection at once and the daemon's
-    /// state report only later: the empty snapshot carries no state, so the
-    /// interface must not read it as an idle Session.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_switch_publishes_the_placeholder_before_the_sessions_state() {
@@ -7594,8 +7187,6 @@ mod tests {
         assert!(reported.running, "the report carries the running turn");
     }
 
-    /// A fork sent with an attachment that has moved on opens no Session, so
-    /// the notice and `ForkFailed` are its only ending.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_stale_fork_ends_with_a_notice_and_fork_failed() {
@@ -7631,9 +7222,6 @@ mod tests {
         assert!(failed, "the stale fork ends the wait");
     }
 
-    /// A fork the daemon refuses with an RPC error ends with `ForkFailed`, so
-    /// the interface stops waiting without a `Switched` for a Session that
-    /// was never opened.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_refused_fork_ends_with_fork_failed() {
@@ -7666,9 +7254,6 @@ mod tests {
         assert!(!notices.is_empty(), "the refused fork says why");
     }
 
-    /// A `/new` is one command: the host ends it once, whether it leaves a
-    /// Session or finds itself already Home. A refused resume reports Home
-    /// with its own kind, so it cannot end the `/new` queued behind it.
     #[cfg(unix)]
     #[tokio::test]
     async fn every_new_session_command_ends_with_its_own_completion() {
@@ -7745,10 +7330,6 @@ mod tests {
         assert_eq!(completions, 1, "the /new from a Session has one completion");
     }
 
-    /// A turn read answers what the recorded turn looks like, and a turn that
-    /// already ended clears the transcript's running flag. The line's live
-    /// report is a separate observation: it stays what `session.state` said,
-    /// so a history reply cannot make a busy line read as idle.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_turn_read_rewrites_the_transcript_not_the_lines_live_report() {
@@ -7803,9 +7384,6 @@ mod tests {
         );
     }
 
-    /// Every live line reports on its own: an idle `main` leaves a known
-    /// child unreported until its own `session.state` arrives, and only then
-    /// does that child's running flag show as work.
     #[cfg(unix)]
     #[tokio::test]
     async fn every_live_line_carries_its_own_state_report() {
@@ -7872,9 +7450,6 @@ mod tests {
         assert_eq!(shown[1].state, LineState::Working);
     }
 
-    /// A line that ended before this client attached never sends a
-    /// `session.state`. The host still lists it, ended and unreported, so the
-    /// interface can settle it without waiting.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_ended_line_is_listed_without_a_state_report() {
@@ -8049,9 +7624,6 @@ mod tests {
         assert!(snapshot().unread_lines.is_empty());
     }
 
-    /// Hooks A.6.2: a successful submit reply that carries a check's warning
-    /// becomes a warning report, which the interface commits as a status row
-    /// in the warning colour.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_submit_replys_warning_becomes_a_warning_report() {
@@ -8114,8 +7686,6 @@ mod tests {
         );
     }
 
-    /// A `/runtime` change writes the configuration it carries and then
-    /// applies it; an apply alone calls only `runtime.install`.
     #[test]
     fn a_runtime_change_asks_the_owner_once() {
         use crate::model::session::RuntimeSource;
@@ -8152,9 +7722,6 @@ mod tests {
         }
     }
 
-    /// The TUI creates a Session in the resolved workspace: the request
-    /// carries exactly the directory the client resolved, never a rendering
-    /// of it whose invalid bytes another path replaced.
     #[test]
     fn a_session_is_created_in_the_resolved_workspace() {
         let root = tempfile::tempdir().unwrap();
@@ -8172,9 +7739,6 @@ mod tests {
         );
     }
 
-    /// The three cases the catalog `cwd` maps: the exact launch workspace,
-    /// the git set — even one entry, which the catalog canonicalizes to the
-    /// same filter — and no filter for every workspace.
     #[test]
     fn the_catalog_asks_for_the_launch_workspace_the_git_set_or_everything() {
         assert_eq!(
@@ -8196,7 +7760,6 @@ mod tests {
         assert_eq!(scope_cwd("/repo/app", &SessionsScope::All), None);
     }
 
-    /// Home reads the mode the client saved for new Sessions, not a Session's.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_home_tool_mode_read_reports_the_saved_choice() {
@@ -8230,8 +7793,6 @@ mod tests {
         }
     }
 
-    /// A Home selection is saved before the host acknowledges it; no
-    /// `session.tool_mode` request is sent.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_home_tool_mode_command_saves_before_acknowledging() {
@@ -8268,8 +7829,6 @@ mod tests {
         );
     }
 
-    /// A Home save failure is reported and not acknowledged, so the row keeps
-    /// the old choice.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_home_tool_mode_save_failure_is_not_acknowledged() {
@@ -8295,8 +7854,6 @@ mod tests {
         );
     }
 
-    /// A Home keypress that waited while a Session attached is cancelled at
-    /// the origin check instead of writing that Session.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_home_tool_mode_command_does_not_reach_a_just_attached_session() {

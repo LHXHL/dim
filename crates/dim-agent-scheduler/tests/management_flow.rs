@@ -1,6 +1,3 @@
-//! The `schedule` management namespace through a real App Server and client:
-//! jobs are stored in the settings document, and run history is read through
-//! the host file transactions.
 use dim_agent_capabilities::defaults;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_app_server::{ServerConfig, serve};
@@ -47,8 +44,6 @@ async fn start(home: &Path) -> (dim_app_server::RunningServer, Client) {
     (server, client)
 }
 
-/// Waits until the management namespace answers, since the owner starts
-/// after the server reports ready.
 async fn ready(client: &mut Client) {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -207,16 +202,18 @@ async fn jobs_are_saved_with_revisions_toggled_and_deleted_through_the_namespace
         format!("{missing}").contains("schedule_not_found"),
         "{missing}"
     );
+    let watch = client.rpc("schedule.watch", json!({})).await.unwrap_err();
+    assert_eq!(
+        dim_client::app_error(&watch),
+        Some("unknown_method"),
+        "{watch}"
+    );
 
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
 }
 
-/// The canonical display text beside the structured schedule for every form
-/// (A.1): the text is derived and one line, a cron expression's fields are
-/// joined with single spaces, and a save or an update never changes the
-/// structured value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_schedule_form_reports_its_canonical_text_beside_the_schedule() {
     let home = home();

@@ -1,7 +1,8 @@
 # #170 summary evaluation: per-run records
 
-The runs behind the [research note](../../../../docs/design/research/summary-eval.md)
-([中文](../../../../docs/zh/design/research/summary-eval.md)). One JSON object per line, one line per
+The historical runs from the retired `#170` summary-evaluation research note (see
+[evaluation requirements](../../../../docs/requirements/eval-and-privacy.md#3-evaluation-trigger-policy-and-judgment-boundaries)
+for the active compaction evaluation policy). One JSON object per line, one line per
 run, one file per class and phase of the evaluation.
 
 ## How these files were made

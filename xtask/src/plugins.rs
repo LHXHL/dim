@@ -1,7 +1,6 @@
-//! Local execution profile diagnostics for graph generation and plugin documentation checks.
 use dim_agent_capabilities::{
     defaults,
-    execution_settings::ExecutionSettingsHost,
+    execution_settings::ExecutionSettings,
     file_storage::FileStorage,
     file_storage::FileStoragePlugin,
     hooks::{HookSourcesHost, NoHookSources},
@@ -11,7 +10,7 @@ use dim_agent_capabilities::{
     },
     host_platform::{HostFacts, HostPlatform, ShellStatus},
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, NoCommandRules},
+    permission::PermissionRules,
     skill_settings::SkillSettingsHost,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
     toolchain::ToolchainSourceHost,
@@ -33,12 +32,10 @@ const TOOLS: [&str; 8] = [
     "read", "write", "edit", "glob", "grep", "exec", "wait", "skill",
 ];
 
-/// Graph-only host facts. Keep real local-execution dependencies but never scan
-/// the developer's home or make the graph depend on their installed skills.
 struct GraphPlatform {
     home: PathBuf,
     storage: Key<FileStorage>,
-    execution: Key<ExecutionSettingsHost>,
+    execution: Key<ExecutionSettings>,
     toolchain: Key<ToolchainSourceHost>,
 }
 impl DynPlugin for GraphPlatform {
@@ -60,7 +57,7 @@ impl DynPlugin for GraphPlatform {
                 reason: "Graph generation does not execute commands".into(),
             })
             .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
-            facts.execution = Some((*execution).clone());
+            facts.execution = Some(execution.clone());
             facts.toolchain = Some((*ctx.require_at(&self.toolchain)?).clone());
             facts.home = self.home.clone();
             let platform = HostPlatform::from_facts(facts)
@@ -71,8 +68,6 @@ impl DynPlugin for GraphPlatform {
     }
 }
 
-/// Graph-only `sessionFiles`, which SessionStore provides in a host with
-/// native storage. The graph stores no files.
 struct GraphFiles;
 impl SessionFilesService for GraphFiles {
     fn put(
@@ -142,8 +137,6 @@ impl SessionFilesService for GraphFiles {
     }
 }
 
-/// Assembles the local execution profile as the product composition root
-/// does, with scripted model hosts, and returns its diagnostics per scope.
 pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
     let dir = std::env::temp_dir().join(format!("dim-xtask-local-{}", std::process::id()));
     let (storage, work) = (dir.join("storage"), dir.join("work"));
@@ -157,8 +150,6 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
     )?;
     let home = storage.canonicalize()?;
     let mut builder = AgentBuilder::new(AgentConfig::default());
-    // The host's own plugins are rows of its loader, as the App Server places
-    // them.
     let files = FileStoragePlugin::new(vec![home.clone()]);
     builder.plugin(move |_| Ok(Box::new(files.clone())));
     builder.plugin(move |_| {
@@ -170,7 +161,7 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
         }))
     });
     defaults::mock_model_hosts(&mut builder);
-    builder.session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))));
+    builder.session_value(Arc::new(PermissionRules::empty()));
     builder.session_value(Arc::new(HookSourcesHost(Arc::new(NoHookSources))));
     defaults::install_local_execution(
         &mut builder,
@@ -191,7 +182,7 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
             MemorySkillSettings::default(),
         ))))?;
         root.provide_as::<SessionFiles>(Arc::new(SessionFiles(Arc::new(GraphFiles))))?;
-        root.provide_as::<ExecutionSettingsHost>(Arc::new(ExecutionSettingsHost::fixed(
+        root.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::fixed(
             Default::default(),
         )))?;
         root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
@@ -260,7 +251,6 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
     Ok(graphs)
 }
 
-/// Writes the local execution profile under the selected graph directory.
 pub fn write(out: &Path, graphs: &BTreeMap<&'static str, Value>) -> Result<()> {
     let dir = out.join("local");
     std::fs::create_dir_all(&dir)?;

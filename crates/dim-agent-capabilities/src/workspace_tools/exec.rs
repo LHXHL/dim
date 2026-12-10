@@ -1,11 +1,6 @@
-//! The `exec` tool, copied from TS `packages/agent/src/tool/builtin/exec/`
-//! (`tool.ts`, `process.ts`, `shell.ts`, `validate.ts`, `output.ts`). Only the
-//! differences in `docs/architecture/rust-agent/plugins/WorkspaceTools.md` apply:
-//! processes start through `HostPlatform::spawn`, and a command that moves to
-//! the background is handed to this branch's `BackgroundExec`.
 use super::{
     WorkspaceTools,
-    background::{BackgroundExec, StartError, StartRequest},
+    background::{AdoptError, AdoptRequest, BackgroundExec},
 };
 use crate::{
     host::{HostError, ToolExecutionContext},
@@ -28,12 +23,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::host_platform::command::{CommandExit, Settled};
 use crate::host_platform::output::OUTPUT_FILE_BYTE_LIMIT;
-/// Default foreground wait before a command moves to the background.
 const DEFAULT_WAIT_TIME: Duration = Duration::from_millis(30_000);
 const DEFAULT_EXEC_TIMEOUT_MS: u64 = 300_000;
 const MIN_EXEC_TIMEOUT_MS: u64 = 1_000;
 const MAX_EXEC_TIMEOUT_MS: u64 = 3_600_000;
-/// Foreground output stays inline until this UTF-16 length is exceeded.
 const DESCRIPTION_CHARS: usize = 200;
 
 pub fn definition_for(platform: &HostInfo) -> ToolDefinition {
@@ -54,7 +47,7 @@ pub fn definition_for(platform: &HostInfo) -> ToolDefinition {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Shell command to execute."},
-                "title": {"type": "string", "minLength": 1, "description": "Short, nonblank single-line task title shown in the background task list; separate from the command."},
+                "title": {"type": "string", "minLength": 1, "description": "A 2-5 word noun phrase naming what the command does, such as \"CLI check\" or \"Diff review\", with a capitalized first word; for other languages use a short single-line label, capitalizing the first word where it applies. Shown in the background task list; separate from the command."},
                 "cwd": {"type": "string", "description": "Working directory. Defaults to session cwd."},
                 "runInBackground": {
                     "type": "boolean",
@@ -138,8 +131,6 @@ fn failed(message: impl Into<String>, code: &str) -> ToolResult {
     }
 }
 
-/// Declares the command a started call ran (session boundary A.6): the exit
-/// status the result observed, or none.
 fn ran(mut result: ToolResult, command: &str, exit: Option<CommandExit>) -> ToolResult {
     result.effects = Some(vec![ToolEffect::CommandRun {
         command: command.to_owned(),
@@ -149,9 +140,6 @@ fn ran(mut result: ToolResult, command: &str, exit: Option<CommandExit>) -> Tool
     result
 }
 
-/// A call cancelled after its command started: the command ran and the tool
-/// stopped it, so the caller declares it with no exit status (session
-/// boundary A.6).
 fn cancelled_result() -> ToolResult {
     ToolResult::error("Tool execution cancelled.")
 }
@@ -172,8 +160,6 @@ struct Input {
     disable_timeout: bool,
 }
 
-/// Validation of the model's input, the external boundary (TS `validate.ts`).
-/// Errors are the message and code of the failed result.
 fn parse(input: &JsonObject) -> Result<Input, (String, &'static str)> {
     let removed: Vec<&str> = ["action", "processId", "yieldTimeMs", "sandbox"]
         .into_iter()
@@ -252,23 +238,6 @@ fn parse(input: &JsonObject) -> Result<Input, (String, &'static str)> {
     })
 }
 
-/// The POSIX `&` that the shell reads as a background marker, if any.
-///
-/// The shell reads `&` as a list terminator except inside quotes, a comment, a
-/// heredoc body, arithmetic, `${...}`, a backslash escape, or as the second half
-/// of `&&`, `<&`, `>&` or `;;&`. A command substitution runs a shell of its own
-/// wherever the shell runs it: in plain text, in `" "`, in `${...}` and in a
-/// heredoc body whose delimiter is unquoted, so its `&` is a marker. A quoted or
-/// backslashed heredoc delimiter runs none, and its `&` is text.
-///
-/// A few contexts differ by edition, and [`ShellReading`] holds them: whether
-/// `((` is an arithmetic command, whether `|&` is a pipe or a ksh coprocess
-/// marker, whether `&>` and `&>>` are redirects or markers, and whether an
-/// unquoted heredoc delimiter matches a line joined from several physical ones.
-///
-/// A command this scan cannot read to the end falls back to
-/// [`quote_only_marker`], which refuses any `&` outside quotes, and `&>` and
-/// `&>>` in an edition without that redirect.
 fn background_marker(script: &str, edition: ShellEdition) -> Option<BackgroundMarker> {
     let kind = edition.kind();
     if kind != ShellKind::Posix {
@@ -279,7 +248,6 @@ fn background_marker(script: &str, edition: ShellEdition) -> Option<BackgroundMa
         .find_map(|reading| scan_marker(script, *reading))
 }
 
-/// The marker one reading refuses, if that reading refuses one.
 fn scan_marker(script: &str, reading: ShellReading) -> Option<BackgroundMarker> {
     let mut scan = ShellScan::new(script, reading);
     scan.text(None);
@@ -290,18 +258,13 @@ fn scan_marker(script: &str, reading: ShellReading) -> Option<BackgroundMarker> 
     }
 }
 
-/// The `&` the running shell reads as a background marker.
 #[derive(Clone, Copy)]
 struct BackgroundMarker {
-    /// Character index into the command as given.
     index: usize,
-    /// The marker as written there.
     token: &'static str,
 }
 
 impl BackgroundMarker {
-    /// The 1-based line and column, counted in characters of the command as
-    /// given.
     fn position(&self, script: &str) -> (usize, usize) {
         let before: String = script.chars().take(self.index).collect();
         let line = before.matches('\n').count() + 1;
@@ -310,7 +273,6 @@ impl BackgroundMarker {
     }
 }
 
-/// The marker written at `at`.
 fn marker_at(chars: &[char], at: usize) -> &'static str {
     match (chars.get(at), chars.get(at + 1)) {
         (Some('|'), _) => "|&",
@@ -320,11 +282,6 @@ fn marker_at(chars: &[char], at: usize) -> &'static str {
     }
 }
 
-/// The readings a command may run under.
-///
-/// `sh` is bash on one host and dash on another, and the fields do not order:
-/// dash joins an operator across a continuation where bash does not, and bash
-/// joins a heredoc delimiter where dash does not, so neither is stricter.
 fn readings(edition: ShellEdition) -> &'static [ShellReading] {
     match edition {
         ShellEdition::Bash | ShellEdition::GitBash => &[BASH],
@@ -336,32 +293,16 @@ fn readings(edition: ShellEdition) -> &'static [ShellReading] {
     }
 }
 
-/// How the running edition reads the constructs that differ between shells.
 #[derive(Clone, Copy)]
 struct ShellReading {
-    /// `(( ... ))` at a command start is arithmetic, not two subshells: bash,
-    /// zsh and ksh have it, dash and sh do not.
     arithmetic_command: bool,
-    /// `|&` is an ordinary pipe: bash and zsh. Elsewhere it is a ksh coprocess,
-    /// which runs in the background, or a syntax error.
     pipe_ampersand: bool,
-    /// `&>` and `&>>` are redirects: bash and zsh. Elsewhere they are a marker
-    /// followed by a redirect.
     amp_redirect: bool,
-    /// An unquoted heredoc delimiter matches a logical line joined from several
-    /// physical lines: bash and zsh. dash and ksh compare physical lines only.
     joined_delimiter: bool,
-    /// A continuation between two characters of an operator joins them: bash
-    /// and dash. zsh rejects a split operator and ksh reads two markers.
     joins_operators: bool,
-    /// `$'...'` is a quote in which `\` escapes the next character and only an
-    /// unescaped `'` closes it: bash, zsh and ksh. dash has no such quote.
     ansi_c_quote: bool,
 }
 
-/// How one shell reads the constructs that differ. Measured on bash 3.2.57,
-/// zsh 5.9, Apple dash-16 and ksh93u+ 2012-08-01; another program behind `ksh`
-/// or `dash` is read as the one measured here.
 const BASH: ShellReading = ShellReading {
     arithmetic_command: true,
     pipe_ampersand: true,
@@ -395,11 +336,6 @@ const KSH: ShellReading = ShellReading {
     ansi_c_quote: true,
 };
 
-/// The last `&` outside `' '` and `" "` that neither neighbour makes inert.
-///
-/// This is the fallback for a command [`ShellScan`] gives up on, so it reads no
-/// continuations: a scan that stopped early may have stopped inside a quote
-/// whose extent joining would move.
 fn quote_only_marker(script: &str, reading: ShellReading) -> Option<BackgroundMarker> {
     let chars: Vec<char> = script.chars().collect();
     let (mut single, mut double) = (false, false);
@@ -445,9 +381,6 @@ fn quote_only_marker(script: &str, reading: ShellReading) -> Option<BackgroundMa
 
 const HEAVY_SEARCH_COMMANDS: [&str; 7] = ["rg", "grep", "ag", "find", "fd", "tree", "du"];
 
-/// The deepest nesting read before the rest of the command is left to
-/// [`quote_only_marker`]. A model-written command can nest substitutions without
-/// bound, and this scan recurses.
 const SHELL_SCAN_DEPTH: usize = 64;
 
 struct Heredoc {
@@ -456,7 +389,6 @@ struct Heredoc {
     expand: bool,
 }
 
-/// Walks a POSIX command and records whether an `&` in it is a list terminator.
 struct ShellScan {
     chars: Vec<char>,
     index: usize,
@@ -465,10 +397,6 @@ struct ShellScan {
     heredocs: Vec<Heredoc>,
     depth: usize,
     reading: ShellReading,
-    /// Whether a continuation is removed while reading ahead. Every shell joins
-    /// in `" "`, `${...}`, arithmetic, backquotes, a heredoc delimiter and an
-    /// unquoted heredoc body, and none joins in a comment, `' '` or a quoted
-    /// heredoc body. In shell text [`ShellReading::joins_operators`] decides.
     join: bool,
 }
 
@@ -486,12 +414,6 @@ impl ShellScan {
         }
     }
 
-    /// The physical index of the character `offset` logical characters ahead.
-    ///
-    /// A logical character is a physical one, with a continuation removed first
-    /// where [`Self::join`] is set. A continuation is a newline preceded by an
-    /// odd run of backslashes; an even run is a sequence of escapes ending in
-    /// a literal `\`, and its newline stays a newline.
     fn at(&self, offset: usize) -> Option<usize> {
         let mut index = self.index;
         let mut left = offset;
@@ -513,7 +435,6 @@ impl ShellScan {
         }
     }
 
-    /// How many backslashes end at `index`, counting backwards.
     fn backslashes_before(&self, index: usize) -> usize {
         self.chars[..=index]
             .iter()
@@ -530,7 +451,6 @@ impl ShellScan {
         self.index = self.at(count).unwrap_or(self.chars.len());
     }
 
-    /// Records the marker at `at`, keeping the first one found.
     fn mark(&mut self, at: usize) {
         if self.marker.is_none() {
             self.marker = Some(BackgroundMarker {
@@ -550,7 +470,6 @@ impl ShellScan {
         true
     }
 
-    /// Shell text, up to `close` where that ends an enclosing substitution.
     fn text(&mut self, close: Option<char>) {
         if !self.enter() {
             return;
@@ -719,8 +638,6 @@ impl ShellScan {
         }
     }
 
-    /// `$'...'`: here `\` escapes the next character, so `\'` does not close
-    /// the quote.
     fn ansi_c_quoted(&mut self) {
         self.skip(2);
         loop {
@@ -751,8 +668,6 @@ impl ShellScan {
         }
     }
 
-    /// `" "`, where the shell runs substitutions and reads every other `&` as
-    /// text.
     fn double_quoted(&mut self) {
         let joined = std::mem::replace(&mut self.join, true);
         self.double_quoted_inner();
@@ -780,13 +695,6 @@ impl ShellScan {
             }
         }
     }
-    /// `$((...))` and `((...))`, where `&` is bitwise and, when the context
-    /// closes with `))` as arithmetic must.
-    ///
-    /// A context that closes its own level with a single `)` is not arithmetic:
-    /// the shell reads `((` as a subshell of a subshell, or `$((` as a
-    /// substitution around a subshell, and an `&` inside is then a marker. Such
-    /// a context is rewound to its opener and read as shell text instead.
     fn arithmetic(&mut self, opener: usize) {
         let start = self.index;
         let joined = std::mem::replace(&mut self.join, true);
@@ -800,8 +708,6 @@ impl ShellScan {
         self.nested(opener);
     }
 
-    /// Reads the arithmetic context to its `))` and answers where it ends, or
-    /// resets the index and answers nothing when it closes with one `)`.
     fn arithmetic_end(&mut self, opener: usize) -> Option<usize> {
         if !self.enter() {
             return Some(self.index);
@@ -842,24 +748,11 @@ impl ShellScan {
         end
     }
 
-    /// A `$(` or `(` that turned out to hold a subshell rather than arithmetic,
-    /// read as the shell reads it, up to the `)` that closes it.
-    ///
-    /// Only the outer opener is skipped, one `(` of `((` and the `$(` of `$((`:
-    /// the `(` that follows it is an ordinary subshell opener, which `text`'s
-    /// `'('` arm counts, so the scan stops at the outer `)` instead of reading to
-    /// the end of the command.
     fn nested(&mut self, opener: usize) {
         self.skip(opener - 1);
         self.text(Some(')'));
     }
 
-    /// `${...}`, where `&` is part of the word unless a substitution runs.
-    ///
-    /// `${ command; }` and `${|command; }` hold shell text rather than a
-    /// parameter name. bash 5.3 and ksh93 run the command in the current shell;
-    /// an edition without the form rejects it as a bad substitution and starts
-    /// nothing, so reading it as command text loses nothing real.
     fn parameter(&mut self) {
         let joined = std::mem::replace(&mut self.join, true);
         self.parameter_inner();
@@ -986,12 +879,6 @@ impl ShellScan {
         });
     }
 
-    /// Reads the heredoc bodies queued on the line that just ended.
-    ///
-    /// A body is a run of logical lines. `<<-` strips the leading tabs of each
-    /// logical line's first physical line. The delimiter matches a logical line
-    /// of one physical line in every edition, and one joined across
-    /// continuations only where the edition joins it.
     fn read_heredocs(&mut self) {
         while !self.heredocs.is_empty() {
             let heredoc = self.heredocs.remove(0);
@@ -1052,7 +939,6 @@ impl ShellScan {
         }
     }
 
-    /// One physical line and whether a newline followed it.
     fn physical_line(&mut self) -> Option<(String, bool)> {
         if self.index >= self.chars.len() {
             return None;
@@ -1068,8 +954,6 @@ impl ShellScan {
         Some((line, terminated))
     }
 
-    /// A heredoc body under an unquoted delimiter: only expansions run, and
-    /// every other character, `&` and quotes included, is text.
     fn expansions(&mut self) {
         self.join = true;
         while let Some(ch) = self.peek(0) {
@@ -1086,8 +970,6 @@ impl ShellScan {
     }
 }
 
-/// Whether a physical line ends in a line continuation: an odd run of
-/// backslashes before its newline.
 fn ends_in_continuation(line: &str) -> bool {
     line.bytes().rev().take_while(|byte| *byte == b'\\').count() % 2 == 1
 }
@@ -1126,11 +1008,6 @@ fn check_heavy_search(command: &str, cwd: &str, home: &str) -> Option<ToolResult
         })
 }
 
-/// The paths a family's words scan, in the order the command names them.
-///
-/// An option that takes a value belongs in the family's table; one left out is
-/// read as before the table existed, so its value becomes a scanned path or the
-/// pattern.
 fn scan_targets(family: &str, args: &[String]) -> Vec<String> {
     if family == "find" {
         return find_starting_points(args);
@@ -1144,50 +1021,32 @@ fn scan_targets(family: &str, args: &[String]) -> Vec<String> {
     reading.targets(args)
 }
 
-/// What a family reads its positional words as once the options are removed.
 #[derive(Clone, Copy)]
 enum Shape {
-    /// `PATTERN [PATH...]`: the first positional is a pattern.
     Pattern,
-    /// `[PATH...]`: every positional is a path.
     Paths,
 }
 
-/// What an option's value names.
 #[derive(Clone, Copy, PartialEq)]
 enum Named {
-    /// The command's pattern: it takes the place of the positional one.
     Pattern,
-    /// A path the command scans like a positional one.
     Path,
-    /// Neither: the value names nothing the command scans.
     Other,
 }
 
-/// How one family reads its words.
 struct Reading {
     shape: Shape,
-    /// Options that take a value, and what the value names. A value is the
-    /// next word, or attached to the option's own word: `-m 5`, `-m5`,
-    /// `--max-count=5`, `--glob build`.
     valued: &'static [(&'static str, Named)],
 }
 
-/// What one argument word holds.
 enum Taken<'a> {
-    /// An option no table lists, written bare: like any word starting with
-    /// `-`, it names nothing the command scans and takes no value.
     Flag,
-    /// A value written inside this word, and what it names.
     Attached(&'a str, Named),
-    /// The next word is this option's value.
     Next(Named),
-    /// A word the command reads as a positional.
     Operand,
 }
 
 impl Reading {
-    /// The paths this family scans, in the order the command names them.
     fn targets(&self, args: &[String]) -> Vec<String> {
         let mut operands: Vec<&str> = vec![];
         let mut named: Vec<&str> = vec![];
@@ -1259,10 +1118,6 @@ impl Reading {
     }
 }
 
-/// Each family's options that take a value, named as the manual it ships
-/// lists them: grep(1) (BSD, whose long spellings GNU grep shares), rg(1)
-/// (ripgrep 15), fd(1), tree(1) 2.3, du(1) (BSD and GNU) and ag(1). An option
-/// left out takes no value here, so the word after it stays an operand.
 fn reading(family: &str) -> Option<Reading> {
     let reading = match family {
         "grep" => Reading {
@@ -1452,9 +1307,6 @@ fn reading(family: &str) -> Option<Reading> {
     Some(reading)
 }
 
-/// `find [options] [starting-point...] [expression]`: only the starting
-/// points are searched; expression operands such as `-name node_modules`
-/// are patterns, not targets. Without starting points `find` searches `.`.
 fn find_starting_points(args: &[String]) -> Vec<String> {
     let points: Vec<String> = args
         .iter()
@@ -1478,8 +1330,6 @@ fn tokenize_shell_command(command: &str) -> Vec<String> {
     let mut tokens = vec![];
     let mut current = String::new();
     let (mut single, mut double) = (false, false);
-    // A redirect's target is a file the shell opens, not a word the command
-    // reads: `>`, `>>`, `2>`, `<` and the attached `>file` alike.
     let mut target = false;
     for ch in command.chars() {
         if ch == '\'' && !double {
@@ -1496,7 +1346,6 @@ fn tokenize_shell_command(command: &str) -> Vec<String> {
         }
         match ch {
             '<' | '>' => {
-                // A leading run of digits is a file descriptor, not an operand.
                 if !current.chars().all(|c| c.is_ascii_digit()) {
                     end_word(&mut tokens, &mut current, &mut target);
                 }
@@ -1516,7 +1365,6 @@ fn tokenize_shell_command(command: &str) -> Vec<String> {
     tokens
 }
 
-/// Ends the word being read, unless it names a redirect's target.
 fn end_word(tokens: &mut Vec<String>, word: &mut String, target: &mut bool) {
     let redirected = std::mem::take(target);
     if !redirected && !word.is_empty() {
@@ -1601,7 +1449,6 @@ fn high_cost_target(raw: &str, cwd: &str, home: &str) -> bool {
         .is_some_and(|base| HIGH_COST_BASENAMES.contains(&base))
 }
 
-/// TS `path.ts` resolution of the `cwd` argument.
 fn resolve_cwd(value: &str, cwd: &Path, home: &Path, os: Os) -> PathBuf {
     let expanded = if value == "~" {
         home.to_owned()
@@ -1628,7 +1475,6 @@ fn resolve_cwd(value: &str, cwd: &Path, home: &Path, os: Os) -> PathBuf {
     resolved
 }
 
-/// `/cygdrive/c/x` and `/C:/x` become native Windows paths.
 fn correct_windows_path(value: &str) -> String {
     let drive = |letter: char| letter.is_ascii_alphabetic();
     if let Some(rest) = value.strip_prefix("/cygdrive/") {
@@ -1667,9 +1513,6 @@ fn settled_from_reply(reply: &WaitReply) -> (Settled, Option<CommandExit>) {
         inline: reply.text.clone().unwrap_or_default(),
         failure: reply.failure.clone(),
     };
-    // The owner records a known exit even when the terminal is `failed` (a
-    // shell command that ended with a non-zero status, for example), so the
-    // exit travels with the fields, not with the wait status.
     let exit = (reply.exit_code.is_some() || reply.signal.is_some()).then(|| CommandExit {
         code: reply.exit_code,
         signal: reply.signal.clone(),
@@ -1839,7 +1682,6 @@ fn offload_failed(reason: &str) -> ToolResult {
     )
 }
 
-/// The recovery `exec/ended` of a task whose owner restarted (§8.5).
 pub(super) fn recovered_result(task_id: &str, output_path: &str) -> ToolResult {
     ToolResult {
         structured_content: Some(object(json!({
@@ -1854,7 +1696,6 @@ pub(super) fn recovered_result(task_id: &str, output_path: &str) -> ToolResult {
     }
 }
 
-/// Model-visible request facts reused by every result of one call.
 struct Call<'a> {
     task_id: String,
     command: &'a str,
@@ -1875,8 +1716,6 @@ impl Call<'_> {
     }
 }
 
-/// Executes one `exec` call on the branch of `context`; `cancel` covers the
-/// call and the unloading of WorkspaceTools.
 pub(super) async fn execute(
     tools: &WorkspaceTools,
     background: &Arc<BackgroundExec>,
@@ -1981,10 +1820,6 @@ pub(super) async fn execute(
     Ok(ran(result, request.command, exit))
 }
 
-/// Runs one started command to its answer: waits for its exit, hands it to
-/// the background, or stops it, and returns the result with the exit it
-/// observed, when it observed one. The caller declares the call's effect
-/// (session boundary A.6).
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per input a process run carries"
@@ -2180,9 +2015,6 @@ async fn cancel_foreground(
     Ok((result, None))
 }
 
-/// Moves a running command to this branch's BackgroundExec; `immediate`
-/// for `runInBackground`, otherwise after the foreground wait. Its answer
-/// observed no exit: the call saw that the command started and nothing more.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per input a handoff carries"
@@ -2216,7 +2048,7 @@ async fn hand_off(
         return Ok((cancelled_result(), None));
     }
     let started = background
-        .start(StartRequest {
+        .adopt(AdoptRequest {
             turn_id: context.turn_id.clone(),
             request_id: context.request_id.clone(),
             call_id: call.id.clone(),
@@ -2236,11 +2068,11 @@ async fn hand_off(
         .await;
     let task_id = match started {
         Ok(task_id) => task_id,
-        Err(StartError::Closing) => {
+        Err(AdoptError::Closing) => {
             return Ok((start_failed("the branch is closing"), None));
         }
-        Err(StartError::Timeline(error)) => {
-            return Ok((start_failed(&error.to_string()), None));
+        Err(AdoptError::Timeline { reason }) => {
+            return Ok((start_failed(&reason), None));
         }
     };
     let preview = match platform
@@ -2352,7 +2184,6 @@ fn start_failed(reason: &str) -> ToolResult {
     )
 }
 
-/// An `&` that every POSIX edition reads as a background marker.
 #[cfg(test)]
 const ALWAYS_REFUSED: &[&str] = &[
     "sleep 5 &",
@@ -2399,9 +2230,6 @@ const ALWAYS_REFUSED: &[&str] = &[
     "echo ${v:-a\\\\\n} ; sleep 5 & echo }",
 ];
 
-/// An `&` whose verdict differs by edition, in [`EDITIONS`] order: `true` is
-/// refused. Every row follows the edition table on [`ShellReading`], and a
-/// `false` here is a row the shell accepts without starting the job.
 #[cfg(test)]
 const BY_EDITION: &[(&str, [bool; 6])] = &[
     (
@@ -2454,7 +2282,6 @@ const BY_EDITION: &[(&str, [bool; 6])] = &[
     ),
 ];
 
-/// An `&` that no edition reads as a background marker.
 #[cfg(test)]
 const INERT: &[&str] = &[
     "# a & b",
@@ -2504,7 +2331,6 @@ const INERT: &[&str] = &[
     "cat <<-EOF\n\t$(echo 'a & b')\n\tEOF",
 ];
 
-/// Every POSIX edition exec can run.
 #[cfg(test)]
 const EDITIONS: &[ShellEdition] = &[
     ShellEdition::Bash,
@@ -2577,9 +2403,6 @@ fn an_unreadable_command_keeps_the_quote_only_verdict() {
     }
 }
 
-/// Appending a marker to a script the scan already holds at the top level must
-/// refuse it, on every edition. A scan left inside a quote or a body it never
-/// left reads the appended marker as text.
 #[cfg(test)]
 #[test]
 fn every_inert_script_leaves_the_scan_at_the_top_level() {
@@ -2624,16 +2447,12 @@ fn every_inert_script_leaves_the_scan_at_the_top_level() {
     }
 }
 
-/// Accepted pairs whose shell rejects the whole line, so a marker appended after
-/// it starts nothing.
 #[cfg(test)]
 const REJECTS_THE_LINE: &[(&str, ShellEdition)] = &[
     ("echo $'a\\' ' & sleep 5 &", ShellEdition::Dash),
     ("echo ${v:-$'a\\'b'} & sleep 5 &", ShellEdition::Dash),
 ];
 
-/// The refusal names the marker that decided: the first one a reading refuses,
-/// as written, counted in characters of the command as given.
 #[cfg(test)]
 #[test]
 fn the_refusal_names_the_marker_that_decided() {

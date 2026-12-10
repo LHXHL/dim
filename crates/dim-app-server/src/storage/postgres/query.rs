@@ -13,8 +13,6 @@ use dim_agent_types::TimelinePosition;
 use serde_json::Value;
 use tokio_postgres::types::ToSql;
 
-// Each clause is necessary for a result. `exact` additionally permits bounding
-// a position-ordered page in SQL. All external values are bound parameters.
 struct Predicate {
     sql: String,
     exact: bool,
@@ -379,7 +377,6 @@ impl<'a> Bindings<'a> {
                 let before = self.params.len();
                 let inner = self.filter(alias, payload_alias, scope, inner_core, condition);
                 if inner.exact {
-                    // Missing or differently typed fields yield SQL NULL and a query non-match.
                     Predicate::exact(format!("({}) IS NOT TRUE", inner.sql))
                 } else {
                     self.params.truncate(before);
@@ -481,9 +478,6 @@ impl<'a> Bindings<'a> {
         }
     }
 
-    // Each relation ranges over every visible segment independently of the outer cursor.
-    // Only literal predicates on the inner record can narrow this input. Nested relations
-    // contribute their own candidates, and the evaluator still resolves correlated operands.
     fn relation_inputs(&mut self, filter: &QueryFilter, inputs: &mut Vec<Predicate>) {
         match filter {
             QueryFilter::Exists { condition } => {
@@ -1000,8 +994,6 @@ impl Plan {
             && let Some(limit) = limit
         {
             debug_assert!(!filter.sql.contains("p.body"));
-            // Per-segment top-k is sufficient for the global page. A plugin can store this path with
-            // another JSON type, so let the evaluator rank every candidate without a numeric value.
             (
                 format!(
                     "WITH candidates AS NOT MATERIALIZED (

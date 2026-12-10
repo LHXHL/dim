@@ -1,19 +1,11 @@
-//! A compaction whose summary overshoots its planned size is re-planned once.
-//! The result after it is at most `0.5 × B`, or the record carries the mark
-//! naming the parts that cover the excess (ContextCompaction §5.3,
-//! acceptance 9).
 use super::*;
 use dim_agent_capabilities::history::summary_message;
 use dim_agent_runtime::testing::chain_events;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A strategy returning its summaries in order and recording the cut it took
-/// each time: a re-plan shows up as a second call inside the same compaction.
 struct Overshoot {
     planned: f64,
     summaries: Vec<&'static str>,
-    /// Whether a pass continuing an earlier one reports that it has nothing
-    /// to add, so the first result stands.
     skip_continuation: bool,
     next: AtomicUsize,
     cuts: std::sync::Mutex<Vec<String>>,
@@ -85,8 +77,6 @@ impl CompactionStrategy for Overshoot {
     }
 }
 
-/// Window 10,240 and output 4,096: `B = 6,144` and the bound 3,072, with a
-/// threshold the automatic trigger never reaches.
 fn facts() -> Context {
     Context {
         window: 10_240.,
@@ -96,8 +86,6 @@ fn facts() -> Context {
     }
 }
 
-/// The session these tests compact, with `strategy` in place of the summary
-/// strategy and a model selection the Loop's manual step needs.
 async fn replanned_session(
     driver: Arc<dyn ModelDriver>,
     strategy: Arc<Overshoot>,
@@ -113,7 +101,7 @@ async fn replanned_session_with(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(driver)))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(facts)))))
@@ -145,7 +133,6 @@ async fn replanned_session_with(
     (agent, session)
 }
 
-/// `turns` turns of `chars` characters each.
 async fn turns(session: &dim_agent_runtime::Session, turns: usize, chars: usize) {
     for _ in 0..turns {
         session
@@ -156,15 +143,13 @@ async fn turns(session: &dim_agent_runtime::Session, turns: usize, chars: usize)
     }
 }
 
-/// Runs the Loop's manual step and returns the branch's events once its
-/// result is committed.
 async fn compact_now(session: &dim_agent_runtime::Session) -> (u64, Vec<Arc<AgentEvent>>) {
-    let command = dim_agent_capabilities::agent_loop::compact(
-        &session
-            .service::<dim_agent_capabilities::agent_loop::AgentLoop>("main")
-            .unwrap(),
-    )
-    .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     let events = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(session, "main", ..).await.unwrap();
@@ -260,7 +245,6 @@ async fn rejected_candidates_keep_their_size_and_report_the_failed_condition() {
     }
 }
 
-/// The one completed result of `command` with its replacement and after-size.
 fn completed(
     events: &[Arc<AgentEvent>],
     command: u64,
@@ -282,7 +266,6 @@ fn completed(
     }
 }
 
-/// The index of `id` in the branch's events.
 fn order(events: &[Arc<AgentEvent>], id: &str) -> usize {
     events
         .iter()
@@ -290,10 +273,6 @@ fn order(events: &[Arc<AgentEvent>], id: &str) -> usize {
         .unwrap_or_else(|| panic!("{id} is an event of the branch"))
 }
 
-/// The reviewer's case: a 2,100-character summary against a planned size of
-/// 400 lands above `0.5 × B` with a removable tail left, so the re-plan cuts
-/// later and the compaction completes within the bound without a mark
-/// (ContextCompaction §5.3, acceptance 9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_summary_over_its_plan_moves_the_cut() {
     let strategy = Overshoot::new(400., vec![Box::leak("d".repeat(2_100).into_boxed_str())]);
@@ -322,9 +301,6 @@ async fn a_summary_over_its_plan_moves_the_cut() {
     agent.close().await.unwrap();
 }
 
-/// A second summary that overshoots again completes marked, and the mark
-/// names the summary: after the re-plan its actual size is a part the
-/// compaction cannot shrink (ContextCompaction §5.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_summary_that_overshoots_completes_marked() {
     let strategy = Overshoot::new(
@@ -346,11 +322,6 @@ async fn a_second_summary_that_overshoots_completes_marked() {
     agent.close().await.unwrap();
 }
 
-/// The second summary is larger still, so the re-planned result keeps a
-/// small tail and lands above the bound although the resident parts fit.
-/// The mark is measured from that total, so the record says so and names the
-/// summary (ContextCompaction §5.3 step 5). The window and the summaries
-/// leave the digest's planned share (§5.10) room for that tail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_modest_second_overshoot_is_marked() {
     let strategy = Overshoot::new(
@@ -391,9 +362,6 @@ async fn a_modest_second_overshoot_is_marked() {
     agent.close().await.unwrap();
 }
 
-/// A second pass that reports nothing to add leaves the first result
-/// standing, and the same total-based rule marks it
-/// (ContextCompaction §5.3 step 5, §12).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_skipped_re_plan_leaves_the_first_result_marked() {
     let strategy = Overshoot::skipping(400., vec![Box::leak("d".repeat(2_100).into_boxed_str())]);
@@ -423,14 +391,10 @@ async fn a_skipped_re_plan_leaves_the_first_result_marked() {
     agent.close().await.unwrap();
 }
 
-/// A first pass that replaced everything leaves no later cut, so there is no
-/// second pass and the mark applies (ContextCompaction §5.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_compaction_that_replaced_everything_is_not_re_planned() {
     let strategy = Overshoot::new(400., vec![Box::leak("f".repeat(3_300).into_boxed_str())]);
     let (agent, session) = replanned_session(Arc::new(EchoModel), strategy.clone()).await;
-    // Two turns of 1,600 characters: each entry alone is larger than the tail
-    // budget the plan leaves, so the first pass keeps no verbatim tail.
     turns(&session, 2, 1_600).await;
     let (command, events) = compact_now(&session).await;
     let (diagnostics, replacement) = completed(&events, command);
@@ -443,8 +407,6 @@ async fn a_compaction_that_replaced_everything_is_not_re_planned() {
     agent.close().await.unwrap();
 }
 
-/// Echoes until it has taken `fail_after` calls, then reports an exhausted
-/// output budget, so a built history reaches one recovery compaction.
 struct BudgetAfter {
     calls: AtomicUsize,
     fail_after: usize,
@@ -477,13 +439,8 @@ impl ModelDriver for BudgetAfter {
     }
 }
 
-/// A recovery compaction is one compaction per request; its re-plan is a
-/// second pass of that compaction and not a second compaction
-/// (ContextCompaction §5.3, acceptance 12).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recovery_compaction_is_re_planned_once() {
-    // The first summary keeps the digest's planned share inside the bound, so
-    // the re-plan still finds a later cut for the second pass.
     let strategy = Overshoot::new(400., vec![Box::leak("d".repeat(1_900).into_boxed_str())]);
     let driver = Arc::new(BudgetAfter {
         calls: AtomicUsize::new(0),
@@ -524,10 +481,6 @@ async fn a_recovery_compaction_is_re_planned_once() {
     agent.close().await.unwrap();
 }
 
-/// Under a narrowed compaction window an automatic compaction re-plans the
-/// overshooting first pass because the result lands above half the compaction
-/// budget, a bound the physical budget's half would not reach
-/// (ContextCompaction §5.3 step 4, #2235).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_replan_threshold_scales_with_the_compaction_budget() {
     let big: &'static str = Box::leak("s".repeat(400).into_boxed_str());

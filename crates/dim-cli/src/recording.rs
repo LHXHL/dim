@@ -1,5 +1,3 @@
-//! `recording` and `/settings recording`: show or switch the daemon's model request
-//! record (the `model-log` Settings source, `docs/design/appserver/model-log.md`).
 use crate::{Result, args::Options, client::Client};
 use serde::Deserialize;
 use serde_json::json;
@@ -23,8 +21,6 @@ pub struct State {
     revision: String,
 }
 
-/// Where the daemon writes. A product daemon runs with the product home as its
-/// execution root; one started from `--model-config` runs under `<home>/rust`.
 pub fn path(options: &Options) -> PathBuf {
     let root = match options.model_config {
         Some(_) => options.home.join("rust"),
@@ -73,7 +69,6 @@ pub async fn set(client: &mut Client, enabled: bool) -> Result<State> {
     })
 }
 
-/// `dimcode recording [on|off]`: prints the state after the switch.
 pub async fn run(client: &mut Client, options: &Options, enabled: Option<bool>) -> Result<i32> {
     let state = match enabled {
         Some(enabled) => set(client, enabled).await?,

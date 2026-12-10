@@ -1,8 +1,3 @@
-//! The `fsHost` data face: FileStorage's nine operations.
-//!
-//! Every operation takes an absolute path inside an authorized root. Roots are
-//! host values, not permissions. A write to `auth.json` takes the published
-//! `auth.json.lock` marker only inside that operation.
 use super::{
     DirectoryEntry, EntryKind, FilePath, FileStat, FileStorage, FileStorageError, ReplacementMode,
     Result as StorageResult,
@@ -18,15 +13,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// The whole-document read limit.
 pub const WHOLE_LIMIT: u64 = 16 * 1024 * 1024 + 64 * 1024;
-/// The page read limit.
 pub const PAGE_LIMIT: u64 = 64 * 1024;
-/// The largest chunk a `write` source may yield.
 pub const CHUNK_LIMIT: u64 = 8 * 1024 * 1024;
 
-/// Ends an operation's wait when the calling row unloads. Dropping it stops
-/// observing the caller; the storage generation's own token still ends it.
 struct CallerCancel(tokio::task::JoinHandle<()>);
 impl Drop for CallerCancel {
     fn drop(&mut self) {
@@ -44,8 +34,6 @@ fn caller_token_cancel(cancel: &CancellationToken, caller: CancellationToken) ->
     }))
 }
 
-/// Base64-encoded bytes on the wire. A JSON array would grow every byte into
-/// its decimal digits; the contract keeps binary data one string.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Bytes(String);
@@ -66,7 +54,6 @@ impl Bytes {
     }
 }
 
-/// Replacements preserve an existing file's mode unless asked otherwise.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Permissions {
@@ -95,7 +82,6 @@ impl Permissions {
     }
 }
 
-/// One directory entry's name as the filesystem stores it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name(OsString);
 
@@ -129,7 +115,6 @@ impl<'de> Deserialize<'de> for Name {
     }
 }
 
-/// One entry of a listing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
@@ -137,12 +122,10 @@ pub struct Entry {
     pub kind: EntryKind,
 }
 
-/// What `stat` answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stat {
     pub kind: StatKind,
-    /// The file's size; zero for every other kind.
     pub size: u64,
 }
 
@@ -158,7 +141,6 @@ pub enum StatKind {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadReply {
-    /// `None` when nothing exists at the path.
     pub data: Option<Bytes>,
     pub size: u64,
     pub eof: bool,
@@ -253,8 +235,6 @@ pub enum RemoveTarget {
     Entry { parent: String, name: Name },
 }
 
-/// The eight failure kinds of the face. `Rejected` carries the code the
-/// failing callback threw.
 #[derive(Clone, Debug, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum FileError {
@@ -371,7 +351,6 @@ impl From<rutis::host::CallError> for FileError {
     }
 }
 
-/// A held physical lock and the file it locks.
 pub(super) struct Held {
     parent: std::fs::File,
     name: OsString,
@@ -389,8 +368,6 @@ impl FileStorage {
         self.locate(path, cancel).await
     }
 
-    /// Waits for the file's key or marker. There is no fixed bound: the
-    /// caller ends the wait by cancelling.
     async fn hold(
         &self,
         parent: std::fs::File,
@@ -424,8 +401,6 @@ impl FileStorage {
         }
     }
 
-    /// Replaces the locked file with what `source` yields. The source is
-    /// pulled after the key is held, so it sees the state it updates.
     async fn replace_stream<F>(
         &self,
         held: &Held,
@@ -514,9 +489,6 @@ impl FileStorage {
         Ok(size)
     }
 
-    /// Reads a whole document, capped at 16 MiB plus the text envelope, or one
-    /// 64 KiB page when `offset` and `length` are both given. `offset == size` is an empty
-    /// last page; `offset > size` is `invalid`.
     pub async fn read(&self, request: ReadRequest) -> Result<ReadReply, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
@@ -593,7 +565,6 @@ impl FileStorage {
         Ok(AddedRoot { root })
     }
 
-    /// The absolute path of an authorized root.
     pub async fn root_path(&self, request: RootRef) -> Result<RootPathReply, FileError> {
         let path = self.root_path_of(request.root)?;
         Ok(RootPathReply {
@@ -604,7 +575,6 @@ impl FileStorage {
         })
     }
 
-    /// What exists at `path`, without following links.
     pub async fn stat(&self, request: PathRequest) -> Result<Stat, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
@@ -641,9 +611,6 @@ impl FileStorage {
         })
     }
 
-    /// Replaces `path` with the chunks `source` yields, one chunk at a time,
-    /// under the file's key. A failing or cancelled source leaves the target
-    /// as it was and removes the temporary file.
     pub async fn write<F>(
         &self,
         caller: &Ctx,
@@ -666,7 +633,6 @@ impl FileStorage {
         Ok(Written { size })
     }
 
-    /// Copies a host regular file into `path`, atomically.
     pub async fn import(&self, caller: &Ctx, request: ImportRequest) -> Result<Written, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
@@ -684,9 +650,6 @@ impl FileStorage {
         Ok(Written { size })
     }
 
-    /// Reads the current content under the file's key, lets `change` decide
-    /// the next content, and writes it back atomically. `change` returning
-    /// `None` writes nothing.
     pub async fn update<F>(
         &self,
         caller: &Ctx,
@@ -724,7 +687,6 @@ impl FileStorage {
         }
     }
 
-    /// Creates `path` and every missing parent beneath its root.
     pub async fn create_directory(&self, request: PathRequest) -> Result<(), FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
@@ -733,7 +695,6 @@ impl FileStorage {
         Ok(())
     }
 
-    /// Lists a directory, sorted by name, without this module's resources.
     pub async fn list(&self, request: PathRequest) -> Result<Listing, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
@@ -750,9 +711,6 @@ impl FileStorage {
         })
     }
 
-    /// Removes one entry, a tree for a directory. Waits for a writer's key;
-    /// cancellation ends the wait with `cancelled`. An absent entry counts as
-    /// removed.
     pub async fn remove(&self, caller: &Ctx, request: RemoveTarget) -> Result<(), FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
@@ -776,8 +734,6 @@ impl FileStorage {
     }
 }
 
-/// Host-only root registration for the FileStorage owner. It is provided as a
-/// Rust process value, not as a catalog service, so a plugin row cannot reach it.
 #[derive(Clone)]
 pub struct FileStorageRoots(Arc<FileStorage>);
 
@@ -790,7 +746,6 @@ impl FileStorageRoots {
         self.0.add_root_inner(request).await
     }
 
-    /// Runs one host transaction with an explicit cancellation token.
     pub async fn update<F>(
         &self,
         cancel: &CancellationToken,

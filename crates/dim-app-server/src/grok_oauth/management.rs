@@ -1,4 +1,3 @@
-//! Grok OAuth account wire boundary.
 use super::GrokOAuthService;
 use crate::{
     managed_provider::management::{
@@ -16,7 +15,8 @@ pub(super) fn provide(
     methods: &ManagementMethods,
     oauth: Arc<GrokOAuthService>,
 ) -> Result<(), Error> {
-    methods.register(
+    ManagementMethods::register_handler(
+        methods,
         ctx,
         "account.grok",
         [

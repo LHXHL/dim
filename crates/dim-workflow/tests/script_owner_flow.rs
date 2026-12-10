@@ -110,8 +110,6 @@ async fn a_submitted_script_runs_stages_and_reports_its_result() {
     server.shutdown();
 }
 
-/// A terminal run removes the Sessions its stages ran in. The activity keeps
-/// the id as history; the Session it named is gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_terminal_run_deletes_its_stage_sessions() {
     let home = home();
@@ -430,8 +428,6 @@ async fn a_stage_carries_its_marker_and_the_options_it_asks_for() {
     )
     .await;
 
-    // The stage Session is deleted once its run ends, so its input is read
-    // while the stage runs.
     let status = wait_for(&mut client, &run_id, |status| {
         status["activities"]["items"][0]["state"] == json!("running")
     })
@@ -666,7 +662,6 @@ async fn a_project_script_is_started_only_after_the_workspace_enables_it() {
     server.shutdown();
 }
 
-/// The raw text of every input block the Session's main branch stored.
 async fn input_blocks(client: &mut dim_client::Client, session: &str) -> Vec<String> {
     let page: Value = client
         .rpc(
@@ -893,8 +888,6 @@ async fn a_project_save_needs_a_workspace_and_enabling_guards_the_revision() {
     server.shutdown();
 }
 
-/// Two management calls that check the same state and then write: one stores
-/// its change, the other fails and leaves the file as the winner wrote it.
 #[tokio::test(flavor = "multi_thread")]
 async fn colliding_management_writes_leave_exactly_one_change() {
     let home = home();
@@ -1005,8 +998,6 @@ async fn a_stage_runs_under_the_policy_its_run_captured() {
                 const second = await workflow.stage({ prompt: \"review b\" });\n\
                 return { first, second };";
 
-    // A tool-started run: the full-access branch that starts it caps every
-    // stage, although the host Session default is read-only.
     let tool_home = home();
     let model = script();
     model.hold("review a");
@@ -1050,9 +1041,6 @@ async fn a_stage_runs_under_the_policy_its_run_captured() {
     assert_eq!(status["run"]["state"], json!("completed"), "{status}");
     server.shutdown();
 
-    // A management-started run reads the host Session default when it is
-    // created and carries it as the recorded policy; closing a client Session
-    // leaves the run alone.
     let managed = home();
     let host_default = PermissionPolicy {
         preset: PermissionPreset::WorkspaceWrite,
@@ -1097,9 +1085,6 @@ async fn a_stage_runs_under_the_policy_its_run_captured() {
     server.shutdown();
 }
 
-/// A tool-started run belongs to the branch that started it: closing that
-/// Session while a stage runs lets the stage settle and then settles the run
-/// as stopped, without a result or a report.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_run_stops_when_its_starting_session_closes_during_a_stage() {
     use dim_agent_types::ToolCall;
@@ -1158,7 +1143,6 @@ async fn a_tool_run_stops_when_its_starting_session_closes_during_a_stage() {
     server.shutdown();
 }
 
-/// Waits for the archive's run started by `started_by` and answers its id.
 async fn wait_for_run(home: &std::path::Path, started_by: &str) -> String {
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
@@ -1182,7 +1166,6 @@ async fn wait_for_run(home: &std::path::Path, started_by: &str) -> String {
     .expect("the run archive holds the started run")
 }
 
-/// The permission preset one stage Session holds.
 async fn stage_preset(client: &mut dim_client::Client, session: &str) -> String {
     let permission: Value = client
         .typed(
@@ -1260,7 +1243,6 @@ async fn a_report_delivered_before_its_state_was_written_is_delivered_once() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // The delivery committed, then the process died before writing the state.
     let archive = RunArchive::new(home.path());
     let mut crashed = archive.read_run(&run_id).unwrap();
     crashed.report.state = ReportState::Pending;
@@ -1314,7 +1296,6 @@ async fn the_listing_reports_legacy_artifacts_without_reading_them() {
     assert_eq!(ignored[2]["kind"], json!("project_scripts"));
     assert_eq!(ignored[2]["count"], json!(1));
 
-    // The legacy files stay in place and are never read as definitions.
     assert!(home.path().join("workflow/runs.json").is_file());
     assert!(legacy.join("review.yaml").is_file());
     let scripts = listing["scripts"].as_array().unwrap();
@@ -1357,9 +1338,6 @@ async fn recent_runs_are_read_from_the_index_without_opening_run_records() {
     server.shutdown();
 }
 
-/// A Session-scoped recent read opens the records because a management-started
-/// run is visible only through its report target. The unscoped management read
-/// keeps the index summaries.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_scoped_recent_read_returns_the_runs_that_report_to_it() {
     let home = home();
@@ -1453,8 +1431,6 @@ async fn startup_recovers_an_unfinished_run_as_paused() {
     server.shutdown();
 }
 
-/// A paused run recovery adopted still belongs to the Session it reports to,
-/// so the operator's stop reaches that Session instead of only the record.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_of_a_recovered_paused_run_announces_itself() {
     let home = home();

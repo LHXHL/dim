@@ -1,7 +1,5 @@
 use crate::{AgentError, Result};
 
-/// Event keys a subscription or `before` hook applies to: an exact key,
-/// `*` for every key, or `domain/*` for every key under `domain/`.
 #[derive(Clone)]
 pub(crate) struct KeyFilter(Vec<String>);
 impl KeyFilter {

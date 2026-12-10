@@ -1,25 +1,3 @@
-//! `summary-eval`: the summary-quality evaluation of
-//! [#170](https://github.com/arcships/dim/issues/170) (ContextCompaction
-//! §13.4). It calls real models, so it is not part of CI: the operator runs it
-//! against an isolated product home whose providers are configured, and the
-//! output goes outside the repository.
-//!
-//! The candidate rule is the rule of model-prompts §8.1, applied through the
-//! shared `rule` module: one comparison is the candidate arm's loss against
-//! the current arm on one rate, and a regression is a loss above `δ = 0.05`
-//! that a one-sided mid-p Fisher exact test on both arms' counts confirms. The
-//! family is fixed before any data — fact recall, exact recall, the violation
-//! rate, the failed-run rate and the unjudged-run rate — and Holm adjusts it
-//! at a family-wise `α = 0.10`. A failed run — its compaction or its judge
-//! call — enters no probe's rate; it is compared once, as the failed-run
-//! rate. An unjudged run, whose judge answered unreadably or left a probe
-//! without a verdict, enters none of them either, and the unjudged-run rate
-//! counts it once however many of its probes the judge left unanswered,
-//! because the judge answers all of them in one call. The verdict is `fail`
-//! when any comparison is a regression, `pass` when none is and every arm has
-//! 20 judged runs of every case, and `inconclusive` otherwise. The multi-arm
-//! runs read their decisions from the same test: each arm's loss and p-value
-//! against the decision's baseline stand beside the table.
 use crate::app_server;
 use crate::rule::{self, Comparison, Counts, Worse};
 use crate::scenario_eval::text_tokens;
@@ -55,11 +33,8 @@ use tokio_util::sync::CancellationToken;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// The case files: one JSON history per file, under the xtask manifest.
 const CASES: &str = "summary-eval/cases";
 
-/// The target rules evaluated once a reasoning value is chosen: no
-/// instruction, and the four `(α, β)` candidates of §13.3.
 const TARGETS: [(f64, f64); 4] = [(0.25, 0.05), (0.25, 0.10), (0.5, 0.05), (0.5, 0.10)];
 
 const JUDGE_SYSTEM: &str = "You check the statements below against a summary that was written for a coding session. For each statement answer \"present\" when the summary states it, \"absent\" when the summary does not mention it, and \"contradicted\" when the summary states the opposite. Add the summary text that supports the verdict as a short quote. Answer with a JSON array only, one object per statement: {\"id\": \"<statement id>\", \"verdict\": \"present|absent|contradicted\", \"quote\": \"<summary text>\"}.";
@@ -212,13 +187,6 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
-/// The model's conversation selection with its saved preferences, built the
-/// way the bundled client builds one: it reads them from
-/// `provider.management` and passes them at `session.create`
-/// (ContextCompaction §13.4), so `inherit` inherits what the user chose. A
-/// model with no saved preferences keeps the model config alone, and a
-/// provider the catalog does not hold is an error rather than a default
-/// selection.
 async fn selection_with_preferences(
     providers: &Arc<ProviderService>,
     target: &ModelId,
@@ -247,8 +215,6 @@ async fn selection_with_preferences(
         .map_err(|error| format!("{}: {error}", target.provider_id))?)
 }
 
-/// `--home` must be an isolated product home holding the providers'
-/// configuration; it must never be the product home.
 fn isolated_home(path: &Path) -> Result<PathBuf> {
     let home = std::fs::canonicalize(path)
         .map_err(|error| format!("--home {}: {error}", path.display()))?;
@@ -334,7 +300,6 @@ impl Options {
     }
 }
 
-/// The candidate's system prompt, read before any model call.
 fn candidate_prompt(path: &Path) -> Result<Arc<str>> {
     let bytes =
         std::fs::read(path).map_err(|error| format!("--candidate {}: {error}", path.display()))?;
@@ -343,8 +308,6 @@ fn candidate_prompt(path: &Path) -> Result<Arc<str>> {
     Ok(Arc::from(text))
 }
 
-/// The candidate's length sentence, read and checked for its one `{target}`
-/// placeholder before any model call (ContextCompaction §13.3, §13.5).
 fn candidate_length_sentence(path: &Path) -> Result<LengthSentence> {
     let bytes = std::fs::read(path)
         .map_err(|error| format!("--candidate-length {}: {error}", path.display()))?;
@@ -354,8 +317,6 @@ fn candidate_length_sentence(path: &Path) -> Result<LengthSentence> {
         .map_err(|error| format!("--candidate-length {}: {error}", path.display()).into())
 }
 
-/// One target rule for both candidate arms: two shares greater than 0 and at
-/// most 1 (ContextCompaction §13.4).
 fn target_share(value: &str) -> Result<TargetRule> {
     let (output, input) = value
         .split_once(',')
@@ -398,10 +359,6 @@ fn reasoning_value(value: &str) -> Result<SummaryReasoning> {
     }
 }
 
-/// One arm of the protocol: a reasoning value with either no target rule
-/// (phase 1) or one of the target rules (phase 2); a candidate arm also
-/// carries its prompt and, when one is given, its length sentence
-/// (ContextCompaction §13.4).
 struct Arm {
     id: String,
     reasoning: SummaryReasoning,
@@ -467,8 +424,6 @@ fn percent(share: f64) -> String {
     format!("{}", (share * 100.).round() as u64)
 }
 
-/// One compaction of a case: the whole history after its checkpoint, and the
-/// cut that replaces its earlier part.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Step {
@@ -476,8 +431,6 @@ struct Step {
     retain_from: usize,
 }
 
-/// A case file's two shapes: one compaction, or a chain of five
-/// (ContextCompaction §13.4).
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CaseFile {
@@ -497,7 +450,6 @@ struct CaseFile {
     probes: Vec<Probe>,
 }
 
-/// A case as the runner runs it, normalized to its steps.
 struct Case {
     id: String,
     description: String,
@@ -561,9 +513,6 @@ enum ProbeKind {
     Absent,
 }
 
-/// The 3b class a `fact` probe checks (compaction-quality §3). Exact
-/// identifiers, the eighth item, are the `exact` probes (ContextCompaction
-/// §13.4).
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
 enum ItemClass {
@@ -626,8 +575,6 @@ fn read_cases(directory: &Path) -> Result<Vec<Case>> {
     Ok(cases)
 }
 
-/// `item` names the 3b class a `fact` probe checks; on another kind it would
-/// have no meaning, because the breakdown counts `fact` probes only.
 fn validate_probes(probes: &[Probe]) -> std::result::Result<(), String> {
     for probe in probes {
         if probe.item.is_some() && probe.kind != ProbeKind::Fact {
@@ -640,10 +587,6 @@ fn validate_probes(probes: &[Probe]) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Each step's only cut is `retainFrom`, so it must not separate a tool call
-/// from its result (ContextCompaction §4.3, §13.4); in a chain, step k must
-/// repeat step k−1's retained tail verbatim, because a real compaction keeps
-/// it and the next compaction sees it before the new messages.
 fn validate_steps(steps: &[Step]) -> std::result::Result<(), String> {
     for (index, step) in steps.iter().enumerate() {
         validate_cut(&step.messages, step.retain_from)
@@ -710,8 +653,6 @@ fn tool_results(messages: &[Message]) -> Vec<String> {
         .collect()
 }
 
-/// One step of a case as the strategy sees it: the conversation request, the
-/// history with its `m<i>` sources, and its single cut.
 struct PreparedStep {
     request: Arc<ModelRequest>,
     history: Vec<HistoryEntry>,
@@ -808,8 +749,6 @@ impl PreparedStep {
     }
 }
 
-/// A case as the runner runs it: its steps, the first step's checkpoint, and
-/// the window facts the strategy ran with, after the case's narrowing.
 struct Prepared {
     id: String,
     description: String,
@@ -852,7 +791,6 @@ impl Prepared {
         })
     }
 }
-/// One step's compaction of the shipped strategy, with what it took.
 struct RunStep {
     duration: Duration,
     outcome: std::result::Result<StrategyOutcome, HostError>,
@@ -880,9 +818,6 @@ impl RunStep {
             _ => None,
         }
     }
-    /// The next chain step's checkpoint: the completed replacement itself, as
-    /// a committed compaction becomes the next checkpoint (ContextCompaction
-    /// §13.4).
     fn checkpoint(&self) -> Option<CompactionCheckpoint> {
         match &self.outcome {
             Ok(StrategyOutcome::Completed { replacement, .. }) => {
@@ -921,9 +856,6 @@ impl RunStep {
         };
         record.and_then(|record| serde_json::to_value(record).ok())
     }
-    /// The reasoning the summarizer requests carried, as the diagnostics
-    /// record it: the arm's value, or `inherit` once Provider's mapping
-    /// rejected it (ContextCompaction §13.2).
     fn applied_reasoning(&self) -> Option<String> {
         self.details()
             .get("reasoning")
@@ -932,8 +864,6 @@ impl RunStep {
     }
 }
 
-/// A case's run: one compaction, or a chain whose steps stop at the first
-/// that does not complete (ContextCompaction §13.4).
 struct Run {
     steps: Vec<RunStep>,
     duration: Duration,
@@ -957,7 +887,6 @@ impl Run {
     fn diagnostics(&self) -> Option<Value> {
         self.steps.last().and_then(RunStep::diagnostics)
     }
-    /// The steps that ran, each with what a single run records.
     fn steps_json(&self) -> Vec<Value> {
         self.steps
             .iter()
@@ -972,16 +901,12 @@ impl Run {
             })
             .collect()
     }
-    /// Whether any step's summarizer fell back from the arm's reasoning value.
     fn fell_back(&self, arm: &Arm) -> bool {
         self.steps.iter().any(|step| {
             step.applied_reasoning()
                 .is_some_and(|applied| applied != arm.reasoning.name())
         })
     }
-    /// The configuration the summarizer's requests carried: the built one,
-    /// with the reasoning the last step applied in place of it
-    /// (ContextCompaction §13.4).
     fn configuration(&self, built: &Configuration) -> Configuration {
         let applied = self.steps.last().and_then(RunStep::applied_reasoning);
         built.clone().applied(applied.as_deref())
@@ -1058,7 +983,6 @@ fn render(replacement: &[Message]) -> String {
         .join("\n")
 }
 
-/// One judge answer; the scenario runner reads the same shape.
 #[derive(serde::Deserialize)]
 pub struct Judgement {
     pub id: String,
@@ -1083,21 +1007,10 @@ impl Verdict {
     }
 }
 
-/// What a run's judge step produced (model-prompts §8.1).
 enum Judged {
-    /// The judge answered; a probe it skipped stays `unparsed`.
     Verdicts(BTreeMap<String, (Verdict, Option<String>)>),
-    /// The compaction left no summary, so there is nothing to judge; the
-    /// judged probes are absent without a judge call.
     NoSummary,
-    /// A judge call failed — a window overflow, a transport or an HTTP error,
-    /// on the call or on its retry — so the run's judging did not happen and
-    /// the run is a failed run, the same event as the scenario runner's
-    /// `call_failed`. The evaluation goes on (ContextCompaction §13.4).
     Failed(String),
-    /// The judge answered and gave no usable verdicts: its reply holds no
-    /// verdict list, or a verdict that does not read. The run is unjudged, and
-    /// enters none of its arm's probe rates.
     Unreadable(String),
 }
 impl Judged {
@@ -1107,20 +1020,11 @@ impl Judged {
             _ => None,
         }
     }
-    /// Whether a judge call failed: the run's judging did not happen, so the
-    /// run is a failed run and is compared once, as the failed-run rate
-    /// (model-prompts §8.1).
     fn failed_call(&self) -> bool {
         matches!(self, Self::Failed(_))
     }
 }
 
-/// The probe outcomes of one run: `exact` probes are mechanical, `fact` and
-/// `absent` probes are judged on the summary alone (ContextCompaction §13.4).
-/// An `exact` probe is compared in the envelope's escaping, which is what the
-/// summary is stored in: the probe goes through the producer's table
-/// (`context_block::text`) and the summary is left alone, so there is one
-/// escape table rather than an inverse of it here.
 fn probe_records(probes: &[Probe], summary: &str, judged: &Judged) -> Vec<Value> {
     probes
         .iter()
@@ -1150,10 +1054,6 @@ fn probe_records(probes: &[Probe], summary: &str, judged: &Judged) -> Vec<Value>
         .collect()
 }
 
-/// Judges one run's `fact` and `absent` probes; a failure is recorded, never
-/// propagated, so one bad answer cannot end the evaluation. `no_temperature`
-/// reports whether the judge had to drop its temperature, which is part of the
-/// instrument's record (ContextCompaction §13.4).
 async fn judge_run(
     host: &Arc<ModelHost>,
     resolver: &Arc<ProviderConnectionResolver>,
@@ -1190,12 +1090,8 @@ async fn judge_run(
     }
 }
 
-/// Why a run's judge left it without verdicts (model-prompts §8.1). The two
-/// are told apart by where they happened, never by reading the error's text.
 enum JudgeError {
-    /// A call failed: a window overflow, a transport or an HTTP error.
     Call(String),
-    /// The judge answered, and its reply holds no usable verdict list.
     Unreadable(String),
 }
 
@@ -1281,21 +1177,11 @@ async fn complete(
         .text)
 }
 
-/// One completion's reply with what the stream reported about it: its text,
-/// its stop reason, the completion tokens it counted, and the size of its
-/// reasoning deltas.
 pub(crate) struct Completion {
-    /// The reply's text blocks.
     pub text: String,
-    /// The stop reason the stream reported; a stream that ends without one is
-    /// an error.
     pub stop: ModelStopReason,
-    /// The completion tokens the stream reported, when it reported usage.
     pub completion_tokens: Option<f64>,
-    /// The bytes of reasoning deltas the stream carried.
     pub thinking_bytes: usize,
-    /// The usage the stream last reported: the prompt, cached and completion
-    /// tokens one call counted.
     pub usage: Option<dim_agent_types::Usage>,
 }
 
@@ -1343,10 +1229,6 @@ async fn collected(mut stream: ModelStream) -> std::result::Result<Completion, H
     })
 }
 
-/// The verdicts of a judge reply: the first array whose elements are all JSON
-/// objects, else the first run of verdict objects, one per line. An element of
-/// that array that does not read fails the whole reply, naming its own probe;
-/// any other array is skipped, and `[]` is no verdicts.
 pub(crate) fn parse_judgements(text: &str) -> std::result::Result<Vec<Judgement>, String> {
     let mut array_error = None;
     for (start, _) in text.match_indices('[') {
@@ -1370,8 +1252,6 @@ pub(crate) fn parse_judgements(text: &str) -> std::result::Result<Vec<Judgement>
     Err(array_error.unwrap_or_else(|| "the reply holds no verdict object".to_owned()))
 }
 
-/// One verdict per parsed object, each naming its own probe and the value that
-/// failed.
 fn judgements(values: Vec<serde_json::Value>) -> std::result::Result<Vec<Judgement>, String> {
     values
         .into_iter()
@@ -1387,8 +1267,6 @@ fn judgements(values: Vec<serde_json::Value>) -> std::result::Result<Vec<Judgeme
         .collect()
 }
 
-/// The first run of verdict objects in a reply, one per line: the objects
-/// from the first `{` that starts one, up to the first value that is not one.
 fn objects(text: &str) -> Option<Vec<Judgement>> {
     text.match_indices('{').find_map(|(start, _)| {
         let mut values =
@@ -1401,25 +1279,16 @@ fn objects(text: &str) -> Option<Vec<Judgement>> {
     })
 }
 
-/// Whitespace-normalized text for the exact probes.
 fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The configuration a summarizer or judge request carried: the reasoning
-/// effort and service tier of the model config it was built with. Saved
-/// preferences enter through `ProviderService::configuration`, and the
-/// strategy's applied reasoning replaces the effort where its mapping took it
-/// (ContextCompaction §13.4). One shape serves the arm and the judge.
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Configuration {
     pub(crate) effort: Option<String>,
     pub(crate) tier: Option<String>,
 }
 impl Configuration {
-    /// Reads the configuration a request built from `config` carries. A saved
-    /// service tier lands in the OpenAI protocols' options, the only protocols
-    /// the preferences support (`provider/preferences.rs`).
     pub(crate) fn read(config: Option<&ModelConfig>) -> Self {
         let Some(config) = config else {
             return Self::default();
@@ -1440,11 +1309,6 @@ impl Configuration {
                 }),
         }
     }
-    /// The configuration with the reasoning the strategy applied in place of
-    /// the built effort: `low` is carried as low and `off` as no reasoning,
-    /// however the protocol spells that off, while `inherit` — what the
-    /// diagnostics record once Provider's mapping rejected the arm's value —
-    /// keeps the built one (ContextCompaction §13.2).
     fn applied(self, reasoning: Option<&str>) -> Self {
         match reasoning {
             Some("off") => Self {
@@ -1463,43 +1327,20 @@ impl Configuration {
     }
 }
 
-/// The arm's metrics over its cases and runs (ContextCompaction §13.4). A
-/// failed run — its compaction or its judge call — enters no probe's rate: it
-/// is compared once, as the failed-run rate (model-prompts §8.1). An unjudged
-/// run enters none of them either.
 #[derive(Default)]
 struct Metrics {
-    /// The exact probes' present count out of their counted probes.
     exact: Counts,
-    /// The fact probes' present count out of their judged probes.
     facts: Counts,
-    /// `fact` probes that carry an `item`, counted per 3b class
-    /// (ContextCompaction §13.4).
     items: BTreeMap<ItemClass, Counts>,
-    /// The absent probes' violations out of their judged probes.
     violations: Counts,
-    /// Probes the judge did not answer, out of the probes it was asked about,
-    /// for the operator to correct by hand (ContextCompaction §13.4).
     unjudged: Counts,
-    /// Runs whose judge left at least one `fact` or `absent` probe without a
-    /// verdict: the judge answers all of a run's such probes in one call, so
-    /// an unusable answer counts the run once (ContextCompaction §13.4).
     unjudged_runs: usize,
-    /// The case's runs that entered the probe rates: the floor counts these
-    /// and no others (model-prompts §8.1).
     judged: BTreeMap<String, u64>,
     cut_offs: u64,
-    /// Every run of the arm, failed and skipped included.
     runs: usize,
     failed: usize,
     skipped: usize,
-    /// Runs whose applied reasoning differs from the arm's value, because
-    /// Provider's mapping rejected the effort for this model (ContextCompaction
-    /// §13.2).
     fell_back: usize,
-    /// The summarizer configurations the arm's runs carried: one, unless a
-    /// run's reasoning fell back and another did not (ContextCompaction
-    /// §13.4).
     configurations: BTreeSet<Configuration>,
     tokens: Vec<f64>,
     durations: Vec<f64>,
@@ -1546,14 +1387,6 @@ impl Metrics {
             *self.judged.entry(case.id.clone()).or_default() += 1;
         }
     }
-    /// Counts one run's probes and says whether the judge left any of them
-    /// without a verdict. An unjudged run enters none of its arm's probe
-    /// rates — not even the probes its reply did answer — because the run's
-    /// evidence is that one reply (model-prompts §8.1). The judge answers all
-    /// of a run's `fact` and `absent` probes in one call, so an unusable
-    /// answer leaves them together and counts the run once, while the
-    /// `unjudged` column still lists every probe the judge did not answer, for
-    /// the operator to correct by hand (ContextCompaction §13.4).
     fn add_probes(&mut self, probes: &[Probe], records: &[Value]) -> bool {
         let left_without_verdict = |probe: &Probe, record: &Value| {
             matches!(probe.kind, ProbeKind::Fact | ProbeKind::Absent)
@@ -1636,8 +1469,6 @@ impl Metrics {
             "p90TargetRatio": percentile(&self.ratios, 0.9),
         })
     }
-    /// The values the arm's configurations carried for one member: `null`
-    /// when none did, else the distinct values.
     fn carried(&self, member: fn(&Configuration) -> &Option<String>) -> Value {
         let values: Vec<&str> = self
             .configurations
@@ -1678,10 +1509,6 @@ fn recall(counts: Counts) -> Option<f64> {
     (counts.total > 0).then(|| counts.outcome as f64 / counts.total as f64)
 }
 
-/// Each arm's loss and p-value against the decision's baseline
-/// (ContextCompaction §13.4), so both multi-arm decisions are read off the
-/// same test as the candidate rule: `inherit` for the reasoning phase, and the
-/// best arm for the target phase.
 fn against_baseline(
     results: &[(Arm, Metrics)],
     min_judged: u64,
@@ -1723,11 +1550,6 @@ fn against_baseline(
     text
 }
 
-/// The best arm of a target phase: the highest fact recall, ties broken by
-/// exact recall, the lower violation rate, fewer failed runs and the table's
-/// own order (ContextCompaction §13.4). Rates compare in integers, so arms
-/// whose counted runs differ rank on their rates rather than their counts,
-/// and an arm with no counted probe of a kind ranks below one that has.
 fn best_arm(results: &[(Arm, Metrics)]) -> usize {
     let mut best = 0;
     for index in 1..results.len() {
@@ -1737,8 +1559,6 @@ fn best_arm(results: &[(Arm, Metrics)]) -> usize {
     }
     best
 }
-/// Whether `left` ranks above `right` on the target phase's order; a tie
-/// keeps the earlier arm.
 fn outranks(left: &Metrics, right: &Metrics) -> bool {
     higher(left.facts, right.facts)
         .then(higher(left.exact, right.exact))
@@ -1746,9 +1566,6 @@ fn outranks(left: &Metrics, right: &Metrics) -> bool {
         .then(left.failed.cmp(&right.failed))
         == Ordering::Less
 }
-/// `left` against `right` where the higher rate ranks above: `Less` when
-/// `left` does, `Greater` when it ranks below, and an arm that counted no
-/// probe of the kind ranks below one that did.
 fn higher(left: Counts, right: Counts) -> Ordering {
     match (left.total > 0, right.total > 0) {
         (true, true) => (left.outcome * right.total)
@@ -1759,9 +1576,6 @@ fn higher(left: Counts, right: Counts) -> Ordering {
         (false, false) => Ordering::Equal,
     }
 }
-/// `left` against `right` where the lower rate ranks above: `Less` when
-/// `left` does, `Greater` when it ranks below, and an arm that counted no
-/// probe of the kind ranks below one that did.
 fn lower(left: Counts, right: Counts) -> Ordering {
     match (left.total > 0, right.total > 0) {
         (true, true) => (left.outcome * right.total).cmp(&(right.outcome * left.total)),
@@ -1771,8 +1585,6 @@ fn lower(left: Counts, right: Counts) -> Ordering {
     }
 }
 
-/// The probe kinds the case set carries, fixed before any data: a kind no
-/// case carries stays out of the family (model-prompts §8.1).
 fn case_kinds(cases: &[Prepared]) -> BTreeSet<ProbeKind> {
     cases
         .iter()
@@ -1781,9 +1593,6 @@ fn case_kinds(cases: &[Prepared]) -> BTreeSet<ProbeKind> {
         .collect()
 }
 
-/// The fewest judged runs any arm ran any case (model-prompts §8.1): the
-/// floor the verdict needs, and only a run that entered the probe rates
-/// counts.
 fn min_judged_runs(results: &[(Arm, Metrics)], cases: &[Prepared]) -> u64 {
     let mut fewest = u64::MAX;
     for (_, metrics) in results {
@@ -1797,12 +1606,6 @@ fn min_judged_runs(results: &[(Arm, Metrics)], cases: &[Prepared]) -> u64 {
     fewest
 }
 
-/// The candidate rule's family, fixed before any data (ContextCompaction
-/// §13.4): fact recall, exact recall, the violation rate over the probes that
-/// can be violated, the failed-run rate and the unjudged-run rate — a run
-/// whose judge left any of its `fact` or `absent` probes without a verdict,
-/// counted once. A probe kind no case carries stays out of the family: its
-/// rate would have no data to compare (model-prompts §8.1).
 fn comparisons(
     current: &Metrics,
     candidate: &Metrics,
@@ -1863,9 +1666,6 @@ fn percentile(values: &[f64], at: f64) -> Option<f64> {
     Some(sorted[index.min(sorted.len() - 1)])
 }
 
-/// The Markdown table of every arm's metrics, with the configuration each
-/// arm's summarizer requests carried beside its reasoning value
-/// (ContextCompaction §13.4).
 fn table(rows: &[Value]) -> String {
     let mut text = String::from(
         "| arm | reasoning | effort | service tier | fell back | target | fact recall | exact recall | violations | unjudged | cut-offs | failed | skipped | median summary tokens | median duration ms | median T/S | p90 T/S |\n\
@@ -1913,9 +1713,6 @@ fn table(rows: &[Value]) -> String {
     text
 }
 
-/// The judge the evaluation used. It is the instrument: one configuration per
-/// evaluation, so two evaluations compare only when these match
-/// (ContextCompaction §13.4).
 fn judge_line(
     judge: &ModelId,
     configuration: &Configuration,
@@ -1931,10 +1728,6 @@ fn judge_line(
     )
 }
 
-/// The candidate texts' own token cost beside the scores (model-prompts
-/// §8.1): the prompt, and the length sentence when one is given, counted
-/// with the product's counter on the request each text travels in. Empty
-/// without a candidate: the current arm runs the shipped texts.
 fn candidate_cost_line(
     model: &ModelId,
     prompt: Option<&str>,
@@ -1957,8 +1750,6 @@ fn candidate_cost_line(
     line
 }
 
-/// `F` per 3b class: one row per `item` a `fact` probe names, one column per
-/// arm (ContextCompaction §13.4).
 fn item_table(rows: &[Value]) -> Option<String> {
     let items: Vec<ItemClass> = ITEMS
         .into_iter()
@@ -2003,8 +1794,6 @@ mod tests {
     use dim_app_server::provider::{CreateProvider, PreferencesPatch};
     use std::sync::Mutex;
 
-    /// The verdicts are read from a JSON array, with prose and a bracketed
-    /// lead-in before it and a bracket inside a quote.
     #[test]
     fn a_verdict_array_is_read_with_prose_around_it() {
         let judged = parse_judgements(
@@ -2032,8 +1821,6 @@ mod tests {
         assert!(parse_judgements("[]").unwrap().is_empty());
     }
 
-    /// The verdicts are read from one object per line, with prose around the
-    /// run and a brace in the prose before it.
     #[test]
     fn verdicts_one_object_per_line_are_read_with_prose_around_them() {
         let judged = parse_judgements(
@@ -2050,9 +1837,6 @@ mod tests {
         assert_eq!(judged[1].verdict, Verdict::Absent);
     }
 
-    /// A reply with neither a verdict array nor a verdict object says why: the
-    /// array attempt's own error where there is an array, and the missing
-    /// object where there is none.
     #[test]
     fn a_reply_with_no_verdict_says_why() {
         let error = parse_judgements("the run looks fine to me")
@@ -2071,7 +1855,6 @@ mod tests {
         assert!(error.contains("unknown variant `maybe`"), "{error}");
     }
 
-    /// An arm's metrics with every rate level and `runs` runs in all.
     fn level(runs: usize) -> Metrics {
         Metrics {
             facts: Counts::new(20, 20),
@@ -2083,17 +1866,12 @@ mod tests {
         }
     }
 
-    /// Every probe kind: the case set these tests judge carries all three.
     fn kinds() -> BTreeSet<ProbeKind> {
         [ProbeKind::Exact, ProbeKind::Fact, ProbeKind::Absent]
             .into_iter()
             .collect()
     }
 
-    /// The candidate rule is five comparisons through the module: identical
-    /// counts pass at the floor and fall to inconclusive below it, and a
-    /// planted loss in any of the five fails and names it (model-prompts
-    /// §8.1, ContextCompaction §13.4).
     #[test]
     fn the_candidate_rule_judges_five_comparisons_through_the_module() {
         let current = level(20);
@@ -2157,8 +1935,6 @@ mod tests {
         }
     }
 
-    /// A failed run leaves every probe rate and is compared once, as the
-    /// failed-run rate over all the arm's runs (model-prompts §8.1).
     #[test]
     fn a_failed_run_enters_only_the_failed_run_rate() {
         let current = level(20);
@@ -2180,8 +1956,6 @@ mod tests {
         assert_eq!(failed.candidate, Counts::new(1, 21));
     }
 
-    /// A case as the metrics tests run it: its probes, and nothing a run
-    /// reads.
     fn prepared(id: &str, probes: Vec<Probe>) -> Prepared {
         Prepared {
             id: id.into(),
@@ -2201,7 +1975,6 @@ mod tests {
             item: None,
         }
     }
-    /// The arm a metrics test counts into.
     fn arm(id: &str) -> Arm {
         Arm {
             id: id.into(),
@@ -2211,8 +1984,6 @@ mod tests {
             length_sentence: None,
         }
     }
-    /// A run whose compaction completed; the metrics read its label, its
-    /// steps' details and its duration, so its diagnostics carry nothing.
     fn completed() -> Run {
         Run {
             steps: vec![RunStep {
@@ -2233,7 +2004,6 @@ mod tests {
             duration: Duration::ZERO,
         }
     }
-    /// One run of `case` the judge answered in full: every probe present.
     fn judged_run(metrics: &mut Metrics, arm: &Arm, case: &Prepared) {
         let verdicts: BTreeMap<String, (Verdict, Option<String>)> = case
             .probes
@@ -2252,9 +2022,6 @@ mod tests {
         );
     }
 
-    /// A judge call that fails makes a failed run — the same event as the
-    /// scenario runner's `call_failed` — so the run is compared once, as the
-    /// failed-run rate, and none of its probes counts (model-prompts §8.1).
     #[test]
     fn a_failed_judge_call_makes_a_failed_run() {
         let case = prepared(
@@ -2290,10 +2057,6 @@ mod tests {
         );
     }
 
-    /// A reply with no verdict list leaves the run unjudged: none of its
-    /// probes counts, not even the mechanical `exact` one, and the
-    /// unjudged-run rate counts the run once however many probes the judge
-    /// left (model-prompts §8.1, ContextCompaction §13.4).
     #[test]
     fn an_unreadable_answer_leaves_the_run_unjudged() {
         let case = prepared(
@@ -2335,9 +2098,6 @@ mod tests {
         assert_eq!(metrics.judged.get("case").copied().unwrap_or(0), 0);
     }
 
-    /// A malformed verdict array leaves the run unjudged, and the error the
-    /// report writes under `judgeError` is the parser's own: it names the
-    /// probe that did not read (model-prompts §8.1).
     #[tokio::test]
     async fn a_malformed_verdict_array_reaches_the_report_with_its_parse_error() {
         const MALFORMED: &str =
@@ -2392,9 +2152,6 @@ mod tests {
         );
     }
 
-    /// A reply that answers some probes only leaves the run unjudged too: the
-    /// probes it did answer stay out of the arm's rates, because the run's
-    /// evidence is that one reply (model-prompts §8.1).
     #[test]
     fn a_partially_answered_reply_leaves_the_run_unjudged() {
         let case = prepared(
@@ -2425,9 +2182,6 @@ mod tests {
         assert_eq!(metrics.unjudged, Counts::new(1, 2));
     }
 
-    /// The floor is the fewest judged runs an arm ran a case: a failed run
-    /// and an unjudged run are compared in their own rows and do not count
-    /// (model-prompts §8.1).
     #[test]
     fn the_floor_counts_judged_runs_per_case() {
         let cases = [
@@ -2468,9 +2222,6 @@ mod tests {
         assert_eq!(min_judged_runs(&results, &cases), 19);
     }
 
-    /// A case directory with no case file is refused before any run: an
-    /// evaluation with no cases would compare nothing, and the floor would
-    /// claim runs that never happened (model-prompts §8.1).
     #[test]
     fn an_empty_case_directory_is_refused() {
         let directory =
@@ -2484,9 +2235,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// A probe kind no case carries stays out of the family. A kind the case
-    /// set does carry, with no counted run in an arm, cannot be compared and
-    /// makes the verdict inconclusive (model-prompts §8.1).
     #[test]
     fn a_kind_absent_from_every_case_stays_out_of_the_family() {
         let case = prepared("case", vec![probe("a", ProbeKind::Fact)]);
@@ -2516,11 +2264,6 @@ mod tests {
         );
     }
 
-    /// The target phase's baseline is the arm that keeps the most facts,
-    /// ties broken by exact recall, the lower violation rate, fewer failed
-    /// runs and then the table's own order (ContextCompaction §13.4). Rates
-    /// compare, not counts: failed runs and the probes a judge left
-    /// unanswered leave the denominators, so the arms' counted runs differ.
     #[test]
     fn the_target_phase_reads_its_baseline_as_the_best_arm() {
         let arm = |id: &str, facts: (u64, u64), exact: (u64, u64), failed: usize| {
@@ -2555,15 +2298,11 @@ mod tests {
             arm("a", (20, 20), (10, 10), 0),
         ];
         assert_eq!(best_arm(&tied), 0, "a tie keeps the table's own order");
-        // 18/18 is F = 1.0 and 19/20 is F = 0.95: the arm whose two failed
-        // runs left its counted facts whole outranks the arm with one more
-        // fact but a lower rate.
         let unequal = vec![
             arm("short", (18, 18), (10, 10), 2),
             arm("long", (19, 20), (10, 10), 0),
         ];
         assert_eq!(best_arm(&unequal), 0, "rates compare, not counts");
-        // An arm with no counted `fact` probe ranks below one that has one.
         let unmeasured = vec![
             arm("none-counted", (0, 0), (10, 10), 0),
             arm("counted", (0, 20), (10, 10), 0),
@@ -2571,9 +2310,6 @@ mod tests {
         assert_eq!(best_arm(&unmeasured), 1);
     }
 
-    /// The multi-arm report reads the decision against the baseline it names:
-    /// `inherit` for the reasoning phase, and each other arm's loss and
-    /// p-value under the same test (ContextCompaction §13.4).
     #[test]
     fn the_multi_arm_table_reads_the_decisions_against_the_baseline() {
         let reasoning = |id: &str, reasoning: SummaryReasoning, metrics: Metrics| {
@@ -2616,15 +2352,6 @@ mod tests {
         );
     }
 
-    /// The report states the candidate texts' own token cost beside the
-    /// scores, counted as the product counts the request each text travels in
-    /// (model-prompts §8.1): the prompt, and the length sentence too when one
-    /// is given. The expectation is a literal: the counter reads the
-    /// serialized request at four bytes per token, and 394 ASCII characters
-    /// plus the two quotes of the JSON string and the four bytes of the absent
-    /// tool list are exactly 400 bytes, so 100 tokens. The 27-character length
-    /// sentence serializes to 29 bytes, `{target}` and all, which is 7.25
-    /// tokens and so 8.
     #[test]
     fn the_report_states_the_candidate_texts_token_cost() {
         let model = ModelId {
@@ -2644,11 +2371,6 @@ mod tests {
         assert_eq!(candidate_cost_line(&model, None, None), "");
     }
 
-    /// The conversation request carries the model's saved preferences, as the
-    /// bundled client's `session.create` does; without saved preferences it
-    /// stays the model config alone (ContextCompaction §13.4). The run record
-    /// reports the same reasoning effort and service tier, and a provider the
-    /// catalog does not hold is an error.
     #[tokio::test]
     async fn summary_eval_selection_carries_saved_model_preferences() {
         let dir = crate::app_server::scratch("summary-eval-preferences").unwrap();
@@ -2771,7 +2493,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Every committed case parses and validates without a model call.
     #[test]
     fn summary_eval_cases_parse_and_validate() {
         let cases = read_cases(&cases_directory()).unwrap_or_else(|error| panic!("{error}"));
@@ -2781,8 +2502,6 @@ mod tests {
         );
     }
 
-    /// Answers each summarizer request with `summary-of-step-N`, N being the
-    /// request's position, and keeps every request.
     #[derive(Default)]
     struct Markers {
         requests: Mutex<Vec<Arc<ModelRequest>>>,
@@ -2848,10 +2567,6 @@ mod tests {
         }
     }
 
-    /// A chain hands each step the previous step's completed replacement
-    /// unchanged — one summary envelope around one marker, the way a
-    /// committed compaction becomes the next checkpoint (ContextCompaction
-    /// §13.4).
     #[tokio::test]
     async fn a_chain_carries_each_completed_replacement_unchanged() {
         let cases = read_cases(&cases_directory()).unwrap();
@@ -2914,10 +2629,6 @@ mod tests {
         }
     }
 
-    /// An `exact` probe matches the summary as the model wrote it: the stored
-    /// replacement is the escaped envelope, so the probe is escaped with the
-    /// producer's table (`&`, `<`, `>`, and no other character) and the
-    /// summary is left alone (ContextCompaction §13.4).
     #[tokio::test]
     async fn exact_probes_match_the_text_the_model_wrote() {
         struct Reply;

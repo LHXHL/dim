@@ -1,7 +1,3 @@
-//! Session tool mode (agent tool modes §5): `session.create.toolMode`,
-//! `session.tool_mode.get` and `.update` over public RPC. The assembly mounts
-//! neither entry tool, so a chosen `codemode` or `shell` reports `normal` as
-//! the mode in force.
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
     adapters::MockTools,
@@ -63,7 +59,6 @@ fn builder_with_model(codemode: bool, model: Option<Arc<dyn ModelDriver>>) -> Ag
     builder
 }
 
-/// The model calls a tool the request does not declare, then answers.
 struct HiddenCallModel;
 
 impl ModelDriver for HiddenCallModel {
@@ -111,6 +106,310 @@ impl ModelDriver for HiddenCallModel {
         };
         Box::pin(async move { Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream) })
     }
+}
+
+struct ScriptedModel {
+    scripts: Vec<Vec<(String, serde_json::Value)>>,
+    rounds: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptedModel {
+    fn calls(calls: Vec<Vec<&str>>) -> Self {
+        Self {
+            scripts: calls
+                .into_iter()
+                .map(|batch| {
+                    batch
+                        .into_iter()
+                        .map(|name| {
+                            let input = if name == "echo" {
+                                json!({"text": "hi"})
+                            } else {
+                                json!({})
+                            };
+                            (name.to_owned(), input)
+                        })
+                        .collect()
+                })
+                .collect(),
+            rounds: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl ModelDriver for ScriptedModel {
+    fn invoke(
+        &self,
+        _: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let round = self
+            .rounds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let chunks = match self.scripts.get(round) {
+            Some(batch) if !batch.is_empty() => {
+                let mut chunks = vec![Ok(ModelChunk::MessageStart {
+                    message_id: "calls".into(),
+                })];
+                for (index, (name, input)) in batch.iter().enumerate() {
+                    let id = format!("c{round}-{index}");
+                    chunks.push(Ok(ModelChunk::ToolStart {
+                        id: id.clone(),
+                        name: name.clone(),
+                    }));
+                    chunks.push(Ok(ModelChunk::ToolUse(ToolCall {
+                        id,
+                        name: name.clone(),
+                        input: serde_json::from_value(input.clone()).unwrap_or_default(),
+                    })));
+                }
+                chunks.push(Ok(ModelChunk::MessageStop {
+                    message_id: "calls".into(),
+                    reason: ModelStopReason::ToolUse,
+                }));
+                chunks
+            }
+            _ => vec![
+                Ok(ModelChunk::MessageStart {
+                    message_id: "end".into(),
+                }),
+                Ok(ModelChunk::Text("done".into())),
+                Ok(ModelChunk::TextEnd),
+                Ok(ModelChunk::MessageStop {
+                    message_id: "end".into(),
+                    reason: ModelStopReason::EndTurn,
+                }),
+            ],
+        };
+        Box::pin(async move { Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream) })
+    }
+}
+
+async fn scripted_turn(
+    server: &RunningServer,
+    client: &mut Client,
+    home: &Home,
+    tools: Value,
+) -> Vec<Arc<dim_agent_types::AgentEvent>> {
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd": home.work(), "tools": tools}),
+        )
+        .await;
+    let session = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": "main", "text": "hello"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+    chain_events(&live_session(server, &session), "main", ..)
+        .await
+        .unwrap()
+}
+
+fn error_results(events: &[Arc<dim_agent_types::AgentEvent>]) -> Vec<String> {
+    events
+        .iter()
+        .flat_map(|event| match &event.kind {
+            EventKind::ToolResult(batch) => batch
+                .results
+                .iter()
+                .filter(|entry| entry.result.is_error == Some(true))
+                .map(|entry| serde_json::to_string(&entry.result.content).unwrap())
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+fn turn_outcome(events: &[Arc<dim_agent_types::AgentEvent>]) -> String {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnEnd(data) => Some(format!("{:?}", data.outcome)),
+            _ => None,
+        })
+        .unwrap_or_else(|| "no turn end".into())
+}
+
+async fn launch_scripted(home: &Home, model: ScriptedModel) -> RunningServer {
+    launch_with(home, builder_with_model(false, Some(Arc::new(model)))).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_to_a_tool_not_offered_gets_an_error_result_and_the_turn_continues() {
+    for (name, expect) in [
+        (
+            "totally_invented_tool",
+            vec!["Unknown tool: totally_invented_tool"],
+        ),
+        (
+            "miscopied_h0123456789ab",
+            vec!["Unknown tool: miscopied_h0123456789ab"],
+        ),
+        (
+            "wrong_echo",
+            vec!["Unknown tool: wrong_echo", "Did you mean echo"],
+        ),
+    ] {
+        let home = Home::new();
+        let server = launch_scripted(&home, ScriptedModel::calls(vec![vec![name]])).await;
+        let mut client = Client::connect(&server).await;
+        let events = scripted_turn(&server, &mut client, &home, json!(["echo"])).await;
+        let errors = error_results(&events);
+        assert_eq!(errors.len(), 1, "{name}: {events:?}");
+        for needle in expect {
+            assert!(errors[0].contains(needle), "{name}: {errors:?}");
+        }
+        let outcome = turn_outcome(&events);
+        assert!(outcome.starts_with("Completed"), "{name}: {outcome}");
+        let calls = events
+            .iter()
+            .filter(|event| matches!(&event.kind, EventKind::ModelCall(_)))
+            .count();
+        assert!(calls >= 2, "{name}: the model is asked again: {events:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_third_unoffered_call_recovers_and_the_fourth_fails_the_turn() {
+    let home = Home::new();
+    let server = launch_scripted(
+        &home,
+        ScriptedModel::calls(vec![
+            vec!["invented_one"],
+            vec!["invented_two"],
+            vec!["invented_three"],
+            vec!["invented_four"],
+        ]),
+    )
+    .await;
+    let mut client = Client::connect(&server).await;
+    let events = scripted_turn(&server, &mut client, &home, json!([])).await;
+    let errors = error_results(&events);
+    for round in ["one", "two", "three"] {
+        assert!(
+            errors
+                .iter()
+                .any(|text| text.contains(&format!("Unknown tool: invented_{round}"))),
+            "{round}: {errors:?}"
+        );
+    }
+    let unexecuted = errors
+        .iter()
+        .filter(|text| text.contains("Tool was not executed"))
+        .count();
+    assert_eq!(unexecuted, 1, "{errors:?}");
+    assert_eq!(errors.len(), 4, "{errors:?}");
+    let outcome = turn_outcome(&events);
+    assert!(
+        outcome.contains("Too many calls to tools that were not offered"),
+        "{outcome}"
+    );
+    assert!(
+        events.iter().all(|event| !matches!(
+            &event.kind,
+            EventKind::ToolCall(batch) if batch.calls.iter().any(|call| call.name == "invented_four")
+        )),
+        "the fourth batch never committed: {events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mixed_batch_settles_valid_calls_and_counts_only_unoffered() {
+    let home = Home::new();
+    let server = launch_scripted(&home, ScriptedModel::calls(vec![vec!["echo", "invented"]])).await;
+    let mut client = Client::connect(&server).await;
+    let events = scripted_turn(&server, &mut client, &home, json!(["echo"])).await;
+    let batch = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(batch) => Some(batch),
+            _ => None,
+        })
+        .expect("one committed batch");
+    assert_eq!(batch.results.len(), 2, "both calls settle: {batch:?}");
+    let settled: Vec<(bool, String)> = batch
+        .results
+        .iter()
+        .map(|entry| {
+            (
+                entry.result.is_error == Some(true),
+                serde_json::to_string(&entry.result.content).unwrap(),
+            )
+        })
+        .collect();
+    assert!(
+        settled.iter().any(|(error, _)| !error),
+        "the valid call settles normally: {settled:?}"
+    );
+    assert!(
+        settled
+            .iter()
+            .any(|(error, text)| *error && text.contains("Unknown tool: invented")),
+        "the unoffered call settles as an error: {settled:?}"
+    );
+    let outcome = turn_outcome(&events);
+    assert!(outcome.starts_with("Completed"), "{outcome}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_to_the_former_minted_name_recovers_as_unoffered() {
+    let legacy = dim_agent_capabilities::mcp_names::legacy("docs", "lookup/item");
+    let scripted = |rounds: &[&str]| ScriptedModel {
+        scripts: rounds
+            .iter()
+            .map(|name| vec![(name.to_string(), serde_json::json!({}))])
+            .collect(),
+        rounds: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let home = Home::new();
+    let server = launch_scripted(&home, scripted(&[&legacy, "x2", "x3", "x4"])).await;
+    let mut client = Client::connect(&server).await;
+    let events = scripted_turn(&server, &mut client, &home, json!([])).await;
+    let errors = error_results(&events);
+    assert!(
+        errors
+            .iter()
+            .any(|text| text.contains(&format!("Unknown tool: {legacy}"))),
+        "the former spelling settles as an error result: {errors:?}"
+    );
+    for round in ["x2", "x3"] {
+        assert!(
+            errors
+                .iter()
+                .any(|text| text.contains(&format!("Unknown tool: {round}"))),
+            "{round}: {errors:?}"
+        );
+    }
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|text| text.contains("Tool was not executed"))
+            .count(),
+        1,
+        "the fourth batch never commits: {errors:?}"
+    );
+    let outcome = turn_outcome(&events);
+    assert!(
+        outcome.contains("Too many calls to tools that were not offered"),
+        "the former spelling counted toward the budget: {outcome}"
+    );
 }
 
 async fn launch_with(home: &Home, builder: AgentBuilder) -> RunningServer {
@@ -416,13 +715,28 @@ async fn a_top_level_call_outside_the_mode_is_refused() {
     let refused = events.iter().any(|event| {
         matches!(
             &event.kind,
-            EventKind::TurnEnd(data)
-                if matches!(
-                    &data.outcome,
-                    TurnOutcome::Failed { error }
-                        if error.contains("Tool was not offered in this request: echo")
+            EventKind::ToolResult(batch)
+                if batch.results.iter().any(|entry|
+                    entry.result.is_error == Some(true)
+                        && serde_json::to_string(&entry.result.content).unwrap().contains("Unknown tool: echo")
                 )
         )
     });
     assert!(refused, "the top-level echo call is refused: {events:?}");
+    let completed = events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            EventKind::TurnEnd(data)
+                if matches!(&data.outcome, TurnOutcome::Completed { .. })
+        )
+    });
+    assert!(completed, "the turn completes: {events:?}");
+    let calls = events
+        .iter()
+        .filter(|event| matches!(&event.kind, EventKind::ModelCall(_)))
+        .count();
+    assert!(
+        calls >= 2,
+        "the model is asked again in the same turn: {events:?}"
+    );
 }

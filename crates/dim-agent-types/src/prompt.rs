@@ -20,11 +20,8 @@ pub struct PromptReference {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PromptDelivery {
-    /// Part of the system prompt.
     System,
-    /// A rule delivered as a `dim-rule` input.
     Context,
-    /// State delivered as a `dim-state` input.
     State,
 }
 
@@ -66,23 +63,10 @@ pub struct PromptChangedData {
     pub previous: Option<PromptReference>,
     pub reason: PromptChangeReason,
     pub changes: Vec<PromptChange>,
-    /// The `input/message` events this change delivers with, in block order:
-    /// they are written in the same batch and render the change when a
-    /// request consumes them. A line that inherits this change through its
-    /// prefix applies it only once every input here was consumed there; one
-    /// of these inputs never consumed leaves the change undelivered. Empty
-    /// for changes delivered as System content, which the prefix's
-    /// configuration already carries, and for facts written before the field
-    /// existed; a reader applies those where they are found. A source leaving
-    /// the System prompt is written as its `Revoke` followed by the new `Set`,
-    /// so the removal, which the configuration delivers, applies where the
-    /// fact is found.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<String>,
 }
 
-/// The model-owned part of configuration. Tool declarations and system content
-/// are adopted by their own capabilities, not supplied by a provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelSelection {
@@ -172,10 +156,6 @@ pub struct ContextConfiguredData {
         deserialize_with = "crate::optional_non_null"
     )]
     pub system: Option<SystemPrompt>,
-    /// The source text `system` was composed after, apart from the guide: a
-    /// model- or tool-only adoption re-renders the guide over it. Absent in
-    /// records written before it was recorded, which keep their adopted
-    /// System.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

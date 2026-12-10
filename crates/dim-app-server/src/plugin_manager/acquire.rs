@@ -1,11 +1,8 @@
-//! Acquiring a plugin directory (PluginManager §7): ids, the one path rule
-//! under `<home>/plugins`, and Git clones.
 use super::PluginError;
 use super::record::Manifest;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-/// `[a-z0-9_-]{1,64}`, not `builtin` or `default`.
 pub fn check_id(id: &str) -> Result<(), PluginError> {
     let valid = (1..=64).contains(&id.len())
         && id
@@ -23,19 +20,12 @@ pub fn check_id(id: &str) -> Result<(), PluginError> {
     }
 }
 
-/// The directories PluginManager may create, rename or delete. Every one is
-/// checked to be exactly `<home>/plugins/.staging/<random>`,
-/// `<home>/plugins/.python`, `<home>/plugins/<id>`,
-/// `<home>/plugins/<id>/<key>` or `<home>/plugins/<id>/<key>+<suffix>`
-/// before use, where `<key>` is a Git commit or an optional plugin's
-/// version (§7).
 #[derive(Clone, Debug)]
 pub struct PluginsDir {
     root: PathBuf,
 }
 
 impl PluginsDir {
-    /// `home` is canonical.
     pub fn new(home: &Path) -> Self {
         Self {
             root: home.join("plugins"),
@@ -51,7 +41,6 @@ impl PluginsDir {
         Ok(self.root.join(id))
     }
 
-    /// `<root>/<id>/<key>`: the shape a record written before suffixes names.
     fn key_dir(&self, id: &str, key: &str) -> Result<PathBuf, PluginError> {
         if !key_name(key) {
             return Err(outside(key));
@@ -59,10 +48,6 @@ impl PluginsDir {
         Ok(self.id_dir(id)?.join(key))
     }
 
-    /// `<root>/<id>/<key>+<16 lowercase hex>`: what one acquisition
-    /// renames into (§3.2 step 4); `<key>` is the Git commit or the optional
-    /// plugin's version. The suffix is drawn for this acquisition, and a
-    /// name that already exists is never reused.
     pub fn acquisition_dir(&self, id: &str, key: &str) -> Result<PathBuf, PluginError> {
         let id_dir = self
             .key_dir(id, key)?
@@ -80,8 +65,6 @@ impl PluginsDir {
         Err(acquire_failed("no free acquisition directory"))
     }
 
-    /// Whether `dir` is one of the shapes PluginManager owns, read lexically
-    /// and then after resolving what exists of it.
     pub fn check(&self, dir: &Path) -> Result<(), PluginError> {
         let relative = dir.strip_prefix(&self.root).map_err(|_| outside(dir))?;
         let parts: Vec<_> = relative
@@ -95,9 +78,6 @@ impl PluginsDir {
             [".staging", random] => !random.is_empty(),
             [".python"] => true,
             [id] => check_id(id).is_ok(),
-            // A bare `<key>` is the directory a record written before
-            // suffixes names, and what the startup cleanup reads; nothing
-            // acquires into that shape.
             [id, name] => self.key_dir(id, name).is_ok() || acquisition(name),
             _ => false,
         };
@@ -107,10 +87,6 @@ impl PluginsDir {
         self.real_dirs(dir)
     }
 
-    /// Every component from the root down to `dir` that exists is a
-    /// directory and not a symbolic link, so nothing created or deleted at
-    /// `dir` lands outside the root. The root's parent, the home, is
-    /// canonical.
     fn real_dirs(&self, dir: &Path) -> Result<(), PluginError> {
         let relative = dir.strip_prefix(&self.root).map_err(|_| outside(dir))?;
         let mut path = self.root.clone();
@@ -128,8 +104,6 @@ impl PluginsDir {
         Ok(())
     }
 
-    /// Creates `dir` one component at a time from the root, each a new or an
-    /// existing real directory; `dir` is checked first.
     fn create(&self, dir: &Path) -> Result<(), PluginError> {
         self.check(dir)?;
         let relative = dir.strip_prefix(&self.root).map_err(|_| outside(dir))?;
@@ -152,9 +126,6 @@ impl PluginsDir {
         Ok(())
     }
 
-    /// Links `<root>/.python/<package>` to the Python plugin directory
-    /// `target`, the import path of the Python runtime. An existing link to
-    /// another directory is replaced; anything else there is refused.
     pub fn python_link(&self, package: &str, target: &Path) -> Result<(), PluginError> {
         let python = self.python_dir(package)?;
         let link = python.join(package);
@@ -176,7 +147,6 @@ impl PluginsDir {
         made.map_err(acquire_failed)
     }
 
-    /// Removes the link of a removed Python plugin, never what it points to.
     pub fn remove_python_link(&self, package: &str) {
         let Ok(python) = self.python_dir(package) else {
             return;
@@ -187,8 +157,6 @@ impl PluginsDir {
         }
     }
 
-    /// `<root>/.python`, checked, for a valid package name. The link itself
-    /// is not resolved: it points outside by design.
     fn python_dir(&self, package: &str) -> Result<PathBuf, PluginError> {
         if !python_package(package) {
             return Err(outside(package));
@@ -198,7 +166,6 @@ impl PluginsDir {
         Ok(python)
     }
 
-    /// A new, empty staging directory.
     pub fn stage(&self) -> Result<Staging, PluginError> {
         let dir = self
             .staging_root()
@@ -207,7 +174,6 @@ impl PluginsDir {
         Ok(Staging(Some(dir)))
     }
 
-    /// Deletes `dir` after checking it.
     pub fn delete(&self, dir: &Path) -> Result<(), PluginError> {
         self.check(dir)?;
         match std::fs::remove_dir_all(dir) {
@@ -218,12 +184,6 @@ impl PluginsDir {
         }
     }
 
-    /// Startup cleanup: staging leftovers and Git copies no entry refers to.
-    /// `installed` are the directories of every installed entry: an id
-    /// directory holding one that is not a copy (a local plugin kept under
-    /// `<home>/plugins`) is left whole, and only the two copy shapes are
-    /// ever deleted, the id directory only once it is empty. It runs once
-    /// per process, from `State::read`, before any acquisition.
     pub fn clean(&self, installed: &[PathBuf]) {
         if self.real_dirs(&self.staging_root()).is_err() {
             return;
@@ -256,11 +216,9 @@ impl PluginsDir {
     }
 }
 
-/// A staging directory, deleted on drop.
 pub struct Staging(Option<PathBuf>);
 
 impl Staging {
-    /// An empty operation directory under `root`, created when missing.
     pub fn in_root(root: &Path) -> Result<Self, PluginError> {
         std::fs::create_dir_all(root).map_err(acquire_failed)?;
         let dir = root.join(uuid::Uuid::new_v4().simple().to_string());
@@ -272,8 +230,6 @@ impl Staging {
         self.0.as_deref().expect("staging directory")
     }
 
-    /// Renames the clone's work tree to `target`, which `dirs` checks; the
-    /// rest of the staging directory is deleted on drop.
     pub fn place(self, dirs: &PluginsDir, target: &Path) -> Result<PathBuf, PluginError> {
         dirs.check(target)?;
         let parent = target.parent().expect("a clone directory has a parent");
@@ -294,7 +250,6 @@ impl Drop for Staging {
     }
 }
 
-/// `<key>+<16 lowercase hex>`: one acquisition's own directory.
 fn acquisition(name: &str) -> bool {
     let Some((key, suffix)) = name.split_once('+') else {
         return false;
@@ -303,14 +258,11 @@ fn acquisition(name: &str) -> bool {
     key_name(key) && suffix.len() == 16 && suffix.bytes().all(hex)
 }
 
-/// One acquisition's key (§3.2 step 4): a Git commit, or an optional
-/// plugin's version.
 fn key_name(key: &str) -> bool {
     let commit = key.len() >= 7 && key.bytes().all(|byte| byte.is_ascii_hexdigit());
     commit || super::record::is_version(key)
 }
 
-/// A Python package name: what an id becomes with `-` as `_`.
 pub fn python_package(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
@@ -318,7 +270,6 @@ pub fn python_package(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// A directory link is a file on Unix and a directory on Windows.
 fn remove_link(link: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
@@ -341,8 +292,6 @@ fn acquire_failed(error: impl std::fmt::Display) -> PluginError {
     PluginError::new("acquire_failed", error.to_string())
 }
 
-/// A Git URL safe to hand to a client: no user information, query or
-/// fragment, and a value that is not such a URL becomes a placeholder.
 pub fn git_url_safe(git: &str) -> String {
     match url::Url::parse(git) {
         Ok(mut url) if matches!(url.scheme(), "https" | "ssh") && url.host_str().is_some() => {
@@ -356,7 +305,6 @@ pub fn git_url_safe(git: &str) -> String {
     }
 }
 
-/// `https://` or `ssh://` only; nothing Git could read as an option.
 pub fn check_git_url(url: &str) -> Result<(), PluginError> {
     let refused = || {
         PluginError::new(
@@ -389,7 +337,6 @@ pub fn check_ref(reference: &str) -> Result<(), PluginError> {
     Ok(())
 }
 
-/// Git with submodules, hooks, local transports and prompts off.
 fn git(hooks: &Path) -> Command {
     let mut command = Command::new("git");
     command
@@ -421,8 +368,6 @@ async fn run(mut command: Command) -> Result<String, PluginError> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// Clones `url` at `reference` into `staging` and returns the commit. The
-/// clone is checked: no symbolic link in it leads outside it.
 pub async fn clone(
     url: &str,
     reference: Option<&str>,
@@ -451,7 +396,6 @@ pub async fn clone(
     Ok(commit)
 }
 
-/// The checked-out tree of a clone in `staging`.
 pub fn work_dir(staging: &Staging) -> PathBuf {
     staging.path().join("work")
 }
@@ -481,16 +425,11 @@ pub fn check_links(root: &Path, dir: &Path) -> Result<(), PluginError> {
     Ok(())
 }
 
-/// Reads a cloned plugin's manifest from its work tree.
 pub fn manifest_of(staging: &Staging) -> Result<Manifest, PluginError> {
     let work = std::fs::canonicalize(work_dir(staging)).map_err(acquire_failed)?;
     Manifest::read(&work)
 }
 
-/// Copies the shipped plugin directory `from` into `to`, never
-/// `node_modules`, and refuses a symbolic link that leads outside it (§3.2,
-/// §7). `from` is only read: the shipped directory stays untouched. A
-/// missing or unreadable `from` is `acquire_failed` naming the path.
 pub fn copy(from: &Path, to: &Path) -> Result<(), PluginError> {
     let source = std::fs::canonicalize(from)
         .map_err(|error| acquire_failed(format!("{}: {error}", from.display())))?;
@@ -509,8 +448,6 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), PluginError> {
     for entry in std::fs::read_dir(from).map_err(acquire_failed)? {
         let entry = entry.map_err(acquire_failed)?;
         let kind = entry.file_type().map_err(acquire_failed)?;
-        // §3.2: the copy never carries `node_modules`; its dependencies are
-        // installed there from its lock.
         if kind.is_dir() && entry.file_name() == "node_modules" {
             continue;
         }
@@ -527,8 +464,6 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), PluginError> {
     Ok(())
 }
 
-/// Copies a symbolic link as a link; `check_links` already refused one that
-/// leads outside the plugin.
 fn copy_link(from: &Path, to: &Path) -> Result<(), PluginError> {
     let target = std::fs::read_link(from).map_err(acquire_failed)?;
     #[cfg(unix)]

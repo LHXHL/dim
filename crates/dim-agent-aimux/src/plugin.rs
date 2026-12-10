@@ -7,10 +7,6 @@ use rutis::{Ctx, Plugin};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// Process-owned request execution; configured file references gate on their owner.
-///
-/// The part owns the identity its model requests carry, so two App Servers in
-/// one process keep theirs apart.
 #[derive(Default)]
 pub struct AimuxPlugin {
     files: Option<Key<SessionFiles>>,
@@ -23,9 +19,6 @@ impl AimuxPlugin {
             ..Self::default()
         }
     }
-    /// The same plugin, serving `identity`'s overrides: the one the host
-    /// built from its startup inputs, and the one its `provider` settings row
-    /// writes.
     pub fn with_identity(mut self, identity: ModelIdentity) -> Self {
         self.identity = identity;
         self
@@ -62,12 +55,8 @@ impl DynPlugin for AimuxPlugin {
     }
 }
 
-/// The API-key profile supplies model selection and request-local connections;
-/// execution capabilities are independent of this provider choice.
 pub struct ConfiguredModelsPlugin(pub Arc<AimuxModels>);
 impl Plugin for ConfiguredModelsPlugin {
-    /// The shared name and the run for auxiliary calls need the model host;
-    /// Aimux provides it and depends on nothing here.
     type Deps = (Arc<ModelHost>,);
     fn name(&self) -> &str {
         "ConfiguredModels"
@@ -79,79 +68,27 @@ impl Plugin for ConfiguredModelsPlugin {
             generation: ctx.cancellation_token(),
         });
         ctx.provide(ProviderConnectionResolver(resolver.clone()))?;
-        let selection = resolver.clone();
-        dim_agent_capabilities::host::provide_model_selection(
-            ctx,
-            &ModelSelectionHost::new(Arc::new(move |request, cancel| {
-                selection.resolve(request, cancel)
-            })),
-        )?;
         ctx.provide(ModalityConnectionHost(resolver.clone()))?;
-        let selectable = ConfiguredSelectable {
-            models: self.0.clone(),
-        };
-        let modalities = ConfiguredSelectable {
-            models: self.0.clone(),
-        };
-        dim_agent_capabilities::host::provide_selectable_models(
-            ctx,
-            &SelectableModelsHost::new(
-                Arc::new(move |cancel| selectable.selectable(cancel)),
-                Arc::new(move |cancel| modalities.selectable_for_modality(cancel)),
-            ),
-        )?;
-        let auxiliary = Arc::new(crate::auxiliary::ConfiguredAuxiliary {
-            models: self.0.clone(),
-            connection: resolver,
-            host,
-        });
-        dim_agent_capabilities::auxiliary_model::provide(ctx, auxiliary)?;
+        let face = dim_agent_capabilities::provider_service::ProviderService::new(Arc::new(
+            crate::face::ConfiguredFace {
+                models: self.0.clone(),
+                connection: resolver,
+                host,
+            },
+        ));
+        ctx.provide(face)?;
         Ok(())
     }
 }
-/// The configured catalog's `selectableModels` read: the same entries
-/// execution resolves, listed by provider and model id.
-struct ConfiguredSelectable {
-    models: Arc<AimuxModels>,
-}
-impl ConfiguredSelectable {
-    fn selectable(
-        &self,
-        cancel: CancellationToken,
-    ) -> HostFuture<'static, Vec<dim_agent_types::ModelCapabilitySnapshot>> {
-        let models = self.models.selectable();
-        Box::pin(async move {
-            if cancel.is_cancelled() {
-                return Err(HostError::Cancelled("selectable models cancelled".into()));
-            }
-            Ok(models)
-        })
-    }
-    fn selectable_for_modality(
-        &self,
-        cancel: CancellationToken,
-    ) -> HostFuture<'static, Vec<dim_agent_types::ModalityModelSnapshot>> {
-        Box::pin(async move {
-            if cancel.is_cancelled() {
-                return Err(HostError::Cancelled(
-                    "selectable modality models cancelled".into(),
-                ));
-            }
-            // The development model configuration declares no modality
-            // operation, so no model is offered for one.
-            Ok(Vec::new())
-        })
-    }
-}
 
-struct ConfiguredConnection {
-    models: Arc<AimuxModels>,
-    generation: CancellationToken,
+pub(crate) struct ConfiguredConnection {
+    pub(crate) models: Arc<AimuxModels>,
+    pub(crate) generation: CancellationToken,
 }
 impl ConfiguredConnection {
-    fn resolve(
+    pub(crate) fn resolve(
         &self,
-        request: ModelSelectionRequest,
+        request: dim_agent_capabilities::provider_service::ResolveRequest,
         cancel: CancellationToken,
     ) -> HostFuture<'static, dim_agent_types::ModelSelection> {
         let models = self.models.clone();
@@ -178,9 +115,6 @@ impl ConfiguredConnection {
                     "Reasoning effort requires a catalog with capability declarations",
                 ));
             }
-            // Record the protocol beside the adopted configuration, in the
-            // same metadata member Provider records it, so the existing reads
-            // derive the preferences the configuration sends.
             Ok(dim_agent_types::ModelSelection {
                 provider_id: id.provider_id,
                 model_id: id.model_id,
@@ -289,15 +223,11 @@ impl ResolveModalityConnection for ConfiguredConnection {
             }
             self.models
                 .get(&target.target.provider_id, &target.target.model_id)?;
-            // The model file declares no modality operation, so this profile's
-            // `selectableForModality` read answers none and every target fails
-            // the declaration rule before a connection is built.
             Err(undeclared_modality_operation(&target.operation))
         })
     }
 }
 
-/// Request preparation stays on the calling side of the process adapter.
 pub struct ConfiguredModelPlugin {
     prepare: Key<PrepareModelHost>,
     models: Key<AimuxModels>,
@@ -326,8 +256,6 @@ impl DynPlugin for ConfiguredModelPlugin {
             let description = scope.describe().map_err(|error| {
                 rutis::Error::msg(format!("Session description unavailable: {error}"))
             })?;
-            // The defaults are the selected Session model's, not the owning
-            // Agent's: the request is prepared for the Session's model.
             let model = description.config.model.clone();
             let config = Arc::new(description.config);
             let defaults = models
@@ -352,8 +280,6 @@ impl DynPlugin for ConfiguredModelPlugin {
     }
 }
 
-/// The request metadata member carrying the Timeline request id, so a recording
-/// of the wire exchange names the request it belongs to.
 pub(crate) const REQUEST_ID_EXTENSION: &str = "requestId";
 
 struct Prepare {

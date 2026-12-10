@@ -30,36 +30,19 @@ use rutis::host::BoxFuture;
 use std::sync::{Mutex as StdMutex, Weak};
 use tokio::sync::watch;
 
-/// What the account's catalog reports for its second model.
 #[derive(Clone, Copy, PartialEq)]
 enum Limited {
-    /// The catalog holds the one fixture model.
     Absent,
-    /// A second model the account can use.
     Available,
-    /// A second model whose limits are undeclared, so it cannot be used.
     Unavailable,
-    /// A second model the catalog cannot identify, so only the provider's own
-    /// statement about the id can give it limits.
     Unidentified,
     ProviderUnavailable,
-    /// The same account's refreshed catalog declares reasoning efforts and
-    /// image input for the fixture model, as an upstream capability roll-out
-    /// does (#2189).
     Evolved,
-    /// The same account's refreshed catalog stops declaring reasoning for the
-    /// fixture model, so its row carries no metadata at all, the way a model
-    /// whose supported levels are all dropped reads (#2189).
     Stripped,
-    /// The same account's catalog stops listing the fixture model at all, the
-    /// way a model upstream retires for one listing reads (#2189).
     Delisted,
-    /// The account's catalog carries the empty `modalities` array a record
-    /// written before #1980 keeps for a live descriptor (#1980).
     EmptyModalities,
 }
 
-/// A signed-in managed account whose first credential the relay rejects.
 struct Fixture {
     base_url: String,
     account: StdMutex<AccountSnapshot>,
@@ -268,8 +251,6 @@ impl ManagedProvider for Provider {
                 });
             }
             Limited::Unidentified => {
-                // The account's listing writes where it matched an entry, as
-                // `dim-oauth` does: the derivation on read replaces it.
                 let listed = |id: &str, entry: Value| -> ModelEntry {
                     let mut value: Value = entry;
                     value["metadata"]["matchedProviderId"] = json!("dimcode-api-oauth");
@@ -289,8 +270,6 @@ impl ManagedProvider for Provider {
                     unavailable_reason: Some("limits_undeclared".into()),
                     zdr: false,
                 });
-                // A listing that states one limit itself: the window is the
-                // account's own number and only the output cap is missing.
                 let entry = listed(
                     "house-partial",
                     json!({"modelId":"house-partial",
@@ -744,9 +723,6 @@ async fn an_injected_managed_provider_serves_accounts_and_recovers_credentials()
         "high"
     );
     assert_ok(&client.rpc("provider.models.set_enabled", json!({"providerId":"managed-fixture","expectedVersion":5,"modelIds":["fixture-model"]})).await);
-    // A catalog that holds one unavailable model still toggles the rest. The
-    // client's toggle sends the whole enabled set, the unavailable model
-    // included, and a set that omits the model leaves its state alone.
     *fixture.limited.lock().unwrap() = Limited::Unavailable;
     let mixed = client
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
@@ -814,8 +790,6 @@ async fn an_injected_managed_provider_serves_accounts_and_recovers_credentials()
         listed["result"]["providers"][0]["models"][1]["unavailableReason"],
         "limits_undeclared"
     );
-    // The set keeps an unavailable entry's enablement, so the view offers no
-    // toggle for it; the available entry beside it still offers one.
     let actions = listed["result"]["providers"][0]["models"][1]["actions"]
         .as_array()
         .unwrap()
@@ -845,9 +819,6 @@ async fn an_injected_managed_provider_serves_accounts_and_recovers_credentials()
         .await;
     assert_ok(&omitted);
     assert_eq!(omitted["result"]["disabledModelIds"], json!([]));
-    // An entry that was disabled while it was usable and is unavailable now
-    // keeps that disable when a set names it: the set governs only the
-    // entries the account can use.
     *fixture.limited.lock().unwrap() = Limited::Available;
     let usable = client
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
@@ -1082,10 +1053,6 @@ async fn an_injected_managed_provider_serves_accounts_and_recovers_credentials()
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A managed model whose stored reason is `limits_undeclared` becomes usable
-/// when an edit declares its limits: the whole set then governs it. A reset
-/// puts the stored reason back in force, and a set that omits it leaves its
-/// enablement as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_managed_model_made_usable_by_its_edit_is_governed_by_its_effective_limits() {
     let home = std::env::temp_dir().join(format!(
@@ -1183,8 +1150,6 @@ async fn a_managed_model_made_usable_by_its_edit_is_governed_by_its_effective_li
             .contains(&json!("set_enabled")),
         "{models:?}"
     );
-    // The edit declares the limits the base entry lacks; the stored reason
-    // stays, and the effective one is derived from what the read now holds.
     assert_ok(
         &client
             .rpc(
@@ -1213,7 +1178,6 @@ async fn a_managed_model_made_usable_by_its_edit_is_governed_by_its_effective_li
             .contains(&json!("set_enabled")),
         "the model's own edit makes it toggleable"
     );
-    // A set that omits the now-usable model disables it.
     let disabled = client
         .rpc(
             "provider.models.set_enabled",
@@ -1236,7 +1200,6 @@ async fn a_managed_model_made_usable_by_its_edit_is_governed_by_its_effective_li
         reread["result"]["providers"][0]["models"][1]["enabled"],
         false
     );
-    // A set that names it enables it again.
     let enabled = client
         .rpc(
             "provider.models.set_enabled",
@@ -1246,8 +1209,6 @@ async fn a_managed_model_made_usable_by_its_edit_is_governed_by_its_effective_li
         .await;
     assert_ok(&enabled);
     assert_eq!(enabled["result"]["disabledModelIds"], json!([]));
-    // Reset removes the override: the stored reason applies again, so the
-    // set does not govern the model and a set that omits it changes nothing.
     assert_ok(
         &client
             .rpc(
@@ -1282,11 +1243,6 @@ async fn a_managed_model_made_usable_by_its_edit_is_governed_by_its_effective_li
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An account provider identifies its models with the statements its own
-/// record makes, exactly as any other provider does: an id the catalog cannot
-/// read gains the limits of the row its alias names, an alias-only edit writes
-/// no descriptor override, clearing the alias returns the model to
-/// `limits_undeclared`, and a refresh keeps the statement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_account_identifies_its_models_with_its_prefix_and_aliases() {
     let home = std::env::temp_dir().join(format!(
@@ -1348,7 +1304,6 @@ async fn an_account_identifies_its_models_with_its_prefix_and_aliases() {
         refreshed["result"]["models"][at]["unavailableReason"],
         "limits_undeclared"
     );
-    // Nothing named the id, so the entry says so and names no row.
     let identified = |reply: &Value, at: usize| -> Value {
         reply["result"]["models"][at]["metadata"]["identification"].clone()
     };
@@ -1366,8 +1321,6 @@ async fn an_account_identifies_its_models_with_its_prefix_and_aliases() {
         (None, None, None),
         "the listing's own record of where it matched does not survive the read"
     );
-    // The account's own statement about the id is what gives it the target
-    // row's limits, which the catalog alone cannot.
     let aliased = client
         .rpc(
             "provider.models.edit",
@@ -1388,9 +1341,6 @@ async fn an_account_identifies_its_models_with_its_prefix_and_aliases() {
         aliased["result"]["models"][at]["capabilities"]["contextWindow"],
         json!(1_048_576)
     );
-    // A model the alias identified publishes the same record as any provider's
-    // model: the rule that named the row, the row itself, and each limit the
-    // account did not state with the row that supplied it.
     let metadata = &aliased["result"]["models"][at]["metadata"];
     assert_eq!(metadata["identification"]["rule"], "token");
     assert_eq!(metadata["identification"]["narrowedByDisplayName"], false);
@@ -1429,8 +1379,6 @@ async fn an_account_identifies_its_models_with_its_prefix_and_aliases() {
         "every supplied limit names its supplier"
     );
     version = aliased["result"]["version"].as_u64().unwrap();
-    // A limit the account states itself is never listed as supplied, whatever
-    // the identified row says.
     let partial = |reply: &Value| -> usize {
         reply["result"]["models"]
             .as_array()
@@ -1492,7 +1440,6 @@ async fn an_account_identifies_its_models_with_its_prefix_and_aliases() {
         json!([]),
         "an alias-only edit writes no override for the reset path to leave behind"
     );
-    // Clearing the statement puts the model back where it was.
     let cleared = client
         .rpc(
             "provider.models.edit",
@@ -1527,8 +1474,6 @@ async fn an_account_identifies_its_models_with_its_prefix_and_aliases() {
         json!(["contextWindow", "maxOutputTokens"])
     );
     version = cleared["result"]["version"].as_u64().unwrap();
-    // A refresh rewrites the account's listing, not the user's statement about
-    // its ids, so the alias still applies to the entry it names.
     let aliased = client
         .rpc(
             "provider.models.edit",
@@ -1553,8 +1498,6 @@ async fn an_account_identifies_its_models_with_its_prefix_and_aliases() {
         refreshed["result"]["models"][at]["capabilities"]["contextWindow"],
         json!(1_048_576)
     );
-    // The listing is rewritten by the refresh, so the record is derived again
-    // from the statements that outlive it and says what it said on the write.
     assert_eq!(
         (
             &refreshed["result"]["models"][at]["metadata"]["identification"],
@@ -1571,12 +1514,6 @@ async fn an_account_identifies_its_models_with_its_prefix_and_aliases() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A regression for the override freezing the account's own declarations
-/// (#2189): an override that only supplies the model's limits must not stop a
-/// same-account refresh from serving the reasoning efforts and image input the
-/// refreshed catalog declares, on the effective catalog the picker reads. The
-/// edit goes through the public `provider.models.edit` path against the
-/// persisted Provider record, and the catalog evolves between two refreshes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_limits_only_override_does_not_freeze_refreshed_capabilities() {
     let home = std::env::temp_dir().join(format!(
@@ -1642,7 +1579,6 @@ async fn a_limits_only_override_does_not_freeze_refreshed_capabilities() {
         json!(["low", "high"]),
         "the old catalog row declares the short list"
     );
-    // The public edit path supplies just the limits.
     assert_ok(
         &client
             .rpc(
@@ -1653,7 +1589,6 @@ async fn a_limits_only_override_does_not_freeze_refreshed_capabilities() {
             )
             .await,
     );
-    // The same account's refreshed catalog now declares the new capabilities.
     *fixture.limited.lock().unwrap() = Limited::Evolved;
     let refreshed = client
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
@@ -1714,11 +1649,6 @@ async fn a_limits_only_override_does_not_freeze_refreshed_capabilities() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A managed catalog written before #1980 keeps the empty array the relay
-/// projection saved for a live descriptor. Every read resolves it the way a
-/// fresh projection does — the identified row's set, else the stored `vision`
-/// flag — so the account's models stop serving `vision: true` with no input
-/// modality (#1980).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stored_empty_modalities_array_is_resolved_on_the_read() {
     let home = std::env::temp_dir().join(format!(
@@ -1798,7 +1728,6 @@ async fn a_stored_empty_modalities_array_is_resolved_on_the_read() {
         );
     };
     assert_modalities(refreshed["result"]["models"].as_array().unwrap());
-    // The stored record serves the same entries on a later read.
     let catalog = client
         .rpc("provider.catalog", json!({"providerId":"managed-fixture"}))
         .await;
@@ -1809,9 +1738,6 @@ async fn a_stored_empty_modalities_array_is_resolved_on_the_read() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The pin the fix must not discard (#2189): a capability the user explicitly
-/// edited wins over the refreshed account declaration, while a capability the
-/// edit never touched still follows the refresh.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_explicit_capability_edit_survives_a_same_account_refresh() {
     let home = std::env::temp_dir().join(format!(
@@ -1869,7 +1795,6 @@ async fn an_explicit_capability_edit_survives_a_same_account_refresh() {
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
         .await;
     assert_ok(&created);
-    // The user pins reasoning off on a model whose catalog row declares it.
     assert_ok(
         &client
             .rpc(
@@ -1913,7 +1838,6 @@ async fn an_explicit_capability_edit_survives_a_same_account_refresh() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The fixture server and account the override tests share.
 async fn override_fixture() -> (RunningServer, Arc<Fixture>, std::path::PathBuf) {
     let home = std::env::temp_dir().join(format!(
         "dm-{}",
@@ -1986,12 +1910,6 @@ fn rewrite_stored(home: &std::path::Path, record: &Value) {
     .unwrap();
 }
 
-/// A regression for the upgrade silently discarding a capability the user
-/// edited (#2189): an override written before capability edits were marked is
-/// the same clone with only its limits marked, so the first read after the
-/// upgrade must still pin the edit, and a refresh that then rewrites the
-/// account's rows must keep it pinned while the fields the user never touched
-/// follow the refreshed declarations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pre_upgrade_capability_edit_is_pinned_on_the_first_read() {
     let (server, fixture, home) = override_fixture().await;
@@ -2000,7 +1918,6 @@ async fn a_pre_upgrade_capability_edit_is_pinned_on_the_first_read() {
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
         .await;
     assert_ok(&created);
-    // The user pins reasoning off on a model whose catalog row declares it.
     assert_ok(
         &client
             .rpc(
@@ -2011,10 +1928,6 @@ async fn a_pre_upgrade_capability_edit_is_pinned_on_the_first_read() {
             )
             .await,
     );
-    // The record the pre-#2189 edit path wrote is this same clone without the
-    // capability marks and without the normalization record, so rewriting it
-    // without them is exactly what an upgrade reads, not an approximation of
-    // one.
     let mut record = stored(&home);
     let marks = &mut record["modelConfigOverrides"][0]["metadata"]["capabilityOverrideFields"];
     *marks = json!(
@@ -2034,8 +1947,6 @@ async fn a_pre_upgrade_capability_edit_is_pinned_on_the_first_read() {
         entry.remove("normalizedOverride");
     }
     rewrite_stored(&home, &record);
-    // The first read after the upgrade, before any refresh: the pin must
-    // stand where the clone kept it.
     let management = client
         .rpc(
             "provider.management",
@@ -2055,9 +1966,6 @@ async fn a_pre_upgrade_capability_edit_is_pinned_on_the_first_read() {
         "an unmarked capability edit must survive the first read of the upgrade: {}",
         models[at]["model"]
     );
-    // The refreshed catalog declares reasoning and image input. The pin wins
-    // over the first, and the capability the user never edited follows the
-    // second.
     *fixture.limited.lock().unwrap() = Limited::Evolved;
     let refreshed = client
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
@@ -2076,8 +1984,6 @@ async fn a_pre_upgrade_capability_edit_is_pinned_on_the_first_read() {
         model["capabilities"]["modalities"],
         json!(["text", "image"])
     );
-    // The read that rewrote the rows also fastened the pin, so the stored
-    // override now carries the mark the pre-upgrade write could not.
     let record = stored(&home);
     let marks = record["modelConfigOverrides"][0]["metadata"]["capabilityOverrideFields"]
         .as_array()
@@ -2094,10 +2000,6 @@ async fn a_pre_upgrade_capability_edit_is_pinned_on_the_first_read() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A regression for the pin that a refreshed row without metadata dropped
-/// (#2189): the row keeps the capability but nothing to hang it on, and the
-/// pin the user wrote must still win over it, mark and all, or the next
-/// refresh silently loses the edit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reasoning_pin_survives_a_row_without_reasoning_metadata() {
     let (server, fixture, home) = override_fixture().await;
@@ -2106,8 +2008,6 @@ async fn a_reasoning_pin_survives_a_row_without_reasoning_metadata() {
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
         .await;
     assert_ok(&created);
-    // The user pins the reasoning declaration to a narrower offer than the
-    // catalog row's.
     assert_ok(
         &client
             .rpc(
@@ -2118,8 +2018,6 @@ async fn a_reasoning_pin_survives_a_row_without_reasoning_metadata() {
             )
             .await,
     );
-    // The same account stops declaring reasoning: the refreshed row carries
-    // no reasoning metadata at all.
     *fixture.limited.lock().unwrap() = Limited::Stripped;
     let refreshed = client
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
@@ -2159,11 +2057,6 @@ async fn a_reasoning_pin_survives_a_row_without_reasoning_metadata() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A regression for the limits pin a metadata-less row silently reverted
-/// (#2189): the rebase copies the pinned values onto a row that declares no
-/// metadata, but the row offers nowhere to hang the marks, so unless the
-/// marks are kept the stored override reads as unmarked afterwards and the
-/// next rebase serves the row's values instead of the user's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn limits_marks_survive_a_row_without_metadata() {
     let (server, fixture, home) = override_fixture().await;
@@ -2172,7 +2065,6 @@ async fn limits_marks_survive_a_row_without_metadata() {
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
         .await;
     assert_ok(&created);
-    // The user edits only the limits.
     assert_ok(
         &client
             .rpc(
@@ -2183,8 +2075,6 @@ async fn limits_marks_survive_a_row_without_metadata() {
             )
             .await,
     );
-    // The same account stops declaring reasoning, so the refreshed row carries
-    // no metadata at all.
     *fixture.limited.lock().unwrap() = Limited::Stripped;
     let refreshed = client
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
@@ -2220,9 +2110,6 @@ async fn limits_marks_survive_a_row_without_metadata() {
         "the stored override must keep the limits marks, or the next refresh reverts the edit: {:?}",
         marks(&home)
     );
-    // One refresh later the same edit must still stand: the values the first
-    // metadata-less rebase stored are the base every later read compares
-    // against.
     let refreshed = client
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
         .await;
@@ -2244,9 +2131,6 @@ async fn limits_marks_survive_a_row_without_metadata() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The modality half of the pin that a refreshed row without metadata must
-/// not drop (#2189): the edit writes two raw keys, and both the projection
-/// and the mark must survive the row that offers nothing to hang them on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_modality_capabilities_pin_survives_a_row_without_metadata() {
     let (server, fixture, home) = override_fixture().await;
@@ -2255,8 +2139,6 @@ async fn a_modality_capabilities_pin_survives_a_row_without_metadata() {
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
         .await;
     assert_ok(&created);
-    // The user declares the model's modality capabilities where the catalog
-    // row declares none.
     assert_ok(
         &client
             .rpc(
@@ -2267,8 +2149,6 @@ async fn a_modality_capabilities_pin_survives_a_row_without_metadata() {
             )
             .await,
     );
-    // The same account stops declaring reasoning, so the refreshed row carries
-    // no metadata at all.
     *fixture.limited.lock().unwrap() = Limited::Stripped;
     let refreshed = client
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
@@ -2304,13 +2184,6 @@ async fn a_modality_capabilities_pin_survives_a_row_without_metadata() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The gap in the pin chain (#2189): a same-account listing that drops the
-/// model for one refresh and then brings it back with new capabilities must
-/// not freeze them. The override is a clone of the row it edited, so its
-/// unedited capability values belong to the row the clone was taken from; the
-/// write that drops the row is the last chance to tell the user's pins from
-/// the clone's capture, and the read must not mistake the capture for edits
-/// once the row comes back changed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unedited_capability_follows_the_row_across_a_listing_gap() {
     let (server, fixture, home) = override_fixture().await;
@@ -2319,7 +2192,6 @@ async fn an_unedited_capability_follows_the_row_across_a_listing_gap() {
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
         .await;
     assert_ok(&created);
-    // The user edits only the limits, so no capability field is marked.
     assert_ok(
         &client
             .rpc(
@@ -2330,10 +2202,6 @@ async fn an_unedited_capability_follows_the_row_across_a_listing_gap() {
             )
             .await,
     );
-    // The same account stops listing the model for one refresh, then
-    // another, and brings it back declaring capabilities the rows never
-    // declared while the override was written: nothing the clone captured
-    // may answer for them.
     *fixture.limited.lock().unwrap() = Limited::Delisted;
     for round in 0..2 {
         let dropped = client
@@ -2387,9 +2255,6 @@ async fn an_unedited_capability_follows_the_row_across_a_listing_gap() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The explicit half of the gap chain (#2189): a capability the user pinned
-/// before the model dropped out of the listing must still win after the gap,
-/// while every capability the edit left alone follows the returning row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_explicit_capability_pin_wins_across_a_listing_gap() {
     let (server, fixture, home) = override_fixture().await;
@@ -2398,8 +2263,6 @@ async fn an_explicit_capability_pin_wins_across_a_listing_gap() {
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
         .await;
     assert_ok(&created);
-    // The user pins reasoning off and edits the limits, so the override holds
-    // both kinds of marks.
     assert_ok(
         &client
             .rpc(
@@ -2411,9 +2274,6 @@ async fn an_explicit_capability_pin_wins_across_a_listing_gap() {
             )
             .await,
     );
-    // The model drops out of the listing for one refresh and comes back
-    // declaring capabilities the rows never declared while the override was
-    // written.
     *fixture.limited.lock().unwrap() = Limited::Delisted;
     let dropped = client
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
@@ -2455,15 +2315,6 @@ async fn an_explicit_capability_pin_wins_across_a_listing_gap() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The legacy half of the gap chain (#2189): an override written before
-/// capability edits were marked is the same clone with only its limits
-/// marked, and it cannot be told from a normalized one by the marks alone.
-/// When the row disappears before any post-upgrade write can rebase the
-/// clone, the dropping write must still record what the clone pinned against
-/// the last row it saw, so the returning refresh applies only those pins:
-/// a capability the pre-upgrade user genuinely edited still wins after the
-/// gap, and one the clone merely captured follows the returning row instead
-/// of freezing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pre_upgrade_clone_applies_only_its_pins_across_a_listing_gap() {
     let (server, fixture, home) = override_fixture().await;
@@ -2472,8 +2323,6 @@ async fn a_pre_upgrade_clone_applies_only_its_pins_across_a_listing_gap() {
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
         .await;
     assert_ok(&created);
-    // The pre-upgrade user edits the limits and pins reasoning off; the edit
-    // path of that era wrote the same clone but marked only the limits.
     assert_ok(
         &client
             .rpc(
@@ -2485,9 +2334,6 @@ async fn a_pre_upgrade_clone_applies_only_its_pins_across_a_listing_gap() {
             )
             .await,
     );
-    // Rewriting the stored override without the capability marks and without
-    // the normalization record reproduces what the pre-#2189 edit path wrote,
-    // so an upgrade reads exactly this shape.
     let mut record = stored(&home);
     let override_entry = &mut record["modelConfigOverrides"][0];
     let marks = &mut override_entry["metadata"]["capabilityOverrideFields"];
@@ -2507,9 +2353,6 @@ async fn a_pre_upgrade_clone_applies_only_its_pins_across_a_listing_gap() {
         entry.remove("normalizedOverride");
     }
     rewrite_stored(&home, &record);
-    // The model disappears before any refresh can rebase the legacy clone
-    // against a row it is listed in, and comes back declaring capabilities
-    // the rows never declared while the clone was taken.
     *fixture.limited.lock().unwrap() = Limited::Delisted;
     let dropped = client
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
@@ -2556,11 +2399,6 @@ async fn a_pre_upgrade_clone_applies_only_its_pins_across_a_listing_gap() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A regression for the legacy clone the first edit carries across the
-/// upgrade (#2189): an account-model edit on a record whose stored override
-/// predates capability marks must fasten the pins the clone holds before the
-/// edit declares the override normalized, or the pin the pre-upgrade user
-/// wrote is lost inside that same edit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_legacy_clone_keeps_its_unmarked_pins_through_the_first_edit() {
     let (server, _fixture, home) = override_fixture().await;
@@ -2569,8 +2407,6 @@ async fn a_legacy_clone_keeps_its_unmarked_pins_through_the_first_edit() {
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
         .await;
     assert_ok(&created);
-    // The pre-upgrade user pins reasoning off; the edit path of that era
-    // wrote the same clone without the capability marks.
     assert_ok(
         &client
             .rpc(
@@ -2581,9 +2417,6 @@ async fn a_legacy_clone_keeps_its_unmarked_pins_through_the_first_edit() {
             )
             .await,
     );
-    // Rewriting the stored override without the capability marks and without
-    // the normalization record reproduces exactly the shape an upgrade
-    // reads.
     let mut record = stored(&home);
     let override_entry = &mut record["modelConfigOverrides"][0];
     let marks = &mut override_entry["metadata"]["capabilityOverrideFields"];
@@ -2603,10 +2436,6 @@ async fn a_legacy_clone_keeps_its_unmarked_pins_through_the_first_edit() {
         entry.remove("normalizedOverride");
     }
     rewrite_stored(&home, &record);
-    // The first operation after the upgrade is another edit on the same
-    // model, before any refresh could normalize the legacy clone. The edit
-    // must keep the pin the clone carried rather than dropping it inside the
-    // write that declares the override normalized.
     let edited = client
         .rpc(
             "provider.models.edit",
@@ -2627,8 +2456,6 @@ async fn a_legacy_clone_keeps_its_unmarked_pins_through_the_first_edit() {
         json!(100000),
         "the edit itself lands beside the pin"
     );
-    // The stored override the edit wrote pins every difference it carries
-    // and records the pin set as complete.
     let record = stored(&home);
     let override_entry = &record["modelConfigOverrides"][0];
     assert_eq!(
@@ -2653,5 +2480,288 @@ async fn a_legacy_clone_keeps_its_unmarked_pins_through_the_first_edit() {
     );
     assert_ok(&client.rpc("daemon.shutdown", json!({})).await);
     server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delayed_provider_overview_does_not_block_cold_session_open() {
+    struct DelayedStatusProvider {
+        inner: Provider,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl ManagedProvider for DelayedStatusProvider {
+        fn providers(&self) -> Vec<ProviderDescriptor> {
+            self.inner.providers()
+        }
+        fn status(&self, provider: &str) -> ManagedFuture<AccountSnapshot> {
+            let inner = self.inner.status(provider);
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                inner.await
+            })
+        }
+        fn subscribe_account(&self) -> watch::Receiver<Option<bool>> {
+            self.inner.subscribe_account()
+        }
+        fn recover(&self, provider: &str) -> ManagedFuture<AccountSnapshot> {
+            self.inner.recover(provider)
+        }
+        fn begin_browser(&self, request: BrowserLoginBegin) -> ManagedFuture<BrowserLogin> {
+            self.inner.begin_browser(request)
+        }
+        fn complete_browser(
+            &self,
+            request: ManagedBrowserLoginComplete,
+        ) -> ManagedFuture<AccountSnapshot> {
+            self.inner.complete_browser(request)
+        }
+        fn begin_device(&self, request: LoginBegin) -> ManagedFuture<DeviceLogin> {
+            self.inner.begin_device(request)
+        }
+        fn attempt_status(
+            &self,
+            attempt: &ManagedLoginAttempt,
+        ) -> Result<LoginState, ManagedError> {
+            self.inner.attempt_status(attempt)
+        }
+        fn cancel_attempt(&self, attempt: ManagedLoginAttempt) -> ManagedFuture<()> {
+            self.inner.cancel_attempt(attempt)
+        }
+        fn logout(&self, provider: &str) -> ManagedFuture<AccountSnapshot> {
+            self.inner.logout(provider)
+        }
+        fn usage(&self, provider: &str) -> ManagedFuture<Usage> {
+            self.inner.usage(provider)
+        }
+        fn referral(&self, provider: &str) -> ManagedFuture<Referral> {
+            self.inner.referral(provider)
+        }
+        fn reset_batches(&self, provider: &str) -> ManagedFuture<ResetBatches> {
+            self.inner.reset_batches(provider)
+        }
+        fn apply_reset(&self, request: ApplyReset) -> ManagedFuture<ResetApplied> {
+            self.inner.apply_reset(request)
+        }
+        fn web_search(
+            &self,
+            request: WebSearchRequest,
+            cancel: CancellationToken,
+        ) -> ManagedFuture<WebSearchResponse> {
+            self.inner.web_search(request, cancel)
+        }
+        fn catalog(
+            &self,
+            provider: &str,
+            cancel: CancellationToken,
+        ) -> ManagedFuture<ManagedCatalog> {
+            self.inner.catalog(provider, cancel)
+        }
+        fn credential(&self, provider: &str, model: &str) -> ManagedFuture<CredentialLease> {
+            self.inner.credential(provider, model)
+        }
+        fn recover_rejected(&self, lease: &CredentialLease) -> ManagedFuture<CredentialLease> {
+            self.inner.recover_rejected(lease)
+        }
+        fn finish_rejected(&self, lease: &CredentialLease) -> ManagedFuture<()> {
+            self.inner.finish_rejected(lease)
+        }
+        fn quiesce(&self) -> BoxFuture<'static, ()> {
+            self.inner.quiesce()
+        }
+    }
+    struct DelayedFixturePlugin {
+        fixture: Arc<Fixture>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl Plugin for DelayedFixturePlugin {
+        type Deps = ();
+        fn name(&self) -> &str {
+            "ManagedFixture"
+        }
+        async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
+            ctx.provide_as::<dyn ManagedProvider>(Arc::new(DelayedStatusProvider {
+                inner: Provider(self.fixture.clone()),
+                entered: self.entered.clone(),
+                release: self.release.clone(),
+            }))?;
+            Ok(())
+        }
+    }
+
+    let (server, fixture, home) = override_fixture().await;
+    let mut seed_client = Client::new_version(&server, false, 4).await;
+    assert_ok(
+        &seed_client
+            .rpc("provider.refresh", json!({"providerId": "managed-fixture"}))
+            .await,
+    );
+    let created = seed_client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home,
+                "model": {"provider": "managed-fixture", "modelId": "fixture-model"}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &seed_client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "text": "hello cold open",
+                    "mode": "queue"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &seed_client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": session_id, "branchId": "main"}),
+            )
+            .await,
+    );
+    assert_ok(&seed_client.rpc("daemon.shutdown", json!({})).await);
+    drop(seed_client);
+    server.join().await.unwrap();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered_plugin = entered.clone();
+    let release_plugin = release.clone();
+    let delayed_fixture = fixture.clone();
+    let restarted = launch(
+        Arc::new(MockTools),
+        ServerConfig {
+            product_home: Some(home.clone()),
+            target_home: Some(home.join("rust")),
+            managed_provider: Some(ManagedProviderRow(Arc::new(move |builtins, _| {
+                let fixture = delayed_fixture.clone();
+                let entered = entered_plugin.clone();
+                let release = release_plugin.clone();
+                builtins
+                    .builtins
+                    .register::<Value, _, _>("ManagedFixture", move |_| {
+                        Ok(DelayedFixturePlugin {
+                            fixture: fixture.clone(),
+                            entered: entered.clone(),
+                            release: release.clone(),
+                        })
+                    });
+                "ManagedFixture".to_owned()
+            }))),
+            session_defaults: dim_agent_runtime::SessionConfig {
+                tools: Some(["read"].map(String::from).to_vec()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let mut overview_client = Client::new_version(&restarted, false, 4).await;
+    let overview_task = tokio::spawn(async move {
+        let reply = overview_client
+            .rpc("provider.management.list", json!({"limit": 128}))
+            .await;
+        (overview_client, reply)
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("delayed provider overview entered status wait");
+
+    let mut open_client = Client::new_version(&restarted, false, 4).await;
+    let attach = tokio::time::timeout(
+        Duration::from_secs(5),
+        open_client.rpc(
+            "session.attach",
+            json!({"sessionId": session_id, "display": true}),
+        ),
+    )
+    .await
+    .expect("cold session.attach must not wait behind a delayed provider overview");
+    assert_ok(&attach);
+    let branch_id = attach["result"]["defaultBranch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let through = attach["result"]["defaultBranch"]["sequence"]
+        .as_u64()
+        .unwrap();
+    let (branches, history, keys, methods) = tokio::time::timeout(Duration::from_secs(5), async {
+        let branches = open_client
+            .rpc("session.branches", json!({"sessionId": session_id}))
+            .await;
+        let history = open_client
+            .rpc(
+                "session.history.display",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": branch_id,
+                    "through": through,
+                    "latestTurn": true
+                }),
+            )
+            .await;
+        let keys = open_client
+            .rpc(
+                "session.keys",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": branch_id,
+                    "through": through
+                }),
+            )
+            .await;
+        let methods = open_client
+            .rpc("session.methods", json!({"sessionId": session_id}))
+            .await;
+        (branches, history, keys, methods)
+    })
+    .await
+    .expect("cold session open follow-up reads must not wait behind a delayed provider overview");
+    assert_ok(&branches);
+    assert_ok(&history);
+    assert!(
+        !history["result"]["items"].as_array().unwrap().is_empty(),
+        "cold session open loads persisted turn display items: {history}"
+    );
+    assert_ok(&keys);
+    assert_ok(&methods);
+    assert!(
+        !overview_task.is_finished(),
+        "cold session open must settle before the delayed provider overview finishes"
+    );
+
+    release.notify_waiters();
+    let (mut overview_client, overview_reply) =
+        tokio::time::timeout(Duration::from_secs(5), overview_task)
+            .await
+            .expect("released overview completes")
+            .unwrap();
+    assert_ok(&overview_reply);
+    assert!(
+        overview_reply["result"]["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|provider| provider["providerId"] == "managed-fixture"),
+        "released overview includes managed-fixture: {overview_reply}"
+    );
+    assert_ok(&overview_client.rpc("daemon.shutdown", json!({})).await);
+    drop(open_client);
+    drop(overview_client);
+    restarted.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }

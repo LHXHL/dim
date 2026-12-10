@@ -1,29 +1,3 @@
-//! The run's progress as the terminal draws it: OSC 9;4, the progress
-//! sequence of ConEmu and Windows Terminal, which Ghostty, iTerm2 and WezTerm
-//! draw too (in the tab or title bar; Windows also on the taskbar button).
-//!
-//! The bar is a second view of the program status (`ui::status`), for the
-//! terminals that draw a bar but keep no record: indeterminate while a run
-//! works, paused while it waits on a permission or a question, none
-//! otherwise. A bar says a run is under way or held up, which a finished or
-//! failed run is not, so `done` and `error` remove it as `idle` does; the
-//! result stays in the status record and the transcript.
-//!
-//! OSC 9;4 shares its number with iTerm2's notification, and a terminal that
-//! knows only the notification shows every update as one (iTerm2 before
-//! 3.6.6). The bar is therefore drawn only where it is known to work. Not
-//! inside tmux, GNU screen or herdr: tmux and screen keep the sequence, the
-//! outer terminal's variables leak into the pane, and passed through, the
-//! outer terminal would show one bar for all panes and keep a killed pane's.
-//! A terminal that answered the startup probe's program status query keeps
-//! the record (`ui::status`) and draws its own bar from it, so none is drawn
-//! there either. `DIM_TERMINAL_PROGRESS=off` turns the bar off and `on` draws
-//! it anywhere; `DIM_TERMINAL_STATUS` is about the status record only.
-//!
-//! Ghostty drops a bar that is not repeated within about 15 seconds, so a
-//! bar that shows is drawn again every second. Once one is drawn, handing
-//! the terminal back removes it (`terminal::modes::Mode::Progress`).
-
 use std::time::{Duration, Instant};
 
 use crate::ui::notify::Terminal;
@@ -31,19 +5,11 @@ use crate::ui::status::Status;
 use crate::ui::terminal::modes::Mode;
 use crate::ui::theme::detect::Env;
 
-/// The environment switch: `off` draws no bar, `on` draws it in any terminal.
 const ENV_KEY: &str = "DIM_TERMINAL_PROGRESS";
-/// How often a bar that shows is drawn again; Ghostty asks for at least once
-/// a second.
 const KEEPALIVE: Duration = Duration::from_secs(1);
-/// Indeterminate: the terminal animates its own bar.
 const BUSY: &[u8] = b"\x1b]9;4;3\x07";
-/// Paused, in the terminal's warning colour. The value is sent because an
-/// omitted one keeps whatever width the bar had, and an empty paused bar
-/// cannot be told from no bar.
 const PAUSED: &[u8] = b"\x1b]9;4;4;100\x07";
 
-/// The bar for `status`; `None` for no bar.
 fn bar(status: &Status) -> Option<&'static [u8]> {
     match status {
         Status::Working => Some(BUSY),
@@ -52,10 +18,6 @@ fn bar(status: &Status) -> Option<&'static [u8]> {
     }
 }
 
-/// Whether the terminal `env` describes draws the bar, `program_status` being
-/// whether it keeps the record of the run. A multiplexer or herdr between the
-/// pane and the user hides the bar, which is why `notify::Terminal` decides
-/// that part here too.
 fn draws(env: &Env, program_status: bool) -> bool {
     let var = |key: &str| env.get(key).map_or("", String::as_str);
     match var(ENV_KEY).trim().to_ascii_lowercase().as_str() {
@@ -75,8 +37,6 @@ fn draws(env: &Env, program_status: bool) -> bool {
         || (program == "iTerm.app" && release(var("TERM_PROGRAM_VERSION")) >= [3, 6, 6])
 }
 
-/// Major, minor and patch of a dotted version, by the leading number of
-/// each part: `3.7.0beta6` is `[3, 7, 0]`, and `3.6` is `[3, 6, 0]`.
 fn release(version: &str) -> [u32; 3] {
     let mut parts = version.split('.').map(|part| {
         let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
@@ -85,18 +45,13 @@ fn release(version: &str) -> [u32; 3] {
     std::array::from_fn(|_| parts.next().unwrap_or(0))
 }
 
-/// Draws the bar for each status, and again every second while one shows.
 #[derive(Debug)]
 pub struct ProgressBar {
     enabled: bool,
-    /// The bar the terminal was last given, and when; `None` while it shows
-    /// none.
     shown: Option<(&'static [u8], Instant)>,
 }
 
 impl ProgressBar {
-    /// Draws where the terminal is known to and keeps no record of the run
-    /// itself, or as `DIM_TERMINAL_PROGRESS` says.
     pub fn from_env(env: &Env, program_status: bool) -> Self {
         Self::new(draws(env, program_status))
     }
@@ -108,8 +63,6 @@ impl ProgressBar {
         }
     }
 
-    /// What brings the terminal's bar to `status` at `now`: a new bar, the
-    /// one that shows once a second has passed, or the removal of the last.
     pub fn report(&mut self, status: &Status, now: Instant) -> Option<&'static [u8]> {
         if !self.enabled {
             return None;
@@ -128,8 +81,6 @@ impl ProgressBar {
         }
     }
 
-    /// The terminal was handed back, which removed the bar: the next status
-    /// draws it again.
     pub fn forget(&mut self) {
         self.shown = None;
     }

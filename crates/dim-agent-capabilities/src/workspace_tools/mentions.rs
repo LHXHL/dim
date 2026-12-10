@@ -1,25 +1,19 @@
-//! The files an `@` mention offers in a Session's workspace, for the
-//! `session.files.search` method: the index and ranking of the TUI's mention
-//! picker (`crates/dim-cli/src/ui/composer/mentions.rs`), so both clients offer
-//! the same files in the same order. Only paths under the workspace root are
-//! offered; a query that names a path outside it finds nothing.
-
+use crate::file_storage::{EntryKind, FileError, FileStorage, list_root_relative};
 use ignore::WalkBuilder;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_LIMIT: usize = 20;
 pub const MAX_LIMIT: usize = 50;
 const MAX_DEPTH: usize = 8;
 const MAX_ENTRIES: usize = 50_000;
 const WALK_BUDGET: Duration = Duration::from_secs(2);
-/// A walked index is reused this long before the workspace is walked again.
 const INDEX_TTL: Duration = Duration::from_secs(10);
 
-/// Directories never walked, wherever they are.
 const SKIPPED: &[&str] = &[
     ".git",
     ".hg",
@@ -45,18 +39,15 @@ const SKIPPED: &[&str] = &[
 
 #[derive(Debug)]
 struct Entry {
-    /// Relative to the root, `/`-separated.
     rel: String,
-    /// `rel` lowercased once, as every query compares it.
     lower: String,
     dir: bool,
     depth: usize,
 }
 
-/// One file or directory the query finds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Candidate {
-    /// Relative to the workspace root, `/`-separated, with no trailing `/` on a directory.
     pub relative_path: String,
     pub absolute_path: PathBuf,
     pub dir: bool,
@@ -64,10 +55,6 @@ pub struct Candidate {
 
 type Walked = HashMap<PathBuf, (Instant, Arc<Vec<Entry>>)>;
 
-/// The walked indexes of the workspace roots, each reused for [`INDEX_TTL`].
-/// The WorkspaceTools owner provides one instance at process scope, injected
-/// by every Session part and by `workspace.files.search`, so both entry
-/// points share one walk (WorkspaceTools §1).
 pub struct MentionIndex {
     walked: Mutex<Walked>,
     ttl: Duration,
@@ -83,9 +70,6 @@ impl Default for MentionIndex {
 }
 
 impl MentionIndex {
-    /// The index with `ttl` in place of the product's ten seconds, for tests
-    /// that must observe a rewalk without waiting that long. No product path
-    /// sets it.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
@@ -94,8 +78,6 @@ impl MentionIndex {
         }
     }
 
-    /// The roots the index holds: what the eviction every search performs
-    /// left. Test-only; the product reads no count.
     #[cfg(any(test, feature = "testing"))]
     pub fn walked_roots(&self) -> usize {
         self.walked
@@ -104,10 +86,6 @@ impl MentionIndex {
             .unwrap_or_default()
     }
 
-    /// `root`'s entries, reused while the walk is younger than the TTL. Every
-    /// call first drops the roots whose walk is past it, so an index that
-    /// lives as long as the process keeps only the roots still being
-    /// searched.
     fn entries(&self, root: &Path) -> Arc<Vec<Entry>> {
         if let Ok(mut walked) = self.walked.lock() {
             walked.retain(|_, (at, _)| at.elapsed() < self.ttl);
@@ -122,65 +100,115 @@ impl MentionIndex {
         entries
     }
 
-    /// The best `limit` matches of `query` under `root`, best first.
     pub fn search(&self, root: &Path, query: &str, limit: usize) -> Vec<Candidate> {
-        if query.starts_with('~')
-            || query.starts_with('/')
-            || query.split('/').any(|part| part == "..")
-        {
+        if invalid_query(query) {
             return Vec::new();
         }
-        let (prefix, name) = match query.rfind('/') {
-            Some(at) => query.split_at(at + 1),
-            None => ("", query),
-        };
-        let (prefix, name) = (prefix.to_lowercase(), name.to_lowercase());
-        let hidden = name.starts_with('.');
-        let entries = self.entries(root);
-        let mut ranked: Vec<(i64, &Entry)> = Vec::new();
-        for entry in entries.iter() {
-            let Some(rest) = entry.lower.strip_prefix(prefix.as_str()) else {
-                continue;
-            };
-            if rest.is_empty() || (!hidden && (rest.starts_with('.') || rest.contains("/."))) {
-                continue;
-            }
-            let base = rest.rsplit('/').next().unwrap_or(rest);
-            let score = match (score(&name, base), score(&name, rest)) {
-                (Some(base), Some(path)) => (base + 50).max(path),
-                (Some(base), None) => base + 50,
-                (None, Some(path)) => path,
-                (None, None) => continue,
-            };
-            ranked.push((score, entry));
-        }
-        ranked.sort_by(|(a, x), (b, y)| {
-            b.cmp(a)
-                .then_with(|| x.depth.cmp(&y.depth))
-                .then_with(|| y.dir.cmp(&x.dir))
-                .then_with(|| x.rel.cmp(&y.rel))
-        });
-        ranked
-            .into_iter()
-            .take(limit)
-            .map(|(_, entry)| Candidate {
-                relative_path: entry.rel.clone(),
-                absolute_path: root.join(&entry.rel),
-                dir: entry.dir,
-            })
-            .collect()
+        rank(root, &self.entries(root), query, limit)
     }
 }
 
-/// The `limit` rule both file-search entry points share: `session.files.search`'s
-/// existing one. Absent is [`DEFAULT_LIMIT`], and any given value clamps to
-/// `1..=MAX_LIMIT`, so `0` answers one candidate. A negative value never
-/// reaches here: it fails the parameter's deserialization.
+pub async fn search_project(
+    files: &FileStorage,
+    root: usize,
+    cwd: &Path,
+    query: &str,
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<Vec<Candidate>, FileError> {
+    if invalid_query(query) || query.contains('\\') {
+        return Ok(Vec::new());
+    }
+    let started = Instant::now();
+    let mut entries = Vec::new();
+    let mut directories = std::collections::VecDeque::from([(PathBuf::new(), 0)]);
+    'walk: while let Some((directory, depth)) = directories.pop_front() {
+        if started.elapsed() >= WALK_BUDGET || cancel.is_cancelled() {
+            break;
+        }
+        let children = match list_root_relative(files, root, &directory, cancel).await {
+            Ok(children) => children,
+            Err(error) if depth == 0 => return Err(error.into()),
+            Err(_) => continue,
+        };
+        for child in children {
+            let Some(name) = child.name.to_str() else {
+                continue;
+            };
+            if child.kind == EntryKind::Other || name.starts_with('.') || SKIPPED.contains(&name) {
+                continue;
+            }
+            let path = directory.join(name);
+            let rel = path
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            let dir = child.kind == EntryKind::Directory;
+            if dir && depth + 1 < MAX_DEPTH {
+                directories.push_back((path, depth + 1));
+            }
+            entries.push(Entry {
+                lower: rel.to_lowercase(),
+                rel,
+                dir,
+                depth: depth + 1,
+            });
+            if entries.len() == MAX_ENTRIES {
+                break 'walk;
+            }
+        }
+    }
+    Ok(rank(cwd, &entries, query, limit))
+}
+
+fn invalid_query(query: &str) -> bool {
+    query.starts_with('~') || query.starts_with('/') || query.split('/').any(|part| part == "..")
+}
+
+fn rank(root: &Path, entries: &[Entry], query: &str, limit: usize) -> Vec<Candidate> {
+    let (prefix, name) = match query.rfind('/') {
+        Some(at) => query.split_at(at + 1),
+        None => ("", query),
+    };
+    let (prefix, name) = (prefix.to_lowercase(), name.to_lowercase());
+    let hidden = name.starts_with('.');
+    let mut ranked: Vec<(i64, &Entry)> = Vec::new();
+    for entry in entries.iter() {
+        let Some(rest) = entry.lower.strip_prefix(prefix.as_str()) else {
+            continue;
+        };
+        if rest.is_empty() || (!hidden && (rest.starts_with('.') || rest.contains("/."))) {
+            continue;
+        }
+        let base = rest.rsplit('/').next().unwrap_or(rest);
+        let score = match (score(&name, base), score(&name, rest)) {
+            (Some(base), Some(path)) => (base + 50).max(path),
+            (Some(base), None) => base + 50,
+            (None, Some(path)) => path,
+            (None, None) => continue,
+        };
+        ranked.push((score, entry));
+    }
+    ranked.sort_by(|(a, x), (b, y)| {
+        b.cmp(a)
+            .then_with(|| x.depth.cmp(&y.depth))
+            .then_with(|| y.dir.cmp(&x.dir))
+            .then_with(|| x.rel.cmp(&y.rel))
+    });
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, entry)| Candidate {
+            relative_path: entry.rel.clone(),
+            absolute_path: root.join(&entry.rel),
+            dir: entry.dir,
+        })
+        .collect()
+}
+
 pub fn parse_limit(limit: Option<usize>) -> usize {
     limit.map_or(DEFAULT_LIMIT, |limit| limit.clamp(1, MAX_LIMIT))
 }
 
-/// The reply's `candidates` array, the one shape both entry points return.
 pub fn candidates(found: &[Candidate]) -> Vec<Value> {
     found
         .iter()
@@ -194,8 +222,6 @@ pub fn candidates(found: &[Candidate]) -> Vec<Value> {
         .collect()
 }
 
-/// Walks `root` breadth first, honouring ignore files, within the depth,
-/// entry and time budget.
 fn walk(root: &Path) -> Vec<Entry> {
     let started = Instant::now();
     let walker = WalkBuilder::new(root)
@@ -239,9 +265,6 @@ fn walk(root: &Path) -> Vec<Entry> {
     entries
 }
 
-/// How well `query` matches `candidate`, both lowercased: an exact match, a
-/// prefix, a substring, then the letters in order with few gaps. `None` for
-/// no match; an empty query matches everything equally.
 pub fn score(query: &str, candidate: &str) -> Option<i64> {
     if query.is_empty() {
         return Some(0);

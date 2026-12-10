@@ -1,5 +1,3 @@
-//! PostgreSQL Session storage. Each checkout owns one connection for the lifetime
-//! of its transaction. Connection errors never include connection parameters.
 use deadpool_postgres::{Manager, Pool};
 use dim_agent_runtime::{AgentError, Result};
 use dim_agent_types::EventKind;
@@ -24,16 +22,8 @@ mod writer;
 pub use timeline::PostgresTimelineStore;
 pub(crate) use timeline::{append_batch, fork_timeline, insert_root, save_snapshot};
 
-/// The PostgreSQL Session store format this daemon creates and opens. Opening
-/// a format 1 or 2 store first runs the request-content migration that writes
-/// format 3; then any store below format 4 adds the branch title column and
-/// fills it from the stored creations. Both steps run in the opening
-/// transaction, before the marker moves to this format.
 const FORMAT: i32 = 4;
 
-/// Adds the branch title column and its root-only constraint. A new store and
-/// every store below format 4 run this same step, so a fresh and an upgraded
-/// store have the same column order.
 const ADD_BRANCH_TITLE: &str = "ALTER TABLE timeline_branches ADD COLUMN title BYTEA;
      ALTER TABLE timeline_branches ADD CONSTRAINT timeline_branches_title
          CHECK (branch_id <> 'main' OR title IS NULL)";
@@ -42,7 +32,6 @@ pub struct PostgresStorage {
     pool: Pool,
     tls: MakeRustlsConnect,
     store_id: String,
-    /// Set once this identity has been observed or committed on the target.
     initialized: OnceLock<()>,
     round_trip: Duration,
     pub(in crate::storage) output_root: OnceLock<PathBuf>,
@@ -50,15 +39,12 @@ pub struct PostgresStorage {
 }
 
 pub(crate) fn db_error(error: tokio_postgres::Error) -> AgentError {
-    // Database details may contain the complete input row (including user or
-    // provider content). Only SQLSTATE and the driver's operation are public.
     AgentError::Storage(match error.code() {
         Some(code) => format!("PostgreSQL operation failed (SQLSTATE {})", code.code()),
         None => format!("PostgreSQL {error}"),
     })
 }
 
-/// Read the target identity under the same lock used to create and upgrade it.
 async fn target_format(tx: &Transaction<'_>) -> Result<Option<(i32, String)>> {
     tx.batch_execute("SELECT pg_advisory_xact_lock(42002415)")
         .await
@@ -93,10 +79,6 @@ async fn target_format(tx: &Transaction<'_>) -> Result<Option<(i32, String)>> {
     Ok(None)
 }
 
-/// Fills every child's directory title from its stored `branch/create` while a
-/// format 3 store opens, inside the caller's startup transaction. Bodies are
-/// read a page at a time and written back as arrays, so the upgrade spends
-/// bounded memory and one round trip per page instead of one per child.
 async fn backfill_branch_titles(tx: &tokio_postgres::Transaction<'_>) -> Result<u64> {
     const PAGE: usize = 64;
     const FIRST_PAGE: &str = "SELECT b.session_id,b.branch_id,p.body FROM timeline_branches b
@@ -248,8 +230,6 @@ impl PostgresStorage {
         Ok(store)
     }
 
-    /// A prepared handle names one target. Recheck its identity under the lock
-    /// when the local binding and the operation have admitted a write.
     async fn checked_format(&self, tx: &Transaction<'_>) -> Result<Option<i32>> {
         match target_format(tx).await? {
             Some((version, id)) if id == self.store_id => Ok(Some(version)),

@@ -1,18 +1,7 @@
-//! How much of a streaming Markdown buffer is closed.
-//!
-//! A block's rendering depends on all of it (a table's column widths, a list's
-//! numbering, a fence's highlighting), so only text before the start of the
-//! last block can be committed. This is the contract of the current
-//! `splitStreamingMarkdown`, byte offsets instead of UTF-16 units.
-
-/// Result of [`split_streaming_markdown`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct StreamingSplit {
-    /// Byte length of the prefix made of closed blocks.
     pub settled_len: usize,
-    /// Info string of a fence that is still open at the end of the buffer.
     pub open_fence_info: Option<String>,
-    /// That fence's marker run (```` ``` ````, `~~~~`): it closes the fence.
     pub open_fence: Option<String>,
 }
 
@@ -45,7 +34,6 @@ fn is_list_item(line: &str) -> bool {
     }
 }
 
-/// Two or more leading whitespace characters followed by non-whitespace.
 fn is_indented(line: &str) -> bool {
     let lead = line.chars().take_while(|c| c.is_whitespace()).count();
     lead >= 2 && line.chars().nth(lead).is_some_and(|c| !c.is_whitespace())
@@ -77,10 +65,6 @@ fn block_context(line: &str, current: Context) -> Context {
     }
 }
 
-/// An opening fence: up to three spaces, then three or more backticks or
-/// tildes; returns (fence run, info string). A backtick fence's info string
-/// carries no backtick, the same rule `FenceOpen::parse` applies before
-/// pulldown-cmark accepts the opener.
 fn opening_fence(line: &str) -> Option<(&str, &str)> {
     let body = line.trim_start_matches(' ');
     if line.len() - body.len() > 3 {
@@ -107,8 +91,6 @@ pub(crate) fn closes_fence(line: &str, fence: &str) -> bool {
     body.len() >= fence.len() && body.chars().all(|c| c == marker)
 }
 
-/// A fence the renderer draws from its whole source (a mermaid diagram)
-/// rather than line by line.
 pub(crate) fn is_diagram(info: Option<&str>) -> bool {
     info.and_then(|info| info.split_whitespace().next())
         .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
@@ -134,8 +116,6 @@ impl ScanState {
         }
     }
 
-    /// The one-line transition of [`split_streaming_markdown`], over a line
-    /// without its newline, starting at `line_start`.
     fn line(&mut self, line: &str, line_start: usize) {
         if let Some(open) = &self.fence {
             if closes_fence(line, open) {
@@ -185,25 +165,14 @@ pub fn split_streaming_markdown(text: &str) -> StreamingSplit {
     state.split(text.len())
 }
 
-/// The open fence both texts still sit inside across the shared prefix: the
-/// restart may resume at the end of the last finished body line they share.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OpenFenceResume {
-    /// Start of the fence's opener line: also the last closed block boundary.
     pub window_start: usize,
-    /// End of the last body line finished within the shared prefix.
     pub body_end: usize,
-    /// End of the opener line without its newline: the factory's input slice.
     pub opener_end: usize,
-    /// The fence's marker run, for the scanner rewound into the fence.
     pub marker: String,
 }
 
-/// Where a rewrite may resume layout: `resume_at` is the furthest offset the
-/// rows already written stand for in both texts — the last block boundary
-/// closed on both sides, or the last shared finished body line of a fence
-/// still open in both. `block_end` is that boundary itself, for callers the
-/// fence resume cannot serve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SharedPrefix {
     pub resume_at: usize,
@@ -211,13 +180,7 @@ pub(crate) struct SharedPrefix {
     pub fence: Option<OpenFenceResume>,
 }
 
-/// The last block boundary closed in both `committed` and `revised` inside
-/// their shared prefix. Only a boundary both texts close may cut the rows
-/// already written: a position one side reads as mid-block — a paragraph
-/// folding onto the next line, a loose table or list continuing across blank
-/// lines — would slice new rows out of lines scrollback already printed.
 pub(crate) fn shared_prefix_split(committed: &str, revised: &str) -> SharedPrefix {
-    // The longest common byte prefix, backed off to a UTF-8 boundary.
     let bytes = committed.len().min(revised.len());
     let mut common = 0usize;
     while common < bytes && committed.as_bytes()[common] == revised.as_bytes()[common] {
@@ -235,10 +198,6 @@ pub(crate) fn shared_prefix_split(committed: &str, revised: &str) -> SharedPrefi
         return zero;
     }
 
-    // Lines finished before `common` are byte-identical in both texts, so
-    // one scan over them is both texts' scan: its state and the boundary
-    // history it records are shared. The positions where `last_start` moves
-    // are exactly the starts of blocks everything before them closed.
     let mut shared = ScanState::new();
     let mut boundaries = vec![0usize];
     let mut pos = 0usize;
@@ -258,13 +217,6 @@ pub(crate) fn shared_prefix_split(committed: &str, revised: &str) -> SharedPrefi
         }
     }
 
-    // The first line of either text not finished inside the shared prefix
-    // starts or straddles `common`; whether it opens a new block is that
-    // side's own affair. A side whose text ends exactly at `common` closes
-    // its tail with the stream, and a side diverging in blank lines only
-    // loses nothing to a cut the blanks already closed — both count `common`
-    // as a boundary of their own only when the tail before it is fully
-    // closed: outside a fence, after a blank line, clear of a loose block.
     fn divergent_line_at(text: &str, common: usize) -> Option<(usize, &str)> {
         let mut ls = 0usize;
         for line in text.split('\n') {
@@ -328,10 +280,6 @@ pub(crate) fn shared_prefix_split(committed: &str, revised: &str) -> SharedPrefi
         }
     }
 
-    // Inside a fence both texts still share, finished body lines commit one
-    // at a time: the last finished line they share ends a resumable position
-    // even when no block boundary survives the divergence. Diagrams render
-    // only from their whole source, so they cannot resume line-wise.
     let mut fence = None;
     if block_end < common
         && let Some(marker) = &shared.fence
@@ -369,31 +317,13 @@ pub(crate) fn shared_prefix_split(committed: &str, revised: &str) -> SharedPrefi
     }
 }
 
-/// A streaming Markdown scanner that consumes one buffer line by line as the
-/// lines complete, keeping the fence context and the settlement watermark
-/// across appends.
-///
-/// Scanning a buffer through incremental `advance` calls is byte-for-byte
-/// the scan of the whole buffer: every transition is a pure function of one
-/// line and the state behind it, so folding the lines in pieces is folding
-/// them once. The trailing fragment — what `str::split('\n')` yields last,
-/// including the empty fragment after a trailing newline — is applied to a
-/// shadow of the state each time, exactly as a whole scan applies it without
-/// persisting it. Positions are absolute in the stream's own text, so the
-/// input may be a trimmed suffix of it.
 pub struct Scanner {
     state: ScanState,
-    /// Absolute end of the completed lines already folded into `state`:
-    /// scanning resumes here, never re-reading them.
     position: usize,
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Bytes of complete lines folded into scanner states in the current
-    /// thread: the per-frame work tests count them. The shadow scan of the
-    /// trailing fragment does not count — it is the unfinished line itself,
-    /// never committed text.
     static SCAN_FOLDED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -416,14 +346,6 @@ impl Scanner {
         }
     }
 
-    /// A scanner whose position rewound to `position`: the lines before it
-    /// are folded away as if they were block-final, and scanning resumes
-    /// from there. `fence` is the marker run of the fence the position sits
-    /// inside, if any; without it the caller can only say the point is clear
-    /// of a fence, so the scanner starts the next block at the first
-    /// non-blank line. A position mid-line or inside a fence `fence` does
-    /// not name is an approximation the caller accepts when it rewinds into
-    /// text it cannot re-read.
     pub(crate) fn rewound(position: usize, fence: Option<String>) -> Self {
         Scanner {
             state: ScanState {
@@ -437,16 +359,10 @@ impl Scanner {
         }
     }
 
-    /// Absolute position scanning resumes at: the end of the last complete
-    /// line folded in.
     pub fn position(&self) -> usize {
         self.position
     }
 
-    /// Folds every complete line of `input` (whose first byte sits at
-    /// absolute `base` in the stream's text) not yet scanned, and returns the
-    /// split of the whole text as it stands. `input` must still cover the
-    /// scan position: lines are folded exactly once, in order.
     pub fn advance(&mut self, input: &str, base: usize) -> StreamingSplit {
         let end = base + input.len();
         debug_assert!(
@@ -463,10 +379,6 @@ impl Scanner {
             self.state.line(line, line_start);
             self.position += at + 1;
         }
-        // The fragment after the last newline is a line in `str::split('\n')`
-        // terms — possibly empty — and a whole scan applies it once. It is
-        // applied to a shadow so the next append scans it again as part of
-        // the line it completes.
         let mut shadow = self.state.clone();
         let fragment = &input[self.position - base..];
         shadow.line(fragment, self.position);
@@ -537,9 +449,6 @@ mod tests {
         );
     }
 
-    /// A line pulldown-cmark reads as plain text is no opener here either:
-    /// a backtick fence's info string carries no backtick, and indentation
-    /// is at most three spaces — a tab is four columns.
     #[test]
     fn fence_openers_reject_backtick_info_and_tab_indentation() {
         for text in ["```rust`x\nbody\n", "\t```rust\nbody\n"] {
@@ -563,10 +472,6 @@ mod tests {
         assert_eq!(settled(text), "中文段落。\n\n");
     }
 
-    /// An incrementally scanned buffer splits exactly as the whole scan of
-    /// the same buffer, at every append step, however the input is chunked —
-    /// including a chunk boundary inside a fence, inside the closing marker
-    /// and after a trailing newline.
     #[test]
     fn incremental_scanning_matches_the_whole_scan_at_every_step() {
         let texts = [
@@ -604,9 +509,6 @@ mod tests {
         }
     }
 
-    /// Scanning a trimmed suffix — the input rolling forward as the buffer is
-    /// trimmed behind the scan position — gives the same splits as scanning
-    /// the whole text: positions are absolute and nothing scanned is re-read.
     #[test]
     fn a_trimmed_input_scans_like_the_whole_text() {
         let text = "Intro.\n\n```rust\nfn a() {}\nfn b() {}\nfn c";
@@ -620,8 +522,6 @@ mod tests {
             let split = scanner.advance(&buffer, base);
             let whole = split_streaming_markdown(&text[..end]);
             assert_eq!(split, whole, "at {end}: {split:?} != {whole:?}");
-            // Trim the buffer the way the planner's watermark allows: never
-            // past the scan position.
             let floor = split.settled_len.min(scanner.position());
             if floor > base {
                 buffer.drain(..floor - base);
@@ -630,8 +530,6 @@ mod tests {
         }
     }
 
-    /// The scan position never moves backwards and never re-reads a completed
-    /// line: appending one line to a long scanned prefix folds only that line.
     #[test]
     fn scanning_costs_the_new_lines_only() {
         let mut scanner = Scanner::new();

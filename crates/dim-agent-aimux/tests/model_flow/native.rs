@@ -234,9 +234,6 @@ async fn bedrock_native_auth_stream_and_continuation_are_first_party() {
             BedrockAuth::SigV4 { .. } => {
                 let authorization = sent[1].headers["authorization"].to_str().unwrap();
                 assert!(authorization.contains("Credential=access-asymmetric/"));
-                // aws4fetch 1.0.20, the signer of the AI SDK's AWS providers,
-                // sends `content-type` but leaves it out of `SignedHeaders`;
-                // the tag's signer carries that list, not a patch.
                 let signed_headers = authorization
                     .split_once("SignedHeaders=")
                     .and_then(|(_, rest)| rest.split(',').next())
@@ -262,15 +259,12 @@ async fn bedrock_native_auth_stream_and_continuation_are_first_party() {
             api_key: None,
             preset: None,
         });
-        // Stored Bedrock continuation data never reaches another protocol:
-        // the request is built without it instead of failing.
         let mut foreign = host
             .0
             .invoke(Arc::new(request), cross, CancellationToken::new())
             .await
             .expect("another protocol's metadata must not fail the request");
         while let Some(chunk) = foreign.next().await {
-            // The mock answers in Bedrock's framing; only the request matters.
             let _ = chunk;
         }
         let sent = server.received_requests().await.unwrap();
@@ -518,8 +512,6 @@ async fn bedrock_finishes_at_metadata_while_the_body_stays_open() {
                 ),
             ]
             .concat();
-            // A chunk ending exactly at a frame prelude exercises internal
-            // decoder state.
             for bytes in [&first[..12], &first[12..]] {
                 socket
                     .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
@@ -757,8 +749,6 @@ async fn xai_native_continuation_roundtrips_and_owner_releases_streams() {
     );
     assert_eq!(body["store"], false);
     assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
-    // xAI continuation data does not reach the OpenAI Responses protocol: the
-    // request is built without the reasoning item instead of failing.
     let mut foreign = host
         .0
         .invoke(
@@ -769,7 +759,6 @@ async fn xai_native_continuation_roundtrips_and_owner_releases_streams() {
         .await
         .expect("another protocol's metadata must not fail the request");
     while let Some(chunk) = foreign.next().await {
-        // The mock answers in xAI's framing; only the request matters.
         let _ = chunk;
     }
     let sent = server.received_requests().await.unwrap();
@@ -983,8 +972,6 @@ async fn xai_responses_content_parts_keep_their_blocks() {
         .collect();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0]["id"], "msg_1");
-    // xAI replays one message item's adjacent text parts as one item with
-    // their joined text; the stream above still yields separate blocks.
     assert_eq!(messages[0]["content"], json!("beforeafter"));
     root.shutdown().await.unwrap();
 }
@@ -1233,8 +1220,6 @@ async fn openai_chat_protocols_send_reasoning_models_the_rules_they_accept() {
             }
         }
     }
-    // Two turns on gpt-5 over openai-chat: the second request replays the
-    // assistant's reasoning text with its tool call.
     let mut first = ModelRequest::new("local", "gpt-5", vec![Message::text(Role::User, "hi")]);
     first.system = Some(Arc::new(SystemPrompt::Text("system instructions".into())));
     first.config = Some(ModelConfig {
@@ -1262,7 +1247,6 @@ async fn openai_chat_protocols_send_reasoning_models_the_rules_they_accept() {
     while let Some(chunk) = stream.next().await {
         chunk.unwrap();
     }
-    // The second request carries the history from the first.
     let history: ModelRequest = serde_json::from_value(json!({
         "providerId": "local",
         "modelId": "gpt-5",
@@ -1309,9 +1293,6 @@ async fn openai_chat_protocols_send_reasoning_models_the_rules_they_accept() {
         })
         .collect();
     assert_eq!(bodies.len(), 8);
-    // A reasoning model takes the token key, the system role and the sampling
-    // parameters the OpenAI API accepts; every other model keeps `max_tokens`,
-    // `system` and the sampling values.
     for (index, body) in bodies[..6].iter().enumerate() {
         let model_id = ["gpt-4o", "gpt-5", "o3"][index % 3];
         let protocol = if index < 3 {
@@ -1347,15 +1328,12 @@ async fn openai_chat_protocols_send_reasoning_models_the_rules_they_accept() {
         };
         assert_eq!(body, &expected, "{protocol} body {index}");
     }
-    // The first turn of the pair sends the reasoning-model rules.
     assert_eq!(bodies[6]["model"], "gpt-5");
     assert_eq!(bodies[6]["max_completion_tokens"], 4096);
     assert_eq!(
         bodies[6]["messages"][0],
         json!({"role": "developer", "content": "system instructions"})
     );
-    // The second turn keeps the reasoning-model rules and replays the
-    // assistant's reasoning text with its tool call.
     let body = &bodies[7];
     assert_eq!(body["model"], "gpt-5");
     assert_eq!(body["max_completion_tokens"], 4096);
@@ -1654,9 +1632,6 @@ async fn invoke_failure(
     }
 }
 
-/// Asserts the facts of one provider failure. `reason` is `None` for a
-/// transport failure, whose innermost cause is platform text; that case checks
-/// the chain itself.
 fn assert_model_failure(
     error: &HostError,
     (status, code): (Option<u16>, Option<&str>),
@@ -1954,8 +1929,6 @@ async fn a_malformed_stream_body_is_a_malformed_response() {
     assert_eq!(model.status, None);
     assert!(model.cause.is_empty());
     let reason = model.reason.as_deref().expect("the parse diagnosis");
-    // The error's message embeds the frame's text; the reason comes from the
-    // parse error's cause, so the text is never stored.
     assert!(reason.contains("expected value"), "{reason}");
     let boundary = format!("{error:?} {error} {model:?}");
     assert!(!boundary.contains("body-text-must-not-cross"), "{boundary}");
@@ -2020,8 +1993,6 @@ async fn a_reset_after_headers_is_a_network_failure() {
     root.shutdown().await.unwrap();
 }
 
-/// A stream-event failure whose code is neither a condition nor a class label is
-/// not retried: the event's code decides, not the status it carries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_event_failure_with_an_unknown_code_is_not_retried() {
     let responses = NativeServer::start("openai-responses").await;
@@ -2051,10 +2022,6 @@ async fn a_stream_event_failure_with_an_unknown_code_is_not_retried() {
     root.shutdown().await.unwrap();
 }
 
-/// A stream event that reports its status as a JSON integer cuts a reply that
-/// showed only private thought, so the attempt committed nothing and the
-/// request is retried in place: the 504 that the replacing attempt reports is
-/// retried the same way, and the third attempt's answer finishes the turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_event_status_code_mid_thinking_is_retried_in_place() {
     let chat = NativeServer::start("openai-chat").await;
@@ -2095,8 +2062,6 @@ async fn a_stream_event_status_code_mid_thinking_is_retried_in_place() {
     chat.close().await;
 }
 
-/// A stream event that reports a rejected credential is `auth_rejected`, which
-/// the retry policy never retries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_event_auth_code_is_rejected_once() {
     for code in ["401", "403"] {
@@ -2134,9 +2099,6 @@ async fn a_stream_event_auth_code_is_rejected_once() {
     }
 }
 
-/// A three-digit number that arrives as the event's `type` is an opaque
-/// label, not a status: the failure stays unknown and the request is not
-/// retried. The second attempt would answer if it were retried.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_event_numeric_type_is_not_a_status_and_is_not_retried() {
     let chat = NativeServer::start("openai-chat").await;
@@ -2177,9 +2139,6 @@ async fn a_stream_event_numeric_type_is_not_a_status_and_is_not_retried() {
     chat.close().await;
 }
 
-/// A stream event that reports its status as a three-digit string cuts a
-/// reply that showed only private thought, so the attempt committed nothing
-/// and the request is retried in place; the second attempt finishes the turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_event_status_string_mid_thinking_is_retried_in_place() {
     let chat = NativeServer::start("openai-chat").await;
@@ -2224,9 +2183,6 @@ async fn a_stream_event_status_string_mid_thinking_is_retried_in_place() {
     chat.close().await;
 }
 
-/// A retryable status still cannot replay an attempt that published visible
-/// answer text: a numeric 5xx after the text fails the turn after one
-/// request. The second attempt would answer if it were retried.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_event_status_code_after_visible_output_is_not_retried() {
     let chat = NativeServer::start("openai-chat").await;
@@ -2270,8 +2226,6 @@ async fn a_stream_event_status_code_after_visible_output_is_not_retried() {
     chat.close().await;
 }
 
-/// A gateway's generic `api_error` label beside a 422 does not make the
-/// failure retryable: the status decides, and the request is tried once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_4xx_with_a_server_class_label_is_rejected_once() {
     let responses = NativeServer::start("openai-responses").await;
@@ -2315,9 +2269,6 @@ async fn a_4xx_with_a_server_class_label_is_rejected_once() {
     responses.close().await;
 }
 
-/// A reply that completes with neither text nor a tool call is a
-/// `malformed_response`: it is retried once, and the next attempt's answer
-/// finishes the turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_reply_is_retried_once_and_the_answer_finishes_the_turn() {
     let chat = NativeServer::start("openai-chat").await;
@@ -2358,8 +2309,6 @@ async fn an_empty_reply_is_retried_once_and_the_answer_finishes_the_turn() {
     chat.close().await;
 }
 
-/// An empty reply twice is a `malformed_response` that ends the turn: the
-/// retry is spent on the first repeat, so no third request follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_reply_twice_fails_the_turn_without_a_third_attempt() {
     let chat = NativeServer::start("openai-chat").await;
@@ -2399,12 +2348,6 @@ async fn an_empty_reply_twice_fails_the_turn_without_a_third_attempt() {
     chat.close().await;
 }
 
-/// A reply of thinking only completes with no answer, so it is a
-/// `malformed_response`. Its thinking is already committed, which is what the
-/// retry policy tests: today that output stops recovery after the first
-/// attempt, so the turn fails with `attempts = 1`. Replay safety narrowed to
-/// answer content would retry it once, so the second attempt's answer would
-/// finish the turn over two requests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_thinking_only_reply_fails_after_one_attempt() {
     let chat = NativeServer::start("openai-chat").await;
@@ -2443,11 +2386,6 @@ async fn a_thinking_only_reply_fails_after_one_attempt() {
         failure.reason.as_deref(),
         Some("the response had no text and no tool call")
     );
-    // Today's behaviour: committed thinking closes replay safety, so there is
-    // no retry. Narrowing replay safety to answer content would make later
-    // implementation attempts 2 and run 2 requests, the second ending the turn
-    // with "after the thinking-only reply"; this test is the record of that
-    // change.
     assert_eq!(
         failure.attempts, 1,
         "today: 1 attempt, no retry; a narrowed replay rule makes it 2"
@@ -2475,7 +2413,6 @@ async fn a_thinking_only_reply_fails_after_one_attempt() {
     chat.close().await;
 }
 
-/// Every failed `step/model-output-end` in `events`, with the line it carries.
 fn failed_model_outputs(events: &[Arc<AgentEvent>]) -> Vec<(String, ModelFailure)> {
     events
         .iter()
@@ -2493,9 +2430,6 @@ fn failed_model_outputs(events: &[Arc<AgentEvent>]) -> Vec<(String, ModelFailure
         .collect()
 }
 
-/// A content-filter finish reason is `content_filtered` in the persisted
-/// terminal, and the call the reply announced before the filter is closed
-/// without a continuation: the turn ends failed after one request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_content_filter_finish_reason_ends_the_turn_without_a_continuation() {
     let chat = NativeServer::start("openai-chat").await;
@@ -2542,8 +2476,6 @@ async fn a_content_filter_finish_reason_ends_the_turn_without_a_continuation() {
     chat.close().await;
 }
 
-/// An unrecognized finish reason is `unknown` in the persisted terminal, and a
-/// reply that announced a call before it gets exactly one continuation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unrecognized_finish_reason_continues_the_turn_once() {
     let chat = NativeServer::start("openai-chat").await;
@@ -2586,8 +2518,6 @@ async fn an_unrecognized_finish_reason_continues_the_turn_once() {
     chat.close().await;
 }
 
-/// An unrecognized finish reason on a reply that announced nothing is
-/// `unknown` and gets no continuation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unrecognized_finish_reason_without_announced_calls_does_not_continue() {
     let chat = NativeServer::start("openai-chat").await;
@@ -2628,9 +2558,6 @@ async fn an_unrecognized_finish_reason_without_announced_calls_does_not_continue
     chat.close().await;
 }
 
-/// A provider generation error finish reason is `unknown` in the persisted
-/// terminal, and a reply that announced a call before it gets exactly one
-/// continuation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_generation_error_finish_reason_continues_the_turn_once() {
     let server = NativeServer::start("gemini").await;
@@ -2673,9 +2600,6 @@ async fn a_generation_error_finish_reason_continues_the_turn_once() {
     server.close().await;
 }
 
-/// A content filter that cuts a tool call's arguments short is still the
-/// reply's terminal: the started call closes as failed, the persisted output
-/// records `content_filtered`, and no continuation follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cut_tool_arguments_content_filter_keeps_its_kind() {
     let chat = NativeServer::start("openai-chat").await;
@@ -2749,8 +2673,6 @@ async fn cut_tool_arguments_content_filter_keeps_its_kind() {
     chat.close().await;
 }
 
-/// The same cut tool call with no content-filter terminal stays a malformed
-/// response and keeps the continuation its announced call earns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cut_tool_arguments_without_a_filter_stay_malformed() {
     let chat = NativeServer::start("openai-chat").await;
@@ -3023,8 +2945,6 @@ async fn respond_native(
                     )
                     + "data: [DONE]\n\n"
             } else if request_text.contains("stream-code-thinking") {
-                // The cut arrives after the reply showed private thought, so
-                // the attempt committed nothing and the next one replaces it.
                 let cut = |code: u16, message: &str| {
                     frame(
                         json!({"reasoning_content":"thinking before the cut"}),
@@ -3257,9 +3177,6 @@ async fn respond_native(
         _ => unreachable!(),
     };
     let hold = endpoint.kind == "gemini" && !missing_terminal;
-    // The body carries its length unless the case holds the connection open: a
-    // client that stops reading at the stream's terminal frame then still
-    // leaves the connection reusable for its next request.
     let body = if hold {
         Body::from_stream(async_stream::stream! {
             yield Ok::<_, Infallible>(data);
@@ -3344,8 +3261,6 @@ async fn four_native_apis_preserve_signed_blocks_and_tool_continuation() {
                     assert_eq!(reasoning["encrypted_content"],"encrypted-final");
                     assert_eq!(reasoning["summary"],json!([{"type":"summary_text","text":"first thought"},{"type":"summary_text","text":"second thought"}]));
                     assert_eq!(input.iter().filter(|item|item["id"]=="rs-1").count(),1);
-                    // Without `store`, each text part replays as its own message item,
-                    // with its text as a string and no item id.
                     let messages:Vec<_>=input.iter().filter(|item|item["role"]=="assistant").collect();
                     assert_eq!(messages.len(),2);
                     assert_eq!(messages[0]["content"],"before");
@@ -3425,7 +3340,7 @@ async fn four_native_apis_preserve_signed_blocks_and_tool_continuation() {
                 ));
             }
             if kind == "gemini" {
-                use aimux_core::{
+                use aimux_provider::{
                     language_model::LanguageModel,
                     language_model_message::{LanguageModelMessage, TextPart, UserPart},
                     options::CallOptions,
@@ -3476,21 +3391,27 @@ impl rutis::host::DynPlugin for SystemCacheBreaks {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let breaks = self.breaks;
-            timeline.before(ctx, self.name(), &["model/call"], move |mut event| {
-                let EventKind::ModelCall(call) = &mut event.kind else {
-                    unreachable!()
-                };
-                let request = Arc::make_mut(&mut call.request);
-                request.system = Some(Arc::new(SystemPrompt::Parts(
-                    (0..breaks)
-                        .map(|index| SystemPromptPart::Text {
-                            text: format!("system part {index}"),
-                            cache_control: Some(CacheControl::Ephemeral),
-                        })
-                        .collect(),
-                )));
-                Ok(event)
-            })?;
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                self.name(),
+                &["model/call"],
+                move |mut event| {
+                    let EventKind::ModelCall(call) = &mut event.kind else {
+                        unreachable!()
+                    };
+                    let request = Arc::make_mut(&mut call.request);
+                    request.system = Some(Arc::new(SystemPrompt::Parts(
+                        (0..breaks)
+                            .map(|index| SystemPromptPart::Text {
+                                text: format!("system part {index}"),
+                                cache_control: Some(CacheControl::Ephemeral),
+                            })
+                            .collect(),
+                    )));
+                    Ok(event)
+                },
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -3696,16 +3617,22 @@ impl rutis::host::DynPlugin for RewriteNative {
             } else {
                 "step/tool-use"
             };
-            timeline.before(ctx, self.name(), &[key], |mut draft| {
-                match &mut draft.kind {
-                    EventKind::ToolUse(data) => {
-                        data.call.input.insert("text".into(), json!("changed"));
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                self.name(),
+                &[key],
+                |mut draft| {
+                    match &mut draft.kind {
+                        EventKind::ToolUse(data) => {
+                            data.call.input.insert("text".into(), json!("changed"));
+                        }
+                        EventKind::ModelContent(data) => data.content.clear(),
+                        _ => unreachable!(),
                     }
-                    EventKind::ModelContent(data) => data.content.clear(),
-                    _ => unreachable!(),
-                }
-                Ok(draft)
-            })?;
+                    Ok(draft)
+                },
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -3747,7 +3674,6 @@ async fn native_unsigned_thinking_completes_and_is_not_replayed() {
                     _ => None,
                 })
                 .unwrap_or_default();
-            // The reply keeps its thinking and text even without continuation data.
             assert!(
                 content
                     .iter()
@@ -3760,7 +3686,6 @@ async fn native_unsigned_thinking_completes_and_is_not_replayed() {
                     .any(|part| matches!(part,MessagePart::Text{text,..} if text=="before")),
                 "{kind}: {content:?}"
             );
-            // Step 2 keeps the tool call and its result, and leaves the unsigned thinking out.
             let requests = server.endpoint.requests.lock().unwrap().clone();
             assert_eq!(requests.len(), 2, "{kind}");
             let next = &requests[1].2;
@@ -3777,7 +3702,6 @@ async fn native_unsigned_thinking_completes_and_is_not_replayed() {
                         !parts.iter().any(|part| part["type"] == "thinking"),
                         "{kind}: {assistant}"
                     );
-                    // Signed metadata is replayed exactly as before.
                     assert!(
                         parts.iter().any(|part| part["type"] == "redacted_thinking"),
                         "{kind}: {assistant}"
@@ -3820,7 +3744,6 @@ async fn native_unsigned_thinking_completes_and_is_not_replayed() {
                     );
                 }
             }
-            // A request built from stored content drops the part on its own.
             let host = agent.root().get::<ModelHost>().unwrap();
             let request = Arc::new(ModelRequest::new(
                 "local",
@@ -3878,8 +3801,6 @@ async fn native_unsigned_thinking_completes_and_is_not_replayed() {
             agent.close().await.unwrap();
             server.close().await;
         }
-        // Bedrock: a stored unsigned block is metadata only, so the replay
-        // carries neither it nor a `reasoningContent` for it.
         {
             use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
             let server = MockServer::start().await;
@@ -3976,7 +3897,6 @@ async fn native_content_keeps_unsigned_thinking_and_respects_committed_tools() {
             session.submit("tool".into(),InputMode::Queue,"main").await.unwrap();session.idle("main").await.unwrap();
             let events=chain_events(&session, "main", ..).await.unwrap();
             assert!(events.iter().any(|e|matches!(&e.kind,EventKind::ModelOutputEnd(data) if matches!(data.outcome,ModelOutputOutcome::Failed{..}))));
-            // Calls the failed output started are closed, never dispatched (agent-029).
             assert!(!events.iter().any(|e|matches!(&e.kind,EventKind::ToolCall(_)) || matches!(&e.kind,EventKind::ToolResult(data) if data.call_event_id.is_some())));
             agent.close().await.unwrap();
         }
@@ -4002,13 +3922,10 @@ async fn native_content_keeps_unsigned_thinking_and_respects_committed_tools() {
             session.submit("missing-continuation".into(),InputMode::Queue,"main").await.unwrap();
             session.idle("main").await.unwrap();
             let events = chain_events(&session, "main", ..).await.unwrap();
-            // The reply completes and commits its complete content.
             assert!(matches!(events.iter().rfind(|event| matches!(event.kind, EventKind::TurnEnd(_))).unwrap().kind,EventKind::TurnEnd(TurnEndData{outcome:TurnOutcome::Completed{..},..})),"{kind}");
             assert!(events.iter().any(|event|matches!(&event.kind,EventKind::ModelContent(_))),"{kind}");
             if kind == "anthropic" {
                 let host = agent.root().get::<ModelHost>().unwrap();
-                // Thinking off: stored signed thinking is left out of the
-                // request instead of failing it.
                 let request=Arc::new(ModelRequest::new("local",server.model_id(),vec![
                     Message::text(Role::User,"question"),
                     Message {role:Role::Assistant,content:MessageContent::Parts(vec![
@@ -4052,17 +3969,9 @@ async fn native_content_keeps_unsigned_thinking_and_respects_committed_tools() {
             session.idle("main").await.unwrap();
             let events = chain_events(&session, "main", ..).await.unwrap();
             assert!(events.iter().any(|event| matches!(&event.kind, EventKind::Text(data) if data.delta.starts_with("before"))), "{kind}: {prompt}");
-            // Strict mode holds a client tool call until the finish and
-            // drops it when the stream fails, so it does not appear in the
-            // history. At main it appeared but was never executed.
             assert!(!events.iter().any(|event| matches!(event.kind, EventKind::ToolUse(_))), "{kind}: {prompt}");
             assert!(events.iter().any(|event| matches!(&event.kind, EventKind::ModelOutputEnd(data) if matches!(data.outcome, ModelOutputOutcome::Failed { .. }))), "{kind}: {prompt}");
             assert!(!events.iter().any(|event| matches!(&event.kind, EventKind::ModelContent(_) | EventKind::ToolCall(_) | EventKind::ModelUsage(_)) || matches!(&event.kind, EventKind::ToolResult(data) if data.call_event_id.is_some())), "{kind}: {prompt}");
-            // The failed reply announced a call and ran none of it, so the
-            // turn takes its one continuation. The fixture cuts every request
-            // that carries the prompt, so that request fails the same way and
-            // the turn ends on its outcome; what the case pins is the extra
-            // request and that neither one dispatched the announced call.
             assert_eq!(server.endpoint.requests.lock().unwrap().len(), 2, "{kind}: {prompt}: the cut request and its continuation");
             let terminals: Vec<_> = events
                 .iter()
@@ -4186,9 +4095,6 @@ async fn native_content_keeps_unsigned_thinking_and_respects_committed_tools() {
     }).await.unwrap();
 }
 
-/// #1038: a Session that ran on an Anthropic model moves to a Chat model and
-/// back. The stored signed thinking only reaches the protocol that produced
-/// it, and moving back continues it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_model_switch_keeps_stored_thinking_for_its_protocol() {
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -4246,34 +4152,32 @@ async fn native_model_switch_keeps_stored_thinking_for_its_protocol() {
         assert_eq!(claude.endpoint.requests.lock().unwrap().len(), 2);
         let selection = |provider_id: &str| {
             let provider_id = provider_id.to_owned();
-            let host = agent.root().get::<ModelSelectionHost>().unwrap();
+            let host = agent
+                .root()
+                .get::<dim_agent_capabilities::provider_service::ProviderService>()
+                .unwrap();
             async move {
-                host.resolve(
-                    ModelSelectionRequest::at(
-                        Some(ModelId {
-                            provider_id,
-                            model_id: "test-model".into(),
-                        }),
-                        None,
-                    )
-                    .unwrap(),
-                    CancellationToken::new(),
-                )
+                host.resolve(dim_agent_capabilities::provider_service::ResolveRequest {
+                    explicit: Some(ModelId {
+                        provider_id,
+                        model_id: "test-model".into(),
+                    }),
+                    cwd: None,
+                    reasoning_effort: None,
+                })
                 .await
-                    .unwrap()
+                .unwrap()
             }
         };
 
-        // The Session moves to a Chat model; the second turn completes and its
-        // request carries the earlier answer without the Anthropic signature.
         session
-            .configure(
-                ConfigureUpdate {
-                    model: Some(selection("chat").await),
-                    ..Default::default()
-                },
-                "main",
-            )
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(selection("chat").await),
+                ..Default::default()
+            })
             .await
             .unwrap();
         session
@@ -4305,15 +4209,14 @@ async fn native_model_switch_keeps_stored_thinking_for_its_protocol() {
         assert!(sent.contains("finished"), "the earlier answer is kept: {sent}");
         assert!(sent.contains("after the switch"), "{sent}");
 
-        // Moving back with thinking on replays the signed thinking.
         session
-            .configure(
-                ConfigureUpdate {
-                    model: Some(selection("local").await),
-                    ..Default::default()
-                },
-                "main",
-            )
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(selection("local").await),
+                ..Default::default()
+            })
             .await
             .unwrap();
         session
@@ -4358,9 +4261,6 @@ async fn native_model_switch_keeps_stored_thinking_for_its_protocol() {
     .unwrap();
 }
 
-/// #1038: a Session whose Chat model stored thinking without continuation
-/// data moves to Bedrock. The turn completes and the thinking is left out of
-/// the Bedrock request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_bedrock_leaves_stored_chat_thinking_out_of_the_turn() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -4392,7 +4292,6 @@ async fn native_bedrock_leaves_stored_chat_thinking_out_of_the_turn() {
         let root = rutis::Ctx::root().unwrap();
         root.plugin(AimuxPlugin::default()).await.unwrap();
         let host = root.get::<ModelHost>().unwrap();
-        // The history a Chat model leaves behind: thinking without data.
         let request = ModelRequest::new(
             "bedrock",
             "anthropic.model",
@@ -4451,8 +4350,6 @@ async fn native_bedrock_leaves_stored_chat_thinking_out_of_the_turn() {
     .unwrap();
 }
 
-/// A tool whose result carries a text block and a PNG, as an MCP image result
-/// does (mcp/server.rs maps an image content block into `ToolContent::Blocks`).
 struct ImageEcho;
 impl ToolDriver for ImageEcho {
     fn definitions(&self) -> Vec<ToolDefinition> {
@@ -4708,8 +4605,6 @@ async fn a_model_without_image_input_gets_references_and_unreferenceable_image_p
     }).await.unwrap();
 }
 
-/// The request the two inside-form protocols get in the test below: one
-/// assistant tool call and one error tool result that carries an image.
 fn error_tool_result_request(is_error: bool) -> ModelRequest {
     let mut input = serde_json::Map::new();
     input.insert("text".into(), json!("result text"));
@@ -4754,13 +4649,10 @@ fn error_tool_result_request(is_error: bool) -> ModelRequest {
             },
         ],
     );
-    // Bedrock keeps tool content only while a tool is active.
     request.tools = Some(MockTools.definitions().into());
     request
 }
 
-/// An error tool result that carries an image keeps the image, for each
-/// protocol whose tool message carries the image inside.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_error_tool_result_image_keeps_the_flag_and_the_image() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -4890,9 +4782,6 @@ async fn an_error_tool_result_image_keeps_the_flag_and_the_image() {
     root.shutdown().await.unwrap();
 }
 
-/// AWS supports Bedrock's optional `toolResult.status` field only on Amazon
-/// Nova and Anthropic Claude 3 and 4. Another model receives no status for
-/// either result status, and a failure names itself in the result text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bedrock_model_outside_the_status_families_receives_no_tool_result_status() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -4970,8 +4859,6 @@ async fn a_bedrock_model_outside_the_status_families_receives_no_tool_result_sta
     root.shutdown().await.unwrap();
 }
 
-/// A native stream that ends without its own terminal event is an invalid
-/// response: classified as such, and not retried.
 #[tokio::test]
 async fn a_native_stream_without_its_terminal_is_classified_and_not_retried() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -5019,8 +4906,6 @@ async fn a_native_stream_without_its_terminal_is_classified_and_not_retried() {
     root.shutdown().await.unwrap();
 }
 
-/// A thinking part stored by an older session carries `summaryIndex`; the
-/// event still loads, and the reasoning item continues.
 #[tokio::test]
 async fn a_stored_summary_index_loads_and_continues() {
     use wiremock::{
@@ -5028,8 +4913,6 @@ async fn a_stored_summary_index_loads_and_continues() {
         matchers::{method, path},
     };
 
-    // What the event store holds, as a session written before the upgrade:
-    // the part in its wire shape, not one the current serializer produced.
     let stored = json!({
         "type": "thinking",
         "thinking": "earlier summary",
@@ -5130,8 +5013,6 @@ async fn a_stored_summary_index_loads_and_continues() {
     root.shutdown().await.unwrap();
 }
 
-/// The `xai` protocol is served by the OpenAI-compatible Chat model: the
-/// request goes to `/chat/completions` and carries the xAI options dim sends.
 #[tokio::test]
 async fn an_xai_chat_request_uses_the_compatible_chat_path() {
     use wiremock::{
@@ -5192,8 +5073,6 @@ async fn an_xai_chat_request_uses_the_compatible_chat_path() {
     root.shutdown().await.unwrap();
 }
 
-/// An alias with an explicit reasoning setting becomes a reasoning model, so a
-/// temperature is unsupported; dim fails with that classification.
 #[tokio::test]
 async fn an_alias_with_explicit_reasoning_and_temperature_is_unsupported() {
     use wiremock::{
@@ -5259,7 +5138,6 @@ async fn an_alias_with_explicit_reasoning_and_temperature_is_unsupported() {
     root.shutdown().await.unwrap();
 }
 
-/// A Chat refusal delta becomes visible text (arcships/aimux#461).
 #[tokio::test]
 async fn chat_refusal_delta_is_visible_text() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -5314,7 +5192,6 @@ async fn chat_refusal_delta_is_visible_text() {
     root.shutdown().await.unwrap();
 }
 
-/// A Responses refusal reaches the reply as visible text (arcships/aimux#466).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn responses_refusal_deltas_are_visible_text() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -5372,15 +5249,13 @@ async fn responses_refusal_deltas_are_visible_text() {
     root.shutdown().await.unwrap();
 }
 
-/// Signed Gemini text parts keep their own blocks, and text closes before a
-/// function call (arcships/aimux#467).
 #[tokio::test]
 async fn gemini_signed_text_parts_keep_their_blocks() {
-    use aimux_core::language_model::LanguageModel;
-    use aimux_core::language_model_message::convert_to_language_model_prompt;
-    use aimux_core::message::ModelMessage;
-    use aimux_core::options::CallOptions;
-    use aimux_core::stream_part::StreamPart;
+    use aimux_core::prompt::convert_to_language_model_prompt;
+    use aimux_provider::language_model::LanguageModel;
+    use aimux_provider::options::CallOptions;
+    use aimux_provider::stream_part::StreamPart;
+    use aimux_provider_utils::message::ModelMessage;
     use aimux_providers::google::{GoogleProviderSettings, create_google};
     use futures::StreamExt;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -5439,13 +5314,6 @@ async fn gemini_signed_text_parts_keep_their_blocks() {
     );
 }
 
-/// Gemini signs the text it follows: the tag's two recorded streams carry the
-/// text in unsigned chunks and the `thoughtSignature` in a last, empty chunk,
-/// so that signature belongs to the text before it and is replayed with it.
-/// The streams are `fixtures/google-text.chunks.txt` and
-/// `fixtures/google-reasoning.chunks.txt` in the `aimux-providers` package; the
-/// tests at `aimux-providers/src/google/tests/language_model.rs:4429` and
-/// `:4546` stream them and snapshot the result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gemini_signature_after_unsigned_text_signs_that_text_and_replays() {
     use std::sync::Mutex;
@@ -5538,7 +5406,6 @@ async fn gemini_signature_after_unsigned_text_signs_that_text_and_replays() {
             _ => None,
         })
         .unwrap_or_default();
-    // The empty signed chunk signs the open block; it does not start one.
     assert_eq!(content.len(), 1, "{content:?}");
     assert!(
         matches!(
@@ -5578,15 +5445,13 @@ async fn gemini_signature_after_unsigned_text_signs_that_text_and_replays() {
     join.await.unwrap();
 }
 
-/// Responses text blocks split by content part, and a function call keeps its
-/// item id (arcships/aimux#468).
 #[tokio::test]
 async fn responses_output_text_parts_and_function_call_ids_are_kept() {
-    use aimux_core::language_model::LanguageModel;
-    use aimux_core::language_model_message::convert_to_language_model_prompt;
-    use aimux_core::message::ModelMessage;
-    use aimux_core::options::CallOptions;
-    use aimux_core::stream_part::StreamPart;
+    use aimux_core::prompt::convert_to_language_model_prompt;
+    use aimux_provider::language_model::LanguageModel;
+    use aimux_provider::options::CallOptions;
+    use aimux_provider::stream_part::StreamPart;
+    use aimux_provider_utils::message::ModelMessage;
     use aimux_providers::openai::{OpenAIProviderSettings, create_openai};
     use futures::StreamExt;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -5649,15 +5514,13 @@ async fn responses_output_text_parts_and_function_call_ids_are_kept() {
     );
 }
 
-/// A Gemini terminal chunk finishes the stream while the HTTP body stays open
-/// (arcships/aimux#469).
 #[tokio::test]
 async fn gemini_terminal_chunk_finishes_while_the_body_stays_open() {
-    use aimux_core::language_model::LanguageModel;
-    use aimux_core::language_model_message::convert_to_language_model_prompt;
-    use aimux_core::message::ModelMessage;
-    use aimux_core::options::CallOptions;
-    use aimux_core::stream_part::StreamPart;
+    use aimux_core::prompt::convert_to_language_model_prompt;
+    use aimux_provider::language_model::LanguageModel;
+    use aimux_provider::options::CallOptions;
+    use aimux_provider::stream_part::StreamPart;
+    use aimux_provider_utils::message::ModelMessage;
     use aimux_providers::google::{GoogleProviderSettings, create_google};
     use futures::StreamExt;
     use std::time::Duration;
@@ -5716,9 +5579,6 @@ async fn gemini_terminal_chunk_finishes_while_the_body_stays_open() {
     );
 }
 
-/// A TCP proxy in front of a local stub that counts the client connections it
-/// accepts, so a test can tell a reused keep-alive connection from a new
-/// client.
 struct CountingProxy {
     url: String,
     accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -5757,7 +5617,6 @@ impl CountingProxy {
     }
 }
 
-/// One request, drained to its end: what matters is the transport it used.
 async fn drain_request(host: &ModelHost, base_url: String, timeout_ms: Option<u64>) {
     let connection = ModelConnection::Http(HttpModelConnection {
         protocol: ModelProtocol::OpenaiChat,
@@ -5782,9 +5641,6 @@ async fn drain_request(host: &ModelHost, base_url: String, timeout_ms: Option<u6
     }
 }
 
-/// A connection whose base URL carries a query, or whose network names a
-/// timeout, keeps the driver's transport and its connection pool: two requests
-/// with each use the one accepted TCP connection the driver holds.
 #[tokio::test]
 async fn a_connection_reuses_one_tcp_connection_for_its_query_and_timeout() {
     let server = NativeServer::start("openai-chat").await;
@@ -6024,14 +5880,11 @@ async fn the_http_body_budget_counts_wire_bytes_and_retries_only_with_smaller_hi
     proxy.join.abort();
 }
 
-/// The default User-Agent as every test below expects it: `dim` first, then
-/// the older relay identity, both from the crate's own version.
 fn expected_default_user_agent() -> String {
     let version = env!("CARGO_PKG_VERSION");
     format!("dim/{version} DimAgent/{version}")
 }
 
-/// One request over `connection`, drained to its end.
 async fn send_over(host: &ModelHost, server: &NativeServer, connection: ModelConnection) {
     let request = Arc::new(ModelRequest::new(
         "tenant",
@@ -6048,7 +5901,6 @@ async fn send_over(host: &ModelHost, server: &NativeServer, connection: ModelCon
     }
 }
 
-/// The headers of the one request the host sent.
 fn sent_headers(server: &NativeServer) -> HeaderMap {
     let requests = server.endpoint.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 1, "one request");
@@ -6072,8 +5924,6 @@ fn http_connection(
     })
 }
 
-/// The library parts after dim's identity: each package by name and any
-/// version the dependency ships, so a routine bump does not fail the test.
 fn assert_identity_before(user_agent: &str, kind: &str, packages: &[&str], library_parts: usize) {
     let Some(library) = user_agent
         .strip_prefix(&expected_default_user_agent())
@@ -6091,8 +5941,6 @@ fn assert_identity_before(user_agent: &str, kind: &str, packages: &[&str], libra
     }
 }
 
-/// Every protocol carries dim's own identity in the provider layer, so the
-/// library's parts follow it.
 #[tokio::test]
 async fn every_protocol_sends_dims_own_identity_before_the_library_parts() {
     for (kind, protocol, packages) in [
@@ -6156,8 +6004,6 @@ async fn every_protocol_sends_dims_own_identity_before_the_library_parts() {
     }
 }
 
-/// A registry preset is a compatible endpoint too, so it carries the same
-/// identity.
 #[tokio::test]
 async fn a_preset_connection_sends_dims_own_identity() {
     let server = NativeServer::start("openai-compatible").await;
@@ -6186,8 +6032,6 @@ async fn a_preset_connection_sends_dims_own_identity() {
     server.close().await;
 }
 
-/// The impersonating path: the `openai-codex` preset sends its own Codex
-/// headers and none of dim's, not even `X-Title` or `HTTP-Referer`.
 #[tokio::test]
 async fn the_openai_codex_preset_carries_no_identity_of_dims_own() {
     let server = NativeServer::start("openai-responses").await;
@@ -6228,8 +6072,6 @@ async fn the_openai_codex_preset_carries_no_identity_of_dims_own() {
     server.close().await;
 }
 
-/// A Provider's own User-Agent wins over dim's, and so do its `X-Title` and
-/// `HTTP-Referer`.
 #[tokio::test]
 async fn a_providers_own_headers_win_over_dims_identity() {
     let server = NativeServer::start("openai-compatible").await;
@@ -6261,8 +6103,6 @@ async fn a_providers_own_headers_win_over_dims_identity() {
     server.close().await;
 }
 
-/// An override replaces the whole built-in string; the library's parts still
-/// follow it.
 #[tokio::test]
 async fn an_override_replaces_the_user_agent_and_keeps_the_library_parts() {
     let server = NativeServer::start("openai-compatible").await;
@@ -6438,8 +6278,6 @@ async fn chatgpt_plan_replays_namespaced_tool_calls_without_stored_responses() {
     server.close().await;
 }
 
-/// Every chunk of one reply, read through dim's model host at `protocol`, so
-/// the assertions cover dim's own mapping of what the provider streams.
 async fn host_reply(
     protocol: ModelProtocol,
     base_url: String,
@@ -6476,7 +6314,6 @@ async fn host_reply(
     chunks
 }
 
-/// The reply text `chunks` carry, or the first failure as its text.
 fn reply_text(
     chunks: Vec<std::result::Result<ModelChunk, HostError>>,
 ) -> std::result::Result<String, String> {
@@ -6491,11 +6328,6 @@ fn reply_text(
     Ok(text)
 }
 
-/// A signed Gemini text part closes its block, so the next part opens a new
-/// one and the signature is replayed on the part that carried it
-/// (arcships/aimux@b7479351, #467). The chunk is the one the provider's own
-/// test reads (`aimux-providers/src/google/tests/language_model.rs`, case
-/// `a_signed_part_closes_its_text_block`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gemini_a_signed_part_closes_its_text_block_and_replays_the_split() {
     use std::sync::Mutex;
@@ -6620,10 +6452,6 @@ async fn gemini_a_signed_part_closes_its_text_block_and_replays_the_split() {
     join.await.unwrap();
 }
 
-/// A real Gemini stream signs the last part of each text block with an empty
-/// part, so two signed blocks in one round keep their own text and signature
-/// (arcships/aimux@b7479351, #467; the same chunk shape the provider's
-/// `a_signed_part_closes_its_text_block` case carries).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gemini_two_signed_blocks_keep_their_own_text_and_signature() {
     use std::sync::Mutex;
@@ -6756,11 +6584,6 @@ async fn gemini_two_signed_blocks_keep_their_own_text_and_signature() {
     join.await.unwrap();
 }
 
-/// A Gemini stream finishes once it has seen both a finish reason and usage,
-/// in either order: a usage chunk followed by the finish reason ends the turn,
-/// and a text chunk behind the finish reason is not read (arcships/aimux@b7479351,
-/// #469; the provider pins the same shape in
-/// `the_stream_ends_at_the_finish_reason_after_the_usage`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gemini_usage_before_the_finish_reason_finishes_the_stream() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -6787,8 +6610,6 @@ async fn gemini_usage_before_the_finish_reason_finishes_the_stream() {
     );
 }
 
-/// A `usageMetadata` the schema cannot read is ignored instead of failing the
-/// chunk (arcships/aimux#469 follow-up, `lenient_stream_usage`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gemini_a_malformed_usage_metadata_does_not_fail_the_chunk() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -6810,8 +6631,6 @@ async fn gemini_a_malformed_usage_metadata_does_not_fail_the_chunk() {
     assert_eq!(reply_text(chunks), Ok("done".to_owned()));
 }
 
-/// A Chat Completions `usage` the schema cannot read is ignored instead of
-/// failing the chunk that carries it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn openai_chat_a_malformed_usage_does_not_fail_the_chunk() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -6834,8 +6653,6 @@ async fn openai_chat_a_malformed_usage_does_not_fail_the_chunk() {
     assert_eq!(reply_text(chunks), Ok("done".to_owned()));
 }
 
-/// A refusal content part opens its own text block beside an `output_text`
-/// part (arcships/aimux#466, #468).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn responses_a_refusal_beside_output_text_keeps_its_own_block() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -6905,9 +6722,6 @@ async fn responses_a_refusal_beside_output_text_keeps_its_own_block() {
     root.shutdown().await.unwrap();
 }
 
-/// A Responses provider option outside the namespace schema fails before the
-/// request is sent: the whole `openai` namespace is parsed against the
-/// provider's own schema (arcships/aimux#328, RFC-0046 R1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn responses_a_service_tier_outside_the_schema_fails_before_sending() {
     use wiremock::MockServer;

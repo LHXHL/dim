@@ -1,33 +1,3 @@
-//! The image slice of the Modality process owner (`docs/design/plugins/Modality.md`)
-//! after the Web settings contract: `modality.capabilities` reports every
-//! category with availability, options, the persisted default and the model a
-//! task would use now; `modality.configure` validates one operation default and
-//! writes it to the user-scope `modality` Settings source with CAS.
-//!
-//! The catalog covers every A.1 category and operation. Adapter operations
-//! (`image.generate`, `image.edit`, `image.enhance`) need a process-scoped
-//! [`ModalityAdapter`]; the first slice ships no adapter in the product, so
-//! they report unavailable with an `adapter` reason, and the other categories
-//! report `build`. A default can still be persisted for any operation with a
-//! Settings key when the model is one of its options; options of an operation
-//! no adapter serves are the models Provider declares for that operation id.
-//! `image.understand` is selection only: its consumer is the Session
-//! `image_understand` tool, which resolves through `modalityTargets` per call.
-//!
-//! The task layer (`modality.task.submit/status/list/wait/cancel/result` and
-//! the `modalityTasks` process service) stores its records and files in
-//! `pluginFiles`, runs at most four tasks per category, and settles every
-//! terminal state once under the record's lock.
-//!
-//! The realtime layer (`modality.realtime.open/send/close`) keeps one session
-//! per `open` in this generation's memory, owned by the connection that opened
-//! it, and reports each event and the session's end to that connection alone.
-//! A session is bounded in frames, in number and in idle time, and every way
-//! it can end passes through its supervisor.
-//!
-//! The plugin lives in this crate, which depends on the App Server for the
-//! Settings service and management methods; a host installs it with
-//! [`install`].
 mod adapter;
 mod engine;
 mod realtime;
@@ -41,18 +11,16 @@ pub use adapter::{
     RemoteCancel, Submitted,
 };
 use dim_agent_capabilities::{
-    host::{
-        HostError, HostErrorKind, ModelPortError, ModelSelectionHost, ModelSelectionRequest,
-        SelectableModelsHost,
-    },
+    host::{HostError, HostErrorKind, ModelPortError},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
+    provider_service::{ProviderService, ResolveRequest, SelectableRequest},
 };
 use dim_agent_runtime::{AgentBuilder, Names};
 use dim_agent_types::{ModalityModelSnapshot, ModelCapabilitySnapshot, ModelId, ModelProtocol};
 use dim_app_server::{
     methods::ManagementMethods,
     protocol::Empty,
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService},
+    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
 };
 pub use engine::{
     ArtifactHook, Clock, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, MAX_RESULT_BYTES,
@@ -74,32 +42,26 @@ pub use targets::{ModalityTargets, TargetError, TargetReply, TargetRequest};
 pub use task::{TaskRecord, TaskState};
 use tokio_util::sync::CancellationToken;
 
-/// One target this build runs on the host itself (decision 4): the category
-/// and operation it serves, and the local model the record names.
 pub(crate) struct HostTargetSpec {
     pub category: &'static str,
     pub operation: &'static str,
     pub provider_id: &'static str,
     pub model_id: &'static str,
 }
-/// The build's own OCR target.
 pub(crate) const APPLE_VISION_TARGET: HostTargetSpec = HostTargetSpec {
     category: "ocr",
     operation: "recognize",
     provider_id: dim_ocr::APPLE_VISION_PROVIDER,
     model_id: dim_ocr::APPLE_VISION_MODEL,
 };
-/// The OCR target a plugin supplies through `ocrHelper` (A.2.1).
 pub(crate) const PLUGIN_OCR_TARGET: HostTargetSpec = HostTargetSpec {
     category: "ocr",
     operation: "recognize",
     provider_id: dim_ocr::PLUGIN_PROVIDER,
     model_id: dim_ocr::PLUGIN_MODEL,
 };
-/// The host targets this build runs, beside the catalog they serve.
 pub(crate) const HOST_TARGETS: &[HostTargetSpec] = &[APPLE_VISION_TARGET, PLUGIN_OCR_TARGET];
 
-/// The host targets an operation runs, if this build runs it itself.
 pub(crate) fn host_target<'a>(
     category: &'a str,
     operation: &'a str,
@@ -112,7 +74,6 @@ pub(crate) fn host_target<'a>(
     Some(targets)
 }
 
-/// The host target `model` names for this operation, if any.
 pub(crate) fn host_target_for(
     category: &str,
     operation: &str,
@@ -122,41 +83,28 @@ pub(crate) fn host_target_for(
         .find(|target| target.provider_id == model.provider_id && target.model_id == model.model_id)
 }
 
-/// The adapter service Modality reads per call. A missing service is an
-/// unavailable operation, never a failed load.
 pub struct ModalityAdapterService(pub Arc<dyn ModalityAdapter>);
 
-/// The key of the adapter copy that serves one catalog provider (A.2). The
-/// family copy is at the type's own key.
 pub fn adapter_key(provider_id: &str) -> Key<ModalityAdapterService> {
     Key::dynamic(provider_id.to_owned())
 }
 
-/// One catalog operation of Modality A.1: its id and the Settings key that
-/// holds its default, if it has one.
 pub(crate) struct OperationRow {
     operation: &'static str,
     key: Option<&'static str>,
 }
 impl OperationRow {
-    /// The `<category>.<operation>` id a client names.
     fn id(&self, category: &str) -> String {
         format!("{}.{}", category, self.operation)
     }
 }
 
-/// One A.1 category. `category_key` says its operations share one Settings
-/// key and `configure` may omit the operation; image and speech key each
-/// operation separately, and OCR keys its one operation as `modality.ocr`.
 pub(crate) struct CatalogCategory {
     name: &'static str,
     category_key: bool,
     rows: &'static [OperationRow],
 }
 
-/// Every category and operation of Modality A.1, in its order. `image` and
-/// `speech` key each operation; the other categories share one key, and OCR
-/// names its key for the category (A.1, A3).
 pub(crate) const CATALOG: [CatalogCategory; 9] = [
     CatalogCategory {
         name: "image",
@@ -276,15 +224,10 @@ pub(crate) fn catalog_category(name: &str) -> Option<&'static CatalogCategory> {
     CATALOG.iter().find(|category| category.name == name)
 }
 
-/// `image.understand` is selection only: its options are selectable vision
-/// models, never the adapter (Modality §9.4).
 pub(crate) fn is_understand(category: &str, operation: &str) -> bool {
     category == "image" && operation == "understand"
 }
 
-/// Providers whose grants admit interactive client sessions only
-/// (docs/design/appserver/chatgpt-plan.md), never a Session-less auxiliary
-/// call; the ChatGPT plan preview also serves no image generation (#1929).
 const SESSION_ONLY_PROVIDERS: [&str; 1] = ["openai-chatgpt"];
 
 fn understand_candidate(model: &ModelCapabilitySnapshot) -> bool {
@@ -292,14 +235,10 @@ fn understand_candidate(model: &ModelCapabilitySnapshot) -> bool {
         && !SESSION_ONLY_PROVIDERS.contains(&model.target.provider_id.as_str())
 }
 
-/// Every `realtime.<operation>` is opened as a session, never submitted as a
-/// task (A.3, decision 6).
 pub(crate) fn is_realtime(category: &str) -> bool {
     category == "realtime"
 }
 
-/// Whether a model's declared `<category>.<operation>` ids include this
-/// operation.
 fn declares(operations: &[String], category: &str, operation: &str) -> bool {
     operations.iter().any(|id| {
         id.split_once('.')
@@ -309,7 +248,6 @@ fn declares(operations: &[String], category: &str, operation: &str) -> bool {
     })
 }
 
-/// A display reason, never parsed by a client (Modality A.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reason {
@@ -323,7 +261,6 @@ fn reason(dimension: &'static str, detail: impl Into<String>) -> Reason {
     }
 }
 
-/// A model an operation could use, or a persisted default that no longer can.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptionSnapshot {
@@ -344,7 +281,6 @@ impl OptionSnapshot {
 pub struct Effective {
     pub provider_id: String,
     pub model_id: String,
-    /// `default` or `automatic`.
     pub source: &'static str,
 }
 
@@ -356,10 +292,7 @@ pub struct OperationSnapshot {
     pub key: Option<&'static str>,
     pub available: bool,
     pub reasons: Vec<Reason>,
-    /// The persisted choice, or `null`.
     pub default: Option<OptionSnapshot>,
-    /// The model a task or consumer would use now; never a substitute for an
-    /// unavailable default.
     pub effective: Option<Effective>,
     pub options: Vec<OptionSnapshot>,
 }
@@ -373,7 +306,6 @@ pub struct CategorySnapshot {
     pub operations: Vec<OperationSnapshot>,
 }
 
-/// The one shape `modality.capabilities` and `modality.configure` return.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -381,8 +313,6 @@ pub struct Snapshot {
     pub categories: Vec<CategorySnapshot>,
 }
 
-/// The `modality` Settings document: one Provider model reference per
-/// operation key. User scope only; a missing source reads as empty defaults.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModalitySettings {
@@ -405,8 +335,6 @@ impl BusinessDocument for ModalitySettings {
     }
 }
 
-/// `modality.<category>[.<operation>]`: the prefix names the setting, not
-/// another nesting level (Modality §2).
 fn valid_key(key: &str) -> bool {
     key.strip_prefix("modality.").is_some_and(|rest| {
         let parts: Vec<&str> = rest.split('.').collect();
@@ -420,7 +348,6 @@ fn valid_key(key: &str) -> bool {
     })
 }
 
-/// `ModelId` accepts unknown fields elsewhere; this closed source does not.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ClosedModel {
@@ -443,8 +370,6 @@ fn closed_defaults<'de, D: Deserializer<'de>>(
         .map(|(key, model)| (key, model.into()))
         .collect())
 }
-/// Tells an absent `model` from an explicit `null`: absent decodes as `None`,
-/// `null` as `Some(None)`, and an object as `Some(Some(model))`.
 fn explicit_model<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<ModelId>>, D::Error> {
@@ -453,42 +378,24 @@ fn explicit_model<'de, D: Deserializer<'de>>(
     ))
 }
 
-/// One read of what Provider would serve, the process context the adapter
-/// copies are read from, and the persisted defaults; snapshots before and
-/// after a write share it.
 pub(crate) struct Evaluation {
     defaults: BTreeMap<String, ModelId>,
     selectable: Vec<ModelCapabilitySnapshot>,
-    /// The models Provider would select for a non-conversational use, with
-    /// the operations each declares (Modality §9.2).
     declared: Vec<ModalityModelSnapshot>,
     global: Option<ModelId>,
-    /// The process context adapter copies are read from per call (A.2).
     ctx: Ctx,
-    /// The categories this build implements, as the family copy and the
-    /// candidate models' copies declare them (A.2 `categories`).
     implemented: OnceLock<BTreeSet<String>>,
-    /// Whether this daemon holds a HostPlatform, which a host task runs on
-    /// (A14).
     host_platform: bool,
-    /// The helper this build starts for its host targets; the product's
-    /// installer passes its own executable.
     ocr_helper: Option<PathBuf>,
-    /// The plugin-supplied target as this call read it (A.2.1); a call that
-    /// cannot reach the OCR target carries [`PluginTargetState::Absent`]
-    /// without reading it.
     pp_ocr: PluginTargetState,
 }
 
-/// The plugin-supplied OCR target as one call reads it: absent (no service,
-/// a failed or null `describe`), present with another contract, or ready.
 pub(crate) enum PluginTargetState {
     Absent,
     Outdated,
     Ready(dim_ocr::HelperDescription),
 }
 impl PluginTargetState {
-    /// Why the target cannot run, or `None` when it is ready.
     fn reason(&self) -> Option<Reason> {
         match self {
             Self::Absent => Some(reason("runtime", "The PP-OCR plugin is not running")),
@@ -498,19 +405,8 @@ impl PluginTargetState {
     }
 }
 
-/// How long one call waits for `ocrHelper.describe` (A.2.1): the row already
-/// holds the value, so only a stalled row ever reaches it.
 pub(crate) const PLUGIN_DESCRIBE_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Reads `ocrHelper.describe` once for this call (A.2.1). A missing service,
-/// a failed call, a cancelled call, a reply that misses
-/// [`PLUGIN_DESCRIBE_TIMEOUT`], or a reply naming another target is absent.
-/// The method is `async`, so the call starts without blocking the calling
-/// thread; giving up on the wait drops the reply, which cancels the call and
-/// discards a late answer. The contract is read first, ignoring the rest of
-/// the reply's shape, so a newer contract reports itself outdated whatever its
-/// fields are; only this build's contract is parsed strictly, and a reply that
-/// fails that parse is absent.
 pub(crate) async fn plugin_target_state(
     ctx: &Ctx,
     cancel: &CancellationToken,
@@ -519,12 +415,6 @@ pub(crate) async fn plugin_target_state(
     let Some(service) = ctx.get_at::<dyn HostDispatch>(&host_key("ocrHelper")) else {
         return PluginTargetState::Absent;
     };
-    // The declared kind decides how the call would run before it is made
-    // (A.2.1): only `async` never blocks the calling thread. A `describe`
-    // declared with another kind is a package that does not implement this
-    // contract's `async` method, and an update is the honest reason; a
-    // service that declares no `describe` method is not this contract's
-    // service.
     match service.methods() {
         Some(methods) => match methods.get("describe").and_then(|kind| kind.as_str()) {
             Some("async") => {}
@@ -564,9 +454,6 @@ pub(crate) async fn plugin_target_state(
     }
 }
 impl Evaluation {
-    /// Why the build's own host target cannot run here, or `None` when it can
-    /// (decision 4): `platform` for a host without Apple Vision, `build` for a
-    /// build that starts no helper or holds no host platform.
     pub(crate) fn host_reason(&self) -> Option<Reason> {
         if !dim_ocr::apple_vision_available() {
             return Some(reason(
@@ -582,12 +469,9 @@ impl Evaluation {
         }
         None
     }
-    /// Why the plugin-supplied target cannot run, or `None` when it is ready.
     pub(crate) fn plugin_reason(&self) -> Option<Reason> {
         self.pp_ocr.reason()
     }
-    /// Why `model` cannot run as one of this build's host targets; `None`
-    /// when it is not a host target or is ready.
     pub(crate) fn host_target_reason(&self, model: &ModelId) -> Option<Reason> {
         if model.provider_id == dim_ocr::APPLE_VISION_PROVIDER
             && model.model_id == dim_ocr::APPLE_VISION_MODEL
@@ -600,10 +484,6 @@ impl Evaluation {
         }
         None
     }
-    /// The options one host operation offers: the build's own target when it
-    /// can run here, and the plugin-supplied target when it is ready or
-    /// present with another contract (then listed unavailable with its
-    /// reason); an absent plugin target is not listed (A.2.1, decision 4).
     fn host_options(&self) -> Vec<OptionSnapshot> {
         let mut options = Vec::new();
         if self.host_reason().is_none() {
@@ -632,24 +512,17 @@ impl Evaluation {
         options
     }
 
-    /// Every model either Provider read names, in each read's order.
     fn candidates(&self) -> impl Iterator<Item = &ModelId> {
         self.selectable
             .iter()
             .map(|model| &model.target)
             .chain(self.declared.iter().map(|model| &model.target))
     }
-    /// The adapter that serves one provider: its own copy, else the family
-    /// copy that serves providers nothing specific claims (A.2).
     pub(crate) fn adapter(&self, provider_id: &str) -> Option<Arc<ModalityAdapterService>> {
         self.ctx
             .get_at(&adapter_key(provider_id))
             .or_else(|| self.ctx.get_at(&Key::<ModalityAdapterService>::of()))
     }
-    /// Whether the build implements `category` at all: the family copy or an
-    /// adapter resolved for a candidate model declares it (A.2 `categories`).
-    /// This is the fact that separates `build` from `configuration` and
-    /// `adapter`, independent of any model.
     fn implements(&self, category: &str) -> bool {
         self.implemented
             .get_or_init(|| {
@@ -666,12 +539,6 @@ impl Evaluation {
             })
             .contains(category)
     }
-    /// Whether every model either Provider read names comes from a provider
-    /// whose grant admits interactive client sessions only: the ChatGPT plan
-    /// is the one configured provider, so the missing image operation is that
-    /// plan's own limit (#1929). A media-only provider is absent from the chat
-    /// read, so both reads decide. No model at all is no provider, never this
-    /// state.
     fn chatgpt_plan_only(&self) -> bool {
         let mut any = false;
         for model in self.candidates() {
@@ -690,15 +557,10 @@ impl Evaluation {
         };
         reason("adapter", detail)
     }
-    /// The route `declared` names for one target, when it names the target
-    /// at all. A target the chat read alone selects is a candidate only for
-    /// the adapter-presence questions and answers no protocol.
     fn declared_protocol(&self, model: &ModelId) -> Option<ModelProtocol> {
         self.declared_for(&model.provider_id, &model.model_id)
             .map(|declared| declared.protocol)
     }
-    /// Whether the adapter of some candidate model serves this category;
-    /// `operations` then decides the category's options.
     fn adapter_serves(&self, category: &str) -> bool {
         self.candidates().any(|model| {
             self.adapter(&model.provider_id).is_some_and(|adapter| {
@@ -720,7 +582,6 @@ impl Evaluation {
             model.target.provider_id == provider_id && model.target.model_id == model_id
         })
     }
-    /// Whether either Provider read names this model.
     pub(crate) fn known(&self, model: &ModelId) -> bool {
         self.selectable(&model.provider_id, &model.model_id)
             .is_some()
@@ -728,8 +589,6 @@ impl Evaluation {
                 .declared_for(&model.provider_id, &model.model_id)
                 .is_some()
     }
-    /// The parameter schema of the available adapter for this model and
-    /// operation, or the reason the operation cannot run (Modality A.2).
     pub(crate) fn operation_spec(
         &self,
         model: &ModelId,
@@ -765,8 +624,6 @@ impl Evaluation {
             reason: None,
         }
     }
-    /// Options for one operation, followed by the persisted default when it is
-    /// no longer one of them.
     fn options(
         &self,
         category: &str,
@@ -793,19 +650,8 @@ impl Evaluation {
         }
         options
     }
-    /// The models one operation offers: the host targets, a selectable vision
-    /// model for understanding, and otherwise the models Provider declares
-    /// for the operation id (Modality §9.2), in Provider's order. A realtime
-    /// session's adapter is handed the transport its entry declares, so the
-    /// list stays the transport-driven one; each declared model is available
-    /// only when its own binding is live and serves the operation, and is
-    /// otherwise listed with that binding's reason. So an option and the
-    /// operation never disagree.
     fn candidates_for(&self, category: &str, row: &OperationRow) -> Vec<OptionSnapshot> {
         if host_target(category, row.operation).is_some() {
-            // A host target this platform or build cannot run is absent, never
-            // an unavailable option; a plugin target another contract supplies
-            // is listed with its reason (A.2.1, decision 4).
             self.host_options()
         } else if is_understand(category, row.operation) {
             self.selectable
@@ -830,7 +676,6 @@ impl Evaluation {
                 .collect()
         }
     }
-    /// Whether Provider declares any model for any operation of `category`.
     fn category_candidates(&self, category: &str) -> bool {
         self.declared.iter().any(|model| {
             model.operations.iter().any(|id| {
@@ -839,9 +684,6 @@ impl Evaluation {
             })
         })
     }
-    /// The `configuration` reason for a category this build implements but no
-    /// Provider model declares the operation for. The ChatGPT plan preview's
-    /// missing image generation names its own limit instead (#1929).
     fn no_configured_model(&self, category: &str, row: &OperationRow) -> Reason {
         if category == "image" && row.operation == "generate" && self.chatgpt_plan_only() {
             return reason(
@@ -854,9 +696,6 @@ impl Evaluation {
             format!("No configured model serves {}", row.id(category)),
         )
     }
-    /// Whether `configure` may persist `model` for one operation: an option
-    /// the operation offers, served or not, so a default can be saved before
-    /// a runtime lands. A host target must also run here (A.2.1).
     pub(crate) fn configurable(&self, category: &str, row: &OperationRow, model: &ModelId) -> bool {
         let host = host_target(category, row.operation).is_some();
         self.candidates_for(category, row).iter().any(|option| {
@@ -864,10 +703,6 @@ impl Evaluation {
                 && (option.available || !host)
         })
     }
-    /// Why `model` is not an available option of the operation, naming it as
-    /// the client configured it: `name` is the operation id, or the category
-    /// when the write is category-wide. A persisted default and a refused
-    /// `configure` share this, so both speak one vocabulary (Modality §9.1).
     pub(crate) fn unavailable_reason(
         &self,
         model: &ModelId,
@@ -881,9 +716,6 @@ impl Evaluation {
                 Some(model) if !model.capabilities.vision => {
                     reason("configuration", "Model is not a selectable vision model")
                 }
-                // A vision model whose grant admits interactive client
-                // sessions only cannot serve this Session-less call (#2189);
-                // the restriction is the route's, not a missing adapter.
                 Some(model)
                     if SESSION_ONLY_PROVIDERS.contains(&model.target.provider_id.as_str()) =>
                 {
@@ -905,10 +737,6 @@ impl Evaluation {
                     format!("The model does not declare {name}"),
                 );
             }
-            // The configured model is a host target itself: that target's own
-            // reason is the answer when it cannot run here. An available target
-            // is never refused, so when there is no reason the shared
-            // vocabulary below answers for an unavailable model.
             if let Some(reason) = self.host_target_reason(model) {
                 return reason;
             }
@@ -1129,8 +957,6 @@ pub(crate) fn host_error(error: HostError) -> RpcError {
     }
 }
 
-/// A process model port's failure as this plugin reports it: the two codes a
-/// caller acts on, and the owner's message for the rest.
 pub(crate) fn port_error(error: ModelPortError) -> RpcError {
     match error {
         ModelPortError::Cancelled { .. } => RpcError::interrupted(),
@@ -1139,46 +965,33 @@ pub(crate) fn port_error(error: ModelPortError) -> RpcError {
     }
 }
 
-/// Whether one call reads the plugin-supplied OCR target (A.2.1): only a call
-/// whose reply or resolution names the OCR category reads `ocrHelper`, so an
-/// image, video or speech request and a realtime session never wait on it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OcrLookup {
-    /// This call cannot reach the OCR target.
     Skip,
-    /// This call's reply or resolved operation carries the OCR target: read
-    /// `describe` once.
     Read,
 }
 
 pub(crate) async fn evaluate(
-    settings: &SettingsService,
-    selectable: &SelectableModelsHost,
-    selection: &ModelSelectionHost,
+    settings: &Settings,
+    model: &ProviderService,
     ctx: &Ctx,
     ocr_helper: Option<&std::path::Path>,
     cancel: &CancellationToken,
     ocr: OcrLookup,
 ) -> Result<(String, Evaluation), RpcError> {
-    let snapshot = settings
-        .read::<ModalitySettings>(SettingsScope::User, cancel)
+    let snapshot = dim_app_server::settings::read_typed::<ModalitySettings>(
+        settings,
+        SettingsScope::User,
+        cancel,
+    )
+    .await
+    .map_err(settings_error)?;
+    let selectable = model
+        .selectable(SelectableRequest {})
         .await
-        .map_err(settings_error)?;
-    let selectable_models = selectable
-        .selectable_models(cancel.clone())
-        .await
-        .map_err(port_error)?
-        .models;
-    let declared = selectable
-        .selectable_for_modality(cancel.clone())
-        .await
-        .map_err(port_error)?
-        .models;
-    let global = selection
-        .resolve(
-            ModelSelectionRequest::at(None, None).map_err(port_error)?,
-            cancel.clone(),
-        )
+        .map_err(port_error)?;
+    let global = model
+        .resolve(ResolveRequest::default())
         .await
         .ok()
         .map(|selection| ModelId {
@@ -1189,8 +1002,8 @@ pub(crate) async fn evaluate(
         snapshot.revision,
         Evaluation {
             defaults: snapshot.document.defaults,
-            selectable: selectable_models,
-            declared,
+            selectable: selectable.models,
+            declared: selectable.modality,
             global,
             ctx: ctx.clone(),
             implemented: OnceLock::new(),
@@ -1213,7 +1026,6 @@ struct Configure {
     category: String,
     #[serde(default)]
     operation: Option<String>,
-    /// Absent is malformed; `null` clears the key.
     #[serde(default, deserialize_with = "explicit_model")]
     model: Option<Option<ModelId>>,
 }
@@ -1225,10 +1037,6 @@ fn invalid_selection(detail: impl Into<String>) -> RpcError {
     RpcError::app(-32000, "modality_invalid_selection", detail)
 }
 
-/// One operation `modality.configure` writes: its category, the row whose id
-/// is named (the category's first row when the operation is omitted), the
-/// Settings key, and whether the model may come from any operation of the
-/// category.
 struct ConfiguredOperation {
     category: &'static CatalogCategory,
     row: &'static OperationRow,
@@ -1278,9 +1086,6 @@ fn configured_operation(params: &Configure) -> Result<ConfiguredOperation, RpcEr
     })
 }
 
-/// The refusal for a model that is not an available option of the configured
-/// operation: the detail is the reason the snapshot would carry for that
-/// model, so a client reads one vocabulary however it learns the refusal.
 fn selection_refusal(
     evaluation: &Evaluation,
     configured: &ConfiguredOperation,
@@ -1300,13 +1105,10 @@ fn selection_refusal(
     invalid_selection(reason.detail)
 }
 
-/// Process owner of the `modality` Settings source and the `modality.*`
-/// management namespace (Modality §1, A.3).
 pub struct ModalityPlugin {
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     methods: Key<ManagementMethods>,
-    selection: Key<ModelSelectionHost>,
-    selectable: Key<SelectableModelsHost>,
+    model: Key<ProviderService>,
     files: Key<dim_app_server::plugin_files::PluginFiles>,
     options: InstallOptions,
 }
@@ -1315,8 +1117,7 @@ impl ModalityPlugin {
         Ok(Self {
             settings: names.key()?,
             methods: names.key()?,
-            selection: names.key()?,
-            selectable: names.key()?,
+            model: names.key()?,
             files: names.key()?,
             options,
         })
@@ -1330,8 +1131,7 @@ impl DynPlugin for ModalityPlugin {
         vec![
             self.settings.erase(),
             self.methods.erase(),
-            self.selection.erase(),
-            self.selectable.erase(),
+            self.model.erase(),
             self.files.erase(),
         ]
     }
@@ -1339,17 +1139,13 @@ impl DynPlugin for ModalityPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
-            let selection = ctx.require_at(&self.selection)?;
-            let selectable = ctx.require_at(&self.selectable)?;
+            let model = ctx.require_at(&self.model)?;
             let files = ctx.require_at(&self.files)?;
-            settings.register::<ModalitySettings>(ctx)?;
-            // The task layer: one state for the methods, the scheduler and
-            // `modalityTasks` (A.3, A.6).
+            dim_app_server::settings::register_typed::<ModalitySettings>(&settings, ctx)?;
             let shared = Arc::new(engine::Shared::new(
                 files,
                 settings.clone(),
-                selection.clone(),
-                selectable.clone(),
+                model.clone(),
                 ctx.clone(),
                 self.options.clock.clone(),
                 self.options.ocr_helper.clone(),
@@ -1358,8 +1154,6 @@ impl DynPlugin for ModalityPlugin {
             let tasks = Arc::new(ModalityTasks::new(shared.clone()));
             let task_handle = tasks.clone();
             ctx.provide_at(Key::<ModalityTasks>::of(), tasks)?;
-            // The realtime layer: sessions live in this generation and end
-            // with it (§3.3).
             let realtime = Arc::new(Realtime::new(shared.clone(), self.options.realtime));
             let realtime_handle = realtime.clone();
             let cleanup = shared.clone();
@@ -1369,15 +1163,8 @@ impl DynPlugin for ModalityPlugin {
                 cleanup.shutdown().await;
                 Ok(())
             })?;
-            let targets = Arc::new(ModalityTargets::new(shared.clone()));
-            ctx.provide_at(Key::<ModalityTargets>::of(), targets.clone())?;
-            ctx.provide_at(
-                rutis_bridge::session::host_key("modalityTargets"),
-                targets as Arc<dyn rutis_bridge::session::HostDispatch>,
-            )?;
+            ctx.provide(ModalityTargets::new(shared.clone()))?;
             shared.spawn_scheduler();
-            // Startup on every apply (A.6): settle the records this
-            // generation cannot continue before the methods are visible.
             shared.recover().await;
             let context = ctx.clone();
             let ocr_helper = self.options.ocr_helper.clone();
@@ -1388,7 +1175,8 @@ impl DynPlugin for ModalityPlugin {
                 "modality.realtime.event".to_owned(),
                 "modality.realtime.ended".to_owned(),
             ];
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "modality",
                 vec![
@@ -1412,8 +1200,7 @@ impl DynPlugin for ModalityPlugin {
                         origin,
                     } = call;
                     let settings = settings.clone();
-                    let selection = selection.clone();
-                    let selectable = selectable.clone();
+                    let model = model.clone();
                     let context = context.clone();
                     let tasks = task_handle.clone();
                     let ocr_helper = ocr_helper.clone();
@@ -1424,13 +1211,10 @@ impl DynPlugin for ModalityPlugin {
                                 let _: Empty = params(value)?;
                                 let (revision, evaluation) = evaluate(
                                     &settings,
-                                    &selectable,
-                                    &selection,
+                                    &model,
                                     &context,
                                     ocr_helper.as_deref(),
                                     &stopping,
-                                    // The snapshot carries every category,
-                                    // the OCR one included.
                                     OcrLookup::Read,
                                 )
                                 .await?;
@@ -1439,61 +1223,57 @@ impl DynPlugin for ModalityPlugin {
                             "modality.configure" => {
                                 let params: Configure = params(value)?;
                                 let configured = configured_operation(&params)?;
-                                let Some(model) = &params.model else {
+                                let Some(selected) = &params.model else {
                                     return Err(RpcError::invalid(
                                         "model is required; use null to clear the default",
                                     ));
                                 };
                                 let (_, mut evaluation) = evaluate(
                                     &settings,
-                                    &selectable,
-                                    &selection,
+                                    &model,
                                     &context,
                                     ocr_helper.as_deref(),
                                     &stopping,
-                                    // The reply is the same snapshot: every
-                                    // category, the OCR one included.
                                     OcrLookup::Read,
                                 )
                                 .await?;
-                                if let Some(model) = model {
-                                    // A category-wide save is valid when any
-                                    // of the category's rows offers the model.
+                                if let Some(chosen) = selected {
                                     let rows: &[OperationRow] = if configured.category_wide {
                                         configured.category.rows
                                     } else {
                                         std::slice::from_ref(configured.row)
                                     };
-                                    let selected = rows.iter().any(|row| {
+                                    let offered = rows.iter().any(|row| {
                                         evaluation.configurable(
                                             configured.category.name,
                                             row,
-                                            model,
+                                            chosen,
                                         )
                                     });
-                                    if !selected {
+                                    if !offered {
                                         return Err(selection_refusal(
                                             &evaluation,
                                             &configured,
-                                            model,
+                                            chosen,
                                         ));
                                     }
                                 }
                                 let mut document = ModalitySettings {
                                     defaults: evaluation.defaults.clone(),
                                 };
-                                match model {
-                                    Some(model) => {
+                                match selected {
+                                    Some(chosen) => {
                                         document
                                             .defaults
-                                            .insert(configured.key.into(), model.clone());
+                                            .insert(configured.key.into(), chosen.clone());
                                     }
                                     None => {
                                         document.defaults.remove(configured.key);
                                     }
                                 }
-                                let updated = settings
-                                    .update::<ModalitySettings>(
+                                let updated =
+                                    dim_app_server::settings::replace_typed::<ModalitySettings>(
+                                        &settings,
                                         SettingsScope::User,
                                         &params.expected_revision,
                                         document,
@@ -1587,36 +1367,15 @@ impl DynPlugin for ModalityPlugin {
     }
 }
 
-/// Installs Modality as an optional process plugin: the `modality` Settings
-/// source, the `modality.*` management namespace and the `modalityTasks`
-/// process service. The host must register the names of the services it reads
-/// (settings, managementMethods, pluginFiles and Provider's selection and
-/// selectable-model reads), as the App Server's assembly does; when one of
-/// them has no provider, the host still starts and opens Sessions, and only
-/// `modality.*` is unavailable.
 pub fn install(builder: &mut AgentBuilder) {
     install_with(builder, InstallOptions::default());
 }
 
-/// What an installation varies: the clock a generation reads, the bounds on
-/// realtime sessions and the executable host targets run. `Default` is the
-/// product's set; a test injects its own so a lifetime rule or the cap can be
-/// observed without waiting.
 #[derive(Clone)]
 pub struct InstallOptions {
-    /// The clock a generation reads; the wall clock by default. A test
-    /// injects one to control retention.
     pub clock: Arc<dyn Clock>,
-    /// The bounds on realtime sessions a generation enforces; the product's
-    /// set by default.
     pub realtime: RealtimeLimits,
-    /// The executable that serves host targets: this build's own, started
-    /// with the hidden `ocr-helper` subcommand. `None` starts none, and the
-    /// host targets are absent from the snapshot.
     pub ocr_helper: Option<PathBuf>,
-    /// The seam between one host artifact's size check and its copy; the
-    /// product's does nothing. A test injects one to change that work file in
-    /// the window.
     pub artifact: Arc<dyn ArtifactHook>,
 }
 impl Default for InstallOptions {
@@ -1638,11 +1397,9 @@ impl std::fmt::Debug for InstallOptions {
     }
 }
 
-/// [`install`] with what the generation reads; a test injects a clock to
-/// control retention, short realtime bounds to observe their rules, and a
-/// host executable to observe the OCR path.
 pub fn install_with(builder: &mut AgentBuilder, options: InstallOptions) {
     dim_agent_runtime::names::register::<ModalityAdapterService>(builder.catalog_mut(), None);
+    dim_agent_runtime::names::register::<ModalityTargets>(builder.catalog_mut(), None);
     dim_agent_runtime::names::register::<ModalityTasks>(builder.catalog_mut(), None);
     builder.catalog_mut().register_shared("modalityTargets");
     builder.catalog_mut().register_shared("modalityTasks");
@@ -1652,8 +1409,6 @@ pub fn install_with(builder: &mut AgentBuilder, options: InstallOptions) {
     builder.require_feature(session::feature());
 }
 
-/// The management method's cancellation token as the function a data face
-/// method takes: the callback completes when the token is cancelled.
 fn cancelled_when(token: CancellationToken) -> dim_agent_capabilities::host::CancelledFn {
     Arc::new(move || {
         let token = token.clone();
@@ -1684,9 +1439,6 @@ mod understand_tests {
         }
     }
 
-    /// A vision model whose grant admits interactive client sessions only
-    /// (#2189) is never an `image.understand` option, while other vision
-    /// providers are.
     #[test]
     fn session_only_providers_are_not_understand_candidates() {
         assert!(understand_candidate(&vision_model("openai", true)));
@@ -1711,9 +1463,7 @@ mod understand_tests {
         }
     }
 
-    /// An adapter that declares the categories a build implements and serves
-    /// no model: the classification only needs the declaration.
-    struct DeclaredCategories(&'static [&'static str]);
+    pub(super) struct DeclaredCategories(pub(super) &'static [&'static str]);
     impl ModalityAdapter for DeclaredCategories {
         fn available(&self) -> bool {
             true
@@ -1788,9 +1538,6 @@ mod understand_tests {
         (evaluation, disposer)
     }
 
-    /// A home whose only Provider is the ChatGPT plan reports image.generate
-    /// as a configuration fact, with the providers that can serve it, instead
-    /// of claiming no image adapter is in the build (#1929).
     #[tokio::test]
     async fn a_chatgpt_plan_only_home_names_the_plans_missing_image_generation() {
         let category = catalog_category("image").unwrap();
@@ -1814,8 +1561,6 @@ mod understand_tests {
         assert!(reason.detail.contains("Dim account"), "{reason:?}");
         assert!(reason.detail.contains("API-key provider"), "{reason:?}");
 
-        // One model from another provider means the plan is not the only
-        // configuration, and the generic fact answers instead.
         let (mixed, _adapter) = evaluation_with_adapter(
             vec![
                 vision_model("openai-chatgpt", false),
@@ -1834,9 +1579,6 @@ mod understand_tests {
         );
     }
 
-    /// A video-only or speech-only provider can be absent from the chat read;
-    /// the ChatGPT plan's own missing image generation is not the answer when
-    /// another media provider is configured (#1929).
     #[tokio::test]
     async fn a_media_provider_outside_the_chat_read_is_not_a_chatgpt_only_home() {
         let category = catalog_category("image").unwrap();
@@ -1867,7 +1609,6 @@ mod understand_tests {
             );
         }
 
-        // A media model from the plan itself keeps the plan's own answer.
         let (mut plan_media, _adapter) =
             evaluation_with_adapter(vec![vision_model("openai-chatgpt", false)], &["image"]);
         plan_media.declared = vec![ModalityModelSnapshot {
@@ -1887,12 +1628,6 @@ mod understand_tests {
         );
     }
 
-    /// An explicit or saved `image.understand` target on a vision model whose
-    /// grant admits interactive client sessions only (#2189) names that
-    /// restriction, not a missing adapter; the same reason answers both the
-    /// explicit query and the persisted default, automatic selection picks
-    /// another vision model, and the model keeps its vision on the
-    /// conversational route.
     #[tokio::test]
     async fn a_session_only_understand_target_reports_the_session_requirement() {
         let mut chatgpt = vision_model("openai-chatgpt", true);
@@ -1906,7 +1641,6 @@ mod understand_tests {
             .find(|row| row.operation == "understand")
             .unwrap();
 
-        // The explicit and the saved target read the same vocabulary.
         let explicit = evaluation(vec![chatgpt.clone(), other.clone()], Default::default());
         let mut saved_defaults = std::collections::BTreeMap::new();
         saved_defaults.insert(row.key.unwrap().to_owned(), target.clone());
@@ -1921,8 +1655,6 @@ mod understand_tests {
             );
         }
 
-        // The persisted default answers with the same restriction instead of
-        // silently selecting the other vision model.
         let snapshot = saved.operation("image", row);
         let default = snapshot.default.expect("the saved default is listed");
         assert!(!default.available);
@@ -1933,16 +1665,12 @@ mod understand_tests {
             "{reason:?}"
         );
 
-        // Automatic selection still picks the other vision model.
         let automatic = evaluation(vec![chatgpt.clone(), other], Default::default());
         let snapshot = automatic.operation("image", row);
         assert!(snapshot.available, "{:?}", snapshot.reasons);
         let effective = snapshot.effective.expect("an available operation resolves");
         assert_eq!(effective.model_id, "fixture-model");
 
-        // The session-only model is selectable for the conversational route:
-        // it keeps its vision in the capability list, and only the auxiliary
-        // candidates skip it.
         assert!(
             explicit
                 .selectable(&target.provider_id, &target.model_id)

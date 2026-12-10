@@ -1,9 +1,3 @@
-//! The model stacks' consumption of the persisted `compaction` settings
-//! source (#2235 PR 1b): the selection order drives the overlay, an adopted
-//! startup window exempts its request, small values raise to the floor,
-//! read failures pass through, and the decorator shapes the resolution the
-//! way an adopted startup window of the same size does.
-
 use dim_agent_capabilities::compaction_settings::{
     CompactionContextModel, CompactionSettingsCell, CompactionSettingsError,
     CompactionSettingsHost, inject_window, overlay_window,
@@ -54,7 +48,6 @@ async fn selection_drives_the_overlay_in_order() {
     let document: CompactionSettings =
         serde_json::from_str(r#"{"default":"40%","models":{"p/m":"400k","m":50000}}"#).unwrap();
     let host = host_with(document);
-    // exact key wins, 400k soft-caps above the 128k window
     assert_eq!(
         overlay_window(
             &host,
@@ -66,7 +59,6 @@ async fn selection_drives_the_overlay_in_order() {
         None,
         "400k is wider than the window and falls back to the model default"
     );
-    // bare model key
     assert_eq!(
         overlay_window(
             &host,
@@ -77,7 +69,6 @@ async fn selection_drives_the_overlay_in_order() {
         .await,
         Some((50_000, None))
     );
-    // default percent: 40% of 128k
     assert_eq!(
         overlay_window(
             &host,
@@ -101,7 +92,6 @@ async fn an_explicit_startup_window_exempts_the_request() {
         None,
         "an adopted startup token window is not overridden"
     );
-    // explicit auto: no value, but the explicit fact exempts
     let mut auto_request = bare_request("p", "m");
     inject_window_into(&mut auto_request, 64_000);
     auto_request
@@ -125,7 +115,6 @@ async fn an_explicit_startup_window_exempts_the_request() {
         None,
         "an explicit startup auto is not overridden"
     );
-    // a bare startup (only model/effort selected) is still overlaid
     let mut request = bare_request("p", "m");
     request
         .metadata
@@ -212,7 +201,6 @@ async fn the_decorator_injects_the_shaped_window() {
         model.compaction_budget() < plain.compaction_budget(),
         "the persisted 64k window shapes below the physical budget"
     );
-    // without the host the request resolves untouched
     let undecorated = CompactionContextModel::new(
         Arc::new(dim_agent_capabilities::context_model::ProductContextModel),
         CompactionSettingsCell::default(),

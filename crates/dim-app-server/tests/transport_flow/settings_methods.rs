@@ -1,12 +1,8 @@
-//! Declared Settings sources through a TypeScript row loaded on C4's path
-//! (settings-service §11): the row registers source `example` when it
-//! starts, its owner code uses `settings`, and local clients use
-//! `settings.*`.
 use super::*;
 use dim_agent_runtime::Names;
 use dim_app_server::{
     session_typescript::SessionTypeScriptConfig,
-    settings::{SettingsChanged, SettingsService, SourceDeclaration, settings_changes},
+    settings::{Settings, SettingsChanged, SourceDeclaration, settings_changes},
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, DynPlugin, Effect, Key, TypeKey};
@@ -20,8 +16,6 @@ fn repository() -> PathBuf {
         .canonicalize()
         .unwrap()
 }
-/// The owner row; its code registers source `example` (or the sources of
-/// `config.settings`) when it starts.
 fn owner_row(id: &str) -> Value {
     json!({
         "id": id,
@@ -66,8 +60,6 @@ fn config(home: &std::path::Path, session_typescript: SessionTypeScriptConfig) -
         ..Default::default()
     }
 }
-/// A protected local profile without a TypeScript row: the client methods, the
-/// authorization map and `session.create` need no runtime of their own.
 fn local_config(home: &std::path::Path) -> ServerConfig {
     ServerConfig {
         model_catalog: Some(configured_models()),
@@ -75,8 +67,6 @@ fn local_config(home: &std::path::Path) -> ServerConfig {
         ..Default::default()
     }
 }
-/// The `--model-config` catalog: one selectable model, so `session.create`
-/// resolves a model without a product home. No request reaches it.
 fn configured_models() -> Arc<dim_agent_aimux::AimuxModels> {
     let file: dim_agent_aimux::config::ModelConfigFile = serde_json::from_value(json!({
         "defaultModel": {"providerId":"local","modelId":"main"},
@@ -98,9 +88,7 @@ fn configured_models() -> Arc<dim_agent_aimux::AimuxModels> {
     Arc::new(dim_agent_aimux::AimuxModels::from_config(file).unwrap())
 }
 
-/// Registers a declared source with project scope, the way a C4 owner row does
-/// (§3.1): `settings.read`/`settings.update` need one to take `{project: root}`.
-struct ProjectSource(Key<SettingsService>);
+struct ProjectSource(Key<Settings>);
 impl ProjectSource {
     fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self(names.key()?))
@@ -115,7 +103,8 @@ impl DynPlugin for ProjectSource {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.require_at(&self.0)?.register_declared(
+            let settings = ctx.require_at(&self.0)?;
+            settings.register(
                 ctx,
                 SourceDeclaration {
                     source: "example".into(),
@@ -138,7 +127,6 @@ impl DynPlugin for ProjectSource {
 
 #[derive(Clone)]
 struct Changes(Arc<tokio::sync::watch::Sender<Vec<SettingsChanged>>>);
-/// A Session part with a Rust listener on `settings_changes("example")`.
 struct Probe(Changes);
 impl Plugin for Probe {
     type Deps = ();
@@ -160,8 +148,6 @@ impl Plugin for Probe {
     }
 }
 
-/// Reads `source` once its owner row has started and registered it: the
-/// row applies after native startup, and the source appears only then.
 pub(super) async fn registered(client: &mut Client, source: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -178,7 +164,6 @@ pub(super) async fn registered(client: &mut Client, source: &str) -> Value {
     .unwrap()
 }
 
-/// A call to the owner's Session method; the `settings` envelope it returned.
 async fn owner(client: &mut Client, session: &str, method: &str, mut params: Value) -> Value {
     params["sessionId"] = json!(session);
     let reply = client
@@ -188,8 +173,6 @@ async fn owner(client: &mut Client, session: &str, method: &str, mut params: Val
     reply["result"].clone()
 }
 
-/// §11 items 1–3 with the owner code running in the Node runtime, and §4.5
-/// event delivery to that TypeScript part.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_settings_typescript_owner_reads_and_writes() {
@@ -230,7 +213,11 @@ async fn node_settings_typescript_owner_reads_and_writes() {
 
     let read = owner(&mut client, &session, "read", user.clone()).await;
     assert_eq!(read["ok"], true, "{read}");
-    assert_eq!(read["value"]["document"], json!({"maxResults": 5}));
+    assert_eq!(read["value"], json!({"maxResults": 5}));
+    let wrong_id = json!({"source":{"instance":"0","source":"example"},"scope":"user"});
+    let invalid_read = owner(&mut client, &session, "read", wrong_id.clone()).await;
+    assert_eq!(invalid_read["ok"], false, "{invalid_read}");
+    assert_eq!(invalid_read["error"]["code"], "invalid", "{invalid_read}");
     let loader = server.service::<rutis_loader::Loader>().unwrap();
     let id = loader
         .get(OWNER)
@@ -239,43 +226,75 @@ async fn node_settings_typescript_owner_reads_and_writes() {
         .unwrap()
         .instance()
         .to_string();
-    let declarations = owner(&mut client, &session, "declared", json!({"instanceId":id})).await;
+    let declarations = owner(&mut client, &session, "declared", json!({"instance":id})).await;
+    let fixture_sources: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../runtime/fixtures/settings-owner.settings.json"
+    ))
+    .unwrap();
+    let expected_declarations: Vec<Value> = fixture_sources
+        .iter()
+        .map(|declaration| {
+            json!({
+                "id": {"instance": id, "source": declaration["source"]},
+                "schema": declaration["schema"],
+                "project": declaration.get("projectFile").is_some(),
+                "userOnly": declaration.get("userOnly").cloned().unwrap_or_else(|| json!([])),
+                "writeOnlyHint": true,
+            })
+        })
+        .collect();
+    assert_eq!(declarations, json!(expected_declarations));
     assert_eq!(
-        declarations,
-        serde_json::from_str::<Value>(include_str!(
-            "../../../../runtime/fixtures/settings-owner.settings.json"
-        ))
-        .unwrap()
-    );
-    assert_eq!(
-        owner(&mut client, &session, "declared", json!({"instanceId":"0"})).await,
+        owner(&mut client, &session, "declared", json!({"instance":"0"})).await,
         json!([])
     );
-    let first = read["value"]["revision"].clone();
+    let user_read = owner(&mut client, &session, "read_user", user.clone()).await;
+    assert_eq!(user_read["ok"], true, "{user_read}");
+    assert_eq!(user_read["value"]["document"], json!({"maxResults": 5}));
+    let first = user_read["value"]["revision"].clone();
     let write = |revision: &Value, document: Value| json!({"source":"example","scope":"user","expectedRevision":revision,"document":document});
     let written = owner(
         &mut client,
         &session,
-        "update",
-        write(&first, json!({"maxResults": 7})),
+        "change",
+        json!({"source":"example","scope":"user","document":{"maxResults": 7}}),
     )
     .await;
-    assert_eq!(
-        written["value"]["document"],
-        json!({"maxResults": 7}),
-        "{written}"
-    );
-    let second = written["value"]["revision"].clone();
+    assert_eq!(written["ok"], true, "{written}");
+    assert_eq!(written["value"], json!({"maxResults": 7}), "{written}");
+    let after_first = owner(&mut client, &session, "read_user", user.clone()).await;
+    assert_eq!(after_first["ok"], true, "{after_first}");
+    let second = after_first["value"]["revision"].clone();
     assert_ne!(second, first);
-    for (document, revision, code) in [
-        (json!({"maxResults": 8}), &first, "conflict"),
-        (json!({"maxResults": 0}), &second, "invalid_document"),
-    ] {
-        let rejected = owner(&mut client, &session, "update", write(revision, document)).await;
-        assert_eq!(rejected["ok"], false, "{rejected}");
-        assert_eq!(rejected["error"]["code"], code, "{rejected}");
-    }
-    let read = owner(&mut client, &session, "read", user.clone()).await;
+
+    let conflict = owner(
+        &mut client,
+        &session,
+        "replace_user",
+        write(&first, json!({"maxResults": 8})),
+    )
+    .await;
+    assert_eq!(conflict["ok"], false, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "conflict", "{conflict}");
+    let bad_doc = owner(
+        &mut client,
+        &session,
+        "change",
+        json!({"source":"example","scope":"user","document":{"maxResults": 0}}),
+    )
+    .await;
+    assert_eq!(bad_doc["ok"], false, "{bad_doc}");
+    assert_eq!(bad_doc["error"]["code"], "invalid_document", "{bad_doc}");
+    let bad_id = owner(
+        &mut client,
+        &session,
+        "change",
+        json!({"source":{"instance":"0","source":"example"},"scope":"user","document":{"maxResults": 8}}),
+    )
+    .await;
+    assert_eq!(bad_id["ok"], false, "{bad_id}");
+    assert_eq!(bad_id["error"]["code"], "invalid", "{bad_id}");
+    let read = owner(&mut client, &session, "read_user", user.clone()).await;
     assert_eq!(read["value"]["revision"], second);
 
     let service = json!({"kind":"web","apiKey":"web-search"});
@@ -290,26 +309,50 @@ async fn node_settings_typescript_owner_reads_and_writes() {
     let rejected = owner(
         &mut client,
         &session,
-        "update",
-        write(
-            &third,
-            json!({"maxResults": 7, "searchService": {"kind":"other","apiKey":"web-search"}}),
-        ),
+        "change",
+        json!({
+            "source":"example","scope":"user",
+            "document":{"maxResults": 7, "searchService": {"kind":"other","apiKey":"web-search"}}
+        }),
     )
     .await;
-    assert_eq!(rejected["error"]["code"], "user_only_field", "{rejected}");
+    assert_eq!(rejected["ok"], false, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "user_only", "{rejected}");
+    let refused = owner(
+        &mut client,
+        &session,
+        "change",
+        json!({
+            "source":"example","scope":"user",
+            "reject":{"code":"owner_rule","message":"refused by owner"}
+        }),
+    )
+    .await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"]["code"], "rejected", "{refused}");
+    assert_eq!(
+        refused["error"]["data"]["reason"], "owner_rule",
+        "{refused}"
+    );
     let kept = owner(
         &mut client,
         &session,
-        "update",
-        write(&third, json!({"maxResults": 9, "searchService": service})),
+        "change",
+        json!({
+            "source":"example","scope":"user",
+            "document":{"maxResults": 9, "searchService": service}
+        }),
     )
     .await;
     assert_eq!(kept["ok"], true, "{kept}");
-    let fourth = kept["value"]["revision"].clone();
+    assert_eq!(
+        kept["value"],
+        json!({"maxResults": 9, "searchService": service})
+    );
+    let after_kept = owner(&mut client, &session, "read_user", user.clone()).await;
+    let fourth = after_kept["value"]["revision"].clone();
+    assert_ne!(fourth, third);
 
-    // Item 3: one change per successful write on either path, none for a
-    // rejected one, in the §4.5 shape.
     let changed = tokio::time::timeout(
         Duration::from_secs(5),
         changes.wait_for(|log| log.len() >= 3),
@@ -329,9 +372,6 @@ async fn node_settings_typescript_owner_reads_and_writes() {
 
     assert_eq!(log.0.borrow().len(), 3);
 
-    // §4.5 delivery: the TypeScript part listens to `settings/example` and
-    // `settings/projects` with `ctx.on`, and receives the same changes in
-    // commit order, and a project authorized after it loaded.
     let delivered = |events: &Value, name: &str| -> Vec<Value> {
         events
             .as_array()
@@ -373,10 +413,6 @@ async fn node_settings_typescript_owner_reads_and_writes() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// The client path (§4.3) and the registration boundary (§3.1, §11 item 5):
-/// local connections read and write registered sources, Rust sources and
-/// paired devices are not served, and invalid or conflicting registrations
-/// fail the registering row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_settings_clients_and_declaration_boundaries() {
@@ -470,7 +506,7 @@ async fn node_settings_clients_and_declaration_boundaries() {
             failing(vec![declaration(), declaration()]),
             "settings source example",
         ),
-        (failing(vec![malformed]), "settings request"),
+        (failing(vec![malformed]), "unknown field"),
     ] {
         let (server, _) =
             launch_with_agent(Arc::new(MockTools), config(&home, rows(vec![row]))).await;
@@ -500,12 +536,6 @@ async fn node_settings_clients_and_declaration_boundaries() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// §4.3 discovery is local-only by admission: an authenticated Web entry
-/// connection is answered `unknown_method` for `settings.sources`, while the
-/// allowlisted `settings.read` still serves `model-log`. The guarantee is the
-/// absence of `settings.sources` from `WEB_MANAGEMENT_METHODS` and from the
-/// per-source admission of `settings.read`/`settings.update`, so the entry's
-/// `||` branch denies it by decision, not by oversight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_web_entry_is_not_served_settings_sources() {
     let home = product_home();
@@ -573,9 +603,6 @@ async fn a_web_entry_is_not_served_settings_sources() {
     let _ = std::fs::remove_dir_all(&assets);
 }
 
-/// §4.3: `settings.projects` is the read of the map a client needs to pass
-/// `{project: root}`. It grows with every authorization — including one a
-/// Session never made — and it is not pushed: one read answers it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_client_lists_authorized_project_roots() {
     let home = product_home();
@@ -616,7 +643,6 @@ async fn a_local_client_lists_authorized_project_roots() {
     assert_eq!(projects[0]["cwd"], json!(cwd));
     let root = projects[0]["root"].as_u64().expect("root number");
 
-    // The listed root is exactly the scope `settings.read` takes.
     let read = client
         .rpc(
             "settings.read",
@@ -627,14 +653,12 @@ async fn a_local_client_lists_authorized_project_roots() {
     assert_eq!(read["result"]["revision"], "missing");
     assert_eq!(read["result"]["document"], json!({"maxResults": 5}));
 
-    // Authorizing the same cwd again adds no duplicate.
     assert_ok(&client.rpc("session.create", json!({"cwd": project})).await);
     assert_eq!(
         client.rpc("settings.projects", json!({})).await["result"],
         listed["result"]
     );
 
-    // A root this process never authorized is not a scope.
     let unknown = client
         .rpc(
             "settings.read",
@@ -643,8 +667,6 @@ async fn a_local_client_lists_authorized_project_roots() {
         .await;
     assert_eq!(unknown["error"]["data"]["appError"], "invalid_params");
 
-    // A root authorized for a cwd with no Session is listed too: the read is
-    // Settings' map, not the Session directory.
     assert_ok(&client.rpc("hooks.catalog", json!({"cwd": hook_only})).await);
     let listed = client.rpc("settings.projects", json!({})).await;
     let projects = listed["result"]["projects"].as_array().unwrap();
@@ -670,9 +692,6 @@ async fn a_local_client_lists_authorized_project_roots() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// §4.1/§4.3: a root is a number this process assigned, never a durable
-/// identity. A restarted daemon on the same home lists nothing until
-/// something authorizes a project again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn project_roots_are_process_local_across_a_restart() {
     let home = product_home();

@@ -1,4 +1,3 @@
-//! Disposable Session bindings; configured MCP sources and their publisher are unchanged.
 use super::{
     McpConnection,
     config::{self, McpServerSettings},
@@ -36,9 +35,6 @@ use tokio_util::task::TaskTracker;
 pub(super) const LEASE: Duration = Duration::from_secs(30);
 const NAMESPACE: &str = "session.mcp_temporary";
 
-/// A temporary binding is the client's own document, so every reference
-/// expands with `Origin::User`: no field is guarded and no credential names
-/// are needed.
 fn temporary_expansion(configuration: &McpServerSettings) -> McpServerSettings {
     config::expand(
         configuration,
@@ -69,8 +65,6 @@ struct Binding {
     view: FiberView,
     deadline: Mutex<Instant>,
     ready: watch::Receiver<Option<Result<(), RpcError>>>,
-    /// The connection that supplied this binding, adopted only while none is
-    /// recorded or the recorded one has closed.
     owner: McpBindingOwner,
 }
 type Bindings = Arc<Mutex<BTreeMap<uuid::Uuid, Arc<Binding>>>>;
@@ -80,8 +74,6 @@ fn failed() -> RpcError {
         "Temporary MCP server initialization or connection failed",
     )
 }
-/// The same refusal with the server's cause appended, so a refused tool list
-/// names the tool and the schema path.
 fn failed_because(error: &McpServerError) -> RpcError {
     RpcError::service(
         "mcp_binding_failed",
@@ -218,7 +210,8 @@ impl DynPlugin for TemporaryMcp {
             let context = ctx.clone();
             let (session, tools, lifecycle) =
                 (self.session, self.tools.clone(), self.lifecycle.clone());
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 NAMESPACE,
                 ["attach", "renew", "detach"]
@@ -424,7 +417,7 @@ impl DynPlugin for BindingPlugin {
             })?;
             let prefix = format!("temporary_mcp_{}", self.id.simple());
             let sets = Arc::new(Mutex::new(Vec::new()));
-            registry.register_source(ctx, &prefix, Arc::new(Tools(sets.clone())))?;
+            ToolRegistry::register_source(&registry, ctx, &prefix, Arc::new(Tools(sets.clone())))?;
             let mut connections = Vec::new();
             for (name, configuration) in &self.servers {
                 let id = format!("temporary:{}:{name}", self.id);
@@ -445,11 +438,12 @@ impl DynPlugin for BindingPlugin {
                     Arc::new(McpConnection::temporary(service)),
                 ));
             }
-            let (ready, changed, ctx, session) = (
+            let (ready, changed, ctx, session, snapshotter) = (
                 self.ready.clone(),
                 self.changed.clone(),
                 ctx.clone(),
                 self.session,
+                registry.clone(),
             );
             let owner = self.owner.clone();
             let files = self.files.clone();
@@ -482,7 +476,7 @@ impl DynPlugin for BindingPlugin {
                             let next = connections
                                 .iter()
                                 .zip(&lists)
-                                .map(|((id, name, connection), tools)| {
+                                .map(|((id, display_server, connection), tools)| {
                                     Arc::new(ToolSourceSet {
                                         key: format!("{prefix}:{id}"),
                                         version: uuid::Uuid::new_v4().to_string(),
@@ -499,7 +493,7 @@ impl DynPlugin for BindingPlugin {
                                                     McpToolProvenance {
                                                         origin: McpToolOrigin {
                                                             source: McpToolSource::Temporary,
-                                                            server: name.clone(),
+                                                            server: display_server.clone(),
                                                             tool: tool.name.clone(),
                                                             owner: None,
                                                         },
@@ -518,6 +512,7 @@ impl DynPlugin for BindingPlugin {
                             ctx.emit(changed).map_err(|_| failed())?;
                             previous = Some(lists);
                         }
+                        let _ = snapshotter.declarations();
                         ready.send_replace(Some(Ok(())));
                         tokio::select! {
                             () = stop.cancelled()=>return Ok(()),

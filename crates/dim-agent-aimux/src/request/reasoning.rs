@@ -1,7 +1,7 @@
 use super::error;
 use crate::config::ProviderKind;
-use aimux_core::options::CallOptions;
-use aimux_core::shared::provider_namespace;
+use aimux_provider::options::CallOptions;
+use aimux_provider::shared::provider_namespace;
 use dim_agent_capabilities::host::HostError;
 use dim_agent_types::{ModelConfig, ModelRequest, ThinkingType};
 use serde_json::{Map, Value, json};
@@ -28,9 +28,6 @@ pub(super) fn apply(
     ) {
         return super::native::apply(request, config, kind, options);
     }
-    // Both Chat protocols are served by the OpenAI-compatible Chat model, so
-    // the provider-options namespace is the provider name the adapter creates
-    // it with: `openai` for the native protocol, the preset otherwise.
     let namespace = match kind {
         ProviderKind::OpenaiChat => "openai",
         ProviderKind::OpenaiCompatible => preset.unwrap_or("openai"),
@@ -225,10 +222,6 @@ pub(super) fn apply(
                 "must not be empty",
             ));
         }
-        // The compatible Chat model forwards a namespace key it does not
-        // consume to the request body, so the wire spelling is written here.
-        // The OpenAI Chat model reads the camelCase setting and writes the
-        // same body field itself.
         let key = if *kind == ProviderKind::OpenaiChat {
             "serviceTier"
         } else {
@@ -236,8 +229,6 @@ pub(super) fn apply(
         };
         fields.insert(key.into(), Value::String(tier.to_owned()));
         if *kind == ProviderKind::OpenaiChat {
-            // The OpenAI Chat model gates `serviceTier` on the model id; the
-            // catalogue and the account entitlement are the authority here.
             fields.insert("forceServiceTier".into(), Value::Bool(true));
         }
     }

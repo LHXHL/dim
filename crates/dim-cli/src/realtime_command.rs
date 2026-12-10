@@ -1,10 +1,3 @@
-//! `realtime [--operation voice] [--model PROVIDER/MODEL]`: one realtime
-//! session over this connection (Modality A.3, §3.3).
-//!
-//! The session's events and its end print as one JSON line each; stdin lines
-//! are sent as text frames, so the first line a client pipes in can be the
-//! provider session's `session.update`. Stdin EOF or Ctrl+C closes the
-//! session; a direct transport prints the connection and holds instead.
 use crate::client::{Client, Message};
 use crate::plugins::Signals;
 use crate::{Result, args::Options};
@@ -12,7 +5,6 @@ use dim_agent_types::ModelId;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-/// `PROVIDER/MODEL`, as every CLI model reference is written.
 fn model_id(reference: &str) -> Result<ModelId> {
     let Some((provider_id, model_id)) = reference.split_once('/') else {
         return Err("--model must be PROVIDER/MODEL".into());
@@ -26,7 +18,6 @@ fn model_id(reference: &str) -> Result<ModelId> {
     })
 }
 
-/// One line of the session's output, flushed so a pipe sees it at once.
 fn print_line(output: &mut impl std::io::Write, value: &Value) -> Result<()> {
     serde_json::to_writer(&mut *output, value)?;
     output.write_all(b"\n")?;
@@ -34,9 +25,6 @@ fn print_line(output: &mut impl std::io::Write, value: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Ends the session the way the client asks, and returns the request's id: the
-/// reply is read in the loop, so `not_found` (the session had already ended)
-/// is not this command's error.
 async fn send_close(client: &mut Client, connection_id: &str) -> Result<u64> {
     client
         .send(
@@ -46,16 +34,12 @@ async fn send_close(client: &mut Client, connection_id: &str) -> Result<u64> {
         .await
 }
 
-/// What one loop iteration waits on. The select only records the step, so the
-/// client is free for the send or the close the step then performs.
 enum Step {
     Signal,
     Line(std::io::Result<Option<String>>),
     Message(dim_client::Result<Message>),
 }
 
-/// How long the command keeps reading after it asks to close: the events in
-/// flight and the session's `ended` are still worth printing.
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub async fn run(client: &mut Client, options: &Options, operation: &str) -> Result<i32> {
@@ -69,8 +53,6 @@ pub async fn run(client: &mut Client, options: &Options, operation: &str) -> Res
     .await
 }
 
-/// [`run`] over the streams a caller gives it: the product passes the
-/// process's own stdin and stdout, and a test a piped session and a buffer.
 pub(crate) async fn run_with<R, W>(
     client: &mut Client,
     options: &Options,
@@ -90,10 +72,7 @@ where
     }
     let id = client.send("modality.realtime.open", params).await?;
     let result = tokio::select! {
-        // An error reply is the command's own error: the client prints it and
-        // this exits 1.
         reply = client.response(id) => reply?,
-        // Before the open reply, Ctrl+C is the shell's 130.
         _ = signals.received() => return Ok(130),
     };
     let connection_id = result["connectionId"]
@@ -102,15 +81,12 @@ where
         .to_owned();
     let direct = result["transport"] == "direct";
     if direct {
-        // The caller talks to the provider's own transport from here.
         print_line(
             &mut output,
             result.get("connection").unwrap_or(&Value::Null),
         )?;
     }
     let mut stdin = BufReader::new(input).lines();
-    // The id of the close request this command sent; stdin is spent from then
-    // on and only the session's end finishes the command.
     let mut closing: Option<u64> = None;
     loop {
         let step = match closing {
@@ -128,7 +104,6 @@ where
         match step {
             Step::Signal => closing = Some(send_close(client, &connection_id).await?),
             Step::Line(line) => match line? {
-                // Stdin EOF closes the session.
                 None => closing = Some(send_close(client, &connection_id).await?),
                 Some(line) => {
                     if direct || line.trim().is_empty() {
@@ -158,12 +133,10 @@ where
                 },
                 Message::Response { id, result } => {
                     if Some(id) == closing {
-                        // `not_found`: the session had already ended.
                         if result.is_err() {
                             return Ok(0);
                         }
                     } else if let Err(error) = result {
-                        // A send's reply: an error ends the command.
                         eprintln!("{}", error.message);
                         return Ok(1);
                     }
@@ -175,10 +148,6 @@ where
 
 #[cfg(all(test, unix))]
 mod tests {
-    //! The command against a scripted daemon: the CLI still speaks only the
-    //! protocol, so these tests link no App Server. The product composition —
-    //! the built binary, the real daemon and the built-in adapter — is proven
-    //! in `crates/dimcode/tests/cli_flow/realtime.rs`.
     use super::*;
     use dim_client::{ConnectionConfig, Server};
     use std::io::{BufRead, BufReader, Write as _};
@@ -188,10 +157,8 @@ mod tests {
     use std::time::{Duration, Instant};
     use tokio::io::AsyncWriteExt;
 
-    /// How long one scripted step waits before it fails instead of hanging.
     const PATIENCE: Duration = Duration::from_secs(10);
 
-    /// The daemon's hello, as a compatible server sends it.
     fn hello_result() -> Value {
         json!({
             "instanceId": "scripted",
@@ -202,7 +169,6 @@ mod tests {
         })
     }
 
-    /// One scripted daemon and the home its socket sits in.
     struct Script {
         home: tempfile::TempDir,
         socket: PathBuf,
@@ -210,8 +176,6 @@ mod tests {
     }
 
     impl Script {
-        /// Binds the socket, then runs `flow` on the one connection the CLI
-        /// opens. Binding first means a client can connect at once.
         fn start(flow: impl FnOnce(&mut Wire) + Send + 'static) -> Self {
             let home = tempfile::tempdir().unwrap();
             let socket = home.path().join("daemon.sock");
@@ -231,7 +195,6 @@ mod tests {
             }
         }
 
-        /// A connected client, past the handshake every CLI action starts with.
         async fn client(&self) -> Client {
             let config = ConnectionConfig {
                 endpoint: self.socket.clone(),
@@ -253,7 +216,6 @@ mod tests {
             self.home.path()
         }
 
-        /// Surfaces a scripted assertion that failed in the daemon's thread.
         fn join(&mut self) {
             if let Some(daemon) = self.daemon.take() {
                 daemon.join().unwrap();
@@ -261,7 +223,6 @@ mod tests {
         }
     }
 
-    /// The daemon's side of the connection: JSON-RPC frames, one line each.
     struct Wire(BufReader<std::os::unix::net::UnixStream>);
 
     impl Wire {
@@ -269,7 +230,6 @@ mod tests {
             self.next_frame().expect("the CLI closed before a frame")
         }
 
-        /// The next request, or `None` when the CLI closed first.
         fn next_frame(&mut self) -> Option<Value> {
             let deadline = Instant::now() + PATIENCE;
             let mut line = String::new();
@@ -339,7 +299,6 @@ mod tests {
         Options::parse(arguments.into_iter()).unwrap()
     }
 
-    /// The command's stdout as JSON lines.
     fn lines(output: Vec<u8>) -> Vec<Value> {
         String::from_utf8(output)
             .unwrap()
@@ -350,8 +309,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_prints_events_and_closes_on_eof() {
-        // The frame reaches the daemon before stdin ends, so the close the
-        // test asserts is the EOF's and not a race.
         let (sent, sent_rx) = std::sync::mpsc::channel();
         let mut script = Script::start(move |wire| {
             let hello = wire.frame();
@@ -383,7 +340,6 @@ mod tests {
                 "modality.realtime.event",
                 json!({"connectionId": "rc_1", "event": {"type": "response.text.delta", "delta": "hi"}}),
             );
-            // Stdin's EOF closes the session.
             let close = wire.frame();
             assert_eq!(close["method"], "modality.realtime.close");
             assert_eq!(close["params"]["connectionId"], "rc_1");
@@ -435,7 +391,6 @@ mod tests {
             let open = wire.frame();
             assert_eq!(open["method"], "modality.realtime.open");
             wire.error(&open, "No available adapter serves realtime.voice");
-            // Nothing follows an error reply.
             assert!(
                 wire.next_frame().is_none(),
                 "the command sent after an error reply"
@@ -444,7 +399,6 @@ mod tests {
         let mut client = script.client().await;
         let mut output = Vec::new();
         let options = options(script.home(), None);
-        // `run_cli` prints this error and exits 1.
         let error = run_with(&mut client, &options, "voice", &b""[..], &mut output)
             .await
             .expect_err("an error reply is the command's error");

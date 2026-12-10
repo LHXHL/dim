@@ -8,8 +8,8 @@ use crate::{
     host::*,
     input_queue::InputQueuePlugin,
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, NoCommandRules, PermissionPlugin},
-    prompt::{InitialPromptConfiguration, PromptPlugin},
+    permission::{PermissionPlugin, PermissionRules},
+    prompt::PromptPlugin,
     prompt_sources::PromptSourcesConfig,
     session_broadcast::{SessionBroadcastEndPlugin, SessionBroadcastPlugin},
     summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
@@ -22,14 +22,10 @@ use dim_agent_runtime::{AgentBuilder, Feature, Names};
 use rutis::Error;
 use std::sync::Arc;
 
-/// The same timeline factories apply to main and every future branch.
 pub fn install(builder: &mut AgentBuilder) {
     install_with_prompt(builder, Arc::new(EmptyPromptHost), None);
 }
 
-/// [`install`] with the branch texts at a given factory configuration, for
-/// flows that test a member
-/// ([timeline branches §12.4](../../../docs/design/timeline-branches.md#124-texts-and-their-classes)).
 pub fn install_with_branch_config(builder: &mut AgentBuilder, branch_text: BranchToolConfig) {
     install_profile(
         builder,
@@ -54,7 +50,6 @@ pub fn install_with_prompt(
     );
 }
 
-/// Install the same execution loop with process-owned network model services.
 pub fn install_with_process_model(builder: &mut AgentBuilder) {
     install_profile(
         builder,
@@ -72,16 +67,11 @@ fn install_profile(
     model: fn(&Names<'_>) -> Result<ModelProviderPlugin, Error>,
     branch_text: BranchToolConfig,
 ) {
-    builder
-        .session_data_value(Arc::new(PromptHost(host)))
-        .session_value(Arc::new(InitialPromptConfiguration::fixed(initial)))
-        .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))));
+    crate::prompt_sources::install_fixed(builder, host, initial);
+    builder.session_value(Arc::new(PermissionRules::empty()));
     install_with_prompt_capability_and_branch(builder, model, true, branch_text);
 }
 
-/// Installs the same capabilities without binding `PromptHost` or
-/// `InitialPromptConfiguration`: a Session capability such as PromptSources
-/// provides both. The host binds `CommandRules`.
 pub fn install_with_prompt_capability(
     builder: &mut AgentBuilder,
     model: fn(&Names<'_>) -> Result<ModelProviderPlugin, Error>,
@@ -89,8 +79,6 @@ pub fn install_with_prompt_capability(
     install_with_prompt_capability_and_branch(builder, model, true, BranchToolConfig::default());
 }
 
-/// Base variant without the branch tool; used by the minimal execution
-/// assembly where the branch tool is not part of the contract.
 pub fn install_with_prompt_capability_no_branch(
     builder: &mut AgentBuilder,
     model: fn(&Names<'_>) -> Result<ModelProviderPlugin, Error>,
@@ -224,10 +212,6 @@ fn install_with_prompt_capability_and_branch(
     }
 }
 
-/// Product profile of the minimal execution assembly: only `execute` as the
-/// local tool, with Skills and prompt sources. No workspace tools, no wait,
-/// no branch tool. The host binds `CommandRules`. See
-/// `docs/design/appserver/minimal-execution.md`.
 pub fn install_minimal_execution(
     builder: &mut AgentBuilder,
     model: fn(&Names<'_>) -> Result<ModelProviderPlugin, Error>,
@@ -252,13 +236,6 @@ pub fn install_minimal_execution(
     crate::skills::install(builder);
 }
 
-/// Product profile of the local execution and context capabilities. The
-/// composition root also registers the process plugins `HostPlatformPlugin`
-/// and `SkillsCatalogPlugin`, plus the product
-/// `SkillSettingsHost`, and binds the Session `CommandRules`. A new
-/// Session adopts `SessionConfig.model` with its prompt sources. `branch_text`
-/// is the branch tool's factory configuration: the product passes its
-/// defaults, and an evaluation passes a candidate description.
 pub fn install_local_execution(
     builder: &mut AgentBuilder,
     model: fn(&Names<'_>) -> Result<ModelProviderPlugin, Error>,
@@ -274,9 +251,6 @@ pub fn install_local_execution(
     );
 }
 
-/// [`install_local_execution`] with PromptSources' factory configuration:
-/// the product passes its defaults, and an evaluation passes a candidate base
-/// prompt (model-prompts §8.1).
 pub fn install_local_execution_with(
     builder: &mut AgentBuilder,
     model: fn(&Names<'_>) -> Result<ModelProviderPlugin, Error>,
@@ -306,11 +280,6 @@ pub fn install_local_execution_with(
     crate::skills::install(builder);
 }
 
-/// Installs ContextCompaction for a model that compacts: window facts from
-/// `model`, the summary strategy with `config`, and the `session.context`
-/// methods (ContextCompaction §4). `config` is the strategy's factory
-/// configuration; the product passes its defaults, and an evaluation passes a
-/// candidate prompt in `system_prompt` (ContextCompaction §13.5).
 pub fn install_compaction(
     builder: &mut AgentBuilder,
     model: Arc<dyn ResolveContextModel>,
@@ -332,8 +301,6 @@ pub fn install_compaction(
         );
 }
 
-/// A `ToolHost` with no host tools: the minimal profile's only tool is
-/// `execute`, registered by [`crate::shell_tools`].
 pub struct NoTools;
 
 impl ToolDriver for NoTools {
@@ -355,18 +322,15 @@ impl ToolDriver for NoTools {
     }
 }
 
-/// Installs `driver` as the Session `ToolHost`.
 pub fn tool_host(builder: &mut AgentBuilder, driver: Arc<dyn ToolDriver>) {
     crate::register_names(builder);
-    builder.session_value(Arc::new(ToolHost(driver)));
+    builder.session_value(Arc::new(ToolHost::new(driver)));
 }
 
-/// Use this with a custom `ToolHost` binding, e.g. [`tool_host`].
 pub fn mock_model_hosts(builder: &mut AgentBuilder) {
     mock_model_hosts_with_history(builder, HistoryRenderer::default());
 }
 
-/// Configure a pure history renderer without installing a duplicate binding.
 pub fn mock_model_hosts_with_history(builder: &mut AgentBuilder, history: HistoryRenderer) {
     mock_model_hosts_with_model(builder, history, Arc::new(EchoModel));
 }
@@ -393,7 +357,6 @@ pub fn mock_hosts(builder: &mut AgentBuilder) {
     mock_hosts_with_model(builder, HistoryRenderer::default(), Arc::new(EchoModel));
 }
 
-/// [`mock_hosts`] with `model` answering requests in place of [`EchoModel`].
 pub fn mock_hosts_with_model(
     builder: &mut AgentBuilder,
     history: HistoryRenderer,

@@ -58,7 +58,6 @@ pub struct ApprovalRespondData {
     pub decision: ApprovalDecision,
 }
 
-/// Ends a committed request that no accepted decision settled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalCancelledData {
@@ -82,13 +81,6 @@ pub struct UserInput {
     pub content: Vec<ContentBlock>,
 }
 impl UserInput {
-    /// Whether the content carries anything the operator supplied: a block
-    /// that is not an empty text. Only such content is worth appending a
-    /// context after, and only such content makes an input valid.
-    ///
-    /// The content is what the operator sent, so a marker the operator wrote
-    /// counts as their words. That matches `crate::markup::runtime_context`,
-    /// which never takes the first block for runtime content.
     pub fn has_operator_content(&self) -> bool {
         self.content
             .iter()
@@ -96,23 +88,17 @@ impl UserInput {
     }
 }
 
-/// Runtime content a capability places in the model context. The renderer
-/// puts `text` verbatim as one user message where the input is consumed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum InputBlock {
     Raw {
         text: String,
-        /// Content that stays in effect: a later block with the same key
-        /// supersedes this one, and compaction replays the latest of each
-        /// live key.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::optional_non_null"
         )]
         key: Option<String>,
-        /// Ends `key`: this block is delivered, then the key is not replayed.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         retire: bool,
     },
@@ -147,8 +133,6 @@ pub struct ExecEndedData {
     pub result: ToolResult,
 }
 
-/// The handover one input is addressed to: only the continuation of that
-/// handover consumes it, and InputQueue deletes it otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputHandover {
@@ -175,8 +159,6 @@ pub struct InputMessageData {
         deserialize_with = "crate::optional_non_null"
     )]
     pub mode: Option<InputMode>,
-    /// The per-turn provider web-search switch this input asks for; absent
-    /// leaves the turn's current value.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -191,8 +173,6 @@ pub struct InputMessageData {
     pub handover: Option<InputHandover>,
 }
 
-/// File-backed text committed alongside its input. `block_index` addresses the
-/// display text in the input's original block order, including images.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InputAttachmentRef {
@@ -212,7 +192,6 @@ pub struct ReferencedAttachments {
 }
 
 impl ReferencedAttachments {
-    /// Reads the companion immediately preceding an adopted input on its line.
     pub fn preceding(
         input: &AgentEvent,
         preceding: Option<&AgentEvent>,
@@ -242,7 +221,6 @@ pub struct SteerCandidateAttachments {
 }
 
 impl InputMessageData {
-    /// Splits the v57 display blocks from their file identities at commit.
     fn take_attachment_refs(&mut self) -> Option<Vec<InputAttachmentRef>> {
         let mut refs = Vec::new();
         for (block_index, block) in self.user.as_mut()?.content.iter_mut().enumerate() {
@@ -269,7 +247,6 @@ impl InputMessageData {
         (!refs.is_empty()).then_some(refs)
     }
 
-    /// Reconstitutes a withdrawal candidate before InputQueue adopts it.
     pub fn restore_attachment_refs(
         &mut self,
         refs: Vec<InputAttachmentRef>,
@@ -315,8 +292,6 @@ impl InputMessageData {
         })
     }
 
-    /// Checks input arriving from outside: user content, if present, carries
-    /// operator content, and the input carries user content or blocks.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self
             .user
@@ -332,20 +307,16 @@ impl InputMessageData {
     }
 }
 
-/// A command to withdraw an input InputQueue still holds unapplied. It is
-/// never a fact about the input by itself: only `input/deleted` is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputWithdrawData {
     pub input_id: String,
-    /// Text for clients to show with the deleted input; no decision reads it.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::optional_non_null"
     )]
     pub reason: Option<String>,
-    /// Checked replacement content, adopted only if withdrawal is accepted.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -355,7 +326,6 @@ pub struct InputWithdrawData {
 }
 impl InputWithdrawData {
     pub const MAX_REASON_BYTES: usize = 2048;
-    /// Checks a command arriving from outside.
     pub fn validate_external(&self) -> Result<(), &'static str> {
         if self.input_id.is_empty() {
             return Err("input_id must not be empty");
@@ -377,7 +347,6 @@ impl InputWithdrawData {
     }
 }
 
-/// InputQueue's result for a withdrawn input: it is never applied.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputDeletedData {
@@ -388,9 +357,6 @@ pub struct InputDeletedData {
 #[serde(deny_unknown_fields)]
 pub struct InputAppliedData {
     pub input_id: String,
-    /// The input's effective mode, which tells Loop how to consume it.
-    /// A Rust extension of the frozen TypeScript contract; absent only in
-    /// samples written against that contract.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -399,7 +365,6 @@ pub struct InputAppliedData {
     pub mode: Option<InputMode>,
 }
 
-/// Loop took an applied input into the turn; history places the input here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputConsumedData {
@@ -432,8 +397,6 @@ pub struct DeltaData {
 pub type ThinkingData = DeltaData;
 pub type TextData = DeltaData;
 
-/// The failed request a continuation continues: the attempts it spent and
-/// the backoff it slept, so the chain keeps one retry budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FailureChain {
@@ -476,14 +439,10 @@ pub struct ContextPrepareData {
     pub failure_chain: Option<FailureChain>,
 }
 
-/// A client asks the Loop to compact its branch; the Loop serves it as a
-/// compaction step at its next step boundary, or at once with no turn.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextCompactData {}
 
-/// A compaction strategy is called; exactly one `context/compaction` with
-/// `start` set to this event's sequence follows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextCompactionStartData {
@@ -499,7 +458,6 @@ pub struct ContextCompactionStartData {
         deserialize_with = "crate::optional_non_null"
     )]
     pub request_id: Option<String>,
-    /// Sequence of the `context/compact` a manual step serves.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -512,9 +470,6 @@ pub struct ContextCompactionStartData {
     pub strategy: String,
 }
 
-/// The parts of a completed replacement, as counts of its leading messages:
-/// the strategy's own, then the digest; the rest are the pinned inputs.
-/// Absent reads as one part, the strategy's messages (ContextCompaction §4.3).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReplacementParts {
@@ -524,8 +479,6 @@ pub struct ReplacementParts {
     pub digest: u64,
 }
 
-/// The digest's entries as data (ContextCompaction §5.10), written next to
-/// `replacement_parts`; `dropped` says the bound removed earlier entries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DigestEntries {
@@ -536,9 +489,6 @@ pub struct DigestEntries {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContextCompactionResult {
-    /// Everything before the Timeline event `retain_from` is replaced by
-    /// `replacement`, stored exactly as produced, with `replacement_parts`
-    /// locating its strategy, digest and pinned parts.
     Completed {
         retain_from: String,
         replacement: Vec<Message>,
@@ -552,18 +502,12 @@ pub enum ContextCompactionResult {
             deserialize_with = "crate::optional_non_null"
         )]
         replacement_parts: Option<ReplacementParts>,
-        /// The `input/message` id of each pinned message, in order, so a
-        /// later compaction can name an input it carries and must truncate
-        /// (§5.9). Absent reads as no carried ids.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::optional_non_null"
         )]
         pinned_inputs: Option<Vec<String>>,
-        /// The digest's entries as data, written exactly when the replacement
-        /// carries a digest message; absent from every earlier record
-        /// (§5.10).
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -603,15 +547,12 @@ pub struct ContextCompactionData {
         deserialize_with = "crate::optional_non_null"
     )]
     pub request_id: Option<String>,
-    /// Sequence of the `context/compact` a manual step served.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "crate::optional_safe_integer"
     )]
     pub command: Option<u64>,
-    /// Sequence of the `context/compaction-start` this result ends; absent
-    /// only for a manual command that ended before any strategy call.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -694,7 +635,6 @@ pub struct ModelCallData {
     pub failure_chain: Option<FailureChain>,
 }
 
-/// A tool call the model has started to emit; its arguments are not yet complete (ADR agent-029).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolUseStartData {
@@ -712,8 +652,6 @@ pub struct ToolUseData {
     pub call: ToolCall,
 }
 
-/// A provider-executed tool call and its provider-reported result, as model
-/// output. It is not a local tool call: no executor or approval reads it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderToolData {
@@ -722,7 +660,6 @@ pub struct ProviderToolData {
     pub call: crate::ProviderToolOutput,
 }
 
-/// One source cited by a model reply.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceData {
@@ -731,9 +668,6 @@ pub struct SourceData {
     pub source: crate::SourceReference,
 }
 
-/// What a failed model request calls for, decided where the provider error is
-/// read. Clients word the line from the kind through their own i18n;
-/// [`Self::line`] is the fallback the terminal fact's `error` carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelFailureKind {
@@ -752,9 +686,6 @@ pub enum ModelFailureKind {
 }
 
 impl ModelFailureKind {
-    /// Every kind, in wire order. Tables that word failures from the kind
-    /// cover all of these; a test matches them exhaustively so a new variant
-    /// cannot be missed.
     pub const ALL: [Self; 12] = [
         Self::Network,
         Self::RateLimited,
@@ -770,7 +701,6 @@ impl ModelFailureKind {
         Self::Unknown,
     ];
 
-    /// The one-line meaning, without a final full stop.
     #[must_use]
     pub const fn meaning(self) -> &'static str {
         match self {
@@ -789,7 +719,6 @@ impl ModelFailureKind {
         }
     }
 
-    /// What the user can do about it.
     #[must_use]
     pub const fn action(self) -> &'static str {
         match self {
@@ -810,9 +739,6 @@ impl ModelFailureKind {
         }
     }
 
-    /// Whether the retry policy retries this kind by itself: a transport,
-    /// rate-limit, server or malformed-response failure. `output_limit` and
-    /// `unknown` are read by other rules, never by this one.
     #[must_use]
     pub const fn retried(self) -> bool {
         matches!(
@@ -821,7 +747,6 @@ impl ModelFailureKind {
         )
     }
 
-    /// The kind's wire name, snake_case.
     #[must_use]
     pub const fn keyword(self) -> &'static str {
         match self {
@@ -840,8 +765,6 @@ impl ModelFailureKind {
         }
     }
 
-    /// `<meaning>: <reason>. <action>`, or `<meaning>. <action>` without a
-    /// reason. `reason` is one sanitized sentence.
     #[must_use]
     pub fn line(self, reason: Option<&str>) -> String {
         let reason = reason
@@ -855,16 +778,10 @@ impl ModelFailureKind {
     }
 }
 
-/// The most characters a [`ModelFailure::reason`] keeps.
 pub const FAILURE_REASON_CHARS: usize = 300;
-/// The most characters one [`ModelFailure::cause`] frame keeps.
 pub const FAILURE_CAUSE_CHARS: usize = 200;
-/// The most [`ModelFailure::cause`] frames kept.
 pub const FAILURE_CAUSE_FRAMES: usize = 6;
 
-/// `value` as one line: runs of whitespace and control characters collapse to
-/// one space, and at most `max_chars` characters are kept. `None` when nothing
-/// is left.
 #[must_use]
 pub fn one_line(value: &str, max_chars: usize) -> Option<String> {
     let mut out = String::new();
@@ -892,10 +809,6 @@ pub fn one_line(value: &str, max_chars: usize) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Why a model request failed, as data on its terminal fact. Clients word
-/// their own line from `kind`; `reason` and `cause` carry the detail.
-/// Never stores the request URL, headers, request values, the response body
-/// or a credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelFailure {
@@ -918,39 +831,26 @@ pub struct ModelFailure {
         deserialize_with = "crate::optional_non_null"
     )]
     pub request_id: Option<String>,
-    /// One specific sentence, one line: the provider's message, or the
-    /// innermost transport cause.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::optional_non_null"
     )]
     pub reason: Option<String>,
-    /// The cause chain, outermost first; each frame is one line.
     #[serde(default)]
     pub cause: Vec<String>,
-    /// How many attempts the request took; at least 1.
     pub attempts: u8,
-    /// The total backoff slept.
     pub waited_ms: u64,
-    /// The provider asked to wait longer than the budget left, so the
-    /// request stopped.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::optional_non_null"
     )]
     pub retry_after_ms: Option<u64>,
-    /// The failure policy forbids retrying this failure.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry_forbidden: bool,
-    /// A retry replaced an earlier attempt of this request, so output shown
-    /// as progress may belong to an attempt the terminal fact does not keep.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retried: bool,
-    /// The thinking block the final attempt left open, when it showed one as
-    /// progress; written only with `retried`, so a client showing another
-    /// block holds the replaced attempt's row.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1081,8 +981,6 @@ pub struct ToolStartData {
 pub struct ToolResultData {
     pub turn_id: String,
     pub request_id: String,
-    /// The dispatch this batch answers; absent when the results close calls
-    /// that were never dispatched (ADR agent-029).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1123,14 +1021,8 @@ pub struct TurnEndData {
     pub outcome: TurnOutcome,
 }
 
-/// The root line's id: the line of a Session that has no parent and no
-/// source, present in every Session for its whole life.
 pub const ROOT_BRANCH_ID: &str = "main";
 
-/// The root, standing in for the default branch at a site that does not read
-/// the Session's default branch. It is always the root: a site that reads it
-/// does not follow a Session whose default branch has moved, and a site that
-/// must follow one reads the Session's default branch instead.
 pub const DEFAULT_BRANCH_ID: &str = ROOT_BRANCH_ID;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1151,12 +1043,12 @@ pub enum BranchSource {
         request_id: String,
         call_id: String,
     },
-    /// A host operation: a client's own entry, or a plugin's id.
-    Host { operation_id: String },
-    /// A line a client opened through `session.branch_create`, whose opener is
-    /// the user. It is a conversation line, so the core tells it from a
-    /// plugin's without reading the operation's id.
-    User { operation_id: String },
+    Host {
+        operation_id: String,
+    },
+    User {
+        operation_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1166,8 +1058,6 @@ pub struct BranchCreateData {
     pub source: BranchSource,
     pub branch: String,
     pub prompt: String,
-    /// The short name the line is shown by; absent means the first line of
-    /// `prompt`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1176,15 +1066,8 @@ pub struct BranchCreateData {
     pub title: Option<String>,
 }
 
-/// The longest `title` a line may carry, in Unicode scalar values. The
-/// branch tool, `session.branch_create` and `TimelineTree::create_child`
-/// enforce it, and a name derived from a prompt stops at the same length.
 pub const BRANCH_TITLE_LIMIT: usize = 120;
 
-/// Whether `title` names a line: it is not blank, carries no line break and
-/// is at most [`BRANCH_TITLE_LIMIT`] characters long. The branch tool,
-/// `session.branch_create` and `TimelineTree::create_child` reject a title
-/// this refuses before writing any fact.
 pub fn is_valid_branch_title(title: &str) -> bool {
     !title.trim().is_empty()
         && title.chars().count() <= BRANCH_TITLE_LIMIT
@@ -1193,10 +1076,6 @@ pub fn is_valid_branch_title(title: &str) -> bool {
             .any(|c| matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}'))
 }
 
-/// The name a line is shown by, from what its `branch/create` recorded: its
-/// `title`, or the first line of `prompt` at most [`BRANCH_TITLE_LIMIT`]
-/// characters long (design §14). Directory writers and restorers call this
-/// one definition, so a stored row and a derived name never disagree.
 pub fn branch_title(title: Option<&str>, prompt: &str) -> String {
     title.map_or_else(
         || {
@@ -1222,9 +1101,6 @@ pub struct BranchEndData {
         deserialize_with = "crate::optional_non_null"
     )]
     pub ancestor: Option<String>,
-    /// The message the parent receives, present only on a tool end, because
-    /// only a tool end owes one and restore delivers a missing one from it
-    /// ([timeline branches §10](../../../docs/design/timeline-branches.md#10-ending-a-line)).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1234,12 +1110,10 @@ pub struct BranchEndData {
     pub final_message: Option<String>,
 }
 
-/// The result of an end, written on the ended line's parent by TimelineTree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BranchEndedData {
     pub branch: String,
-    /// The sequence of `branch/end` on the ended line.
     #[serde(rename = "endEvent", with = "crate::safe_integer")]
     pub end_event: u64,
     pub source: BranchSource,
@@ -1251,9 +1125,6 @@ pub struct BranchEndedData {
     pub ancestor: Option<String>,
 }
 
-/// The default branch moved: `branch` is the line the Session's conversation
-/// is on, `from` the line it moved from, absent when that line was the root,
-/// and `source` the operation that moved it. Written on the root only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BranchDefaultData {
@@ -1267,8 +1138,6 @@ pub struct BranchDefaultData {
     pub source: BranchSource,
 }
 
-/// A branch begins: a child created from `parent` at `create_event`, or the
-/// root of a new Session, which has neither.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BranchStartData {
@@ -1286,13 +1155,10 @@ pub struct BranchStartData {
     pub create_event: Option<u64>,
 }
 
-/// Every earlier event of this branch was copied from another Session;
-/// written by the fork right after the copied facts.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionForkedData {}
 
-/// A stored branch is loaded again, for instance after a process restart.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BranchResumeData {}
@@ -1314,15 +1180,15 @@ pub enum BranchCreateFailedData {
     },
 }
 
-/// Addressed member of a `collaboration/request`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum CollaborationTarget {
-    /// A new member Session under an existing Agent.
-    Agent { agent_id: String },
-    /// A new temporary Agent and member Session.
-    Temporary { profile: AgentProfile },
-    /// An existing member of the requesting leader.
+    Agent {
+        agent_id: String,
+    },
+    Temporary {
+        profile: AgentProfile,
+    },
     Member {
         agent_id: String,
         session_id: String,
@@ -1341,7 +1207,6 @@ pub struct CollaborationRequestData {
     pub title: Option<String>,
 }
 
-/// Payload of `collaboration/cancel` and `collaboration/close`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CollaborationPeerData {
@@ -1398,14 +1263,12 @@ pub enum CollaborationDelivery {
     Ok {
         agent_id: String,
         session_id: String,
-        /// The peer's `input/message`; request and message only.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::optional_non_null"
         )]
         input_event_id: Option<String>,
-        /// Cancel only.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -1449,12 +1312,8 @@ pub struct CollaborationResultData {
     pub outcome: CollaborationOutcome,
 }
 
-/// Producer-owned data before the timeline assigns identity and ordering.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventDraft {
-    /// Preassigned event id. Text/thinking producers use it to make the first
-    /// delta id the stable block identity; the timeline generates one otherwise.
-    /// Stays in-process: the committed event's `id` is the persisted identity.
     #[serde(skip)]
     pub id: Option<String>,
     #[serde(
@@ -1463,8 +1322,6 @@ pub struct EventDraft {
         deserialize_with = "crate::optional_non_null"
     )]
     pub tags: Option<Vec<String>>,
-    /// The tool call that produced this event, when the event belongs to a
-    /// child invocation. Absent for a top-level model batch.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1525,7 +1382,6 @@ pub struct AgentEvent {
 }
 
 impl AgentEvent {
-    /// Child events are execution facts, never context input.
     pub fn context_flags(&self) -> (bool, bool) {
         if self.parent_call_id.is_some() {
             (false, false)
@@ -1541,8 +1397,6 @@ pub struct ModelContentData {
     pub turn_id: String,
     pub request_id: String,
     pub content: Vec<MessagePart>,
-    /// The provider's complete assistant output for this reply, when the route
-    /// reports one; replayed unchanged on the same endpoint and model.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1606,12 +1460,9 @@ pub enum EventKind {
     CollaborationDelivered(CollaborationDeliveredData),
     CollaborationResult(CollaborationResultData),
     SessionForked(SessionForkedData),
-    /// An event whose type the core does not define (ADR 001, issue #2).
     Extension(ExtensionEvent),
 }
 
-/// Domains (`type` values) of the events [`EventKind`] defines. They are
-/// reserved for those typed events: an [`ExtensionEvent`] cannot use them.
 pub const RESERVED_DOMAINS: [&str; 13] = [
     "input",
     "stop",
@@ -1628,11 +1479,6 @@ pub const RESERVED_DOMAINS: [&str; 13] = [
     "session",
 ];
 
-/// An event in a domain the core does not define. Its payload is the
-/// contract of the extension that introduces the type, guaranteed by its
-/// producer; the core carries it unchanged. Construction checks only the
-/// envelope: a non-empty domain and name without `/` or `*`, in a domain
-/// outside [`RESERVED_DOMAINS`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ExtensionWire", into = "ExtensionWire")]
 pub struct ExtensionEvent {
@@ -1655,8 +1501,6 @@ struct ExtensionWire {
 }
 
 impl EventKind {
-    /// Lowers accepted file-backed input to the v57 event contract. The
-    /// companion precedes this event within the same atomic commit.
     pub fn commit_companion(&mut self, event_id: &str) -> Option<Self> {
         let (name, data) = match self {
             Self::InputMessage(input) => {
@@ -1739,8 +1583,6 @@ impl ExtensionEvent {
     pub fn context_state(&self) -> bool {
         self.context_state
     }
-    /// The reading switches are the producer's: the core neither derives nor
-    /// overrides them for an extension event.
     pub fn with_context_flags(mut self, context_render: bool, context_state: bool) -> Self {
         self.context_render = context_render;
         self.context_state = context_state;
@@ -1768,7 +1610,6 @@ impl From<ExtensionEvent> for ExtensionWire {
     }
 }
 
-/// Event keys whose rows the default projection consumes for rendering.
 pub const CONTEXT_RENDER_KEYS: &[&str] = &[
     "input/consumed",
     "context/compaction",
@@ -1781,7 +1622,6 @@ pub const CONTEXT_RENDER_KEYS: &[&str] = &[
     "step/tool-result",
 ];
 
-/// Event keys whose rows the default projection consumes for checkpoint state.
 pub const CONTEXT_STATE_KEYS: &[&str] = &[
     "input/message",
     "input/consumed",
@@ -1802,8 +1642,6 @@ pub const CONTEXT_STATE_KEYS: &[&str] = &[
     "step/tool-result",
 ];
 
-/// The two reading switches for a core event key. Extension events are not
-/// looked up here: their producer writes both switches on the event.
 pub fn context_flags(key: &str) -> (bool, bool) {
     (
         CONTEXT_RENDER_KEYS.contains(&key),
@@ -1878,7 +1716,6 @@ impl EventKind {
         }
     }
 
-    /// Internal timeline controls are absent from the version 1 wire event union.
     pub fn is_control(&self) -> bool {
         matches!(
             self,
@@ -1909,7 +1746,6 @@ enum TaggedEvent {
 }
 
 impl TaggedEvent {
-    /// Decodes the rest of an event whose `type` is the core domain `domain`.
     fn deserialize<'de, D: serde::Deserializer<'de>>(
         domain: &str,
         rest: D,
@@ -2168,8 +2004,6 @@ impl<'de> de::Visitor<'de> for EventVisitor {
     }
 }
 
-/// The rest of a core event after its `type`: the entries held before it,
-/// `name` first so the tag picks the payload type, then the map's own.
 struct Rest<A> {
     held: [Option<(&'static str, serde_json::Value)>; 2],
     value: Option<serde_json::Value>,
@@ -2575,8 +2409,6 @@ mod failure_kind_tests {
     fn every_kind_is_listed_with_its_keyword() {
         let mut seen = Vec::new();
         for kind in ModelFailureKind::ALL {
-            // Exhaustive on purpose: a new variant fails to compile here,
-            // which keeps `ALL` in step with the enum.
             let name = match kind {
                 ModelFailureKind::Network => "network",
                 ModelFailureKind::RateLimited => "rate_limited",

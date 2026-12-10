@@ -1,8 +1,3 @@
-//! Session client presence as a model-facing snapshot.
-//!
-//! The App Server owns the connection and UI registries and provides the
-//! read-only `SessionClientsHost`. This capability appends a snapshot of the
-//! attached connections at branch open and on every `ClientsChanged` fact.
 use crate::{
     branch_input::{append_own, append_own_dispatched},
     context_block,
@@ -18,12 +13,9 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 use tokio_util::task::TaskTracker;
 
-/// The snapshot source name.
 pub const CLIENTS: &str = "dim/environment/clients";
-/// The branch plugin name.
 pub const BRANCH_PART: &str = "EnvironmentClientsBranch";
 
-/// A client-attachment change of one Session, delivered on the process bus.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ClientsChanged {
     #[serde(skip)]
@@ -37,13 +29,10 @@ impl rutis::Event for ClientsChanged {
         &self.name
     }
 }
-/// The bus channel of one Session's client changes.
 pub fn clients_changes(session_id: &str) -> String {
     format!("session/{session_id}/clients")
 }
 
-/// The channels the model may see. `tui` is a UI leaf; a leaf's underlying
-/// connection is not counted again.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -69,8 +58,6 @@ impl ClientChannel {
             Self::Unknown => "unknown",
         }
     }
-    /// The channel a `hello`-declared identity maps to, before the UI leaf
-    /// check. A leaf's connection is `tui` and never reaches this mapping.
     pub fn declared(kind: DeclaredClientKind, name: Option<&str>) -> Self {
         match kind {
             DeclaredClientKind::Cli => Self::Cli,
@@ -84,7 +71,6 @@ impl ClientChannel {
     }
 }
 
-/// The protocol's `hello.clientKind`, reduced to what presence needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeclaredClientKind {
     Cli,
@@ -92,49 +78,37 @@ pub enum DeclaredClientKind {
     Other,
 }
 
-/// One attached connection.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ClientPresence {
     pub channel: ClientChannel,
-    /// The client's self-declared `hello.clientName`; never an identity.
     pub label: Option<String>,
 }
 
-/// The connections attached to one Session now.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionPresenceRequest {
     pub session_id: String,
 }
 
-/// The `presences` reply; an unknown Session is empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionPresencesReply {
     pub presences: Vec<ClientPresence>,
 }
 
-/// An owner's read of one Session's attached connections, bound as the face's
-/// one operation.
 pub type SessionPresences = Arc<dyn Fn(&str) -> Vec<ClientPresence> + Send + Sync>;
 
-/// The `sessionClientsHost` face: the connections attached to each Session,
-/// as data. The App Server binds its connection and UI registries; a Rust
-/// reader calls [`Self::presences`] directly and a part of another language
-/// calls the same operation by name.
-pub struct SessionClientsHost(SessionPresences);
+pub struct Connection(SessionPresences);
 
-impl SessionClientsHost {
-    /// Binds an owner's read as the face's operation.
+impl Connection {
     pub fn new(presences: SessionPresences) -> Self {
         Self(presences)
     }
 }
 
 #[rutis::service]
-impl SessionClientsHost {
-    /// The connections attached to `request.session_id` now.
+impl Connection {
     pub fn presences(&self, request: SessionPresenceRequest) -> SessionPresencesReply {
         SessionPresencesReply {
             presences: (self.0)(&request.session_id),
@@ -142,16 +116,12 @@ impl SessionClientsHost {
     }
 }
 
-/// Registers the presence branch plugin on behalf of the process plugin that
-/// provides `SessionClientsHost`.
 pub fn register_parts(ctx: &Ctx, parts: &Arc<PartRegistry>) -> Result<(), Error> {
     parts.register(ctx, PartScope::Branch, BRANCH_PART, |mount| {
         Ok(Some(Box::new(ClientsBranchPlugin::new(mount.names)?)))
     })
 }
 
-/// The body: one line per connection, sorted so the same audience produces
-/// the same text.
 fn body(presences: &[ClientPresence]) -> String {
     if presences.is_empty() {
         return "No client connection is attached.".into();
@@ -175,8 +145,6 @@ fn body(presences: &[ClientPresence]) -> String {
     )
 }
 
-/// A label is untrusted text: tags and control characters cannot break the
-/// body, and a long name is cut to 64 characters.
 fn label(label: &str) -> Option<String> {
     let clean = label
         .chars()
@@ -210,7 +178,7 @@ fn input(body: String) -> InputMessageData {
 }
 
 struct ClientsBranchPlugin {
-    clients: Key<SessionClientsHost>,
+    clients: Key<Connection>,
     identity: Key<SessionScope>,
     timeline: Key<Timeline>,
     phase: Key<BranchLifecycle>,
@@ -273,9 +241,6 @@ impl DynPlugin for ClientsBranchPlugin {
                 let last = last.clone();
                 let registered = opening.admit_with(Box::new(move |kind| {
                     Box::pin(async move {
-                        // A child line's identity input is written after the
-                        // opening seals, so this receipt leaves the snapshot to
-                        // the published line instead of appending ahead of it.
                         if kind == OpeningKind::Child {
                             return Ok(());
                         }
@@ -286,9 +251,6 @@ impl DynPlugin for ClientsBranchPlugin {
                                 })
                                 .presences,
                         );
-                        // A retired part's receipt stays registered while the
-                        // opening still collects receipts, so it checks its own
-                        // generation right before the append.
                         if lifecycle.is_cancelled() {
                             return Ok(());
                         }

@@ -1,5 +1,3 @@
-//! A real App Server with EventHub installed and a scripted model, plus a
-//! fixture producer row that declares a source and publishes.
 pub mod fixture;
 use dim_agent_capabilities::{
     defaults, history::HistoryRenderer, host::*, workspace_tools::WorkspaceToolsConfig,
@@ -10,7 +8,10 @@ use dim_agent_types::*;
 use dim_app_server::session_typescript::SessionTypeScriptConfig;
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use dim_client::{Client, ConnectionConfig, Server};
-use dim_event_hub::{DeclareRequest, EventHub, EventHubError, PublishRequest};
+use dim_event_hub::{
+    DeclareRequest, EventHub, EventHubError, ListSubscriptionsRequest, Origin, PublishRequest,
+    SubscribeRequest, SubscribeTarget,
+};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::{Value, json};
@@ -23,10 +24,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Replies with queued tool batches, then with text; keeps every request. A
-/// request whose text names an event `file` that was not read yet replies
-/// with one `read` call for that path, so a flow can prove the whole body is
-/// readable.
 #[derive(Default)]
 pub struct Script {
     batches: Mutex<VecDeque<Vec<ToolCall>>>,
@@ -38,7 +35,6 @@ impl Script {
     pub fn push(&self, calls: Vec<ToolCall>) {
         self.batches.lock().unwrap().push_back(calls);
     }
-    /// Every request's rendered text, oldest first.
     pub fn texts(&self) -> String {
         self.requests
             .lock()
@@ -50,7 +46,6 @@ impl Script {
     pub fn count(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
-    /// The tool names the newest request offers.
     pub fn tools(&self) -> Vec<String> {
         self.requests
             .lock()
@@ -60,7 +55,6 @@ impl Script {
             .map(|tools| tools.iter().map(|tool| tool.name.clone()).collect())
             .unwrap_or_default()
     }
-    /// The `file` path an event marker in `rendered` names, once.
     fn read_call(&self, rendered: &str) -> Option<ToolCall> {
         let (start, escaped) = match rendered.find("file=\\\"") {
             Some(start) => (start + "file=\\\"".len(), true),
@@ -130,9 +124,6 @@ impl ModelDriver for Script {
     }
 }
 
-/// What a fixture producer learns in its own `apply`: its row's context and
-/// the key it reads `eventHub` with on every call (design Appendix F), and how
-/// many times it declared.
 #[derive(Default)]
 pub struct ProducerState {
     installed: Mutex<Option<(Ctx, Option<Key<EventHub>>)>>,
@@ -146,14 +137,11 @@ impl ProducerState {
     pub fn ctx(&self) -> Ctx {
         self.installed.lock().unwrap().as_ref().unwrap().0.clone()
     }
-    /// The service as the row reads it now: absent while EventHub is off or
-    /// reloading (design §2.1, Appendix F).
     pub fn hub(&self) -> Option<Arc<EventHub>> {
         let installed = self.installed.lock().unwrap();
         let (ctx, key) = installed.as_ref()?;
         ctx.get_at(key.as_ref()?)
     }
-    /// How many declarations this producer made.
     pub fn declares(&self) -> usize {
         self.declares.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -162,21 +150,18 @@ impl ProducerState {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let hub = self
             .hub()
-            .ok_or_else(|| EventHubError::new("no_caller_row", "eventHub is not installed"))?;
+            .ok_or_else(|| EventHubError::no_caller_row("eventHub is not installed"))?;
         hub.declare(&self.ctx(), request).await
     }
     pub async fn publish(&self, request: PublishRequest) -> Result<Value, EventHubError> {
         let hub = self
             .hub()
-            .ok_or_else(|| EventHubError::new("no_caller_row", "eventHub is not installed"))?;
-        hub.publish(&self.ctx(), request).await
+            .ok_or_else(|| EventHubError::no_caller_row("eventHub is not installed"))?;
+        let receipt = hub.publish(&self.ctx(), request).await?;
+        Ok(serde_json::to_value(&receipt).expect("a publish receipt serializes"))
     }
 }
 
-/// The fixture producer row: it captures its context and the `eventHub` name,
-/// if the assembly registered it, so the test can call both. It registers the
-/// `eventhub/ready` listener before reading the service and refreshes what it
-/// found on each notice (design §2.1's producer pattern).
 pub struct ProducerPart {
     state: Arc<ProducerState>,
     hub: Option<Key<EventHub>>,
@@ -187,8 +172,6 @@ impl DynPlugin for ProducerPart {
         "EventHubFixtureProducer"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        // No injected dependency: a producer reads `eventHub` optionally with
-        // `get_at`, so nothing reapplies it when EventHub does.
         Vec::new()
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -197,8 +180,6 @@ impl DynPlugin for ProducerPart {
                 self.state.install(ctx.clone(), None);
                 return Ok(Effect::Done);
             };
-            // The listener first, then the read: a service provided between
-            // the two steps is not missed (design §2.1).
             {
                 let state = self.state.clone();
                 let key = key.clone();
@@ -222,8 +203,6 @@ impl DynPlugin for ProducerPart {
 fn with_producer(builder: &mut AgentBuilder, state: &Arc<ProducerState>) {
     let captured = state.clone();
     builder.plugin(move |names: &Names<'_>| {
-        // The name is shared across languages, so a host that registered it
-        // shows a key even before any provider loads; the read stays optional.
         let hub = names.key::<EventHub>().ok();
         Ok(Box::new(ProducerPart {
             state: captured.clone(),
@@ -239,12 +218,10 @@ pub fn home() -> tempfile::TempDir {
     home
 }
 
-/// Starts a server with EventHub, the fixture producer and `model`.
 pub async fn start(home: &Path, model: Arc<Script>) -> (RunningServer, Arc<ProducerState>) {
     start_with(home, model, true).await
 }
 
-/// [`start`], with or without EventHub installed (design Appendix D item 11).
 pub async fn start_with(
     home: &Path,
     model: Arc<Script>,
@@ -253,8 +230,6 @@ pub async fn start_with(
     start_full(home, model, event_hub, None).await
 }
 
-/// [`start`] with the TypeScript producer row loaded too: the bridge from
-/// another language to the `eventHub` service (design Appendix F).
 pub async fn start_typescript(
     home: &Path,
     model: Arc<Script>,
@@ -262,8 +237,6 @@ pub async fn start_typescript(
     start_full(home, model, true, Some(typescript())).await
 }
 
-/// The TypeScript row of `runtime/fixtures/event-hub-producer.ts`, from the
-/// environment the Node-backed flows use (`.github/workflows/ci.yml`).
 pub fn typescript() -> SessionTypeScriptConfig {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -297,12 +270,8 @@ async fn start_full(
 ) -> (RunningServer, Arc<ProducerState>) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
-    // The product's local-execution profile also installs Wait, so a branch
-    // can wait and a steer delivery ends its wait (design 3.1).
     dim_agent_capabilities::wait::install(&mut builder);
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
-    // The real workspace tools, so the model's `read` (Appendix D item 5)
-    // opens the Session file the marker names, as it does in the product.
     dim_agent_capabilities::workspace_tools::install(
         &mut builder,
         WorkspaceToolsConfig {
@@ -329,14 +298,11 @@ async fn start_full(
     .await
     .unwrap();
     if event_hub {
-        // The producer reads `eventHub` optionally: a row that applied first
-        // learns the service is there from `eventhub/ready` (design §2.1).
         wait_for("the eventHub service", || state.hub().is_some()).await;
     }
     (server, state)
 }
 
-/// A connected client with the fixture model selected.
 pub async fn connect(server: &RunningServer) -> Client {
     let config = ConnectionConfig {
         endpoint: server.unix_path.clone().unwrap(),
@@ -373,8 +339,6 @@ pub async fn connect(server: &RunningServer) -> Client {
     client
 }
 
-/// An interactive Session with full access, `read` (the model opens an
-/// event's Session file with it) and `branch`.
 pub async fn create_session(client: &mut Client, home: &Path) -> String {
     let created = client
         .rpc(
@@ -391,8 +355,6 @@ pub async fn create_session(client: &mut Client, home: &Path) -> String {
     created["sessionId"].as_str().unwrap().to_owned()
 }
 
-/// [`create_session`] with `events` in its mount list: the tool the Session
-/// part registers (design A.4).
 pub async fn create_events_session(client: &mut Client, home: &Path) -> String {
     let created = client
         .rpc(
@@ -409,8 +371,6 @@ pub async fn create_events_session(client: &mut Client, home: &Path) -> String {
     created["sessionId"].as_str().unwrap().to_owned()
 }
 
-/// [`create_session`] with `wait` as well: a branch that can wait and be
-/// woken by a steer (design 3.1).
 pub async fn create_wait_session(client: &mut Client, home: &Path) -> String {
     let created = client
         .rpc(
@@ -431,7 +391,6 @@ pub async fn history(client: &mut Client, session_id: &str) -> Vec<Value> {
     history_on(client, session_id, "main").await
 }
 
-/// Every event of one named branch, in order.
 pub async fn history_on(client: &mut Client, session_id: &str, branch_id: &str) -> Vec<Value> {
     let page: Value = client
         .rpc(
@@ -443,7 +402,6 @@ pub async fn history_on(client: &mut Client, session_id: &str, branch_id: &str) 
     page["events"].as_array().cloned().unwrap_or_default()
 }
 
-/// The `input/message` events whose blocks carry `needle`.
 pub fn inputs(events: &[Value], needle: &str) -> Vec<Value> {
     events
         .iter()
@@ -461,7 +419,6 @@ pub fn inputs(events: &[Value], needle: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The text of an input event's first block.
 pub fn text_of(event: &Value) -> String {
     event["data"]["blocks"]
         .as_array()
@@ -481,7 +438,6 @@ pub async fn wait_for(description: &str, mut check: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("timed out waiting for {description}"));
 }
 
-/// A declaration of `im` with `im.message`, delivered `queue` by default.
 pub fn im_declaration(guide: &str) -> DeclareRequest {
     DeclareRequest {
         source: "im".into(),
@@ -494,7 +450,6 @@ pub fn im_declaration(guide: &str) -> DeclareRequest {
     }
 }
 
-/// An event of the fixture producer.
 pub fn im_event(id: &str) -> PublishRequest {
     PublishRequest {
         source: "im".into(),
@@ -509,37 +464,44 @@ pub fn im_event(id: &str) -> PublishRequest {
     }
 }
 
-/// Subscribes over the management plane and answers the subscription id.
+pub fn hub(server: &RunningServer) -> Arc<EventHub> {
+    server
+        .service::<EventHub>()
+        .expect("EventHub provides its face")
+}
+
 pub async fn subscribe(
-    client: &mut Client,
+    server: &RunningServer,
     session: &str,
     types: Vec<&str>,
     mode: Option<&str>,
 ) -> String {
-    subscribe_on(client, session, "main", types, mode).await
+    subscribe_on(server, session, "main", types, mode).await
 }
 
-/// [`subscribe`] against one named branch.
 pub async fn subscribe_on(
-    client: &mut Client,
+    server: &RunningServer,
     session: &str,
     branch: &str,
     types: Vec<&str>,
     mode: Option<&str>,
 ) -> String {
-    let mut params = json!({
-        "types": types,
-        "target": {"sessionId": session, "branchId": branch},
-    });
-    if let Some(mode) = mode {
-        params["mode"] = json!(mode);
-    }
-    let reply = client.rpc("eventhub.subscribe", params).await.unwrap();
-    reply["subscriptionId"].as_str().unwrap().to_owned()
+    let reply = hub(server)
+        .subscribe(SubscribeRequest {
+            origin: Origin::Client,
+            types: types.into_iter().map(str::to_owned).collect(),
+            matches: None,
+            target: SubscribeTarget {
+                session_id: session.to_owned(),
+                branch_id: Some(branch.to_owned()),
+            },
+            mode: mode.and_then(|mode| serde_json::from_value(json!(mode)).ok()),
+        })
+        .await
+        .unwrap();
+    reply.subscription_id
 }
 
-/// Opens a child branch of `session`'s main line and answers its id, the way
-/// a `branch` tool call would.
 pub async fn open_branch(server: &RunningServer, client: &mut Client, session: &str) -> String {
     let agent = server.agent().unwrap();
     let at = agent
@@ -560,7 +522,6 @@ pub async fn open_branch(server: &RunningServer, client: &mut Client, session: &
         .to_owned()
 }
 
-/// Unloads the idle Session, as the daemon's idle pass would.
 pub async fn unload(agent: &dim_agent_runtime::Agent, session: &str) {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -576,13 +537,11 @@ pub async fn unload(agent: &dim_agent_runtime::Agent, session: &str) {
     .unwrap_or_else(|_| panic!("{session} unloads"));
 }
 
-/// The `eventhub.subscriptions` list for one Session, read over the client.
-pub async fn listed(client: &mut Client, session: &str) -> Vec<Value> {
-    let reply: Value = client
-        .rpc("eventhub.subscriptions", json!({"sessionId": session}))
-        .await
-        .unwrap();
-    reply["subscriptions"]
+pub async fn listed(server: &RunningServer, session: &str) -> Vec<Value> {
+    let reply = hub(server).list(ListSubscriptionsRequest {
+        session_id: Some(session.to_owned()),
+    });
+    serde_json::to_value(&reply).unwrap()["subscriptions"]
         .as_array()
         .cloned()
         .unwrap_or_default()

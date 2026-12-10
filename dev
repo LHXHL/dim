@@ -38,7 +38,8 @@ Use --model-config PATH for independent API-key development.
 A run that can start the daemon stages the default plugins into
 staging/dev-plugins when Node and npm are available, and passes them on.
 Migration follows the built version's channel; alpha imports .dimcode/v2
-into .dimcode-alpha. See docs/design/cli-commands.md for migration routing.
+into .dimcode-alpha. See docs/rules/release.md for channels and
+docs/requirements/providers-extensions-and-capabilities.md for migration.
 Other commands use the isolated development home.
 Optional local configuration: .env.dev (see .env.example).
 A new development home runs commands without OS isolation: the Sandbox

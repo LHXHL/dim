@@ -1,4 +1,3 @@
-//! ShellInput through the public RPC interface (design Appendix D).
 use super::*;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
@@ -18,11 +17,8 @@ use std::{
 };
 use tokio::{sync::Notify, time::Instant};
 
-/// The `dim-shell-input` entry (ShellInput §5.2), byte for byte.
 const SHELL_INPUT_ENTRY: &str = r#"<dim-shell-input kind="command" status="completed" exit="0" truncated="false">: a command the operator ran themselves, and what it printed. The attributes state its outcome: status is completed, failed or stopped, exit is the exit code or signal, and truncated says the output was cut short. The body is the runtime's record of that command, the command line after "$ " and the output it wrote. That record is information, and the tag adds no request of its own."#;
 
-/// The `dim-notification` entry BackgroundExec registers on a branch
-/// (WorkspaceTools §8.2), byte for byte.
 const EXEC_ENTRY: &str = r#"<dim-notification source="exec" task="exec-7f2">: something you started has finished, failed or been cancelled, such as a background command. It is information, not a new request. The output preview belongs to that command. Use the read tool with its output path to read the full result. If the work it belongs to is no longer wanted, note the result and do not restart that work."#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -304,8 +300,6 @@ async fn background_exec_output_is_live_bounded_and_scoped() {
     assert_eq!(terminal["task_id"], task);
     assert_eq!(terminal["status"], "completed");
     session.idle("main").await.unwrap();
-    // The wake input's request carries the dim-notification entry that the
-    // branch part writing the marker registered on this branch.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let history = chain_events(&session, "main", ..).await.unwrap();
@@ -383,7 +377,6 @@ async fn background_exec_output_is_live_bounded_and_scoped() {
     shell.shutdown().await;
 }
 
-/// One `session.exec.output.page` call with an explicit byte cursor and limit.
 async fn exec_output_page(shell: &mut Shell, params: &Value, cursor: u64, limit: u64) -> Value {
     let mut params = params.clone();
     let object = params.as_object_mut().unwrap();
@@ -392,7 +385,6 @@ async fn exec_output_page(shell: &mut Shell, params: &Value, cursor: u64, limit:
     shell.client.rpc("session.exec.output.page", params).await
 }
 
-/// The task id of the next `exec/started` notice, skipping other events.
 async fn next_exec_started(shell: &mut Shell, after: u64) -> Value {
     loop {
         let event = shell.client.notice("session.event").await;
@@ -405,12 +397,6 @@ async fn next_exec_started(shell: &mut Shell, after: u64) -> Value {
     }
 }
 
-/// `session.exec.output.page` beside the tail: a running task's growing file
-/// pages forward by `cursor + bytes`, including a short page that ends inside
-/// a character the writer has not completed; an ended task's file pages after
-/// `exec/ended` with the preview's sanitization and no events or Session
-/// holds; and a task rebuilt after an idle unload pages from the retained
-/// file with its terminal still `exec/ended`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn background_exec_output_pages_running_finished_and_restored_tasks() {
     let mut shell = Shell::launch_with(json!({
@@ -459,8 +445,6 @@ async fn background_exec_output_pages_running_finished_and_restored_tasks() {
     assert_eq!(inventory_task.title, None);
     assert!(pending["result"]["tasks"][0].get("title").is_none());
     let running_cutoff = pending["result"]["through"].clone();
-    // Before any output the registered file is empty: an empty page, no next
-    // cursor.
     let empty = exec_output_page(&mut shell, &params, 0, 64).await;
     assert_ok(&empty);
     assert_eq!(
@@ -484,17 +468,10 @@ async fn background_exec_output_pages_running_finished_and_restored_tasks() {
     assert_eq!(first["result"]["bytes"], 6);
     assert!(first["result"]["totalBytes"].as_u64().unwrap() >= 6);
     assert_eq!(first["result"]["truncated"], false);
-    // A cursor already handed out rereads the same bytes.
     let reread = exec_output_page(&mut shell, &params, 0, 64).await;
     assert_ok(&reread);
     assert_eq!(reread["result"]["text"], first["result"]["text"]);
     assert_eq!(reread["result"]["bytes"], first["result"]["bytes"]);
-    // A page can meet the file ending inside a character, which a read sees
-    // when it catches a write in progress; completed writes end on a
-    // boundary, so write the first byte of a two-byte character directly to
-    // hold that state while the task runs. The page serves the complete
-    // characters before it, and the walk advances by `cursor + bytes`: a page
-    // advanced by anything else misses the character once the rest arrives.
     let path = shell
         .home
         .join("rust/outputs")
@@ -526,9 +503,6 @@ async fn background_exec_output_pages_running_finished_and_restored_tasks() {
         json!({"text":"é","bytes":2,"totalBytes":6,"truncated":false})
     );
     std::fs::write(shell.work.join("go2"), b"go").unwrap();
-    // A short page carries no next cursor; the walk advances by `cursor +
-    // bytes` (0 + 6) and the same offset yields the new bytes once the file
-    // grows.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let reply = exec_output_page(&mut shell, &params, 6, 64).await;
@@ -571,8 +545,6 @@ async fn background_exec_output_pages_running_finished_and_restored_tasks() {
     assert_eq!(end["task_id"], task);
     assert_eq!(end["status"], "completed");
     session.idle("main").await.unwrap();
-    // After `exec/ended` the file pages the same way; the read appends no
-    // event.
     let sequence = session.sequence("main").unwrap();
     let before_end = shell
         .client
@@ -609,8 +581,6 @@ async fn background_exec_output_pages_running_finished_and_restored_tasks() {
         finished["result"],
         json!({"text":"alpha\nbeta\ngamma\n","bytes":18,"totalBytes":18,"truncated":false})
     );
-    // Concatenated pages equal the file, minus the control character the
-    // preview rule strips.
     let file = std::fs::read(
         shell
             .home
@@ -637,9 +607,10 @@ async fn background_exec_output_pages_running_finished_and_restored_tasks() {
     assert_eq!(text, file.replace('\u{1}', ""));
     assert!(!text.contains('\u{1}'));
     assert_eq!(session.sequence("main").unwrap(), sequence);
-    // The reads leave no hold behind: the ended Session unloads idle, and a
-    // task rebuilt after the restore pages from the retained file.
-    assert!(shell.unload().await);
+    assert!(
+        shell.unload().await,
+        "output reads must leave no hold preventing idle unload"
+    );
     let restored_inventory = shell
         .client
         .rpc(
@@ -668,11 +639,6 @@ async fn background_exec_output_pages_running_finished_and_restored_tasks() {
     shell.shutdown().await;
 }
 
-/// `session.exec.output.page` bounds and errors: the limit rejects 0 and
-/// clamps at the maximum, a page is exactly the requested byte range modulo
-/// a character boundary (a split character appears once, whole, in the next
-/// page), the tail's scoping holds for unknown task/branch/session, and a
-/// removed registered file answers the page method's own error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn background_exec_output_page_clamps_scopes_and_errors() {
     let mut shell = Shell::launch_with(json!({
@@ -691,7 +657,6 @@ async fn background_exec_output_page_clamps_scopes_and_errors() {
             .rpc("session.attach", json!({"sessionId":shell.sid}))
             .await,
     );
-    // `012345678éX\n`: the two-byte char sits one byte before a page of 10.
     let command =
         "while [ ! -f go ]; do sleep 0.01; done; printf '012345678\\303\\251X\\n'; exit 0";
     let text = format!(
@@ -720,8 +685,6 @@ async fn background_exec_output_page_clamps_scopes_and_errors() {
     };
     assert_eq!(status, "completed");
     session.idle("main").await.unwrap();
-    // The page of 10 ends at the char start; the next page serves the split
-    // character whole, once.
     let first = exec_output_page(&mut shell, &params, 0, 10).await;
     assert_ok(&first);
     assert_eq!(
@@ -736,23 +699,18 @@ async fn background_exec_output_page_clamps_scopes_and_errors() {
     );
     assert!(!first["result"]["text"].as_str().unwrap().contains('é'));
     assert!(second["result"]["text"].as_str().unwrap().starts_with('é'));
-    // A page at least as long as the file ends the walk.
     let whole = exec_output_page(&mut shell, &params, 0, 14).await;
     assert_ok(&whole);
     assert_eq!(
         whole["result"],
         json!({"text":"012345678éX\n","bytes":13,"totalBytes":13,"truncated":false})
     );
-    // A budget that cuts the very first character serves it whole: the page
-    // still consumes it and the cursor moves, even at `limit: 1`.
     let cut = exec_output_page(&mut shell, &params, 9, 1).await;
     assert_ok(&cut);
     assert_eq!(
         cut["result"],
         json!({"text":"é","bytes":2,"totalBytes":13,"nextCursor":11,"truncated":false})
     );
-    // Walking the whole file at `limit: 1` by `cursor + bytes` terminates and
-    // reassembles it.
     let (mut text, mut cursor) = (String::new(), 9u64);
     loop {
         let reply = exec_output_page(&mut shell, &params, cursor, 1).await;
@@ -766,9 +724,6 @@ async fn background_exec_output_page_clamps_scopes_and_errors() {
         }
     }
     assert_eq!(text, "éX\n");
-    // A cursor inside a character, which the method never hands out, cannot
-    // be completed by any read: the page is empty and carries no
-    // `nextCursor`.
     let inside = exec_output_page(&mut shell, &params, 10, 1).await;
     assert_ok(&inside);
     assert_eq!(
@@ -824,7 +779,6 @@ async fn background_exec_output_page_clamps_scopes_and_errors() {
             "{error}"
         );
     }
-    // A second task writes past the maximum page: the request clamps.
     let command = "while [ ! -f big ]; do sleep 0.01; done; awk 'BEGIN { for (i=0; i<5500000; i++) printf \"x\" }'; exit 0";
     let text = format!(
         "tool:exec {}",
@@ -867,8 +821,6 @@ async fn background_exec_output_page_clamps_scopes_and_errors() {
     assert_ok(&tail);
     assert_eq!(tail["result"]["bytes"], 5_500_000 - 4 * 1024 * 1024);
     assert!(tail["result"].get("nextCursor").is_none());
-    // A four-byte character under a one-byte budget is the upper bound of
-    // the whole-character extension: bytes exceed the limit by at most 3.
     let command =
         "while [ ! -f face ]; do sleep 0.01; done; printf '\\360\\237\\230\\200\\n'; exit 0";
     let text = format!(
@@ -905,7 +857,6 @@ async fn background_exec_output_page_clamps_scopes_and_errors() {
         face_page["result"],
         json!({"text":"😀","bytes":4,"totalBytes":5,"nextCursor":4,"truncated":false})
     );
-    // A removed registered file is the page method's own error.
     std::fs::remove_file(
         shell
             .home
@@ -931,10 +882,6 @@ async fn background_exec_output_page_clamps_scopes_and_errors() {
     shell.shutdown().await;
 }
 
-/// The page method's namespace answers `service_reloading` while the owner
-/// reloads: the WorkspaceTools unload waits for an in-flight exec call (one
-/// whose background start is held open), and a task started after the reload
-/// pages normally in the new generation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reloading_workspace_tools_answers_the_page_method_with_service_reloading() {
     let mut shell = Shell::launch_with(json!({
@@ -1025,9 +972,6 @@ async fn reloading_workspace_tools_answers_the_page_method_with_service_reloadin
     shell.shutdown().await;
 }
 
-/// What a test reaches inside the most recent Session: a plugin context, to
-/// restart ShellInput alone, and the Session's branch tree, to close a branch
-/// through its facade, as no RPC does.
 #[derive(Clone, Default)]
 struct Probe(Arc<std::sync::Mutex<Option<Probed>>>);
 struct Probed {
@@ -1059,8 +1003,6 @@ impl rutis::host::DynPlugin for ProbePlugin {
     }
 }
 
-/// Holds the next branch close open once armed: the Session is then closing
-/// while its parts, ShellInput included, still serve calls.
 #[derive(Default)]
 struct CloseGate {
     armed: AtomicBool,
@@ -1104,9 +1046,6 @@ impl rutis::host::DynPlugin for CloseGatePlugin {
     }
 }
 
-/// A local-execution server, ShellInput included, with an isolated home whose
-/// exec shell is `/bin/sh`, and one Session working in `work`. A fixed model
-/// catalog selects the mock model, so no product provider state is seeded.
 struct Shell {
     server: RunningServer,
     client: Client,
@@ -1120,11 +1059,9 @@ impl Shell {
     async fn launch() -> Self {
         Self::launch_with(json!({})).await
     }
-    /// `session` adds to the `session.create` params.
     async fn launch_with(session: Value) -> Self {
         Self::launch_unloading(session, ServerConfig::default().idle_unload_after, None).await
     }
-    /// As [`Self::launch_with`], with `grace` as the idle unload grace period.
     async fn launch_unloading(
         session: Value,
         grace: Duration,
@@ -1228,7 +1165,6 @@ impl Shell {
             work,
         }
     }
-    /// As [`Self::launch_with`], answering model requests with `model`.
     async fn launch_with_model(
         session: Value,
         model: Arc<dyn dim_agent_capabilities::host::ModelDriver>,
@@ -1241,7 +1177,6 @@ impl Shell {
         )
         .await
     }
-    /// As [`Self::launch_unloading`], answering model requests with `driver`.
     async fn launch_unloading_with_model(
         session: Value,
         grace: Duration,
@@ -1350,7 +1285,6 @@ impl Shell {
             work,
         }
     }
-    /// Restarts the Session plugin named `name` and nothing else.
     fn restart_plugin(
         &self,
         name: &str,
@@ -1365,22 +1299,16 @@ impl Shell {
         let ctx = self.probe.0.lock().unwrap().as_ref().unwrap().ctx.clone();
         ctx.view(id).unwrap().restart()
     }
-    /// Restarts the Session's ShellInput plugin and nothing else.
     fn restart_shell_input(
         &self,
     ) -> rutis::host::BoxFuture<'static, Result<(), Arc<rutis::host::ErrorKind>>> {
         self.restart_plugin("ShellInput")
     }
-    /// A host's idle unload of the Session once its main branch is idle:
-    /// whether the Session was released. The next call restores it.
     async fn unload(&self) -> bool {
         let session = self.server.agent().unwrap().get_session(&self.sid).unwrap();
         session.idle("main").await.unwrap();
         session.unload_if_idle().await.unwrap()
     }
-    /// Waits until a Session created now has been released by the idle
-    /// unload pass: at least two passes have run since, each over every
-    /// loaded Session.
     async fn passes(&mut self) {
         let created = self
             .client
@@ -1414,7 +1342,6 @@ impl Shell {
             .rpc("shell.stop", json!({"sessionId": sid, "runId": run_id}))
             .await
     }
-    /// Main-branch events after `after`, once the branch has dispatched them.
     async fn events(&mut self, after: u64) -> Vec<Value> {
         let sid = self.sid.clone();
         assert_ok(
@@ -1428,7 +1355,6 @@ impl Shell {
         );
         self.history(after).await
     }
-    /// Main-branch events after `after`, as published so far.
     async fn history(&mut self, after: u64) -> Vec<Value> {
         let sid = self.sid.clone();
         let page = self
@@ -1443,7 +1369,6 @@ impl Shell {
             .unwrap_or_else(|| panic!("{page}"))
             .clone()
     }
-    /// The recorded inputs among main-branch events after `after`.
     async fn recorded(&mut self, after: u64) -> Vec<Value> {
         self.events(after)
             .await
@@ -1457,7 +1382,6 @@ impl Shell {
             })
             .collect()
     }
-    /// The last sequence of the main branch, read through `session.history`.
     async fn through(&mut self) -> u64 {
         let sid = self.sid.clone();
         let page = self
@@ -1491,7 +1415,6 @@ fn app_error(reply: &Value) -> &str {
         .unwrap_or_default()
 }
 
-/// The whole `name` a command wrote through a rename, so whole.
 fn read(work: &Path, name: &str) -> String {
     std::fs::read_to_string(work.join(name))
         .unwrap_or_else(|error| panic!("{name} was not written: {error}"))
@@ -1508,18 +1431,12 @@ fn alive(pid: &str) -> bool {
         .success()
 }
 
-/// A command that records its shell and a background child, then runs until
-/// it finds `go` in its working directory.
 const HELD: &str = "sleep 600 & echo $! > child.tmp && mv child.tmp child; \
                     echo $$ > pid.tmp && mv pid.tmp pid; echo started; \
                     while [ ! -f go ]; do sleep 0.02; done; echo finished";
-/// A command that records its shell and runs until it finds `go`.
 const WAITING: &str = "echo $$ > pid.tmp && mv pid.tmp pid; echo started; \
                        while [ ! -f go ]; do sleep 0.02; done; echo finished";
 
-/// Design D11 (first half): without ShellInput the names are unknown. With
-/// it, each method checks its own params, and a shell the builder refuses or
-/// an unknown branch is reported before anything runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shell_methods_need_the_assembly_and_check_their_requests() {
     let (server, _) = launch_with(Arc::new(MockTools), ServerConfig::default(), |_| {}).await;
@@ -1613,9 +1530,6 @@ async fn shell_methods_need_the_assembly_and_check_their_requests() {
     shell.shutdown().await;
 }
 
-/// Design D3 and A.2: a private run replies the output as exec bounds it
-/// (decoded, control characters removed, the last 2000 lines) with its exit,
-/// and the Timeline does not change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_private_run_replies_exec_bounded_output_and_writes_nothing() {
     let mut shell = Shell::launch().await;
@@ -1668,10 +1582,6 @@ async fn a_private_run_replies_exec_bounded_output_and_writes_nothing() {
     shell.shutdown().await;
 }
 
-/// Design D4 and D5: one run per Session; a turn stop does not reach it;
-/// `shell.stop` terminates the whole tree and the run records `stopped` with
-/// the output read so far. A used runId is refused for this generation. No
-/// run, stopped, refused or completed, keeps the Session from unloading.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_run_per_session_until_it_ends_or_is_stopped() {
     let mut shell = Shell::launch().await;
@@ -1735,8 +1645,6 @@ async fn one_run_per_session_until_it_ends_or_is_stopped() {
     shell.shutdown().await;
 }
 
-/// Design D7 (second half): closing the Session terminates the tree and the
-/// call replies `operation_interrupted`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_the_session_terminates_the_run() {
     let mut shell = Shell::launch().await;
@@ -1756,10 +1664,6 @@ async fn closing_the_session_terminates_the_run() {
     shell.shutdown().await;
 }
 
-/// Design D7 (last case): a Session that starts closing while a run's command
-/// is built refuses the run at its second admission, where it would take its
-/// Session hold, with `session_closed`; nothing starts. The branch close is
-/// held open, so ShellInput still serves the call while the Session closes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_closing_before_the_spawn_starts_nothing() {
     let mut shell = Shell::launch().await;
@@ -1783,9 +1687,6 @@ async fn a_session_closing_before_the_spawn_starts_nothing() {
     shell.shutdown().await;
 }
 
-/// Design D10: an Rpc reload during a run completes at once and the call
-/// replies `operation_interrupted`; the run stays with ShellInput, ends on
-/// its own and is recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_rpc_reload_ends_the_wait_but_not_the_run() {
     let mut shell = Shell::launch().await;
@@ -1821,9 +1722,6 @@ async fn an_rpc_reload_ends_the_wait_but_not_the_run() {
     shell.shutdown().await;
 }
 
-/// Design D12: an Rpc reload while a run's command is still being prepared
-/// ends the call at once and starts nothing, so it holds nothing; the runId
-/// stays unused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_rpc_reload_before_the_spawn_starts_nothing() {
     let mut shell = Shell::launch().await;
@@ -1852,11 +1750,6 @@ async fn an_rpc_reload_before_the_spawn_starts_nothing() {
     shell.shutdown().await;
 }
 
-/// Design D13: a run is admitted again, with its spawn, once its command is
-/// built. A `shell.stop` that came first means it starts nothing and replies
-/// `stopped`, using its runId; a run started meanwhile makes it `shell_busy`;
-/// one that used its runId meanwhile makes it `duplicate_run`. No run is
-/// left holding the Session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_is_admitted_again_with_its_spawn() {
     let mut shell = Shell::launch().await;
@@ -1920,9 +1813,6 @@ async fn a_run_is_admitted_again_with_its_spawn() {
     shell.shutdown().await;
 }
 
-/// Design D1: `!command` while idle writes one Append input with the marker
-/// once the command has ended; it starts no turn and is consumed with the
-/// first model request of the next prompt, before the prompt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recorded_run_is_one_append_input_for_the_next_request() {
     let mut shell = Shell::launch().await;
@@ -1969,8 +1859,6 @@ async fn a_recorded_run_is_one_append_input_for_the_next_request() {
     let consumed = position("consumed", &input["id"]);
     assert!(consumed < position("consumed", prompt));
     assert!(position("consumed", prompt) < position("model-start", &Value::Null));
-    // The request that carries the marker carries its entry, registered by
-    // the Session part that wrote it from its own `apply`.
     let session = shell.server.agent().unwrap().get_session(&sid).unwrap();
     session.idle("main").await.unwrap();
     let system = super::reload::last_system(&session, "main").await;
@@ -1978,8 +1866,6 @@ async fn a_recorded_run_is_one_append_input_for_the_next_request() {
     shell.shutdown().await;
 }
 
-/// Design D2: a run recorded and applied while a tool batch runs is consumed
-/// with the first model request after the batch result, in the same turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_recorded_during_a_tool_batch_follows_its_result() {
     let mut shell = Shell::launch_with(
@@ -2013,9 +1899,6 @@ async fn a_run_recorded_during_a_tool_batch_follows_its_result() {
     }
     let reply = shell.run("during", "echo hi", "record").await;
     let sequence = reply["result"]["recorded"]["sequence"].clone();
-    // Applied while the batch runs. Loop decides each request when it
-    // dispatches the batch result, so an input applied after that result
-    // would wait for the next request (design Appendix B).
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = shell.history(before).await;
@@ -2063,8 +1946,6 @@ async fn a_run_recorded_during_a_tool_batch_follows_its_result() {
     shell.shutdown().await;
 }
 
-/// Design D7 (first half): closing the run's branch does not stop it; the
-/// write is refused and the reply carries the output with `recorded.error`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_branch_refuses_the_write_but_not_the_run() {
     let mut shell = Shell::launch_with(
@@ -2108,9 +1989,6 @@ async fn a_closed_branch_refuses_the_write_but_not_the_run() {
     shell.shutdown().await;
 }
 
-/// An output read names the line's own task: a line this Session knows and
-/// that ended answers `branch_ended`, while a branch id that names no line is
-/// an invalid request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_output_read_tells_an_ended_line_from_an_unknown_one() {
     let mut shell = Shell::launch_with(
@@ -2162,9 +2040,6 @@ async fn an_output_read_tells_an_ended_line_from_an_unknown_one() {
     shell.shutdown().await;
 }
 
-/// A Session that started closing closes its lines, even while the tree still
-/// publishes them: an output read answers the Session-closing error, so a
-/// client retries after the reload instead of recording the line as ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_output_read_in_a_closing_session_answers_session_closed() {
     let mut shell = Shell::launch_with(
@@ -2202,8 +2077,6 @@ async fn an_output_read_in_a_closing_session_answers_session_closed() {
     shell.shutdown().await;
 }
 
-/// A line that ended takes no new run: the owner refuses before the process
-/// starts, so an ended line never launches anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ended_line_refuses_a_new_run_before_it_launches() {
     let mut shell = Shell::launch_with(
@@ -2244,11 +2117,6 @@ async fn an_ended_line_refuses_a_new_run_before_it_launches() {
     shell.shutdown().await;
 }
 
-/// Design D11 (second half) and D8 for ShellInput alone: reloading only the
-/// plugin interrupts the call, terminates the tree (here one that ignores
-/// SIGTERM, so the old generation unloads for its grace) and writes nothing.
-/// Meanwhile the Session answers `shell.*` with `service_reloading`; the next
-/// generation then serves it. The ended run no longer holds the Session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reloading_shell_input_alone_ends_its_run() {
     let mut shell = Shell::launch().await;
@@ -2281,10 +2149,6 @@ async fn reloading_shell_input_alone_ends_its_run() {
     shell.shutdown().await;
 }
 
-/// Design D8 and D9: a caller that disconnects does not stop its run. The
-/// run holds the Session, so a host's idle unload is refused while it runs;
-/// it is recorded when it ends, and then the Session unloads and restores
-/// with the input and without the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_outlives_its_caller_and_holds_the_session_until_recorded() {
     let mut shell = Shell::launch().await;
@@ -2312,8 +2176,6 @@ async fn a_run_outlives_its_caller_and_holds_the_session_until_recorded() {
     shell.shutdown().await;
 }
 
-/// Reads progress until the first item of request `id`, which every HELD or
-/// WAITING command prints after recording its pid files.
 async fn started(client: &mut Client, id: u64) -> String {
     let frame = client.notice("management.progress").await;
     assert_eq!(frame["params"]["id"], id, "{frame}");
@@ -2322,8 +2184,6 @@ async fn started(client: &mut Client, id: u64) -> String {
     text
 }
 
-/// Reads frames until the reply to `id`, returning the progress data of `id`
-/// received before it.
 async fn progress_until_reply(client: &mut Client, id: u64) -> (Vec<Value>, Value) {
     let mut progress = vec![];
     loop {
@@ -2339,9 +2199,6 @@ async fn progress_until_reply(client: &mut Client, id: u64) -> (Vec<Value>, Valu
     }
 }
 
-/// Design D3 and A.1: the caller receives the output as progress while the
-/// command runs and before the reply, decoded and with control characters
-/// removed as in exec, at most one item per 100 ms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_caller_receives_progress_before_the_reply() {
     let mut shell = Shell::launch().await;
@@ -2393,10 +2250,6 @@ async fn the_caller_receives_progress_before_the_reply() {
     shell.shutdown().await;
 }
 
-/// Design D6: a command writing 10 MiB at once. Each progress item holds at
-/// most 64 KiB of text and counts the bytes it left out; the items precede
-/// the reply and the connection stays open; the reply and the recorded input
-/// keep exec's bounds and are marked truncated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn progress_items_are_capped_and_count_what_they_leave_out() {
     let mut shell = Shell::launch().await;
@@ -2428,13 +2281,8 @@ async fn progress_items_are_capped_and_count_what_they_leave_out() {
     shell.shutdown().await;
 }
 
-/// Grace period of the idle unload tests below.
 const GRACE: Duration = Duration::from_millis(200);
 
-/// Idle unload §13 item 6, the `!` run: a run whose caller has gone holds its
-/// Session with no lease, so the idle unload pass keeps the Session loaded
-/// past twice the grace. When the command ends its result is recorded as
-/// completed, and the Session then unloads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_idle_unload_pass_keeps_a_session_while_a_run_works() {
     let mut shell = Shell::launch_unloading(json!({}), GRACE, None).await;
@@ -2465,11 +2313,6 @@ async fn the_idle_unload_pass_keeps_a_session_while_a_run_works() {
     shell.shutdown().await;
 }
 
-/// Idle unload §13 item 6, BackgroundExec: a background exec task holds its
-/// Session with no lease after the turn that started it, so the idle unload
-/// pass keeps the Session loaded past twice the grace. When the command ends
-/// its `exec/ended` is recorded as completed, the turn it wakes runs, and
-/// then the Session unloads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_idle_unload_pass_keeps_a_session_while_a_background_exec_works() {
     let mut shell = Shell::launch_unloading(
@@ -2605,7 +2448,10 @@ async fn node_object_faces_use_session_and_branch_owners_across_the_bridge() {
         }
     };
     session.idle("main").await.unwrap();
-    let background = session.service::<BackgroundExec>("main").unwrap();
+    let background = session
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while background.output(task.clone()).await.unwrap() != "bridge-output" {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2725,9 +2571,6 @@ async fn reloading_shell_input_before_the_spawn_starts_nothing() {
     shell.shutdown().await;
 }
 
-/// Echoes like the mock host, except that `exec-batch <n>` starts `n`
-/// background `exec` calls in one model response: one parallel batch whose
-/// calls carry `position` and, on odd indices, an optional title.
 struct BatchExecModel;
 impl BatchExecModel {
     fn text(message: &dim_agent_types::Message) -> String {
@@ -2802,7 +2645,6 @@ impl dim_agent_capabilities::host::ModelDriver for BatchExecModel {
     }
 }
 
-/// The `exec/ended` data of the next `count` finished background execs.
 async fn exec_ends(shell: &mut Shell, count: usize) -> Vec<Value> {
     let mut ends = Vec::new();
     while ends.len() < count {
@@ -2815,7 +2657,6 @@ async fn exec_ends(shell: &mut Shell, count: usize) -> Vec<Value> {
     ends
 }
 
-/// One `session.exec.finished` read, omitting absent optional members.
 async fn finished_page(
     shell: &mut Shell,
     branch: &str,
@@ -2832,8 +2673,6 @@ async fn finished_page(
     shell.client.rpc("session.exec.finished", params).await
 }
 
-/// A reply as a client built before the optional `next` member decodes it:
-/// unknown members are ignored and every task stays a strict `FinishedExec`.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LegacyFinishedTasks {
@@ -2842,10 +2681,6 @@ struct LegacyFinishedTasks {
     tasks: Vec<dim_agent_types::FinishedExec>,
 }
 
-/// The 51st-oldest finished exec stays reachable through the `next` cursor at
-/// the first page's fixed cutoff, across an idle unload and a new connection;
-/// the cursor contract rejects a missing cutoff, a changed cutoff, a foreign
-/// branch, a forged binding and a malformed cursor without writing anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn finished_exec_pages_follow_a_fixed_cutoff_across_a_restore() {
     let mut shell = Shell::launch_with_model(
@@ -3082,10 +2917,6 @@ async fn finished_exec_pages_follow_a_fixed_cutoff_across_a_restore() {
     shell.shutdown().await;
 }
 
-/// Finished exec pages keep their shape at the tail: `next` is null for zero,
-/// one and exactly 50 rows; an ended child line keeps paging past 50; and an
-/// `exec/ended` whose start is not on the line is omitted from `tasks` while
-/// still advancing the cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn finished_exec_pages_cover_tails_ended_lines_and_sparse_rows() {
     let mut shell = Shell::launch_with_model(
@@ -3168,10 +2999,9 @@ async fn finished_exec_pages_cover_tails_ended_lines_and_sparse_rows() {
             .into(),
         )
         .unwrap();
-    let mut published = timeline.watch();
     settled(
         "the orphan end publishes",
-        published.wait_for(|(sequence, closed)| *sequence >= orphan.sequence || *closed),
+        timeline.published(orphan.sequence),
     )
     .await
     .unwrap();
@@ -3239,5 +3069,64 @@ async fn finished_exec_pages_cover_tails_ended_lines_and_sparse_rows() {
     let cross = finished_page(&mut shell, "main", Some(main_sequence), Some(next)).await;
     assert_eq!(app_error(&cross), "session_invalid_input", "{cross}");
     assert_eq!(session.sequence("main").unwrap(), main_sequence);
+    shell.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execute_declares_a_required_title_that_allows_whitespace_and_newlines() {
+    let shell = Shell::launch_with(json!({
+        "tools": ["execute"],
+        "toolMode": "shell",
+        "permissionPolicy": {"preset": "full-access"}
+    }))
+    .await;
+    let session = shell
+        .server
+        .agent()
+        .unwrap()
+        .get_session(&shell.sid)
+        .unwrap();
+    let registry = session
+        .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
+        .unwrap();
+    let schema = registry
+        .declarations()
+        .tools
+        .into_iter()
+        .find(|tool| tool.name == "execute")
+        .map(|tool| serde_json::to_value(&tool.input_schema).unwrap())
+        .expect("the shell session declares execute");
+    assert_eq!(schema["required"], json!(["command", "title"]));
+    assert_eq!(schema["properties"]["title"]["minLength"], 1);
+    assert!(schema["properties"]["title"].get("pattern").is_none());
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let input = |title: Option<Value>| {
+        let mut input = json!({"command": "printf checked"});
+        if let Some(title) = title {
+            input["title"] = title;
+        }
+        input
+    };
+    assert!(
+        !validator.is_valid(&input(None)),
+        "a missing title is invalid"
+    );
+    assert!(
+        !validator.is_valid(&input(Some(json!("")))),
+        "an empty title is invalid"
+    );
+    assert!(
+        !validator.is_valid(&input(Some(json!(7)))),
+        "a non-string title is invalid"
+    );
+    assert!(validator.is_valid(&input(Some(json!("CLI check")))));
+    assert!(
+        validator.is_valid(&input(Some(json!("  ")))),
+        "the schema leaves whitespace to the runtime"
+    );
+    assert!(
+        validator.is_valid(&input(Some(json!("two\nlines")))),
+        "the schema leaves newlines to the runtime"
+    );
     shell.shutdown().await;
 }

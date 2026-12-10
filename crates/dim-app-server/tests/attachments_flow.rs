@@ -1,9 +1,3 @@
-//! Attachments ([design](../../../docs/design/plugins/Attachments.md),
-//! Appendix D): `attachment.put` through public RPC on an App Server with
-//! native storage and local execution, each in a disposable home. Outcomes
-//! RPC cannot trigger reliably (an unload, a Session record gone before the
-//! commit, an inactive node) are driven at the `sessionMethods` contract Rpc
-//! dispatches to, over the real SessionStore.
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
     adapters::{EchoModel, MockTools},
@@ -32,8 +26,6 @@ use tokio_util::sync::CancellationToken;
 
 const MIB: usize = 1024 * 1024;
 
-/// A disposable home: the database directory, a working directory and the
-/// socket. Never the product home.
 struct Home(PathBuf);
 impl Home {
     fn new() -> Self {
@@ -49,7 +41,6 @@ impl Home {
     fn files(&self) -> PathBuf {
         self.0.join("dimcode.sqlite.session-files")
     }
-    /// The entries of the Session-files directory, without FileStorage's own.
     fn entries(&self) -> Vec<String> {
         let mut entries: Vec<String> = match std::fs::read_dir(self.files()) {
             Ok(entries) => entries
@@ -62,7 +53,6 @@ impl Home {
         entries.sort();
         entries
     }
-    /// The files a Session owns in the native store.
     fn owned(&self, session: &str) -> i64 {
         Connection::open(self.database())
             .unwrap()
@@ -80,9 +70,6 @@ impl Drop for Home {
     }
 }
 
-/// Serves from `home`: with native storage and local execution (the
-/// scripted model with `read`) when `native`, otherwise the default host
-/// without native storage.
 async fn launch(home: &Home, native: bool) -> RunningServer {
     launch_with_model(home, native, Arc::new(EchoModel), None).await
 }
@@ -155,7 +142,6 @@ impl Client {
         assert_eq!(hello["result"]["protocolVersion"], version, "{hello}");
         client
     }
-    /// The response to one request; notifications in between are skipped.
     async fn rpc(&mut self, method: &str, params: Value) -> Value {
         self.id += 1;
         let request = json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params});
@@ -188,7 +174,6 @@ impl Client {
     }
 }
 
-/// `(JSON-RPC code, appError)` of a failed reply.
 fn failure(reply: &Value) -> (i64, &str) {
     (
         reply["error"]["code"]
@@ -200,7 +185,6 @@ fn failure(reply: &Value) -> (i64, &str) {
     )
 }
 
-/// Keep the first turn running while clients act on held inputs.
 struct HeldModel {
     entered: tokio::sync::Notify,
     release: CancellationToken,
@@ -371,9 +355,6 @@ async fn held_upload_steer_preserves_original_files_and_checks_explicit_replacem
     server.join().await.unwrap();
 }
 
-/// Appendix D item 1: the reply is SessionStore's, the path is under the
-/// database directory, and a scripted model reads it with `read` without an
-/// approval request. Every put is a new file; a given name is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_put_stores_a_session_file_the_model_reads_without_approval() {
     let home = Home::new();
@@ -479,8 +460,6 @@ async fn a_put_stores_a_session_file_the_model_reads_without_approval() {
     server.join().await.unwrap();
 }
 
-/// The same binary stream used by the CLI uploads the bytes. The returned
-/// reference must survive reconnect and be readable with the original Session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_sources_pages_reopened_uploads_and_tool_images() {
     check_reopened_sources(None).await;
@@ -780,9 +759,6 @@ async fn check_reopened_sources(postgres_url_file: Option<PathBuf>) {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 2 and the error mapping of A.2 that RPC reaches:
-/// Attachments' own checks, SessionStore's name rule and storage failure,
-/// and a closed Session. A rejected put stores nothing; 10 MiB is accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attachment_put_rejects_bad_requests_and_reports_store_failures() {
     let home = Home::new();
@@ -854,8 +830,6 @@ async fn attachment_put_rejects_bad_requests_and_reports_store_failures() {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 3: without native storage the host does not install
-/// Attachments, so the name lies in no recorded namespace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_host_without_native_storage_answers_unknown_method() {
     let home = Home::new();
@@ -891,10 +865,6 @@ async fn a_host_without_native_storage_answers_unknown_method() {
     server.join().await.unwrap();
 }
 
-/// The native store and an Agent with Attachments in one process, without
-/// Rpc, so a test controls the calling load's token. `root` holds the store
-/// and the node's FileStorage; the Agent's host has the store's
-/// `sessionFiles` as a process value.
 struct Contract {
     root: rutis::Ctx,
     store: Arc<SessionStore>,
@@ -941,36 +911,29 @@ impl Contract {
         self.root.shutdown().await.unwrap();
     }
 }
-/// One `attachment.put` admitted under the calling load's token `stopping`.
 async fn put(
     methods: &SessionMethods,
     session: &str,
     stopping: CancellationToken,
 ) -> Result<Value, RpcError> {
-    methods
-        .provider("attachment.put")
-        .unwrap()
-        .accept(
-            "attachment.put".into(),
-            json!({"sessionId": session, "text": "pasted"}),
-            None,
-            stopping,
-            |_| {},
-        )
-        .unwrap()
-        .reply
-        .await
-        .unwrap()
+    SessionMethods::call(
+        methods,
+        "attachment.put".into(),
+        json!({"sessionId": session, "text": "pasted"}),
+        None,
+        stopping,
+        |_| {},
+    )
+    .unwrap()
+    .reply
+    .await
+    .unwrap()
 }
-/// `(JSON-RPC code, appError)` of a failed put.
 fn rejected(reply: Result<Value, RpcError>) -> (i32, String) {
     let error = reply.expect_err("the put was rejected");
     (error.code, error.data.unwrap().app_error)
 }
 
-/// A.2 `cancelled`: an unload fired the call's token before the put
-/// committed. The drained call answers `service_reloading` and nothing is
-/// stored, so a retry is safe and stores the file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unload_during_a_put_answers_service_reloading_and_stores_nothing() {
     let home = Home::new();
@@ -978,17 +941,15 @@ async fn an_unload_during_a_put_answers_service_reloading_and_stores_nothing() {
     let (sid, methods) = contract.session().await;
     let unloading = CancellationToken::new();
     unloading.cancel();
-    let interrupted = methods
-        .provider("session.sources")
-        .unwrap()
-        .accept(
-            "session.sources".into(),
-            json!({"sessionId":sid,"branchId":"main"}),
-            None,
-            unloading.clone(),
-            |_| {},
-        )
-        .unwrap();
+    let interrupted = SessionMethods::call(
+        &methods,
+        "session.sources".into(),
+        json!({"sessionId":sid,"branchId":"main"}),
+        None,
+        unloading.clone(),
+        |_| {},
+    )
+    .unwrap();
     assert_eq!(
         rejected(interrupted.reply.await.unwrap()),
         (-32000, "operation_interrupted".into())
@@ -1006,8 +967,6 @@ async fn an_unload_during_a_put_answers_service_reloading_and_stores_nothing() {
     contract.close().await;
 }
 
-/// A.2 `not_found`: the Session's record is gone before the commit, here by
-/// a creation rollback under the loaded Session, so nothing is stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_record_gone_before_the_commit_answers_session_closed() {
     let home = Home::new();
@@ -1029,8 +988,6 @@ async fn a_session_record_gone_before_the_commit_answers_session_closed() {
     contract.root.shutdown().await.unwrap();
 }
 
-/// A.2 `node_unavailable`: the node's FileStorage is not active, so nothing
-/// is stored and Attachments stays loaded to serve a later retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_inactive_node_storage_answers_node_unavailable() {
     let home = Home::new();
@@ -1048,7 +1005,7 @@ async fn an_inactive_node_storage_answers_node_unavailable() {
             .get_session(&sid)
             .unwrap()
             .session_service::<SessionMethods>()
-            .is_ok_and(|methods| methods.provider("attachment.put").is_some())
+            .is_ok_and(|methods| methods.listed().iter().any(|m| m.name == "attachment.put"))
     );
     contract.close().await;
 }
@@ -1126,13 +1083,13 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
         service_tier: None,
     });
     active
-        .configure(
-            dim_agent_runtime::ConfigureUpdate {
-                model: Some(selected.clone()),
-                ..Default::default()
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selected.clone()),
+            ..Default::default()
+        })
         .await
         .unwrap();
     active.idle("main").await.unwrap();
@@ -1157,13 +1114,13 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
         target.provider_id = provider.into();
         target.model_id = "scripted".into();
         active
-            .configure(
-                dim_agent_runtime::ConfigureUpdate {
-                    model: Some(selected.clone()),
-                    ..Default::default()
-                },
-                "main",
-            )
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(selected.clone()),
+                ..Default::default()
+            })
             .await
             .unwrap();
         active.idle("main").await.unwrap();
@@ -1216,13 +1173,13 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
         ..Default::default()
     });
     active
-        .configure(
-            dim_agent_runtime::ConfigureUpdate {
-                model: Some(selected),
-                ..Default::default()
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selected),
+            ..Default::default()
+        })
         .await
         .unwrap();
     active.idle("main").await.unwrap();
@@ -1393,13 +1350,13 @@ async fn restored_selections_use_the_stored_protocol_for_image_admission() {
         assert_eq!(model.provider_id, provider);
         model.metadata = None;
         active
-            .configure(
-                dim_agent_runtime::ConfigureUpdate {
-                    model: Some(model),
-                    ..Default::default()
-                },
-                "main",
-            )
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(model),
+                ..Default::default()
+            })
             .await
             .unwrap();
         active.idle("main").await.unwrap();
@@ -1458,6 +1415,252 @@ async fn restored_selections_use_the_stored_protocol_for_image_admission() {
         let recorded = chain_events(&active, "main", ..).await.unwrap();
         assert_eq!(recorded.iter().any(|event| matches!(&event.kind, EventKind::InputMessage(data) if data.submission_id.as_ref()==Some(&id))), driver=="gemini");
     }
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_input_update_validates_and_replaces_attachments() {
+    let home = Home::new();
+    let cwd = home.0.join("work");
+    let model = Arc::new(HeldModel {
+        entered: Default::default(),
+        release: CancellationToken::new(),
+    });
+    let server = launch_with_model(&home, true, model.clone(), None).await;
+    let mut client = Client::version(&server, 4).await;
+    let session = client.create(&cwd).await;
+    let other = client.create(&cwd).await;
+    let base = json!({"sessionId": session, "branchId": "main"});
+
+    let first_put = client
+        .rpc(
+            "attachment.put",
+            json!({"sessionId": session, "name": "first.txt", "text": "first payload"}),
+        )
+        .await;
+    let first_file = first_put["result"]["attachmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second_put = client
+        .rpc(
+            "attachment.put",
+            json!({"sessionId": session, "name": "second.txt", "text": "second payload"}),
+        )
+        .await;
+    let second_file = second_put["result"]["attachmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let foreign_put = client
+        .rpc(
+            "attachment.put",
+            json!({"sessionId": other, "name": "foreign.txt", "text": "foreign payload"}),
+        )
+        .await;
+    let foreign_file = foreign_put["result"]["attachmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let started = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "text": "hold turn"}),
+        )
+        .await;
+    assert!(started.get("error").is_none(), "{started}");
+    tokio::time::timeout(Duration::from_secs(10), model.entered.notified())
+        .await
+        .unwrap();
+
+    let first_block = json!({
+        "type": "attachment",
+        "text": "[first.txt]",
+        "fileId": first_file,
+        "name": "first.txt",
+        "mediaType": "text/plain",
+        "bytes": 13
+    });
+    let second_block = json!({
+        "type": "attachment",
+        "text": "[second.txt]",
+        "fileId": second_file,
+        "name": "second.txt",
+        "mediaType": "text/plain",
+        "bytes": 14
+    });
+    let foreign_block = json!({
+        "type": "attachment",
+        "text": "[foreign.txt]",
+        "fileId": foreign_file,
+        "name": "foreign.txt",
+        "mediaType": "text/plain",
+        "bytes": 15
+    });
+
+    let queued_a = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "user": {"content": [{"type": "text", "text": "A old"}, first_block]}}),
+        )
+        .await;
+    let id_a = queued_a["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let queued_b = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "user": {"content": [{"type": "text", "text": "B keep"}, second_block]}}),
+        )
+        .await;
+    let id_b = queued_b["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let rejected = client
+        .rpc(
+            "session.input.update",
+            json!({
+                "sessionId": session,
+                "branchId": "main",
+                "inputId": id_a,
+                "user": {"content": [{"type": "text", "text": "bad"}, foreign_block]}
+            }),
+        )
+        .await;
+    assert!(rejected.get("error").is_some(), "{rejected}");
+
+    let updated = client
+        .rpc(
+            "session.input.update",
+            json!({
+                "sessionId": session,
+                "branchId": "main",
+                "inputId": id_a,
+                "user": {"content": [{"type": "text", "text": "A new"}, second_block]}
+            }),
+        )
+        .await;
+    assert_eq!(updated["result"]["status"], "updated", "{updated}");
+    let new_id_a = updated["result"]["inputId"].as_str().unwrap().to_owned();
+
+    let pending = client.rpc("session.input.pending", base.clone()).await;
+    let held: Vec<_> = pending["result"]["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["applied"] == false)
+        .collect();
+    assert_eq!(held.len(), 2, "{pending}");
+    assert_eq!(held[0]["inputId"], new_id_a);
+    assert_eq!(held[0]["user"]["content"][0]["text"], "A new");
+    assert_eq!(held[1]["user"]["content"][0]["text"], "B keep");
+    let new_id_b = held[1]["inputId"].as_str().unwrap().to_owned();
+    assert_ne!(new_id_b, id_b);
+
+    let sources = client.rpc("session.sources", base.clone()).await;
+    let items = sources["result"]["items"].as_array().unwrap();
+    let for_a = items.iter().find(|item| item["eventId"] == new_id_a);
+    let for_b = items.iter().find(|item| item["eventId"] == new_id_b);
+    assert_eq!(for_a.unwrap()["fileId"], second_file, "{sources}");
+    assert_eq!(for_b.unwrap()["fileId"], second_file, "{sources}");
+
+    let png_bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP4zwAE/xkgFAAb8gP9PpddpAAAAABJRU5ErkJggg==",
+    )
+    .unwrap();
+    let png_path = home.0.join("update-image.png");
+    std::fs::write(&png_path, &png_bytes).unwrap();
+    let imported = client
+        .rpc(
+            "attachment.import",
+            json!({"sessionId": session, "path": png_path, "image": true}),
+        )
+        .await;
+    assert!(imported.get("error").is_none(), "{imported}");
+    let session_image = json!({"type": "image", "source": imported["result"]["image"]});
+    let foreign_imported = client
+        .rpc(
+            "attachment.import",
+            json!({"sessionId": other, "path": png_path, "image": true}),
+        )
+        .await;
+    assert!(
+        foreign_imported.get("error").is_none(),
+        "{foreign_imported}"
+    );
+    let foreign_image = json!({"type": "image", "source": foreign_imported["result"]["image"]});
+    let inline_image = json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "mediaType": "image/png",
+            "data": "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP4zwAE/xkgFAAb8gP9PpddpAAAAABJRU5ErkJggg=="
+        }
+    });
+    let too_many_images: Vec<_> = (0..21).map(|_| session_image.clone()).collect();
+
+    for (label, bad_content) in [
+        (
+            "inline base64",
+            json!([{"type": "text", "text": "inline"}, inline_image]),
+        ),
+        (
+            "foreign image",
+            json!([{"type": "text", "text": "foreign"}, foreign_image]),
+        ),
+        ("more than 20 images", json!(too_many_images)),
+    ] {
+        let bad = client
+            .rpc(
+                "session.input.update",
+                json!({
+                    "sessionId": session,
+                    "branchId": "main",
+                    "inputId": new_id_a,
+                    "user": {"content": bad_content}
+                }),
+            )
+            .await;
+        assert!(
+            bad.get("error").is_some(),
+            "{label} must be rejected: {bad}"
+        );
+    }
+
+    let with_image = client
+        .rpc(
+            "session.input.update",
+            json!({
+                "sessionId": session,
+                "branchId": "main",
+                "inputId": new_id_a,
+                "user": {"content": [{"type": "text", "text": "A with image"}, session_image]}
+            }),
+        )
+        .await;
+    assert_eq!(with_image["result"]["status"], "updated", "{with_image}");
+    let image_id_a = with_image["result"]["inputId"].as_str().unwrap().to_owned();
+    let after_image = client.rpc("session.input.pending", base.clone()).await;
+    let held_after: Vec<_> = after_image["result"]["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["applied"] == false)
+        .collect();
+    assert_eq!(held_after.len(), 2, "{after_image}");
+    assert_eq!(held_after[0]["inputId"], image_id_a);
+    assert_eq!(held_after[0]["user"]["content"][1]["type"], "image");
+
+    model.release.cancel();
+    let active = server.agent().unwrap().get_session(&session).unwrap();
+    active.idle("main").await.unwrap();
     drop(client);
     server.shutdown();
     server.join().await.unwrap();

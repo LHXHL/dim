@@ -1,5 +1,3 @@
-//! PromptSuggestion through the Session methods, a scripted model and the
-//! Session broadcast.
 use super::*;
 use axum::extract::State;
 use axum::routing::post;
@@ -57,7 +55,6 @@ impl Scripted {
     fn set_main(&self, reply: Reply) {
         *self.main.lock().unwrap() = reply;
     }
-    /// The suggestion requests so far.
     fn suggestions(&self) -> Vec<Arc<ModelRequest>> {
         self.requests
             .lock()
@@ -67,7 +64,6 @@ impl Scripted {
             .cloned()
             .collect()
     }
-    /// Waits until `count` suggestion requests have reached the driver.
     async fn wait_suggestions(&self, count: usize) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while self.suggestions().len() < count {
@@ -94,7 +90,6 @@ impl Scripted {
         *self.hold.lock().unwrap() = Some(gate.clone());
         gate
     }
-    /// Waits until the turn has made `count` model calls.
     async fn wait_main_calls(&self, count: usize) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -114,8 +109,6 @@ impl Scripted {
         .await
         .expect("the turn reaches the model");
     }
-    /// Holds the next turn's model call, as [`Scripted::holds_next`] does for
-    /// a suggestion, until the gate is notified or the call is cancelled.
     fn holds_next_main(&self) -> Arc<tokio::sync::Notify> {
         let gate = Arc::new(tokio::sync::Notify::new());
         *self.hold_main.lock().unwrap() = Some(gate.clone());
@@ -260,7 +253,6 @@ struct Fixture {
     provisioned: std::sync::atomic::AtomicBool,
 }
 
-/// The local-execution assembly with a scripted local model.
 async fn serve_fixture(reply: Reply) -> Fixture {
     use std::os::unix::fs::DirBuilderExt;
     let home = std::path::PathBuf::from("/tmp").join(format!("ps-{}", uuid::Uuid::new_v4()));
@@ -322,8 +314,6 @@ impl Fixture {
     }
 }
 
-/// Window facts every Session's context exceeds at once. The gate only reads
-/// whether the head is over its threshold, so the numbers can be tiny.
 struct TinyWindow;
 impl ResolveContextModel for TinyWindow {
     fn resolve(
@@ -375,8 +365,6 @@ impl ContextCounter for Tiny {
     }
 }
 
-/// A window with room to spare: a request's usage check passes once the
-/// resolver returns it.
 struct Room;
 impl ContextModel for Room {
     fn context_window(&self) -> f64 {
@@ -418,21 +406,15 @@ impl ContextCounter for Room {
     }
 }
 
-/// A window whose next resolution the test can hold, to pin a request inside
-/// its preflight.
 #[derive(Default)]
 struct Held {
     armed: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
-    /// Answer with the window the head is already past, so the preflight
-    /// refuses for compaction once it is released.
     tiny: std::sync::atomic::AtomicBool,
 }
 
 impl Held {
-    /// A resolver that holds the next resolution and then answers with a
-    /// window the head is already past.
     fn holding_tiny() -> Self {
         Self {
             tiny: std::sync::atomic::AtomicBool::new(true),
@@ -443,30 +425,31 @@ impl Held {
         self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
         let session = fixture.server.agent().unwrap().get_session(id).unwrap();
         let settings = session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap()
             .unwrap()
             .configuration
             .unwrap();
         let mut metadata = settings.metadata.unwrap_or_default();
         metadata.trace_id = Some(uuid::Uuid::new_v4().to_string());
-        dim_agent_capabilities::prompt::configure_loaded(
-            session
-                .service::<dim_agent_capabilities::prompt::Prompt>("main")
-                .unwrap(),
-            Some(dim_agent_types::ModelSelection {
-                provider_id: settings.provider_id,
-                model_id: settings.model_id,
-                capability_snapshot: settings.capability_snapshot,
-                config: settings.config,
-                metadata: Some(metadata),
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(dim_agent_types::ModelSelection {
+                    provider_id: settings.provider_id,
+                    model_id: settings.model_id,
+                    capability_snapshot: settings.capability_snapshot,
+                    config: settings.config,
+                    metadata: Some(metadata),
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
     }
-    /// Resolves once a resolution waits at the barrier.
     async fn entered(&self) {
         self.entered.notified().await;
     }
@@ -495,12 +478,10 @@ impl ResolveContextModel for Held {
     }
 }
 
-/// [`serve_fixture`] with the product's compaction installed.
 async fn serve_compaction_fixture(reply: Reply) -> Fixture {
     serve_compaction_fixture_with(reply, Arc::new(TinyWindow)).await
 }
 
-/// [`serve_compaction_fixture`] with the window resolver the test controls.
 async fn serve_compaction_fixture_with(
     reply: Reply,
     resolver: Arc<dyn ResolveContextModel>,
@@ -558,8 +539,6 @@ async fn serve_compaction_fixture_with(
     }
 }
 
-/// Creates the provider the Session's model selection resolves against; the
-/// scripted model host never opens its connection.
 async fn provision(client: &mut Client) {
     let caps = dim_agent_types::CatalogCapabilities::with_limits(32_000, 4_096);
     let provider = uuid::Uuid::new_v4().to_string();
@@ -641,7 +620,6 @@ async fn clients_applied(fixture: &Fixture, id: &str, count: u64) {
     .expect("the attached audience is applied before the conversation");
 }
 
-/// Sends `text` as input without waiting for the run it may start.
 async fn send(client: &mut Client, id: &str, text: &str, mode: Option<&str>) {
     let mut params = json!({"sessionId":id,"branchId":"main","text":text});
     if let Some(mode) = mode {
@@ -663,8 +641,6 @@ async fn submit(client: &mut Client, id: &str, text: &str) {
     idle(client, id).await;
 }
 
-/// A second client attached to `session_id`, for a call that runs while the
-/// first one waits.
 async fn attach(fixture: &Fixture, session_id: &str) -> Client {
     let mut client = Client::new_version(&fixture.server, false, 3).await;
     let attached = client
@@ -680,7 +656,6 @@ async fn attach(fixture: &Fixture, session_id: &str) -> Client {
     client
 }
 
-/// The `turnId` of the newest `turn/end` on `main`.
 async fn latest_turn(client: &mut Client, id: &str) -> String {
     let reply = client
         .rpc(
@@ -715,7 +690,6 @@ async fn configure(client: &mut Client, document: Value) -> Value {
     updated
 }
 
-/// One `session.notice` from PromptSuggestion of `kind`, waiting for it.
 async fn suggestion_notice(client: &mut Client, kind: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -734,8 +708,6 @@ async fn suggestion_notice(client: &mut Client, kind: &str) -> Value {
     .expect("the suggestion notice arrives")
 }
 
-/// Asserts no PromptSuggestion notice of `kind` arrives: a request that
-/// never started announces nothing.
 async fn no_suggestion_notice(client: &mut Client, kind: &str) {
     let notice =
         tokio::time::timeout(Duration::from_millis(300), suggestion_notice(client, kind)).await;
@@ -768,7 +740,6 @@ async fn respond(client: &mut Client, id: &str, turn: &str, action: &str) {
     assert_eq!(reply["result"], json!({}));
 }
 
-/// The branch's event ids, in order.
 async fn timeline(fixture: &Fixture, id: &str) -> Vec<String> {
     let session = fixture.server.agent().unwrap().get_session(id).unwrap();
     branch_events(&session, "main", ..)
@@ -968,21 +939,41 @@ async fn the_gates_refuse_before_a_request_starts() {
     fixture.end().await;
 }
 
-/// A turn the user steered while it ran still offers, because a steer is the
-/// running turn's own input; input written after the turn's end refuses that
-/// completed turn as `not_latest_turn`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steered_turn_offers_and_input_after_its_end_refuses() {
     let fixture = serve_fixture(Reply::Text("run the tests".into())).await;
     let (mut client, id) = create(&fixture, true).await;
     configure(&mut client, json!({"enabled":true})).await;
 
-    fixture.model.holds_next_main();
+    let release = fixture.model.holds_next_main();
     send(&mut client, &id, "start the work", None).await;
     fixture.model.wait_main_calls(1).await;
-    send(&mut client, &id, "and also this", Some("steer")).await;
-    // The steer replaces the held call: the turn asks the model again with
-    // the steer folded in, then completes.
+    let steered = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":&id,"branchId":"main","text":"and also this","mode":"steer"}),
+        )
+        .await;
+    assert_ok(&steered);
+    let steer_id = steered["result"]["event"]["id"]
+        .as_str()
+        .expect("steer event id")
+        .to_owned();
+    let session = fixture.server.agent().unwrap().get_session(&id).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let events = branch_events(&session, "main", ..).await.unwrap();
+            if events.iter().any(|event| {
+                matches!(&event.kind, EventKind::InputApplied(data) if data.input_id == steer_id)
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the steer input is applied before releasing the held model call");
+    release.notify_one();
     fixture.model.wait_main_calls(2).await;
     idle(&mut client, &id).await;
     let turn = latest_turn(&mut client, &id).await;
@@ -997,8 +988,6 @@ async fn a_steered_turn_offers_and_input_after_its_end_refuses() {
     respond(&mut client, &id, &turn, "accept").await;
     suggestion_notice(&mut client, "cleared").await;
 
-    // An appended input starts no turn, so the completed turn stays the
-    // latest one; the input that followed its end refuses it.
     send(&mut client, &id, "a note", Some("append")).await;
     assert_eq!(
         suggest(&mut client, &id, &turn).await,
@@ -1077,9 +1066,6 @@ async fn one_request_in_flight_is_shared() {
     fixture.end().await;
 }
 
-/// Waits until the part records that `asking` waits on another request's
-/// preflight, with its receiver installed, so the caller is ordered before it
-/// changes anything. An early answer fails the test: that is the bug it pins.
 async fn ordered_sharing<F>(id: &str, mut asking: std::pin::Pin<&mut F>)
 where
     F: std::future::Future<Output = Value>,
@@ -1093,9 +1079,6 @@ where
     }
 }
 
-/// A request that shares a preflight which turns off is refused as its owner
-/// is: it is never accepted for a model call that does not start, and
-/// nothing announces.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sharer_answers_disabled_when_the_shared_preflight_is_disabled() {
     let held = Arc::new(Held::default());
@@ -1114,8 +1097,6 @@ async fn a_sharer_answers_disabled_when_the_shared_preflight_is_disabled() {
     held.entered().await;
     let mut asking = Box::pin(suggest(&mut other, &id, &turn));
     ordered_sharing(&id, asking.as_mut()).await;
-    // The write reaches the part while the owner is still held and the
-    // sharer already waits on its preflight.
     configure(&mut writer, json!({"enabled":false})).await;
     held.release();
     assert_eq!(
@@ -1132,8 +1113,6 @@ async fn a_sharer_answers_disabled_when_the_shared_preflight_is_disabled() {
     fixture.end().await;
 }
 
-/// A request that shares a preflight which refuses for compaction answers
-/// `compaction_due`, exactly as its owner does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sharer_answers_compaction_due_when_the_shared_preflight_refuses() {
     let held = Arc::new(Held::holding_tiny());
@@ -1166,9 +1145,6 @@ async fn a_sharer_answers_compaction_due_when_the_shared_preflight_refuses() {
     fixture.end().await;
 }
 
-/// A request that shares a preflight which starts is accepted once the model
-/// call starts: one call for the turn and one offer, and both callers answer
-/// accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sharer_is_accepted_when_the_shared_preflight_starts() {
     let held = Arc::new(Held::default());
@@ -1230,8 +1206,6 @@ async fn a_dismissal_and_a_new_input_cancel_a_request() {
     fixture.end().await;
 }
 
-/// A request cancelled while it returns cannot settle the next request for
-/// the same turn: the predecessor's turn id matches, its invocation does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_request_cannot_settle_a_new_one_for_the_same_turn() {
     let fixture = serve_fixture(Reply::Text("run the tests".into())).await;
@@ -1240,8 +1214,6 @@ async fn a_cancelled_request_cannot_settle_a_new_one_for_the_same_turn() {
     let turn = latest_turn(&mut client, &id).await;
     configure(&mut client, json!({"enabled":true})).await;
 
-    // A finishes its model call and waits at the barrier, so its result is
-    // still returning when B is accepted for the same turn.
     let completion = prompt_suggestion::testing::hold_next_completion(&id);
     assert_eq!(
         suggest(&mut client, &id, &turn).await,
@@ -1257,8 +1229,6 @@ async fn a_cancelled_request_cannot_settle_a_new_one_for_the_same_turn() {
         suggest(&mut client, &id, &turn).await,
         json!({"accepted": true})
     );
-    // A returns after B took the slot: it changes nothing and announces
-    // nothing, so B's offer is the only one.
     completion.release();
     completion.passed().await;
     gate.notify_one();
@@ -1268,8 +1238,6 @@ async fn a_cancelled_request_cannot_settle_a_new_one_for_the_same_turn() {
     fixture.end().await;
 }
 
-/// Turning the switch off while a request waits in its usage check starts no
-/// model call and refuses the request with `disabled`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disabling_during_the_usage_check_starts_no_request() {
     let held = Arc::new(Held::default());
@@ -1295,8 +1263,6 @@ async fn disabling_during_the_usage_check_starts_no_request() {
     fixture.end().await;
 }
 
-/// Dismissing while a request waits in its usage check cancels it: it starts
-/// no model call and answers `dismissed`, so no offer follows the dismissal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dismissing_during_the_usage_check_starts_no_request() {
     let held = Arc::new(Held::default());
@@ -1329,8 +1295,6 @@ async fn dismissing_during_the_usage_check_starts_no_request() {
     fixture.end().await;
 }
 
-/// A dismissal while the model call runs settles the request with `cleared`,
-/// and the returning request emits nothing: no offer follows its clearing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dismissed_request_offers_nothing_after_its_clearing() {
     let fixture = serve_fixture(Reply::Text("run the tests".into())).await;
@@ -1350,7 +1314,6 @@ async fn a_dismissed_request_offers_nothing_after_its_clearing() {
     assert_eq!(cleared["params"]["data"]["reason"], "dismissed");
     completion.release();
     completion.passed().await;
-    // A round trip drains anything the returning request sent.
     assert_ok(
         &client
             .rpc(
@@ -1426,8 +1389,6 @@ async fn an_invalid_reply_clears_invalid() {
     fixture.end().await;
 }
 
-/// A provider-executed tool call in the suggestion stream disqualifies the
-/// reply even when valid text follows it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_provider_tool_call_in_the_suggestion_stream_offers_nothing() {
     let fixture = serve_fixture(Reply::ProviderToolThenText {
@@ -1560,9 +1521,6 @@ async fn twenty_unused_offers_stop_offering_until_an_accept() {
     fixture.end().await;
 }
 
-/// An accept before the limit starts the count over, and so does turning the
-/// switch off and on: the pause a reached limit causes can be ended without
-/// ending the Session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_accept_and_a_turn_on_reset_the_unused_count() {
     let fixture = serve_fixture(Reply::Text("run the tests".into())).await;
@@ -1589,8 +1547,6 @@ async fn an_accept_and_a_turn_on_reset_the_unused_count() {
     let cleared = suggestion_notice(&mut client, "cleared").await;
     assert_eq!(cleared["params"]["data"]["reason"], "accepted");
 
-    // Twenty more unused offers reach the limit; the accept made room for
-    // all of them.
     for _ in 0..20 {
         assert_eq!(
             suggest(&mut client, &id, &turn).await,
@@ -1610,9 +1566,6 @@ async fn an_accept_and_a_turn_on_reset_the_unused_count() {
     let seen = prompt_suggestion::testing::settings_applied_count(&id);
     configure(&mut client, json!({"enabled":false})).await;
     configure(&mut client, json!({"enabled":true})).await;
-    // The change listener reads the document in its own task and applies it
-    // under the state lock: once its record names the on document, the count
-    // is zero before a request can read it.
     prompt_suggestion::testing::settings_applied_after(&id, seen, true, 80).await;
     assert_eq!(
         suggest(&mut client, &id, &turn).await,
@@ -1624,9 +1577,6 @@ async fn an_accept_and_a_turn_on_reset_the_unused_count() {
     fixture.end().await;
 }
 
-/// A `maxChars` rewrite leaves a shown offer alone, because it was valid when
-/// the request was accepted; turning the switch off withdraws it with
-/// `disabled`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_max_chars_change_keeps_the_offer_and_disabling_clears_it() {
     let fixture = serve_fixture(Reply::Text("run the tests".into())).await;
@@ -1644,9 +1594,6 @@ async fn a_max_chars_change_keeps_the_offer_and_disabling_clears_it() {
 
     let seen = prompt_suggestion::testing::settings_applied_count(&id);
     configure(&mut client, json!({"enabled":true,"maxChars":120})).await;
-    // The change listener reads the document in its own task and applies it
-    // under the state lock: once its record names the new maxChars, a
-    // withdrawal would have happened under that lock.
     prompt_suggestion::testing::settings_applied_after(&id, seen, true, 120).await;
     respond(&mut client, &id, &turn, "accept").await;
     let cleared = suggestion_notice(&mut client, "cleared").await;
@@ -1710,8 +1657,6 @@ async fn the_settings_source_is_user_only_and_range_checked() {
     fixture.end().await;
 }
 
-/// A fake provider serving the three protocols on one port and recording
-/// every request body.
 #[derive(Default)]
 struct Endpoint {
     bodies: std::sync::Mutex<Vec<(String, Value)>>,
@@ -1721,7 +1666,6 @@ fn sse(data: Value) -> String {
     format!("data: {data}\n\n")
 }
 
-/// The text one protocol's request asks for, whatever the shape.
 fn requested_text(kind: &str, body: &Value) -> String {
     let messages = match kind {
         "anthropic" | "openai-compatible" => body["messages"].clone(),
@@ -1866,8 +1810,6 @@ async fn prompts(directory: &std::path::Path) -> Prompts {
     }
 }
 
-/// The conversation one body carries: the protocol's system, tools, messages
-/// and the configuration members the cache depends on.
 struct Wire {
     system: Value,
     tools: Value,
@@ -1875,9 +1817,6 @@ struct Wire {
     config: Value,
 }
 
-/// `value` without the automatic cache-breakpoint marker, which aimux places
-/// on the request's last user or tool message and so moves when the
-/// suggestion appends its instruction.
 fn has_breakpoint(value: &Value) -> bool {
     match value {
         Value::Object(map) => map.contains_key("cache_control") || map.values().any(has_breakpoint),
@@ -1948,8 +1887,6 @@ fn wire(kind: &str, body: &Value) -> Wire {
     }
 }
 
-/// The suggestion body carries the turn's own system, tools and earlier
-/// messages, and the same configuration, for every protocol.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_wire_prefix_is_the_turns_own_for_every_protocol() {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -2154,8 +2091,6 @@ async fn the_wire_prefix_is_the_turns_own_for_every_protocol() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
-/// Unloading the Session part ends its tasks before it settles: the held
-/// model call is cancelled and the unload waits for the request task.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unloading_the_part_waits_for_its_request_task() {
     let fixture = serve_fixture(Reply::Text("run the tests".into())).await;
@@ -2171,14 +2106,11 @@ async fn unloading_the_part_waits_for_its_request_task() {
         json!({"accepted": true})
     );
     fixture.model.wait_suggestions(1).await;
-    // Nothing holds the Session, so the idle-unload pass may release it
-    // while the request is still running.
     assert_ok(&client.rpc("session.detach", json!({"sessionId":id})).await);
 
     let agent = fixture.server.agent().unwrap();
     let sid = id.clone();
     let mut unloading = tokio::spawn(async move {
-        // The idle-unload pass: release the instance as soon as it is idle.
         loop {
             match agent.get_session(&sid) {
                 None => break,
@@ -2189,10 +2121,7 @@ async fn unloading_the_part_waits_for_its_request_task() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
-    // The endpoint's held call is cancelled: its connection closes.
     fixture.model.wait_cancellations(1).await;
-    // The request task returns from the cancelled call and waits at the
-    // barrier, so it is still running while the unload proceeds.
     completion.entered().await;
     assert!(
         tokio::time::timeout(Duration::from_millis(200), &mut unloading)
@@ -2215,7 +2144,6 @@ async fn unloading_the_part_waits_for_its_request_task() {
     fixture.end().await;
 }
 
-/// The last rest point of `branch`, as a client reads it.
 async fn through(client: &mut Client, id: &str, branch: &str) -> u64 {
     let page = client
         .rpc(
@@ -2227,7 +2155,6 @@ async fn through(client: &mut Client, id: &str, branch: &str) -> u64 {
     page["result"]["through"].as_u64().unwrap()
 }
 
-/// The newest turn `branch` ended.
 async fn latest_turn_on(client: &mut Client, id: &str, branch: &str) -> String {
     let reply = client
         .rpc(
@@ -2243,10 +2170,6 @@ async fn latest_turn_on(client: &mut Client, id: &str, branch: &str) -> String {
         .to_owned()
 }
 
-/// A suggestion generation belongs to the line it was admitted on: a move to
-/// an idle root withdraws the running generation instead of offering it, and a
-/// later request for that turn is refused rather than answered from the line
-/// the conversation left (design §9, §15).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_switch_withdraws_a_running_suggestion_and_its_cached_turn() {
     let fixture = serve_fixture(Reply::Text("run the tests".into())).await;
@@ -2277,8 +2200,6 @@ async fn a_switch_withdraws_a_running_suggestion_and_its_cached_turn() {
             .await,
     );
 
-    // A completed turn on the line, and a suggestion request for it whose
-    // generation the completion gate holds.
     assert_ok(
         &client
             .rpc(
@@ -2301,7 +2222,6 @@ async fn a_switch_withdraws_a_running_suggestion_and_its_cached_turn() {
     );
     completion.entered().await;
 
-    // The conversation returns to the idle root while the generation runs.
     assert_ok(
         &client
             .rpc(
@@ -2315,8 +2235,6 @@ async fn a_switch_withdraws_a_running_suggestion_and_its_cached_turn() {
     assert_eq!(cleared["params"]["data"]["turnId"], json!(turn));
     completion.release();
     completion.passed().await;
-    // A round trip drains anything the returning generation sent: it must
-    // publish nothing on the new line.
     assert_ok(
         &client
             .rpc(
@@ -2339,5 +2257,61 @@ async fn a_switch_withdraws_a_running_suggestion_and_its_cached_turn() {
         json!({"accepted": false, "reason": "not_latest_turn"}),
         "the old line's cached turn is cleared by the move and never admitted on the new one"
     );
+    fixture.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarting_prompt_suggestion_settings_rebinds_existing_sessions() {
+    let fixture = serve_fixture(Reply::Text("run the tests".into())).await;
+    let (mut client, id) = create(&fixture, true).await;
+    configure(&mut client, json!({"enabled": true})).await;
+    submit(&mut client, &id, "add a test").await;
+    let first_turn = latest_turn(&mut client, &id).await;
+    assert_eq!(
+        suggest(&mut client, &id, &first_turn).await,
+        json!({"accepted": true})
+    );
+    let offer = suggestion_notice(&mut client, "offer").await;
+    assert_eq!(offer["params"]["data"]["text"], "run the tests");
+
+    let loader = fixture
+        .server
+        .service::<rutis_loader::Loader>()
+        .expect("Loader process service");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        loader.restart("PromptSuggestionSettings"),
+    )
+    .await
+    .expect("restarting PromptSuggestionSettings completes")
+    .expect("PromptSuggestionSettings reloads cleanly");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = client
+            .rpc(
+                "session.suggestion.request",
+                json!({"sessionId": id, "turnId": first_turn}),
+            )
+            .await;
+        if reply["result"] == json!({"accepted": false, "reason": "not_latest_turn"}) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "PromptSuggestion did not finish reloading inside the existing Session: {reply}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    submit(&mut client, &id, "verify after reload").await;
+    let second_turn = latest_turn(&mut client, &id).await;
+    assert_eq!(
+        suggest(&mut client, &id, &second_turn).await,
+        json!({"accepted": true}),
+        "the existing Session must read from the replacement PromptSuggestionSettings provider"
+    );
+    let offer = suggestion_notice(&mut client, "offer").await;
+    assert_eq!(offer["params"]["data"]["text"], "run the tests");
     fixture.end().await;
 }

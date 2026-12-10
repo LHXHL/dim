@@ -1,6 +1,3 @@
-//! Flows for the deferred completion request: a worker `completed` that
-//! arrives while a driving input is pending is kept, and evaluated at the turn
-//! end that consumes the last of them (Pursuit §4.1, §5, acceptance 11).
 use crate::support;
 use dim_agent_runtime::SessionLines;
 
@@ -32,16 +29,6 @@ fn is_evaluator(request: &ModelRequest) -> bool {
     })
 }
 
-/// Whether a user message is one of Goal's append-mode inputs rather than a
-/// conversational input: the state records (`kind="state"`), the evaluator's
-/// conclusion (`kind="report"`), the retirement blocks that end a legacy
-/// status key (`kind="status"`, text.rs writes them only into the append
-/// batches of the state inputs) and the triggers `goal_update` and an edit,
-/// pause or clear write (`kind="goal"` with an op other than `set` or
-/// `resume`, which drive a turn). These blocks ride along with a tool result
-/// they were committed ahead of, so the message they leave at the tail of a
-/// request says nothing about what drives the turn. Driving blocks keep their
-/// meaning: `op="set"` and `op="resume"`, continuations, evaluations.
 fn goal_input_is_append(text: &str) -> bool {
     if !text.starts_with("<dim-goal ") || !text.ends_with("</dim-goal>") {
         return false;
@@ -65,10 +52,6 @@ fn goal_input_is_append(text: &str) -> bool {
         .any(|op| head.contains(op))
 }
 
-/// The latest message that drives the script: `EchoModel::last_message`'s
-/// selection, with Goal's append-mode inputs skipped the same way runtime
-/// state and rules are. `matches` and `last_user_text` share this selection,
-/// so a held turn is judged on the same tail the script text is read from.
 fn select_last(request: &ModelRequest) -> Option<&Message> {
     request
         .messages
@@ -108,11 +91,8 @@ fn last_user_text(request: &ModelRequest) -> Option<&str> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Halt {
-    /// The report turn's model call: the `goal_update` tool has not run yet.
     Report,
-    /// The report turn's model call after the tool result: it has run.
     AfterTool,
-    /// A turn whose last user message is exactly this text.
     Text(String),
 }
 
@@ -282,7 +262,6 @@ impl Harness {
             .map(|event| event.sequence)
             .collect()
     }
-    /// The turn containing `sequence`: its `turn/start` and `turn/end`.
     async fn turn_containing(&self, sequence: u64) -> Option<(u64, u64)> {
         let events = branch_events(&self.session, "main", ..).await.unwrap();
         let start = events
@@ -304,8 +283,6 @@ impl Harness {
     }
 }
 
-/// ①: no driving input at the report turn end: the evaluator is created at
-/// that turn end, exactly as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn beta_1_report_without_driving_input_creates_at_its_turn_end() {
     let model = Arc::new(ScriptedModel::default());
@@ -412,22 +389,16 @@ async fn queued_report_variant(queue_before_goal_update: bool) {
     harness.close().await;
 }
 
-/// ②: a Queue input during the report turn, before `goal_update`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn beta_2a_queue_before_goal_update_defers_the_evaluation() {
     queued_report_variant(true).await;
 }
 
-/// ②, gap 1: a Queue input after `goal_update` still defers it; a
-/// `last_operator` floor would drop the request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn beta_2b_queue_after_goal_update_keeps_the_request() {
     queued_report_variant(false).await;
 }
 
-/// ③: a Steer applied after the report turn end and before Goal's decision
-/// reads. The turn/start fold is held open, so only `pending_driving` keeps
-/// the evaluator from being created at the report turn end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn beta_3_steer_at_the_end_defers_the_evaluation_by_one_turn() {
     let model = Arc::new(ScriptedModel::default());
@@ -488,8 +459,6 @@ async fn beta_3_steer_at_the_end_defers_the_evaluation_by_one_turn() {
     harness.close().await;
 }
 
-/// ④: two queued inputs defer the evaluation to the turn end that drains the
-/// queue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn beta_4_two_queued_inputs_defer_to_the_drain_turn_end() {
     let model = Arc::new(ScriptedModel::default());
@@ -532,8 +501,6 @@ async fn beta_4_two_queued_inputs_defer_to_the_drain_turn_end() {
     harness.close().await;
 }
 
-/// Gap 2, `edit`: an edit in the request's own turn, an edit in a deferred
-/// turn, and a pause with its resume all supersede the retained request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn beta_5_edit_supersedes_the_request() {
     let model = Arc::new(ScriptedModel::default());
@@ -542,7 +509,6 @@ async fn beta_5_edit_supersedes_the_request() {
     model.halt(Halt::Text("hold the queued turn".into()));
     let mut harness = evaluator_harness(model.clone()).await;
 
-    // The request's own turn: the edit is folded while the turn is open.
     harness.report().await;
     model.entered().await;
     let request = wait_goal(&harness.session, "main", r#"kind="goal" op="completed""#).await;
@@ -577,8 +543,6 @@ async fn beta_5_edit_supersedes_the_request() {
         request.sequence
     );
 
-    // A deferred turn: the report turn keeps the request, and the edit lands
-    // while the queued input drives the next turn.
     harness
         .fixture
         .goal_on(
@@ -615,7 +579,6 @@ async fn beta_5_edit_supersedes_the_request() {
         "an edit in the deferred turn supersedes the request: {creates:#?}"
     );
 
-    // A pause supersedes it, and a resume does not bring it back.
     harness
         .fixture
         .goal_on(
@@ -652,7 +615,6 @@ async fn beta_5_edit_supersedes_the_request() {
     harness.close().await;
 }
 
-/// Gap 2, `pause`: the pause supersedes the retained request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn beta_6_pause_supersedes_a_deferred_request() {
     let model = Arc::new(ScriptedModel::default());
@@ -700,8 +662,6 @@ async fn beta_6_pause_supersedes_a_deferred_request() {
     harness.close().await;
 }
 
-/// Gap 3: a settle that asks for the turn end's decision again after the
-/// evaluator was created writes no second evaluator and no continuation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn beta_7_a_started_creation_is_not_repeated() {
     let model = Arc::new(ScriptedModel::default());
@@ -744,9 +704,6 @@ async fn beta_7_a_started_creation_is_not_repeated() {
     decision.release();
     create_gate.arrived().await;
 
-    // A background task opens and a cancelled end closes it: the settle asks
-    // for the turn-end decision again, and the running step answers with a
-    // retry.
     let task = format!("probe-{report_end}");
     harness.fixture.probe.emit(
         "main",
@@ -805,8 +762,6 @@ async fn beta_7_a_started_creation_is_not_repeated() {
     harness.close().await;
 }
 
-/// ④: a later turn end whose decision runs while the creation for the request
-/// is started creates nothing more for that request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn beta_9_a_later_turn_end_creates_nothing_for_a_started_request() {
     let model = Arc::new(ScriptedModel::default());
@@ -825,8 +780,6 @@ async fn beta_9_a_later_turn_end_creates_nothing_for_a_started_request() {
     model.release();
     let report_end = decision.arrived().await;
 
-    // The creation is started and not issued: its `branch/create` is not
-    // committed, so the request is still pending in the fold.
     let mut create_gate = dim_goal::testing::hold_stage(
         &harness.id,
         "main",
@@ -867,10 +820,6 @@ async fn beta_9_a_later_turn_end_creates_nothing_for_a_started_request() {
     harness.close().await;
 }
 
-/// The admission boundary: an input committed after the report turn end and
-/// not yet folded still keeps the evaluator from starting at that turn end.
-/// The creation waits for the fold to catch up, rechecks, and the queue's
-/// turn end creates the evaluator (Pursuit §4.1, C4, C5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn beta_10_an_input_committed_behind_the_fold_defers_the_creation() {
     let model = Arc::new(ScriptedModel::default());
@@ -889,8 +838,6 @@ async fn beta_10_an_input_committed_behind_the_fold_defers_the_creation() {
     model.release();
     let report_end = decision.arrived().await;
 
-    // The queue commits after the report turn end, and Goal's fold is held
-    // before it, so the decision reads a fold the input has not reached.
     let mut input_gate = dim_goal::testing::hold_input(&harness.id, "main", report_end);
     let queued = harness.submit("keep going", InputMode::Queue).await;
     let held = input_gate.arrived().await;
@@ -933,10 +880,6 @@ async fn beta_10_an_input_committed_behind_the_fold_defers_the_creation() {
     harness.close().await;
 }
 
-/// The same admission boundary one step later: the Queue commits while the
-/// claim waits for an earlier cutoff, and is still unfolded when that cutoff
-/// is reached. The claim catches up to the newer cutoff before it reads the
-/// fold, so the request waits for the queue's turn end (Pursuit §4.1, C4, C5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn beta_11_a_queue_committed_during_the_catch_up_defers_the_creation() {
     let model = Arc::new(ScriptedModel::default());
@@ -955,8 +898,6 @@ async fn beta_11_a_queue_committed_during_the_catch_up_defers_the_creation() {
     model.release();
     let report_end = decision.arrived().await;
 
-    // An input that folds behind the report turn end is the cutoff the claim
-    // waits for. It drives nothing, so the decision is still to create.
     let mut earlier_gate = dim_goal::testing::hold_input(&harness.id, "main", report_end);
     let earlier = harness.submit("a note", InputMode::Append).await;
     let held = earlier_gate.arrived().await;
@@ -987,8 +928,6 @@ async fn beta_11_a_queue_committed_during_the_catch_up_defers_the_creation() {
         "the claim's cutoff {cutoff} is not earlier than the input held behind the fold at {held}"
     );
 
-    // The queue commits behind the cutoff the claim read, and its fold stays
-    // held when the dispatcher reaches that cutoff.
     let queue_gate = dim_goal::testing::hold_input(&harness.id, "main", cutoff + 1);
     let queued = harness.submit("keep going", InputMode::Queue).await;
     assert!(
@@ -1025,10 +964,6 @@ async fn beta_11_a_queue_committed_during_the_catch_up_defers_the_creation() {
     harness.close().await;
 }
 
-/// The turn end's continuation reads the same committed cutoff: a Queue that
-/// commits while that wait runs leaves the continuation behind, so the turn
-/// end writes none and the queue's own turn end decides (Pursuit §4.1, C4,
-/// C5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn beta_12_a_queue_committed_during_the_catch_up_holds_the_continuation() {
     let model = Arc::new(ScriptedModel::default());
@@ -1137,8 +1072,6 @@ async fn beta_12_a_queue_committed_during_the_catch_up_holds_the_continuation() 
     fixture.close().await;
 }
 
-/// Gap 4: with a background task still open, withdrawing the queued driving
-/// input still creates the evaluation at the turn end.
 #[tokio::test]
 async fn beta_8_an_open_task_does_not_block_the_deferred_evaluation() {
     use support::parts::{Env, raw};
@@ -1208,13 +1141,6 @@ async fn beta_8_an_open_task_does_not_block_the_deferred_evaluation() {
     env.close().await;
 }
 
-/// The request the loop builds after a `goal_update` report whose input was
-/// consumed together with the tool result: the report's state record and
-/// completed trigger sit at the tail, and the selection must reach past them
-/// to the tool result. `goal_update` writes both blocks as append-mode inputs
-/// in one atomic batch before its result commits (Goal A.5, R5), so under load
-/// the input events land ahead of the result and the loop renders them after
-/// it; a tail read that stops at the block never recognizes the tool turn.
 #[test]
 fn scripted_matches_skip_goal_inputs_riding_a_tool_result() {
     let state_record = r#"<dim-goal kind="state" status="completed" judge="evaluator" trigger="goal:request-id" branch="main">
@@ -1277,8 +1203,6 @@ Continue working toward the active goal for branch main.
     };
     let tool_result = || dim_agent_types::Message::text(Role::ToolResult, "goal updated");
 
-    // The append inputs consumed with the report's tool result do not hide
-    // it: the selection is the tool result either way.
     for blocks in [
         vec![state_record],
         vec![completed],
@@ -1304,9 +1228,6 @@ Continue working toward the active goal for branch main.
         );
     }
 
-    // A conversational input drives a turn the blocks ride along with: a
-    // queued input starts the turn, the goal change appends commit behind it,
-    // and the selection falls past them to the driving text.
     let messages = vec![
         dim_agent_types::Message::text(Role::User, "hold the queued turn"),
         dim_agent_types::Message::text(Role::User, state_record),
@@ -1321,7 +1242,6 @@ Continue working toward the active goal for branch main.
         Some("hold the queued turn")
     );
 
-    // Driving inputs are never skipped: the tail block itself is the match.
     for driving in [set, resume, continuation] {
         let messages = vec![
             tool_result(),
@@ -1334,7 +1254,6 @@ Continue working toward the active goal for branch main.
         );
     }
 
-    // Plain user text and the report command are unaffected.
     let report_turn = vec![dim_agent_types::Message::text(
         Role::User,
         r#"tool:goal_update {"status": "completed", "summary": "all tests pass"}"#,

@@ -1,22 +1,15 @@
-//! The `sessions` process service, see
-//! `docs/design/appserver/sessions-service.md`: named, data-only access to
-//! Sessions for process plugins in any language. The typed methods live on
-//! [`AgentIndex`]; Agents' directory part, which never reloads, serves them by
-//! name and looks up the index on each call.
 use super::{AgentHost, AgentIndex, Session};
-use crate::protocol::{Empty, PROTOCOL_VERSION, SessionId, SessionOrigin, session_cwd};
+use crate::protocol::{Empty, PROTOCOL_VERSION, SessionOrigin, session_cwd};
 use dim_agent_capabilities::{
-    host::{ModelPortError, ModelSelectionRequest},
-    permission::PermissionState,
+    host::ModelPortError, permission::PermissionState, provider_service::ResolveRequest,
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::AgentError;
 use dim_agent_types::{AgentEvent, ModelId, ModelSelection, PermissionPolicy};
 use rutis::Ctx;
 use rutis::host::BoxFuture;
-use rutis_bridge::session::{HostDispatch, Reply, Value, caller_row};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::json;
+use rutis_bridge::session::caller_row;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     future::Future,
@@ -26,22 +19,69 @@ use std::{
     },
 };
 
-/// A call by id to a data face of a Session, or of one of its lines.
+#[derive(Debug, Clone)]
+struct CallerRowToken(Option<tokio_util::sync::CancellationToken>);
+
+impl Default for CallerRowToken {
+    fn default() -> Self {
+        Self(caller_row().map(|caller| rutis::host::CtxHost::cancellation_token(caller.ctx())))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CallRequest {
     pub session_id: String,
-    /// The line whose faces this call reaches; absent: the Session's own.
     #[serde(default)]
     pub line_id: Option<String>,
     pub service: String,
     pub method: String,
-    /// The method's arguments, in order.
     #[serde(default)]
     pub args: Vec<serde_json::Value>,
+    #[serde(skip)]
+    caller: CallerRowToken,
 }
 
-/// A branch of a Session.
+impl CallRequest {
+    pub fn session(
+        session_id: impl Into<String>,
+        service: impl Into<String>,
+        method: impl Into<String>,
+        args: Vec<serde_json::Value>,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            line_id: None,
+            service: service.into(),
+            method: method.into(),
+            args,
+            caller: CallerRowToken(None),
+        }
+    }
+
+    pub fn line(
+        session_id: impl Into<String>,
+        line_id: impl Into<String>,
+        service: impl Into<String>,
+        method: impl Into<String>,
+        args: Vec<serde_json::Value>,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            line_id: Some(line_id.into()),
+            service: service.into(),
+            method: method.into(),
+            args,
+            caller: CallerRowToken(None),
+        }
+    }
+
+    pub fn with_caller(mut self, token: tokio_util::sync::CancellationToken) -> Self {
+        self.caller = CallerRowToken(Some(token));
+        self
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRef {
@@ -49,11 +89,14 @@ pub struct SessionRef {
     pub branch_id: String,
 }
 
-/// Read-only policy access through the stable Agents directory.
-pub struct SessionPermissions(pub(crate) Ctx);
+pub struct SessionPermissions(Ctx);
+impl SessionPermissions {
+    pub(crate) fn new(ctx: Ctx) -> Self {
+        Self(ctx)
+    }
+}
 #[rutis::service]
 impl SessionPermissions {
-    /// Reads the branch's dispatched policy while holding its Session lease.
     pub async fn permission(
         &self,
         request: SessionRef,
@@ -67,23 +110,10 @@ impl SessionPermissions {
                 let lease = index.acquire(&request.session_id).await?;
                 lease
                     .session
-                    .get::<PermissionState>(&request.branch_id)?
+                    .line(&request.branch_id)
+                    .map(|owner| owner.get::<PermissionState>())?
                     .ok_or_else(|| SessionsError::reloading("Permission"))
             })
-            .await
-    }
-
-    /// Reads the current host bound without creating or choosing a Session.
-    pub async fn permission_defaults(
-        &self,
-        _request: Empty,
-    ) -> std::result::Result<PermissionPolicy, SessionsError> {
-        let index = self
-            .0
-            .get::<AgentIndex>()
-            .ok_or_else(|| SessionsError::reloading("the Agents index"))?;
-        index
-            .until_unloaded(async { Ok(index.session_defaults.permission_policy.clone()) })
             .await
     }
 }
@@ -91,14 +121,11 @@ impl SessionPermissions {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LaunchRequest {
-    /// Stable caller key for a retryable launch; absent: create every time.
     #[serde(default)]
     pub launch_id: Option<String>,
-    /// Agent id; absent: the default Agent.
     #[serde(default)]
     pub agent: Option<String>,
     pub cwd: String,
-    /// Replaces the Agent profile's model.
     #[serde(default)]
     pub model: Option<ModelId>,
     #[serde(
@@ -107,33 +134,18 @@ pub struct LaunchRequest {
         deserialize_with = "dim_agent_types::optional_non_null"
     )]
     pub reasoning_effort: Option<String>,
-    /// The effective policy: the request capped by the bound; absent: the
-    /// starter's policy, or read-only without a starter. The bound without a
-    /// starter is the host's Session defaults.
     #[serde(default)]
     pub policy: Option<PermissionPolicy>,
-    /// The branch whose current policy bounds the launch; absent: the host's
-    /// Session defaults.
     #[serde(default)]
     pub starter: Option<SessionRef>,
-    /// The class of work the launch runs; absent: the caller's own work, which
-    /// makes the Session `internal`.
     #[serde(default)]
     pub origin: Option<LaunchOrigin>,
-    /// The title the caller knows for the Session before its first input
-    /// (#1421). Agents only checks that it is a string; SessionTitle applies
-    /// its text rules and writes it as the first manual title.
     #[serde(default)]
     pub title: Option<String>,
-    /// The tools the Session declares, in this order; absent: every tool
     #[serde(default)]
     pub tools: Option<Vec<String>>,
-    /// The Skills the Session offers; absent: every Skill available to its
-    /// cwd.
     #[serde(default)]
     pub skills: Option<Vec<String>>,
-    /// The workspace to create; requires the `sessions.launch.worktree` feature.
-    /// See [managed worktrees §3](https://github.com/arcships/dim/blob/main/docs/design/worktree-management.md#3-创建).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -141,7 +153,6 @@ pub struct LaunchRequest {
     )]
     pub worktree: Option<crate::protocol::CreateWorktree>,
 }
-/// The selection inputs accepted by the read-only launch check.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LaunchModelRequest {
@@ -158,16 +169,12 @@ pub struct LaunchModelRequest {
     pub reasoning_effort: Option<String>,
 }
 
-/// The creation origins a `sessions.launch` caller may declare: work a saved
-/// configuration runs with no person present. A closed enum, so a caller
-/// names a purpose the App Server owns rather than a free-form visibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LaunchOrigin {
     Automation,
 }
 impl LaunchOrigin {
-    /// The stored origin this declared class names.
     pub const fn session_origin(self) -> SessionOrigin {
         match self {
             Self::Automation => SessionOrigin::Automation,
@@ -178,10 +185,7 @@ impl LaunchOrigin {
 #[serde(rename_all = "camelCase")]
 pub struct LaunchReply {
     pub session_id: String,
-    /// The effective policy the Session was created with.
     pub policy: PermissionPolicy,
-    /// The created workspace for `sessions.launch.worktree`; omitted if not requested.
-    /// See [managed worktrees §3](https://github.com/arcships/dim/blob/main/docs/design/worktree-management.md#3-创建).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<crate::worktrees::CreatedWorktreeReply>,
 }
@@ -264,8 +268,6 @@ struct LaunchFingerprint<'a> {
     starter: &'a Option<SessionRef>,
     origin: &'a Option<LaunchOrigin>,
     title: &'a Option<String>,
-    /// A launch stored before these fields existed omits both keys; an omitted
-    /// list must keep that fingerprint, while a present one changes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: &'a Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -291,7 +293,6 @@ fn launch_fingerprint(request: &LaunchRequest) -> Result<String, SessionsError> 
         .map_err(|error| SessionsError::rejected(format!("launchId fingerprint: {error}")))
 }
 
-/// Refuses a launch whose `field` list names one thing twice or names nothing.
 fn distinct_names(names: &Option<Vec<String>>, field: &str) -> Result<(), SessionsError> {
     let Some(names) = names else {
         return Ok(());
@@ -312,10 +313,6 @@ fn distinct_names(names: &Option<Vec<String>>, field: &str) -> Result<(), Sessio
     Ok(())
 }
 
-/// The requested tools the Session declares none of: a name no tool source
-/// offers is a mistyped mount list, not a tool the Session runs without.
-/// `None` when the Session's tools cannot be read, which leaves the mount list
-/// as the Session reads it.
 fn unknown_tools(
     session: &crate::agents::Session,
     tools: Option<&[String]>,
@@ -325,7 +322,8 @@ fn unknown_tools(
         .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
         .ok()?;
     let declared: std::collections::BTreeSet<String> = registry
-        .definitions()
+        .declarations()
+        .tools
         .into_iter()
         .map(|definition| definition.name)
         .collect();
@@ -345,8 +343,6 @@ fn unix_millis() -> i64 {
         .unwrap_or(0)
 }
 
-/// One Session named by its id: `exists` (§6.9) and `defaultBranchId`
-/// (§6.10).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRequest {
@@ -357,7 +353,6 @@ pub struct SessionRequest {
 pub struct ExistsReply {
     pub exists: bool,
 }
-/// The line the Session's conversation is on (§6.10).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DefaultBranchReply {
@@ -369,54 +364,37 @@ pub struct DefaultBranchReply {
 pub struct HistoryRequest {
     pub session_id: String,
     pub branch_id: String,
-    /// Exclusive lower bound that ends a batch; absent: the branch start.
     #[serde(default)]
     pub after: Option<u64>,
-    /// At most the published head; absent: the head.
     #[serde(default)]
     pub through: Option<u64>,
-    /// A fixed-prefix read: `through` is the published head, which must
-    /// reach this sequence.
     #[serde(default)]
     pub at_least: Option<u64>,
-    /// Events per page before the page runs to the end of its batch;
-    /// 1 to 256, absent: 256.
     #[serde(default)]
     pub limit: Option<usize>,
 }
-/// The default and largest `history` page: paging bounds each reply that
-/// crosses the bridge (sessions service D11).
 const HISTORY_PAGE_LIMIT: usize = 256;
-/// The branch's own events in `(after, through]`, ending on a batch boundary.
 #[derive(Debug, Serialize)]
 pub struct HistoryPage {
     pub through: u64,
     pub events: Vec<Arc<AgentEvent>>,
 }
 
-/// A Session service failure; generated exports throw this serde value.
 #[derive(Debug, Clone, Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum SessionsError {
     #[error("{message}")]
     Rejected { message: String },
-    /// A routed call could not select its target. These are the same codes a
-    /// Session's own scope answers: `no_session`, `session_closing`,
-    /// `session_reloading` (retryable), `session_unavailable`, `no_line`,
-    /// `no_service`, `not_data_face`, `method_not_routable` and `wrong_scope`.
     #[error("{message}")]
     NoSession { message: String },
     #[error("{message}")]
     SessionClosing { message: String },
     #[error("{message}")]
     SessionReloading { message: String },
-    /// The Session exists but cannot load; `reason` says why.
     #[error("{message}")]
     SessionUnavailable { message: String, reason: String },
-    /// The line is not the Session's, or it is gone; `line` names it.
     #[error("{message}")]
     NoLine { message: String, line: String },
-    /// The target was selected but does not provide `service`.
     #[error("{message}")]
     NoService { message: String, service: String },
     #[error("{message}")]
@@ -433,16 +411,11 @@ pub enum SessionsError {
         service: String,
         group: String,
     },
-    /// The target owner's own failure, with the name and message it wrote and
-    /// whether the owner says it may be retried.
     #[error("{message}")]
     Routed {
         name: String,
-        /// The code the owner reported, when its error carries one.
         owner_code: Option<String>,
         message: String,
-        /// The owner's failure as data, when its error type carries a serde
-        /// value.
         data: Option<Box<serde_json::Value>>,
         retryable: bool,
     },
@@ -465,6 +438,46 @@ pub enum SessionsError {
     #[error("{message}")]
     Failed { message: String },
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionsErrorKind {
+    SessionClosed,
+    BranchMissing,
+    BranchEnded,
+    Reloading,
+    Rejected,
+    AgentUnknown,
+    Ambiguous,
+    PublicationUnknown,
+    SessionUnavailable,
+    Transport,
+    Failed,
+}
+
+impl SessionsErrorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionClosed => "session_closed",
+            Self::BranchMissing => "branch_missing",
+            Self::BranchEnded => "branch_ended",
+            Self::Reloading => "reloading",
+            Self::Rejected => "rejected",
+            Self::AgentUnknown => "agent_unknown",
+            Self::Ambiguous => "ambiguous",
+            Self::PublicationUnknown => "publication_unknown",
+            Self::SessionUnavailable => "session_unavailable",
+            Self::Transport => "transport",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub const fn target_gone(self) -> bool {
+        matches!(
+            self,
+            Self::SessionClosed | Self::BranchMissing | Self::BranchEnded
+        )
+    }
+}
+
 impl SessionsError {
     fn rejected(message: impl Into<String>) -> Self {
         Self::Rejected {
@@ -476,7 +489,6 @@ impl SessionsError {
             message: format!("{what} is reloading"),
         }
     }
-    /// The caller may retry, after lookup/history where a write may have committed.
     pub fn retryable(&self) -> bool {
         matches!(
             self,
@@ -488,6 +500,69 @@ impl SessionsError {
                     ..
                 }
         )
+    }
+
+    pub fn kind(&self) -> SessionsErrorKind {
+        match self {
+            Self::NoSession { .. } | Self::SessionClosed { .. } => SessionsErrorKind::SessionClosed,
+            Self::NoLine { .. } | Self::BranchMissing { .. } => SessionsErrorKind::BranchMissing,
+            Self::BranchEnded { .. } => SessionsErrorKind::BranchEnded,
+            Self::SessionReloading { .. }
+            | Self::SessionClosing { .. }
+            | Self::Reloading { .. } => SessionsErrorKind::Reloading,
+            Self::Rejected { .. } => SessionsErrorKind::Rejected,
+            Self::AgentUnknown { .. } => SessionsErrorKind::AgentUnknown,
+            Self::Ambiguous { .. } => SessionsErrorKind::Ambiguous,
+            Self::PublicationUnknown { .. } => SessionsErrorKind::PublicationUnknown,
+            Self::SessionUnavailable { .. } => SessionsErrorKind::SessionUnavailable,
+            Self::Routed {
+                name,
+                owner_code,
+                retryable,
+                ..
+            } => match owner_code.as_deref() {
+                Some("session_closed" | "no_session" | "Closed" | "closed") => {
+                    SessionsErrorKind::SessionClosed
+                }
+                Some("branch_missing" | "no_line" | "UnknownBranch") => {
+                    SessionsErrorKind::BranchMissing
+                }
+                Some("branch_ended" | "BranchEnded") => SessionsErrorKind::BranchEnded,
+                Some("reloading" | "session_reloading" | "session_closing" | "Reloading") => {
+                    SessionsErrorKind::Reloading
+                }
+                Some("rejected" | "InvalidInput") => SessionsErrorKind::Rejected,
+                Some("ambiguous" | "AmbiguousSubmission") => SessionsErrorKind::Ambiguous,
+                Some("publication_unknown" | "PublicationUnknown") => {
+                    SessionsErrorKind::PublicationUnknown
+                }
+                Some("transport") => SessionsErrorKind::Transport,
+                None if name == "BridgeError" => SessionsErrorKind::Transport,
+                _ if *retryable => SessionsErrorKind::Reloading,
+                _ => SessionsErrorKind::Failed,
+            },
+            Self::NoService { .. }
+            | Self::NotDataFace { .. }
+            | Self::MethodNotRoutable { .. }
+            | Self::WrongScope { .. }
+            | Self::FutureSequence { .. }
+            | Self::Failed { .. } => SessionsErrorKind::Failed,
+        }
+    }
+
+    pub fn target_gone(&self) -> bool {
+        self.kind().target_gone()
+    }
+
+    pub fn uncertain(&self) -> bool {
+        self.retryable()
+            || matches!(
+                self.kind(),
+                SessionsErrorKind::SessionUnavailable
+                    | SessionsErrorKind::PublicationUnknown
+                    | SessionsErrorKind::Ambiguous
+                    | SessionsErrorKind::Transport
+            )
     }
 }
 impl From<AgentError> for SessionsError {
@@ -507,8 +582,6 @@ impl From<AgentError> for SessionsError {
 }
 
 impl AgentIndex {
-    /// Ends a call with `reloading` when this index generation unloads; the
-    /// `sessions` service and its callers stay (§8.3).
     async fn until_unloaded<T>(
         &self,
         call: impl Future<Output = Result<T, SessionsError>>,
@@ -543,19 +616,19 @@ impl AgentIndex {
     async fn resolve_launch_model(
         &self,
         host: &AgentHost,
-        request: ModelSelectionRequest,
+        request: ResolveRequest,
         validating: bool,
     ) -> Result<ModelSelection, SessionsError> {
         let selection = self
-            .model_selection()
+            .provider_service()
             .ok_or_else(|| SessionsError::reloading("model selection"))?;
         let typed_errors = validating || request.reasoning_effort.is_some();
-        let request = ModelSelectionRequest {
+        let request = ResolveRequest {
             explicit: request.explicit.or_else(|| host.profile.model.clone()),
             ..request
         };
         selection
-            .resolve(request, self.stopping.clone())
+            .resolve(request)
             .await
             .map_err(|error| match error {
                 ModelPortError::InvalidRequest { message }
@@ -590,7 +663,7 @@ impl AgentIndex {
                 .await?;
             self.resolve_launch_model(
                 &host,
-                ModelSelectionRequest {
+                ResolveRequest {
                     explicit: request.model,
                     cwd: Some(cwd),
                     reasoning_effort: request.reasoning_effort,
@@ -603,10 +676,6 @@ impl AgentIndex {
         .await
     }
 
-    /// Creates a non-interactive Session whose policy is the request capped
-    /// by the bound: the starter branch's current policy, or the host's
-    /// Session defaults without a starter. A request that names neither a
-    /// starter nor a policy is read-only.
     pub async fn launch(
         self: &Arc<Self>,
         request: LaunchRequest,
@@ -678,128 +747,134 @@ impl AgentIndex {
             }
             None => None,
         };
-        let activity = self
-            .activity
-            .take_hold()
-            .ok_or_else(|| SessionsError::reloading("process admission"))?;
-        let (host, config, policy) = self
-            .until_unloaded(async {
-                if request.policy.as_ref().is_some_and(|policy| {
-                    policy
-                        .allowed_tools
-                        .iter()
-                        .chain(&policy.disallowed_tools)
-                        .any(|name| name.trim().is_empty())
-                }) {
-                    return Err(SessionsError::rejected("Tool names must not be empty"));
-                }
-                distinct_names(&request.tools, "tool")?;
-                distinct_names(&request.skills, "Skill")?;
-                let (host, cwd) = self
-                    .launch_location(request.agent.as_deref(), &request.cwd)
-                    .await?;
-                let bound = match &request.starter {
-                    Some(starter) => {
-                        let lease = self.acquire(&starter.session_id).await?;
-                        lease
-                            .session
-                            .get::<PermissionState>(&starter.branch_id)?
-                            .ok_or_else(|| SessionsError::reloading("the starter's Permission"))?
-                            .policy
+        crate::ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
+            let (host, config, policy) = self
+                .until_unloaded(async {
+                    if request.policy.as_ref().is_some_and(|policy| {
+                        policy
+                            .allowed_tools
+                            .iter()
+                            .chain(&policy.disallowed_tools)
+                            .any(|name| name.trim().is_empty())
+                    }) {
+                        return Err(SessionsError::rejected("Tool names must not be empty"));
                     }
-                    None => self.session_defaults.permission_policy.clone(),
-                };
-                let requested = match request.policy {
-                    Some(policy) => policy,
-                    None if request.starter.is_some() => bound.clone(),
-                    None => PermissionPolicy::default(),
-                };
-                let policy = requested.cap(&bound);
-                if let Some(name) = request
-                    .tools
-                    .iter()
-                    .flatten()
-                    .find(|name| policy.disallowed_tools.contains(name))
-                {
-                    return Err(SessionsError::rejected(format!(
-                        "tool {name} is disallowed by the Session's policy"
-                    )));
-                }
-                let mut config = super::session_config(&host.profile, &self.session_defaults);
-                config.cwd = cwd;
-                config.permission_policy = policy.clone();
-                config.interactive = false;
-                config.initial_title = request.title.clone();
-                if let Some(tools) = request.tools.clone() {
-                    config.tools = Some(tools);
-                }
-                config.skills = request.skills.clone();
-                if self.selects_models {
-                    config.model = self
-                        .resolve_launch_model(
-                            &host,
-                            ModelSelectionRequest {
-                                explicit: request.model,
-                                cwd: Some(config.cwd.clone()),
-                                reasoning_effort: request.reasoning_effort,
-                            },
-                            false,
-                        )
+                    distinct_names(&request.tools, "tool")?;
+                    distinct_names(&request.skills, "Skill")?;
+                    let (host, cwd) = self
+                        .launch_location(request.agent.as_deref(), &request.cwd)
                         .await?;
-                } else if request.reasoning_effort.is_some() {
-                    return Err(SessionsError::rejected(
-                        "Reasoning effort requires a model catalog",
-                    ));
-                } else if let Some(model) = request.model {
-                    config.model = ModelSelection {
-                        provider_id: model.provider_id,
-                        model_id: model.model_id,
-                        capability_snapshot: None,
-                        config: None,
-                        metadata: None,
+                    let bound = match &request.starter {
+                        Some(starter) => {
+                            let lease = self.acquire(&starter.session_id).await?;
+                            lease
+                                .session
+                                .line(&starter.branch_id)
+                                .map(|owner| owner.get::<PermissionState>())?
+                                .ok_or_else(|| {
+                                    SessionsError::reloading("the starter's Permission")
+                                })?
+                                .policy
+                        }
+                        None => self.session_defaults.permission_policy.clone(),
                     };
+                    let requested = match request.policy {
+                        Some(policy) => policy,
+                        None if request.starter.is_some() => bound.clone(),
+                        None => PermissionPolicy::default(),
+                    };
+                    let policy = requested.cap(&bound);
+                    if let Some(name) = request
+                        .tools
+                        .iter()
+                        .flatten()
+                        .find(|name| policy.disallowed_tools.contains(name))
+                    {
+                        return Err(SessionsError::rejected(format!(
+                            "tool {name} is disallowed by the Session's policy"
+                        )));
+                    }
+                    let mut config = super::session_config(&host.profile, &self.session_defaults);
+                    config.cwd = cwd;
+                    config.permission_policy = policy.clone();
+                    config.interactive = false;
+                    config.initial_title = request.title.clone();
+                    if let Some(tools) = request.tools.clone() {
+                        config.tools = Some(tools);
+                    }
+                    config.skills = request.skills.clone();
+                    if self.selects_models {
+                        config.model = self
+                            .resolve_launch_model(
+                                &host,
+                                ResolveRequest {
+                                    explicit: request.model,
+                                    cwd: Some(config.cwd.clone()),
+                                    reasoning_effort: request.reasoning_effort,
+                                },
+                                false,
+                            )
+                            .await?;
+                    } else if request.reasoning_effort.is_some() {
+                        return Err(SessionsError::rejected(
+                            "Reasoning effort requires a model catalog",
+                        ));
+                    } else if let Some(model) = request.model {
+                        config.model = ModelSelection {
+                            provider_id: model.provider_id,
+                            model_id: model.model_id,
+                            capability_snapshot: None,
+                            config: None,
+                            metadata: None,
+                        };
+                    }
+                    Ok((host, config, policy))
+                })
+                .await?;
+            if !reserved && let Some((launch_id, fingerprint)) = &launch {
+                let now = unix_millis();
+                match self
+                    .reserve_launch_key(launch_id.clone(), fingerprint.clone(), now)
+                    .await
+                {
+                    Ok(Some(record)) => {
+                        return self
+                            .launch_from_key(
+                                record,
+                                fingerprint,
+                                flight.as_ref().and_then(LaunchFlight::token),
+                            )
+                            .await;
+                    }
+                    Ok(None) => {
+                        reserved_at = Some(now);
+                    }
+                    Err(error) => {
+                        return Err(error.into());
+                    }
                 }
-                Ok((host, config, policy))
-            })
-            .await?;
-        if !reserved && let Some((launch_id, fingerprint)) = &launch {
-            let now = unix_millis();
-            if let Some(record) = self
-                .reserve_launch_key(launch_id.clone(), fingerprint.clone(), now)
-                .await?
-            {
-                return self
-                    .launch_from_key(
-                        record,
-                        fingerprint,
-                        flight.as_ref().and_then(LaunchFlight::token),
-                    )
-                    .await;
             }
-            reserved_at = Some(now);
-        }
-        let origin = request.origin.map(LaunchOrigin::session_origin);
-        let policy_text =
-            serde_json::to_string(&policy).map_err(|error| SessionsError::Failed {
-                message: format!("the effective launch policy: {error}"),
-            })?;
-        let launch_key =
-            launch
-                .as_ref()
-                .map(|(launch_id, fingerprint)| crate::storage::LaunchKeyInput {
-                    launch_id: launch_id.clone(),
-                    fingerprint: fingerprint.clone(),
-                    policy: policy_text.clone(),
-                    worktree: None,
-                    reserved_at_ms: reserved_at.unwrap_or_default(),
-                });
-        let index = self.clone();
-        let requested = request.tools.clone();
-        let created = tokio::spawn(async move {
-            let _flight = flight;
-            let _activity = activity;
-            let finish_index = index.clone();
-            let finish = move |session: Session| -> BoxFuture<
+            let origin = request.origin.map(LaunchOrigin::session_origin);
+            let policy_text =
+                serde_json::to_string(&policy).map_err(|error| SessionsError::Failed {
+                    message: format!("the effective launch policy: {error}"),
+                })?;
+            let launch_key =
+                launch
+                    .as_ref()
+                    .map(|(launch_id, fingerprint)| crate::storage::LaunchKeyInput {
+                        launch_id: launch_id.clone(),
+                        fingerprint: fingerprint.clone(),
+                        policy: policy_text.clone(),
+                        worktree: None,
+                        reserved_at_ms: reserved_at.unwrap_or_default(),
+                    });
+            let index = self.clone();
+            let requested = request.tools.clone();
+            let created = tokio::spawn(async move {
+                let _flight = flight;
+                let finish_index = index.clone();
+                let finish = move |session: Session| -> BoxFuture<
                 'static,
                 Result<(), super::CreateSessionError>,
             > {
@@ -808,68 +883,83 @@ impl AgentIndex {
                     index.admit_tools(&session, requested.as_deref()).await
                 })
             };
-            let created = index
-                .create_with_worktree(
-                    &host,
-                    config,
-                    PROTOCOL_VERSION,
-                    origin.unwrap_or(SessionOrigin::Internal),
-                    request.worktree,
-                    launch_key.clone(),
-                    finish,
+                crate::ProcessActivity::keep_typed(
+                    &index.activity,
+                    index.admission_ctx(),
+                    || async {
+                        let created = index
+                            .create_with_worktree(
+                                &host,
+                                config,
+                                PROTOCOL_VERSION,
+                                origin.unwrap_or(SessionOrigin::Internal),
+                                request.worktree,
+                                launch_key.clone(),
+                                finish,
+                            )
+                            .await;
+                        let created = match created {
+                            Ok(created) => created,
+                            Err(error) => {
+                                if let Some(launch_key) = &launch_key
+                                    && !matches!(
+                                        error,
+                                        super::CreateSessionError::Agent(AgentError::Reloading(_))
+                                    )
+                                {
+                                    let _ = index
+                                        .release_launch_key(
+                                            launch_key.launch_id.clone(),
+                                            launch_key.reserved_at_ms,
+                                        )
+                                        .await;
+                                }
+                                return Err(error);
+                            }
+                        };
+                        index.retain_versions();
+                        if let Some(launch_key) = &launch_key {
+                            index
+                                .set_launch_published(
+                                    launch_key.launch_id.clone(),
+                                    created.0.id().to_owned(),
+                                )
+                                .await
+                                .map_err(super::CreateSessionError::Agent)?;
+                        }
+                        Ok::<_, super::CreateSessionError>(created)
+                    },
                 )
-                .await;
+                .await
+                .map_err(|_| {
+                    super::CreateSessionError::Agent(AgentError::Reloading(
+                        "process admission".into(),
+                    ))
+                })?
+            })
+            .await;
             let created = match created {
                 Ok(created) => created,
                 Err(error) => {
-                    if let Some(launch_key) = &launch_key
-                        && !matches!(
-                            error,
-                            super::CreateSessionError::Agent(AgentError::Reloading(_))
-                        )
-                    {
-                        let _ = index
-                            .release_launch_key(
-                                launch_key.launch_id.clone(),
-                                launch_key.reserved_at_ms,
-                            )
-                            .await;
-                    }
-                    return Err(error);
+                    return Err(SessionsError::Failed {
+                        message: error.to_string(),
+                    });
                 }
             };
-            index.retain_versions();
-            if let Some(launch_key) = &launch_key {
-                index
-                    .set_launch_published(launch_key.launch_id.clone(), created.0.id().to_owned())
-                    .await
-                    .map_err(super::CreateSessionError::Agent)?;
-            }
-            Ok::<_, super::CreateSessionError>(created)
+            let (session, worktree) = match created {
+                Ok(created) => created,
+                Err(error) => return Err(launch_error(error)),
+            };
+            Ok(LaunchReply {
+                session_id: session.id().to_owned(),
+                policy,
+                worktree,
+            })
         })
-        .await;
-        let created = match created {
-            Ok(created) => created,
-            Err(error) => {
-                return Err(SessionsError::Failed {
-                    message: error.to_string(),
-                });
-            }
-        };
-        let (session, worktree) = match created {
-            Ok(created) => created,
-            Err(error) => return Err(launch_error(error)),
-        };
-        Ok(LaunchReply {
-            session_id: session.id().to_owned(),
-            policy,
-            worktree,
-        })
+        .await
+        .map_err(|_| SessionsError::reloading("process admission"))?
     }
 
-    /// Keeps a created Session only when every tool its caller named is one
-    /// the Session declares: a name no tool source offers is a mistyped mount
-    /// list, so the Session is discarded instead of running without it.
     async fn admit_tools(
         &self,
         session: &Session,
@@ -956,12 +1046,6 @@ impl AgentIndex {
         })
     }
 
-    /// Answers whether Session `id` still exists (§6.9): it has an owner or
-    /// SessionStore records, the facts `acquire` reads before it restores
-    /// anything. A read: it creates no slot, takes no lease, acquires
-    /// nothing, restores nothing and writes no event, so idle unload sees no
-    /// effect. `false` means the Session was deleted; a closed, restorable
-    /// Session is `true` because its rows remain.
     pub async fn exists(&self, request: SessionRequest) -> Result<ExistsReply, SessionsError> {
         self.until_unloaded(async {
             let id = &request.session_id;
@@ -990,10 +1074,6 @@ impl AgentIndex {
         .await
     }
 
-    /// The line the Session's conversation is on (§6.10): the tree's current
-    /// default, read from the tree owner and not from history. Like every
-    /// method except `launch`, `delete` and `exists`, it acquires the Session,
-    /// so an idle-unloaded one is restored for the answer.
     pub async fn default_branch_id(
         &self,
         request: SessionRequest,
@@ -1008,9 +1088,6 @@ impl AgentIndex {
         .await
     }
 
-    /// Pages the branch's own events through a fixed sequence. A caller pages
-    /// with `after` set to the last returned sequence until it reaches
-    /// `through`.
     pub async fn history(&self, request: HistoryRequest) -> Result<HistoryPage, SessionsError> {
         self.until_unloaded(async {
             let limit = request.limit.unwrap_or(HISTORY_PAGE_LIMIT);
@@ -1025,8 +1102,6 @@ impl AgentIndex {
                 ));
             }
             self.acquire(&request.session_id).await?;
-            // An ended line is paged at its fixed head, from the archive the
-            // tree keeps for it ([#2227]).
             let head = match self.line(&request.session_id, &request.branch_id) {
                 Ok(line) => line.sequence(),
                 Err(error) => {
@@ -1069,58 +1144,234 @@ impl AgentIndex {
     }
 }
 
-/// `sessions` by name for every language: each call decodes one request
-/// object, calls the current index and replies with one envelope,
-/// `{ok: true, value}` or `{ok: false, error: {code, message, retryable}}`.
-pub(crate) struct SessionsService(pub(crate) Ctx);
-impl HostDispatch for SessionsService {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(json!({
-            "launch": "async", "validateLaunchModel": "async", "exists": "async", "history": "async",
-            "delete": "async", "defaultBranchId": "async", "call": "async",
-        }))
+#[cfg(feature = "testing")]
+pub trait SessionsTestBackend: Send + Sync {
+    fn exists(&self, request: SessionRequest) -> BoxFuture<'_, SessionsReply<ExistsReply>>;
+    fn default_branch_id(
+        &self,
+        request: SessionRequest,
+    ) -> BoxFuture<'_, SessionsReply<DefaultBranchReply>>;
+    fn call(&self, request: CallRequest) -> BoxFuture<'_, SessionsReply<serde_json::Value>>;
+}
+
+enum SessionsBackend {
+    Live(Ctx),
+    #[cfg(feature = "testing")]
+    Mock(Arc<dyn SessionsTestBackend>),
+}
+
+pub struct Sessions {
+    backend: SessionsBackend,
+}
+impl Sessions {
+    pub(crate) fn new(ctx: Ctx) -> Self {
+        Self {
+            backend: SessionsBackend::Live(ctx),
+        }
     }
-    fn invoke(&self, method: &str, args: Value) -> Reply {
-        // A routed call from a runtime row is admitted only while that row
-        // lives (S2 §6.2).
-        let row = (method == "call")
-            .then(caller_row)
-            .flatten()
-            .map(|caller| rutis::host::CtxHost::cancellation_token(caller.ctx()));
-        let index = self.0.get::<AgentIndex>();
-        let directory = self.0.get::<crate::agents::AgentDirectory>();
-        let method = method.to_owned();
-        let args = args.json();
-        let operation = async move {
-            match (index, args) {
-                // A routed call to a Session whose index is being replaced is
-                // transient: the caller retries the Session it knows (#2127).
-                // A read or a wait on a Session that stays loaded across the
-                // reload is served by the directory meanwhile (#2227).
-                (None, Ok(args)) if method == "call" => held_read(&directory, args).await,
-                (None, _) if method == "call" => Err(index_reloading()),
-                (None, _) => Err(SessionsError::reloading("the Agents index")),
-                (_, Err(error)) => Err(SessionsError::rejected(error.to_string())),
-                (Some(index), Ok(args)) => call(&index, &method, args, row.as_ref()).await,
-            }
-        };
-        Ok(Value::future(async move {
-            match operation.await {
-                Ok(reply) if reply.get("ok").is_some() => Ok(reply.into()),
-                other => Ok(envelope(other)),
-            }
-        }))
+
+    #[cfg(feature = "testing")]
+    pub fn from_test_backend(backend: Arc<dyn SessionsTestBackend>) -> Self {
+        Self {
+            backend: SessionsBackend::Mock(backend),
+        }
+    }
+
+    fn live_ctx(&self) -> Result<&Ctx, SessionsError> {
+        match &self.backend {
+            SessionsBackend::Live(ctx) => Ok(ctx),
+            #[cfg(feature = "testing")]
+            SessionsBackend::Mock(_) => Err(SessionsError::Failed {
+                message: "sessions test backend does not implement this operation".into(),
+            }),
+        }
+    }
+
+    fn index(&self) -> Result<Arc<AgentIndex>, SessionsError> {
+        self.live_ctx()?
+            .get::<AgentIndex>()
+            .ok_or_else(|| SessionsError::reloading("the Agents index"))
     }
 }
 
-/// A routed call while the Agents index is being replaced: a read or a wait on
-/// a Session the directory still holds loaded runs there; anything else, or a
-/// Session that is not loaded, answers the transient `session_reloading`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionsReply<T> {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<SessionsFailure>,
+}
+impl<T> SessionsReply<T> {
+    pub fn value(value: T) -> Self {
+        Self {
+            ok: true,
+            value: Some(value),
+            error: None,
+        }
+    }
+    pub fn done() -> Self {
+        Self {
+            ok: true,
+            value: None,
+            error: None,
+        }
+    }
+    pub fn err(error: SessionsError) -> Self {
+        Self {
+            ok: false,
+            value: None,
+            error: Some(SessionsFailure::new(error)),
+        }
+    }
+    pub fn result(result: Result<T, SessionsError>) -> Self {
+        match result {
+            Ok(value) => Self::value(value),
+            Err(error) => Self::err(error),
+        }
+    }
+
+    pub fn into_option(self) -> Result<Option<T>, SessionsError> {
+        match (self.ok, self.value, self.error) {
+            (true, value, _) => Ok(value),
+            (false, _, Some(failure)) => Err(failure.error),
+            (false, _, None) => Err(SessionsError::Failed {
+                message: "sessions call failed without an error payload".into(),
+            }),
+        }
+    }
+
+    pub fn into_result(self) -> Result<T, SessionsError> {
+        self.into_option()?.ok_or_else(|| SessionsError::Failed {
+            message: "sessions call succeeded without a reply value".into(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionsFailure {
+    pub retryable: bool,
+    #[serde(flatten)]
+    pub error: SessionsError,
+}
+impl SessionsFailure {
+    fn new(error: SessionsError) -> Self {
+        Self {
+            retryable: error.retryable(),
+            error,
+        }
+    }
+}
+
+#[rutis::service(name = "sessions")]
+impl Sessions {
+    pub async fn launch(&self, request: LaunchRequest) -> SessionsReply<LaunchReply> {
+        SessionsReply::result(match self.index() {
+            Ok(index) => index.launch(request).await,
+            Err(error) => Err(error),
+        })
+    }
+
+    pub async fn validate_launch_model(&self, request: LaunchModelRequest) -> SessionsReply<()> {
+        SessionsReply::result(match self.index() {
+            Ok(index) => index.validate_launch_model(request).await,
+            Err(error) => Err(error),
+        })
+    }
+
+    pub async fn exists(&self, request: SessionRequest) -> SessionsReply<ExistsReply> {
+        #[cfg(feature = "testing")]
+        if let SessionsBackend::Mock(backend) = &self.backend {
+            return backend.exists(request).await;
+        }
+        SessionsReply::result(match self.index() {
+            Ok(index) => index.exists(request).await,
+            Err(error) => Err(error),
+        })
+    }
+
+    pub async fn delete(&self, request: SessionRequest) -> SessionsReply<Empty> {
+        SessionsReply::result(match self.index() {
+            Ok(index) => index
+                .delete(&request.session_id)
+                .await
+                .map(|_| Empty {})
+                .map_err(SessionsError::from),
+            Err(error) => Err(error),
+        })
+    }
+
+    pub async fn permission_defaults(&self, _request: Empty) -> SessionsReply<PermissionPolicy> {
+        SessionsReply::result(match self.index() {
+            Ok(index) => {
+                index
+                    .until_unloaded(async { Ok(index.session_defaults.permission_policy.clone()) })
+                    .await
+            }
+            Err(error) => Err(error),
+        })
+    }
+
+    pub async fn default_branch_id(
+        &self,
+        request: SessionRequest,
+    ) -> SessionsReply<DefaultBranchReply> {
+        #[cfg(feature = "testing")]
+        if let SessionsBackend::Mock(backend) = &self.backend {
+            return backend.default_branch_id(request).await;
+        }
+        SessionsReply::result(match self.index() {
+            Ok(index) => index.default_branch_id(request).await,
+            Err(error) => Err(error),
+        })
+    }
+
+    pub async fn history(&self, request: HistoryRequest) -> SessionsReply<HistoryPage> {
+        SessionsReply::result(match self.index() {
+            Ok(index) => index.history(request).await,
+            Err(error) => Err(error),
+        })
+    }
+
+    pub async fn call(&self, request: CallRequest) -> SessionsReply<serde_json::Value> {
+        #[cfg(feature = "testing")]
+        if let SessionsBackend::Mock(backend) = &self.backend {
+            return backend.call(request).await;
+        }
+        let row = request.caller.0.clone();
+        let result = match self.index() {
+            Ok(index) => {
+                let migrated = request.service == "inputQueue";
+                let operation = async {
+                    index
+                        .call(request, row.as_ref())
+                        .await
+                        .map_err(routed_error)
+                };
+                if migrated {
+                    index.until_unloaded(operation).await
+                } else {
+                    operation.await
+                }
+            }
+            Err(_) => match self.live_ctx() {
+                Ok(ctx) => held_read(&ctx.get::<crate::agents::AgentDirectory>(), request).await,
+                Err(error) => Err(error),
+            },
+        };
+        match result {
+            Ok(Some(value)) => SessionsReply::value(value),
+            Ok(None) => SessionsReply::done(),
+            Err(error) => SessionsReply::err(error),
+        }
+    }
+}
+
 async fn held_read(
     directory: &Option<Arc<crate::agents::AgentDirectory>>,
-    args: serde_json::Value,
-) -> Result<serde_json::Value, SessionsError> {
-    let request: CallRequest = request(args)?;
+    request: CallRequest,
+) -> Result<Option<serde_json::Value>, SessionsError> {
     let routed = directory
         .as_ref()
         .filter(|_| crate::agents::changes_nothing(&request))
@@ -1131,20 +1382,14 @@ async fn held_read(
     crate::agents::route_call(routed.scope(), request)
         .await
         .map_err(routed_error)
-        .map(call_reply)
 }
 
-/// What a routed call answers while the Agents index is being replaced: the
-/// one transient answer, so a caller retries instead of treating the Session as
-/// gone.
 fn index_reloading() -> SessionsError {
     SessionsError::SessionReloading {
         message: "the Agents index is reloading".into(),
     }
 }
 
-/// The routing answer as this face reports it: its own kind for a target that
-/// could not be selected, and the owner's failure as the owner wrote it.
 fn routed_error(error: dim_agent_runtime::RouteError) -> SessionsError {
     use dim_agent_runtime::RouteError;
     let message = error.to_string();
@@ -1183,81 +1428,6 @@ fn routed_error(error: dim_agent_runtime::RouteError) -> SessionsError {
             service,
             group,
         },
-    }
-}
-
-fn envelope(result: Result<serde_json::Value, SessionsError>) -> Value {
-    match result {
-        Ok(value) => json!({"ok": true, "value": value}),
-        Err(error) => {
-            let mut failure = json!(error);
-            failure["retryable"] = error.retryable().into();
-            json!({"ok": false, "error": failure})
-        }
-    }
-    .into()
-}
-
-fn request<T: DeserializeOwned>(args: serde_json::Value) -> Result<T, SessionsError> {
-    let serde_json::Value::Array(args) = args else {
-        return Err(SessionsError::rejected("expected one request object"));
-    };
-    let Ok([request]) = <[serde_json::Value; 1]>::try_from(args) else {
-        return Err(SessionsError::rejected("expected one request object"));
-    };
-    serde_json::from_value(request).map_err(|error| SessionsError::rejected(error.to_string()))
-}
-fn reply(value: impl Serialize) -> Result<serde_json::Value, SessionsError> {
-    Ok(serde_json::to_value(value).expect("sessions replies are JSON data"))
-}
-
-/// A routed call's success envelope. A method that answers nothing leaves
-/// `value` out: a caller reads absent as `undefined`, while `null` stays the
-/// owner's reply.
-fn call_reply(value: Option<serde_json::Value>) -> serde_json::Value {
-    let mut reply = serde_json::Map::new();
-    reply.insert("ok".into(), serde_json::Value::Bool(true));
-    if let Some(value) = value {
-        reply.insert("value".into(), value);
-    }
-    serde_json::Value::Object(reply)
-}
-
-async fn call(
-    index: &Arc<AgentIndex>,
-    method: &str,
-    args: serde_json::Value,
-    row: Option<&tokio_util::sync::CancellationToken>,
-) -> Result<serde_json::Value, SessionsError> {
-    match method {
-        "launch" => reply(index.launch(request(args)?).await?),
-        "validateLaunchModel" => reply(index.validate_launch_model(request(args)?).await?),
-        "exists" => reply(index.exists(request(args)?).await?),
-        "defaultBranchId" => reply(index.default_branch_id(request(args)?).await?),
-        "history" => reply(index.history(request(args)?).await?),
-        "delete" => {
-            let SessionId { session_id } = request(args)?;
-            index.delete(&session_id).await?;
-            reply(json!({}))
-        }
-        "call" => {
-            let request: CallRequest = request(args)?;
-            // Only the operations this PR migrated to InputQueue race the
-            // index generation: an admitted `timelineContext.idle` wait and
-            // the other routed reads belong to the Session and must finish
-            // across an Agents reload.
-            let migrated = request.service == "inputQueue";
-            let operation = async { index.call(request, row).await.map_err(routed_error) };
-            let result = if migrated {
-                index.until_unloaded(operation).await
-            } else {
-                operation.await
-            };
-            result.map(call_reply)
-        }
-        _ => Err(SessionsError::rejected(format!(
-            "unknown sessions method {method}"
-        ))),
     }
 }
 

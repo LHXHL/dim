@@ -1,5 +1,3 @@
-//! Text file encoding, BOM and line endings (TS `text-file-codec.ts`, ADR agent-019).
-
 use super::super::file_reads::{Bom, EncodingSource, Eol, TextEncoding, TextFileBinding};
 use super::failed;
 use dim_agent_types::ToolResult;
@@ -32,7 +30,6 @@ pub(super) struct ResolvedEncoding {
     pub bom: Bom,
 }
 
-/// BOM first, then the explicit encoding, then the UTF-8 policy.
 pub(super) fn resolve_encoding(
     head: &[u8],
     explicit: Option<&str>,
@@ -165,7 +162,6 @@ pub(super) fn encoding_rs_of(encoding: &TextEncoding) -> &'static Encoding {
     }
 }
 
-/// Strict incremental decode; `Err` on malformed input.
 pub(super) fn decode_chunk(
     decoder: &mut encoding_rs::Decoder,
     mut input: &[u8],
@@ -187,7 +183,6 @@ pub(super) fn decode_chunk(
     }
 }
 
-/// Decodes the full raw bytes with the binding `read` established.
 pub(super) fn decode_text(bytes: &[u8], binding: &TextFileBinding) -> Result<String, CodecError> {
     let body = bytes.get(bom_bytes(binding.bom).len()..).unwrap_or(&[]);
     let mut decoder = encoding_rs_of(&binding.encoding).new_decoder_without_bom_handling();
@@ -205,8 +200,6 @@ pub(super) fn decode_text(bytes: &[u8], binding: &TextFileBinding) -> Result<Str
     Ok(text)
 }
 
-/// Encodes with the binding's encoding and BOM; fails before any write when
-/// the text is not representable.
 pub(super) fn encode_text(text: &str, binding: &TextFileBinding) -> Result<Vec<u8>, CodecError> {
     let mut bytes = bom_bytes(binding.bom).to_vec();
     match &binding.encoding {
@@ -264,7 +257,6 @@ pub(super) fn detect_eol(text: &str) -> Eol {
     }
 }
 
-/// `write` over an existing uniform file adopts the file's line endings.
 pub(super) fn normalize_eol(text: &str, eol: Eol) -> String {
     match eol {
         Eol::Lf => text.replace("\r\n", "\n"),

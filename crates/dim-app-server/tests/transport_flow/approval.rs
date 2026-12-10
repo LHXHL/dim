@@ -1,6 +1,10 @@
 use super::*;
-use dim_agent_capabilities::approval::{AdmitCall, Approval};
-use dim_agent_capabilities::permission::{CommandRules, ReadCommandRules};
+use dim_agent_capabilities::approval::{AdmitRequest, Approval, DecideRequest};
+use dim_agent_capabilities::permission::{PermissionRules, ReadCommandRules};
+
+fn never_cancelled() -> dim_agent_capabilities::host::CancelledFn {
+    std::sync::Arc::new(|| Box::pin(std::future::pending()))
+}
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::tool_executor::ToolExecutor;
 use dim_agent_runtime::SessionLines;
@@ -16,11 +20,8 @@ use tokio::sync::Notify;
 
 const GATE_INPUT: &str = "approval dispatch gate";
 
-/// Bounds a flow step that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 const SETTLE: Duration = Duration::from_secs(30);
 
-/// Waits for `notify` and fails the flow naming the event it never saw.
 async fn reached(notify: &Notify, what: &str) {
     tokio::time::timeout(SETTLE, notify.notified())
         .await
@@ -77,7 +78,8 @@ impl rutis::host::DynPlugin for ProbePlugin {
             *self.0.timeline.lock().unwrap() = Some(timeline.clone());
             *self.0.dispatcher.lock().unwrap() = Some(dispatcher.clone());
             let probe = self.0.clone();
-            timeline.before(
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
                 ctx,
                 "approval-test-final-fields",
                 &["approval/request", "approval/respond", "approval/cancelled"],
@@ -110,11 +112,15 @@ impl rutis::host::DynPlugin for ProbePlugin {
                 },
             )?;
             let probe = self.0.clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "approval-test-gate",
-                &["input/message", "step/tool-call", "permission/changed"],
-                move |event| {
+                "approval-test-gate".to_owned(),
+                vec![
+                    "input/message".to_owned(),
+                    "step/tool-call".to_owned(),
+                    "permission/changed".to_owned(),
+                ],
+                Arc::new(move |event| {
                     let gate = match &event.kind {
                         EventKind::InputMessage(data) => matches!(
                             data.user.as_ref().map(|user| user.content.as_slice()),
@@ -164,7 +170,7 @@ impl rutis::host::DynPlugin for ProbePlugin {
                         }
                         Ok(())
                     })
-                },
+                }),
             )?;
             Ok(rutis::host::Effect::Done)
         })
@@ -194,16 +200,15 @@ async fn setup_store(
     store: Arc<dyn dim_agent_runtime::TimelineStore>,
 ) -> (RunningServer, Session, Client, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
+    let rules = Arc::new(PermissionRules::new(probe.clone()));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
-    builder
-        .session_data_value(Arc::new(dim_agent_capabilities::host::PromptHost(
-            Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
-        )))
-        .session_value(Arc::new(
-            dim_agent_capabilities::prompt::InitialPromptConfiguration::fixed(None),
-        ))
-        .session_data_value(Arc::new(CommandRules(probe.clone())));
+    builder.session_value(rules.clone());
+    dim_agent_capabilities::prompt_sources::install_fixed(
+        &mut builder,
+        Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+        None,
+    );
     defaults::install_with_prompt_capability(
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
@@ -281,14 +286,12 @@ async fn setup_store_tools(
 ) -> (RunningServer, Session, Client, Arc<AtomicUsize>) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
-    builder
-        .session_data_value(Arc::new(dim_agent_capabilities::host::PromptHost(
-            Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
-        )))
-        .session_value(Arc::new(
-            dim_agent_capabilities::prompt::InitialPromptConfiguration::fixed(None),
-        ))
-        .session_data_value(Arc::new(CommandRules(probe.clone())));
+    builder.session_value(Arc::new(PermissionRules::new(probe.clone())));
+    dim_agent_capabilities::prompt_sources::install_fixed(
+        &mut builder,
+        Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+        None,
+    );
     defaults::install_with_prompt_capability(
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
@@ -456,7 +459,7 @@ async fn history_waits_for_its_fixed_batch_boundary_without_following_new_input(
     let (server, session, mut client, _) = setup_version(false, probe.clone(), 3).await;
     let timeline = probe.timeline.lock().unwrap().clone().unwrap();
     let batch = timeline
-        .append_batch_registered(
+        .append_batch(
             ["first in batch", GATE_INPUT]
                 .into_iter()
                 .map(|text| {
@@ -467,7 +470,6 @@ async fn history_waits_for_its_fixed_batch_boundary_without_following_new_input(
                     .into()
                 })
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     reached(&probe.entered, "the approval dispatch gate").await;
@@ -711,7 +713,8 @@ async fn a_policy_change_ends_pending_questions_for_every_attached_client() {
             request_id
         );
         session
-            .service::<dim_agent_capabilities::permission::Permission>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>())
             .unwrap()
             .update(
                 0,
@@ -760,11 +763,15 @@ async fn a_policy_change_ends_pending_questions_for_every_attached_client() {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             session
-                .service::<Approval>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<Approval>())
                 .unwrap()
-                .respond(request_id.as_str().unwrap(), ApprovalDecision::Allow)
+                .decide(DecideRequest::new(
+                    request_id.as_str().unwrap().to_owned(),
+                    ApprovalDecision::Allow
+                ))
                 .await,
-            Err(dim_agent_capabilities::approval::ApprovalRespondError::Unknown)
+            Err(dim_agent_capabilities::approval::DecideError::Unknown)
         );
         let mut attached = Client::new_version(&server, ws, 3).await;
         assert_ok(
@@ -793,7 +800,8 @@ async fn automatic_permission_settlement_cannot_overtake_a_committed_denial() {
         let request_id = request_v2(&mut owner, &session).await;
         *probe.deny_on_policy_change.lock().unwrap() = Some(request_id.as_str().unwrap().into());
         let permission = session
-            .service::<dim_agent_capabilities::permission::Permission>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>())
             .unwrap();
         let update = tokio::spawn(async move {
             permission
@@ -807,7 +815,8 @@ async fn automatic_permission_settlement_cannot_overtake_a_committed_denial() {
         wait_events(&session, "approval/respond", 1).await;
         assert_eq!(
             session
-                .get::<dim_agent_capabilities::permission::PermissionState>("main")
+                .line("main")
+                .map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>())
                 .unwrap()
                 .unwrap()
                 .policy
@@ -977,25 +986,26 @@ async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
         let probe = Arc::new(Probe::default());
         let (server, session, mut client, _) =
             setup_store(false, probe.clone(), 3, store.clone()).await;
-        let approval = session.service::<Approval>("main").unwrap();
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
         let admission = tokio::spawn(async move {
             approval
                 .admit(
-                    AdmitCall {
-                        source: dim_agent_types::BranchSource::Tool {
+                    AdmitRequest::new(
+                        dim_agent_types::ApprovalCallData {
+                            name: "exec".into(),
+                            input: serde_json::from_value(json!({"command":"git push"})).unwrap(),
+                        },
+                        dim_agent_types::BranchSource::Tool {
                             turn_id: "turn".into(),
                             request_id: "request".into(),
                             call_id: "call".into(),
                         },
-                        call: dim_agent_types::ApprovalCallData {
-                            name: "exec".into(),
-                            input: serde_json::from_value(json!({"command":"git push"})).unwrap(),
-                        },
-                        mcp_origin: None,
-                        mcp_owner: None,
-                    },
-                    Some("execute_process"),
-                    CancellationToken::new(),
+                        Some("execute_process"),
+                    ),
+                    never_cancelled(),
                 )
                 .await
         });
@@ -1003,7 +1013,8 @@ async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
         let (release, gate) = std::sync::mpsc::channel();
         *probe.cancel_gate.lock().unwrap() = Some(gate);
         let permission = session
-            .service::<dim_agent_capabilities::permission::Permission>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>())
             .unwrap();
         permission
             .update(
@@ -1236,9 +1247,19 @@ async fn stop_and_close_reject_queued_responses_on_both_transports() {
                     json!({"sessionId":session.id(),"requestId":request_id,"decision":"allow"}),
                 )
                 .await;
-            wait_events(&session, "approval/respond", 1).await;
-            probe.release.notify_one();
-            assert_eq!(client.response(response).await["error"]["code"], -32602);
+            if close {
+                let reply = client.response(response).await;
+                assert_eq!(reply["error"]["code"], -32000, "{reply}");
+                assert_eq!(
+                    reply["error"]["data"]["appError"], "session_closed",
+                    "{reply}"
+                );
+                probe.release.notify_one();
+            } else {
+                wait_events(&session, "approval/respond", 1).await;
+                probe.release.notify_one();
+                assert_eq!(client.response(response).await["error"]["code"], -32602);
+            }
             assert_ok(&client.response(stopped).await);
             assert_eq!(
                 client.notice("approval.cancelled").await["params"]["requestId"],
@@ -1267,7 +1288,10 @@ async fn dispatcher_failure_releases_an_accepted_response_waiter() {
             .await;
         wait_events(&session, "approval/respond", 1).await;
         probe.dispatcher.lock().unwrap().as_ref().unwrap().fail(
-            dim_agent_runtime::AgentError::fault("approval test", "dispatch failed"),
+            dim_agent_runtime::SessionFault::from(dim_agent_runtime::AgentError::fault(
+                "approval test",
+                "dispatch failed",
+            )),
         );
         probe.release.notify_one();
         assert!(client.response(response).await.get("error").is_some());
@@ -1622,6 +1646,177 @@ async fn attach_replay_and_cancellation_leave_no_pending_approval_on_both_transp
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_delivers_pending_approval_requests_before_live_approval_resolutions() {
+    for ws in [false, true] {
+        let probe = Arc::new(Probe::default());
+        let (server, session, mut owner, calls) = setup_version(ws, probe.clone(), 4).await;
+        let offered = [dim_agent_types::APPROVAL_TOOL_FEATURE];
+        session
+            .submit("tool:confirm {}".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        let live = owner.notice("approval.request").await;
+        let request_id = live["params"]["requestId"].as_str().unwrap().to_owned();
+
+        gate(&session, &probe).await;
+        let responded = owner
+            .send(
+                "approval.respond",
+                json!({
+                    "sessionId": session.id(),
+                    "branchId": "main",
+                    "requestId": request_id,
+                    "decision": "allow",
+                }),
+            )
+            .await;
+        tokio::time::timeout(SETTLE, async {
+            loop {
+                let events = branch_events(&session, "main", ..).await.unwrap();
+                if events
+                    .iter()
+                    .any(|event| matches!(event.kind, EventKind::ApprovalRespond(_)))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("approval/respond committed while dispatch is gated");
+
+        let mut attached = Client::new_version_offering(&server, !ws, 4, &offered).await;
+        assert_ok(
+            &attached
+                .rpc("session.attach", json!({"sessionId": session.id()}))
+                .await,
+        );
+        probe.release.notify_one();
+        assert_ok(&owner.response(responded).await);
+
+        let mut ordered = Vec::new();
+        for frame in std::mem::take(&mut attached.notices) {
+            let method = frame["method"].as_str().unwrap_or_default();
+            if matches!(method, "approval.request" | "approval.resolved")
+                && frame["params"]["requestId"] == request_id
+            {
+                ordered.push(frame);
+            }
+        }
+        tokio::time::timeout(SETTLE, async {
+            while ordered.len() < 2 {
+                let frame = attached.read("approval notice").await;
+                let method = frame["method"].as_str().unwrap_or_default();
+                if matches!(method, "approval.request" | "approval.resolved")
+                    && frame["params"]["requestId"] == request_id
+                {
+                    ordered.push(frame);
+                }
+            }
+        })
+        .await
+        .expect("attached client received pending request and live resolution");
+        assert_eq!(
+            ordered[0]["method"], "approval.request",
+            "pending approval.request must precede live approval.resolved: {ordered:?}"
+        );
+        assert_eq!(
+            ordered[0]["params"]["tool"],
+            json!({"name": "confirm", "risk": "unclassified"}),
+            "attach projection must carry the approval tool identity: {}",
+            ordered[0]
+        );
+        assert_eq!(
+            ordered[1]["method"], "approval.resolved",
+            "live approval.resolved must follow pending approval.request: {ordered:?}"
+        );
+        session.idle("main").await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        session
+            .submit("tool:confirm {}".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        let second_live = owner.notice("approval.request").await;
+        let second_id = second_live["params"]["requestId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        gate(&session, &probe).await;
+        let second_responded = owner
+            .send(
+                "approval.respond",
+                json!({
+                    "sessionId": session.id(),
+                    "branchId": "main",
+                    "requestId": second_id,
+                    "decision": "allow",
+                }),
+            )
+            .await;
+        tokio::time::timeout(SETTLE, async {
+            loop {
+                let events = branch_events(&session, "main", ..).await.unwrap();
+                if events.iter().any(|event| {
+                    matches!(
+                        &event.kind,
+                        EventKind::ApprovalRespond(data) if data.approval_id == second_id
+                    )
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("second approval/respond committed while dispatch is gated");
+
+        let mut concurrent = Client::new_version_offering(&server, ws, 4, &offered).await;
+        let attaching = concurrent
+            .send("session.attach", json!({"sessionId": session.id()}))
+            .await;
+        probe.release.notify_one();
+        assert_ok(&concurrent.response(attaching).await);
+        assert_ok(&owner.response(second_responded).await);
+        settle_notices(&mut concurrent).await;
+        let second_frames: Vec<_> = concurrent
+            .notices
+            .iter()
+            .filter(|frame| {
+                matches!(
+                    frame["method"].as_str(),
+                    Some("approval.request" | "approval.resolved")
+                ) && frame["params"]["requestId"] == second_id
+            })
+            .collect();
+        let request_count = second_frames
+            .iter()
+            .filter(|frame| frame["method"] == "approval.request")
+            .count();
+        assert!(
+            request_count <= 1,
+            "pending approval.request must not be duplicated: {second_frames:?}"
+        );
+        if let Some(request_pos) = second_frames
+            .iter()
+            .position(|frame| frame["method"] == "approval.request")
+        {
+            assert!(
+                second_frames[..request_pos]
+                    .iter()
+                    .all(|frame| frame["method"] != "approval.resolved"),
+                "approval.resolved must never precede approval.request: {second_frames:?}"
+            );
+        }
+        session.idle("main").await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        session.close().await.unwrap();
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
 struct PersistentApprovalTool(Arc<AtomicUsize>);
 impl ToolDriver for PersistentApprovalTool {
     fn definitions(&self) -> Vec<ToolDefinition> {
@@ -1858,7 +2053,8 @@ impl rutis::host::DynPlugin for OwnerTestPart {
             let tools = ctx.require_at(&self.tools)?;
             let _ = self.registry.set(tools);
             let closed = self.closed.clone();
-            methods.register(
+            dim_agent_capabilities::methods::SessionMethods::register_handler(
+                &methods,
                 ctx,
                 "session.owner_probe",
                 vec![MethodDecl::new(
@@ -1985,16 +2181,15 @@ async fn a_temporary_mcp_approval_names_its_owner_per_receiving_connection() {
         }
     })
     .await;
-    let mut sources = mcp.subscribe();
     settled("the configured MCP entry is ready", async move {
         loop {
             if matches!(
-                sources.borrow_and_update().servers.get("docs"),
+                mcp.state().servers.get("docs"),
                 Some(McpSourceState::Ready { .. })
             ) {
                 return;
             }
-            sources.changed().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
@@ -2019,7 +2214,8 @@ async fn a_temporary_mcp_approval_names_its_owner_per_receiving_connection() {
     let registry = registry.get().expect("the Session mounts a ToolRegistry");
     let named = |server_id: &str| {
         registry
-            .definitions()
+            .declarations()
+            .tools
             .into_iter()
             .find(|definition| {
                 definition.metadata.as_ref().is_some_and(|metadata| {

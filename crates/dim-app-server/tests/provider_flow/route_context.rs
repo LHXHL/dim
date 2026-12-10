@@ -1,6 +1,3 @@
-//! The context model the host assembles reads the Provider record's live route
-//! for a selection saved before the route fact existed, so counting and
-//! sending judge the unchanged route the same way.
 use super::indexed::{OLD_OFFICIAL_SELECTION, replay_request};
 use super::*;
 use dim_agent_capabilities::context_model::ProductContextModel;
@@ -58,8 +55,6 @@ fn route_context_model(provider: &Arc<ProviderService>) -> RouteContextModel {
     RouteContextModel::new(Arc::new(ProductContextModel), cell)
 }
 
-/// A static Responses Provider with one `deepseek-flash` user model, so an
-/// endpoint edit keeps the model selectable.
 async fn create_route_provider(
     provider: &Arc<ProviderService>,
     id: &str,
@@ -155,9 +150,6 @@ fn recorded_route(selection: &dim_agent_types::ModelSelection) -> Option<bool> {
         .and_then(Value::as_bool)
 }
 
-/// An edited route fact is refused in both directions before any window fact
-/// is built; a selection from before the fact existed stays admitted on the
-/// live route.
 #[tokio::test]
 async fn an_edited_route_is_refused_before_the_window_facts() {
     use dim_agent_capabilities::host::HostErrorKind;

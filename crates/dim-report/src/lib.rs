@@ -1,5 +1,3 @@
-//! Connection-bound reports for the App Server's product profiles.
-
 mod conversation;
 mod draft;
 mod evidence;
@@ -14,7 +12,6 @@ use dim_app_server::methods::ManagementMethods;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 
-/// Installs the process and Session report methods.
 pub fn install(builder: &mut AgentBuilder) {
     builder.plugin(|names| {
         Ok(Box::new(Report {
@@ -42,7 +39,8 @@ impl DynPlugin for Report {
         Box::pin(async move {
             let methods = ctx.require_at(&self.methods)?;
             let parts = ctx.require_at(&self.parts)?;
-            draft::register(ctx, &methods, "report", None)?;
+            let (decls, handler) = draft::prepare(ctx, "report", None)?;
+            ManagementMethods::register_handler(&methods, ctx, "report", decls, handler)?;
             parts.register(ctx, PartScope::Session, "ReportSession", |mount| {
                 Ok(Some(Box::new(ReportSession::new(mount.names)?)))
             })?;
@@ -52,10 +50,10 @@ impl DynPlugin for Report {
 }
 
 struct ReportSession {
-    scope: Key<SessionScope>,
     platform: Key<dim_agent_capabilities::host_platform::HostPlatform>,
     methods: Key<SessionMethods>,
     lifecycle: Key<SessionLifecycle>,
+    scope: Key<SessionScope>,
     tree: Key<TimelineTree>,
 }
 
@@ -80,8 +78,8 @@ impl DynPlugin for ReportSession {
         vec![
             self.methods.erase(),
             self.lifecycle.erase(),
-            self.tree.erase(),
             self.scope.erase(),
+            self.tree.erase(),
             self.platform.erase(),
         ]
     }
@@ -94,13 +92,16 @@ impl DynPlugin for ReportSession {
                 .info()
                 .await
                 .map_err(|error| rutis::Error::msg(error.to_string()))?;
+            let scope = ctx.require_at(&self.scope)?;
             let session = draft::Session {
                 lifecycle: ctx.require_at(&self.lifecycle)?,
-                id: ctx.require_at(&self.scope)?.session_id(),
+                id: scope.session_id(),
+                scope,
                 home: platform.home,
                 tree: ctx.require_at(&self.tree)?,
             };
-            draft::register(ctx, &methods, "session.report", Some(session))?;
+            let (decls, handler) = draft::prepare(ctx, "session.report", Some(session))?;
+            SessionMethods::register_handler(&methods, ctx, "session.report", decls, handler)?;
             Ok(Effect::Done)
         })
     }

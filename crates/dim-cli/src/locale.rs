@@ -1,10 +1,3 @@
-//! The interface language's identity: the locales the CLI offers, their codes
-//! and labels, and how an environment value names one. The translation tables
-//! and the interface thread's active locale stay in `ui::i18n`; this module
-//! sits below both clients so a shared module can carry a language as a
-//! value, for a fiber task that may run on another thread.
-
-/// One interface language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Locale {
     En,
@@ -20,7 +13,6 @@ pub enum Locale {
     PtPt,
 }
 
-/// Every locale in picker order: `(locale, code, label)`.
 pub const LOCALES: [(Locale, &str, &str); 11] = [
     (Locale::En, "en", "English"),
     (Locale::ZhCn, "zh-CN", "简体中文"),
@@ -58,8 +50,6 @@ impl Locale {
             .map(|(l, ..)| *l)
     }
 
-    /// A locale from an environment value such as `zh_CN.UTF-8` (the TS
-    /// `normalizeLocale`); `C`, `POSIX` and unknown languages give none.
     pub fn from_env_value(value: &str) -> Option<Self> {
         let base = value.split('.').next()?.replace('_', "-").to_lowercase();
         let lang = base.split('-').next()?;

@@ -1,7 +1,3 @@
-//! Workflow runs of the displayed Session: one status read at a time, live
-//! `session.notice` events for the runs this Session owns, and the panel's
-//! control requests, through the advertised `workflow.*` management methods.
-
 use std::collections::{BTreeMap, HashSet};
 
 use super::*;
@@ -11,47 +7,37 @@ use crate::wire::{
     workflow_report, workflow_tool_run,
 };
 
-/// The least time between automatic reads of known unfinished runs.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+struct WorkflowError {
+    message: String,
+    shown: bool,
+}
 
 #[derive(Default)]
 pub(super) struct WorkflowReads {
-    /// `workflow` tool calls whose results can name a run.
     calls: HashSet<(String, String, String)>,
-    /// Runs the Session owns, in rotation order.
     known: BTreeMap<String, Known>,
-    /// The run the last automatic read named.
     last: Option<String>,
-    /// An explicit discovery waits for the read slot.
     discovery: bool,
     pub request: Option<StatusRead>,
-    /// When the next automatic read may go out.
     pub next_at: Option<tokio::time::Instant>,
-    /// Automatic reads stop after a failure until the panel reopens.
-    error: Option<String>,
-    /// The panel has displayed that failure; the next open retries it.
-    error_shown: bool,
+    error: Option<WorkflowError>,
     observed: bool,
     pub controls: Vec<WorkflowControl>,
 }
 
 struct Known {
-    /// The line the run's row belongs to.
     branch_id: String,
-    /// The last event sequence already shown for this run.
     applied: u64,
-    /// The read after a fact reported the run's end went out.
     settled: bool,
-    /// The owner no longer returns the run.
     unavailable: bool,
 }
 
 pub(super) struct StatusRead {
     pub id: u64,
     projection_id: u64,
-    /// The run this read refreshes; `None` is the Session's recent-runs read.
     run_id: Option<String>,
-    /// A control reply settled after this read was sent.
     stale: bool,
 }
 
@@ -68,7 +54,7 @@ impl WorkflowReads {
             WorkflowInventory::Absent
         } else if let Some(error) = &self.error {
             WorkflowInventory::Failed {
-                error: error.clone(),
+                error: error.message.clone(),
                 observed: self.observed,
             }
         } else {
@@ -76,22 +62,20 @@ impl WorkflowReads {
         }
     }
 
-    /// A new run asks for a read, unless a failure stopped automatic reads
-    /// until the panel reopens.
     pub fn schedule(&mut self) {
         if self.error.is_none() {
             self.next_at.get_or_insert_with(tokio::time::Instant::now);
         }
     }
 
-    /// A failed read stops automatic reads; no wake stays scheduled.
     pub fn fail(&mut self, error: String) {
-        self.error = Some(error);
-        self.error_shown = false;
+        self.error = Some(WorkflowError {
+            message: error,
+            shown: false,
+        });
         self.next_at = None;
     }
 
-    /// A fresh attachment knows no runs; an outstanding read keeps its slot.
     pub fn clear(&mut self) {
         *self = Self {
             request: self.request.take(),
@@ -100,7 +84,6 @@ impl WorkflowReads {
         };
     }
 
-    /// The run `run_id` with the line it belongs to.
     fn adopt(&mut self, run_id: &str, branch_id: &str, applied: u64) -> &mut Known {
         let known = self.known.entry(run_id.to_owned()).or_insert(Known {
             branch_id: branch_id.to_owned(),
@@ -119,8 +102,6 @@ impl Worker {
         self.client.supports(&["workflow.status"])
     }
 
-    /// A status read may start now: the connection advertises the method, the
-    /// Session is attached, no read is in flight and no failure stopped reads.
     pub(super) fn workflow_ready(&self) -> bool {
         self.workflow_supported()
             && !self.session_id.is_empty()
@@ -128,8 +109,6 @@ impl Worker {
             && (self.workflow.error.is_none() || self.workflow.discovery)
     }
 
-    /// Finds run IDs in the producer-defined fields of tool results and
-    /// report inputs, never in result prose. Each is a run of this Session.
     pub(super) fn discover_workflow(&mut self, branch_id: &str, event: &Event) {
         let mut observed = Vec::new();
         match &event.content {
@@ -181,8 +160,6 @@ impl Worker {
         }
     }
 
-    /// Reads a known run while the owner may still change it: an unfinished
-    /// one, or once more after a fact reported its end.
     fn workflow_refreshes(&self, run_id: &str, known: &Known) -> bool {
         if known.unavailable {
             return false;
@@ -195,22 +172,16 @@ impl Worker {
         }
     }
 
-    /// Reopening the panel reads every known run again and resumes reads a
-    /// failure stopped.
-    ///
-    /// The first open after a failure keeps showing it; the retry it schedules
-    /// may refresh a row, and the next open clears the failure and resumes
-    /// automatic reads.
     pub(super) fn discover_workflows(&mut self) {
         if self.workflow_supported() {
             for known in self.workflow.known.values_mut() {
                 known.settled = false;
                 known.unavailable = false;
             }
-            if self.workflow.error_shown {
-                self.workflow.error = None;
-            } else if self.workflow.error.is_some() {
-                self.workflow.error_shown = true;
+            match &mut self.workflow.error {
+                Some(error) if error.shown => self.workflow.error = None,
+                Some(error) => error.shown = true,
+                None => {}
             }
             self.workflow.discovery = true;
             self.workflow.schedule();
@@ -218,8 +189,6 @@ impl Worker {
         }
     }
 
-    /// Reads the runs this Session owns before refreshing the details of the
-    /// ones already known.
     async fn discover_workflow_runs(&mut self) {
         self.workflow.discovery = false;
         self.workflow.next_at = None;
@@ -243,9 +212,6 @@ impl Worker {
 
     pub(super) async fn poll_workflow(&mut self) {
         if !self.workflow_ready() {
-            // A read in flight is a busy slot, not a stopped reader: it frees
-            // the slot itself, and the timer shares this eligibility check, so
-            // the busy slot cannot spin it.
             if self.workflow.request.is_none() {
                 self.workflow.next_at = None;
             }
@@ -337,8 +303,6 @@ impl Worker {
                         || self.default_branch.clone(),
                         |known| known.branch_id.clone(),
                     );
-                    // A retry refreshes a row while the failure stays shown;
-                    // only a read without a pending failure observes it.
                     if self.workflow.error.is_none() {
                         self.workflow.observed = true;
                     }
@@ -353,8 +317,6 @@ impl Worker {
         }
     }
 
-    /// Adopts the Session's recent runs and lets the next poll refresh their
-    /// details. The runs the panel already knew keep their line.
     fn workflow_recent(&mut self, result: Result<serde_json::Value, client::RpcError>) {
         match result {
             Err(error) => self.workflow.fail(error.to_string()),
@@ -386,16 +348,11 @@ impl Worker {
         self.changed();
     }
 
-    /// Applies one live notice of a run this Session owns. The notice is not
-    /// authoritative: a sequence at or below the last applied one is already
-    /// in the row, and the next status read repairs anything else.
     pub(super) fn workflow_notice(&mut self, data: &serde_json::Value) {
         let Ok(event) = serde_json::from_value::<WorkflowEvent>(data.clone()) else {
             return;
         };
         if !self.workflow.known.contains_key(&event.run_id) {
-            // Only a run this Session started or receives a report from is
-            // published here, so the notice itself associates it.
             let branch_id = self.default_branch.clone();
             self.workflow.adopt(&event.run_id, &branch_id, 0);
             self.workflow.schedule();
@@ -421,8 +378,6 @@ impl Worker {
         self.changed();
     }
 
-    /// One control request from the panel. The owner settles the run; the
-    /// row shows the request until a reply or an event reports the state.
     pub(super) async fn control_workflow(
         &mut self,
         session_id: String,
@@ -496,7 +451,6 @@ impl Worker {
         }
     }
 
-    /// Adopts a control reply's stored run over any read sent before it.
     pub(super) fn workflow_controlled(
         &mut self,
         run_id: &str,
@@ -525,8 +479,6 @@ impl Worker {
         Ok(())
     }
 
-    /// Stop-all cannot describe Workflow runs while their inventory is
-    /// failed.
     pub(super) fn workflow_incomplete(&self) -> bool {
         matches!(
             self.workflow.inventory(self.workflow_supported()),
@@ -581,7 +533,6 @@ mod tests {
         )
     }
 
-    /// One status reply of `run_id` in `state`.
     fn status(run_id: &str, state: &str, event_sequence: u64) -> serde_json::Value {
         json!({
             "run": {
@@ -618,12 +569,10 @@ mod tests {
         })
     }
 
-    /// One run as the recent-runs form returns it: a summary without a page.
     fn run_summary(run_id: &str, state: &str, event_sequence: u64) -> serde_json::Value {
         status(run_id, state, event_sequence)["run"].clone()
     }
 
-    /// Answers the outstanding status read with `result`.
     async fn reply(worker: &mut Worker, result: Result<serde_json::Value, client::RpcError>) {
         let id = worker
             .workflow
@@ -646,11 +595,6 @@ mod tests {
         worker
     }
 
-    /// A failed status read stops automatic reads: it keeps no wake for the
-    /// Session loop, a run fact that arrives while they are stopped does not
-    /// schedule one, and reopening the panel reads again. An RPC failure and
-    /// a run record that does not decode end the same way; a successful reply
-    /// schedules the next read.
     #[tokio::test]
     async fn a_failed_workflow_read_keeps_no_wake_for_the_next_read() {
         let mut worker = worker_with_status().await;
@@ -730,7 +674,10 @@ mod tests {
             worker.workflow.error.is_some() && !worker.workflow.observed,
             "a retry refreshes the row but does not observe the inventory"
         );
-        assert!(worker.workflow.error_shown, "the failure was shown");
+        assert!(
+            worker.workflow.error.as_ref().is_some_and(|e| e.shown),
+            "the failure was shown"
+        );
 
         worker.discover_workflows();
         assert!(
@@ -763,9 +710,6 @@ mod tests {
         );
     }
 
-    /// A replayed run fact asks for a status read even when the connection
-    /// does not advertise `workflow.status`; no read follows, so the poll
-    /// drops the deadline instead of leaving the Session loop an expired one.
     #[tokio::test]
     async fn a_replayed_run_fact_without_the_workflow_method_keeps_no_wake() {
         let (mut worker, _receiver, _sent) =
@@ -793,9 +737,6 @@ mod tests {
         );
     }
 
-    /// A live notice at or below the sequence its status read carried is
-    /// already shown; a newer one moves the row, and a notice that names a run
-    /// no fact did associates it with this Session and asks for a read.
     #[tokio::test]
     async fn a_notice_moves_rows_only_past_the_snapshot_sequence() {
         let mut worker = worker_with_status().await;
@@ -852,9 +793,6 @@ mod tests {
         );
     }
 
-    /// A live notice advances a run past the last status read; a recent-runs
-    /// reply sent before that notice must not move the row or the applied
-    /// sequence back to what it knew.
     #[tokio::test]
     async fn a_stale_recent_reply_does_not_rewind_a_row_a_notice_advanced() {
         let mut worker = worker_with_status().await;
@@ -909,8 +847,6 @@ mod tests {
         );
     }
 
-    /// A control request is refused for a state the run is not in, and its
-    /// reply adopts the stored run over a read sent before it.
     #[tokio::test]
     async fn a_control_reply_settles_the_row_and_the_older_read_is_dropped() {
         let mut worker = worker_with_status().await;

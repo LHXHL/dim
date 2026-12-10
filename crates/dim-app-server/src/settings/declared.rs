@@ -1,37 +1,19 @@
-//! Declared sources (settings-service §3–§4): JSON documents checked against
-//! the owner's JSON Schema, the `settings` service owners register and use,
-//! and the client's `settings.*` management methods.
 use super::*;
-use rutis_bridge::session::{Error, HostDispatch, Reply, Value as RpcValue, host_key};
+use dim_agent_runtime::{CancelledFn, call_until_cancelled, read_until_cancelled};
 use serde_json::{Value, json};
 
-/// A JSON Schema source an owner registers (§3.1).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SourceDeclaration {
     pub source: String,
     pub user_file: String,
-    /// Present when the source also has project scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_file: Option<String>,
-    /// JSON Schema (draft 2020-12) whose root is `type: object`.
     pub schema: Value,
-    /// JSON Pointers to members reachable through `properties`.
     #[serde(default)]
     pub user_only: Vec<String>,
 }
 
-/// The two write paths: an owner write may not change a user-only field.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Writer {
-    Owner,
-    Client,
-}
-
-/// An owner rule JSON Schema cannot express (settings-service §3.2), as a
-/// check of the document after its defaults are filled and the schema
-/// passes. The document is the owner's own data, so the reason is static
-/// text the client may read.
 pub type DocumentCheck = fn(&Value) -> std::result::Result<(), &'static str>;
 
 pub(super) struct Declared {
@@ -40,10 +22,6 @@ pub(super) struct Declared {
     check: Option<DocumentCheck>,
 }
 impl Declared {
-    /// Checks a declaration once, where it enters the host. `check` is the
-    /// owner's rule beyond the schema; in-process Rust owners register one
-    /// when their document has a typed reader, so an accepted write is
-    /// always one the reader decodes (#2235 PR 1b).
     pub(super) fn compile(
         declaration: SourceDeclaration,
         check: Option<DocumentCheck>,
@@ -85,7 +63,6 @@ impl Declared {
             self.declaration.project_file.clone(),
         )
     }
-    /// Defaults, then the schema, then the owner's own rule (§3.2).
     fn prepare(&self, mut document: Value) -> std::result::Result<Value, String> {
         if !document.is_object() {
             return Err("document must be an object".into());
@@ -99,7 +76,6 @@ impl Declared {
         }
         Ok(document)
     }
-    /// An owner write fails at the first user-only member it changes.
     fn user_only(&self, current: &Value, next: &Value) -> Result<()> {
         match self
             .declaration
@@ -128,10 +104,8 @@ impl Format for Declared {
         })
     }
 }
-/// The document an agent may read (§1.2): every member reachable through
-/// `properties` whose schema has `writeOnly: true` is removed, and the JSON
-/// Pointers of those that held a value are returned in schema order.
-pub fn without_write_only(schema: &Value, mut document: Value) -> (Value, Vec<String>) {
+
+fn without_write_only(schema: &Value, mut document: Value) -> (Value, Vec<String>) {
     fn hide(schema: &Value, value: &mut Value, at: &str, set: &mut Vec<String>) {
         let (Some(properties), Value::Object(members)) =
             (schema.get("properties").and_then(Value::as_object), value)
@@ -154,9 +128,7 @@ pub fn without_write_only(schema: &Value, mut document: Value) -> (Value, Vec<St
     (document, set)
 }
 
-/// Whether `schema`, or a member reachable from it through `properties`, has
-/// `writeOnly: true`: an agent may not write a value there (§1.2).
-pub fn holds_write_only(schema: &Value) -> bool {
+fn holds_write_only(schema: &Value) -> bool {
     schema.get("writeOnly") == Some(&Value::Bool(true))
         || schema
             .get("properties")
@@ -164,7 +136,6 @@ pub fn holds_write_only(schema: &Value) -> bool {
             .is_some_and(|properties| properties.values().any(holds_write_only))
 }
 
-/// Fills missing members that have a `default`, through `properties` only.
 fn fill(schema: &Value, value: &mut Value) {
     let (Some(properties), Value::Object(members)) =
         (schema.get("properties").and_then(Value::as_object), value)
@@ -182,23 +153,355 @@ fn fill(schema: &Value, value: &mut Value) {
         }
     }
 }
-/// Whether an RFC 6901 pointer names an object member through `properties`.
+fn schema_at<'a>(schema: &'a Value, pointer: &str) -> Option<&'a Value> {
+    let tokens = pointer.strip_prefix('/')?;
+    tokens.split('/').try_fold(schema, |schema, token| {
+        schema
+            .get("properties")?
+            .get(token.replace("~1", "/").replace("~0", "~"))
+    })
+}
 fn reachable(schema: &Value, pointer: &str) -> bool {
+    schema_at(schema, pointer).is_some()
+}
+fn set_pointer(root: &mut Value, pointer: &str, value: Value) -> bool {
     let Some(tokens) = pointer.strip_prefix('/') else {
         return false;
     };
-    tokens
+    let mut parts = tokens
         .split('/')
-        .try_fold(schema, |schema, token| {
-            schema
-                .get("properties")?
-                .get(token.replace("~1", "/").replace("~0", "~"))
-        })
-        .is_some()
+        .map(|token| token.replace("~1", "/").replace("~0", "~"));
+    let Some(last) = parts.next_back() else {
+        return false;
+    };
+    let mut current = root;
+    for part in parts {
+        let Some(object) = current.as_object_mut() else {
+            return false;
+        };
+        current = object.entry(part).or_insert_with(|| json!({}));
+    }
+    let Some(object) = current.as_object_mut() else {
+        return false;
+    };
+    object.insert(last, value);
+    true
 }
 
-impl SettingsService {
-    fn declared(&self, source: &str, scope: SettingsScope) -> Result<(Arc<Declared>, String)> {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceId {
+    pub instance: String,
+    pub source: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadSettings {
+    pub source: SourceId,
+    pub scope: SettingsScope,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Change {
+    pub source: SourceId,
+    pub scope: SettingsScope,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadUser {
+    pub source: String,
+    pub scope: SettingsScope,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReplaceUser {
+    pub source: String,
+    pub scope: SettingsScope,
+    pub expected_revision: String,
+    pub document: Value,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentSet {
+    pub source: String,
+    pub scope: SettingsScope,
+    pub pointer: String,
+    pub value: Value,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredSources {
+    #[serde(default)]
+    pub instance: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorizeProject {
+    pub cwd: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentDocument {
+    pub document: Value,
+    pub write_only: Vec<String>,
+}
+impl AgentDocument {
+    fn redact(declaration: &SourceDeclaration, document: Value) -> Self {
+        let (document, write_only) = without_write_only(&declaration.schema, document);
+        Self {
+            document,
+            write_only,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeclaredSource {
+    pub id: SourceId,
+    pub schema: Value,
+    pub project: bool,
+    pub user_only: Vec<String>,
+    pub write_only_hint: bool,
+}
+
+#[derive(Debug, Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SettingsFaceError {
+    #[error("invalid settings source id")]
+    Invalid,
+    #[error("unknown settings source")]
+    UnknownSource,
+    #[error("invalid settings scope: {message}")]
+    InvalidScope { message: String },
+    #[error("invalid settings document: {message}")]
+    InvalidDocument { message: String },
+    #[error("settings field {pointer} is changed only by the user")]
+    UserOnly { pointer: String },
+    #[error("settings changed; read the document before changing it again")]
+    Conflict,
+    #[error("settings change was refused ({reason}): {message}")]
+    Rejected { reason: String, message: String },
+    #[error("settings write is not synced: {message}")]
+    Unsynced { message: String },
+    #[error("settings storage failed: {message}")]
+    Storage { message: String },
+    #[error("settings is closed")]
+    Closed,
+    #[error("settings operation was cancelled")]
+    Cancelled,
+}
+impl From<SettingsError> for SettingsFaceError {
+    fn from(error: SettingsError) -> Self {
+        let message = error.to_string();
+        match error {
+            SettingsError::UnknownSource => Self::UnknownSource,
+            SettingsError::InvalidSource => Self::Invalid,
+            SettingsError::InvalidScope(_) => Self::InvalidScope { message },
+            SettingsError::Document(_)
+            | SettingsError::DocumentShape { .. }
+            | SettingsError::Invalid(_)
+            | SettingsError::Registration { .. } => Self::InvalidDocument { message },
+            SettingsError::UserOnlyField(pointer) => Self::UserOnly { pointer },
+            SettingsError::Conflict => Self::Conflict,
+            SettingsError::Storage(FileError::Unsynced { .. }) => Self::Unsynced { message },
+            SettingsError::Closed => Self::Closed,
+            SettingsError::Cancelled => Self::Cancelled,
+            SettingsError::Storage(_) | SettingsError::Persistence | SettingsError::Worker(_) => {
+                Self::Storage { message }
+            }
+        }
+    }
+}
+
+impl From<rutis::host::CallError> for SettingsFaceError {
+    fn from(error: rutis::host::CallError) -> Self {
+        let reason = error
+            .raw()
+            .and_then(|raw| raw.downcast_ref::<rutis_bridge::session::Error>())
+            .and_then(|thrown| thrown.code())
+            .unwrap_or("Error")
+            .to_owned();
+        Self::Rejected {
+            reason,
+            message: error.message().to_owned(),
+        }
+    }
+}
+
+pub struct Settings(pub(super) Arc<SettingsEngine>);
+
+#[rutis::service(name = "settings")]
+impl Settings {
+    pub fn register(
+        &self,
+        caller: &Ctx,
+        declaration: SourceDeclaration,
+    ) -> std::result::Result<SourceId, SettingsFaceError> {
+        Ok(self
+            .0
+            .register_declared_checked(caller, declaration, None)?)
+    }
+
+    pub async fn read(
+        &self,
+        request: ReadSettings,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<Value, SettingsFaceError> {
+        read_until_cancelled(
+            cancelled,
+            || SettingsFaceError::Cancelled,
+            |cancel| async move {
+                self.0.check_open(&cancel)?;
+                let (declared, path) = self.0.declared_of(&request.source, request.scope)?;
+                let snapshot = self
+                    .0
+                    .read_source(declared, path, request.scope, &cancel)
+                    .await?;
+                Ok(snapshot.document)
+            },
+        )
+        .await
+    }
+
+    pub async fn change<F>(
+        &self,
+        request: Change,
+        change: F,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<Value, SettingsFaceError>
+    where
+        F: Fn(Value) -> BoxFuture<'static, std::result::Result<Value, SettingsFaceError>>
+            + Send
+            + Sync,
+    {
+        let cancel = CancellationToken::new();
+        call_until_cancelled(cancelled, cancel.clone(), async {
+            self.0.check_open(&cancel)?;
+            let (declared, path) = self.0.declared_of(&request.source, request.scope)?;
+            let snapshot = self
+                .0
+                .change_declared_at(declared, path, request.scope, &change, &cancel)
+                .await?;
+            Ok(snapshot.document)
+        })
+        .await
+    }
+
+    pub async fn read_user(
+        &self,
+        request: ReadUser,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<SettingsSnapshot<Value>, SettingsFaceError> {
+        read_until_cancelled(
+            cancelled,
+            || SettingsFaceError::Cancelled,
+            |cancel| async move {
+                Ok(self
+                    .0
+                    .read_user(&request.source, request.scope, &cancel)
+                    .await?)
+            },
+        )
+        .await
+    }
+
+    pub async fn replace_user(
+        &self,
+        request: ReplaceUser,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<SettingsSnapshot<Value>, SettingsFaceError> {
+        let cancel = CancellationToken::new();
+        call_until_cancelled(cancelled, cancel.clone(), async {
+            Ok(self
+                .0
+                .replace_user(
+                    &request.source,
+                    request.scope,
+                    &request.expected_revision,
+                    request.document,
+                    &cancel,
+                )
+                .await?)
+        })
+        .await
+    }
+
+    pub async fn agent_read(
+        &self,
+        request: ReadUser,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<AgentDocument, SettingsFaceError> {
+        read_until_cancelled(
+            cancelled,
+            || SettingsFaceError::Cancelled,
+            |cancel| async move {
+                Ok(self
+                    .0
+                    .agent_read(&request.source, request.scope, &cancel)
+                    .await?)
+            },
+        )
+        .await
+    }
+
+    pub async fn agent_set(
+        &self,
+        request: AgentSet,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<AgentDocument, SettingsFaceError> {
+        let cancel = CancellationToken::new();
+        call_until_cancelled(cancelled, cancel.clone(), async {
+            self.0
+                .agent_set(
+                    &request.source,
+                    request.scope,
+                    request.pointer,
+                    request.value,
+                    &cancel,
+                )
+                .await
+        })
+        .await
+    }
+
+    pub fn declared_sources(&self, request: DeclaredSources) -> Vec<DeclaredSource> {
+        self.0.declared_sources(request.instance.as_deref())
+    }
+
+    pub async fn authorize_project(
+        &self,
+        request: AuthorizeProject,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<usize, SettingsFaceError> {
+        let cancel = CancellationToken::new();
+        call_until_cancelled(cancelled, cancel.clone(), async {
+            Ok(self.0.authorize_project(request.cwd, &cancel).await?)
+        })
+        .await
+    }
+
+    pub fn authorized_projects(&self) -> Vec<ProjectAuthorized> {
+        self.0
+            .project_sources()
+            .into_iter()
+            .map(|(root, cwd)| ProjectAuthorized {
+                name: project_authorizations(),
+                root,
+                cwd,
+            })
+            .collect()
+    }
+}
+
+impl SettingsEngine {
+    pub(super) fn declared(
+        &self,
+        source: &str,
+        scope: SettingsScope,
+    ) -> Result<(Arc<Declared>, String)> {
         let declared = self
             .sources
             .get(source)
@@ -222,8 +525,21 @@ impl SettingsService {
         )?;
         Ok((declared, path))
     }
-    /// Reads a declared source; a missing file is the default document.
-    pub async fn read_declared(
+    pub(super) fn declared_of(
+        &self,
+        id: &SourceId,
+        scope: SettingsScope,
+    ) -> Result<(Arc<Declared>, String)> {
+        let registered = self
+            .sources
+            .get(&id.source)
+            .ok_or(SettingsError::UnknownSource)?;
+        if registered.value.owner != id.instance {
+            return Err(SettingsError::InvalidSource);
+        }
+        self.declared(&id.source, scope)
+    }
+    pub(super) async fn read_user(
         &self,
         source: &str,
         scope: SettingsScope,
@@ -233,15 +549,12 @@ impl SettingsService {
         let (declared, path) = self.declared(source, scope)?;
         self.read_source(declared, path, scope, cancel).await
     }
-    /// Replaces a declared source if `expected` is its current revision, and
-    /// returns the stored document (with defaults).
-    pub async fn update_declared(
+    pub(super) async fn replace_user(
         self: &Arc<Self>,
         source: &str,
         scope: SettingsScope,
         expected: &str,
         document: Value,
-        writer: Writer,
         cancel: &CancellationToken,
     ) -> Result<SettingsSnapshot<Value>> {
         self.check_open(cancel)?;
@@ -249,228 +562,139 @@ impl SettingsService {
         let document = declared
             .prepare(document)
             .map_err(SettingsError::Document)?;
-        let rules = declared.clone();
         self.replace(
             declared,
             path,
             scope,
             expected,
             document,
-            move |current, next| match writer {
-                Writer::Client => Ok(()),
-                Writer::Owner => rules.user_only(current, next),
-            },
+            |_, _| Ok(()),
             cancel,
         )
         .await
     }
-}
-
-/// `read` requests of both paths.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Read {
-    pub(crate) source: String,
-    pub(crate) scope: SettingsScope,
-}
-/// `update` requests of both paths.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Update {
-    pub(crate) source: String,
-    pub(crate) scope: SettingsScope,
-    pub(crate) expected_revision: String,
-    pub(crate) document: Value,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Projects {}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DeclaredBy {
-    instance_id: String,
-}
-
-/// The service error codes (§6).
-impl SettingsError {
-    pub(crate) fn code(&self) -> &'static str {
-        match self {
-            SettingsError::UnknownSource => "unknown_source",
-            SettingsError::InvalidScope(_) => "invalid_scope",
-            SettingsError::Document(_)
-            | SettingsError::DocumentShape { .. }
-            | SettingsError::Invalid(_) => "invalid_document",
-            SettingsError::UserOnlyField(_) => "user_only_field",
-            SettingsError::Conflict => "conflict",
-            SettingsError::Storage(FileError::Unsynced { .. }) => "unsynced",
-            SettingsError::Closed => "closed",
-            SettingsError::Cancelled => "cancelled",
-            SettingsError::Storage(_) | SettingsError::Persistence | SettingsError::Worker(_) => {
-                "failed"
+    pub(super) async fn change_declared_at<F>(
+        self: &Arc<Self>,
+        declared: Arc<Declared>,
+        path: String,
+        scope: SettingsScope,
+        change: &F,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<SettingsSnapshot<Value>, SettingsFaceError>
+    where
+        F: Fn(Value) -> BoxFuture<'static, std::result::Result<Value, SettingsFaceError>>
+            + Send
+            + Sync,
+    {
+        loop {
+            self.check_open(cancel)?;
+            let current = self
+                .read_source(declared.clone(), path.clone(), scope, cancel)
+                .await?;
+            let next = tokio::select! {
+                biased;
+                _ = self.stopping.cancelled() => return Err(SettingsError::Closed.into()),
+                _ = cancel.cancelled() => return Err(SettingsError::Cancelled.into()),
+                next = change(current.document) => next?,
+            };
+            let next = declared.prepare(next).map_err(SettingsError::Document)?;
+            let rules = declared.clone();
+            let written = self
+                .replace(
+                    declared.clone(),
+                    path.clone(),
+                    scope,
+                    &current.revision,
+                    next,
+                    move |current, next| rules.user_only(current, next),
+                    cancel,
+                )
+                .await;
+            match written {
+                Err(SettingsError::Conflict) => continue,
+                written => return Ok(written?),
             }
         }
     }
-}
-/// `{ok: true, value}` or `{ok: false, error: {code, message}}`, as `sessions`.
-fn envelope(result: Result<impl Serialize>) -> RpcValue {
-    match result {
-        Ok(value) => json!({"ok": true, "value": value}),
-        Err(error) => {
-            json!({"ok": false, "error": {"code": error.code(), "message": error.to_string()}})
-        }
+    pub(super) async fn agent_read(
+        &self,
+        source: &str,
+        scope: SettingsScope,
+        cancel: &CancellationToken,
+    ) -> Result<AgentDocument> {
+        self.check_open(cancel)?;
+        let (declared, path) = self.declared(source, scope)?;
+        let snapshot = self
+            .read_source(declared.clone(), path, scope, cancel)
+            .await?;
+        Ok(AgentDocument::redact(
+            declared.declaration(),
+            snapshot.document,
+        ))
     }
-    .into()
-}
-fn request<T: DeserializeOwned>(args: RpcValue) -> std::result::Result<T, Error> {
-    let invalid = || Error::value("expected one settings request object");
-    let Value::Array(args) = args.json()? else {
-        return Err(invalid());
-    };
-    let [request] = <[Value; 1]>::try_from(args).map_err(|_| invalid())?;
-    serde_json::from_value(request).map_err(|_| invalid())
-}
-
-/// The owner path: `settings` by name for every language (§4.2). Only
-/// `register` uses the caller's identity, to withdraw its sources when the
-/// calling row unloads; each source has one owner (AGENTS.md rule 11).
-pub struct Settings(Arc<SettingsService>);
-impl Settings {
-    /// The declarations of the JSON Schema sources the row `instance_id`
-    /// registered and still holds, by source name.
-    pub fn declared_by(&self, instance_id: &str) -> Vec<SourceDeclaration> {
-        self.0
-            .sources
+    pub(super) async fn agent_set(
+        self: &Arc<Self>,
+        source: &str,
+        scope: SettingsScope,
+        pointer: String,
+        value: Value,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<AgentDocument, SettingsFaceError> {
+        self.check_open(cancel)?;
+        let (declared, path) = self.declared(source, scope)?;
+        let declaration = declared.declaration().clone();
+        let member = schema_at(&declaration.schema, &pointer)
+            .ok_or_else(|| SettingsError::Document(format!("no declared member at {pointer}")))?;
+        if holds_write_only(member) {
+            return Err(SettingsFaceError::Rejected {
+                reason: "write_only".into(),
+                message: format!(
+                    "settings member {pointer} holds a write-only value; only the user sets it"
+                ),
+            });
+        }
+        if declaration.user_only.iter().any(|name| name == &pointer) {
+            return Err(SettingsError::UserOnlyField(pointer).into());
+        }
+        let change = move |mut next: Value| {
+            let pointer = pointer.clone();
+            let value = value.clone();
+            Box::pin(async move {
+                if !set_pointer(&mut next, &pointer, value) {
+                    return Err(SettingsFaceError::Rejected {
+                        reason: "unknown_member".into(),
+                        message: format!("no member at {pointer}"),
+                    });
+                }
+                Ok(next)
+            }) as BoxFuture<'static, std::result::Result<Value, SettingsFaceError>>
+        };
+        let snapshot = self
+            .change_declared_at(declared, path, scope, &change, cancel)
+            .await?;
+        Ok(AgentDocument::redact(&declaration, snapshot.document))
+    }
+    pub(super) fn declared_sources(&self, instance: Option<&str>) -> Vec<DeclaredSource> {
+        self.sources
             .all()
             .iter()
-            .filter(|registered| registered.value.owner == instance_id)
+            .filter(|registered| instance.is_none_or(|instance| registered.value.owner == instance))
             .filter_map(|registered| match &registered.value.kind {
-                Kind::Declared(declared) => Some(declared.declaration().clone()),
+                Kind::Declared(declared) => {
+                    let declaration = declared.declaration();
+                    Some(DeclaredSource {
+                        id: SourceId {
+                            instance: registered.value.owner.clone(),
+                            source: declaration.source.clone(),
+                        },
+                        schema: declaration.schema.clone(),
+                        project: declaration.project_file.is_some(),
+                        user_only: declaration.user_only.clone(),
+                        write_only_hint: holds_write_only(&declaration.schema),
+                    })
+                }
                 Kind::Rust(_) => None,
             })
             .collect()
     }
-    /// Registers a declared source until the calling owner unloads.
-    pub fn register(&self, owner: &Ctx, declaration: SourceDeclaration) -> rutis::Result<()> {
-        self.0.register_declared(owner, declaration)
-    }
-
-    /// Registers a declared source with its typed reader's admission check.
-    pub fn register_checked(
-        &self,
-        owner: &Ctx,
-        declaration: SourceDeclaration,
-        check: DocumentCheck,
-    ) -> rutis::Result<()> {
-        self.0
-            .register_declared_checked(owner, declaration, Some(check))
-    }
-
-    /// Reads a declared source, using its defaults when no document exists.
-    pub async fn read(
-        &self,
-        source: &str,
-        scope: SettingsScope,
-        cancel: &CancellationToken,
-    ) -> Result<SettingsSnapshot<Value>> {
-        self.0.read_declared(source, scope, cancel).await
-    }
-
-    /// Replaces a declared source at its expected revision without changing user-only fields.
-    pub async fn update(
-        &self,
-        source: &str,
-        scope: SettingsScope,
-        expected: &str,
-        document: Value,
-        cancel: &CancellationToken,
-    ) -> Result<SettingsSnapshot<Value>> {
-        self.0
-            .update_declared(source, scope, expected, document, Writer::Owner, cancel)
-            .await
-    }
-
-    /// Lists authorized project scopes.
-    pub fn projects(&self) -> Vec<ProjectAuthorized> {
-        self.0
-            .project_sources()
-            .into_iter()
-            .map(|(root, cwd)| ProjectAuthorized {
-                name: project_authorizations(),
-                root,
-                cwd,
-            })
-            .collect()
-    }
-}
-impl HostDispatch for Settings {
-    fn methods(&self) -> Option<Value> {
-        Some(
-            json!({"register": "async", "read": "async", "update": "async", "projects": "sync", "declaredBy": "sync"}),
-        )
-    }
-    fn invoke(&self, method: &str, args: RpcValue) -> Reply {
-        let service = Self(self.0.clone());
-        let cancel = CancellationToken::new();
-        match method {
-            "register" => {
-                let caller = rutis_bridge::session::caller_row()
-                    .map(|row| row.ctx().clone())
-                    .ok_or_else(|| {
-                        Error::value(
-                            "register needs the calling row's context: only a row of a language runtime can call it",
-                        )
-                    })?;
-                let registered = request(args).and_then(|declaration| {
-                    service
-                        .register(&caller, declaration)
-                        .map(|()| RpcValue::Undefined)
-                        .map_err(|error| Error::value(error.to_string()))
-                });
-                Ok(RpcValue::future(async move { registered }))
-            }
-            "declaredBy" => {
-                let DeclaredBy { instance_id } = request(args)?;
-                Ok(json!(service.declared_by(&instance_id)).into())
-            }
-            "projects" => {
-                let Projects {} = request(args)?;
-                let projects = service.projects();
-                Ok(envelope(Ok(json!({ "projects": projects }))))
-            }
-            "read" => {
-                let Read { source, scope } = request(args)?;
-                Ok(RpcValue::future(async move {
-                    let _cancel = cancel.clone().drop_guard();
-                    Ok(envelope(service.read(&source, scope, &cancel).await))
-                }))
-            }
-            "update" => {
-                let update: Update = request(args)?;
-                Ok(RpcValue::future(async move {
-                    let _cancel = cancel.clone().drop_guard();
-                    Ok(envelope(
-                        service
-                            .update(
-                                &update.source,
-                                update.scope,
-                                &update.expected_revision,
-                                update.document,
-                                &cancel,
-                            )
-                            .await,
-                    ))
-                }))
-            }
-            _ => Err(Error::value(format!("unknown settings method {method}"))),
-        }
-    }
-}
-
-/// Provides the owner service `settings`.
-pub(super) fn provide(ctx: &Ctx, service: &Arc<SettingsService>) -> rutis::Result<()> {
-    let binding = Arc::new(Settings(service.clone()));
-    ctx.provide_as::<Settings>(binding.clone())?;
-    ctx.provide_at(host_key("settings"), binding as Arc<dyn HostDispatch>)?;
-    Ok(())
 }

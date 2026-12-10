@@ -197,8 +197,6 @@ fn provider_presentation_roundtrips_and_rejects_invalid_contracts() {
 #[test]
 fn model_failure_roundtrips_and_rejects_invalid_contracts() {
     let old = fixture("step/model-output-end", Some("failed"));
-    // An event written before the failure fact still decodes and re-encodes
-    // without one.
     let old_event: AgentEvent = serde_json::from_value(old.clone()).unwrap();
     equal_json(&serde_json::to_value(old_event).unwrap(), &old);
 
@@ -238,9 +236,6 @@ fn model_failure_roundtrips_and_rejects_invalid_contracts() {
 #[test]
 fn failure_chain_roundtrips_and_rejects_invalid_contracts() {
     use std::sync::Arc;
-    // A binary without `failure_chain` cannot decode a record that carries
-    // it: `ContextPrepareData` and `ModelCallData` deny unknown fields. The
-    // frozen fixtures stay unchanged.
     for kind in ["context/prepare", "model/call"] {
         let old = fixture(kind, None);
         let old_event: AgentEvent = serde_json::from_value(old.clone()).unwrap();
@@ -280,8 +275,6 @@ fn failure_chain_roundtrips_and_rejects_invalid_contracts() {
 
 #[test]
 fn reasoning_tokens_are_optional_and_absent_when_unreported() {
-    // A `model/usage` record written before the field still decodes and
-    // re-encodes without it; the frozen fixtures stay unchanged.
     let old = fixture("model/usage", None);
     let old_event: AgentEvent = serde_json::from_value(old.clone()).unwrap();
     equal_json(&serde_json::to_value(old_event).unwrap(), &old);
@@ -290,8 +283,6 @@ fn reasoning_tokens_are_optional_and_absent_when_unreported() {
     event["data"]["usage"]["reasoningTokens"] = json!(2.0);
     let decoded: AgentEvent = serde_json::from_value(event.clone()).unwrap();
     equal_json(&serde_json::to_value(&decoded).unwrap(), &event);
-    // v1 still decodes that record; the projection drops the field, which
-    // `a_v1_connection_receives_usage_without_its_reasoning_count` covers.
     let decoded_v1: v1::AgentEvent = serde_json::from_value(event).unwrap();
     assert!(
         matches!(
@@ -302,8 +293,6 @@ fn reasoning_tokens_are_optional_and_absent_when_unreported() {
         "{decoded_v1:?}"
     );
 
-    // A reported zero is a count; an absent one is unreported, and explicit
-    // null is not a count.
     let mut zero = fixture("model/usage", None);
     zero["data"]["usage"]["reasoningTokens"] = json!(0.0);
     let decoded: AgentEvent = serde_json::from_value(zero.clone()).unwrap();
@@ -326,8 +315,6 @@ fn reasoning_tokens_are_optional_and_absent_when_unreported() {
 fn retry_forbidden_roundtrips_and_rejects_invalid_contracts() {
     use std::sync::Arc;
     let old = fixture("step/model-output-end", Some("failed"));
-    // An event written before the retry-policy fact still decodes and
-    // re-encodes without it.
     let old_event: AgentEvent = serde_json::from_value(old.clone()).unwrap();
     equal_json(&serde_json::to_value(old_event).unwrap(), &old);
 
@@ -386,8 +373,6 @@ fn retry_forbidden_roundtrips_and_rejects_invalid_contracts() {
 fn retry_boundary_roundtrips_and_rejects_invalid_contracts() {
     use std::sync::Arc;
     let old = fixture("step/model-output-end", Some("failed"));
-    // A failure written before the retry boundary existed still decodes and
-    // re-encodes without it.
     let old_event: AgentEvent = serde_json::from_value(old.clone()).unwrap();
     equal_json(&serde_json::to_value(old_event).unwrap(), &old);
 
@@ -420,8 +405,6 @@ fn retry_boundary_roundtrips_and_rejects_invalid_contracts() {
     .unwrap();
     equal_json(&outbound, &event);
 
-    // A failure that was not retried omits both fields; `retried: false` is
-    // accepted and re-encoded by its omission.
     let mut allowed = fixture("step/model-output-end", Some("failed"));
     allowed["data"]["failure"] = json!({
         "kind": "server_error",
@@ -473,10 +456,6 @@ fn retry_boundary_roundtrips_and_rejects_invalid_contracts() {
 #[test]
 fn handover_roundtrips_and_rejects_invalid_contracts() {
     use std::sync::Arc;
-    // The frozen fixtures hold `input/message` records only in the v1
-    // {text, mode} shape, so the old record below is written in the
-    // internal shape by hand. A binary without `handover` cannot decode a
-    // record that carries it: `InputMessageData` denies unknown fields.
     let old = json!({
         "id": "event-1",
         "sequence": 1,
@@ -498,8 +477,6 @@ fn handover_roundtrips_and_rejects_invalid_contracts() {
     let outbound = serde_json::to_value(v1::SharedEvent::new(Arc::new(decoded)).unwrap()).unwrap();
     assert!(outbound["data"].get("handover").is_none(), "{outbound}");
 
-    // The v1 inbound view knows only text and mode, so it refuses the
-    // field like every field it does not know.
     let mut v1_event = json!({
         "id": "event-1",
         "sequence": 1,
@@ -727,9 +704,6 @@ fn tool_effects_round_trip_and_refuse_an_unknown_kind() {
     );
 }
 
-/// The read pages and the compaction digest show an effect by the same rule:
-/// a command keeps its first 200 characters, a longer one is cut there and
-/// marked with `…`, and a path stays verbatim (#1033).
 #[test]
 fn a_shortened_effect_cuts_a_command_at_two_hundred_characters() {
     assert_eq!(
@@ -846,7 +820,6 @@ fn a_v1_connection_receives_usage_without_its_reasoning_count() {
         value["data"]["usage"].get("reasoningTokens").is_none(),
         "{value}"
     );
-    // Every other field keeps the v1 shape and value.
     equal_json(
         &value["data"],
         &json!({
@@ -930,8 +903,6 @@ fn a_system_source_round_trips_and_an_older_record_keeps_its_system() {
     assert_eq!(decoded.system, data.system);
 }
 
-/// #2235 PR 1b: token and percentage startup windows serialize exactly as
-/// before the explicit marker; only a bare explicit `auto` carries it.
 #[test]
 fn the_startup_window_serializes_unchanged_for_token_and_percentage_adoptions() {
     for window in [128_000, 40_000, 1_000_000, 2_000] {
@@ -949,7 +920,6 @@ fn the_startup_window_serializes_unchanged_for_token_and_percentage_adoptions() 
             serde_json::from_str(&serde_json::to_string(&startup).unwrap()).unwrap();
         assert_eq!(parsed, startup);
     }
-    // The explicit `auto` marker appears only for an explicit auto adoption.
     let explicit_auto = ModelStartup {
         connection: None,
         auto_compact_window: None,
@@ -959,7 +929,6 @@ fn the_startup_window_serializes_unchanged_for_token_and_percentage_adoptions() 
         serde_json::to_string(&explicit_auto).unwrap(),
         r#"{"autoCompactWindowExplicit":true}"#
     );
-    // An older record without the marker still parses, defaulting false.
     let legacy: ModelStartup = serde_json::from_str(r#"{"autoCompactWindow":128000}"#).unwrap();
     assert!(!legacy.auto_compact_window_explicit);
 }

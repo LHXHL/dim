@@ -1,5 +1,3 @@
-//! Session-scoped paths the user allowed for this Session, and the
-//! `session.grants.*` methods that manage them.
 use crate::storage::SessionStore;
 use dim_agent_capabilities::{
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
@@ -92,7 +90,8 @@ impl DynPlugin for SessionGrantsPlugin {
                 }))),
             )?;
             let owner = store.clone();
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 "session.grants",
                 ["session.grants.add", "session.grants.remove"]
@@ -142,8 +141,6 @@ fn failed(error: dim_agent_runtime::AgentError) -> RpcError {
     RpcError::app(-32000, "session_grants_failed", error.to_string())
 }
 
-/// Resolves a grant path against the Session workspace; an unresolvable path
-/// is an invalid parameter, not a stored grants row.
 async fn resolve(cwd: &std::path::Path, path: String) -> Result<PathBuf, RpcError> {
     let cwd = cwd.to_path_buf();
     tokio::task::spawn_blocking(move || resolve_grant_path(&cwd, &path))

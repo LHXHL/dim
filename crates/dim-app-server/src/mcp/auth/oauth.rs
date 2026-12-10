@@ -1,6 +1,3 @@
-//! OAuth protocol steps. rmcp's `auth` module runs discovery, dynamic
-//! registration and the authorization request (PKCE `S256`, `state`,
-//! `resource`); Mcp closes its gaps and sends every token request itself.
 use super::{
     McpAuthError,
     store::{AuthMethod, Binding, Client, Record, Registration, Tokens},
@@ -27,8 +24,6 @@ const CLIENT_NAME: &str = "Dim";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const REVOCATION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Every OAuth request: no redirects, no retries, the 30 s budget rmcp
-/// also uses.
 pub(super) fn http() -> Result<Http, McpAuthError> {
     Http::builder()
         .no_proxy()
@@ -82,12 +77,6 @@ pub(super) fn loopback(url: &Url) -> bool {
     url.host().is_some_and(|host| config::loopback(&host))
 }
 
-/// OAuth endpoints use HTTPS. A loopback, private, link-local or cloud
-/// metadata host is accepted only on loopback, and only for a loopback MCP
-/// server (local development), plain HTTP included; so a remote server's
-/// metadata cannot point Dim at a local or internal service. This is
-/// rmcp's policy for authorization server metadata URLs, applied to every
-/// OAuth URL.
 fn trusted(url: &Url, local: bool) -> bool {
     let development = local && loopback(url);
     url.username().is_empty()
@@ -193,9 +182,6 @@ fn oauth_dns_does_not_dial_internal_addresses_returned_for_public_hosts() {
     assert!(stored_endpoint("http://127.0.0.1:9000/token", "http://localhost:9001").is_some());
 }
 
-/// rmcp's HTTP port for one discovery, through Mcp's client and URL policy.
-/// Records whether a failure was transient (network, 5xx, 429, 408), which
-/// tells "retry" apart from "fix the server".
 struct Port {
     http: Http,
     local: bool,
@@ -268,7 +254,6 @@ async fn body(mut response: reqwest_mcp::Response) -> Result<Vec<u8>, McpAuthErr
     Ok(bytes)
 }
 
-/// Captures the PKCE verifier and `state` rmcp generates for one request.
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Option<StoredAuthorizationState>>>);
 #[async_trait::async_trait]
@@ -285,7 +270,6 @@ impl StateStore for Capture {
     }
 }
 
-/// A prepared authorization: everything `complete` needs, in memory only.
 pub(super) struct Authorization {
     pub url: String,
     pub state: String,
@@ -297,14 +281,11 @@ pub(super) struct Authorization {
 
 pub(super) struct Request<'a> {
     pub server: &'a Url,
-    /// The last `WWW-Authenticate` of a `401` from this server.
     pub challenge: Option<&'a str>,
     pub settings: Option<&'a McpOAuthSettings>,
     pub redirect_uri: &'a str,
     pub client_secret: Option<String>,
-    /// The key's record, for re-authorization and client reuse.
     pub previous: Option<&'a Record>,
-    /// Scopes `403 insufficient_scope` challenges asked for.
     pub missing_scopes: &'a [String],
 }
 
@@ -347,7 +328,6 @@ pub(super) async fn authorize(
         },
     };
     let checked = check(&metadata, local)?;
-    // Nothing recorded for another authorization server is used (§5.2).
     let previous = request
         .previous
         .filter(|previous| previous.issuer == checked.issuer);
@@ -480,8 +460,6 @@ struct Checked {
     post_only: bool,
 }
 
-/// The specification's MUSTs that rmcp leaves open: PKCE `S256` advertised,
-/// and HTTPS endpoints.
 fn check(metadata: &AuthorizationMetadata, local: bool) -> Result<Checked, McpAuthError> {
     let endpoint = |value: &str| {
         Url::parse(value)
@@ -525,9 +503,6 @@ fn check(metadata: &AuthorizationMetadata, local: bool) -> Result<Checked, McpAu
     })
 }
 
-/// `oauth.authServerMetadataUrl`, used only when the server publishes no
-/// PRM. A well-known URL must name the issuer it was built from; any other
-/// URL is the configured trust anchor and its `issuer` is recorded.
 async fn configured_metadata(
     http: &Http,
     url: &str,
@@ -564,8 +539,6 @@ async fn configured_metadata(
     Ok(metadata)
 }
 
-/// The issuer a well-known metadata URL was derived from (RFC 8414 §3.1,
-/// OpenID Connect Discovery §4).
 fn well_known_issuer(url: &Url) -> Option<String> {
     let path = url.path();
     let suffix = path
@@ -594,12 +567,9 @@ fn union(first: &[String], second: &[String]) -> Vec<String> {
 
 pub(super) enum Callback {
     Code(String),
-    /// The authorization server's RFC 6749 error code.
     Refused(&'static str),
 }
 
-/// The callback validation of design §5.4, in order. Any failure here is
-/// `CallbackInvalid` and leaves the attempt pending.
 pub(super) fn callback(
     callback: &str,
     redirect_uri: &str,
@@ -644,8 +614,6 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len() && left.iter().zip(right).fold(0, |acc, (l, r)| acc | (l ^ r)) == 0
 }
 
-/// Registered RFC 6749 and OpenID Connect codes are passed on; anything else
-/// is reported generically, so no server text reaches the client.
 fn error_code(code: &str) -> &'static str {
     [
         "access_denied",
@@ -675,19 +643,12 @@ pub(super) enum Grant<'a> {
 }
 
 pub(super) enum TokenError {
-    /// `invalid_grant`: the code or refresh token is no longer valid.
     Rejected,
-    /// `invalid_client`: the registration is gone.
     InvalidClient,
-    /// Another refusal, with its error code.
     Failed(&'static str),
-    /// Network failure, timeout, a redirect, 5xx, 429 or a response that is
-    /// not an OAuth error: nothing is known to have changed.
     Unavailable,
 }
 
-/// One token request (RFC 6749 §4.1.3, §6) with the record's `resource`
-/// (RFC 8707) and client authentication. Never logged.
 pub(super) async fn token(
     http: &Http,
     endpoint: &str,
@@ -727,8 +688,6 @@ pub(super) async fn token(
     }
     let bytes = body(response).await.map_err(|_| TokenError::Unavailable)?;
     if !status.is_success() {
-        // Only an OAuth error response (RFC 6749 §5.2) is a refusal; anything
-        // else says nothing about the grant.
         let error = serde_json::from_slice::<Value>(&bytes)
             .ok()
             .and_then(|value| value.get("error")?.as_str().map(str::to_owned));
@@ -768,13 +727,10 @@ pub(super) async fn token(
         access_token,
         refresh_token: string("refresh_token")?,
         expires_at,
-        // RFC 6749 §5.1: an omitted scope means the request was granted.
         scopes: string("scope")?.map_or_else(|| requested.to_vec(), |scope| split(&scope)),
     })
 }
 
-/// RFC 7009 revocation of one token, best effort. Returns whether the
-/// authorization server confirmed it.
 pub(super) async fn revoke(
     http: &Http,
     endpoint: &Url,
@@ -807,7 +763,6 @@ fn form_body(
         )
 }
 
-/// RFC 6749 §2.3.1: Basic credentials are form-encoded before Base64.
 fn authenticate<'a>(
     request: reqwest_mcp::RequestBuilder,
     form: &mut Vec<(&'a str, &'a str)>,

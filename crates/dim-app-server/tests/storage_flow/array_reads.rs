@@ -112,6 +112,7 @@ async fn v38_array_upgrade_is_atomic_reuses_versions_and_rejects_missing_locator
     let content = rows(&connection, "timeline_content");
     drop(connection);
     assert!(SqliteStorage::open(database.0.clone()).is_err());
+    assert!(dim_app_server::storage::migrate_store(database.0.clone()).is_err());
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(schema(&connection), schema_of(38));
     assert_eq!(marker(&connection), [38]);
@@ -119,8 +120,10 @@ async fn v38_array_upgrade_is_atomic_reuses_versions_and_rejects_missing_locator
     assert_eq!(rows(&connection, "timeline_content"), content);
     connection.execute("UPDATE timeline_events SET body=json_set(body,'$.encoding','event') WHERE session_id='rows' AND sequence=2",[]).unwrap();
     drop(connection);
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 38);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(38));
     let store = SqliteTimelineStore::new(db.clone());
     let events =
         dim_agent_runtime::testing::store_events(store.as_ref(), &key("rows", "main"), 1..=2)
@@ -171,7 +174,6 @@ async fn v38_array_upgrade_is_atomic_reuses_versions_and_rejects_missing_locator
     drop(store);
     drop(db);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), None);
     let store = SqliteTimelineStore::new(db.clone());
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(rows(&connection, "timeline_array_elements"), locators);
@@ -368,13 +370,23 @@ async fn large_prompt_arrays_seek_paired_elements_and_preserve_trace_search_and_
             else {
                 panic!("search identities")
             };
-            assert_eq!(rows.len(), 1);
-            assert_eq!(
-                rows[0].values[0],
-                QueryValue::Value {
-                    value: json!(first.event.id)
-                }
-            );
+            if session == "rows" {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0].values[0],
+                    QueryValue::Value {
+                        value: json!(first.event.id)
+                    }
+                );
+            } else {
+                assert!(
+                    rows.iter().any(|row| row.values[0]
+                        == QueryValue::Value {
+                            value: json!(first.event.id)
+                        }),
+                    "fork search must include the matching prompt/changed row: {rows:?}"
+                );
+            }
         }
         store.rollback_session("copy").await.unwrap();
         let connection = Connection::open(&database.0).unwrap();
@@ -388,7 +400,7 @@ async fn large_prompt_arrays_seek_paired_elements_and_preserve_trace_search_and_
                 .unwrap(),
             0
         );
-        connection.execute("UPDATE timeline_content SET body='{}' WHERE session_id='rows' AND kind='array-element' AND hash NOT IN (SELECT content_ref FROM timeline_array_elements WHERE session_id='rows' AND ((array_id=?1 AND element_index=2) OR (array_id=?2 AND element_index=7)))",params![arrays[0],arrays[1]]).unwrap();
+        connection.execute("UPDATE timeline_content SET body='{}' WHERE session_id='rows' AND kind='array-element' AND hash NOT IN (SELECT content_ref FROM timeline_array_elements WHERE session_id='rows' AND ((array_id=unhex(?1) AND element_index=2) OR (array_id=unhex(?2) AND element_index=7)))",params![arrays[0],arrays[1]]).unwrap();
         drop(connection);
         store.branches("rows").await.unwrap();
         store.take_node_loads();
@@ -437,7 +449,7 @@ async fn large_prompt_arrays_seek_paired_elements_and_preserve_trace_search_and_
             "complete export still reads the damaged unselected elements"
         );
         let connection = Connection::open(&database.0).unwrap();
-        connection.execute("UPDATE timeline_content SET body='[]' WHERE session_id='rows' AND hash=(SELECT content_ref FROM timeline_array_elements WHERE session_id='rows' AND array_id=?1 AND element_index=2)",[&arrays[0]]).unwrap();
+        connection.execute("UPDATE timeline_content SET body='[]' WHERE session_id='rows' AND hash=(SELECT content_ref FROM timeline_array_elements WHERE session_id='rows' AND array_id=unhex(?1) AND element_index=2)",[&arrays[0]]).unwrap();
         drop(connection);
         let mut q = query(&["data.changes[2]"]);
         q.filter = Some(eq("id", json!(first.event.id)));

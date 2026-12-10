@@ -1,7 +1,3 @@
-//! The UI registry (Tui design §3.6): interfaces register the connection
-//! they already have, any number per Session; a shutdown is a notification
-//! on that connection; registrations leave with their connection's
-//! attachment or the connection itself; the methods are local-only.
 use super::*;
 use rutis::host::CtxHost;
 
@@ -212,10 +208,6 @@ async fn a_registration_leaves_when_its_session_is_detached_or_closed() {
     .expect("the registration leaves with the closed Session");
 }
 
-/// A leaf as the interactive `dimcode` is one (Tui design §3.6): a rutis
-/// kernel on a private socket that greets with its id and offers no plugin
-/// catalog. Its `Tui` is a protocol v3 connection attaching with the token
-/// `ui.open` replied.
 struct FakeLeaf {
     peer: String,
     address: String,
@@ -231,7 +223,6 @@ impl FakeLeaf {
         Self::greeting_as(None).await
     }
 
-    /// A leaf whose handshake names `id` instead of its own id.
     async fn greeting_as(id: Option<&str>) -> Self {
         use rutis::host::FiberState;
         use rutis_bridge::{LocalId, PeerId, Session};
@@ -273,7 +264,6 @@ impl FakeLeaf {
         }
     }
 
-    /// Its `Tui` attaches as `ui.open` replied.
     async fn attach(&mut self, server: &RunningServer, session_id: &str, opened: &Value) {
         let mut tui = Client::new_version(server, false, 3).await;
         assert_ok(
@@ -296,7 +286,6 @@ impl FakeLeaf {
         *self.ended.borrow()
     }
 
-    /// Waits until its session ended: the daemon closed it.
     async fn closed(&mut self, within: Duration) {
         tokio::time::timeout(within, self.ended.wait_for(|ended| *ended))
             .await
@@ -304,7 +293,6 @@ impl FakeLeaf {
             .unwrap();
     }
 
-    /// The process ends: its session ends with it.
     async fn exit(self) {
         let _ = self.root.shutdown().await;
         let _ = std::fs::remove_dir_all(&self.directory);

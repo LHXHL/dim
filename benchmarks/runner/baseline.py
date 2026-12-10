@@ -783,7 +783,7 @@ def render(comparison: Comparison) -> str:
         # threshold here is awaiting re-calibration, so this run cannot be
         # failed on the numbers above no matter what they say.
         lines.append("\n  no criterion blocks: thresholds await re-calibration "
-                     "(trigger-policy.md, L2 门禁). A `warn` above is a reading, "
+                     "(docs/requirements/eval-and-privacy.md §3). A `warn` above is a reading, "
                      "not a verdict.")
     if comparison.end_reasons:
         changed = {r: d for r, d in comparison.end_reasons.items() if d}

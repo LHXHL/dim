@@ -1,11 +1,5 @@
-//! The legacy host ports whose content is data: the credential variable names,
-//! a Session's attached clients and the Session method reservation check. Each
-//! owner binds its read as the port's operation; these tests pin that the Rust
-//! binding and the face answer the same
-//! ([service faces §4.9](../../../docs/design/service-faces.md#49-旧主机端口credentialvariableshost-等六个)).
 use dim_agent_capabilities::environment_clients::{
-    ClientChannel, ClientPresence, SessionClientsHost, SessionPresenceRequest,
-    SessionPresencesReply,
+    ClientChannel, ClientPresence, Connection, SessionPresenceRequest, SessionPresencesReply,
 };
 use dim_agent_capabilities::host::{CredentialVariablesHost, CredentialVariablesReply};
 use dim_agent_capabilities::methods::{ReservedMethod, ReservedMethods, ReservedMethodsRequest};
@@ -62,14 +56,14 @@ async fn a_sessions_attached_clients_answer_the_same_through_the_binding_and_the
         },
     ];
     let owned = presences.clone();
-    root.provide(SessionClientsHost::new(Arc::new(move |_| owned.clone())))
+    root.provide(Connection::new(Arc::new(move |_| owned.clone())))
         .unwrap();
-    let binding = root.get::<SessionClientsHost>().unwrap();
+    let binding = root.get::<Connection>().unwrap();
     let request = SessionPresenceRequest {
         session_id: "session".into(),
     };
     let face: SessionPresencesReply =
-        wire(&root, "sessionClientsHost", "presences", (request.clone(),)).await;
+        wire(&root, "connection", "presences", (request.clone(),)).await;
     assert_eq!(binding.presences(request), face);
     assert_eq!(
         face,
@@ -78,7 +72,6 @@ async fn a_sessions_attached_clients_answer_the_same_through_the_binding_and_the
     );
 }
 
-/// A check that refuses the protocol's roots, as App Server's does.
 fn reserved() -> ReservedMethods {
     ReservedMethods::new(Arc::new(|namespace, declarations| {
         if namespace == "hello"
@@ -90,9 +83,11 @@ fn reserved() -> ReservedMethods {
                         .any(|name| name == "management.progress")
             })
         {
-            return Err(rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
-                format!("invalid Session namespace {namespace}").into(),
-            )));
+            return Err(
+                dim_agent_capabilities::methods::MethodRegistrationError::Reserved {
+                    message: format!("invalid Session namespace {namespace}"),
+                },
+            );
         }
         Ok(())
     }))

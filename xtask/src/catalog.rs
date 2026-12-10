@@ -1,13 +1,3 @@
-//! The service catalog table ([How Dim uses rutis](../../docs/design/rutis-usage.md)
-//! §3.4 and R4).
-//!
-//! `graph` serves the App Server product profile, sharing the names `serve`
-//! shares when it hosts foreign parts (`session_typescript::share_names`), opens
-//! one Session and writes `target/architecture/catalog.md` from that assembly: every
-//! catalog name one of its parts provides or injects, with its group, provider,
-//! its face and the methods its dispatcher serves, and the
-//! parts that are Capabilities because they inject `dispatcher` or `timeline`.
-//! `check` validates the faces in the same assembly.
 use crate::app_server;
 use dim_agent_runtime::{FACE_REASONS, Faces, Feature, SessionConfig, names::name_of_type};
 use rutis::host::diagnostics::RuntimeDiagnostics;
@@ -24,16 +14,10 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// The names whose injection makes a part a Capability (plugin contract §6).
 const CAPABILITY_NAMES: [&str; 2] = ["dispatcher", "timeline"];
-/// The plugins rutis serves an exported Rust service through: not Dim parts,
-/// and not its provider, which provides the Rust service they serve.
 const EXPORT_PREFIX: &str = "rutis-export:";
-/// Groups in the order the table lists them.
 const GROUPS: [&str; 3] = ["process", "session", "branch"];
 
-/// A branch part that keeps its context, to read the dispatchers the
-/// assembly serves names with. It names and provides nothing.
 #[derive(Clone, Default)]
 struct Probe(Arc<Mutex<Option<Ctx>>>);
 impl Plugin for Probe {
@@ -47,7 +31,6 @@ impl Plugin for Probe {
     }
 }
 
-/// The catalog table of the product profile with one Session.
 pub(super) async fn collect() -> Result<Table> {
     let dir = app_server::scratch("catalog")?;
     let probe = Probe::default();
@@ -99,20 +82,8 @@ pub(super) async fn collect() -> Result<Table> {
     table
 }
 
-/// Fails when a service name the access layer records as retired is registered
-/// again: the generated authoring types only cover names a route resolves, so a
-/// retired name coming back would otherwise go unnoticed
-/// (`xtask/access-layer.json`'s `removed` list).
 fn retired(root: &std::path::Path, catalog: &ServiceCatalog) -> Result<()> {
     let layer = xtask_check::access::load(root)?;
-    // A catalog name is known at the process, as a shared name, or inside an
-    // instance group: `key_in` answers `OutsideInstance` for the last.
-    // `key_in` answers `OutsideInstance` for a name registered inside an
-    // instance group and `Ok` for anything the process can resolve - including
-    // a name nobody registered, because the catalog synthesizes a bridge key
-    // for every name. So a retired instance name is refused, while a name that
-    // was never registered is accepted; a retired *global* name that came back
-    // still answers `Ok` and is not detected, which #2025 records.
     let build = rutis_loader::resolve::Build::default();
     let known = |name: &str| {
         matches!(
@@ -132,7 +103,6 @@ fn retired(root: &std::path::Path, catalog: &ServiceCatalog) -> Result<()> {
     Ok(())
 }
 
-/// The workspace root, from this crate's manifest directory.
 fn root_of() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -140,11 +110,6 @@ fn root_of() -> std::path::PathBuf {
         .to_path_buf()
 }
 
-/// Checks the generated authoring types against what the runtime resolves: every
-/// name `npm/branch-services.d.ts` offers for a scope is a data face the route
-/// accepts there. A name the route refuses, or a face of the other scope, must
-/// not be offered, so this compares the two lists with the runtime's own rule
-/// ([`dim_agent_runtime::route::resolves`]).
 fn reach(
     root: &std::path::Path,
     catalog: &ServiceCatalog,
@@ -199,8 +164,18 @@ fn reach(
         )
         .into());
     }
-    // The other direction: a data face the route resolves and the file declares
-    // an interface for must be offered, or an author cannot write the call.
+    let exported: std::collections::BTreeSet<&str> = text
+        .find("export interface Services {")
+        .map(|start| {
+            text[start..]
+                .lines()
+                .skip(1)
+                .take_while(|line| line.trim() != "}")
+                .filter_map(|line| line.split(':').next().map(str::trim))
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let mut missing = Vec::new();
     for (name, service) in &table.services {
         let group: &str = match service.group {
@@ -210,12 +185,13 @@ fn reach(
         if service.face != "data" || !dim_agent_runtime::resolves(catalog, faces, name, group) {
             continue;
         }
-        let declared = text.lines().any(|line| {
-            line.strip_prefix("export interface ")
-                .or_else(|| line.strip_prefix("export type "))
-                .and_then(|rest| rest.split([' ', '<', '{', '=']).next())
-                .is_some_and(|ty| dim_agent_runtime::names::name_of_type(ty) == *name)
-        });
+        let declared = exported.contains(name.as_str())
+            || text.lines().any(|line| {
+                line.strip_prefix("export interface ")
+                    .or_else(|| line.strip_prefix("export type "))
+                    .and_then(|rest| rest.split([' ', '<', '{', '=']).next())
+                    .is_some_and(|ty| dim_agent_runtime::names::name_of_type(ty) == *name)
+            });
         if declared && !offered.iter().any(|(offered, _)| *offered == name) {
             missing.push(format!("{name} ({group})"));
         }
@@ -230,7 +206,6 @@ fn reach(
     Ok(())
 }
 
-/// The face of one catalog name (#1289).
 fn face(name: &str, shared: bool, dispatcher: bool, reason: Option<&str>) -> Result<String> {
     match (shared, dispatcher, reason) {
         (true, true, None) => Ok("data".into()),
@@ -375,8 +350,7 @@ impl Table {
         let mut out = String::from(
             "# Service catalog\n\n<!-- Generated by `cargo run -p xtask -- graph`; do not edit. -->\n\n\
 Generated from the real assembly: the App Server product profile (`serve` with a product home, sharing the names it shares when it hosts foreign parts) with one Session and its `main` branch. \
-`cargo run -p xtask -- check` validates the assembled service faces. \
-The rules for names are in [How Dim uses rutis §3](../../docs/design/rutis-usage.md#3-services-by-name).\n\n\
+`cargo run -p xtask -- check` validates the assembled service faces.\n\n\
 ## Services\n\n\
 Each catalog name a part of the assembly provides or injects. `data` means shared with a dispatcher; `internal(reason)` means the face cannot cross. Methods are `sync` or `async` (TypeScript callers receive a direct value for `sync` and a Promise for `async`). \
 A non-data name is reached by Rust parts at its type's key.\n\n\
@@ -412,7 +386,7 @@ A non-data name is reached by Rust parts at its type's key.\n\n\
             );
         }
         out += "\n## Capabilities\n\n\
-The parts that inject `dispatcher` or `timeline` ([plugin contract §6](../../docs/design/plugin-contract.md#6-capability)). \
+The parts that inject `dispatcher` or `timeline`. \
 Every other part is not a Capability.\n\n\
 | Part | Group | Injects |\n| --- | --- | --- |\n";
         for capability in &self.capabilities {
@@ -438,11 +412,9 @@ fn order(group: &str) -> usize {
         .unwrap_or(GROUPS.len())
 }
 
-/// Which catalog name a key of the assembly is.
 struct Names<'a> {
     catalog: &'a ServiceCatalog,
     ctx: &'a Ctx,
-    /// The Session's and the branch's instance.
     instances: &'a BTreeMap<&'static str, InstanceId>,
 }
 struct Found {
@@ -450,9 +422,6 @@ struct Found {
     group: &'static str,
 }
 impl Names<'_> {
-    /// A dispatcher's key carries its name; a Rust key is named after its
-    /// type when the catalog maps that key or a matching dispatcher exists.
-    /// Shared fallback alone does not name an owner-private Rust key.
     fn of(&self, key: &TypeKey) -> Option<Found> {
         let dispatcher = key.type_id() == TypeId::of::<dyn HostDispatch>();
         let name = match key.name() {
@@ -650,7 +619,6 @@ mod retired_tests {
         let error = retired(&directory, &catalog).expect_err("an instance name is covered");
         assert!(error.to_string().contains("sessionScope"), "{error}");
 
-        // A name nobody registered is accepted.
         std::fs::write(
             directory.join("xtask/access-layer.json"),
             r#"{"allow": [], "removed": ["nobodyRegistersThis"]}"#,

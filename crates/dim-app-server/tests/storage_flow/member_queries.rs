@@ -421,10 +421,12 @@ async fn indexed_pending_sets_keep_old_pages_and_do_not_read_closed_or_other_gro
                         .unwrap();
                 }
             }
-            let db = SqliteStorage::open(database.0.clone()).unwrap();
             if size == 128 {
-                assert_eq!(db.upgraded_from(), Some(36));
+                let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+                assert_eq!(migrated.from, 36);
+                assert_eq!(migrated.to, STORE_FORMAT);
             }
+            let db = SqliteStorage::open(database.0.clone()).unwrap();
             let store = SqliteTimelineStore::new(db.clone());
             assert_eq!(
                 serde_json::to_value(store.query(&scope, &query, Some(&first)).await.unwrap())
@@ -845,6 +847,7 @@ async fn notifications_preserve_original_close_boundaries_tails_and_task_identit
         drop(connection);
         if broken {
             assert!(SqliteStorage::open(database.0.clone()).is_err());
+            assert!(dim_app_server::storage::migrate_store(database.0.clone()).is_err());
             let connection = Connection::open(&database.0).unwrap();
             assert_eq!(marker(&connection), [source]);
             assert_eq!(rows(&connection, "timeline_events"), facts);
@@ -862,8 +865,10 @@ async fn notifications_preserve_original_close_boundaries_tails_and_task_identit
             );
             continue;
         }
+        let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+        assert_eq!(migrated.from, source as u32);
+        assert_eq!(migrated.to, STORE_FORMAT);
         let db = SqliteStorage::open(database.0.clone()).unwrap();
-        assert_eq!(db.upgraded_from(), Some(source as u32));
         let store = SqliteTimelineStore::new(db.clone());
         let connection = Connection::open(&database.0).unwrap();
         assert_eq!(rows(&connection, "timeline_events"), facts);
@@ -1072,7 +1077,6 @@ async fn notifications_preserve_original_close_boundaries_tails_and_task_identit
         drop(store);
         drop(db);
         let db = SqliteStorage::open(database.0.clone()).unwrap();
-        assert_eq!(db.upgraded_from(), None);
         let store = SqliteTimelineStore::new(db.clone());
         let QueryOutput::Rows { rows } = store
             .query(&read_scope("external", 19), &query, Some(&page))

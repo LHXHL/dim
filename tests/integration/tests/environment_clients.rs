@@ -1,6 +1,6 @@
 use crate::local_support;
 
-use dim_agent_capabilities::environment_clients::SessionClientsHost;
+use dim_agent_capabilities::environment_clients::Connection;
 use dim_agent_capabilities::environment_clients::{BRANCH_PART, CLIENTS};
 use dim_agent_capabilities::environment_clients::{
     ClientChannel, ClientPresence, ClientsChanged, SessionPresences, clients_changes,
@@ -9,7 +9,7 @@ use dim_agent_capabilities::execution_settings::prompt::{
     BRANCH_PART as SETTINGS_BRANCH_PART, SESSION_PART,
 };
 use dim_agent_capabilities::execution_settings::{
-    ExecutionSettings, ExecutionSettingsHost, prompt::SNAPSHOT_SOURCE,
+    ExecutionSettings, Switches, prompt::SNAPSHOT_SOURCE,
 };
 use dim_agent_capabilities::host_platform::{HostPlatform, testing};
 use dim_agent_runtime::Session;
@@ -34,8 +34,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-/// A mutable presence source: the test changes the connections, as another
-/// client would, and announces the change on the process bus.
 struct Presence(Mutex<Vec<ClientPresence>>);
 impl Presence {
     fn set(&self, presences: Vec<ClientPresence>) {
@@ -145,8 +143,6 @@ async fn presence_is_appended_and_unchanged_counts_do_not_duplicate() {
     env.agent.close().await.unwrap();
 }
 
-/// The instances of the branches that have a presence part, so a flow can
-/// tell the line it opens from the lines that were already there.
 fn presence_instances(root: &rutis::Ctx) -> HashSet<InstanceId> {
     root.diagnostics()
         .plugins
@@ -156,8 +152,6 @@ fn presence_instances(root: &rutis::Ctx) -> HashSet<InstanceId> {
         .collect()
 }
 
-/// Waits until a presence part is Active in an instance the line did not have
-/// before it opened.
 async fn until_presence_part_of_new_instance(
     root: &rutis::Ctx,
     known: &HashSet<InstanceId>,
@@ -196,9 +190,6 @@ async fn until_active(root: &rutis::Ctx, id: rutis::host::PluginId) {
     .expect("the replacement part becomes Active while the line loads");
 }
 
-/// Waits for the line's presence snapshot and the queue's `input/applied` for
-/// it, then asserts the line got exactly one snapshot and that it follows the
-/// line's identity input.
 async fn one_presence_snapshot_after_the_identity_input(session: &Session, child: &str) {
     let marker = format!("<dim-state source=\"{CLIENTS}\">");
     let is_presence = |event: &dim_agent_types::AgentEvent| {
@@ -254,10 +245,6 @@ async fn one_presence_snapshot_after_the_identity_input(session: &Session, child
     );
 }
 
-/// Replacing the presence part while a line still loads keeps the line's
-/// identity input first: the retired receipt writes nothing, and the
-/// replacement appends the line's one presence snapshot from its first pass
-/// after activation, which publishes before the branch dispatches it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replaced_part_during_loading_writes_one_presence_snapshot_after_the_identity_input() {
     let dirs = Dirs::new();
@@ -308,10 +295,6 @@ async fn a_replaced_part_during_loading_writes_one_presence_snapshot_after_the_i
     env.agent.close().await.unwrap();
 }
 
-/// A part that mounts after the line's `branch/start` was dispatched decides
-/// from the line's own opening fact, so its receipt writes nothing ahead of
-/// the identity input, which the tree appends after the opening seals: the
-/// published line appends the one snapshot once it activates.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_part_mounted_after_the_opening_event_dispatched_writes_after_the_identity_input() {
     let dirs = Dirs::new();
@@ -362,16 +345,9 @@ async fn a_part_mounted_after_the_opening_event_dispatched_writes_after_the_iden
     env.agent.close().await.unwrap();
 }
 
-/// The in-memory store that holds the publication of every environment
-/// snapshot it accepts until the test releases them: a line's opening can read
-/// its opening fact while a batch it just appended is committed and still
-/// unpublished.
 struct SnapshotHoldStore {
     memory: MemoryTimelineStore,
-    /// `Some` while the hold is on: the batches whose publications wait.
-    /// `None` once the test released them.
     held: Mutex<Option<Vec<PublishCallback>>>,
-    /// Notified when a snapshot batch is held.
     entered: Notify,
 }
 impl Default for SnapshotHoldStore {
@@ -384,8 +360,6 @@ impl Default for SnapshotHoldStore {
     }
 }
 
-/// Whether the batch is an environment snapshot input: one of the
-/// `<dim-state>` blocks the environment parts append at a line's opening.
 fn environment_snapshot(events: &[StoredEvent]) -> bool {
     events.iter().any(|record| {
         matches!(&record.event.kind, EventKind::InputMessage(data)
@@ -396,8 +370,6 @@ fn environment_snapshot(events: &[StoredEvent]) -> bool {
 }
 
 impl SnapshotHoldStore {
-    /// Publishes the held snapshots in commit order, ends the hold and returns
-    /// how many batches it held.
     fn release(&self) -> usize {
         let held = self.held.lock().unwrap().take().unwrap_or_default();
         let count = held.len();
@@ -491,8 +463,6 @@ impl TimelineStore for SnapshotHoldStore {
     }
 }
 
-/// Registers the two environment branches this flow opens with: client
-/// presence and execution settings.
 struct OpeningPartsPlugin {
     parts: Key<PartRegistry>,
 }
@@ -520,19 +490,15 @@ impl DynPlugin for OpeningPartsPlugin {
     }
 }
 
-/// The default profile plus the two environment branches the opening collects,
-/// with `store` as the Session's storage and `budget` as the opening budget
-/// (`None` keeps the default): the flow supplies a store of its own and leaves
-/// the shared fixture's alone.
 async fn env_with_store(
     dirs: &Dirs,
     store: Arc<dyn TimelineStore>,
     budget: Option<Duration>,
     presence: SessionPresences,
-    execution: Arc<ExecutionSettingsHost>,
+    execution: Arc<ExecutionSettings>,
 ) -> MinimalHost {
     let mut facts = platform(&dirs.home);
-    facts.execution = Some((*execution).clone());
+    facts.execution = Some(execution.clone());
     let platform = testing::platform_with(facts);
     let mut builder = AgentBuilder::new(AgentConfig::default());
     dim_agent_capabilities::defaults::mock_hosts(&mut builder);
@@ -549,22 +515,14 @@ async fn env_with_store(
         .require_part(SESSION_PART);
     MinimalHost::start_with(&builder, move |root, _| {
         root.provide_as::<HostPlatform>(Arc::new(platform))?;
-        root.provide_as::<SessionClientsHost>(Arc::new(SessionClientsHost::new(presence)))?;
-        root.provide_as::<ExecutionSettingsHost>(execution)?;
+        root.provide_as::<Connection>(Arc::new(Connection::new(presence)))?;
+        root.provide_as::<ExecutionSettings>(execution)?;
         Ok(())
     })
     .await
     .unwrap()
 }
 
-/// Both environment receipts append their snapshot while the opening still
-/// collects them: the store holds every snapshot at publication, so a batch the
-/// line committed and has not published yet does not keep the second receipt
-/// out of the opening. Otherwise the receipt that appends after the other
-/// part's snapshot leaves its own to the first pass after activation. The flow
-/// runs on a current-thread runtime, so the release below runs only once the
-/// Session's build task yielded, i.e. after both receipts appended; on a
-/// multi-threaded runtime it could overtake the second append.
 #[tokio::test]
 async fn a_line_opens_with_both_snapshots_while_a_later_batch_is_unpublished() {
     let dirs = Dirs::new();
@@ -574,17 +532,10 @@ async fn a_line_opens_with_both_snapshots_while_a_later_batch_is_unpublished() {
         Some("eric@laptop"),
     )])));
     let store = Arc::new(SnapshotHoldStore::default());
-    let execution = ExecutionSettingsHost::new(Arc::new(|_| {
-        Box::pin(async { Ok(ExecutionSettings::default()) })
+    let execution = Arc::new(ExecutionSettings::from_read(|_| {
+        Box::pin(async { Ok(Switches::default()) })
     }));
-    let host = env_with_store(
-        &dirs,
-        store.clone(),
-        None,
-        presence.host(),
-        Arc::new(execution),
-    )
-    .await;
+    let host = env_with_store(&dirs, store.clone(), None, presence.host(), execution).await;
     let opener = host.agent().clone();
     let creation = opener.create_session(
         SessionConfig {
@@ -639,13 +590,8 @@ async fn a_line_opens_with_both_snapshots_while_a_later_batch_is_unpublished() {
     host.close().await.unwrap();
 }
 
-/// The Session's store, which can hold the query for a line's opening fact: the
-/// read a receipt used to make to learn whether its line opens with an identity
-/// input. `reads` counts every such query whether or not it is held, so a flow
-/// pins that the receipts decide without one.
 struct OpeningFactHoldStore {
     memory: MemoryTimelineStore,
-    /// Set once the flow wants a line's opening-fact read held.
     armed: AtomicBool,
     reads: AtomicUsize,
 }
@@ -667,8 +613,6 @@ impl OpeningFactHoldStore {
     }
 }
 
-/// Whether the query asks a line's Timeline for its opening fact: the last
-/// `branch/start` or `branch/resume` it has.
 fn opening_fact_query(query: &QuerySpec) -> bool {
     matches!(
         &query.filter,
@@ -691,7 +635,6 @@ impl TimelineStore for OpeningFactHoldStore {
         if !self.armed.load(Ordering::SeqCst) {
             return self.memory.query(scope, query, page);
         }
-        // A held read never answers: only the opening's own budget ends it.
         Box::pin(std::future::pending())
     }
 
@@ -756,7 +699,6 @@ impl TimelineStore for OpeningFactHoldStore {
     }
 }
 
-/// The `branch`'s `<dim-state>` snapshots of `source`, oldest first.
 async fn state_snapshots(session: &Session, branch: &str, source: &str) -> Vec<u64> {
     let marker = format!("<dim-state source=\"{source}\">");
     branch_events(session, branch, ..)
@@ -773,10 +715,6 @@ async fn state_snapshots(session: &Session, branch: &str, source: &str) -> Vec<u
         .collect()
 }
 
-/// A receipt decides from the opening kind its line's owner wrote, so a stalled
-/// read of the line's Timeline cannot hold the opening: under a short budget a
-/// held opening-fact read still lets a child line open, the root line keeps both
-/// of its opening snapshots, and the child's identity input stays first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_opening_fact_read_does_not_hold_a_line_open() {
     let dirs = Dirs::new();
@@ -786,15 +724,15 @@ async fn a_held_opening_fact_read_does_not_hold_a_line_open() {
         Some("eric@laptop"),
     )])));
     let store = Arc::new(OpeningFactHoldStore::default());
-    let execution = ExecutionSettingsHost::new(Arc::new(|_| {
-        Box::pin(async { Ok(ExecutionSettings::default()) })
+    let execution = Arc::new(ExecutionSettings::from_read(|_| {
+        Box::pin(async { Ok(Switches::default()) })
     }));
     let host = env_with_store(
         &dirs,
         store.clone(),
         Some(Duration::from_millis(500)),
         presence.host(),
-        Arc::new(execution),
+        execution,
     )
     .await;
     let session = host

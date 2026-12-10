@@ -1,9 +1,3 @@
-//! The client tree: the rutis root the `dimcode` client process owns
-//! (docs/design/plugins/Tui.md). Its plugins hold the resources a client
-//! invocation owns and release them in reverse order on every way out. The
-//! daemon's own tree is a different process; the client reaches it only over
-//! the protocol v3 connection `DaemonLink` provides.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,13 +11,8 @@ use crate::client::{self, Client};
 use crate::session_host::SessionHost;
 use crate::ui::{self, tui::WebOpened};
 
-/// The protocol v3 connection after `hello`, provided by [`DaemonLink`]. One
-/// owner at a time drives it: `take` hands it over. `None` when the link was
-/// made with `start: false` and no daemon runs, or once it was taken.
 pub struct Connection {
     client: Mutex<Option<Client>>,
-    /// The notice [`DaemonLink`] produced when it kept a busy daemon of
-    /// another build; its one reporter takes it.
     notice: Mutex<Option<crate::client::DaemonNotice>>,
 }
 
@@ -34,7 +23,6 @@ impl Connection {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
     }
-    /// The line the daemon decision produced, taken by its one reporter.
     pub fn take_notice(&self) -> Option<crate::client::DaemonNotice> {
         self.notice
             .lock()
@@ -43,21 +31,11 @@ impl Connection {
     }
 }
 
-/// What a plugin that needs the connection says when it is gone.
 const CONNECTION_TAKEN: &str = "App Server connection is not available";
 
-/// Finds the daemon's endpoint under the product home, starts the daemon
-/// when `start` and none answers, and says hello. The connection closes
-/// with the service: dropping the last `Client` ends it. A connection that
-/// drops while its owner runs is that owner's to report or reconnect; the
-/// service is not withdrawn, so nothing depending on it is unloaded.
 pub struct DaemonLink {
     pub options: Options,
-    /// Start a daemon when none runs; `daemon stop` only looks for one.
     pub start: bool,
-    /// The interface language to report startup progress in. `apply` is a
-    /// fiber task and may run on another thread, so the language travels as a
-    /// value rather than the interface thread's thread-local.
     pub locale: crate::locale::Locale,
 }
 
@@ -84,15 +62,10 @@ impl Plugin for DaemonLink {
     }
 }
 
-/// The terminal interface: the session thread (`SessionHost`, on the
-/// connection) and the render thread (`ui::tui::run`). How the interface
-/// ended goes to the composition root through `leave`.
 pub struct Tui {
     pub env: ui::Env,
     pub options: Options,
-    /// Taken by the load; the render thread sends the result once.
     pub leave: Mutex<Option<oneshot::Sender<i32>>>,
-    /// `Update now`, sent before the interface closes its connection.
     pub update: Mutex<Option<oneshot::Sender<ui::tui::UpdateRequest>>>,
 }
 
@@ -169,16 +142,10 @@ impl Plugin for Tui {
     }
 }
 
-/// The foreground holder of the daemon's local web entry: opens it, says
-/// where it is and keeps the connection, and with it the entry, until
-/// Ctrl+C, SIGTERM or the daemon's end. `done` tells the composition root
-/// which of those it was.
 pub struct WebHold {
     pub port: Option<u16>,
     pub open_browser: bool,
-    /// The product home, for the install hint when the Web is missing.
     pub home: std::path::PathBuf,
-    /// Taken by the load; the wait reports once.
     pub done: Mutex<Option<oneshot::Sender<crate::Result<i32>>>>,
 }
 
@@ -223,9 +190,6 @@ impl Plugin for WebHold {
 }
 
 impl WebHold {
-    /// Opens the entry and shows where it is; `false` when the daemon has no
-    /// Web workspace, after saying how to get it. Only `dimcode web` loads
-    /// this holder; TUI `/web` uses the daemon switch.
     async fn open(&self, client: &mut Client) -> crate::Result<bool> {
         #[derive(serde::Deserialize)]
         struct Opened {
@@ -248,7 +212,7 @@ impl WebHold {
             }
         };
         let fragment = opened.url.split_once('#').map_or("", |(_, f)| f);
-        let url = format!("http://{}/", opened.address);
+        let url = format!("http://{}/chat/new", opened.address);
         let sign_in = format!("{url}#{fragment}");
         let opened_browser = self.open_browser && browser::open(&sign_in);
         ui::tui::print_web_panel(&WebOpened {
@@ -260,7 +224,6 @@ impl WebHold {
     }
 }
 
-/// Ctrl+C and SIGTERM, from the moment they are listened for.
 pub(crate) struct Signals {
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
@@ -293,8 +256,6 @@ impl Signals {
     }
 }
 
-/// Waits in the foreground until Ctrl+C or SIGTERM, which ends the hold,
-/// or until the daemon closes the connection, which is an error.
 async fn hold(mut client: Client, mut signals: Signals) -> crate::Result<i32> {
     tokio::select! {
         _ = signals.received() => {}

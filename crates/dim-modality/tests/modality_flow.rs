@@ -1,5 +1,3 @@
-//! Modality image slice through the management methods: the owner's snapshot,
-//! resolution order and CAS, with a fixture adapter in the process.
 use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin};
 use dim_agent_capabilities::host::{CancelledFn, ModalityConnection};
 use dim_agent_capabilities::{adapters::MockTools, defaults, host::ToolDriver};
@@ -33,8 +31,6 @@ use tokio::net::{TcpStream, UnixStream};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
-/// Holds one FileStorage file's key until the returned task is aborted: a
-/// write pulls its source only after taking the key, and never yields a chunk.
 fn hold_file(
     storage: &Arc<FileStorage>,
     path: String,
@@ -187,7 +183,6 @@ impl Client {
             }
         }
     }
-    /// The next message, or `None` when the transport closed.
     async fn next_message(&mut self) -> Option<Value> {
         tokio::time::timeout(Duration::from_secs(30), async {
             match &mut self.transport {
@@ -215,8 +210,6 @@ impl Client {
     }
 }
 
-/// Removes a test's temporary directory when its runtime drops the task that
-/// holds this guard.
 struct CleanupDir(std::path::PathBuf);
 impl Drop for CleanupDir {
     fn drop(&mut self) {
@@ -224,7 +217,6 @@ impl Drop for CleanupDir {
     }
 }
 
-/// A product profile with Modality installed, as the product's installer does.
 async fn launch_with(
     tools: Arc<dyn ToolDriver>,
     mut config: ServerConfig,
@@ -261,15 +253,10 @@ fn assert_ok(value: &Value) {
     assert!(value.get("error").is_none(), "{value}");
 }
 
-/// The fixture `modalityAdapter`: it serves the image operations a test
-/// declares per model id, and its task behaviour is set before each
-/// submission (handle, delays, gate, progress, outputs, cancel support).
 #[derive(Clone, Debug, Default)]
 enum Handles {
-    /// A distinct handle per task, `handle-<task id>`.
     #[default]
     PerTask,
-    /// No handle: the adapter keys its in-flight work by `task_id`.
     None,
 }
 
@@ -277,24 +264,15 @@ enum Handles {
 struct Behavior {
     handles: Handles,
     submit_error: Option<AdapterError>,
-    /// When set, `submit` blocks until it fires, then returns its handle.
     submit_gate: Option<CancellationToken>,
     wait_error: Option<AdapterError>,
-    /// name, media type, bytes written into the work directory.
     files: Vec<(String, String, Vec<u8>)>,
-    /// Returned as the operation's structured data.
     data: Option<Value>,
-    /// Progress reports sent before the gate.
     progress: Vec<AdapterProgress>,
-    /// When set, `wait` blocks until it fires.
     gate: Option<CancellationToken>,
-    /// The output file's bytes are the job's own task id.
     named_output: bool,
-    /// Complete later submissions before earlier ones.
     reverse_completion: bool,
-    /// A path outside the work directory to return instead of writing.
     outside: Option<std::path::PathBuf>,
-    /// A name inside the work directory to leave as a link to the given path.
     link: Option<(String, std::path::PathBuf)>,
     remote_cancel: RemoteCancel,
 }
@@ -322,18 +300,13 @@ impl Default for Behavior {
     }
 }
 
-/// How the fixture serves one `open` (A.2 `realtimeOpen`).
 #[derive(Clone, Debug, Default)]
 struct RealtimeBehavior {
-    /// Serve `direct` with a short-lived connection instead of a relay.
     direct: bool,
-    /// The connection's `expires_at`, this far in the future.
     expires_in: Option<Duration>,
-    /// Fail the next `open` with this error.
     open_error: Option<AdapterError>,
 }
 
-/// One session the fixture opened, and what it was given.
 struct RealtimeOpen {
     channel: String,
     params: Value,
@@ -341,19 +314,15 @@ struct RealtimeOpen {
     path: Option<String>,
 }
 
-/// The fixture's realtime side: what it serves and what reached it.
 #[derive(Default)]
 struct RealtimeState {
     behavior: RealtimeBehavior,
     opens: Vec<RealtimeOpen>,
-    /// The event sender of each open channel, so a test can emit an event.
     events: HashMap<String, tokio::sync::mpsc::Sender<RealtimeEvent>>,
     frames: Vec<(String, RealtimeFrame)>,
     closes: Vec<String>,
 }
 
-/// Fixture state a test observes, woken after each change so a wait needs no
-/// poll interval.
 #[derive(Clone)]
 struct Activity(Arc<tokio::sync::watch::Sender<u64>>);
 impl Default for Activity {
@@ -370,9 +339,6 @@ impl Activity {
     }
 }
 
-/// Waits until `ready` holds over fixture state, waking on its next change
-/// instead of polling. The subscription is taken before the first check, so a
-/// change between the check and the await is not lost.
 async fn until(activity: &Activity, what: &str, mut ready: impl FnMut() -> bool) {
     let mut touched = activity.watch();
     let waited = tokio::time::timeout(Duration::from_secs(30), async {
@@ -390,32 +356,19 @@ async fn until(activity: &Activity, what: &str, mut ready: impl FnMut() -> bool)
 }
 
 struct FixtureAdapter {
-    /// Model id to the operation ids it serves; `None` serves all three.
     served: Mutex<Option<BTreeMap<String, BTreeSet<String>>>>,
-    /// The categories this binding declares when it serves no operation for
-    /// the model under test, as a specialized copy does.
     declares: Mutex<Option<Vec<String>>>,
-    /// Model ids whose video generation only a Gemini protocol answer serves.
     gemini_only: Mutex<BTreeSet<String>>,
-    /// Model id to the protocols its video generation answer drops.
     unserved_protocols: Mutex<BTreeMap<String, Vec<dim_agent_types::ModelProtocol>>>,
-    /// Every `operations` question as (model id, qualified operation,
-    /// protocol), in call order.
     protocols: Mutex<Vec<(String, String, Option<dim_agent_types::ModelProtocol>)>>,
-    /// Operation id to its parameter schema.
     schemas: Mutex<BTreeMap<String, Value>>,
     available: AtomicBool,
     behavior: Mutex<Behavior>,
-    /// Task id to the job its submission carried.
     jobs: Mutex<HashMap<String, Job>>,
-    /// Handle to task id.
     handles: Mutex<HashMap<String, String>>,
-    /// Task ids of no-handle submissions, in submission order.
     order: Mutex<Vec<String>>,
-    /// Task ids whose `wait` finished, for `reverse_completion`.
     finished: Mutex<std::collections::HashSet<String>>,
     finished_notify: tokio::sync::Notify,
-    /// Every task id a `wait` was given.
     wait_ids: Mutex<Vec<String>>,
     submits: AtomicUsize,
     waits: AtomicUsize,
@@ -467,8 +420,6 @@ impl FixtureAdapter {
                 .collect(),
         );
     }
-    /// Declares categories this copy implements while serving none of their
-    /// operations for the candidate model.
     fn declare_categories(&self, categories: &[&str]) {
         *self.declares.lock().unwrap() = Some(
             categories
@@ -477,13 +428,9 @@ impl FixtureAdapter {
                 .collect(),
         );
     }
-    /// `model`'s video generation answers only a Gemini protocol; a
-    /// protocol-free or other protocol's answer drops it.
     fn serve_video_only_for_gemini(&self, model: &str) {
         self.gemini_only.lock().unwrap().insert(model.to_owned());
     }
-    /// `model`'s video generation leaves the answer this protocol carries,
-    /// as a family without a media binding does.
     fn drop_video_for_protocol(&self, model: &str, protocol: dim_agent_types::ModelProtocol) {
         self.unserved_protocols
             .lock()
@@ -492,7 +439,6 @@ impl FixtureAdapter {
             .or_default()
             .push(protocol);
     }
-    /// Every `operations` question in call order.
     fn protocols(&self) -> Vec<(String, String, Option<dim_agent_types::ModelProtocol>)> {
         self.protocols.lock().unwrap().clone()
     }
@@ -514,7 +460,6 @@ impl FixtureAdapter {
     fn submits(&self) -> usize {
         self.submits.load(Ordering::SeqCst)
     }
-    /// The wakeup of the fixture state these tests observe.
     fn activity(&self) -> Activity {
         self.activity.clone()
     }
@@ -530,7 +475,6 @@ impl FixtureAdapter {
     fn job(&self, task_id: &str) -> Option<Job> {
         self.jobs.lock().unwrap().get(task_id).cloned()
     }
-    /// Removes the adapter service from the process.
     async fn remove(&self) {
         let disposer = self.disposer.lock().unwrap().take();
         if let Some(disposer) = disposer {
@@ -543,8 +487,6 @@ impl FixtureAdapter {
     fn realtime_opens(&self) -> usize {
         self.realtime.lock().unwrap().opens.len()
     }
-    /// The newest open's channel, params, and the declaration Modality's
-    /// connection carried.
     fn realtime_open(&self) -> (String, Value, Option<String>, Option<String>) {
         let state = self.realtime.lock().unwrap();
         let open = state.opens.last().expect("the fixture opened a session");
@@ -561,7 +503,6 @@ impl FixtureAdapter {
     fn realtime_closes(&self) -> Vec<String> {
         self.realtime.lock().unwrap().closes.clone()
     }
-    /// Emits one provider event on the newest session.
     fn emit(&self, event: Value) {
         let state = self.realtime.lock().unwrap();
         let open = state.opens.last().expect("the fixture opened a session");
@@ -569,7 +510,6 @@ impl FixtureAdapter {
             .try_send(RealtimeEvent::Event(event))
             .expect("the fixture's session accepts an event");
     }
-    /// Ends the newest session from the provider's side.
     fn end(&self, end: RealtimeEnd) {
         let state = self.realtime.lock().unwrap();
         let open = state.opens.last().expect("the fixture opened a session");
@@ -640,8 +580,6 @@ impl ModalityAdapter for FixtureAdapter {
         operations
             .into_iter()
             .map(|id| {
-                // A bare name is an image operation; a qualified id names its
-                // category, as `realtime.voice` does.
                 let (category, operation) = id.split_once('.').unwrap_or(("image", id.as_str()));
                 AdapterOperation {
                     params_schema: schemas.get(&id).cloned().unwrap_or_else(|| json!({})),
@@ -729,7 +667,6 @@ impl ModalityAdapter for FixtureAdapter {
                 gate.cancelled().await;
             }
             if reverse {
-                // Complete later submissions before earlier ones.
                 loop {
                     let notified = this.finished_notify.notified();
                     let blocked = {
@@ -974,7 +911,6 @@ fn operation_in<'a>(snapshot: &'a Value, category: &str, operation: &str) -> &'a
         .unwrap()
 }
 
-/// One expected A.1 operation and its Settings key.
 type ExpectedOperation = (&'static str, Option<&'static str>);
 
 fn assert_operations(categories: &[Value], category: &str, expected: &[ExpectedOperation]) {
@@ -1000,7 +936,6 @@ fn assert_operations(categories: &[Value], category: &str, expected: &[ExpectedO
     assert_eq!(operations, wanted, "{category}");
 }
 
-/// A non-chat media model that declares modality operations.
 fn media(model_id: &str, operations: &[&str]) -> Value {
     json!({
         "modelId": model_id, "displayName": model_id, "status": "active",
@@ -1009,7 +944,6 @@ fn media(model_id: &str, operations: &[&str]) -> Value {
         "metadata": {"raw": {"type":"image-generation", "modalityCapabilities": operations}}
     })
 }
-/// A chat-selectable model that also declares modality operations.
 fn chat(model_id: &str, operations: &[&str]) -> Value {
     let capabilities = CatalogCapabilities::with_limits(128_000, 16_384);
     json!({
@@ -1075,8 +1009,6 @@ async fn start_in(home: std::path::PathBuf, fixture: Option<Arc<FixtureAdapter>>
     .await
 }
 
-/// [`start_in`] with a family adapter and one provider adapter, so the two
-/// levels of copy are installed by the same process.
 async fn start_with_copies(
     home: std::path::PathBuf,
     family: Arc<FixtureAdapter>,
@@ -1101,8 +1033,6 @@ async fn start_with_copies(
     .await
 }
 
-/// [`start_in`] with a family adapter and one binding copy per provider, so a
-/// candidate's own copy decides what it serves.
 async fn start_with_bindings(
     home: std::path::PathBuf,
     family: Arc<FixtureAdapter>,
@@ -1138,7 +1068,6 @@ async fn start_with_bindings(
     .await
 }
 
-/// [`start_in`] with the clock a generation reads, for retention.
 async fn start_in_with_clock(
     home: std::path::PathBuf,
     fixture: Option<Arc<FixtureAdapter>>,
@@ -1165,8 +1094,6 @@ async fn start_in_with_clock(
     .await
 }
 
-/// [`start_in`] with the realtime bounds a generation reads, so a lifetime
-/// rule is observable in milliseconds.
 async fn start_in_with_limits(
     home: std::path::PathBuf,
     fixture: Option<Arc<FixtureAdapter>>,
@@ -1242,7 +1169,7 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
             operation: "recognize".into(),
             model: None,
         },
-        cancel,
+        dim_agent_capabilities::host::cancelled_on(&cancel),
     );
     tokio::pin!(native);
     let activity = fixture.activity();
@@ -1256,7 +1183,7 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
             .await
             .expect("the pending target read is cancelled")
             .unwrap_err()
-            .code,
+            .code(),
         "operation_interrupted"
     );
     until(&fixture.activity(), "the cancelled target read", || {
@@ -1273,6 +1200,7 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
             "resolve",
             ServiceValue::List(vec![
                 json!({"category":"ocr", "operation":"recognize"}).into(),
+                never_callback(),
             ]),
         )
         .unwrap();
@@ -1317,12 +1245,21 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+fn never_callback() -> ServiceValue {
+    ServiceValue::callback(|_| {
+        Ok(ServiceValue::cancellable_future(async {
+            std::future::pending::<()>().await;
+            Ok(ServiceValue::Undefined)
+        }))
+    })
+}
+
 async fn resolve_target(ctx: &Ctx, request: Value) -> Value {
     let targets = ctx.get::<ModalityTargets>().unwrap();
     let native = targets
         .resolve(
             serde_json::from_value(request.clone()).unwrap(),
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
         )
         .await
         .unwrap();
@@ -1330,8 +1267,11 @@ async fn resolve_target(ctx: &Ctx, request: Value) -> Value {
         .get_at::<dyn HostDispatch>(&host_key("modalityTargets"))
         .unwrap();
     let wire = rutis_bridge::session::settle(
-        face.invoke("resolve", ServiceValue::List(vec![request.into()]))
-            .unwrap(),
+        face.invoke(
+            "resolve",
+            ServiceValue::List(vec![request.into(), never_callback()]),
+        )
+        .unwrap(),
     )
     .await
     .unwrap()
@@ -1456,7 +1396,7 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     let after_removal = targets
         .resolve(
             serde_json::from_value(understand.clone()).unwrap(),
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
         )
         .await
         .unwrap();
@@ -1486,10 +1426,13 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     cancel.cancel();
     assert_eq!(
         targets
-            .resolve(serde_json::from_value(understand.clone()).unwrap(), cancel)
+            .resolve(
+                serde_json::from_value(understand.clone()).unwrap(),
+                dim_agent_capabilities::host::cancelled_on(&cancel),
+            )
             .await
             .unwrap_err()
-            .code,
+            .code(),
         "operation_interrupted"
     );
     let unknown = TargetRequest {
@@ -1499,22 +1442,62 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     };
     assert_eq!(
         targets
-            .resolve(unknown, CancellationToken::new())
+            .resolve(
+                unknown,
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+            )
             .await
             .unwrap_err()
-            .code,
+            .code(),
         "modality_unknown_operation"
     );
     let face = ctx
         .get_at::<dyn HostDispatch>(&host_key("modalityTargets"))
         .unwrap();
+    let cancelled_cb = || {
+        ServiceValue::callback(|_| {
+            Ok(ServiceValue::cancellable_future(async {
+                Ok(ServiceValue::Undefined)
+            }))
+        })
+    };
+    let wire_interrupted = rutis_bridge::session::settle(
+        face.invoke(
+            "resolve",
+            ServiceValue::List(vec![understand.clone().into(), cancelled_cb()]),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(wire_interrupted.code(), Some("operation_interrupted"));
+    let wire_unknown = rutis_bridge::session::settle(
+        face.invoke(
+            "resolve",
+            ServiceValue::List(vec![
+                json!({"category":"image", "operation":"unknown"}).into(),
+                never_callback(),
+            ]),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(wire_unknown.code(), Some("modality_unknown_operation"));
     for args in [
         json!([]),
         json!([{"category":"image"}]),
-        json!([{"category":"image", "operation":"understand", "credential":"not-allowed"}]),
+        json!([understand]),
+        json!([{"category":"image", "operation":"understand", "credential":"not-allowed"}, {}]),
         json!([understand, {}]),
     ] {
-        assert!(face.invoke("resolve", ServiceValue::from(args)).is_err());
+        let error = face
+            .invoke("resolve", ServiceValue::from(args))
+            .unwrap_err();
+        assert!(
+            matches!(error.code(), Some("bad-argument" | "bad-value")),
+            "unexpected malformed wire error: {error}"
+        );
     }
     assert_eq!(fixture.submits(), 0);
     let tasks = client.rpc("modality.task.list", json!({})).await;
@@ -1528,17 +1511,60 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     };
     assert_eq!(
         targets
-            .resolve(stopped, CancellationToken::new())
+            .resolve(
+                stopped,
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+            )
             .await
             .unwrap_err()
-            .code,
+            .code(),
         "service_reloading"
     );
+    let wire_stopped = face
+        .invoke(
+            "resolve",
+            ServiceValue::List(vec![understand.into(), never_callback()]),
+        )
+        .unwrap_err();
+    assert_eq!(wire_stopped.code(), Some("unavailable"));
+    for (error, code) in [
+        (
+            dim_modality::TargetError::InvalidParams {
+                message: "bad".into(),
+            },
+            "invalid_params",
+        ),
+        (
+            dim_modality::TargetError::ModalityUnknownOperation {
+                message: "unknown".into(),
+            },
+            "modality_unknown_operation",
+        ),
+        (
+            dim_modality::TargetError::ModalityFailed {
+                message: "failed".into(),
+            },
+            "modality_failed",
+        ),
+        (
+            dim_modality::TargetError::OperationInterrupted {
+                message: "cancelled".into(),
+            },
+            "operation_interrupted",
+        ),
+        (
+            dim_modality::TargetError::ServiceReloading {
+                message: "reloading".into(),
+            },
+            "service_reloading",
+        ),
+    ] {
+        assert_eq!(error.code(), code);
+        assert_eq!(serde_json::to_value(&error).unwrap()["code"], code);
+    }
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An explicit target for a declared operation whose binding refuses it names
-/// the binding, not a configuration fact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_explicit_target_names_the_binding_that_declines_the_operation() {
     let home = home("dm-target-declined");
@@ -1877,9 +1903,6 @@ async fn capabilities_and_configure_resolve_defaults_through_the_fixture_adapter
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The new Provider read exists for the media models execution rejects: when
-/// an adapter serves one, the operation offers it instead of reporting that
-/// no selectable model is served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_declared_media_model_served_by_the_adapter_is_an_option() {
     let fixture = Arc::new(FixtureAdapter::default());
@@ -1968,9 +1991,6 @@ async fn an_online_speech_adapter_does_not_hide_the_offline_image_adapter() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An adapter that serves no model either Provider read names is not the same
-/// as a build without an adapter: the operation says which case it is, and
-/// its options, default and effective model agree with it (#1887).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_adapter_serving_no_provider_model_is_not_reported_as_missing() {
     let fixture = Arc::new(FixtureAdapter::default());
@@ -2441,9 +2461,6 @@ async fn defaults_for_category_keyed_and_per_operation_keys_survive_a_restart() 
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A model that declares only a later operation of a category-keyed category
-/// is a valid default, so re-saving the category without `operation` keeps it
-/// even though the earlier rows carry the persisted default as unavailable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_category_wide_resave_accepts_the_default_of_its_last_operation() {
     let (server, home) = start(None, "dm-category-resave").await;
@@ -2592,10 +2609,6 @@ async fn effective_resolves_over_declared_options_and_stays_null_for_an_unavaila
     std::fs::remove_dir_all(home).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// The task layer: modality.task.* through the real methods transport.
-// ---------------------------------------------------------------------------
-
 use base64::{Engine, engine::general_purpose::STANDARD};
 use jiff::{SignedDuration, Timestamp};
 use sha2::{Digest, Sha256};
@@ -2607,8 +2620,6 @@ fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The created provider with a Gemini route (12.1): one video model the
-/// family resolution answers through the Gemini protocol.
 async fn create_gemini_video_provider(client: &mut Client) {
     assert_ok(
         &client
@@ -2626,8 +2637,6 @@ async fn create_gemini_video_provider(client: &mut Client) {
     );
 }
 
-/// A provider whose models declare the image adapter operations, with the
-/// global selection serving `image.generate`.
 async fn create_task_provider(client: &mut Client) {
     create_provider_with(
         client,
@@ -2948,7 +2957,6 @@ async fn tasks_run_through_the_methods_from_submit_to_result() {
     );
     assert!(job.work_dir.ends_with("work"));
 
-    // Chunked result through the streaming read.
     let first = client
         .rpc(
             "modality.task.result",
@@ -2983,7 +2991,6 @@ async fn tasks_run_through_the_methods_from_submit_to_result() {
         .await;
     assert_eq!(app_error(&beyond), "invalid_input");
 
-    // A duplicate client task id returns the same task.
     let duplicate = submit_task(
         &mut client,
         json!({
@@ -3001,7 +3008,6 @@ async fn tasks_run_through_the_methods_from_submit_to_result() {
         "the duplicate never reached the adapter"
     );
 
-    // Newest first, one page at a time.
     for index in 0..2 {
         let task = submit_task(
             &mut client,
@@ -3036,7 +3042,6 @@ async fn tasks_run_through_the_methods_from_submit_to_result() {
         .await;
     assert_eq!(app_error(&too_many), "invalid_input");
 
-    // A task keeps the model it resolved after the default changes.
     let capabilities = client.rpc("modality.capabilities", json!({})).await;
     assert_ok(
         &client
@@ -3146,8 +3151,6 @@ async fn cancelling_covers_before_start_a_run_and_a_terminal_task() {
     let mut client = Client::new_version(&server, false, 3).await;
     create_task_provider(&mut client).await;
 
-    // Before start: four tasks hold the category, the fifth is cancelled
-    // without contacting the executor.
     let mut ids = Vec::new();
     for _ in 0..5 {
         let task = submit_task(
@@ -3180,17 +3183,12 @@ async fn cancelling_covers_before_start_a_run_and_a_terminal_task() {
         assert_eq!(state_of(&wait_terminal(&mut client, id).await), "succeeded");
     }
 
-    // During a run with no handle: the local abort ends it, and no remote
-    // cancel is attempted.
     let gate = CancellationToken::new();
     fixture.set_behavior(Behavior {
         handles: Handles::None,
         gate: Some(gate.clone()),
         ..Default::default()
     });
-    // The worker can enter the adapter wait before the submit reply arrives,
-    // so the baseline is read before the submit; the cancel must reach the same
-    // task either way.
     let waits = fixture.waits();
     let task = submit_task(
         &mut client,
@@ -3213,8 +3211,6 @@ async fn cancelling_covers_before_start_a_run_and_a_terminal_task() {
     assert!(record["remote_cancel"].is_null());
     assert_eq!(fixture.remote_cancels(), 0);
 
-    // During a run with a handle: the executor is asked, and its answer is
-    // recorded.
     for (outcome, wanted) in [
         (RemoteCancel::Cancelled, "cancelled"),
         (RemoteCancel::Unsupported, "unsupported"),
@@ -3242,7 +3238,6 @@ async fn cancelling_covers_before_start_a_run_and_a_terminal_task() {
     }
     assert_eq!(fixture.remote_cancels(), 2);
 
-    // On a terminal task: the record is unchanged.
     fixture.set_behavior(Behavior::default());
     let task = submit_task(
         &mut client,
@@ -3295,8 +3290,6 @@ async fn a_cancel_racing_completion_yields_one_terminal_state() {
         || fixture.waits() > 0,
     )
     .await;
-    // Let the completion start streaming its 400 files, then cancel while it
-    // is writing them: the cancel's terminal write wins.
     gate.cancel();
     let result_dir = home.join(format!("modality/tasks/{task_id}/result"));
     let count_results = |dir: &std::path::Path| {
@@ -3337,12 +3330,6 @@ async fn a_cancel_racing_completion_yields_one_terminal_state() {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let leftovers = count_results(&result_dir);
-        // The cancel replies only after `settled_cancelled` returned, and
-        // `finish` observes the terminal record before it returns, so the
-        // mirror is already terminal when the reply arrives. The copier
-        // checks that mirror before opening each file and copies one at a
-        // time, so past the reply it can add at most the one file it had
-        // already opened.
         assert!(
             leftovers <= at_settled + 1,
             "the losing completion kept copying: {leftovers} files seen, {at_settled} when the cancel settled"
@@ -3510,7 +3497,6 @@ async fn submission_boundaries_refuse_invalid_inputs() {
         .unwrap_or(0);
     assert_eq!(before, after, "an invalid submission writes nothing");
 
-    // `node_path` is accepted for a provider operation.
     let node_path = home.join("node.png");
     std::fs::write(&node_path, b"node bytes").unwrap();
     let task = submit_task(
@@ -3760,24 +3746,16 @@ async fn progress_is_streamed_to_wait_and_written_at_most_once_per_second() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An operation the evaluation marks unavailable is refused with the
-/// listing's own reasons, before model resolution: the `build` dimension
-/// answers `modality_unavailable`, anything else `unavailable`, and no task is
-/// written. An operation it marks available keeps the model path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unavailable_operation_answers_with_the_listings_reasons() {
     let home = home("dm-unavailable");
     let server = start_in(home.clone(), None).await;
     let mut client = Client::new_version(&server, false, 3).await;
-    // `image` declares its operation, so only the adapter is missing; `music`
-    // declares nothing, so its model resolution has no answer either.
     create_provider_with(&mut client, vec![chat("alpha", &["image.generate"])]).await;
     let snapshot = client.rpc("modality.capabilities", json!({})).await;
     assert_ok(&snapshot);
     for (category, operation, code) in [
-        // No adapter in this build: the operation itself is `adapter`.
         ("image", "generate", "unavailable"),
-        // Nothing implements music: the reason is `build`.
         ("music", "generate", "modality_unavailable"),
     ] {
         let entry = operation_in(&snapshot, category, operation);
@@ -3820,9 +3798,6 @@ async fn an_unavailable_operation_answers_with_the_listings_reasons() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An operation the evaluation marks available keeps the model path: with no
-/// configured default the task resolves one automatically, so the
-/// availability check refuses only what the listing refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_available_operation_still_resolves_its_model() {
     let fixture = Arc::new(FixtureAdapter::default());
@@ -3924,8 +3899,6 @@ async fn operations_that_are_not_tasks_answer_for_themselves() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A non-chat model that declares one realtime operation, and its transport
-/// unless `declared` is false.
 fn realtime_model(model_id: &str, operation: &str, declared: bool) -> Value {
     realtime_model_on(model_id, operation, declared, "/realtime")
 }
@@ -3943,7 +3916,6 @@ fn realtime_model_on(model_id: &str, operation: &str, declared: bool, path: &str
     })
 }
 
-/// A provider with a bearer credential and the models a realtime flow needs.
 async fn create_realtime_provider(client: &mut Client, models: Vec<Value>) {
     assert_ok(
         &client
@@ -3968,7 +3940,6 @@ async fn create_realtime_provider(client: &mut Client, models: Vec<Value>) {
 
 const REALTIME_CREDENTIAL: &str = "sk-realtime-secret-key";
 
-/// The next notification `method` names, buffering every other message.
 async fn notice(client: &mut Client, method: &str) -> Value {
     if let Some(index) = client
         .notices
@@ -3986,7 +3957,6 @@ async fn notice(client: &mut Client, method: &str) -> Value {
     }
 }
 
-/// Opens one session and returns the reply's result.
 async fn open_realtime(client: &mut Client, operation: &str, params: Value) -> Value {
     let reply = client
         .rpc(
@@ -3998,8 +3968,6 @@ async fn open_realtime(client: &mut Client, operation: &str, params: Value) -> V
     reply["result"].clone()
 }
 
-/// A relay fixture that serves `realtime.voice` for the `voice` model with a
-/// params schema that accepts nothing (D7).
 fn realtime_fixture() -> Arc<FixtureAdapter> {
     let fixture = Arc::new(FixtureAdapter::default());
     fixture.serve(&[
@@ -4308,9 +4276,6 @@ async fn realtime_capabilities_name_the_unserved_operations() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A specialized provider copy that serves no realtime operation leaves the
-/// declared model in the options, as the transport declarations say, while
-/// the operation reports that the adapter does not serve it (#2241).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_specialized_copy_that_serves_no_realtime_reports_the_adapter_reason() {
     let family = Arc::new(FixtureAdapter::default());
@@ -4440,9 +4405,6 @@ async fn a_direct_realtime_session_passes_its_connection_through_and_expires() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The two provider ids a binding table uses. Each candidate gets its own
-/// provider copy, so one binding can decline or be unavailable while the other
-/// serves.
 const PROVIDER_LEFT: &str = "018ec73f-0000-7000-8000-0000000000d1";
 const PROVIDER_RIGHT: &str = "018ec73f-0000-7000-8000-0000000000d2";
 
@@ -4472,15 +4434,10 @@ enum Admission {
     Realtime,
 }
 
-/// One operation family the table drives: its catalog ids and how a fixture
-/// binding expresses each state for it.
 #[derive(Clone, Copy)]
 struct Family {
     category: &'static str,
     operation: &'static str,
-    /// The operation a declining copy serves instead, when the category has
-    /// another one; without it the copy declares the category and serves
-    /// nothing for the candidate.
     sibling: Option<&'static str>,
     admission: Admission,
 }
@@ -4512,7 +4469,6 @@ fn family_model(family: &Family, index: usize) -> Value {
     }
 }
 
-/// What the contract says one table row reports and resolves to.
 struct Expected {
     available: bool,
     reason: Option<&'static str>,
@@ -4566,9 +4522,6 @@ fn expected(bindings: [Binding; 2], default: Option<usize>, admission: Admission
     }
 }
 
-/// One family's table: two candidates with their own binding copies and one
-/// server, so a row changes what each binding serves rather than starting a
-/// process.
 struct BindingTable {
     family: Family,
     home: std::path::PathBuf,
@@ -4639,7 +4592,6 @@ impl BindingTable {
         }
     }
 
-    /// Sets the saved default (or clears it) and returns the reply snapshot.
     async fn default(&mut self, default: Option<usize>) -> Value {
         let model = match default {
             Some(index) => json!({"providerId": provider_of(index), "modelId": model_of(index)}),
@@ -4662,8 +4614,6 @@ impl BindingTable {
         reply
     }
 
-    /// Runs one row: binding states, an optional saved default, then the
-    /// listing and the admission without an explicit model.
     async fn run(&mut self, bindings: [Binding; 2], default: Option<usize>) {
         let want = expected(bindings, default, self.family.admission);
         self.apply(bindings);
@@ -4848,9 +4798,6 @@ async fn assert_admission(
     }
 }
 
-/// Every realtime row: two candidates, each binding state pair, each saved
-/// default. The listing's available, reason dimension and effective model must
-/// agree with the open that names no model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn realtime_availability_follows_each_candidate_binding() {
     let family = Family {
@@ -4870,9 +4817,6 @@ async fn realtime_availability_follows_each_candidate_binding() {
     table.finish().await;
 }
 
-/// The image operation branch under the same table; `image.edit` names the
-/// candidate list per operation, and a declaring copy that serves `generate`
-/// alone is the live binding that declines it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn image_availability_follows_each_candidate_binding() {
     let family = Family {
@@ -4892,8 +4836,6 @@ async fn image_availability_follows_each_candidate_binding() {
     table.finish().await;
 }
 
-/// The declared-operation branch every adapter-backed task family without its
-/// own arm shares; `video.generate` drives it in full.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_declared_task_family_follows_each_candidate_binding() {
     let family = Family {
@@ -4913,8 +4855,6 @@ async fn a_declared_task_family_follows_each_candidate_binding() {
     table.finish().await;
 }
 
-/// The remaining declared families reach the same branch through their own
-/// catalog ids and declaration parsing; the rows below pin that mapping.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_declared_family_keeps_the_candidate_binding_rule() {
     for (category, operation) in [
@@ -4988,12 +4928,6 @@ async fn a_task_leaves_every_session_untouched() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// Startup, unload and retention (A.6, A.4).
-// ---------------------------------------------------------------------------
-
-/// A clock a test sets; retention reads it at `apply` and on every terminal
-/// write.
 struct FixedClock(Mutex<Timestamp>);
 impl FixedClock {
     fn new(now: Timestamp) -> Arc<Self> {
@@ -5075,12 +5009,10 @@ async fn a_restart_observes_a_running_task_it_never_submits_again() {
     server.shutdown();
     server.join().await.unwrap();
     assert_eq!(fixture.submits(), 1);
-    // A running task with a handle survives the unload (A.6).
     let stored = read_task_record(&home, &task_id);
     assert_eq!(stored["state"], "running", "{stored}");
     assert_eq!(stored["remote_handle"], format!("handle-{task_id}"));
 
-    // The next generation waits on the stored handle and never submits.
     let waits_before = fixture.waits();
     let server = start_in(home.clone(), Some(fixture.clone())).await;
     let mut client = Client::new_version(&server, false, 3).await;
@@ -5134,13 +5066,10 @@ async fn a_restart_interrupts_queued_and_unresumable_tasks() {
     .await;
     server.shutdown();
     server.join().await.unwrap();
-    // The unload interrupted the task that had no handle.
     let stored = read_task_record(&home, &task_id);
     assert_eq!(stored["state"], "interrupted", "{stored}");
     assert!(stored["remote_handle"].is_null());
 
-    // Rewrite what a crash would have left: `running` without a handle and a
-    // `queued` task that never started. Startup settles both.
     let running = seed_record(&task_id, "running", "2026-11-06T00:00:00Z");
     write_task_record(&home, &running);
     let queued_id = "mt_crashed_queued";
@@ -5211,16 +5140,12 @@ async fn recovery_resumes_a_video_task_it_never_re_reads_the_route_for() {
     fixture.serve(&[("clip", &["video.generate"])]);
     fixture.drop_video_for_protocol("clip", dim_agent_types::ModelProtocol::Anthropic);
     let home = home("dm-recovery-video");
-    // A crash leaves the record `running` with its handle; the provider of
-    // the created route still exists.
     let server = start_in(home.clone(), Some(fixture.clone())).await;
     let mut client = Client::new_version(&server, false, 3).await;
     create_gemini_video_provider(&mut client).await;
     server.shutdown();
     server.join().await.unwrap();
     let task_id = "mt_video_crashed";
-    // The adapter keeps the job it submitted, so its wait can resume on the
-    // stored handle.
     std::fs::create_dir_all(task_dir(&home, task_id).join("work")).unwrap();
     fixture.jobs.lock().unwrap().insert(
         task_id.to_owned(),
@@ -5331,13 +5256,10 @@ async fn retention_keeps_the_newest_two_hundred_terminal_tasks() {
         write_task_record(&home, &seed_record(&id, "succeeded", &time));
         ids.push(id);
     }
-    // The oldest seeded task carries a result file that retention removes.
     let oldest = ids.last().unwrap().clone();
     let result = task_dir(&home, &oldest).join("result");
     std::fs::create_dir_all(&result).unwrap();
     std::fs::write(result.join("out.bin"), b"oldest").unwrap();
-    // A crash left this one queued; startup settles it `interrupted` before
-    // retention runs, so it counts toward the total in this same apply.
     let crashed = "mt_crashed_queued";
     write_task_record(
         &home,
@@ -5381,7 +5303,6 @@ async fn retention_keeps_the_newest_two_hundred_terminal_tasks() {
     root.shutdown().await.unwrap();
     let mut client = Client::new_version(&server, false, 3).await;
     create_task_provider(&mut client).await;
-    // 200 terminal tasks plus the one startup interrupted: the oldest goes.
     let gone = client
         .rpc("modality.task.status", json!({"task_id": oldest}))
         .await;
@@ -5399,7 +5320,6 @@ async fn retention_keeps_the_newest_two_hundred_terminal_tasks() {
         "succeeded"
     );
 
-    // The next terminal task pushes the next oldest out (A.4).
     let task = submit_task(
         &mut client,
         json!({"category": "image", "operation": "generate", "params": {"prompt": "n"}}),
@@ -5454,8 +5374,6 @@ async fn two_unhandled_tasks_receive_their_own_results() {
         || fixture.submits() >= 2 && fixture.waits() >= 2,
     )
     .await;
-    // The second job completes before the first, and each wait gets its own
-    // task id, so no submission-order pairing can produce the right results.
     gate.cancel();
     for task_id in [&first_id, &second_id] {
         let record = wait_terminal(&mut client, task_id).await;
@@ -5511,7 +5429,6 @@ async fn a_cancel_during_submit_reaches_the_accepted_job() {
         || fixture.submits() > 0,
     )
     .await;
-    // Cancel while `submit` is blocked, then let it return its handle.
     let cancel_id = client
         .send("modality.task.cancel", json!({"task_id": task_id}))
         .await;
@@ -5553,8 +5470,6 @@ async fn an_unload_during_submit_keeps_a_handle_for_the_next_generation() {
         || fixture.submits() > 0,
     )
     .await;
-    // The plugin unloads while `submit` is blocked; the adapter returns its
-    // handle within the grace.
     let release = {
         let submit_gate = submit_gate.clone();
         tokio::spawn(async move {
@@ -5570,7 +5485,6 @@ async fn an_unload_during_submit_keeps_a_handle_for_the_next_generation() {
     assert_eq!(stored["remote_handle"], format!("handle-{task_id}"));
     assert_eq!(fixture.submits(), 1);
 
-    // The next generation observes it without submitting again.
     let server = start_in(home.clone(), Some(fixture.clone())).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let finished = wait_terminal(&mut client, &task_id).await;
@@ -5589,8 +5503,6 @@ async fn node_path_is_bounded_before_reading_and_imported() {
     let mut client = Client::new_version(&server, false, 3).await;
     create_task_provider(&mut client).await;
 
-    // One byte over the submission budget is refused before the file is
-    // read, and nothing is written.
     let big = home.join("big.bin");
     let file = std::fs::File::create(&big).unwrap();
     file.set_len(dim_modality::MAX_SUBMISSION_BYTES + 1)
@@ -5668,8 +5580,6 @@ async fn params_files_is_reserved_for_the_validated_metadata() {
             .unwrap_or(0)
     };
 
-    // A caller's `params.files` is refused before the adapter's schema and
-    // before anything is written or submitted.
     let before = count();
     let refused = client
         .rpc(
@@ -5690,7 +5600,6 @@ async fn params_files_is_reserved_for_the_validated_metadata() {
     assert_eq!(count(), before, "a reserved params.files writes nothing");
     assert_eq!(fixture.submits(), 0, "the adapter is never called");
 
-    // A real submission records exactly the validated metadata.
     let inline = b"reserved inline bytes".to_vec();
     let task = submit_task(
         &mut client,
@@ -5714,7 +5623,6 @@ async fn params_files_is_reserved_for_the_validated_metadata() {
     assert!(files[1].get("node_path").is_none());
     wait_terminal(&mut client, task["task_id"].as_str().unwrap()).await;
 
-    // No files: the record carries an empty array.
     let empty = submit_task(
         &mut client,
         json!({"category": "image", "operation": "generate", "params": {"prompt": "e"}}),
@@ -5727,17 +5635,10 @@ async fn params_files_is_reserved_for_the_validated_metadata() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// OCR host tasks (decision 4): the target the build runs itself.
-// ---------------------------------------------------------------------------
-
 const OCR_PROVIDER: &str = "local";
 const OCR_MODEL: &str = "apple-vision";
-/// The base64 of `b"image"`: the boundary checks a media type, not the bytes.
 const IMAGE_BASE64: &str = "aW1hZ2U=";
 
-/// A stand-in helper speaking the process contract in shell, keyed by the
-/// input's name so one script covers every failure the mapping decides.
 fn fake_helper(directory: &std::path::Path) -> std::path::PathBuf {
     let path = directory.join("fake-ocr-helper.sh");
     std::fs::write(
@@ -5893,7 +5794,6 @@ fn ocr_submit(name: &str, mode: &str) -> Value {
     })
 }
 
-/// The bytes of one result file through `modality.task.result`.
 async fn result_bytes(client: &mut Client, task_id: &str, name: &str, length: usize) -> Vec<u8> {
     let reply = client
         .rpc(
@@ -5952,7 +5852,6 @@ async fn ocr_offers_the_local_target_and_configure_sets_the_default() {
         recognize["effective"],
         json!({"providerId": OCR_PROVIDER, "modelId": OCR_MODEL, "source": "default"})
     );
-    // A Provider model is not an OCR option.
     let refused = client
         .rpc(
             "modality.configure",
@@ -6052,8 +5951,6 @@ async fn data_carries_at_most_one_mebibyte_of_page_text() {
         .map(|page| page["page"].as_u64().unwrap())
         .collect();
     assert_eq!(numbers, [1, 2, 3]);
-    // Page one fits the 1 MiB budget; page two would cross it and keeps only
-    // its number, and so does page three.
     assert_eq!(pages[0]["text"].as_str().unwrap().len(), 600_000);
     assert!(pages[1].get("text").is_none(), "{data}");
     assert!(pages[2].get("text").is_none(), "{data}");
@@ -6063,7 +5960,6 @@ async fn data_carries_at_most_one_mebibyte_of_page_text() {
         .map(str::len)
         .sum();
     assert!(kept <= 1024 * 1024, "{kept} bytes of text recorded");
-    // The whole text is still in text.txt.
     let text = result_bytes(&mut client, &task_id, "text.txt", 1_048_576).await;
     assert_eq!(text.len(), 600_000);
 }
@@ -6148,8 +6044,6 @@ async fn helper_artifacts_that_are_not_regular_files_are_refused_without_blockin
             assert!(!text.contains("stolen"), "{name}: {text}");
         }
         let result_dir = home.join(format!("modality/tasks/{task_id}/result"));
-        // Artifacts published before the refused one are discarded; the
-        // storage's own dot-directories are infrastructure, not results.
         let leftovers = std::fs::read_dir(&result_dir)
             .map(|entries| {
                 entries
@@ -6183,8 +6077,6 @@ async fn an_oversized_helper_result_is_refused_before_it_is_read() {
     );
     assert!(done["result"].is_null(), "no result is written");
     let result_dir = home.join(format!("modality/tasks/{task_id}/result"));
-    // The small artifacts copied before the oversized page are discarded with
-    // it; the storage's own dot-directories are infrastructure, not results.
     let leftovers = std::fs::read_dir(&result_dir)
         .map(|entries| {
             entries
@@ -6225,11 +6117,6 @@ async fn a_failed_host_task_removes_its_work_directory() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The count hook of the flow below: after a work file is opened and counted,
-/// it records the size the count saw and, for `result.json` and
-/// `page-0001.png`, replaces that file under the same name. A copy from a
-/// second open would publish the replacement; a copy from the counted reader
-/// publishes the recorded size.
 struct ReplaceAfterCount {
     counted: Mutex<BTreeMap<String, u64>>,
 }
@@ -6274,8 +6161,6 @@ async fn the_host_path_publishes_the_bytes_the_cap_counted() {
     let counted = hook.counted.lock().unwrap().clone();
     assert_eq!(counted["page-0001.png"], 3, "{counted:?}");
     assert_eq!(counted["text.txt"], 12, "{counted:?}");
-    // Every published file has the size its count saw, and the total
-    // is the counted total: the replacements were never copied.
     let files = done["result"]["files"].as_array().unwrap();
     let mut total = 0;
     for file in files {
@@ -6289,7 +6174,6 @@ async fn the_host_path_publishes_the_bytes_the_cap_counted() {
         result_bytes(&mut client, &task_id, "page-0001.png", 65536).await,
         b"PNG"
     );
-    // data.pages describes the published result.json, not the replacement.
     let result_json = result_bytes(&mut client, &task_id, "result.json", 65536).await;
     let document: Value = serde_json::from_slice(&result_json).unwrap();
     let expected: Vec<Value> = document["pages"]
@@ -6351,8 +6235,6 @@ async fn cancel_stops_a_running_helper() {
     let mut client = Client::new_version(&server, false, 3).await;
     let task = submit_task(&mut client, ocr_submit("hang.png", "text")).await;
     let task_id = task["task_id"].as_str().unwrap().to_owned();
-    // The helper records its pid inside its work directory before sleeping,
-    // through a redirection that creates the file before `echo` fills it in.
     let pid_file = home.join("modality/tasks").join(&task_id).join("work/pid");
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let pid = loop {
@@ -6445,7 +6327,6 @@ async fn queued_ocr_keeps_its_input_after_the_source_is_removed() {
     let helper = fake_helper(&home);
     let server = start_with_helper(home.clone(), helper).await;
     let mut client = Client::new_version(&server, false, 3).await;
-    // Four hanging tasks occupy the category; the fifth waits in the queue.
     let mut hanging = Vec::new();
     for index in 0..4 {
         let mut submit = ocr_submit("hang.png", "text");
@@ -6547,26 +6428,13 @@ async fn ocr_is_absent_when_the_build_starts_no_helper() {
     std::fs::remove_dir_all(_home).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// The plugin-supplied OCR target (A.2.1): a fixture process row provides
-// `ocrHelper`, its `describe` reply is the test's, and the helper it names is
-// test code. No plugin package, engine or downloaded file is involved.
-// ---------------------------------------------------------------------------
-
 use rutis_bridge::session::{HostDispatch, Reply, Value as ServiceValue, host_key};
 
 const PP_OCR_MODEL: &str = "pp-ocr";
 
-/// The fixture `ocrHelper` service: its `describe` returns the JSON the test
-/// set, or `null`, and counts the calls so a flow can tell a task read it.
-/// Past the replies it is allowed, it answers with a future that never
-/// completes — a row that stops answering — and counts the reads dropped
-/// without an answer.
 #[derive(Clone, Default)]
 struct OcrHelperFixture {
     description: Arc<Mutex<Option<Value>>>,
-    /// The service's declared method kinds, as `HostDispatch::methods`
-    /// returns them.
     declared: Arc<Mutex<Value>>,
     describes: Arc<AtomicUsize>,
     replies: Arc<AtomicUsize>,
@@ -6577,8 +6445,6 @@ impl OcrHelperFixture {
     fn new(description: Option<Value>) -> Self {
         Self::declaring(description, json!({"describe": "async"}))
     }
-    /// A fixture whose service declares `declared` — `{ method: kind }`, as a
-    /// manifest's `provides` entry does.
     fn declaring(description: Option<Value>, declared: Value) -> Self {
         Self {
             description: Arc::new(Mutex::new(description)),
@@ -6595,15 +6461,12 @@ impl OcrHelperFixture {
     fn describes(&self) -> usize {
         self.describes.load(Ordering::SeqCst)
     }
-    /// Every `describe` from now on hangs.
     fn silent(&self) {
         self.replies.store(0, Ordering::SeqCst);
     }
-    /// The next `describe` answers; every one after it hangs.
     fn reply_once_then_silent(&self) {
         self.replies.store(self.describes() + 1, Ordering::SeqCst);
     }
-    /// How many hanging replies were given up on (a bound or a cancel).
     fn dropped(&self) -> usize {
         self.dropped.load(Ordering::SeqCst)
     }
@@ -6611,9 +6474,6 @@ impl OcrHelperFixture {
         self.activity.clone()
     }
 }
-/// Counts a pending `describe` answer dropped without one. `invoke` makes it
-/// and the answer future holds it, so giving up the read counts whether or not
-/// that future is ever polled.
 struct PendingRead(Arc<AtomicUsize>, Activity);
 impl Drop for PendingRead {
     fn drop(&mut self) {
@@ -6637,14 +6497,12 @@ impl HostDispatch for OcrHelperFixture {
             }));
         }
         let description = self.description.lock().unwrap().clone();
-        // An `async` method answers with a future (LightOcr §3).
         Ok(ServiceValue::future(async move {
             Ok(ServiceValue::Data(description.unwrap_or(Value::Null)))
         }))
     }
 }
 
-/// The fixture plugin's process row: it provides `ocrHelper` and nothing else.
 struct OcrHelperPlugin(OcrHelperFixture);
 impl Plugin for OcrHelperPlugin {
     type Deps = ();
@@ -6660,8 +6518,6 @@ impl Plugin for OcrHelperPlugin {
     }
 }
 
-/// A product profile with the fixture plugin installed beside the build's own
-/// OCR helper.
 async fn start_with_ocr_targets(
     home: std::path::PathBuf,
     helper: Option<std::path::PathBuf>,
@@ -6686,7 +6542,6 @@ async fn start_with_ocr_targets(
     .await
 }
 
-/// The `ocrHelper.describe` reply of A.2.1.
 fn ocr_description(
     contract: u32,
     executable: &std::path::Path,
@@ -6708,8 +6563,6 @@ fn write_script(path: &std::path::Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// A plugin directory with the stub helper and the file it reads at start; the
-/// stub writes the marker it read into `result.json` and `text.txt`.
 fn plugin_copy(root: &std::path::Path, name: &str, marker: &str) -> std::path::PathBuf {
     let directory = root.join(name);
     std::fs::create_dir_all(&directory).unwrap();
@@ -6739,9 +6592,6 @@ printf '{"ok":true,"pageCount":1}\n'
     directory
 }
 
-/// The test-owned gate the (c) flows name: it runs outside the plugin
-/// directory, marks the work directory ready, waits for the go marker, and
-/// then execs the stub the description named.
 fn ocr_gate(root: &std::path::Path) -> std::path::PathBuf {
     let gate = root.join("ocr-gate.sh");
     write_script(
@@ -6773,7 +6623,6 @@ exec /bin/sh "$stub" --input "$input" --artifacts "$artifacts" --output-mode "$m
     gate
 }
 
-/// A stub that refuses with a typed helper error: exit 2, one JSON line.
 fn refusing_stub(directory: &std::path::Path) -> std::path::PathBuf {
     let stub = directory.join("refuse.sh");
     write_script(
@@ -6786,7 +6635,6 @@ exit 2
     stub
 }
 
-/// A stub that exits unexpectedly: neither the success nor the error line.
 fn breaking_stub(directory: &std::path::Path) -> std::path::PathBuf {
     let stub = directory.join("break.sh");
     write_script(
@@ -6799,8 +6647,6 @@ exit 1
     stub
 }
 
-/// A stub that reads a file beside its plugin directory, outside any grant the
-/// description gives: under confinement the read fails and it exits 9.
 #[cfg(target_os = "macos")]
 fn leaking_stub(directory: &std::path::Path) -> std::path::PathBuf {
     let stub = directory.join("leak.sh");
@@ -6826,8 +6672,6 @@ printf '{"ok":true,"pageCount":1}\n'
     stub
 }
 
-/// An `ocr.recognize` submission naming the plugin target explicitly, with a
-/// fresh `client_task_id` so one test can run several tasks.
 fn plugin_ocr_submit(name: &str, mode: &str) -> Value {
     let mut submit = ocr_submit(name, mode);
     submit["model"] = json!({"providerId": OCR_PROVIDER, "modelId": PP_OCR_MODEL});
@@ -6980,8 +6824,6 @@ async fn ocr_plugin_target_is_absent_without_the_service() {
 async fn ocr_plugin_target_with_an_older_contract_is_unavailable() {
     let home = home("dm-ocr-plugin");
     let plugin = plugin_copy(&home, "pp-ocr-plugin", "plugin-copy");
-    // A newer contract changes the description's shape: an unknown field and
-    // no `args`. It must still say its contract and name its target.
     let mut newer = ocr_description(
         2,
         std::path::Path::new("/bin/sh"),
@@ -7033,8 +6875,6 @@ async fn ocr_plugin_target_with_an_older_contract_is_unavailable() {
         configured["error"]["message"], "The PP-OCR plugin needs an update",
         "{configured}"
     );
-    // A reply that says this build's contract but is not the strict
-    // description is no target at all.
     let mut malformed = ocr_description(
         1,
         std::path::Path::new("/bin/sh"),
@@ -7063,10 +6903,6 @@ async fn ocr_plugin_target_with_an_older_contract_is_unavailable() {
     assert_plugin_ocr_refused(&refused, recognize, "The PP-OCR plugin is not running");
 }
 
-/// A service that declares `describe` sync is never called: it reads as
-/// needing an update, so the target is listed unavailable and a submission
-/// fails with that reason. The kind is checked before the call, so a package
-/// built against the old form cannot block a thread.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ocr_plugin_target_declaring_describe_sync_needs_an_update() {
     let home = home("dm-ocr-plugin");
@@ -7131,7 +6967,6 @@ async fn ocr_plugin_removal_after_describe_keeps_the_admitted_task() {
     let work = work_of(&home, &task_id);
     wait_for_path(&work.join("ready")).await;
     assert!(fixture.describes() >= 2, "the task read the description");
-    // The provider is removed in the window between that read and the helper.
     fixture.set(None);
     let snapshot = client.rpc("modality.capabilities", json!({})).await;
     assert_ok(&snapshot);
@@ -7186,8 +7021,6 @@ async fn ocr_plugin_update_after_describe_runs_the_old_copy() {
     let task_id = task["task_id"].as_str().unwrap().to_owned();
     let work = work_of(&home, &task_id);
     wait_for_path(&work.join("ready")).await;
-    // The provider is updated in the window: later calls see the new copy, the
-    // admitted task keeps the description it read.
     fixture.set(Some(ocr_description(
         1,
         &gate,
@@ -7201,7 +7034,6 @@ async fn ocr_plugin_update_after_describe_runs_the_old_copy() {
         result_bytes(&mut client, &task_id, "text.txt", 65536).await,
         b"old-copy"
     );
-    // Later calls run the updated description: the new copy, directly.
     fixture.set(Some(ocr_description(
         1,
         std::path::Path::new("/bin/sh"),
@@ -7228,7 +7060,6 @@ async fn ocr_plugin_helper_failures_clear_the_work_directory() {
     let helper = fake_helper(&home);
     let server = start_with_ocr_targets(home.clone(), Some(helper), fixture.clone()).await;
     let mut client = Client::new_version(&server, false, 3).await;
-    // A typed refusal keeps the helper's code, mapped to the task vocabulary.
     fixture.set(Some(ocr_description(
         1,
         std::path::Path::new("/bin/sh"),
@@ -7245,7 +7076,6 @@ async fn ocr_plugin_helper_failures_clear_the_work_directory() {
         "{done}"
     );
     assert!(!work_of(&home, &task_id).exists(), "{done}");
-    // Any other exit is the helper's unexpected failure.
     fixture.set(Some(ocr_description(
         1,
         std::path::Path::new("/bin/sh"),
@@ -7312,16 +7142,12 @@ async fn ocr_plugin_helper_cannot_read_outside_its_read_set() {
     let helper = fake_helper(&home);
     let server = start_with_ocr_targets(home.clone(), Some(helper), fixture.clone()).await;
     let mut client = Client::new_version(&server, false, 3).await;
-    // The description's read set does not grant the file: the helper's read is
-    // denied and its exit fails the task.
     let task = submit_task(&mut client, plugin_ocr_submit("scan.png", "text")).await;
     let task_id = task["task_id"].as_str().unwrap().to_owned();
     let done = wait_terminal(&mut client, &task_id).await;
     assert_eq!(state_of(&done), "failed", "{done}");
     assert_eq!(done["error"]["code"], "executor_error", "{done}");
     assert!(!work_of(&home, &task_id).exists(), "{done}");
-    // Granting the directory makes the same stub succeed: the denial was the
-    // read set, not the stub.
     fixture.set(Some(ocr_description(
         1,
         std::path::Path::new("/bin/sh"),
@@ -7338,8 +7164,6 @@ async fn ocr_plugin_helper_cannot_read_outside_its_read_set() {
     );
 }
 
-/// A product profile with the fixture plugin and the fixture adapter: a flow
-/// that runs an image task beside a stalled OCR service.
 async fn start_with_ocr_targets_and_adapter(
     home: std::path::PathBuf,
     helper: Option<std::path::PathBuf>,
@@ -7366,8 +7190,6 @@ async fn start_with_ocr_targets_and_adapter(
     .await
 }
 
-/// `describe` is read only where the OCR target matters: an image task never
-/// calls it, and a snapshot calls it once, whatever the row does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_image_submit_never_reads_a_silent_ocr_helper() {
     let home = home("dm-ocr-plugin");
@@ -7380,8 +7202,6 @@ async fn an_image_submit_never_reads_a_silent_ocr_helper() {
             .await;
     let mut client = Client::new_version(&server, false, 3).await;
     create_task_provider(&mut client).await;
-    // The image task completes while `describe` never answers, and its path
-    // never reaches the service.
     let submit = json!({
         "category": "image", "operation": "generate",
         "params": {"prompt": "a cat"},
@@ -7397,8 +7217,6 @@ async fn an_image_submit_never_reads_a_silent_ocr_helper() {
         0,
         "an image task never reads ocrHelper"
     );
-    // The snapshot carries every category, the OCR one included, so it reads
-    // the service once and answers within the bound.
     let snapshot = client.rpc("modality.capabilities", json!({})).await;
     assert_ok(&snapshot);
     assert_eq!(
@@ -7426,9 +7244,6 @@ async fn an_image_submit_never_reads_a_silent_ocr_helper() {
     );
 }
 
-/// A row that never answers reads as absent, bounded: the snapshot lists no
-/// plugin target, Apple Vision is unchanged, and an explicit submit of the
-/// plugin target fails with the one runtime reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_ocr_helper_reads_as_absent() {
     let home = home("dm-ocr-plugin");
@@ -7472,8 +7287,6 @@ async fn a_silent_ocr_helper_reads_as_absent() {
             "Apple Vision keeps its platform reason: {recognize}"
         );
     }
-    // A submission of the plugin target reads once, gives up at the bound,
-    // and fails unavailable.
     let refused = client
         .rpc(
             "modality.task.submit",
@@ -7505,9 +7318,6 @@ async fn a_silent_ocr_helper_reads_as_absent() {
     .await;
 }
 
-/// A cancel while the start-time `describe` is pending settles the task
-/// `cancelled`, not `failed` with the absent reason, and the pending read is
-/// dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancel_during_the_start_time_describe_settles_cancelled() {
     let home = home("dm-ocr-plugin");
@@ -7518,7 +7328,6 @@ async fn a_cancel_during_the_start_time_describe_settles_cancelled() {
         &[plugin.join("stub.sh")],
         &[&plugin],
     )));
-    // The submit's read answers; the task's start-time read hangs.
     fixture.reply_once_then_silent();
     let helper = fake_helper(&home);
     let server = start_with_ocr_targets(home.clone(), Some(helper), fixture.clone()).await;
@@ -7719,9 +7528,6 @@ async fn browser_task_files_are_owned_and_chat_results_survive_task_retention() 
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The shipped batch script waits on the tasks it submitted, keeping each id
-/// with its destination: the shared queue would include other clients' work
-/// and miss this batch's tasks that already started.
 #[test]
 fn the_shipped_batch_waits_on_its_own_submissions() {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -7830,7 +7636,6 @@ exit 4
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
-/// A result larger than one page reads back byte for byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_result_read_across_pages_matches_the_file() {
     let bytes = vec![b'x'; 150_000];
@@ -7883,8 +7688,6 @@ async fn a_result_read_across_pages_matches_the_file() {
     assert_eq!(data, bytes);
 }
 
-/// A recorded result file that shrank on disk ends at its real tail instead
-/// of reporting the recorded size with more to come.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_result_read_of_a_shortened_file_ends_at_the_real_tail() {
     let fixture = Arc::new(FixtureAdapter::default());
@@ -7948,8 +7751,6 @@ async fn a_result_read_of_a_shortened_file_ends_at_the_real_tail() {
     }
 }
 
-/// A recorded result file that is gone reads as not found even when the
-/// request would not enter the page loop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_result_read_of_a_missing_file_is_not_found_even_without_a_page() {
     let fixture = Arc::new(FixtureAdapter::default());
@@ -7987,8 +7788,6 @@ async fn a_result_read_of_a_missing_file_is_not_found_even_without_a_page() {
     }
 }
 
-/// A recorded result file that is gone reads as not found even when the
-/// request starts at the recorded end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_result_read_of_a_missing_file_at_the_record_end_is_not_found() {
     let fixture = Arc::new(FixtureAdapter::default());
@@ -8023,10 +7822,6 @@ async fn a_result_read_of_a_missing_file_at_the_record_end_is_not_found() {
         "offset {end}, length 1: {reply}"
     );
 }
-
-// ---------------------------------------------------------------------------
-// The submission budget (#1878): every input shares one 100 MiB of raw bytes.
-// ---------------------------------------------------------------------------
 
 fn budget_home(prefix: &str) -> std::path::PathBuf {
     let home = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -8364,9 +8159,6 @@ async fn management_submissions_at_the_message_frame_boundary() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A bare WebSocket is not a protected local transport, so the management
-/// surface refuses a submission there; its frame boundary is
-/// `transport_limits::boundary_frames_and_oversized_frames_on_both_transports`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bare_websocket_refuses_a_management_submission() {
     let fixture = Arc::new(FixtureAdapter::default());

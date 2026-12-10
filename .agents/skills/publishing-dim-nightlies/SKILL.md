@@ -1,19 +1,28 @@
 ---
 name: publishing-dim-nightlies
-description: Prepares, publishes and verifies Dim nightly CLI releases for the curl channel. Use for nightly tag pushes, manual Actions runs or retention checks, not npm alpha releases.
+description: Prepare, publish, and verify Dim nightly CLI releases for the curl channel (tag push, manual Actions dispatch, or rolling release inspection). Not for npm alpha releases.
 ---
 
 # Publish a Dim nightly
 
-Read the [nightly release contract](../../../docs/release/README.md#nightly-curl-channel). Before creating a tag, check the target `origin/main` tree for `.github/workflows/nightly.yml` and `scripts/install-nightly.sh`. If either is absent, report [#2131](https://github.com/arcships/dim/issues/2131) as a prerequisite rather than using the alpha workflow.
+Channel constraints and retention rules live in [release rules](../../../docs/rules/release.md). Read `.github/workflows/nightly.yml` and `scripts/install-nightly.sh` directly for workflow details.
 
-Fetch `origin/main` and read remote tags with `git ls-remote --tags --refs origin 'refs/tags/v*-nightly.*'`. Use the `X.Y.Z` core from that commit's workspace version unless the user specifies another. Within that core, compare exact nightly suffixes numerically, including tags whose assets have expired. Start at `.1` or increment the largest `N`. A preparation request reports the proposed tag and source SHA without triggering a run.
+## Prerequisites and preparation
 
-For an authorized publication, choose one entry point:
+- Confirm `.github/workflows/nightly.yml` and `scripts/install-nightly.sh` exist on `origin/main`; if either is missing, report the missing prerequisite instead of using the alpha workflow.
+- Fetch `origin/main` and inspect remote nightly tags (`git ls-remote --tags --refs origin 'refs/tags/v*-nightly.*'`). Use the workspace `X.Y.Z` core unless specified otherwise, and pick `.1` or `max(N) + 1` numerically across all tags in that core (including expired ones).
+- **Preparation-only gate:** a preparation request reports only the proposed tag and target source SHA without pushing a tag or dispatching a workflow.
 
-- To publish the current `main` head by tag, push only the new tag. For a historical source, dispatch from `main` instead, so the historical workflow does not publish.
-- For a manual run, select `main` in **Publish curl nightly → Run workflow** and enter the unused tag. For a pinned source, check that the workflow on `origin/main` accepts `source`, then enter the full commit SHA. The run creates the tag; do not push it yourself. Verify the resulting tag's source before reporting the release.
+## Authorized publication entry points
 
-If the tag is taken, inspect its source and run; never move or reuse it. On failure, report the failed job and run URL without rerunning it or triggering a replacement build. Select the next number on the next release request.
+Choose one entry point when publication is authorized:
 
-On success, inspect the rolling `Nightly` release, not a release named after the build tag. Compare its title and asset sets to the published versions and retention rule across all version cores. Report the tag, source, release URL and verified platforms. Report mismatches rather than deleting releases by hand. No nightly step publishes to npm.
+- **Current `main` head by tag push:** push only the new `vX.Y.Z-nightly.N` tag. (Do not tag-push a historical commit; dispatch from `main` instead so the current workflow runs.)
+- **Manual Actions dispatch:** run **Publish curl nightly** from `main` with the unused tag (and full commit SHA in `source` when pinning a historical commit). Let the workflow create the tag; do not push it manually.
+
+## Prohibitions and verification
+
+- Never move or reuse a taken tag.
+- On failure, report the failed job and run URL; do not automatically rerun or trigger a replacement build (select the next number on the next request).
+- On success, inspect the rolling `Nightly` release against the retention rule and report the tag, source SHA, release URL, and verified platforms. Report mismatches instead of deleting releases by hand.
+- Nightly runs never publish to npm.

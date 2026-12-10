@@ -1,5 +1,3 @@
-//! Ctrl+C ends the interface even when the terminal stopped consuming its
-//! output: the exit never waits on a terminal that is not reading.
 use super::*;
 
 #[test]
@@ -95,14 +93,10 @@ fn keyboard_protocol_follows_the_screen_and_restores_both_stacks_on_exit() {
     }
 }
 
-/// The reported screen: the Goodbye panel reaches the terminal, and the
-/// terminal stops consuming output from then on. Two Ctrl+C presses still
-/// end the process with the interrupt status.
 #[test]
 fn ctrl_c_ends_the_interface_when_the_terminal_stops_reading_after_the_goodbye_panel() {
     let home = Home::new();
     let daemon = home.daemon(|wire| {
-        // No `ui.leaf.2`: the client runs the interface itself.
         wire.hello(&[]);
         let attach = wire.read("session.attach");
         wire.reply(&attach, attach_record(&attach));
@@ -142,9 +136,6 @@ fn ctrl_c_ends_the_interface_when_the_terminal_stops_reading_after_the_goodbye_p
     );
 }
 
-/// The terminal already stopped consuming output before the presses: the
-/// renderer is blocked on a full queue while the keys arrive. The exit ends
-/// the process the same way.
 #[test]
 fn ctrl_c_ends_the_interface_when_the_output_queue_is_already_full() {
     let home = Home::new();
@@ -172,12 +163,6 @@ fn ctrl_c_ends_the_interface_when_the_output_queue_is_already_full() {
         0,
         "the interface is not in raw mode"
     );
-    // Typing repaints the frame; unread, the queue fills and the renderer
-    // blocks on it before the presses. The plateau and the burst count vary
-    // by platform, so fill by observation: one silent burst can be a frame
-    // not yet painted, two in a row -- each allowed well past a repaint --
-    // mean the renderer cannot write. The first press clears the draft, the
-    // second one exits.
     let deadline = Instant::now() + PATIENCE;
     let mut bursts = 0;
     let mut waiting = terminal.unread();
@@ -216,8 +201,6 @@ fn ctrl_c_ends_the_interface_when_the_output_queue_is_already_full() {
     );
 }
 
-/// A store written by a later daemon: the CLI reports the storage note in the
-/// terminal, keeps the store and removes the note after reading it.
 #[test]
 fn an_incompatible_store_reports_the_startup_note() {
     let home = Home::new();
@@ -261,8 +244,6 @@ fn an_incompatible_store_reports_the_startup_note() {
     assert!(!home.0.join("rust/dimcode.sqlite.startup").exists());
 }
 
-/// A `--server` program that exits without a storage note keeps the
-/// requirement and the log location.
 #[test]
 fn a_server_that_exits_without_a_note_keeps_the_requirement() {
     let home = Home::new();
@@ -286,12 +267,10 @@ fn a_server_that_exits_without_a_note_keeps_the_requirement() {
     assert!(!stderr.contains("Cannot open native store"), "{stderr}");
 }
 
-/// The startup note path the client reads for `home`.
 fn startup_note(home: &Home) -> PathBuf {
     home.0.join("rust/dimcode.sqlite.startup")
 }
 
-/// A server that runs `script` and exits before the client connects.
 fn script_server(home: &Home, name: &str, script: &str) -> Command {
     let server = home.0.join(name);
     fs::write(&server, format!("#!/bin/sh\n{script}\nexit 1\n")).unwrap();
@@ -301,8 +280,6 @@ fn script_server(home: &Home, name: &str, script: &str) -> Command {
     command
 }
 
-/// Writes a private startup note whose header names `pid`; `$$` is the
-/// server's own pid, which is the child pid the client checks.
 fn note_script(note: &std::path::Path, pid: &str, body: &str) -> String {
     format!(
         "printf '%s\\n%s\\n' \"dimcode-startup-failure v1 pid={pid}\" '{body}' > '{note}'\nchmod 0600 '{note}'",
@@ -310,17 +287,12 @@ fn note_script(note: &std::path::Path, pid: &str, body: &str) -> String {
     )
 }
 
-/// The server's copy of the note it wrote, kept where the client's delete of
-/// the note itself cannot reach it: a test that rejects a note the client
-/// only ever removes has to name what was written.
 fn seen_note(note: &std::path::Path) -> PathBuf {
     let mut seen = note.as_os_str().to_owned();
     seen.push(".seen");
     PathBuf::from(seen)
 }
 
-/// The script step that keeps `seen_note(note)`, run after the note is
-/// written and its mode set.
 fn keep_note(note: &std::path::Path) -> String {
     format!(
         "cp -p '{note}' '{seen}'",
@@ -329,7 +301,6 @@ fn keep_note(note: &std::path::Path) -> String {
     )
 }
 
-/// The note's header line, which names the pid that wrote it.
 fn first_line(path: &std::path::Path) -> String {
     fs::read_to_string(path)
         .unwrap()

@@ -7,7 +7,9 @@ const documentation=/^docs\/|^[^/]+\.md$/;
 const cargoManifest=/(?:^|\/)Cargo\.toml$/;
 // The Windows-only boundary flows no other platform compiles (#2065): the
 // product files behind crates/dim-agent-capabilities/tests/file_storage_flow.rs,
-// tests/host_platform_windows_flow.rs and crates/dim-app-server/tests/named_pipe_flow.rs,
+// tests/host_platform_windows_flow.rs, tests/workspace_files.rs and
+// crates/dim-app-server/tests/named_pipe_flow.rs, the workspace write path in
+// crates/dim-agent-capabilities/src/workspace_tools/files.rs, files/edit.rs and files/write.rs,
 // the worktree removal refusal in crates/dim-app-server/src/worktrees.rs and its
 // flow in crates/dim-app-server/tests/worktree_removal_flow.rs, the test targets
 // that include them, and the runner that selects them. A file
@@ -20,7 +22,8 @@ const cargoManifest=/(?:^|\/)Cargo\.toml$/;
 // never runs, the daily sweep included.
 const windowsNative=[
   /^crates\/dim-agent-capabilities\/src\/(?:file_storage\.rs|file_storage\/|host_platform\.rs|host_platform\/)/,
-  /^crates\/dim-agent-capabilities\/tests\/(?:capabilities_flow|file_storage_flow|host_platform_windows_flow)\.rs$/,
+  /^crates\/dim-agent-capabilities\/src\/workspace_tools\/files(?:\.rs|\/(?:edit|write)\.rs)$/,
+  /^crates\/dim-agent-capabilities\/tests\/(?:capabilities_flow|file_storage_flow|host_platform_windows_flow|workspace_files)\.rs$/,
   /^crates\/dim-app-server\/src\/(?:lib|transport|pipe_client|cli|worktrees)\.rs$/,
   /^crates\/dim-app-server\/src\/storage\/timeline\.rs$/,
   /^crates\/dim-app-server\/tests\/(?:app_server_flow|named_pipe_flow|worktree_removal_flow|windows_output_isolation_flow)\.rs$/,
@@ -29,16 +32,8 @@ const windowsNative=[
 
 const rules=[
   [/^benchmarks\/baselines\/[^/]+\.json$/,[]],
-  [/^\.agents\/|^skills\/|^\.github\/(?:ISSUE_TEMPLATE\/|pull_request_template\.md$|PULL_REQUEST_TEMPLATE\.md$)/,[]],
-  [/^docs\/architecture\/rust-agent\/plugins\//,['xtask']],
-  [/^docs\/design\/appserver\/native-storage-format\.md$/,['rust']],
-  // scripts/tui-tmux.test.mjs reads this page and checks every scenario is documented.
-  [/^docs\/architecture\/tui-e2e\.md$/,['scripts']],
-  // crates/dim-event-hub tests compare their strings to its appendix blocks.
-  [/^docs\/design\/plugins\/EventHub\.md$/,['rust']],
-  // runtime/plugin-sdk.test.mjs compiles its fenced TypeScript blocks.
-  [/^docs\/typescript-plugin-authoring\.md$/,['rust','node']],
-  // The ADR check runs in the changes job; docs alone need no build group.
+  [/^(?:models|assets)\//,[]],
+  [/^\.agents\/|^\.github\/(?:ISSUE_TEMPLATE\/|pull_request_template\.md$|PULL_REQUEST_TEMPLATE\.md$)/,[]],
   [documentation,[]],
   [/^deny\.toml$|^LICENSE$/,['dependencies']],
   [/^web\/src\/features\/chat\/quote-cases\.json$/,['web','rust','windows']],
@@ -98,7 +93,7 @@ export function classify(files) {
   for (const file of files) {
     const rule=rules.find(([pattern])=>pattern.test(file));
     for (const group of rule?rule[1]:groups) needed.add(group);
-    if (cargoManifest.test(file)) needed.add('dependencies');
+    if (!documentation.test(file) && cargoManifest.test(file)) needed.add('dependencies');
     if (windowsNative.some(pattern=>pattern.test(file))) needed.add('windows_native');
   }
   return Object.fromEntries(groups.map(group=>[group,needed.has(group)]));

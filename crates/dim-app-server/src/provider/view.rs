@@ -1,4 +1,3 @@
-//! Safe edit snapshots are projected from one admitted Provider record.
 use super::*;
 use std::time::Instant;
 use tracing::Instrument;
@@ -42,24 +41,16 @@ pub struct ManagementProvider {
     pub info: ManagementInfo,
     pub models: Option<Vec<ManagementModel>>,
     pub preferences: BTreeMap<String, ModelPreferences>,
-    /// What a connection update did with the record's models, including an
-    /// enable that fills an empty bundled catalog or endpoint listing. Absent from reads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models_listed: Option<ModelsListed>,
 }
 
-/// What `provider.update` did with the record's models for a connection change.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelsListed {
-    /// It listed the new endpoint's models and stored them in the same write
-    /// as the endpoint.
     Listed,
-    /// The record keeps its models, which are the bundled catalog's.
     Bundled,
-    /// The driver cannot list models, so the connection was saved alone.
     Unsupported,
-    /// The record is disabled, so nothing was listed.
     Disabled,
 }
 
@@ -89,8 +80,6 @@ pub struct ManagementConnection {
     pub proxy_url: Option<String>,
     pub proxy_auth_configured: bool,
     pub timeout_ms: Option<u64>,
-    /// The prefix this Provider's listed ids carry, absent when it states
-    /// none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub glued_prefix: Option<String>,
 }
@@ -108,13 +97,8 @@ pub struct ManagementModel {
     pub actions: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint_override: Option<NewApiEndpoint>,
-    /// The model this entry's id stands for, when the provider says so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
-    /// The name `provider.catalog` publishes for this row, when it differs from
-    /// `model.displayName`: a client that picks models from this read shows
-    /// what the catalog shows, and an absent field means the display name is
-    /// already the one to show.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_name: Option<String>,
 }
@@ -270,9 +254,6 @@ impl ProviderService {
                     .model_config_overrides
                     .iter()
                     .any(|entry| entry.model_id == model.model_id);
-                // The set governs the entries the provider can use: an
-                // unavailable entry keeps the enablement it has, so the
-                // owner offers no toggle for it.
                 let mut actions = if effective.unavailable_reason.is_none() {
                     vec!["set_enabled", "edit"]
                 } else {
@@ -394,15 +375,9 @@ impl ProviderService {
                     .into_iter()
                     .zip(names)
                     .map(|(effective, name)| {
-                        // The account itself can be unavailable, a fact the
-                        // record does not hold; that reason stands on top of
-                        // the one the effective limits derive.
                         let unavailable_reason = unavailable.map(str::to_owned).or_else(|| {
                             effective.unavailable.map(|unavailable| unavailable.reason)
                         });
-                        // The set governs the entries the account can use: an
-                        // unavailable entry keeps the enablement it has, so the
-                        // owner offers no toggle for it.
                         let mut actions = if unavailable.is_some() {
                             Vec::new()
                         } else if unavailable_reason.is_none() {
@@ -670,11 +645,6 @@ impl ProviderService {
                 target: "dim_app_server::startup_timing", "provider.management.list.accounts"
             ))
             .await?;
-        if let Some(id) = &request.provider_id {
-            self.adopt_provider(id, cancel).await?;
-        }
-        let db = self.db.clone();
-        let bundled = self.bundled.clone();
         let target = request.provider_id.clone();
         let after = request.after.clone();
         let accounts_only = request.accounts_only;
@@ -684,106 +654,168 @@ impl ProviderService {
             .iter()
             .map(|d| (d.provider_id.clone(), d.display_name.clone()))
             .collect();
-        let (records, next) = self
-            .owned(cancel, move |cancel| {
-                Box::pin(async move {
-                    let timed = tracing::enabled!(
-                        target: "dim_app_server::startup_timing", tracing::Level::TRACE
-                    );
-                    let listing = db.run(move |connection| {
-                        let started = timed.then(Instant::now);
-                        let mut adoptions = Vec::new();
-                        let tx = connection.transaction().map_err(storage)?;
-                        let mut ids = if let Some(target) = &target {
-                            BTreeSet::from([target.clone()])
-                        } else {
-                            persistence::ids(&tx, &bundled)?
-                        };
-                        if target.is_none() {
-                            ids.extend(account_ids.keys().cloned());
-                        }
-                        let mut records = Vec::new();
-                        for id in ids {
-                            if id == LEGACY_CODEX_ID && !show_legacy {
-                                continue;
-                            }
-                            if after.as_ref().is_some_and(|after| &id <= after) {
-                                continue;
-                            }
-                            let header = persistence::header(&tx, &id)?;
-                            if target.is_none() {
-                                if header.is_none() && !account_ids.contains_key(&id) {
-                                    continue;
-                                }
-                                if let Some((_, body)) = &header {
-                                    if let Ok(body) = serde_json::from_str::<Value>(body) {
-                                        let account = account_ids.contains_key(&id)
-                                            || body["kind"] == "managed"
-                                            || matches!(
-                                                body["credentialAuthority"].as_str(),
-                                                Some("openai_codex" | "grok")
-                                            );
-                                        let display = account_ids
-                                            .get(&id)
-                                            .map(String::as_str)
-                                            .or_else(|| body["displayName"].as_str())
-                                            .unwrap_or_default();
-                                        if (accounts_only && !account)
-                                            || (!id.to_lowercase().contains(&query_text)
-                                                && !display.to_lowercase().contains(&query_text))
-                                        {
-                                            continue;
-                                        }
-                                    }
-                                } else if !id.to_lowercase().contains(&query_text)
-                                    && !account_ids.get(&id).is_some_and(|name| {
-                                        name.to_lowercase().contains(&query_text)
-                                    })
-                                {
-                                    continue;
-                                }
-                            }
-                            let adopting = timed.then(Instant::now);
-                            persistence::adopt(&tx, &id, &bundled, &cancel)?;
-                            if let Some(adopting) = adopting {
-                                adoptions.push(adopting.elapsed().as_micros());
-                            }
-                            let record = if header.is_some() {
-                                Some(
-                                    persistence::read(&tx, &id, persistence::Models::Header)
-                                        .map_err(ProviderError::from)
-                                        .and_then(|record| record.ok_or(ProviderError::NotFound)),
-                                )
+        let timed = tracing::enabled!(
+            target: "dim_app_server::startup_timing", tracing::Level::TRACE
+        );
+        enum PagePass {
+            Ready(
+                Vec<(
+                    String,
+                    Option<Result<PersistedProviderRecord, ProviderError>>,
+                )>,
+                Option<String>,
+            ),
+            Adopt(i64, Vec<String>),
+        }
+        let total_started = timed.then(Instant::now);
+        let mut total_read = Duration::ZERO;
+        let mut adopted = HashSet::new();
+        let mut adoptions = Vec::new();
+        let (records, next) = loop {
+            let db = self.db.clone();
+            let bundled = self.bundled.clone();
+            let target = target.clone();
+            let after = after.clone();
+            let query_text = query_text.clone();
+            let account_ids = account_ids.clone();
+            let seen_adopted = adopted.clone();
+            let (pass, elapsed) = self
+                .owned(cancel, move |cancel| {
+                    Box::pin(async move {
+                        db.run_read(move |connection| {
+                            let started = timed.then(Instant::now);
+                            let tx = connection.transaction().map_err(storage)?;
+                            let activation = persistence::catalog_activation(&tx)?;
+                            let mut ids = if let Some(target) = &target {
+                                BTreeSet::from([target.clone()])
                             } else {
-                                None
+                                persistence::ids(&tx, &bundled)?
                             };
-                            records.push((id, record));
-                            if records.len() > limit as usize {
-                                break;
+                            if target.is_none() {
+                                ids.extend(account_ids.keys().cloned());
                             }
+                            let mut records = Vec::new();
+                            let mut pending_adoptions = Vec::new();
+                            let mut matched = 0usize;
+                            for id in ids {
+                                if cancel.is_cancelled() {
+                                    return Err(storage("Provider listing cancelled"));
+                                }
+                                if id == LEGACY_CODEX_ID && !show_legacy {
+                                    continue;
+                                }
+                                if after.as_ref().is_some_and(|after| &id <= after) {
+                                    continue;
+                                }
+                                let header = persistence::header(&tx, &id)?;
+                                if target.is_none() {
+                                    if header.is_none() && !account_ids.contains_key(&id) {
+                                        continue;
+                                    }
+                                    if let Some((_, body)) = &header {
+                                        if let Ok(body) = serde_json::from_str::<Value>(body) {
+                                            let account = account_ids.contains_key(&id)
+                                                || body["kind"] == "managed"
+                                                || matches!(
+                                                    body["credentialAuthority"].as_str(),
+                                                    Some("openai_codex" | "grok")
+                                                );
+                                            let display = account_ids
+                                                .get(&id)
+                                                .map(String::as_str)
+                                                .or_else(|| body["displayName"].as_str())
+                                                .unwrap_or_default();
+                                            if (accounts_only && !account)
+                                                || (!id.to_lowercase().contains(&query_text)
+                                                    && !display
+                                                        .to_lowercase()
+                                                        .contains(&query_text))
+                                            {
+                                                continue;
+                                            }
+                                        }
+                                    } else if !id.to_lowercase().contains(&query_text)
+                                        && !account_ids.get(&id).is_some_and(|name| {
+                                            name.to_lowercase().contains(&query_text)
+                                        })
+                                    {
+                                        continue;
+                                    }
+                                }
+                                if header.is_some()
+                                    && !seen_adopted.contains(&id)
+                                    && persistence::needs_adopt(&tx, &id, &bundled, activation)?
+                                {
+                                    pending_adoptions.push(id);
+                                } else if pending_adoptions.is_empty() {
+                                    let record = if header.is_some() {
+                                        Some(
+                                            persistence::read(
+                                                &tx,
+                                                &id,
+                                                persistence::Models::Header,
+                                            )
+                                            .map_err(ProviderError::from)
+                                            .and_then(
+                                                |record| record.ok_or(ProviderError::NotFound),
+                                            ),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    records.push((id, record));
+                                }
+                                matched += 1;
+                                if matched > limit as usize {
+                                    break;
+                                }
+                            }
+                            if !pending_adoptions.is_empty() {
+                                return Ok((
+                                    PagePass::Adopt(activation, pending_adoptions),
+                                    started.map(|started| started.elapsed()),
+                                ));
+                            }
+                            let next = (records.len() > limit as usize)
+                                .then(|| records[limit as usize - 1].0.clone());
+                            records.truncate(limit as usize);
+                            Ok((
+                                PagePass::Ready(records, next),
+                                started.map(|started| started.elapsed()),
+                            ))
+                        })
+                        .await
+                        .map_err(ProviderError::from)
+                    })
+                })
+                .await?;
+            if let Some(read_elapsed) = elapsed {
+                total_read += read_elapsed;
+            }
+            match pass {
+                PagePass::Adopt(activation, ids) => {
+                    for id in ids {
+                        adopted.insert(id.clone());
+                        let adopting = timed.then(Instant::now);
+                        self.adopt_provider_at(&id, activation, cancel).await?;
+                        if let Some(adopting) = adopting {
+                            adoptions.push(adopting.elapsed().as_micros());
                         }
-                        let next = (records.len() > limit as usize)
-                            .then(|| records[limit as usize - 1].0.clone());
-                        records.truncate(limit as usize);
-                        tx.commit().map_err(storage)?;
-                        Ok((
-                            records,
-                            next,
-                            started.map(|started| (started.elapsed(), adoptions)),
-                        ))
-                    });
-                    let (records, next, timings) = listing.await?;
-                    // Log after releasing the writer so the log sink does not affect the lease.
-                    if let Some((transaction, adoptions)) = timings {
+                    }
+                }
+                PagePass::Ready(records, next) => {
+                    if let Some(total) = total_started {
                         tracing::trace!(target: "dim_app_server::startup_timing", parent: None,
-                            transaction_us = transaction.as_micros(), adoptions_us = ?adoptions,
+                            transaction_us = total.elapsed().as_micros(),
+                            read_us = total_read.as_micros(),
+                            adoptions_us = ?adoptions,
                             "provider.management.list.transaction"
                         );
                     }
-                    Ok::<_, ProviderError>((records, next))
-                })
-            })
-            .await?;
+                    break (records, next);
+                }
+            }
+        };
         let mut page = ManagementPage {
             drivers: management_drivers(),
             providers: Vec::new(),

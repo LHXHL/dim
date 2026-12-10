@@ -165,7 +165,6 @@ fn publish(staging: tempfile::TempDir, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Holds the existing native store's admission lock throughout offline maintenance.
 pub(super) fn lock_database(database: &Path) -> Result<fs::File> {
     let mut lock = database.as_os_str().to_os_string();
     lock.push(".lock");
@@ -184,11 +183,15 @@ pub(super) fn lock_database(database: &Path) -> Result<fs::File> {
     Ok(lease)
 }
 
-/// Exports a closed native store and every owned Session file into a new archive directory.
-/// Refuses a running owner, a missing owned file, or an existing destination.
 pub fn backup_store(database: PathBuf, destination: PathBuf) -> Result<()> {
     let database = database.canonicalize().map_err(error)?;
     let _lease = lock_database(&database)?;
+    if super::migrate::has_pending_cutover(&database) {
+        return Err(error(format!(
+            "native store at {} has an interrupted offline migration cutover; run `dimcode daemon migrate` to complete recovery",
+            database.display()
+        )));
+    }
     super::binding::needs_binding(&database, None)?;
     let connection = Connection::open(&database).map_err(error)?;
     validate(&connection)?;
@@ -249,8 +252,6 @@ pub fn backup_store(database: PathBuf, destination: PathBuf) -> Result<()> {
     publish(staging, &destination)
 }
 
-/// Validates an archive and atomically publishes a new native store directory.
-/// The destination must not exist; its database is named `dimcode.sqlite`.
 pub fn restore_store(archive: PathBuf, destination: PathBuf) -> Result<()> {
     let manifest: Manifest =
         serde_json::from_reader(open(&archive.join("manifest.json"))?.take(16 * 1024 * 1024))

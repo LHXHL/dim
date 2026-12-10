@@ -5,8 +5,6 @@ use dim_agent_types::{
 };
 use std::sync::Arc;
 
-/// The prepare/call pair and growing synthetic result from the #2499 replay,
-/// with wire-distinct before drafts and fixed tools/system on every request.
 pub fn pair(step: u64) -> [StoredEvent; 2] {
     let first = step * 2 + 1;
     let kind = |prepare: bool, variant: bool| {
@@ -101,7 +99,6 @@ pub fn pair(step: u64) -> [StoredEvent; 2] {
     [prepare, call]
 }
 
-/// Restore the storage shape of the v1/v2 parent in a disposable single-branch schema.
 pub async fn legacy_rows(client: &tokio_postgres::Client, version: i32, rows: &[StoredEvent]) {
     client.batch_execute("ALTER TABLE timeline_events DROP COLUMN request_refs; DROP TABLE timeline_request_content; ALTER TABLE timeline_branches DROP COLUMN title").await.unwrap();
     client

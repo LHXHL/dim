@@ -1,9 +1,6 @@
-//! The Timeline export (ADR 005 D3): one Session's whole Timeline as JSONL,
-//! read through this module's Timeline reader from one read-only snapshot.
-//! Lines and fields: docs/design/appserver/timeline-export.md §5.
 use super::{
     SqliteStorage,
-    codec::{CONTENT_BUDGET, Reader},
+    codec::{CONTENT_BUDGET_BYTES, Reader},
     sqlite::error,
     timeline::read_range,
 };
@@ -12,11 +9,8 @@ use dim_agent_types::AgentEvent;
 use serde::Serialize;
 use std::{io::Write, path::PathBuf, sync::Arc};
 
-/// The export version in the header; it rises only when a line kind or an
-/// envelope field is removed or changes meaning.
 const EXPORT_VERSION: u32 = 1;
-/// Events per read call.
-const PAGE: u64 = 256;
+const EVENTS_PER_PAGE: u64 = 256;
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -43,9 +37,6 @@ enum Line<'a> {
     },
 }
 
-/// Writes `session`'s whole Timeline in the database at `path` to `out`,
-/// without changing the database. A failed read leaves an incomplete stream
-/// without its terminal record.
 pub async fn export_timeline(path: PathBuf, session: &str, out: &mut impl Write) -> Result<()> {
     let (db, format) = SqliteStorage::open_read_only(path)?;
     let written = write(&db, format, session, out).await;
@@ -78,7 +69,11 @@ async fn write(
             db.path.display()
         )));
     }
-    let mut reader = Reader::new(CONTENT_BUDGET);
+    let mut reader = Reader::with_format(
+        CONTENT_BUDGET_BYTES,
+        format >= super::sqlite::FORMAT_BEFORE_CONTENT_COMPRESSION,
+        format >= super::sqlite::FORMAT,
+    );
     let branches = db.branches(session.to_owned()).await?;
     line(
         out,
@@ -108,7 +103,7 @@ async fn write(
         let mut expected = 1;
         let mut batch_end = 0;
         while next <= branch.sequence {
-            let last = branch.sequence.min(next + PAGE - 1);
+            let last = branch.sequence.min(next + EVENTS_PER_PAGE - 1);
             for record in read_range(db, &mut reader, &key, next..=last, false).await? {
                 let sequence = record.event.sequence;
                 if sequence != expected {

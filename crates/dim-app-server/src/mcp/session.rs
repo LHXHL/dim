@@ -1,9 +1,7 @@
-//! Session visibility and versioned MCP contributions. No registry or prompt ownership.
 use super::{
-    McpConnection, McpError, McpServerEntry, McpService, McpSource,
+    McpConnection, McpError, McpServerEntry, McpSource,
     server::{APP_MEDIA_TYPE, McpServerError, McpServerState, McpTool, ToolScope, ViewFailure},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::{
     host::{HostError, HostFuture, ToolExecutionContext},
     tool_registry::{
@@ -20,8 +18,7 @@ use dim_agent_types::{
     ToolSource,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
-use rutis::{Ctx, Error};
-use sha2::{Digest, Sha256};
+use rutis::{Ctx, Error, Event};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -30,9 +27,6 @@ use std::{
 use tokio::sync::watch;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-/// Requires the Session part in the profile and adds the per-server
-/// extension; McpPlugin, which the host places at the process, registers the
-/// part.
 pub fn install(builder: &mut AgentBuilder) {
     crate::register_names(builder.catalog_mut());
     builder
@@ -55,26 +49,12 @@ pub fn install(builder: &mut AgentBuilder) {
 pub enum McpSourceState {
     Disabled,
     Connecting,
-    Ready {
-        version: String,
-    },
-    Failed {
-        message: String,
-    },
-    /// The transport is gone but the last tools stay published and callable.
-    /// The reason is kept until a connection succeeds.
-    Disconnected {
-        message: String,
-    },
-    /// The server needs the user to sign in; clears by itself once the
-    /// server's credential changes.
-    AuthRequired {
-        expired: bool,
-    },
+    Ready { version: String },
+    Failed { message: String },
+    Disconnected { message: String },
+    AuthRequired { expired: bool },
 }
 impl McpSourceState {
-    /// `session.mcp` state name with its version and failure message. MCP owns
-    /// this vocabulary; the protocol projection only copies it.
     pub fn into_wire(self) -> (&'static str, Option<String>, Option<String>) {
         match self {
             Self::Disabled => ("disabled", None, None),
@@ -106,8 +86,22 @@ pub struct McpSessionState {
     pub closed: bool,
 }
 
-/// The mount read's reply (MCP Apps §4.1). `text` and `blob` are exclusive;
-/// `app` is the document's own `_meta.ui`, which the host applies.
+pub fn state_changes(session_id: &str) -> String {
+    format!("mcp/session/{session_id}")
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct McpStateChanged {
+    channel: String,
+}
+impl Event for McpStateChanged {
+    const NAME: &'static str = "mcp.state_changed";
+    type Value = ();
+    fn name(&self) -> &str {
+        &self.channel
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpWidgetResult {
@@ -126,8 +120,6 @@ pub struct McpWidgetResult {
     pub app: Option<dim_agent_types::JsonObject>,
 }
 
-/// A view's tool result (MCP Apps §4.2), `_meta` included. It is the reply to
-/// the client that asked; the Timeline's `ToolResult` is never built from it.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpAppCallResult {
@@ -140,9 +132,6 @@ pub struct McpAppCallResult {
     pub meta: Option<dim_agent_types::JsonObject>,
 }
 
-/// Why `session.mcp.app` did not answer (MCP Apps §4.3). The messages are the
-/// daemon's own: nothing a server answered reaches the reply, which can carry
-/// an endpoint or a credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum McpAppError {
     #[error("the tool declares no widget document")]
@@ -163,9 +152,6 @@ pub enum McpAppError {
 impl From<ViewFailure> for McpAppError {
     fn from(failure: ViewFailure) -> Self {
         match failure {
-            // A refused credential is the one answer that ends the entry's
-            // connection without running anything, on either side of the
-            // hand-off.
             ViewFailure::Refused(McpServerError::AuthRequired { .. })
             | ViewFailure::Refused(McpServerError::InsufficientScope(_))
             | ViewFailure::Unanswered(McpServerError::AuthRequired { .. })
@@ -176,12 +162,8 @@ impl From<ViewFailure> for McpAppError {
     }
 }
 
-/// The document a host is handed, which it caches and sandboxes (MCP Apps
-/// D11); a call's result has the connection's own size behavior.
-const MAX_APP_DOCUMENT: usize = 4 * 1024 * 1024;
+const MAX_APP_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 
-/// An entry's connection serves a request only while it can open or hold one.
-/// Every other state is a refusal nothing was sent on (MCP Apps §5).
 fn usable(state: McpServerState) -> bool {
     matches!(
         state,
@@ -189,7 +171,6 @@ fn usable(state: McpServerState) -> bool {
     )
 }
 
-/// Management view, without credentials, transport handles or registry access.
 pub struct McpSession {
     files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
     session_id: String,
@@ -198,26 +179,16 @@ pub struct McpSession {
     names: Mutex<BTreeMap<String, PublishedTool>>,
     state: StateCell<McpSessionState>,
     ctx: Ctx,
-    /// The Session instance, which names its tool provider changes.
     session: InstanceId,
     refresh: watch::Sender<()>,
     stopped: CancellationToken,
 }
 
-/// What the Session holds for one entry of its selection: the tools it
-/// published to the model and the connection generation they came from. A
-/// view's mount read and call use the same generation, so a replaced one
-/// cannot serve a view a tool list the entry no longer declares.
 struct Published {
     set: Arc<ToolSourceSet>,
     connection: Arc<McpConnection>,
 }
 
-/// A published tool name and what a mount read resolves it to. The Session
-/// keeps the names of an entry it stopped publishing — disabled, connecting,
-/// failed or awaiting sign-in — so a view mounted from an earlier `tool/call`
-/// fact learns that its entry is unusable (`mcp_unavailable`) instead of that
-/// the name is unknown (`mcp_app_absent`, MCP Apps §4.3).
 #[derive(Clone)]
 struct PublishedTool {
     server: String,
@@ -226,24 +197,30 @@ struct PublishedTool {
 impl PublicService for McpSession {}
 #[rutis::service]
 impl McpSession {
-    /// This Session's entries and their states: what the `mcpSession`
-    /// face's `state` reads.
     pub fn state(&self) -> McpSessionState {
         self.state.get()
     }
-    /// The state watch Rust callers read beside the face's snapshot.
-    #[service(skip)]
-    pub fn subscribe(&self) -> watch::Receiver<McpSessionState> {
-        self.state.subscribe()
-    }
-    /// Requests rediscovery, including external file edits and failed connections.
-    /// Completion is reflected in state and B's ToolSourcesView, not this return.
     pub fn refresh(&self) -> Result<(), McpError> {
         if self.stopped.is_cancelled() {
             return Err(McpError::Closed);
         }
         self.refresh.send_replace(());
         Ok(())
+    }
+    fn update_state(&self, update: impl FnOnce(&mut McpSessionState)) {
+        self.state.update(update);
+        self.state_changed();
+    }
+    fn set_state(&self, state: McpSessionState) {
+        self.state.set(state);
+        self.state_changed();
+    }
+    fn state_changed(&self) {
+        if let Err(error) = self.ctx.emit(McpStateChanged {
+            channel: state_changes(&self.session_id),
+        }) {
+            tracing::warn!(%error, "failed to publish mcp.state_changed");
+        }
     }
     fn publish(
         &self,
@@ -262,7 +239,11 @@ impl McpSession {
                 names.retain(|_, tool| tool.server != id);
                 for tool in &set.tools {
                     if let Some(origin) = published_tool(&tool.definition) {
-                        names.insert(tool.definition.name.clone(), origin);
+                        names.insert(tool.definition.name.clone(), origin.clone());
+                        names.insert(
+                            dim_agent_capabilities::mcp_names::legacy(&origin.server, &origin.name),
+                            origin,
+                        );
                     }
                 }
                 entries.insert(id.to_owned(), Published { set, connection });
@@ -271,7 +252,7 @@ impl McpSession {
                 entries.remove(id);
             }
         }
-        self.state.update(|state| {
+        self.update_state(|state| {
             state.servers.insert(id.to_owned(), status);
         });
         drop(names);
@@ -281,7 +262,7 @@ impl McpSession {
     fn remove(&self, id: &str) {
         let mut entries = self.entries.lock().unwrap();
         entries.remove(id);
-        self.state.update(|state| {
+        self.update_state(|state| {
             state.servers.remove(id);
         });
         drop(entries);
@@ -295,11 +276,6 @@ impl McpSession {
         }
     }
 
-    /// The widget a published tool declares (MCP Apps D4): its entry, the
-    /// server's own tool name, the document that entry's connection serves,
-    /// and the tool definition a host applies to the view. What the
-    /// `mcpSession` face's `widget` answers; a dropped call cancels the
-    /// document read.
     pub async fn widget(
         &self,
         published: String,
@@ -354,7 +330,7 @@ impl McpSession {
             (None, Some(blob)) => base64::decoded_len_estimate(blob.len()),
             _ => return Err(McpAppError::Unsupported),
         };
-        if size > MAX_APP_DOCUMENT {
+        if size > MAX_APP_DOCUMENT_BYTES {
             return Err(McpAppError::Unsupported);
         }
         Ok(McpWidgetResult {
@@ -372,11 +348,6 @@ impl McpSession {
         })
     }
 
-    /// One tool call on one entry of this Session, on that entry's own
-    /// connection (MCP Apps D5). It is the user's action on an enabled entry,
-    /// not an agent decision: no branch admits it and it writes no fact. What
-    /// the `mcpSession` face's `call` answers; a dropped call cancels the
-    /// server request.
     pub async fn call(
         &self,
         server: String,
@@ -439,7 +410,7 @@ pub struct McpSessionPlugin {
     identity: Key<dim_agent_runtime::SessionScope>,
     session: InstanceId,
     mcp: Key<McpSession>,
-    directory: Key<McpService>,
+    directory: Key<super::McpOperations>,
     config: Key<SessionScope>,
     loader: Key<SessionLoader>,
     lifecycle: Key<SessionLifecycle>,
@@ -452,7 +423,7 @@ impl McpSessionPlugin {
             identity: names.key()?,
             session: names.instance(SESSION_GROUP)?,
             mcp: names.key()?,
-            directory: super::owner_key(),
+            directory: super::management_key(),
             config: names.key()?,
             loader: names.key()?,
             lifecycle: names.key()?,
@@ -488,9 +459,9 @@ impl DynPlugin for McpSessionPlugin {
             let loader = ctx.require_at(&self.loader)?;
             let session = ctx.require_at(&self.lifecycle)?;
             let tools = ctx.require_at(&self.tools)?;
-            let project = directory.settings.project_root(Path::new(&config.cwd));
+            let project = directory.project_root(Path::new(&config.cwd));
             let settings = super::config::settings_changes(ctx)?;
-            let applied = directory.publication.applied();
+            let applied = directory.applied();
             let stopped = ctx.cancellation_token();
             let owner = Arc::new(McpSession {
                 files: ctx.get_at(&self.files),
@@ -499,7 +470,7 @@ impl DynPlugin for McpSessionPlugin {
                     ctx.clone(),
                     loader,
                     self.session,
-                    (*session).clone(),
+                    ctx.require_at(&self.identity)?,
                 ),
                 entries: Mutex::default(),
                 names: Mutex::default(),
@@ -513,13 +484,13 @@ impl DynPlugin for McpSessionPlugin {
             let tasks = TaskTracker::new();
             let cleanup = owner.clone();
             let drain = tasks.clone();
-            let publication = directory.publication.clone();
+            let publication = directory.clone();
             ctx.effect(move || async move {
                 drain.close();
                 drain.wait().await;
                 cleanup.entries.lock().unwrap().clear();
                 cleanup.names.lock().unwrap().clear();
-                cleanup.state.set(McpSessionState {
+                cleanup.set_state(McpSessionState {
                     closed: true,
                     ..Default::default()
                 });
@@ -527,7 +498,7 @@ impl DynPlugin for McpSessionPlugin {
                 Ok(())
             })?;
             ctx.provide_at(self.mcp.clone(), owner.clone())?;
-            tools.register_source(ctx, "mcp", Arc::new(Sources(owner.clone())))?;
+            ToolRegistry::register_source(&tools, ctx, "mcp", Arc::new(Sources(owner.clone())))?;
             let workers = tasks.clone();
             tasks.spawn(async move {
                 tokio::select! {
@@ -546,44 +517,31 @@ impl DynPlugin for McpSessionPlugin {
     }
 }
 
-/// What makes a Session re-read its selection: a settings write, a change
-/// the publisher applied (including external file edits), or a refresh.
 struct Changes {
     settings: watch::Receiver<()>,
     applied: watch::Receiver<BTreeMap<super::McpSource, super::McpApplication>>,
     refresh: watch::Receiver<()>,
 }
 
-/// One entry of the Session's selection that its reconcile keeps active.
 struct Active {
     entry: McpServerEntry,
     cancel: CancellationToken,
-    /// The generation this entry's discovery acquired, kept for as long as the
-    /// entry stays selected: a refresh replaces the discovery without leaving
-    /// the generation with no lease, which would retire it (ADR 004) and with
-    /// it the start backoff the generation recorded.
     lease: Arc<Lease>,
 }
 
-/// The generation an entry's discovery holds. `reconcile` keeps one per active
-/// entry; the discovering task keeps the connection in it.
 #[derive(Default)]
 struct Lease(Mutex<Option<Arc<McpConnection>>>);
 impl Lease {
     fn hold(&self, connection: &Arc<McpConnection>) {
         *self.0.lock().unwrap() = Some(connection.clone());
     }
-    /// Drops the hold: a discovery that ended on its own error leaves nothing
-    /// using the generation, so it retires (ADR 004).
     fn release(&self) {
         *self.0.lock().unwrap() = None;
     }
 }
 
-/// Publishes the entry as `Connecting` and runs one discovery for it with
-/// `cancel` and `lease`.
 fn start_discovery(
-    directory: &Arc<McpService>,
+    directory: &Arc<super::McpOperations>,
     owner: &Arc<McpSession>,
     project: Option<usize>,
     id: &str,
@@ -591,7 +549,7 @@ fn start_discovery(
     lease: &Arc<Lease>,
     tasks: &TaskTracker,
 ) {
-    owner.state.update(|state| {
+    owner.update_state(|state| {
         state
             .servers
             .insert(id.to_owned(), McpSourceState::Connecting);
@@ -607,7 +565,7 @@ fn start_discovery(
 }
 
 async fn reconcile(
-    directory: Arc<McpService>,
+    directory: Arc<super::McpOperations>,
     owner: Arc<McpSession>,
     project: Option<usize>,
     session: &SessionLifecycle,
@@ -629,7 +587,7 @@ async fn reconcile(
         };
         match catalog {
             Ok(catalog) => {
-                owner.state.update(|state| state.catalog_error = None);
+                owner.update_state(|state| state.catalog_error = None);
                 let entries = catalog.servers;
                 active.retain(|id, active| {
                     let keep = !active.cancel.is_cancelled()
@@ -684,9 +642,7 @@ async fn reconcile(
                 }
             }
             Err(error) => {
-                owner
-                    .state
-                    .update(|state| state.catalog_error = Some(error.to_string()));
+                owner.update_state(|state| state.catalog_error = Some(error.to_string()));
             }
         }
         force = tokio::select! {
@@ -704,7 +660,7 @@ async fn reconcile(
 }
 
 async fn discover(
-    directory: Arc<McpService>,
+    directory: Arc<super::McpOperations>,
     owner: Arc<McpSession>,
     project: Option<usize>,
     id: String,
@@ -734,12 +690,9 @@ async fn discover(
             if let Some(credential) = credential.as_mut() {
                 credential.borrow_and_update();
             }
-            // Mark the current state seen: a wake below then means something
-            // changed while the attempt ran or after it.
             let _ = state.borrow_and_update();
             let refused = match connection.tools(&cancel).await {
                 Err(McpServerError::AuthRequired { expired }) => Some(expired),
-                // Refused for scope while discovering: sign in again (§5.7).
                 Err(McpServerError::InsufficientScope(_)) => Some(false),
                 result => {
                     let tools = match result {
@@ -755,8 +708,6 @@ async fn discover(
                             let set = published.clone().map(|set| (set, connection.clone()));
                             match connection.state() {
                                 McpServerState::Failed => {
-                                    // A start failure: keep the last tools,
-                                    // and try again when the cooldown ends.
                                     owner.publish(
                                         &id,
                                         set,
@@ -774,8 +725,6 @@ async fn discover(
                                     continue 'discover;
                                 }
                                 McpServerState::Disconnected => {
-                                    // The transport is gone. The last tools
-                                    // stay callable; the next use reconnects.
                                     owner.publish(
                                         &id,
                                         set,
@@ -799,9 +748,6 @@ async fn discover(
                     if matches!(connection.state(), McpServerState::Closed) {
                         return Err(McpError::Unavailable);
                     }
-                    // A new connection is a new discovery even when it declares
-                    // the same tools: a client caches a view's document under
-                    // this version (MCP Apps D3).
                     let current = connection.generation();
                     if previous.as_ref() != Some(&tools) || current != generation {
                         let version = uuid::Uuid::new_v4().to_string();
@@ -926,8 +872,6 @@ async fn discover(
     }
     .await;
     let withdrawn = held.take().is_some_and(|held| held.withdrawn());
-    // The replacement owns the slot once this discovery is cancelled; only a
-    // discovery that ended on its own error releases the generation.
     if result.is_err() && !cancel.is_cancelled() {
         lease.release();
     }
@@ -948,10 +892,6 @@ async fn discover(
     }
 }
 
-/// Wait until another attempt can succeed: a start-failure cooldown ends, a
-/// caller reconnects the server, or the credential changes. With
-/// `after_cooldown`, only a state that is still a cooling failure waits; a
-/// state that already left it retries at once.
 async fn wait_for_attempt(
     cancel: &CancellationToken,
     state: &mut watch::Receiver<McpServerState>,
@@ -987,8 +927,6 @@ async fn wait_for_attempt(
     }
 }
 
-/// The next change of the server's OAuth credential, and whether it now
-/// holds tokens; never resolves for a server without OAuth.
 async fn credential_change(
     credential: Option<&mut watch::Receiver<bool>>,
 ) -> Result<bool, McpError> {
@@ -1002,8 +940,6 @@ async fn credential_change(
     Ok(*credential.borrow_and_update())
 }
 
-/// What a mount read resolves a published contribution to: its entry and the
-/// server's own tool name, as the producer recorded them.
 fn published_tool(definition: &ToolDefinition) -> Option<PublishedTool> {
     let metadata = definition.metadata.as_ref()?;
     Some(PublishedTool {
@@ -1012,8 +948,6 @@ fn published_tool(definition: &ToolDefinition) -> Option<PublishedTool> {
     })
 }
 
-/// A tool whose visibility excludes the model is published to no model: only
-/// a view of its server may call it (MCP Apps D7).
 fn model_visible(tool: &McpTool) -> bool {
     tool.ui
         .as_ref()
@@ -1037,16 +971,7 @@ pub(super) fn contribution(
     session_id: String,
     provenance: McpToolProvenance,
 ) -> Arc<ToolContribution> {
-    let mut hash = Sha256::new();
-    hash.update((id.len() as u64).to_be_bytes());
-    hash.update(id.as_bytes());
-    hash.update(tool.name.as_bytes());
-    let label: String = format!("{id}_{}", tool.name)
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
-        .take(15)
-        .collect();
-    let name = format!("mcp_{label}_{}", URL_SAFE_NO_PAD.encode(hash.finalize()));
+    let name = dim_agent_capabilities::mcp_names::mint(&provenance.origin.server, id, &tool.name);
     Arc::new(ToolContribution {
         definition: ToolDefinition {
             name,
@@ -1080,8 +1005,6 @@ struct McpToolHandler {
     server: String,
     connection: Arc<McpConnection>,
     original: String,
-    /// The server's own `annotations.readOnlyHint`. It is a hint, so it orders
-    /// this handler's calls and never relaxes the call's risk.
     read_only: bool,
     provenance: McpToolProvenance,
     stopped: CancellationToken,

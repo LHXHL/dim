@@ -1,19 +1,26 @@
-//! The Session guide entry is the design's A.6 code block, byte for byte.
 #[test]
-fn the_entry_is_the_design_code_block() {
-    let design = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/design/plugins/EventHub.md"
-    ))
-    .unwrap();
-    let section = design.split("### A.6").nth(1).expect("the design has A.6");
-    let block = section
-        .split("```text\n")
-        .nth(1)
-        .expect("A.6 has the entry's code block")
-        .split("\n```")
-        .next()
-        .unwrap();
-    assert_eq!(dim_event_hub::ENTRY, block);
-    assert_eq!(dim_event_hub::ENTRY.len(), 953);
+fn entry_matches_fixture_and_protocol_markers() {
+    let expected = include_str!("fixtures/entry.txt").trim_end_matches(['\r', '\n']);
+    let texts = dim_event_hub::EventHubTexts::default();
+    assert_eq!(dim_event_hub::ENTRY, expected);
+    assert_eq!(texts.entry, expected);
+    assert!(
+        !dim_event_hub::ENTRY.contains(['\n', '\r']),
+        "the guide entry is one line"
+    );
+    for token in [
+        "<dim-event ",
+        "source=",
+        "type=",
+        "id=",
+        "file",
+        "bytes",
+        "truncated=\"true\"",
+        "<dim-event-guide ",
+    ] {
+        assert!(
+            dim_event_hub::ENTRY.contains(token),
+            "the guide entry names `{token}`"
+        );
+    }
 }

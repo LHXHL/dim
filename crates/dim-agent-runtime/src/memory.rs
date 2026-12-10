@@ -1,7 +1,3 @@
-//! Process-level allocator backstop for long-lived Sessions. Structural work
-//! keeps live state small; glibc can still retain freed arenas, so trim only
-//! when RSS is already large and at most once per few seconds.
-
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU64, Ordering};
 

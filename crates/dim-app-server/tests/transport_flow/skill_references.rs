@@ -1,13 +1,10 @@
-//! An operator's `/skill:<name>` token loads that Skill with the same input,
-//! before the model is asked; `$skill: <name>` still loads for input written
-//! before the token (`docs/design/plugins/Skills.md` §9).
 use super::*;
 use dim_agent_capabilities::adapters::EchoModel;
 use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::{HostFuture, ModelConnection, ModelDriver, ModelStream},
     skill_settings::{SkillSettings, SkillSettingsHost},
-    skills::{self, MemorySkillSettings, SkillsCatalog, SkillsCatalogBinding},
+    skills::{self, MemorySkillSettings, SkillsCatalog, SkillsManagement},
 };
 use dim_agent_runtime::PartRegistry;
 use dim_agent_runtime::SessionLines;
@@ -19,13 +16,11 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, DynPlugin, Effect, Key, TypeKey};
 use std::sync::Mutex;
 
-/// Mounts the Skills catalog in the test host, which has no home plugins,
-/// and keeps it so a test can change enablement.
 struct CatalogHost {
     platform: Arc<dim_agent_capabilities::host_platform::HostPlatform>,
     settings: Arc<dyn SkillSettings>,
     parts: Key<PartRegistry>,
-    catalog: Arc<Mutex<Option<Arc<SkillsCatalog>>>>,
+    catalog: Arc<Mutex<Option<Arc<SkillsManagement>>>>,
 }
 impl DynPlugin for CatalogHost {
     fn name(&self) -> &str {
@@ -42,27 +37,24 @@ impl DynPlugin for CatalogHost {
             )?;
             let catalog = skills::SkillsCatalogPlugin::mount(
                 ctx,
-                (
-                    self.platform.clone(),
-                    Arc::new(SkillSettingsHost(self.settings.clone())),
-                ),
+                self.platform.clone(),
+                Arc::new(SkillSettingsHost(self.settings.clone())),
+                None,
             )
             .await?;
-            ctx.provide_at(dim_agent_capabilities::skills::owner_key(), catalog.clone())?;
-            let binding = Arc::new(SkillsCatalogBinding::new(catalog.clone()));
-            ctx.provide_as::<SkillsCatalogBinding>(binding.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("skillsCatalog"),
-                binding,
+            let management = Arc::new(SkillsManagement::new(catalog.clone()));
+            ctx.provide_at(
+                dim_agent_capabilities::skills::management_key(),
+                management.clone(),
             )?;
+            ctx.provide_as::<SkillsCatalog>(catalog)?;
             skills::register_parts(ctx, &parts)?;
-            *self.catalog.lock().unwrap() = Some(catalog);
+            *self.catalog.lock().unwrap() = Some(management);
             Ok(Effect::Done)
         })
     }
 }
 
-/// Answers like the mock model and keeps each request for inspection.
 #[derive(Default)]
 struct Recording(
     Mutex<Vec<Arc<ModelRequest>>>,
@@ -91,8 +83,6 @@ impl ModelDriver for Recording {
     }
 }
 impl Recording {
-    /// The texts of the last user message of the last request, skipping
-    /// runtime state and rules appended after it.
     fn last_user_texts(&self) -> Vec<String> {
         let requests = self.0.lock().unwrap();
         let request = requests.last().expect("a model request");
@@ -113,8 +103,6 @@ impl Recording {
     }
 }
 
-/// A home the product server can own: a canonical native home and its rust
-/// root, so a Skill's file path is the one the test wrote.
 fn home(name: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let home = std::path::PathBuf::from("/tmp")
@@ -124,7 +112,6 @@ fn home(name: &str) -> std::path::PathBuf {
     home.canonicalize().unwrap()
 }
 
-/// Writes the project Skill `name` and returns the project directory.
 fn project_skill(
     home: &std::path::Path,
     name: &str,
@@ -145,7 +132,7 @@ fn project_skill(
 fn build(
     home: &std::path::Path,
     model: Arc<Recording>,
-    catalog: Arc<Mutex<Option<Arc<SkillsCatalog>>>>,
+    catalog: Arc<Mutex<Option<Arc<SkillsManagement>>>>,
 ) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
@@ -155,9 +142,9 @@ fn build(
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
-    builder.session_data_value(Arc::new(dim_agent_capabilities::permission::CommandRules(
-        Arc::new(dim_agent_capabilities::permission::NoCommandRules),
-    )));
+    builder.session_value(Arc::new(
+        dim_agent_capabilities::permission::PermissionRules::empty(),
+    ));
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
     dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_app_server::collaboration::install(&mut builder);
@@ -206,32 +193,68 @@ async fn serve_with(builder: AgentBuilder, database: Option<std::path::PathBuf>)
     .unwrap()
 }
 
+async fn prepare_catalog(
+    home: &std::path::Path,
+    catalog: &Arc<Mutex<Option<Arc<SkillsManagement>>>>,
+) {
+    let catalog = catalog.lock().unwrap().clone().expect("catalog mounted");
+    let project = home.join("project");
+    let mut last_error = None;
+    let loaded = tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            match catalog
+                .refresh(skills::RefreshTarget {
+                    project: Some(project.clone()),
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok((_, issues)) => {
+                    assert!(
+                        issues.is_empty(),
+                        "the project Skill catalog has issues: {issues:?}"
+                    );
+                    return;
+                }
+                Err(error @ skills::SkillsError::RootUnreadable { .. }) => {
+                    last_error = Some(error);
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => panic!("failed to refresh the project Skill catalog: {error}"),
+            }
+        }
+    })
+    .await;
+    if loaded.is_err() {
+        panic!("the project Skill catalog did not load: {last_error:?}");
+    }
+}
+
 async fn launch(
     home: &std::path::Path,
     model: Arc<Recording>,
-) -> (RunningServer, Arc<Mutex<Option<Arc<SkillsCatalog>>>>) {
-    let catalog: Arc<Mutex<Option<Arc<SkillsCatalog>>>> = Default::default();
+) -> (RunningServer, Arc<Mutex<Option<Arc<SkillsManagement>>>>) {
+    let catalog: Arc<Mutex<Option<Arc<SkillsManagement>>>> = Default::default();
     let server = serve_with(build(home, model, catalog.clone()), None).await;
+    prepare_catalog(home, &catalog).await;
     (server, catalog)
 }
 
-/// A server that keeps its Sessions in `database`, for a restart.
 async fn launch_in_database(
     home: &std::path::Path,
     model: Arc<Recording>,
     database: &std::path::Path,
-) -> (RunningServer, Arc<Mutex<Option<Arc<SkillsCatalog>>>>) {
-    let catalog: Arc<Mutex<Option<Arc<SkillsCatalog>>>> = Default::default();
+) -> (RunningServer, Arc<Mutex<Option<Arc<SkillsManagement>>>>) {
+    let catalog: Arc<Mutex<Option<Arc<SkillsManagement>>>> = Default::default();
     let server = serve_with(
         build(home, model, catalog.clone()),
         Some(database.to_owned()),
     )
     .await;
+    prepare_catalog(home, &catalog).await;
     (server, catalog)
 }
 
-/// Creates a Session in `cwd`, returning the client, its id and the runtime
-/// Session.
 async fn session(
     server: &RunningServer,
     cwd: &std::path::Path,
@@ -254,7 +277,6 @@ async fn session(
     (client, id, session)
 }
 
-/// The operator inputs of `main`, oldest first.
 async fn operator_inputs(session: &dim_agent_runtime::Session) -> Vec<InputMessageData> {
     branch_events(session, "main", ..)
         .await
@@ -278,7 +300,6 @@ fn texts(input: &InputMessageData) -> Vec<String> {
         .collect()
 }
 
-/// The text of a Skill block the test wrote.
 fn block(name: &str, description: &str, body: &str, file: &std::path::Path) -> String {
     format!(
         "<dim-skill name=\"{name}\">\nSkill: {name}\nDescription: {description}\nFile: {}\n\nInstructions:\n{body}\n</dim-skill>",
@@ -288,14 +309,13 @@ fn block(name: &str, description: &str, body: &str, file: &std::path::Path) -> S
 
 fn listed_skills(session: &dim_agent_runtime::Session) -> Vec<skills::SkillSummary> {
     session
-        .service::<skills::SkillsBranch>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<skills::SkillsBranch>())
         .unwrap()
         .list()
         .unwrap()
 }
 
-/// The names of the Skills the input's blocks loaded, in order: the operator's
-/// text comes first and every block after it names its Skill.
 fn loaded(input: &InputMessageData) -> Vec<String> {
     texts(input)
         .into_iter()
@@ -307,7 +327,6 @@ fn loaded(input: &InputMessageData) -> Vec<String> {
         .collect()
 }
 
-/// Submits `text` and returns the input the server wrote for it.
 async fn submitted(
     client: &mut Client,
     id: &str,
@@ -474,8 +493,6 @@ async fn a_branch_prompt_gets_no_block() {
         )
         .await;
     assert_ok(&submitted);
-    // The branch position is read from the settled branch, so the turn's
-    // model output cannot still be streaming over it.
     let idle = client
         .rpc("session.idle", json!({"sessionId": id, "branchId": "main"}))
         .await;
@@ -709,7 +726,6 @@ async fn steering_a_queued_reference_keeps_one_block() {
         texts(&recorded)
     );
 
-    // A queued input is steered with the content it was submitted with.
     let withdrawn = client
         .rpc(
             "session.input.withdraw",

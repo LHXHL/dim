@@ -1,13 +1,6 @@
 use super::*;
 use dim_agent_runtime::testing::{branch_events, chain_events};
 
-/// A stored write grant lets the next write run without an approval prompt;
-/// removing it makes the next write ask again. Both write paths are relative
-/// to the Session workspace and name a file that does not exist yet, so the
-/// admitted write and the later ask also pin the daemon's canonical
-/// resolution. An outside read asks until a read grant admits it. Grant
-/// matching is covered by `permission_flow`, and the stored rows by
-/// `storage_flow`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_grant_admits_the_next_write_until_it_is_removed() {
     use dim_agent_capabilities::{
@@ -146,8 +139,6 @@ async fn a_session_grant_admits_the_next_write_until_it_is_removed() {
     assert_eq!(approval_requests(&session).await, 1);
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "granted");
 
-    // An outside read asks; a read grant added for the Session admits the
-    // recheck after the answer.
     let read = json!({
         "sessionId":sid,"branchId":"main",
         "text":format!("tool:read {}", json!({"path":read_outside}))
@@ -196,7 +187,6 @@ async fn a_session_grant_admits_the_next_write_until_it_is_removed() {
     };
     assert!(read_content.contains("read grant target"), "{read_content}");
 
-    // The read grant covers the next outside read without an approval.
     let before = approval_requests(&session).await;
     assert_ok(&client.rpc("session.submit", read).await);
     assert_ok(&client.rpc("session.idle", branch).await);

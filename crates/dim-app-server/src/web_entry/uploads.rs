@@ -1,6 +1,6 @@
 use super::*;
 use axum::extract::{Multipart, Path, Query};
-use dim_agent_capabilities::{host::SessionFiles, methods::SessionMethods};
+use dim_agent_capabilities::host::SessionFiles;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
@@ -59,7 +59,11 @@ async fn receive(
     image: bool,
     multipart: &mut Multipart,
 ) -> Result<serde_json::Value, RpcError> {
-    let index = site.hub.with_rpc(|rpc| rpc.index.clone())?;
+    let loader = site.hub.with_rpc(|rpc| rpc.loader.clone())?;
+    let index = site
+        .ctx
+        .get::<crate::agents::AgentIndex>()
+        .ok_or_else(RpcError::reloading)?;
     let usage = index.acquire(&session).await?;
     let directory = tempfile::Builder::new()
         .prefix("upload-")
@@ -109,16 +113,11 @@ async fn receive(
     {
         return Err(RpcError::invalid("Only one file is accepted"));
     }
-    let methods = usage
-        .session
-        .session_service::<SessionMethods>()
-        .map_err(RpcError::from)?;
-    let provider = methods
-        .provider("attachment.import")
-        .ok_or_else(RpcError::unknown_method)?;
     let cancel = site.stopping.child_token();
     let _cancel_on_drop = cancel.clone().drop_guard();
-    let accepted = provider.accept(
+    let accepted = crate::methods::session_call(
+        &loader,
+        &usage.session,
         "attachment.import".into(),
         json!({"sessionId": session, "path": path, "image": image}),
         None,
@@ -149,15 +148,12 @@ pub(super) async fn download(
             "Origin is not allowed",
         );
     }
-    let files = match site.hub.with_rpc(|rpc| rpc.ctx.get::<SessionFiles>()) {
-        Ok(Some(files)) => files,
-        _ => {
-            return error(
-                StatusCode::NOT_FOUND,
-                "file_missing",
-                "Session file is unavailable",
-            );
-        }
+    let Some(files) = site.ctx.get::<SessionFiles>() else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "file_missing",
+            "Session file is unavailable",
+        );
     };
     let cancel = site.stopping.child_token();
     let first = match files
@@ -209,6 +205,86 @@ pub(super) async fn download(
         .into_response()
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct WorkspaceImage {
+    path: String,
+}
+
+pub(super) async fn workspace_image(
+    State(site): State<Arc<Site>>,
+    Path(session): Path<String>,
+    headers: HeaderMap,
+    Query(image): Query<WorkspaceImage>,
+) -> Response {
+    if !site.authenticated(&headers) {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Web authentication required",
+        );
+    }
+    if headers.contains_key(header::ORIGIN) && !site.origin_allowed(&headers) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "origin_denied",
+            "Origin is not allowed",
+        );
+    }
+    if cfg!(not(unix)) {
+        return error(
+            StatusCode::NOT_IMPLEMENTED,
+            "workspace_image_unsupported",
+            "Previewing workspace image paths is not supported on this platform",
+        );
+    }
+    let unavailable = || {
+        error(
+            StatusCode::NOT_FOUND,
+            "file_missing",
+            "Workspace image is unavailable",
+        )
+    };
+    let Some(index) = site.ctx.get::<crate::agents::AgentIndex>() else {
+        return unavailable();
+    };
+    let Ok(usage) = index.acquire(&session).await else {
+        return unavailable();
+    };
+    let Ok(_permit) = site.hub.uploads.try_acquire() else {
+        return error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "files_busy",
+            "File transfer limit reached",
+        );
+    };
+    let cwd = usage.session.config().cwd.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        use std::path::Path;
+        dim_agent_capabilities::workspace_tools::files::read_workspace_image(
+            Path::new(&cwd),
+            Path::new(&image.path),
+            crate::storage::MAX_SESSION_FILE_BYTES,
+        )
+    })
+    .await;
+    let Ok(Some((kind, bytes))) = result else {
+        return unavailable();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, kind.media_type()),
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::HeaderName::from_static("cross-origin-resource-policy"),
+                "same-origin",
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 async fn management(
     site: &Site,
     method: &str,
@@ -216,10 +292,14 @@ async fn management(
     cancel: CancellationToken,
 ) -> Result<serde_json::Value, RpcError> {
     let table = site.hub.with_rpc(|rpc| rpc.management.clone())?;
-    let provider = table
-        .provider(method)
-        .ok_or_else(RpcError::unknown_method)?;
-    let accepted = provider.accept(method.into(), params, None, cancel, |_| {})?;
+    let accepted = crate::methods::ManagementMethods::call(
+        &table,
+        method.into(),
+        params,
+        None,
+        cancel,
+        |_| {},
+    )?;
     let result = accepted.reply.await.map_err(|_| RpcError::interrupted())?;
     let _ = accepted.settled.await;
     result
@@ -391,16 +471,15 @@ pub(super) async fn attach_result(
         .await?;
         let source: dim_agent_types::TaskFileSource =
             serde_json::from_value(source).map_err(|error| RpcError::invalid(error.to_string()))?;
-        let index = site.hub.with_rpc(|rpc| rpc.index.clone())?;
+        let index = site
+            .ctx
+            .get::<crate::agents::AgentIndex>()
+            .ok_or_else(RpcError::reloading)?;
         let usage = index.acquire(&session).await?;
-        let methods = usage
-            .session
-            .session_service::<SessionMethods>()
-            .map_err(RpcError::from)?;
-        let provider = methods
-            .provider("attachment.import")
-            .ok_or_else(RpcError::unknown_method)?;
-        let accepted = provider.accept(
+        let loader = site.hub.with_rpc(|rpc| rpc.loader.clone())?;
+        let accepted = crate::methods::session_call(
+            &loader,
+            &usage.session,
             "attachment.import".into(),
             json!({"sessionId":session,"path":source.path,"image":source.image}),
             None,

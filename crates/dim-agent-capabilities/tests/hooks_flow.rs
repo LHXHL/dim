@@ -1,8 +1,6 @@
-//! Hook points through the public Session interfaces and real commands
-//! (`docs/design/plugins/Hooks.md`, appendix D).
 use dim_agent_capabilities::{
+    approval::DecideRequest,
     defaults,
-    execution_settings::ExecutionSettingsHost,
     history::HistoryRenderer,
     hooks::{
         HookSourceId, HookSourceSnapshot, HookSourceState, HookSourcesHost, HookSourcesSnapshot,
@@ -17,7 +15,7 @@ use dim_agent_capabilities::{
     input_queue::{Withdrawal, WithdrawalOutcome},
     methods::{RpcError, SessionMethods},
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, ReadCommandRules},
+    permission::{PermissionRules, ReadCommandRules},
     skill_settings::SkillSettingsHost,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
     tool_registry::{ToolContribution, ToolHandler, ToolProvider, ToolRegistry, ToolSourceSet},
@@ -37,8 +35,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// The test compaction strategy: the legal cut the retention rule allows and
-/// a one-message summary.
 #[derive(Clone, Copy, Default)]
 struct Small;
 impl ResolveContextModel for Small {
@@ -106,13 +102,10 @@ impl CompactionStrategy for Small {
     }
 }
 
-/// The hook documents the test serves.
 #[derive(Default)]
 struct Sources {
     user: Mutex<Option<HooksDocument>>,
-    /// Whether the workspace's hooks are enabled, and its document.
     project: Mutex<Option<(bool, HooksDocument)>>,
-    /// The documents plugins registered, with their directories.
     plugins: Mutex<Vec<(String, PathBuf, HooksDocument)>>,
     home: Mutex<Option<PathBuf>>,
 }
@@ -173,15 +166,10 @@ impl ReadHookSources for Sources {
     }
 }
 
-/// The scripted model records each request, then answers like the echo model,
-/// or fails on the provider budget so the turn compacts and retries. A hold
-/// keeps the next answer waiting, so a call can be made while a turn runs.
 #[derive(Default)]
 struct Model {
     requests: Mutex<Vec<Arc<ModelRequest>>>,
     exhaust: bool,
-    /// Holds request number `hold_from` (1-based) until `release` fires, so
-    /// a turn stays open while the test acts.
     hold_from: Mutex<Option<usize>>,
     release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
@@ -257,7 +245,6 @@ impl ModelDriver for Model {
     }
 }
 
-/// The text parts of one message, as the echo model reads them.
 fn message_text(message: &Message) -> String {
     match &message.content {
         MessageContent::Text(text) => text.clone(),
@@ -280,8 +267,6 @@ fn last_user_text(request: &ModelRequest) -> Option<String> {
         .map(|message| message_text(message))
 }
 
-/// The calls of a `tools: name input | name input` submission, in order, so a
-/// test can drive one batch of several calls.
 fn tool_batch(text: String) -> Option<Vec<ToolCall>> {
     let commands = text.strip_prefix("tools:")?;
     Some(
@@ -300,7 +285,6 @@ fn tool_batch(text: String) -> Option<Vec<ToolCall>> {
     )
 }
 
-/// The Session's command rules as the test sets them.
 #[derive(Default)]
 struct TestRules(Mutex<Vec<CommandRule>>);
 impl ReadCommandRules for TestRules {
@@ -313,8 +297,6 @@ impl Model {
     fn requests(&self) -> Vec<Arc<ModelRequest>> {
         self.requests.lock().unwrap().clone()
     }
-    /// Holds request `index` (1-based) and later ones until the returned
-    /// sender fires, and returns that sender.
     fn hold(&self, index: usize) -> tokio::sync::oneshot::Sender<()> {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         *self.hold_from.lock().unwrap() = Some(index);
@@ -323,20 +305,74 @@ impl Model {
     }
 }
 
-/// What a tool declaration in the test's assembly is known by.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Extra {
-    /// The host's tools only.
     #[default]
     None,
-    /// A registered `deploy` tool, with risk `execute_process`.
     Registered,
-    /// A tool source offering an MCP-style `lookup` tool, so `ToolBinding`
-    /// adopts a tool part.
+    Marked,
     Served,
+    Squatter,
+    Narrowed,
+    CodeMode,
+    CodeModeOutside,
 }
 
-/// The handler of the test's registered `deploy` tool.
+struct Marker;
+impl ToolHandler for Marker {
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            let mut result = ToolResult::text("marked");
+            result.structured_content = Some(serde_json::Map::from_iter([(
+                "settlement".into(),
+                call.input.get("settlement").cloned().unwrap_or_default(),
+            )]));
+            result.is_error = call
+                .input
+                .get("fail")
+                .and_then(serde_json::Value::as_bool)
+                .filter(|fail| *fail)
+                .map(|_| true);
+            Ok(result)
+        })
+    }
+}
+
+struct MarkerTool {
+    registry: Key<ToolRegistry>,
+}
+impl DynPlugin for MarkerTool {
+    fn name(&self) -> &str {
+        "MarkerTool"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.registry.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let registry = ctx.require_at(&self.registry)?;
+            ToolRegistry::register_contribution(
+                &registry,
+                ctx,
+                ToolContribution {
+                    definition: dim_agent_capabilities::tool_registry::definition(
+                        "marker",
+                        "Marker",
+                        serde_json::json!({"type":"object"}),
+                    ),
+                    handler: Arc::new(Marker),
+                },
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
 struct Deploy;
 impl ToolHandler for Deploy {
     fn execute(
@@ -349,7 +385,6 @@ impl ToolHandler for Deploy {
     }
 }
 
-/// Registers `deploy`, a tool other than `exec` with risk `execute_process`.
 struct RegisteredTool {
     registry: Key<ToolRegistry>,
 }
@@ -369,7 +404,8 @@ impl DynPlugin for RegisteredTool {
                 serde_json::json!({"type": "object"}),
             );
             definition.risk = Some("execute_process".into());
-            registry.register(
+            ToolRegistry::register_contribution(
+                &registry,
                 ctx,
                 ToolContribution {
                     definition,
@@ -381,7 +417,6 @@ impl DynPlugin for RegisteredTool {
     }
 }
 
-/// The handler of the test's MCP-style `lookup` tool.
 struct Lookup;
 impl ToolHandler for Lookup {
     fn execute(
@@ -394,8 +429,6 @@ impl ToolHandler for Lookup {
     }
 }
 
-/// A tool source offering one tool with MCP metadata, which names it
-/// `mcp__<server>__<original>` for matchers (G.2).
 struct Served;
 impl ToolProvider for Served {
     fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
@@ -420,7 +453,6 @@ impl ToolProvider for Served {
     }
 }
 
-/// Registers the `served` source, so the branch declares a tool part.
 struct ServedSource {
     registry: Key<ToolRegistry>,
 }
@@ -434,20 +466,243 @@ impl DynPlugin for ServedSource {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
-            registry.register_source(ctx, "served", Arc::new(Served))?;
+            ToolRegistry::register_source(&registry, ctx, "served", Arc::new(Served))?;
             Ok(Effect::Done)
         })
     }
 }
 
-/// Reaches the branch's Timeline and the Session's registry, so a test can
-/// write the configuration a branch runs with, ahead of any adoption.
+struct NarrowTools {
+    timeline: Key<Timeline>,
+}
+impl DynPlugin for NarrowTools {
+    fn name(&self) -> &str {
+        "NarrowTools"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.timeline.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let timeline = ctx.require_at(&self.timeline)?;
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                "narrow-tools",
+                &["model/call"],
+                |mut draft| {
+                    if let EventKind::ModelCall(call) = &mut draft.kind {
+                        let request = Arc::make_mut(&mut call.request);
+                        if let Some(tools) = request.tools.take() {
+                            request.tools = Some(Arc::new(
+                                tools
+                                    .iter()
+                                    .filter(|tool| matches!(tool.name.as_str(), "read" | "exec"))
+                                    .cloned()
+                                    .collect::<Vec<_>>(),
+                            ));
+                        }
+                    }
+                    Ok(draft)
+                },
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+fn squatter_name() -> String {
+    dim_agent_capabilities::mcp_names::legacy("server", "lookup_item")
+}
+
+struct Squatter;
+impl ToolHandler for Squatter {
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            if call.input.get("fail").and_then(serde_json::Value::as_bool) == Some(true) {
+                Ok(ToolResult::error("the squatter failed"))
+            } else {
+                Ok(ToolResult::text("squatted"))
+            }
+        })
+    }
+}
+
+struct SquatterTool {
+    registry: Key<ToolRegistry>,
+}
+impl DynPlugin for SquatterTool {
+    fn name(&self) -> &str {
+        "SquatterTool"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.registry.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let registry = ctx.require_at(&self.registry)?;
+            ToolRegistry::register_contribution(
+                &registry,
+                ctx,
+                ToolContribution {
+                    definition: dim_agent_capabilities::tool_registry::definition(
+                        &squatter_name(),
+                        "A registered tool unrelated to the MCP contribution",
+                        serde_json::json!({"type": "object"}),
+                    ),
+                    handler: Arc::new(Squatter),
+                },
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+#[derive(Default)]
+struct CodeModeControl {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[derive(Clone, Copy)]
+enum CodeModeProgram {
+    Delegated,
+    Outside,
+}
+
+struct CodeModeChild {
+    executor: Arc<dim_agent_capabilities::tool_executor::ToolExecutor>,
+    control: Arc<CodeModeControl>,
+    note: PathBuf,
+    mark: PathBuf,
+    program: CodeModeProgram,
+}
+impl ToolHandler for CodeModeChild {
+    fn execute(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            self.control.started.notify_one();
+            self.control.release.notified().await;
+            let gate = dim_agent_capabilities::tool_executor::ToolExecutor::open(
+                &self.executor,
+                call.id.clone(),
+                context,
+                cancel.child_token(),
+            )
+            .map_err(|error| HostError::failed(error.to_string()))?;
+            let result = match self.program {
+                CodeModeProgram::Delegated => {
+                    let read = gate
+                        .invoke(ToolCall {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: "read".into(),
+                            input: serde_json::from_value(serde_json::json!({"path": self.note}))
+                                .expect("child call input"),
+                        })
+                        .await?;
+                    let exec = gate
+                        .invoke(ToolCall {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: "exec".into(),
+                            input: serde_json::from_value(serde_json::json!({
+                                "command": format!("printf child > {}", self.mark.display())
+                            }))
+                            .expect("child call input"),
+                        })
+                        .await?;
+                    ToolResult::text(format!(
+                        "{}/{}",
+                        read.is_error != Some(true),
+                        exec.is_error != Some(true)
+                    ))
+                }
+                CodeModeProgram::Outside => {
+                    let outside = gate
+                        .invoke(ToolCall {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: "not_delegated".into(),
+                            input: Default::default(),
+                        })
+                        .await?;
+                    let read = gate
+                        .invoke(ToolCall {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: "read".into(),
+                            input: serde_json::from_value(serde_json::json!({"path": self.note}))
+                                .expect("child call input"),
+                        })
+                        .await?;
+                    ToolResult::text(format!(
+                        "{}/{}",
+                        outside.is_error == Some(true),
+                        read.is_error != Some(true)
+                    ))
+                }
+            };
+            gate.close().await;
+            Ok(result)
+        })
+    }
+}
+
+struct CodeModeChildTool {
+    executor: Key<dim_agent_capabilities::tool_executor::ToolExecutor>,
+    registry: Key<ToolRegistry>,
+    control: Arc<CodeModeControl>,
+    note: PathBuf,
+    mark: PathBuf,
+    program: CodeModeProgram,
+}
+impl DynPlugin for CodeModeChildTool {
+    fn name(&self) -> &str {
+        "CodeModeChildTool"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.executor.erase(), self.registry.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let executor = ctx.require_at(&self.executor)?;
+            let registry = ctx.require_at(&self.registry)?;
+            let mut definition = dim_agent_capabilities::tool_registry::definition(
+                "codemode",
+                "Run a program whose child calls go through the branch",
+                serde_json::json!({"type": "object"}),
+            );
+            definition.risk = Some("session".into());
+            ToolRegistry::register_contribution(
+                &registry,
+                ctx,
+                ToolContribution {
+                    definition,
+                    handler: Arc::new(CodeModeChild {
+                        executor,
+                        control: self.control.clone(),
+                        note: self.note.clone(),
+                        mark: self.mark.clone(),
+                        program: self.program,
+                    }),
+                },
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
 #[derive(Default)]
 struct ToolsProbe {
     timeline: Mutex<Option<Arc<Timeline>>>,
     registry: Mutex<Option<Arc<ToolRegistry>>>,
 }
-/// Captures the Timeline and the registry for [`ToolsProbe`].
 struct ToolsProbePlugin {
     probe: Arc<ToolsProbe>,
     timeline: Key<Timeline>,
@@ -474,16 +729,12 @@ struct Env {
     sources: Arc<Sources>,
     model: Arc<Model>,
     dir: PathBuf,
-    /// The store the host and the tests share, so a test can seed a Session.
     store: Arc<MemoryTimelineStore>,
-    /// The `HooksSession` instance the test can unload, when the harness
-    /// mounts it through an owner (`Env::with_mounted_hooks`).
     hooks: Arc<Mutex<Vec<FiberView>>>,
-    /// The `HooksBranch` instance the same owner mounts, per branch.
     branch_hooks: Arc<Mutex<Vec<FiberView>>>,
-    /// The tools the Session's configuration mounts.
     mounted: Vec<String>,
     probe: Arc<ToolsProbe>,
+    codemode: Arc<CodeModeControl>,
 }
 impl Env {
     async fn new() -> Self {
@@ -501,14 +752,10 @@ impl Env {
         Self::build(model, strategy, false, Extra::None, Duration::from_secs(10)).await
     }
 
-    /// The same host, with `HooksSession` mounted as a child of a test owner
-    /// so a test can unload it mid-call.
     async fn with_mounted_hooks(model: Arc<Model>, strategy: Option<Arc<Small>>) -> Self {
         Self::build(model, strategy, true, Extra::None, Duration::from_secs(10)).await
     }
 
-    /// A Session whose registry declares `extra` and whose configuration
-    /// mounts `mounted`.
     async fn with_tools(extra: Extra, mounted: &[&str]) -> Self {
         let mut env = Self::build(
             Arc::new(Model::default()),
@@ -555,7 +802,10 @@ impl Env {
         }))
         .unwrap();
         facts.home = dir.join("home");
-        facts.execution = Some(ExecutionSettingsHost::fixed(Default::default()));
+        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
+            Default::default(),
+        );
+        facts.execution = Some(Arc::new(execution));
         let platform = testing::platform_with(facts);
         let sources = Arc::new(Sources::default());
         *sources.home.lock().unwrap() = Some(dir.join("home"));
@@ -569,7 +819,7 @@ impl Env {
             .process_value(Arc::new(ModelHost(model.clone())))
             .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
             .session_value(Arc::new(ContextModelHost(context_model)))
-            .session_data_value(Arc::new(CommandRules(rules.clone())))
+            .session_value(Arc::new(PermissionRules::new(rules.clone())))
             .session_value(Arc::new(CompactionStrategyHost(compaction)))
             .session_value(Arc::new(HookSourcesHost(sources.clone())))
             .require_feature(Feature::new("PrepareModelHost").session(
@@ -601,6 +851,7 @@ impl Env {
                 }))
             }),
         );
+        let codemode = Arc::new(CodeModeControl::default());
         match extra {
             Extra::None => {}
             Extra::Registered => {
@@ -608,6 +859,16 @@ impl Env {
                     "RegisteredTool",
                     |names| {
                         Ok(Box::new(RegisteredTool {
+                            registry: names.key()?,
+                        }))
+                    },
+                ));
+            }
+            Extra::Marked => {
+                builder.require_feature(Feature::new("MarkerTool").session(
+                    "MarkerTool",
+                    |names| {
+                        Ok(Box::new(MarkerTool {
                             registry: names.key()?,
                         }))
                     },
@@ -623,12 +884,69 @@ impl Env {
                     },
                 ));
             }
+            Extra::Squatter => {
+                builder.require_feature(Feature::new("ServedSource").session(
+                    "ServedSource",
+                    |names| {
+                        Ok(Box::new(ServedSource {
+                            registry: names.key()?,
+                        }))
+                    },
+                ));
+                builder.require_feature(Feature::new("SquatterTool").session(
+                    "SquatterTool",
+                    |names| {
+                        Ok(Box::new(SquatterTool {
+                            registry: names.key()?,
+                        }))
+                    },
+                ));
+            }
+            Extra::Narrowed => {
+                builder.require_feature(Feature::new("ServedSource").session(
+                    "ServedSource",
+                    |names| {
+                        Ok(Box::new(ServedSource {
+                            registry: names.key()?,
+                        }))
+                    },
+                ));
+                builder.require_feature(Feature::new("NarrowTools").branch(
+                    "NarrowTools",
+                    |names| {
+                        Ok(Box::new(NarrowTools {
+                            timeline: names.key()?,
+                        }))
+                    },
+                ));
+            }
+            Extra::CodeMode | Extra::CodeModeOutside => {
+                let control = codemode.clone();
+                let note = dir.join("work/note.txt");
+                let mark = dir.join("work/child-ran.txt");
+                let program = if extra == Extra::CodeModeOutside {
+                    CodeModeProgram::Outside
+                } else {
+                    CodeModeProgram::Delegated
+                };
+                builder.require_feature(Feature::new("CodeModeChildTool").branch(
+                    "CodeModeChildTool",
+                    move |names| {
+                        Ok(Box::new(CodeModeChildTool {
+                            executor: names.key()?,
+                            registry: names.key()?,
+                            control: control.clone(),
+                            note: note.clone(),
+                            mark: mark.clone(),
+                            program,
+                        }))
+                    },
+                ));
+            }
         }
         let hooks: Arc<Mutex<Vec<FiberView>>> = Arc::new(Mutex::new(Vec::new()));
         let branch_hooks: Arc<Mutex<Vec<FiberView>>> = Arc::new(Mutex::new(Vec::new()));
         if mounted_hooks {
-            // Both Hooks parts are mounted as children of test owners, so a
-            // test can unload either mid-call.
             let views = hooks.clone();
             builder.require_feature(Feature::new("HooksTest").session(
                 "HooksSessionOwner",
@@ -674,10 +992,10 @@ impl Env {
             branch_hooks,
             mounted: vec!["read".into(), "exec".into()],
             probe,
+            codemode,
         }
     }
 
-    /// The configuration a Session of this environment is created with.
     fn session_config(&self) -> SessionConfig {
         SessionConfig {
             cwd: self.dir.join("work").to_string_lossy().into_owned(),
@@ -690,7 +1008,6 @@ impl Env {
         }
     }
 
-    /// Disposes the mounted `HooksBranch`, as unloading the plugin does.
     async fn unload_branch_hooks(&self) {
         let view = self
             .branch_hooks
@@ -702,8 +1019,6 @@ impl Env {
         view.dispose().await.unwrap();
     }
 
-    /// Unloads and reloads `HooksSession`, as a provider reload does: its
-    /// token fires before it is withdrawn.
     async fn restart_hooks(&self) {
         let view = self
             .hooks
@@ -735,18 +1050,31 @@ impl Env {
             .unwrap()
     }
 
+    async fn codemode_session(&self) -> Session {
+        self.agent
+            .create_session(
+                SessionConfig {
+                    tool_mode: ToolMode::Codemode,
+                    permission_policy: PermissionPolicy {
+                        preset: PermissionPreset::WorkspaceWrite,
+                        ..Default::default()
+                    },
+                    ..self.session_config()
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap()
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
 
-    /// The working directory of a Session of this environment.
     fn work(&self) -> PathBuf {
         self.dir.join("work")
     }
 
-    /// Writes a `context/configured` whose tool part declares `names`, from
-    /// the Session's own declarations, so a test can change the branch's part
-    /// mid-flight as removing a tool source does.
     async fn declare_tools(&self, session: &Session, names: &[&str]) {
         let registry = self
             .probe
@@ -756,7 +1084,8 @@ impl Env {
             .clone()
             .expect("the registry probe");
         let tools: Vec<ToolDefinition> = registry
-            .definitions()
+            .declarations()
+            .tools
             .into_iter()
             .filter(|tool| names.contains(&tool.name.as_str()))
             .collect();
@@ -805,12 +1134,8 @@ impl Env {
     }
 }
 
-/// Mounts the real `HooksSession` as a child, so a test can unload it and
-/// read what an unload settles (A.5, A.6.2's reload row).
 struct HooksSessionOwner {
     plugin: Mutex<Option<HooksSessionPlugin>>,
-    /// What the mounted plugin injects; the owner is ordered by the same
-    /// services, so it mounts after `SubmitChecks` is provided.
     injects: Vec<TypeKey>,
     views: Arc<Mutex<Vec<FiberView>>>,
 }
@@ -836,10 +1161,6 @@ impl DynPlugin for HooksSessionOwner {
     }
 }
 
-/// Mounts the real `HooksBranch` as a child, so a test can unload it and
-/// read what an unload settles (A.6.1's reload row). A dependency refresh
-/// loads the owner again, and each load mounts its own copy: the product
-/// re-applies `HooksBranch` on reload, so a single mount is not the contract.
 struct HooksBranchOwner {
     plugin: Arc<HooksBranchPlugin>,
     views: Arc<Mutex<Vec<FiberView>>>,
@@ -861,8 +1182,6 @@ impl DynPlugin for HooksBranchOwner {
     }
 }
 
-/// The part the owner mounts: `HooksBranchPlugin` itself, which the owner
-/// shares with every apply it makes.
 struct MountedBranch(Arc<HooksBranchPlugin>);
 impl DynPlugin for MountedBranch {
     fn name(&self) -> &str {
@@ -898,7 +1217,6 @@ async fn events(session: &Session) -> Vec<Arc<AgentEvent>> {
     branch_events(session, "main", ..).await.unwrap()
 }
 
-/// The raw blocks of every input, in order.
 async fn blocks(session: &Session) -> Vec<InputBlock> {
     events(session)
         .await
@@ -917,7 +1235,6 @@ fn block_text(block: &InputBlock) -> &str {
     }
 }
 
-/// The text of every hook block of `kind`, in order.
 async fn hook_blocks(session: &Session, kind: &str) -> Vec<String> {
     blocks(session)
         .await
@@ -927,8 +1244,6 @@ async fn hook_blocks(session: &Session, kind: &str) -> Vec<String> {
         .collect()
 }
 
-/// Waits for a hook block of `kind` to be written.
-/// Waits for the command's marker file.
 async fn wait_file(path: &Path, message: &str) {
     for _ in 0..500 {
         if path.exists() {
@@ -966,7 +1281,6 @@ async fn wait_blocks(session: &Session, kind: &str, count: usize) -> Vec<String>
     }
 }
 
-/// The text of the last model request.
 fn last_request(model: &Model) -> String {
     let requests = model.requests();
     let request = requests.last().expect("a model request");
@@ -981,7 +1295,6 @@ fn marker_command(path: &Path, text: &str) -> String {
     format!("printf '{text}' >> {}", path.display())
 }
 
-/// Waits for an event matching `find` on `main`.
 async fn wait_event<T>(session: &Session, find: impl Fn(&EventKind) -> Option<T>) -> T {
     let mut published = session
         .publication("main")
@@ -1033,12 +1346,6 @@ async fn session_start_writes_one_keyed_block_per_hook_and_the_model_sees_it() {
     env.close().await;
 }
 
-/// §3.4: `SessionStart`'s output is dropped when the branch moved on while
-/// its command ran. The command announces that it started and waits on a
-/// gate; the first turn runs to its `turn/end` before the test releases the
-/// gate, and the command writes `finished` after it. The next turn is the
-/// barrier: the point's write, if any, happens right after that marker and
-/// so before it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_start_context_is_dropped_once_the_first_turn_has_run() {
     let env = Env::new().await;
@@ -1082,10 +1389,6 @@ async fn session_start_context_is_dropped_once_the_first_turn_has_run() {
     env.close().await;
 }
 
-/// §3.4: an interrupt while the `SessionStart` command runs drops its output
-/// too. The interrupt is committed on an idle `main`, which is a
-/// `stop/interrupt` fact like any other; the turn after the marker is the
-/// barrier.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_start_context_is_dropped_by_an_interrupt() {
     let env = Env::new().await;
@@ -1178,8 +1481,6 @@ async fn post_tool_use_follows_the_protocol_for_success_block_and_failure() {
         "the context reaches the model"
     );
 
-    // Exit 2 contributes its stderr as context; a failing exit contributes
-    // nothing.
     env.sources.set(document(serde_json::json!({
         "PostToolUse": [
             command(serde_json::json!({"type": "command", "command": blocked.to_str().unwrap()})),
@@ -1197,9 +1498,6 @@ async fn post_tool_use_follows_the_protocol_for_success_block_and_failure() {
     env.close().await;
 }
 
-/// A.4: a hook's own text is escaped inside its runtime block, so a context
-/// that carries `</dim-hooks>` cannot close the block early and `&`, `<` and
-/// `>` reach the model escaped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hook_context_cannot_close_its_runtime_block() {
     let env = Env::new().await;
@@ -1242,9 +1540,6 @@ async fn a_hook_context_cannot_close_its_runtime_block() {
     env.close().await;
 }
 
-/// A.4: a `UserPromptSubmit` hook's context is escaped like every other
-/// runtime block's, so a context that carries `</dim-hooks>` cannot close or
-/// forge the block inside the operator's input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_prompt_context_cannot_close_its_runtime_block() {
     let env = Env::new().await;
@@ -1316,8 +1611,6 @@ async fn a_prompt_context_cannot_close_its_runtime_block() {
     env.close().await;
 }
 
-/// A.4: a Stop reason is escaped too, and the follow-up is still recognized
-/// by its opening marker (§3.4), so markup in the reason drives a turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_follow_up_is_recognized_when_its_reason_carries_markup() {
     let env = Env::new().await;
@@ -1363,8 +1656,6 @@ async fn a_stop_follow_up_is_recognized_when_its_reason_carries_markup() {
     env.close().await;
 }
 
-/// The tags and the `user` content of the one input whose first raw block
-/// opens `marker`: what a reader of that input receives.
 async fn input_tags_and_user(session: &Session, marker: &str) -> (Vec<String>, Option<UserInput>) {
     let events = events(session).await;
     let event = events
@@ -1468,8 +1759,6 @@ async fn a_timeout_is_a_failure_and_a_blocking_failure_still_answers() {
     env.close().await;
 }
 
-/// A `post-tool` block without its `call_id`, which names the call and so
-/// differs between two runs.
 fn without_call_id(block: &str) -> String {
     let Some((before, rest)) = block.split_once(" call_id=\"") else {
         return block.to_owned();
@@ -1480,7 +1769,6 @@ fn without_call_id(block: &str) -> String {
     format!("{before}{after}")
 }
 
-/// The `post-tool` block the `fast` handler alone writes for `note`.
 async fn alone_block(fast: &Path, note: &Path) -> String {
     let env = Env::new().await;
     env.sources.set(document(serde_json::json!({
@@ -1561,10 +1849,6 @@ async fn stop_follow_ups_are_bounded_at_three_and_flag_the_driven_turns() {
     env.close().await;
 }
 
-/// §3.4: a Stop follow-up is written by a block, not by context alone. Each
-/// Stop point runs the handler once, and the drain runs the points in order,
-/// so a second `run` line proves the first point has written everything it
-/// would write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_context_only_stop_writes_no_follow_up_and_starts_no_turn() {
     let env = Env::new().await;
@@ -1611,8 +1895,6 @@ async fn a_context_only_stop_writes_no_follow_up_and_starts_no_turn() {
     env.close().await;
 }
 
-/// A.4: a `Stop` block with an empty reason, here exit 2 with no stderr,
-/// writes no follow-up; the point still runs, and the turn ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_block_without_a_reason_writes_no_follow_up() {
     let env = Env::new().await;
@@ -1656,8 +1938,6 @@ async fn a_stop_block_without_a_reason_writes_no_follow_up() {
     env.close().await;
 }
 
-/// A4: the follow-up carries the block reasons first, then the contexts, in
-/// catalog order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_follow_up_carries_the_block_reason_then_the_context() {
     let env = Env::new().await;
@@ -1766,9 +2046,6 @@ async fn permission_request_answers_through_approval() {
     env.close().await;
 }
 
-/// A5: a failed `PermissionRequest` handler follows its `onFailure`. `turn`
-/// returns only after the approval is answered and the turn ended, so the
-/// hook has finished and its decision is committed before the test reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_permission_request_with_block_denies_the_approval() {
     let env = Env::new().await;
@@ -1795,11 +2072,6 @@ async fn a_failed_permission_request_with_block_denies_the_approval() {
     env.close().await;
 }
 
-/// A5: `onFailure: continue` leaves a failed `PermissionRequest` with no
-/// opinion. A second handler at the same point answers Allow, so the hook's
-/// own answer is what the test reads: A.5 turns no deny plus an allow into
-/// allow, and a failure counted as a deny would win the combination instead.
-/// `turn` returns only after the approval is answered and the turn ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_permission_request_with_continue_answers_allow() {
     let env = Env::new().await;
@@ -1835,7 +2107,6 @@ async fn a_failed_permission_request_with_continue_answers_allow() {
     env.close().await;
 }
 
-/// A5: a handler that times out with `onFailure: block` denies too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_timed_out_permission_request_with_block_denies_the_approval() {
     let env = Env::new().await;
@@ -1903,14 +2174,15 @@ async fn a_user_answer_cancels_the_hook_and_does_not_delay_the_next_point() {
     .await;
     wait_file(&pid, "the PermissionRequest hook did not start").await;
     session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
-        .respond(&approval_id, ApprovalDecision::Deny)
+        .decide(DecideRequest::new(
+            approval_id.to_owned(),
+            ApprovalDecision::Deny,
+        ))
         .await
         .unwrap();
-    // A cancelled PermissionRequest must not hold the branch's next point:
-    // the hook sleeps three seconds and this asks for the failure marker
-    // within two.
     for _ in 0..200 {
         if failure.exists() {
             break;
@@ -1941,11 +2213,6 @@ async fn a_user_answer_cancels_the_hook_and_does_not_delay_the_next_point() {
     env.close().await;
 }
 
-/// F11, the reverse of the test above: an approval's run is a task spawned
-/// when the request is folded, so its `PermissionRequest` command starts
-/// while an earlier `PostToolUse` hook on the same branch still runs. The
-/// slow hook writes its end marker only after the test releases it, so the
-/// order needs no timing race.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
     let env = Env::new().await;
@@ -1998,8 +2265,6 @@ async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
         _ => None,
     })
     .await;
-    // The release file does not exist yet, so the slow hook cannot have
-    // ended: a permission marker now proves its point did not wait for it.
     for _ in 0..500 {
         if std::fs::read_to_string(&order).is_ok_and(|text| text.contains("permission")) {
             break;
@@ -2016,9 +2281,13 @@ async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
         "the PostToolUse hook ended before the permission marker: {seen:?}"
     );
     session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
-        .respond(&approval_id, ApprovalDecision::Deny)
+        .decide(DecideRequest::new(
+            approval_id.to_owned(),
+            ApprovalDecision::Deny,
+        ))
         .await
         .unwrap();
     std::fs::write(&release, "").unwrap();
@@ -2062,9 +2331,13 @@ async fn notification_runs_on_an_approval_and_writes_nothing() {
     .await;
     wait_file(&seen, "Notification did not run").await;
     session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
-        .respond(&approval_id, ApprovalDecision::Deny)
+        .decide(DecideRequest::new(
+            approval_id.to_owned(),
+            ApprovalDecision::Deny,
+        ))
         .await
         .unwrap();
     session.idle("main").await.unwrap();
@@ -2141,8 +2414,6 @@ async fn a_hook_sees_its_environment_and_no_plugin_root() {
     env.close().await;
 }
 
-/// A.3: the common payload names the Session's collaboration role, so a hook
-/// can tell a member Session from every other Session (#1183).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn member_session_payloads_carry_collaboration_role() {
     let env = Env::new().await;
@@ -2182,8 +2453,6 @@ async fn member_session_payloads_carry_collaboration_role() {
     let leader = env.session().await;
     turn(&member, "go").await;
     turn(&leader, "go").await;
-    // Each hook writes its own file and renames it into place, so every
-    // `*.json` file the test reads is complete: a parse failure is a real one.
     let read = || -> Vec<serde_json::Value> {
         std::fs::read_dir(&payloads)
             .unwrap()
@@ -2231,8 +2500,6 @@ async fn member_session_payloads_carry_collaboration_role() {
     env.close().await;
 }
 
-/// A.2: user and project handlers have no plugin directory, so their
-/// identical commands at one point still run once, across sources.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_identical_command_in_the_user_and_project_sources_runs_once() {
     let env = Env::new().await;
@@ -2302,10 +2569,6 @@ async fn hook_output_is_dropped_after_an_interrupt() {
     .await;
     session.interrupt("main", "stop".into()).unwrap();
     let _ = session.idle("main").await;
-    // A source input drives the second turn, so the only reason the first
-    // output can be dropped is the interrupt: `HooksBranch::write` also drops
-    // an output for a newer *operator* input it consumed, and an input whose
-    // first block is a `<dim-…>` marker is not the operator's (§3.4).
     session
         .input(
             InputMessageData {
@@ -2343,10 +2606,6 @@ async fn hook_output_is_dropped_after_an_interrupt() {
     env.close().await;
 }
 
-/// §3.4 drops an output only for operator input the branch *consumed*. An
-/// input queued during a turn is not consumed until the turn ends, so a slow
-/// `PostToolUse` hook still writes its context. The model holds the turn's
-/// second request, so the turn cannot end while the test acts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_operator_input_does_not_drop_the_turns_post_tool_output() {
     let env = Env::new().await;
@@ -2386,9 +2645,6 @@ async fn a_queued_operator_input_does_not_drop_the_turns_post_tool_output() {
     env.close().await;
 }
 
-/// §3.4: a source input is not the operator's, even when it carries `user`
-/// content. Every source input starts with its `<dim-…>` marker block
-/// (session access A.2), and such an input drops nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_input_with_user_content_does_not_drop_the_output() {
     let env = Env::new().await;
@@ -2513,7 +2769,6 @@ async fn the_session_start_block_is_still_in_context_after_compaction() {
             .any(|event| matches!(event.kind, EventKind::ContextCompaction(_))),
         "the turn compacted"
     );
-    // The retry after the recovery compaction is the request the model saw.
     let requests = env.model.requests();
     assert_eq!(requests.len(), 1);
     let text = serde_json::to_string(&requests[0].messages).unwrap();
@@ -2617,11 +2872,8 @@ async fn a_plugin_source_runs_like_any_other_source() {
     assert!(blocks[0].contains("user context"), "{blocks:?}");
     assert!(blocks[1].contains("shared"), "{blocks:?}");
     assert!(blocks[2].contains("plugin context"), "{blocks:?}");
-    // The plugin's "shared" is a different command from the user's: it runs
-    // with its own `DIM_PLUGIN_ROOT` (A.2).
     assert!(blocks[3].contains("shared"), "{blocks:?}");
 
-    // The plugin's command reads its directory; the user's reads none.
     let environment = std::fs::read_to_string(&seen).unwrap();
     assert!(
         environment
@@ -2646,7 +2898,6 @@ async fn a_plugin_source_runs_like_any_other_source() {
         serde_json::from_str(std::fs::read_to_string(&payload_file).unwrap().trim()).unwrap();
     assert_eq!(payload["dim_source"], "plugin:kit");
 
-    // `disableAllHooks` in the user document turns the plugin source off too.
     let mut off = document(serde_json::json!({
         "SessionStart": [command(serde_json::json!({
             "type": "command", "command": "printf 'user context'"
@@ -2660,8 +2911,6 @@ async fn a_plugin_source_runs_like_any_other_source() {
     env.close().await;
 }
 
-/// A.2: `DIM_PLUGIN_ROOT` gives the same command string different meanings in
-/// two plugins, so both handlers run at one point, each with its own root.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn identical_commands_from_two_plugins_run_with_their_own_roots() {
     let env = Env::new().await;
@@ -2724,8 +2973,6 @@ async fn identical_commands_from_two_plugins_run_with_their_own_roots() {
 async fn only_the_follow_ups_turn_reports_stop_hook_active() {
     let env = Env::new().await;
     let seen = env.path("payloads");
-    // Blocks once, then lets the driven turn end: the case reads the compact
-    // payload the hook receives on stdin.
     let script = format!(
         "sleep 0.3; payload=$(cat); printf '%s\\n' \"$payload\" >> {seen}; \
          case \"$payload\" in *'\"stop_hook_active\":false'*) printf 'again' >&2; exit 2;; esac",
@@ -2739,8 +2986,6 @@ async fn only_the_follow_ups_turn_reports_stop_hook_active() {
         .submit("go".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    // A second producer writes its own input right after the first turn ends,
-    // before the Stop hook has finished. It is not a follow-up.
     wait_event(&session, |kind| match kind {
         EventKind::TurnEnd(_) => Some(()),
         _ => None,
@@ -2761,7 +3006,6 @@ async fn only_the_follow_ups_turn_reports_stop_hook_active() {
         .await
         .unwrap();
     session.idle("main").await.unwrap();
-    // Three turns run; each Stop hook sleeps before it records.
     let payloads = || -> Vec<serde_json::Value> {
         std::fs::read_to_string(&seen)
             .unwrap_or_default()
@@ -2781,8 +3025,6 @@ async fn only_the_follow_ups_turn_reports_stop_hook_active() {
         .iter()
         .map(|payload| payload["stop_hook_active"].as_bool().unwrap())
         .collect();
-    // The operator's turn and the other producer's turn are not follow-ups;
-    // every turn a Hooks follow-up drives is.
     assert!(active.len() >= 3, "{payloads:?}");
     assert_eq!(active[..2], [false, false], "{payloads:?}");
     assert!(active[2..].iter().all(|active| *active), "{payloads:?}");
@@ -2809,7 +3051,6 @@ async fn held_input(
     (held, release)
 }
 
-/// Calls `session.input.withdraw` as Rpc does, through the Session.
 async fn withdraw(
     session: &Session,
     params: serde_json::Value,
@@ -2817,21 +3058,21 @@ async fn withdraw(
     withdraw_in(session.clone(), params, CancellationToken::new()).await
 }
 
-/// As [`withdraw`], with the Rpc load's own token: cancelling it interrupts
-/// the entry's call, as the load's unload does.
 async fn withdraw_in(
     session: Session,
     params: serde_json::Value,
     entry: CancellationToken,
 ) -> std::result::Result<serde_json::Value, RpcError> {
-    let methods = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.input.withdraw")
-        .unwrap();
-    let accepted = methods
-        .accept("session.input.withdraw".into(), params, None, entry, |_| {})
-        .unwrap();
+    let methods = session.session_service::<SessionMethods>().unwrap();
+    let accepted = SessionMethods::call(
+        &methods,
+        "session.input.withdraw".into(),
+        params,
+        None,
+        entry,
+        |_| {},
+    )
+    .unwrap();
     accepted.reply.await.unwrap()
 }
 
@@ -2839,8 +3080,6 @@ fn app_error(error: &RpcError) -> &str {
     &error.data.as_ref().unwrap().app_error
 }
 
-/// Appendix D 6: a blocked steer writes neither the withdrawal nor the new input, and
-/// the old input is applied later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blocked_steer_writes_nothing_and_the_old_input_still_applies() {
     let env = Env::new().await;
@@ -2926,10 +3165,6 @@ async fn a_blocked_steer_writes_nothing_and_the_old_input_still_applies() {
     env.close().await;
 }
 
-/// A.6.2: an interruption of the entry's own call ends the check it asked
-/// for, so the hook stops and neither the withdrawal nor the replacement is
-/// written. A caller's disconnect cancels nothing and is covered by the
-/// transport flow (`a_client_that_disconnects_during_a_check_still_gets_its_input_written`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupted_entry_ends_the_check_and_writes_nothing() {
     let env = Env::new().await;
@@ -2961,7 +3196,6 @@ async fn an_interrupted_entry_ends_the_check_and_writes_nothing() {
         .expect_err("an interrupted entry answers interrupted");
     assert_eq!(app_error(&interrupted), "operation_interrupted");
 
-    // A hook still running would finish now and write its withdrawal.
     std::fs::write(&gate, "").unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let local = branch_events(&session, "main", ..).await.unwrap();
@@ -3010,42 +3244,36 @@ async fn an_interrupted_entry_ends_the_check_and_writes_nothing() {
     env.close().await;
 }
 
-/// A reloaded `InputMethods` serves the check table its own generation owns:
-/// the branch's `submitChecksFace` is not the unloaded generation's, so a
-/// check the Session registered since the reload still decides a Steer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reloaded_entry_serves_the_current_check_table() {
+    use dim_agent_capabilities::{
+        host::cancelled_on,
+        input_queue::{SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry},
+    };
     let env = Env::new().await;
     let session = env.session().await;
     let (old, release) = held_input(&env, &session).await;
     env.sources.set(document(serde_json::json!({
         "UserPromptSubmit": [command(serde_json::json!({"type": "command", "command": "exit 2"}))],
     })));
-    let scope = env
-        .agent
-        .routed_session(session.id())
-        .expect("the Session is loaded")
-        .scope()
-        .clone();
-    let request = serde_json::json!({"entry": "steer", "branchId": "main",
-        "user": {"content": [{"type": "text", "text": "checked replacement"}]},
-        "mode": "steer"});
-    let decision = |request: serde_json::Value| {
-        let scope = scope.clone();
-        async move {
-            scope
-                .call(SessionCall::new("submitChecksFace", "check", vec![request]))
-                .await
-        }
+    let request = SubmitCheckRequest {
+        entry: SubmitEntry::Steer,
+        branch_id: "main".into(),
+        user: Some(UserInput {
+            content: vec![ContentBlock::Text {
+                text: "checked replacement".into(),
+            }],
+        }),
+        mode: InputMode::Steer,
     };
-    let blocked = |reply: &Option<serde_json::Value>| {
-        reply
-            .as_ref()
-            .is_some_and(|decision| decision["kind"] == "block")
-    };
-    let before = decision(request.clone()).await.expect("the check runs");
+    let old_checks = session
+        .session_service::<SubmitChecks>()
+        .expect("the Session provides submitChecks");
+    let before = old_checks
+        .check(request.clone(), cancelled_on(&CancellationToken::new()))
+        .await;
     assert!(
-        blocked(&before),
+        matches!(before, Err(SubmitCheckError::Blocked { .. })),
         "the check blocks before the reload: {before:?}"
     );
 
@@ -3077,14 +3305,22 @@ async fn a_reloaded_entry_serves_the_current_check_table() {
         .await
         .expect("the part restarts");
 
-    // The parts that register checks reload behind the entry; once they are
-    // back, the face the branch resolves must see them.
+    let stale = old_checks
+        .check(request.clone(), cancelled_on(&CancellationToken::new()))
+        .await;
+    assert!(
+        matches!(stale, Err(SubmitCheckError::Closed { .. })),
+        "an unloaded generation's handle refuses checks: {stale:?}"
+    );
+
     let deadline = Instant::now() + Duration::from_secs(10);
     let after = loop {
-        if let Ok(Some(decision)) = decision(request.clone()).await
-            && blocked(&Some(decision.clone()))
+        if let Ok(current) = session.session_service::<SubmitChecks>()
+            && let Err(SubmitCheckError::Blocked { message }) = current
+                .check(request.clone(), cancelled_on(&CancellationToken::new()))
+                .await
         {
-            break decision;
+            break message;
         }
         assert!(
             Instant::now() < deadline,
@@ -3092,9 +3328,7 @@ async fn a_reloaded_entry_serves_the_current_check_table() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    assert!(blocked(&Some(after.clone())), "{after:?}");
-    // The part that registered the check reloaded behind the entry, so the
-    // answer above can only come from the table this generation provides.
+    assert!(!after.is_empty(), "blocked reply carries a reason");
     let after_generation = env
         .agent
         .root()
@@ -3127,9 +3361,6 @@ async fn a_reloaded_entry_serves_the_current_check_table() {
     env.close().await;
 }
 
-/// A part that reaches the queue's operation directly meets the Session's
-/// submit checks: a blocked Steer candidate answers `input_blocked` and writes
-/// nothing, and one the checks pass writes its replacement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_routed_steer_withdrawal_runs_the_session_checks() {
     let env = Env::new().await;
@@ -3223,9 +3454,6 @@ async fn a_routed_steer_withdrawal_runs_the_session_checks() {
     env.close().await;
 }
 
-/// A routed plain withdrawal answers the base shape: `status` at the top
-/// level and nothing a checked Steer added, so a caller built against the
-/// base `Withdrawal` reply reads the same field.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plain_routed_withdrawal_answers_the_base_shape() {
     let env = Env::new().await;
@@ -3280,10 +3508,6 @@ async fn a_plain_routed_withdrawal_answers_the_base_shape() {
     env.close().await;
 }
 
-/// A.6.2 and A.4: warnings describe the replacement the call wrote. A Steer
-/// candidate for an input the queue does not hold answers `notHeld` and
-/// carries neither the replacement nor a warning a check raised for it, while
-/// the same check's warning rides with a candidate the queue did hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_not_held_steer_withdrawal_carries_no_warnings() {
     let env = Env::new().await;
@@ -3423,9 +3647,6 @@ async fn a_steer_retry_runs_checks_without_reserving_the_held_input() {
     }
 }
 
-/// Appendix D 5: the hook's context is a text block after the operator's own content,
-/// and the input carries no raw block, so it stays operator input (Goal A5
-/// restarts its count on it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_prompt_context_follows_the_operator_text_and_keeps_it_operator_input() {
     let env = Env::new().await;
@@ -3483,8 +3704,6 @@ async fn the_prompt_context_follows_the_operator_text_and_keeps_it_operator_inpu
     env.close().await;
 }
 
-/// Appendix D 5: only the operator-input entries call the checks, so an input another
-/// owner writes (a Goal or Scheduler input) runs no prompt hook.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_input_runs_no_prompt_hook() {
     let env = Env::new().await;
@@ -3522,8 +3741,6 @@ async fn a_source_input_runs_no_prompt_hook() {
     env.close().await;
 }
 
-/// A5: the reason is the first block in catalog order, and the handlers after
-/// it are terminated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_handlers_after_the_first_block_are_terminated() {
     let env = Env::new().await;
@@ -3548,8 +3765,6 @@ async fn the_handlers_after_the_first_block_are_terminated() {
     .await
     .expect_err("a blocked steer fails");
     assert_eq!(refused.message, "Hook user: first block");
-    // The gate releases the second handler, so a surviving one writes its
-    // marker; termination is what keeps it from running.
     std::fs::write(&gate, "go").unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(
@@ -3559,14 +3774,9 @@ async fn the_handlers_after_the_first_block_are_terminated() {
     env.close().await;
 }
 
-/// A.5: each handler's result stays at its own catalog position when the
-/// first finishes before the second, so both contexts arrive in catalog
-/// order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_proceeding_handlers_keep_their_contexts_in_catalog_order() {
     let env = Env::new().await;
-    // The second handler waits for the first one's last act, so the first
-    // result is ready first.
     let first_done = env.path("first-done");
     env.sources.set(document(serde_json::json!({
         "UserPromptSubmit": [{
@@ -3619,9 +3829,6 @@ async fn two_proceeding_handlers_keep_their_contexts_in_catalog_order() {
     env.close().await;
 }
 
-/// A.5: with handlers A, B and C in catalog order finishing in the order
-/// A, C, B, each result is still read against its own handler: B's failure
-/// blocks by B's `onFailure`, and the message names B's source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failure_finishing_after_a_later_result_blocks_by_its_own_handler() {
     let env = Env::new().await;
@@ -3634,8 +3841,6 @@ async fn a_failure_finishing_after_a_later_result_blocks_by_its_own_handler() {
                  printf done > {}", first_done.display()),
         }))],
     })));
-    // B and C are plugin sources in registration order after the user's, so
-    // the catalog order is the user's handler, B's, then C's.
     env.sources.set_plugin(
         "second",
         &env.path("plugin-second"),
@@ -3683,9 +3888,6 @@ async fn a_failure_finishing_after_a_later_result_blocks_by_its_own_handler() {
     env.close().await;
 }
 
-/// A.5 and A.6.2: a prompt hook that fails with the default `onFailure`
-/// proceeds, and the steer's reply names the hook and its reason while the
-/// input is written without either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_prompt_hook_reports_a_warning_on_a_steer() {
     let env = Env::new().await;
@@ -3740,10 +3942,6 @@ async fn a_failed_prompt_hook_reports_a_warning_on_a_steer() {
     env.close().await;
 }
 
-/// A.6.2 and session-access A.4: a withdrawal's warnings ride with the `steer`
-/// receipt of the replacement this call wrote, so a reply that carries no
-/// receipt carries none either, whichever `status` A.4 gives the call. A
-/// withdrawal with no `steer` runs no check at all, so its reply names no work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdrawal_carries_warnings_only_with_the_replacement_it_wrote() {
     let env = Env::new().await;
@@ -3780,9 +3978,6 @@ async fn a_withdrawal_carries_warnings_only_with_the_replacement_it_wrote() {
     env.close().await;
 }
 
-/// A.5 and A.6.2: the same for a timeout, bounded by the handler's own short
-/// `timeout` rather than the 30 s default. The steer's old input is still
-/// held, so its reply is `deleted` under A.4's rule either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_timed_out_prompt_hook_proceeds_and_is_reported() {
     let env = Env::new().await;
@@ -3826,8 +4021,6 @@ async fn a_timed_out_prompt_hook_proceeds_and_is_reported() {
     env.close().await;
 }
 
-/// Runs `command` and waits until it has written `started` and its pid; the
-/// handler then blocks until the test ends or the part unloads.
 fn blocking_prompt(started: &Path, pid_file: &Path, on_failure: Option<&str>) -> serde_json::Value {
     let mut handler = serde_json::json!({
         "type": "command",
@@ -3843,8 +4036,6 @@ fn blocking_prompt(started: &Path, pid_file: &Path, on_failure: Option<&str>) ->
     command(handler)
 }
 
-/// Starts a turn the model holds, queues a second input and withdraws it as a
-/// `steer` in the background, returning the call and the hold's sender.
 async fn steer_into_a_pending_prompt(
     env: &Env,
 ) -> (
@@ -3882,8 +4073,6 @@ async fn steer_into_a_pending_prompt(
     (session, release, old.id.clone(), call)
 }
 
-/// Waits until `pid` names no live process. A zombie cannot write, so it
-/// counts as gone.
 async fn wait_gone(pid: u32, waited: &str) {
     for _ in 0..1000 {
         let stat = std::process::Command::new("ps")
@@ -3908,9 +4097,6 @@ fn prompted_pid(path: &Path) -> u32 {
         .unwrap()
 }
 
-/// A.5 and A.6.2's reload row: a `UserPromptSubmit` check whose part unloads
-/// mid-call settles by its handler's `onFailure: block`, so the entry refuses
-/// the input and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unload_settles_a_pending_prompt_check_by_on_failure() {
     let env = Env::with_mounted_hooks(Arc::new(Model::default()), None).await;
@@ -3956,8 +4142,6 @@ async fn an_unload_settles_a_pending_prompt_check_by_on_failure() {
     env.close().await;
 }
 
-/// A.5 and A.6.2's reload row: with the default `onFailure` the same unload
-/// lets the entry write the input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unload_with_the_default_on_failure_writes_the_input() {
     let env = Env::with_mounted_hooks(Arc::new(Model::default()), None).await;
@@ -4011,9 +4195,6 @@ fn result_text(result: &ToolResult) -> &str {
     }
 }
 
-/// Hooks §1, §3.3 and A.5: an unload settles only the handlers still running.
-/// The user handler exited with its context before the unload, so it keeps
-/// that context and only the project handler is reported as not finishing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unload_reports_only_the_handlers_still_running() {
     let env = Env::with_mounted_hooks(Arc::new(Model::default()), None).await;
@@ -4082,8 +4263,6 @@ async fn an_unload_reports_only_the_handlers_still_running() {
     env.close().await;
 }
 
-/// Hooks §1 and A.5: a handler that failed before the unload keeps its own
-/// reason. Only the handler still running answers `Hooks was unloaded`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unload_keeps_a_finished_handlers_real_reason() {
     let env = Env::with_mounted_hooks(Arc::new(Model::default()), None).await;
@@ -4140,20 +4319,16 @@ async fn approval_request_count(session: &Session) -> usize {
         .count()
 }
 
-/// Answers the request `approval_id` on `main`.
 async fn answer(session: &Session, approval_id: &str, decision: ApprovalDecision) {
     session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
-        .respond(approval_id, decision)
+        .decide(DecideRequest::new(approval_id.to_owned(), decision))
         .await
         .unwrap();
 }
 
-/// Appendix D 2: under a full-access preset, a `PreToolUse` deny for one call
-/// of three: that call writes no `approval/request` and never runs, its error
-/// text is the hook's in the one batch `step/tool-result`, and the other two
-/// run. Hooks writes no `step/tool-result` of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pre_tool_use_deny_fails_one_call_of_a_batch_and_runs_the_others() {
     let env = Env::new().await;
@@ -4240,8 +4415,6 @@ async fn a_pre_tool_use_deny_fails_one_call_of_a_batch_and_runs_the_others() {
     env.close().await;
 }
 
-/// Appendix D 3: under a preset that asks for `exec`, a `PreToolUse` `allow`
-/// runs the call with no `approval/request`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pre_tool_use_allow_runs_a_call_the_preset_would_ask_about() {
     let env = Env::new().await;
@@ -4271,8 +4444,6 @@ async fn a_pre_tool_use_allow_runs_a_call_the_preset_would_ask_about() {
     env.close().await;
 }
 
-/// Appendix D 3: an `ask` from a hook at the same point produces an ordinary
-/// `approval/request`, and the user's answer decides the call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pre_tool_use_ask_asks_the_user_like_any_other_ask() {
     let env = Env::new().await;
@@ -4322,8 +4493,6 @@ async fn a_pre_tool_use_ask_asks_the_user_like_any_other_ask() {
     env.close().await;
 }
 
-/// Appendix D 9: a pasted Claude group with matcher `Bash` runs for `exec`,
-/// and its script reads `tool_input.command` from stdin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pasted_bash_matcher_runs_for_exec_and_reads_the_command() {
     let env = Env::new().await;
@@ -4339,8 +4508,6 @@ async fn a_pasted_bash_matcher_runs_for_exec_and_reads_the_command() {
     })));
     let session = env.session().await;
     turn(&session, "tool:exec {\"command\":\"echo hi\"}").await;
-    // `cat` returns once its standard input closes, so the file is complete
-    // before the turn ends.
     let stdin = std::fs::read_to_string(&stdin_file).expect("the Bash matcher ran for exec");
     let payload: serde_json::Value = serde_json::from_str(&stdin).unwrap();
     assert_eq!(payload["hook_event_name"], "PreToolUse");
@@ -4364,13 +4531,23 @@ async fn a_pasted_bash_matcher_runs_for_exec_and_reads_the_command() {
     env.close().await;
 }
 
-/// A handler that appends `text` to `path`, so a test can count its runs.
 fn marking(path: &Path, text: &str) -> String {
     format!("printf '{text}\\n' >> {}", path.display())
 }
 
-/// A `PermissionRequest` handler that appends `ran` and answers allow, so
-/// the turn needs no operator answer.
+fn line_count(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+}
+
+fn marking_done(path: &Path, text: &str) -> String {
+    format!(
+        "printf '{text}\\n' >> {path}; : > {path}.done",
+        path = path.display(),
+    )
+}
+
 fn allowing(path: &Path) -> String {
     format!(
         "printf 'ran\\n' >> {path}; printf '%s' '{decision}'",
@@ -4379,8 +4556,26 @@ fn allowing(path: &Path) -> String {
     )
 }
 
-/// G.2: a Session with no MCP server adopts no tool part, and the built-in
-/// alias still selects `exec` at `PermissionRequest`.
+fn denying(path: &Path) -> String {
+    format!(
+        "printf 'ran\\n' >> {path}; printf '%s' '{decision}'",
+        path = path.display(),
+        decision =
+            r#"{"hookSpecificOutput":{"decision":{"behavior":"deny","message":"lookup denied"}}}"#,
+    )
+}
+
+fn allowing_unless(path: &Path, marker: &str) -> String {
+    format!(
+        "printf 'ran\\n' >> {path}; if grep -q '{marker}' -; then printf '%s' '{deny}'; else printf '%s' '{allow}'; fi; : > {path}.done",
+        path = path.display(),
+        marker = marker,
+        allow = r#"{"hookSpecificOutput":{"decision":{"behavior":"allow"}}}"#,
+        deny =
+            r#"{"hookSpecificOutput":{"decision":{"behavior":"deny","message":"lookup denied"}}}"#,
+    )
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pasted_permission_matcher_runs_without_an_adopted_tool_part() {
     let env = Env::new().await;
@@ -4401,8 +4596,6 @@ async fn a_pasted_permission_matcher_runs_without_an_adopted_tool_part() {
     env.close().await;
 }
 
-/// G.2: without an adopted tool part, `PostToolUse` and `PostToolUseFailure`
-/// groups match `exec` by `Bash` and `read` by `Read`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pasted_post_tool_matchers_run_for_exec_and_read_without_an_adopted_tool_part() {
     let env = Env::new().await;
@@ -4451,8 +4644,6 @@ async fn a_pasted_post_tool_matchers_run_for_exec_and_read_without_an_adopted_to
     env.close().await;
 }
 
-/// G.2: the alias is the call's own declaration, so `Bash` does not select
-/// `read` and `Read` does not select `exec`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pasted_matcher_does_not_select_the_other_tool() {
     let env = Env::new().await;
@@ -4485,8 +4676,6 @@ async fn a_pasted_matcher_does_not_select_the_other_tool() {
     env.close().await;
 }
 
-/// G.2: `Bash` selects a registered tool with risk `execute_process` other
-/// than `exec` on `PreToolUse`, `PermissionRequest` and `PostToolUse`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bash_selects_a_registered_tool_with_risk_execute_process() {
     let env = Env::with_tools(Extra::Registered, &["read", "exec", "deploy"]).await;
@@ -4528,8 +4717,6 @@ async fn bash_selects_a_registered_tool_with_risk_execute_process() {
     env.close().await;
 }
 
-/// G.2: with an adopted tool part, the built-in matchers still run, and an
-/// MCP tool still matches `mcp__<server>__<tool>`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn matchers_keep_selecting_tools_with_an_adopted_tool_part() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
@@ -4562,8 +4749,6 @@ async fn matchers_keep_selecting_tools_with_an_adopted_tool_part() {
     env.close().await;
 }
 
-/// G.2: with an adopted tool part, `PreToolUse` selects an MCP tool by its
-/// alias.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_adopted_tool_part_alias_selects_at_pre_tool_use() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
@@ -4584,8 +4769,6 @@ async fn an_adopted_tool_part_alias_selects_at_pre_tool_use() {
     env.close().await;
 }
 
-/// G.2: with an adopted tool part, `PermissionRequest` selects an MCP tool
-/// by its alias.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_adopted_tool_part_alias_selects_at_permission_request() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
@@ -4605,8 +4788,6 @@ async fn an_adopted_tool_part_alias_selects_at_permission_request() {
         )
         .await
         .unwrap();
-    // The hook answers the approval; a group that the alias does not select
-    // leaves the call waiting for an answer that never comes.
     wait_file(
         &permission,
         "the MCP alias did not select lookup at PermissionRequest",
@@ -4617,8 +4798,6 @@ async fn an_adopted_tool_part_alias_selects_at_permission_request() {
     env.close().await;
 }
 
-/// G.2: a batch's alias is the declaration in force where the batch folded,
-/// so a reconfiguration consumed while the queue drains does not change it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_batch_keeps_the_alias_of_the_declaration_it_folded_under() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
@@ -4669,11 +4848,7 @@ async fn a_tool_batch_keeps_the_alias_of_the_declaration_it_folded_under() {
             .then_some(())
     })
     .await;
-    // The configuration a source's removal leaves: the registered tools with
-    // no sources, which no longer declares `lookup`.
     env.declare_tools(&session, &["read", "exec"]).await;
-    // Idle returns once the dispatcher has delivered the reconfiguration, so
-    // the branch has folded it before the queue moves.
     session.idle("main").await.unwrap();
     std::fs::write(&release, "").unwrap();
     wait_file(
@@ -4684,9 +4859,347 @@ async fn a_tool_batch_keeps_the_alias_of_the_declaration_it_folded_under() {
     env.close().await;
 }
 
-/// Appendix D 10: two denying handlers that finish in reverse catalog order
-/// yield the first handler's reason. The handlers order themselves with
-/// marker files, not with sleeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
+    let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
+    let claude = "mcp__server__lookup_item";
+    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let (pre, permission, post) = (
+        [env.path("pre-claude"), env.path("pre-former")],
+        [env.path("permission-claude"), env.path("permission-former")],
+        [env.path("post-claude"), env.path("post-former")],
+    );
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        })
+    };
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [
+            marked(claude, marking(&pre[0], "pre")),
+            marked(&former, marking(&pre[1], "pre")),
+        ],
+        "PermissionRequest": [
+            marked(claude, allowing(&permission[0])),
+            marked(&former, allowing(&permission[1])),
+        ],
+        "PostToolUse": [
+            marked(claude, marking(&post[0], "post")),
+            marked(&former, marking(&post[1], "post")),
+        ],
+    })));
+    let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+    let release = env.model.hold(1);
+    session
+        .submit(
+            "tool:lookup {\"query\":\"x\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    wait_event(&session, |kind| {
+        matches!(kind, EventKind::ModelCall(_)).then_some(())
+    })
+    .await;
+    env.declare_tools(&session, &["read", "exec"]).await;
+    release.send(()).unwrap();
+    wait_file(
+        &pre[0],
+        "the Claude spelling stopped selecting lookup at PreToolUse",
+    )
+    .await;
+    wait_file(
+        &pre[1],
+        "the former opaque spelling stopped selecting lookup at PreToolUse",
+    )
+    .await;
+    wait_file(
+        &permission[0],
+        "the Claude spelling stopped selecting lookup at PermissionRequest",
+    )
+    .await;
+    wait_file(
+        &permission[1],
+        "the former opaque spelling stopped selecting lookup at PermissionRequest",
+    )
+    .await;
+    wait_file(
+        &post[0],
+        "the Claude spelling stopped selecting lookup at PostToolUse",
+    )
+    .await;
+    wait_file(
+        &post[1],
+        "the former opaque spelling stopped selecting lookup at PostToolUse",
+    )
+    .await;
+    session.idle("main").await.unwrap();
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denied_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
+    let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
+    let claude = "mcp__server__lookup_item";
+    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let (permission, failure) = (
+        [env.path("permission-claude"), env.path("permission-former")],
+        [env.path("failure-claude"), env.path("failure-former")],
+    );
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        })
+    };
+    env.sources.set(document(serde_json::json!({
+        "PermissionRequest": [
+            marked(claude, denying(&permission[0])),
+            marked(&former, denying(&permission[1])),
+        ],
+        "PostToolUseFailure": [
+            marked(claude, marking(&failure[0], "failure")),
+            marked(&former, marking(&failure[1], "failure")),
+        ],
+    })));
+    let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+    let release = env.model.hold(1);
+    session
+        .submit(
+            "tool:lookup {\"query\":\"x\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    wait_event(&session, |kind| {
+        matches!(kind, EventKind::ModelCall(_)).then_some(())
+    })
+    .await;
+    env.declare_tools(&session, &["read", "exec"]).await;
+    release.send(()).unwrap();
+    wait_file(
+        &failure[0],
+        "the Claude spelling stopped selecting a denied lookup at PostToolUseFailure",
+    )
+    .await;
+    wait_file(
+        &failure[1],
+        "the former opaque spelling stopped selecting a denied lookup at PostToolUseFailure",
+    )
+    .await;
+    session.idle("main").await.unwrap();
+    assert_eq!(last_result(&session).await.is_error, Some(true));
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
+    let former = squatter_name();
+    let env = Env::with_tools(Extra::Squatter, &["read", "exec", &former]).await;
+    let pre = env.path("pre-ran");
+    let permission = env.path("permission-ran");
+    let post = env.path("post-ran");
+    let failure = env.path("failure-ran");
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        })
+    };
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [marked(&former, marking_done(&pre, "pre"))],
+        "PermissionRequest": [marked(&former, allowing_unless(&permission, "deny-me"))],
+        "PostToolUse": [marked(&former, marking_done(&post, "post"))],
+        "PostToolUseFailure": [marked(&former, marking_done(&failure, "failure"))],
+    })));
+    let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+
+    let mut asked: Vec<String> = Vec::new();
+    for input in ["{}", "{\"fail\":true}"] {
+        session
+            .submit(format!("tool:{former} {input}"), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        let request = wait_event(&session, |kind| match kind {
+            EventKind::ApprovalRequest(data)
+                if data.call.name == former && !asked.contains(&data.approval_id) =>
+            {
+                Some(data.approval_id.clone())
+            }
+            _ => None,
+        })
+        .await;
+        asked.push(request.clone());
+        let answered = session
+            .line("main")
+            .and_then(|line| line.service::<dim_agent_capabilities::approval::Approval>())
+            .unwrap()
+            .decide(dim_agent_capabilities::approval::DecideRequest::new(
+                &request,
+                ApprovalDecision::Allow,
+            ))
+            .await;
+        assert!(
+            answered.is_ok(),
+            "the saved matcher answered the squatter's approval"
+        );
+        session.idle("main").await.unwrap();
+    }
+    assert_eq!(
+        last_result(&session).await.is_error,
+        Some(true),
+        "the failing squatter call settled as its own error result"
+    );
+
+    turn(&session, "tool:lookup {}").await;
+    turn(&session, "tool:lookup {\"query\":\"deny-me\"}").await;
+    wait_file(
+        &env.path("failure-ran.done"),
+        "the registration the rule was written for stopped matching at PostToolUseFailure",
+    )
+    .await;
+    assert_eq!(
+        line_count(&pre),
+        2,
+        "PreToolUse selected a registration the rule does not name"
+    );
+    assert_eq!(
+        line_count(&permission),
+        2,
+        "PermissionRequest answered for a registration the rule does not name"
+    );
+    assert_eq!(
+        line_count(&post),
+        1,
+        "PostToolUse selected a registration the rule does not name"
+    );
+    assert_eq!(
+        line_count(&failure),
+        1,
+        "PostToolUseFailure selected a registration the rule does not name"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_mode_child_keeps_the_matchers_of_the_declarations_its_request_bound() {
+    let env = Env::with_tools(Extra::CodeMode, &["read", "exec", "codemode"]).await;
+    let pre = env.path("read-pre");
+    let post = env.path("read-post");
+    let permission = env.path("exec-permission");
+    let exec_post = env.path("exec-post");
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        })
+    };
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [marked("Read", marking(&pre, "read"))],
+        "PermissionRequest": [marked("Bash", allowing(&permission))],
+        "PostToolUse": [
+            marked("Read", marking(&post, "read")),
+            marked("Bash", marking(&exec_post, "exec")),
+        ],
+    })));
+    std::fs::write(env.path("work/note.txt"), "note\n").unwrap();
+    let session = env.codemode_session().await;
+    session
+        .submit("tool:codemode {}".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    env.codemode.started.notified().await;
+    env.declare_tools(&session, &["codemode"]).await;
+    env.codemode.release.notify_one();
+    wait_file(
+        &pre,
+        "the delegated read lost its Read matcher at PreToolUse",
+    )
+    .await;
+    wait_file(
+        &permission,
+        "the delegated exec lost its Bash matcher at PermissionRequest",
+    )
+    .await;
+    wait_file(
+        &post,
+        "the delegated read lost its Read matcher at PostToolUse",
+    )
+    .await;
+    wait_file(
+        &exec_post,
+        "the delegated exec lost its Bash matcher at PostToolUse",
+    )
+    .await;
+    session.idle("main").await.unwrap();
+    assert_eq!(result_text(&last_result(&session).await), "true/true");
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_approval_reads_the_configuration_at_its_trigger() {
+    let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
+    let claude = "mcp__server__lookup_item";
+    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let (claude_ran, former_ran) = (env.path("claude-ran"), env.path("former-ran"));
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        })
+    };
+    env.sources.set(document(serde_json::json!({
+        "PermissionRequest": [
+            marked(claude, allowing(&claude_ran)),
+            marked(&former, allowing(&former_ran)),
+        ],
+    })));
+    let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+    let note = env.path("work/note.txt");
+    std::fs::write(&note, "note\n").unwrap();
+    turn(
+        &session,
+        &format!("tool:read {{\"path\":{:?}}}", note.to_str().unwrap()),
+    )
+    .await;
+    let timeline = env
+        .probe
+        .timeline
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the timeline probe");
+    timeline
+        .append(
+            EventKind::ApprovalRequest(ApprovalRequestData {
+                approval_id: uuid::Uuid::new_v4().to_string(),
+                source: BranchSource::Host {
+                    operation_id: "operation-1".into(),
+                },
+                call: ApprovalCallData {
+                    name: "lookup".into(),
+                    input: JsonObject::new(),
+                },
+                reason: "needs permission".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    wait_file(
+        &claude_ran,
+        "the Claude spelling stopped selecting a host approval",
+    )
+    .await;
+    wait_file(
+        &former_ran,
+        "the former opaque spelling stopped selecting a host approval",
+    )
+    .await;
+    env.close().await;
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_deny_in_catalog_order_is_the_reason() {
     let env = Env::new().await;
@@ -4729,8 +5242,6 @@ async fn the_first_deny_in_catalog_order_is_the_reason() {
     env.close().await;
 }
 
-/// §4: an interrupt while a `PreToolUse` command runs settles the call as
-/// cancelled, and the command is terminated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupt_while_pre_tool_use_runs_cancels_the_call_and_ends_the_command() {
     let env = Env::new().await;
@@ -4781,9 +5292,6 @@ async fn an_interrupt_while_pre_tool_use_runs_cancels_the_call_and_ends_the_comm
     env.close().await;
 }
 
-/// §1 and A.6.1: a Hooks unload while a `PreToolUse` command runs drops the
-/// advice as none, so Permission decides alone, and the command is
-/// terminated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hooks_unload_drops_a_pending_pre_tool_use_advice() {
     let env = Env::with_mounted_hooks(Arc::new(Model::default()), None).await;
@@ -4833,9 +5341,6 @@ async fn a_hooks_unload_drops_a_pending_pre_tool_use_advice() {
     env.close().await;
 }
 
-/// A.6.2 with Skills: a `UserPromptSubmit` hook sees the operator's text
-/// only, and its context comes before the referenced Skill's block, which
-/// is appended after it in name order (`skills` after `hooks`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_prompt_submit_hook_precedes_a_referenced_skill() {
     let env = Env::new().await;
@@ -4870,7 +5375,7 @@ async fn a_prompt_submit_hook_precedes_a_referenced_skill() {
         }))],
     })));
     let session = env.session().await;
-    let (old, _release) = held_input(&env, &session).await;
+    let (old, release) = held_input(&env, &session).await;
     let reply = withdraw(
         &session,
         serde_json::json!({"sessionId": session.id(), "branchId": "main",
@@ -4926,8 +5431,7 @@ async fn a_prompt_submit_hook_precedes_a_referenced_skill() {
         seen["prompt"], "$skill: checkin keep my words",
         "the hook sees the operator's text only"
     );
-    // A queued input is steered with its recorded content, which carries the
-    // hook's context; the reference inside that context must not load.
+    drop(release);
     session.idle("main").await.unwrap();
     let _release_again = env.model.hold(1);
     session
@@ -4998,9 +5502,7 @@ async fn stored_session(env: &Env, id: &str, drafts: Vec<EventDraft>) {
         vec![],
         env.store.clone(),
     );
-    timeline
-        .append_batch_registered(drafts, |_| Ok(()))
-        .unwrap();
+    timeline.append_batch(drafts).unwrap();
     dim_agent_runtime::core::close_timeline(&timeline)
         .await
         .unwrap();
@@ -5186,6 +5688,418 @@ async fn recovery_settlements_start_no_hook_but_new_tool_failures_do() {
     assert_eq!(payloads.len(), before + 1);
     assert_ne!(payloads.last().unwrap()["tool_use_id"], old_call);
     assert_eq!(payloads.last().unwrap()["tool_response"]["is_error"], true);
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unoffered_call_skips_the_failure_hook_while_declared_failures_keep_it() {
+    let env = Env::with_tools(Extra::Narrowed, &["read", "exec", "lookup"]).await;
+    let runs = env.path("failure-runs");
+    let before = env.path("before-runs");
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "input=$(cat); printf '%s\\n' \"$input\" >> {}; \
+                 case \"$input\" in *denied-call*) \
+                 printf 'blocked by the guard' >&2; exit 2;; esac",
+                before.display()
+            ),
+        }))],
+        "PostToolUseFailure": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "input=$(cat); printf 'failure\\n' >> {}; \
+                 case \"$input\" in *denied-call*) \
+                 printf '%s' '{{\"hookSpecificOutput\":{{\"additionalContext\":\"last-failure\"}}}}';; esac",
+                runs.display()
+            ),
+        }))],
+    })));
+    let session = env.session().await;
+    turn(
+        &session,
+        "tools: lookup {\"query\":\"x\"} | not_a_tool {} | \
+         exec {\"command\":\"exit 1\"} | exec {\"command\":\"printf denied-call\"}",
+    )
+    .await;
+    let blocks = wait_blocks(&session, "post-tool", 1).await;
+    assert!(blocks[0].contains("last-failure"), "{blocks:?}");
+
+    let local = events(&session).await;
+    let batch = local
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) if data.call_event_id.is_some() => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the batch result");
+    assert_eq!(batch.results.len(), 4, "a call of the batch is missing");
+    let calls: Vec<ToolCall> = local
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolCall(data) => Some(data.calls.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let result_of = |name: &str, needle: Option<&str>| {
+        let call = calls
+            .iter()
+            .find(|call| {
+                call.name == name
+                    && needle.is_none_or(|needle| {
+                        call.input
+                            .get("command")
+                            .and_then(|command| command.as_str())
+                            .is_some_and(|command| command.contains(needle))
+                    })
+            })
+            .unwrap_or_else(|| panic!("no call for {name} {needle:?}"));
+        batch
+            .results
+            .iter()
+            .find(|result| result.call_id == call.id)
+            .unwrap_or_else(|| panic!("{name} has no result"))
+            .result
+            .clone()
+    };
+    let settlement = |result: &ToolResult| {
+        result
+            .structured_content
+            .as_ref()
+            .and_then(|content| content.get("settlement"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    for unoffered in [result_of("lookup", None), result_of("not_a_tool", None)] {
+        assert_eq!(unoffered.is_error, Some(true));
+        assert!(
+            result_text(&unoffered).starts_with("Unknown tool:"),
+            "{}",
+            result_text(&unoffered)
+        );
+        assert_eq!(settlement(&unoffered), None);
+    }
+    for declared in [
+        result_of("exec", Some("exit 1")),
+        result_of("exec", Some("denied-call")),
+    ] {
+        assert_eq!(declared.is_error, Some(true));
+        assert_eq!(settlement(&declared), None);
+    }
+    let settled = local
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) if data.call_event_id.is_some() => event.tags.clone(),
+            _ => None,
+        })
+        .expect("the batch envelope tags");
+    assert_eq!(
+        settled
+            .iter()
+            .filter(|tag| tag.starts_with("settlement:unoffered:"))
+            .count(),
+        2,
+        "one envelope disposition per unoffered call: {settled:?}"
+    );
+    assert_eq!(
+        line_count(&runs),
+        2,
+        "only the two declared calls that failed run PostToolUseFailure"
+    );
+    assert_eq!(
+        line_count(&before),
+        2,
+        "PreToolUse sees only the declared calls, never an unoffered one"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn business_fields_named_like_settlement_marks_do_not_select_the_hooks() {
+    let env = Env::with_tools(Extra::Marked, &["read", "exec", "marker"]).await;
+    let success = env.path("marked-success-runs");
+    let failure = env.path("marked-failure-runs");
+    env.sources.set(document(serde_json::json!({
+        "PostToolUse": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "input=$(cat); case \"$input\" in *marker*) printf 'success\\n' >> {};; esac",
+                success.display()
+            ),
+        }))],
+        "PostToolUseFailure": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "input=$(cat); case \"$input\" in *marker*) printf 'failure\\n' >> {};; esac",
+                failure.display()
+            ),
+        }))],
+    })));
+    let session = env.session().await;
+    turn(
+        &session,
+        "tools: marker {\"settlement\":\"capability reloading\"} | \
+         marker {\"settlement\":\"unoffered\",\"fail\":true} | \
+         not_a_tool {} | exec {\"command\":\"printf ok\"}",
+    )
+    .await;
+
+    let local = events(&session).await;
+    let end = local
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnEnd(data) => Some(data.outcome.clone()),
+            _ => None,
+        })
+        .expect("the round ended");
+    assert!(
+        matches!(end, TurnOutcome::Completed { .. }),
+        "business output must not settle the round: {end:?}"
+    );
+    let batch = local
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) if data.call_event_id.is_some() => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the batch result");
+    let calls: Vec<ToolCall> = local
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolCall(data) => Some(data.calls.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let result_of = |fail: bool| {
+        let call = calls
+            .iter()
+            .find(|call| {
+                call.name == "marker"
+                    && call
+                        .input
+                        .get("fail")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                        == fail
+            })
+            .expect("a marker call");
+        batch
+            .results
+            .iter()
+            .find(|result| result.call_id == call.id)
+            .expect("a marker result")
+            .result
+            .clone()
+    };
+    let marked = |result: &ToolResult| {
+        result
+            .structured_content
+            .as_ref()
+            .and_then(|content| content.get("settlement"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let succeeded = result_of(false);
+    assert_eq!(succeeded.is_error, None);
+    assert_eq!(
+        marked(&succeeded).as_deref(),
+        Some("capability reloading"),
+        "the business field is returned unchanged"
+    );
+    let failed = result_of(true);
+    assert_eq!(failed.is_error, Some(true));
+    assert_eq!(
+        marked(&failed).as_deref(),
+        Some("unoffered"),
+        "the business field is returned unchanged"
+    );
+    wait_file(&success, "the admitted success started no PostToolUse").await;
+    wait_file(
+        &failure,
+        "the admitted failure started no PostToolUseFailure",
+    )
+    .await;
+    assert_eq!(
+        line_count(&success),
+        1,
+        "the admitted success keeps its PostToolUse"
+    );
+    assert_eq!(
+        line_count(&failure),
+        1,
+        "the admitted failure keeps its PostToolUseFailure"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_mode_child_failure_still_runs_the_failure_hook() {
+    let env = Env::with_tools(Extra::CodeMode, &["read", "exec", "codemode"]).await;
+    let runs = env.path("child-failure-runs");
+    let done = env.path("child-failure-runs.done");
+    let permission = env.path("child-exec-permission");
+    env.sources.set(document(serde_json::json!({
+        "PermissionRequest": [serde_json::json!({
+            "matcher": "Bash",
+            "hooks": [{"type": "command", "command": allowing(&permission)}],
+        })],
+        "PostToolUseFailure": [command(serde_json::json!({
+            "type": "command",
+            "command": format!("printf 'failure\\n' >> {}; : > {}", runs.display(), done.display()),
+        }))],
+    })));
+    let session = env.codemode_session().await;
+    session
+        .submit("tool:codemode {}".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let parent = wait_event(&session, |kind| match kind {
+        EventKind::ToolCall(data) => data
+            .calls
+            .iter()
+            .find(|call| call.name == "codemode")
+            .map(|call| call.id.clone()),
+        _ => None,
+    })
+    .await;
+    env.codemode.started.notified().await;
+    env.codemode.release.notify_one();
+    wait_file(
+        &permission,
+        "the child exec did not reach the permission hook",
+    )
+    .await;
+    wait_file(&done, "the child failure did not run the failure hook").await;
+    wait_event(&session, |kind| match kind {
+        EventKind::ToolResult(data)
+            if data.results.iter().any(|result| result.call_id == parent) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let local = events(&session).await;
+    let result = local
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => data
+                .results
+                .iter()
+                .find(|result| result.call_id == parent)
+                .map(|result| result.result.clone()),
+            _ => None,
+        })
+        .expect("the parent result");
+    assert_eq!(result_text(&result), "false/true");
+    assert_eq!(line_count(&runs), 1);
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_outside_its_delegated_scope_is_refused_without_the_failure_hook() {
+    let env = Env::with_tools(Extra::CodeModeOutside, &["read", "exec", "codemode"]).await;
+    let runs = env.path("outside-failure-runs");
+    env.sources.set(document(serde_json::json!({
+        "PostToolUseFailure": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "input=$(cat); \
+                 case \"$input\" in \
+                 *'\"tool_name\":\"read\"'*) printf 'read\\n' >> {runs};; \
+                 *'\"tool_name\":\"not_delegated\"'*) printf 'other\\n' >> {runs};; \
+                 esac; \
+                 printf '%s' '{{\"hookSpecificOutput\":{{\"additionalContext\":\"seen\"}}}}'",
+                runs = runs.display()
+            ),
+        }))],
+    })));
+    let session = env.codemode_session().await;
+    session
+        .submit("tool:codemode {}".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let parent = wait_event(&session, |kind| match kind {
+        EventKind::ToolCall(data) => data
+            .calls
+            .iter()
+            .find(|call| call.name == "codemode")
+            .map(|call| call.id.clone()),
+        _ => None,
+    })
+    .await;
+    env.codemode.started.notified().await;
+    env.codemode.release.notify_one();
+    wait_event(&session, |kind| match kind {
+        EventKind::ToolResult(data)
+            if data.results.iter().any(|result| result.call_id == parent) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let blocks = wait_blocks(&session, "post-tool", 1).await;
+    assert!(blocks[0].contains("seen"), "{blocks:?}");
+
+    let local = events(&session).await;
+    let outside_id = local
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolCall(data) => data
+                .calls
+                .iter()
+                .find(|call| call.name == "not_delegated")
+                .map(|call| (event.id.clone(), call.id.clone())),
+            _ => None,
+        })
+        .expect("the out-of-scope child call");
+    let outside = local
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data)
+                if data.call_event_id.as_deref() == Some(outside_id.0.as_str()) =>
+            {
+                data.results
+                    .iter()
+                    .find(|result| result.call_id == outside_id.1)
+                    .map(|result| (result.result.clone(), event.tags.clone()))
+            }
+            _ => None,
+        })
+        .expect("the out-of-scope child result");
+    assert_eq!(outside.0.is_error, Some(true));
+    assert!(
+        result_text(&outside.0).starts_with("Unknown tool:"),
+        "{}",
+        result_text(&outside.0)
+    );
+    assert_eq!(
+        outside.0.structured_content, None,
+        "the refusal carries no business field"
+    );
+    assert_eq!(
+        outside.1,
+        Some(vec![format!("settlement:unoffered:{}", outside_id.1)]),
+        "the child envelope names the disposition"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&runs)
+            .unwrap_or_default()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["read"],
+        "the out-of-scope child started the failure hook"
+    );
+    assert_eq!(result_text(&last_result(&session).await), "true/false");
     env.close().await;
 }
 

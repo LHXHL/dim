@@ -37,8 +37,6 @@ fn input(sequence: u64, content: Vec<ContentBlock>) -> StoredEvent {
     )
 }
 
-/// The catalog preview a Session's first user input decides (#1378): the
-/// operator's text alone, never the context a capability appended after it.
 #[tokio::test]
 async fn catalog_preview_skips_appended_context_after_the_operators_text() {
     let database = Database::new();
@@ -57,7 +55,6 @@ async fn catalog_preview_skips_appended_context_after_the_operators_text() {
                 ContentBlock::Text { text: hook.into() },
             ],
         ),
-        // The first block is the operator's, whatever it opens with.
         ("typed", vec![ContentBlock::Text { text: typed.into() }]),
         (
             "plain",
@@ -237,6 +234,7 @@ async fn catalog_projection_preserves_the_preview_window_and_commits_atomically(
         .into();
     store.close().await.unwrap();
     db.close().await.unwrap();
+    super::downgrade_v62_to_v60(&connection);
     let v21 = database.0.with_extension("v21.sqlite");
     let old = Connection::open(&v21).unwrap();
     old.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
@@ -284,8 +282,10 @@ async fn catalog_projection_preserves_the_preview_window_and_commits_atomically(
     drop(old);
     let database = Database(v21);
     drop(connection);
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 21);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(21));
     let connection = Connection::open(&database.0).unwrap();
     let after: Vec<_> = ["boundary", "late", "image", "empty", "failed"]
         .map(|id| {
@@ -330,11 +330,6 @@ async fn catalog_projection_preserves_the_preview_window_and_commits_atomically(
     db.close().await.unwrap();
 }
 
-/// #1099: the v34 data-only step rewrites `session_catalog.updated_at_ms`
-/// as the newest activity event on `main`. A store whose row was inflated by
-/// a trailing `branch/resume` is recomputed to the last activity event, a
-/// Session with no activity at all lands on its creation time, and every
-/// other column of both rows stays as stored.
 #[tokio::test]
 async fn a_v33_store_recomputes_the_catalog_activity_time_on_upgrade() {
     let database = Database::new();
@@ -392,9 +387,6 @@ async fn a_v33_store_recomputes_the_catalog_activity_time_on_upgrade() {
             ],
         )
         .unwrap();
-    // The v33 writer gave both rows the trailing resume's time. `inflated`
-    // carries its first user text as the preview, as a v33 row of a Session
-    // with a user message does.
     connection
         .execute(
             "INSERT INTO session_catalog VALUES ('inflated', 9000, 'Hi', '/w'), ('quiet', 9000, NULL, '/w')",
@@ -422,8 +414,10 @@ async fn a_v33_store_recomputes_the_catalog_activity_time_on_upgrade() {
     ];
     drop(connection);
 
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 33);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(33));
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
@@ -443,6 +437,5 @@ async fn a_v33_store_recomputes_the_catalog_activity_time_on_upgrade() {
     drop(connection);
     db.close().await.unwrap();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), None);
     db.close().await.unwrap();
 }

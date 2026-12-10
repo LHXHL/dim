@@ -1,12 +1,3 @@
-//! #2204: the Session-id output-directory isolation on the Windows
-//! filesystem it protects. POSIX hosts compare the ids' destinations
-//! textually against volume rules they never execute; only here does the
-//! drive-anchored resolution the comparison mirrors actually govern the
-//! directories Sessions write. A legacy id resolving back inside the output
-//! root — drive-absolute, or verbatim as a canonicalized Windows path spells
-//! it — overlaps the candidate's own output directory and must refuse
-//! creation and the fork with InvalidInput before either writes a row.
-
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_runtime::{AgentError, SessionConfig, StoredEvent, TimelineKey, TimelineStore};
 use dim_agent_types::{AgentEvent, AgentProfile, DeltaData, EventKind};
@@ -33,11 +24,6 @@ impl Drop for Database {
     }
 }
 
-/// The owner agent the store's writer foreign key requires: the writer
-/// connection enforces `PRAGMA foreign_keys`, and the owned creation inserts
-/// `session_owners.agent_id` against `agents`, so a test that never seeds it
-/// fails on Windows — the platform this file runs on — with FOREIGN KEY
-/// constraint failed instead of exercising the isolation.
 fn seed_owner(connection: &Connection) {
     connection
         .execute(
@@ -54,8 +40,6 @@ fn seed_owner(connection: &Connection) {
         .unwrap();
 }
 
-/// A stored record written around every validation, the way a pre-#2204 or
-/// external writer could leave it.
 fn seed_stored_session(connection: &Connection, session_id: &str) {
     let config = serde_json::to_string(&SessionConfig::default()).unwrap();
     connection
@@ -79,8 +63,6 @@ fn stored_rows(connection: &Connection, session_id: &str) -> i64 {
         .unwrap()
 }
 
-/// The normal components of a canonical path, the names a path spelling of
-/// the output root carries.
 fn normal_names(root: &Path) -> Vec<String> {
     root.components()
         .filter_map(|component| match component {
@@ -90,8 +72,6 @@ fn normal_names(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The drive letter of a canonical Windows path, the letter a verbatim
-/// `\\?\` prefix or a plain `C:` prefix carries.
 fn drive_letter(root: &Path) -> char {
     let text = root.to_string_lossy();
     let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
@@ -103,12 +83,6 @@ fn drive_letter(root: &Path) -> char {
     (bytes[0] as char).to_ascii_lowercase()
 }
 
-/// One stored legacy id, refused or admitted on both the creation and the
-/// fork entry. `stored` derives from the test's own output root: the drive
-/// layout and the root's real components only exist on the machine the test
-/// runs on, so nothing in the id is hardcoded. Creation and the fork
-/// admission each run in a fresh store, since the admitted id is written by
-/// then.
 async fn assert_shape(
     stored: impl Fn(&Path) -> String,
     candidate: &str,
@@ -133,9 +107,6 @@ async fn assert_shape(
         let db = SqliteStorage::open(database.0.clone()).unwrap();
         let sessions = dim_app_server::storage::SessionStore::new(db.clone(), root.clone(), 0);
         let store = SqliteTimelineStore::new(db.clone());
-        // The fork source needs no rows of its own: the refusal must precede
-        // the copy's first write, and an empty copy still exercises both
-        // chunk transactions the check rides on.
         store
             .create_session("source", &SessionConfig::default())
             .await
@@ -207,11 +178,6 @@ async fn assert_shape(
     }
 }
 
-/// A drive-absolute legacy id resolving back inside the output root —
-/// `C:\<root components>\abc` — overlaps the candidate's own output
-/// directory on the volume the test store lives on. Creation and the fork
-/// must refuse the candidate before either writes, while the stored row
-/// keeps its bytes; a candidate on an untouched directory is admitted.
 #[tokio::test]
 async fn drive_absolute_overlap_refuses_create_and_fork() {
     assert_shape(
@@ -256,11 +222,6 @@ async fn drive_absolute_overlap_refuses_create_and_fork() {
     .await;
 }
 
-/// The verbatim spelling `\\?\C:\<root components>\abc` is the form
-/// `canonicalize` returns on Windows: it names the same volume and directory
-/// as the plain drive-absolute form, so the comparison's volume
-/// normalization must treat it as one, and the id resolving inside the
-/// output root refuses creation and the fork.
 #[tokio::test]
 async fn verbatim_overlap_refuses_create_and_fork() {
     assert_shape(
@@ -330,12 +291,6 @@ async fn append(
         .unwrap()
 }
 
-/// A stored id already inside the output root keeps its bytes and its
-/// behavior: restoration reads its rows as written, deletion removes it
-/// through the product entry — a single plain component passes the deletion
-/// boundary's shape check — and it forks as a source the way any Session
-/// does. Only the admission of a conflicting new id is refused; the legacy
-/// rows themselves never change.
 #[tokio::test]
 async fn legacy_single_component_ids_remain_operable() {
     let database = Database::new();

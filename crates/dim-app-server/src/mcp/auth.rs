@@ -1,7 +1,3 @@
-//! Mcp's process-scope OAuth credential authority for HTTP and SSE servers
-//! ([design](../../../../docs/design/appserver/mcp-oauth.md)). It owns the
-//! credential store, the pending sign-in attempts and the per-key challenge
-//! state; connections take a bearer from it for every request.
 mod oauth;
 mod store;
 
@@ -47,7 +43,6 @@ pub enum McpAuthError {
     Cancelled,
 }
 impl McpAuthError {
-    /// The `appError` code (design §9.3).
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Unsupported => "mcp_auth_unsupported",
@@ -63,8 +58,6 @@ impl McpAuthError {
     }
 }
 
-/// Credentials are shared by every source and Session that configures the
-/// same server `id` at the same URL (design D8).
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CredentialKey {
     server_id: String,
@@ -72,7 +65,6 @@ pub(crate) struct CredentialKey {
 }
 
 impl CredentialKey {
-    /// The URL serialized by the URL parser, with a lone `/` path dropped.
     fn new(id: &str, url: &Url) -> Self {
         let mut canonical = url.to_string();
         if url.path() == "/" && url.query().is_none() {
@@ -94,8 +86,6 @@ fn remote_url(settings: &McpServerSettings) -> Option<Url> {
     })
 }
 
-/// OAuth applies to a remote entry without static credentials whose URL is
-/// HTTPS or loopback HTTP (design D15). Returns its key and parsed URL.
 pub(crate) fn credential_key(
     id: &str,
     settings: &McpServerSettings,
@@ -116,30 +106,22 @@ pub(crate) fn credential_key(
     Some((CredentialKey::new(id, &url), url))
 }
 
-/// The key a remote entry's credentials are stored under, even once the
-/// entry no longer uses OAuth, so they can still be signed out.
 pub(crate) fn stored_key(id: &str, settings: &McpServerSettings) -> Option<CredentialKey> {
     remote_url(settings).map(|url| CredentialKey::new(id, &url))
 }
 
-/// Why a connection cannot authorize a request.
 pub(crate) enum Refusal {
-    /// No credential: the user has not signed in.
     Required,
-    /// The credential exists but can no longer be used.
     Expired,
-    /// The credential store or the authorization server is unavailable.
     Unavailable,
 }
 
-/// The catalog's view of one key.
 pub(crate) enum AuthState {
     Required,
     Authorized { missing_scopes: Vec<String> },
     Expired,
 }
 
-/// The `mcp.auth.start` reply.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Started {
@@ -151,7 +133,6 @@ pub(crate) struct Started {
     pub expires_at: u64,
 }
 
-/// What an exchange wants to publish after its store write succeeds.
 #[derive(Default)]
 struct Publication {
     signed_in: Option<bool>,
@@ -167,35 +148,25 @@ struct Attempt {
     authorization: oauth::Authorization,
 }
 
-/// A key's sign-in attempts (design §7).
 #[derive(Default)]
 struct Attempts {
-    /// The key's current attempt; only it may redeem its code.
     current: Option<Attempt>,
-    /// Completed sign-outs. A start that read the record before one
-    /// completed cannot make its attempt current.
     signouts: u64,
 }
 impl Attempts {
-    /// Whether `id` is the current attempt.
     fn is(&self, id: Uuid) -> bool {
         self.current
             .as_ref()
             .is_some_and(|attempt| attempt.id == id)
     }
-    /// The current attempt, if it is `id`.
     fn get(&mut self, id: Uuid) -> Option<&mut Attempt> {
         self.current.as_mut().filter(|attempt| attempt.id == id)
     }
 }
 
 struct KeyState {
-    /// Notified on every change to the key's record; the value says whether
-    /// the record holds tokens.
     usable: watch::Sender<bool>,
-    /// The last `WWW-Authenticate` of a `401` or `403` from the server.
     challenge: Option<String>,
-    /// Scopes a `403 insufficient_scope` asked for.
     missing_scopes: Vec<String>,
 }
 impl Default for KeyState {
@@ -214,17 +185,10 @@ pub struct McpAuth {
     #[cfg(feature = "testing")]
     fail_http_build: std::sync::atomic::AtomicBool,
     keys: Mutex<HashMap<CredentialKey, KeyState>>,
-    /// Each key's attempts. This lock orders attempt state (design §7):
-    /// every change to it holds the lock, and an exchange holds it from its
-    /// final currency check through its publication. Its holders never wait
-    /// for the store lock or a network request.
     attempts: tokio::sync::Mutex<HashMap<CredentialKey, Attempts>>,
     stopping: CancellationToken,
     gate: Mutex<()>,
-    /// Serializes this process's credential-store transactions. Network
-    /// requests run between the read and the write, never inside one.
     queue: tokio::sync::Mutex<()>,
-    /// Token requests: once sent, settled here whoever waits for them.
     tasks: TaskTracker,
 }
 
@@ -262,20 +226,17 @@ impl McpAuth {
             .await
     }
 
-    /// Feature `testing` only: fail the next OAuth HTTP client initialization.
     #[cfg(feature = "testing")]
     pub fn fail_next_oauth_client_build(&self) {
         self.fail_http_build
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Feature `testing` only: whether an OAuth request has built the client.
     #[cfg(feature = "testing")]
     pub fn oauth_client_initialized(&self) -> bool {
         self.http.initialized()
     }
 
-    /// Drops pending attempts and waits for token requests already sent.
     pub(super) async fn close(&self) {
         {
             let _gate = self.gate.lock().unwrap();
@@ -300,8 +261,6 @@ impl McpAuth {
         self.key(key, |state| state.usable.send_replace(usable));
     }
 
-    /// The attempts lock, for a caller that may leave while a publication
-    /// holds it.
     async fn lock_attempts(
         &self,
         cancel: &CancellationToken,
@@ -325,8 +284,6 @@ impl McpAuth {
         }
     }
 
-    /// Runs `work` on Mcp's own task: the caller leaving does not abandon a
-    /// token request that was sent, and Mcp's unload waits for it.
     async fn owned<T, Fut>(
         self: &Arc<Self>,
         cancel: &CancellationToken,
@@ -350,8 +307,6 @@ impl McpAuth {
         }
     }
 
-    /// The catalog's auth state of each key, from one store read. An
-    /// unreadable store reports only what this process has seen.
     pub(crate) async fn states(&self, cancel: &CancellationToken) -> States {
         States {
             document: self.store.read(cancel).await.ok(),
@@ -509,12 +464,6 @@ impl McpAuth {
         result
     }
 
-    /// Redeems the code of `attempt_id` for as long as it is the key's
-    /// current attempt (design §7). A sign-out or a newer start supersedes
-    /// it until the final currency check, once the response is in. From
-    /// that check through the store write and the wake the attempts lock is
-    /// held, so anything that supersedes it later is ordered after its
-    /// publication.
     async fn exchange(
         self: Arc<Self>,
         key: CredentialKey,
@@ -646,8 +595,6 @@ impl McpAuth {
         result
     }
 
-    /// Revokes the refresh token, then the access token (RFC 7009), best
-    /// effort. Returns whether the authorization server confirmed both.
     async fn revoke(
         &self,
         endpoint: &str,
@@ -735,9 +682,6 @@ impl McpAuth {
         result.map(|(revoked, _)| revoked)
     }
 
-    /// Refreshes the key's tokens. This process's queue serializes the read,
-    /// the token request and the write; the request itself runs outside the
-    /// credential-store callback.
     async fn refresh(self: Arc<Self>, key: CredentialKey, stale: Stale) -> Result<String, Refusal> {
         let started = Instant::now();
         let _queue = self
@@ -886,7 +830,6 @@ impl McpAuth {
             .map_err(|_| Refusal::Unavailable)
     }
 
-    /// Marks the key expired after a refreshed token was refused too.
     async fn expire(self: Arc<Self>, key: CredentialKey, sent: String) -> Result<(), Refusal> {
         let _queue = self
             .lock_queue(&CancellationToken::new())
@@ -925,9 +868,7 @@ impl McpAuth {
 
 #[derive(Clone)]
 enum Stale {
-    /// Less than 30 s left.
     Expiring,
-    /// The server answered `401` to this access token.
     Rejected(String),
 }
 
@@ -948,8 +889,6 @@ fn outcome<T>(result: &Result<T, McpAuthError>) -> &'static str {
     result.as_ref().map_or_else(McpAuthError::code, |_| "ok")
 }
 
-/// One event per auth operation, without secrets: server id, issuer host,
-/// outcome code and duration (design §11).
 fn trace(
     key: &CredentialKey,
     issuer: Option<&str>,
@@ -985,7 +924,6 @@ pub(crate) struct States {
     keys: HashMap<CredentialKey, (bool, Vec<String>)>,
 }
 impl States {
-    /// `None` is the `absent` state: no record and no challenge seen.
     pub(crate) fn get(&self, key: &CredentialKey) -> Option<AuthState> {
         let (challenged, missing) = self
             .keys
@@ -1014,21 +952,16 @@ impl States {
     }
 }
 
-/// One connection's credential: a bearer per request (design §5.6).
 #[derive(Clone)]
 pub(crate) struct Credential {
     auth: Arc<McpAuth>,
     key: CredentialKey,
 }
 impl Credential {
-    /// Notified whenever the key's record changes, for example after
-    /// sign-in; the value says whether it holds tokens.
     pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
         self.auth.key(&self.key, |state| state.usable.subscribe())
     }
 
-    /// The current access token, refreshed first when less than 30 s are
-    /// left. `None` sends the request unauthenticated: no record exists.
     async fn bearer(&self) -> Result<Option<String>, Refusal> {
         let document = match self.auth.store.read(&self.auth.stopping).await {
             Ok(document) => document,
@@ -1063,10 +996,6 @@ impl Credential {
         }
     }
 
-    /// Runs one HTTP request with the bearer. On `401` it refreshes, or takes
-    /// a token another Session refreshed meanwhile, and retries once; a
-    /// second `401` expires the credential. `unauthorized` recognizes a
-    /// `401` and returns its `WWW-Authenticate` value, if any.
     pub(crate) async fn send<T, E, Fut>(
         &self,
         call: impl Fn(Option<String>) -> Fut,
@@ -1103,8 +1032,6 @@ impl Credential {
         Err(Refusal::Expired)
     }
 
-    /// A `403` whose challenge says `insufficient_scope` (design §5.7).
-    /// Records the challenge for the next sign-in and returns the scopes.
     pub(crate) fn insufficient_scope(&self, header: &str, server: &Url) -> Option<Vec<String>> {
         let params = rmcp::transport::auth::WWWAuthenticateParams::parse(header, server);
         if !params.is_insufficient_scope() {

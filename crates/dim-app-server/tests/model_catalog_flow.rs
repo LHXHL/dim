@@ -137,9 +137,6 @@ fn effective_override_and_reset_use_the_same_bundled_projection() {
     assert_eq!(effective[0].capabilities.modalities, ["text"]);
 }
 
-/// The id a listing prints carries a vendor-relative path, underscores and
-/// mixed case; each spelling still names the vendor's own row, so the answer is
-/// that row and its numbers, not a new model.
 #[test]
 fn normalized_family_lookup_matches_prefixed_ids() {
     let catalog = catalog(json!([
@@ -247,10 +244,6 @@ fn media_lookup_and_explicit_capabilities_survive_editing() {
     assert_eq!(edited.metadata, model.metadata);
 }
 
-/// A service-tier declaration is kept as the model states it — `supported`
-/// plus the options and default it names — so a row identified later can
-/// still enumerate it, and a declaration that names no option is never
-/// silently read as an explicit denial (#2248).
 #[test]
 fn a_service_tier_declaration_keeps_the_set_it_states() {
     let catalog = BundledCatalog::load().unwrap();
@@ -369,11 +362,6 @@ fn a_service_tier_declaration_keeps_the_set_it_states() {
     );
 }
 
-/// A listing that writes `modalities: []` states nothing about what the model
-/// reads; the empty array is the undeclared value, so the set the identified
-/// row declares applies instead of being overwritten by it. A descriptor that
-/// states no modalities of its own falls back to its `vision` declaration, and
-/// an explicit non-empty array stays authoritative (#1980).
 #[test]
 fn an_empty_modalities_array_is_the_undeclared_value() {
     let declaring = catalog(json!([vendor(
@@ -416,7 +404,6 @@ fn an_empty_modalities_array_is_the_undeclared_value() {
     assert_eq!(declared.capabilities.modalities, ["text"]);
     assert!(declared.capabilities.vision);
 
-    // No row declares the model, so `vision` is the only statement left.
     let undeclared = catalog(json!([]));
     for descriptor in [
         json!({ "id": "zz-vision", "vision": true, "modalities": [] }),
@@ -441,9 +428,6 @@ fn an_empty_modalities_array_is_the_undeclared_value() {
     }
 }
 
-/// A declaration nested under `capabilities` is the statement when the
-/// top-level array states nothing, and a nested `vision` flag decides the
-/// fallback: an empty array hides neither (#1980).
 #[test]
 fn a_nested_declaration_survives_an_empty_top_level_modalities_array() {
     let declaring = catalog(json!([vendor(
@@ -483,9 +467,6 @@ fn a_nested_declaration_survives_an_empty_top_level_modalities_array() {
     assert_eq!(vision.capabilities.modalities, ["text", "image"]);
 }
 
-/// A descriptor that states `vision: false` denies image input, so an empty or
-/// absent `modalities` array may not take the identified row's set: the model
-/// reads as text-only, while a non-empty array it states itself stays (#1980).
 #[test]
 fn an_explicit_vision_false_keeps_the_row_from_lending_modalities() {
     let catalog = catalog(json!([vendor(
@@ -518,11 +499,6 @@ fn an_explicit_vision_false_keeps_the_row_from_lending_modalities() {
     assert_eq!(declared.capabilities.modalities, ["text", "image"]);
 }
 
-/// A descriptor that leaves the top-level `vision` null states no boolean
-/// there, so the nested `capabilities.vision` is the effective flag for the
-/// published capability and for the modalities rule alike: a nested `false`
-/// keeps the row from lending image input, a nested `true` takes the fallback
-/// on an unmatched row, and a non-empty array still stays (#1980).
 #[test]
 fn a_null_top_level_vision_takes_the_nested_boolean() {
     let declaring = catalog(json!([vendor(
@@ -566,9 +542,6 @@ fn a_null_top_level_vision_takes_the_nested_boolean() {
     assert_eq!(vision.capabilities.modalities, ["text", "image"]);
 }
 
-/// The shipped `deepseek-v4.1-flash` row declares image input, and the live
-/// descriptor that reported the empty array is the account catalog's own
-/// listing: the model the catalog snapshot serves keeps the row's set (#1980).
 #[test]
 fn a_live_empty_modalities_array_keeps_the_shipped_deepseek_declaration() {
     let catalog = BundledCatalog::load().unwrap();
@@ -642,9 +615,6 @@ fn visible_edits_preserve_hidden_fields_and_update_legacy_media_readers() {
     }
 }
 
-/// The listings of some OpenAI-compatible servers name the limits under
-/// other keys; each model keeps what its server states. The ids name no row of
-/// this catalog, so the listing is the only declaration read.
 #[test]
 fn listing_keys_of_other_servers_declare_the_limits_they_state() {
     let catalog = catalog(json!([]));
@@ -682,9 +652,6 @@ fn listing_keys_of_other_servers_declare_the_limits_they_state() {
     assert_eq!(lmstudio.capabilities.missing_limits(), ["maxOutputTokens"]);
 }
 
-/// A shipped model that declares a `realtime.*` capability also declares the
-/// transport its adapter speaks: an operation without one could never open a
-/// session, and `modality.capabilities` would offer it anyway.
 #[test]
 fn every_shipped_realtime_capability_declares_its_transport() {
     use dim_agent_capabilities::host::RealtimeDeclaration;
@@ -779,10 +746,6 @@ fn a_plan_provider_is_marked_and_its_api_entry_is_not() {
     }
 }
 
-/// Alibaba sells Token Plan once per region, each with its own endpoint and API
-/// keys, so the mainland plan is a provider of its own beside the international
-/// one: both are API-key plans of the same vendor, and neither answers for the
-/// other's endpoint.
 #[test]
 fn the_mainland_token_plan_is_its_own_plan_provider_beside_the_international_one() {
     let catalog = BundledCatalog::load().unwrap();
@@ -815,10 +778,6 @@ fn the_mainland_token_plan_is_its_own_plan_provider_beside_the_international_one
     }
 }
 
-/// The ids the shipped catalog answers where the catalog's own metadata says
-/// they belong: a model a plan resells at the vendor row that declares it, a
-/// model only the user's list declares at that declaration, a vendor's own id
-/// at its vendor, and Qwen's own rows on the provider that serves them.
 #[test]
 fn the_resold_models_identify_where_the_catalog_says_they_belong() {
     let catalog = BundledCatalog::load().unwrap();
@@ -840,9 +799,6 @@ fn the_resold_models_identify_where_the_catalog_says_they_belong() {
     }
 }
 
-/// Every vendor provider whose rows name a canonical id states the namespace
-/// its own models name, and no row that names another vendor answers as its
-/// provider's declaration: such a row is the merge's, not the vendor's.
 #[test]
 fn a_vendor_provider_answers_only_for_the_namespace_it_states() {
     use dim_app_server::model_catalog::ProviderRole;
@@ -905,18 +861,6 @@ fn a_vendor_provider_answers_only_for_the_namespace_it_states() {
     }
 }
 
-/// Every plan row the catalog leaves without a canonical id, on a plan provider
-/// that states a namespace, names no other vendor's model: no vendor declares
-/// the same id, and no row of the catalog states another vendor's canonical id
-/// for it. Such a row would be a resale the merge reads, so the committed
-/// catalog owes it the canonical id.
-///
-/// Ids are compared exactly, by their last path segment, case-insensitively. A
-/// vendor provider's own namespace is the one it states, and an aggregator
-/// states none, so only the canonical id a row states can tie it to a vendor. A
-/// plan provider that states no namespace is skipped: `openai-codex`,
-/// `grok-build` and `step-plan` have no canonical rows and resell nothing, so
-/// the catalog has nothing to compare them against.
 #[test]
 fn a_plan_row_without_a_canonical_id_names_no_other_vendor() {
     use dim_app_server::model_catalog::ProviderRole;
@@ -986,23 +930,15 @@ fn a_plan_row_without_a_canonical_id_names_no_other_vendor() {
     );
 }
 
-/// A catalog of exactly the providers a case states, built through the step
-/// the shipped file goes through: `from_value` drops every limit a row's
-/// `metadata.raw` does not declare, so a built row declares its limits there.
-///
-/// It answers "what does the matcher run over": a case's input, never its
-/// expected value, which `bundled` reads from the row the case names.
 fn catalog(providers: serde_json::Value) -> BundledCatalog {
     BundledCatalog::from_value(json!({ "providers": providers }))
         .expect("the case states the catalog its rule needs")
 }
 
-/// A provider serving its own vendor's models.
 fn vendor(provider_id: &str, models: serde_json::Value) -> serde_json::Value {
     provider(provider_id, "vendor", false, models)
 }
 
-/// The same provider, stating the canonical namespace its own models name.
 fn namespaced_vendor(
     provider_id: &str,
     vendor_namespace: &str,
@@ -1013,7 +949,6 @@ fn namespaced_vendor(
     provider
 }
 
-/// A vendor selling a subscription beside its API entry, stating its namespace.
 fn namespaced_plan_provider(
     provider_id: &str,
     vendor_namespace: &str,
@@ -1024,18 +959,14 @@ fn namespaced_plan_provider(
     provider
 }
 
-/// A provider reselling other vendors' models.
 fn aggregator(provider_id: &str, models: serde_json::Value) -> serde_json::Value {
     provider(provider_id, "aggregator", false, models)
 }
 
-/// A vendor selling a subscription beside its API entry.
 fn plan_provider(provider_id: &str, models: serde_json::Value) -> serde_json::Value {
     provider(provider_id, "vendor", true, models)
 }
 
-/// The fields no step reads are the same in every case; the role is what the
-/// steps partition the rows on, and the plan mark is what the plan rule reads.
 fn provider(
     provider_id: &str,
     role: &str,
@@ -1053,7 +984,6 @@ fn provider(
     })
 }
 
-/// One row declaring both limits.
 fn row(model_id: &str, display_name: &str, window: u64, output: u64) -> serde_json::Value {
     json!({
         "modelId": model_id,
@@ -1069,7 +999,6 @@ fn row(model_id: &str, display_name: &str, window: u64, output: u64) -> serde_js
     })
 }
 
-/// The same row, with the fields its server lists beside the entry.
 fn with_raw(mut row: serde_json::Value, raw: serde_json::Value) -> serde_json::Value {
     let fields = row["metadata"]["raw"].as_object_mut().unwrap();
     for (key, value) in raw.as_object().unwrap() {
@@ -1078,38 +1007,31 @@ fn with_raw(mut row: serde_json::Value, raw: serde_json::Value) -> serde_json::V
     row
 }
 
-/// The same row, declaring the modalities it reads and emits.
 fn with_vision(mut row: serde_json::Value, modalities: &[&str]) -> serde_json::Value {
     row["capabilities"]["vision"] = json!(true);
     row["capabilities"]["modalities"] = json!(modalities);
     row
 }
 
-/// The same row, with the upstream id its vendor publishes for it.
 fn with_canonical(row: serde_json::Value, canonical: &str) -> serde_json::Value {
     with_raw(row, json!({ "canonical_model_id": canonical }))
 }
 
-/// The same row, with the efforts it offers.
 fn with_efforts(mut row: serde_json::Value, efforts: &[&str]) -> serde_json::Value {
     row["metadata"]["reasoning"] = json!({ "supported": true, "effortOptions": efforts });
     row
 }
 
-/// The same row, with the caller's own statement of its tool calling.
 fn with_tool_calling(mut row: serde_json::Value, tool_calling: bool) -> serde_json::Value {
     row["capabilities"]["toolCalling"] = json!(tool_calling);
     row
 }
 
-/// The same row, stating the kind of model it describes.
 fn with_kind(mut row: serde_json::Value, kind: &str) -> serde_json::Value {
     row["metadata"]["raw"]["type"] = json!(kind);
     row
 }
 
-/// One row of a kind other than chat: the kind stated in its raw `type`, and a
-/// placeholder pair its provider writes across its rows.
 fn media_row(
     model_id: &str,
     display_name: &str,
@@ -1125,8 +1047,6 @@ fn media_row(
     row
 }
 
-/// One entry of a provider's stored list, as a provider that states its own
-/// kind, its pair and a reasoning toggle saved it.
 fn chat_row(model_id: &str, display_name: &str, window: u64, output: u64) -> ModelEntry {
     serde_json::from_value(json!({
         "modelId": model_id,
@@ -1145,7 +1065,6 @@ fn chat_row(model_id: &str, display_name: &str, window: u64, output: u64) -> Mod
     .expect("a listed chat row states its id, pair, kind and efforts")
 }
 
-/// The namespace a row's canonical id names, as the matcher reads it.
 fn canonical_namespace(model: &ModelEntry) -> Option<&str> {
     model
         .metadata
@@ -1157,12 +1076,10 @@ fn canonical_namespace(model: &ModelEntry) -> Option<&str> {
         .map(|(namespace, _)| namespace)
 }
 
-/// An id's last path segment, which is the part two ids name a model by.
 fn last_segment(id: &str) -> &str {
     id.rsplit_once('/').map_or(id, |(_, segment)| segment)
 }
 
-/// One entry of a provider's stored list, as that provider saved it.
 fn stored(model_id: &str) -> ModelEntry {
     serde_json::from_value(json!({
         "modelId": model_id,
@@ -1177,13 +1094,6 @@ fn stored(model_id: &str) -> ModelEntry {
     .expect("a stored entry states its id and API")
 }
 
-/// One row of a catalog, as the catalog holds it, read directly rather than
-/// through the matcher.
-///
-/// It answers "what does this row declare": a case's expected value, which the
-/// matcher's answer (`relay`, `builtin`) is compared against. It never builds
-/// a case's input, since an expectation read back from the rows a case already
-/// projected would only assert that the catalog agrees with itself.
 fn bundled(catalog: &BundledCatalog, provider_id: &str, model_id: &str) -> ModelEntry {
     catalog
         .bundled_models(provider_id)
@@ -1194,13 +1104,10 @@ fn bundled(catalog: &BundledCatalog, provider_id: &str, model_id: &str) -> Model
         .clone()
 }
 
-/// The service-tier capability a model entry states, in the shape a reply
-/// carries.
 fn tier(entry: &ModelEntry) -> Option<serde_json::Value> {
     Some(serde_json::to_value(entry.metadata.as_ref()?.service_tier.as_ref()?).unwrap())
 }
 
-/// The identification an entry earned.
 fn identification(entry: &ModelEntry) -> &ModelIdentification {
     entry
         .metadata
@@ -1209,12 +1116,10 @@ fn identification(entry: &ModelEntry) -> &ModelIdentification {
         .expect("the entry carries the identification it earned")
 }
 
-/// The step that identified an entry.
 fn rule(entry: &ModelEntry) -> &str {
     identification(entry).rule.as_str()
 }
 
-/// The efforts an entry states.
 fn efforts(entry: &ModelEntry) -> Option<Vec<String>> {
     entry
         .metadata
@@ -1225,7 +1130,6 @@ fn efforts(entry: &ModelEntry) -> Option<Vec<String>> {
         .clone()
 }
 
-/// The rows an ambiguity names, as `provider/model`.
 fn candidates(entry: &ModelEntry) -> Vec<String> {
     identification(entry)
         .candidates
@@ -1234,7 +1138,6 @@ fn candidates(entry: &ModelEntry) -> Vec<String> {
         .collect()
 }
 
-/// The limits an identification records as adopted, as `(field, value, seller)`.
 fn adopted(entry: &ModelEntry) -> Vec<(&str, u64, &str)> {
     identification(entry)
         .filled
@@ -1249,13 +1152,10 @@ fn adopted(entry: &ModelEntry) -> Vec<(&str, u64, &str)> {
         .collect()
 }
 
-/// Projects one id as a relay outside the catalog, which is the projection a
-/// gateway that ships no bundled list has.
 fn relay(catalog: &BundledCatalog, id: &str) -> ModelEntry {
     prefixed_relay(catalog, id, None)
 }
 
-/// The same projection, with the prefix the provider states its ids carry.
 fn prefixed_relay(catalog: &BundledCatalog, id: &str, prefix: Option<&str>) -> ModelEntry {
     let provider = ProviderProjection {
         provider_id: "my-gateway".into(),
@@ -1266,8 +1166,6 @@ fn prefixed_relay(catalog: &BundledCatalog, id: &str, prefix: Option<&str>) -> M
     catalog.project(&provider, &json!({ "id": id })).unwrap()
 }
 
-/// The same projection, for a listed id that states its own kind: the kind it
-/// carries is the one the merge joins rows of.
 fn kinded_relay(catalog: &BundledCatalog, id: &str, kind: &str) -> ModelEntry {
     let provider = ProviderProjection {
         provider_id: "my-gateway".into(),
@@ -1279,7 +1177,6 @@ fn kinded_relay(catalog: &BundledCatalog, id: &str, kind: &str) -> ModelEntry {
         .unwrap()
 }
 
-/// Projects one id through a builtin provider's own bundled list.
 fn builtin(catalog: &BundledCatalog, provider_id: &str, id: &str) -> ModelEntry {
     let provider = ProviderProjection {
         provider_id: provider_id.into(),
@@ -1311,10 +1208,6 @@ fn numbers(entry: &ModelEntry) -> (Option<u64>, Option<u64>) {
     )
 }
 
-/// The ids the shipped catalog answers at a vendor row, by the first four
-/// steps: the vendor's own list, its tokens, its canonical id and display name.
-/// Each expected window and output cap is read from the bundled row of the
-/// provider named beside it, so a catalog change moves the expectation with it.
 #[test]
 fn an_id_is_identified_before_its_numbers_are_read() {
     let catalog = BundledCatalog::load().unwrap();
@@ -1342,9 +1235,6 @@ fn an_id_is_identified_before_its_numbers_are_read() {
     }
 }
 
-/// One canonical id names three vendor rows and their numbers and efforts
-/// differ, so the display name of one row is what settles which of them
-/// answers, and that row's efforts come with it.
 #[test]
 fn a_canonical_id_is_narrowed_by_the_display_name() {
     let catalog = catalog(json!([vendor(
@@ -1397,8 +1287,6 @@ fn a_canonical_id_is_narrowed_by_the_display_name() {
     assert_eq!(efforts(&entry), efforts(&narrowed));
 }
 
-/// An API entry beats the plan that the same vendor sells beside it, and on
-/// the plan's own provider the plan's own numbers still win.
 #[test]
 fn an_api_entry_beats_a_plan_entry() {
     let catalog = catalog(json!([
@@ -1426,9 +1314,6 @@ fn an_api_entry_beats_a_plan_entry() {
     assert_eq!(numbers(&on_the_plan), numbers(&plan));
 }
 
-/// A row whose tokens are a head of the input is not an answer when the tail
-/// names another model, so the id keeps the projection's own default rather
-/// than the family base's pair.
 #[test]
 fn a_variant_is_not_its_family_base() {
     let catalog = catalog(json!([vendor(
@@ -1447,8 +1332,6 @@ fn a_variant_is_not_its_family_base() {
     );
 }
 
-/// Several rows claim one id, declare different numbers, and no API entry
-/// exists between them, so none of them may supply numbers.
 #[test]
 fn two_vendors_claiming_one_id_report_ambiguity() {
     let catalog = catalog(json!([
@@ -1479,8 +1362,6 @@ fn two_vendors_claiming_one_id_report_ambiguity() {
     );
 }
 
-/// A plan's own provider keeps the plan's numbers even when the vendor's API
-/// entry disagrees, since the provider answers for the subscription it sells.
 #[test]
 fn a_plan_keeps_its_own_numbers_on_its_own_provider() {
     let catalog = catalog(json!([
@@ -1502,10 +1383,6 @@ fn a_plan_keeps_its_own_numbers_on_its_own_provider() {
     assert_ne!(numbers(&api), numbers(&plan));
 }
 
-/// A provider answers for its own family before another seller does, and the
-/// token step is what makes it once step 1 names nothing: the id is a dated
-/// form no row spells, so the plan keeps its own window for `acme-5.5` rather
-/// than the vendor API entry the plan rule would otherwise prefer.
 #[test]
 fn a_providers_own_family_answers_before_another_seller() {
     let catalog = catalog(json!([
@@ -1539,8 +1416,6 @@ fn a_providers_own_family_answers_before_another_seller() {
     assert_eq!(rule(&entry), "token");
 }
 
-/// A vendor row is an answer where an aggregator row alone is not: the merge
-/// that would combine them arrives later, so a vendor's declaration wins now.
 #[test]
 fn a_plain_id_identifies_at_its_vendor() {
     let catalog = catalog(json!([
@@ -1568,9 +1443,6 @@ fn a_plain_id_identifies_at_its_vendor() {
     );
 }
 
-/// A vendor the id names in its namespace segment wins over another vendor
-/// selling the same model, so `acme/acme-code-latest` answers with `acme`
-/// while the bare id stays ambiguous.
 #[test]
 fn a_namespaced_id_identifies_the_vendor_it_names() {
     let catalog = catalog(json!([
@@ -1597,9 +1469,6 @@ fn a_namespaced_id_identifies_the_vendor_it_names() {
     assert_eq!(matched(&bare), ("provider-default", "-"));
 }
 
-/// Step 4 reads the `custom-provider` rows by the same token and name rules,
-/// so a model that only that list carries resolves to a declared row and is
-/// not left for the merge.
 #[test]
 fn a_custom_provider_row_is_a_declaration() {
     let declared = row("acme-omni-flash", "Acme Omni Flash", 100_000, 20_000);
@@ -1632,9 +1501,6 @@ fn a_custom_provider_row_is_a_declaration() {
     }
 }
 
-/// A vendor provider's foreign-canonical row is not its declaration, while its
-/// own row still is: the id the foreign row names is answered by the vendor
-/// that model belongs to, and the id the own row names is answered here.
 #[test]
 fn a_foreign_canonical_row_is_not_a_declaration() {
     let own = row("acme-5", "Acme 5", 400_000, 128_000);
@@ -1679,9 +1545,6 @@ fn a_foreign_canonical_row_is_not_a_declaration() {
     assert_eq!(rule(&own_id), "token");
 }
 
-/// A foreign-canonical row of a vendor provider joins the merge exactly as an
-/// aggregator row does, so an id only that row names still gets its numbers and
-/// the smallest pair wins.
 #[test]
 fn a_foreign_canonical_row_still_joins_the_merge() {
     let catalog = catalog(json!([
@@ -1714,8 +1577,6 @@ fn a_foreign_canonical_row_still_joins_the_merge() {
     );
 }
 
-/// A vendor-provider row that states no canonical id stays a declaration: the
-/// catalog says nothing against the role for it, so the role's answer stands.
 #[test]
 fn a_row_without_a_canonical_id_stays_a_declaration() {
     let catalog = catalog(json!([
@@ -1755,9 +1616,6 @@ fn a_row_without_a_canonical_id_stays_a_declaration() {
     );
 }
 
-/// A plan row whose canonical id names another vendor stops answering a bare id
-/// ahead of that vendor's row: with the id stated, the plan's row leaves the
-/// vendor index and the vendor's own canonical id answers instead.
 #[test]
 fn a_stated_resale_stops_answering_ahead_of_its_vendor() {
     let build = |canonical: Option<&str>| {
@@ -1799,9 +1657,6 @@ fn a_stated_resale_stops_answering_ahead_of_its_vendor() {
     );
 }
 
-/// A plan row that resells another vendor's model stops answering ahead of the
-/// `custom-provider` declaration too: the declaration is what the user wrote,
-/// and the resold row is only the merge's.
 #[test]
 fn a_stated_resale_stops_answering_ahead_of_the_declaration() {
     let build = |canonical: Option<&str>| {
@@ -1836,10 +1691,6 @@ fn a_stated_resale_stops_answering_ahead_of_the_declaration() {
     );
 }
 
-/// A row states its own namespace because its canonical id names the vendor
-/// that model belongs to, so a provider's own plan row that repeats the
-/// provider's namespace stays its declaration: the row is what decides, not the
-/// provider's list of canonical ids.
 #[test]
 fn a_plan_row_naming_its_own_namespace_stays_a_declaration() {
     let catalog = catalog(json!([
@@ -1865,9 +1716,6 @@ fn a_plan_row_naming_its_own_namespace_stays_a_declaration() {
     );
 }
 
-/// Step 1 answers an aggregator's own house model on that aggregator's own
-/// provider: a reseller lists its own router itself, so the row's own limits
-/// stand and no vendor row is consulted.
 #[test]
 fn an_aggregators_house_model_answers_on_its_own_provider() {
     let catalog = catalog(json!([aggregator(
@@ -1888,10 +1736,6 @@ fn an_aggregators_house_model_answers_on_its_own_provider() {
     assert!(entry.capabilities.missing_limits().is_empty());
 }
 
-/// An aggregator's own qualified id is its identity before any step drops the
-/// namespace: `reseller/auto` is the reseller's router and not the bare `auto`
-/// a vendor sells, and `reseller/fusion` is its text router and not another
-/// seller's audio transcription model.
 #[test]
 fn a_qualified_house_model_keeps_its_own_identity() {
     let catalog = catalog(json!([
@@ -1951,10 +1795,6 @@ fn a_qualified_house_model_keeps_its_own_identity() {
     }
 }
 
-/// The prefix states what a relay glued onto every id it lists, so it may not
-/// take a qualified id away from the step that reads it whole: the reseller's
-/// router is its own model even on a relay whose prefix is `auto`, and the same
-/// statement that names `auto-acme-k3` leaves this id its own numbers.
 #[test]
 fn a_qualified_house_model_survives_the_relays_prefix() {
     let catalog = prefix_catalog();
@@ -1970,9 +1810,6 @@ fn a_qualified_house_model_survives_the_relays_prefix() {
     );
 }
 
-/// A namespace that names a known provider binds the id to that provider: when
-/// nothing under it names the model, another vendor may not claim the id by its
-/// final token, so the refusal names the rows that would have.
 #[test]
 fn a_namespaced_id_the_namespace_provider_does_not_name_is_refused() {
     let catalog = catalog(json!([
@@ -2001,10 +1838,6 @@ fn a_namespaced_id_the_namespace_provider_does_not_name_is_refused() {
     assert_eq!(candidates(&entry), ["globex/globex-flare"]);
 }
 
-/// The namespace binds every identification step, not only the token step: a
-/// canonical-id or display-name answer that names another provider is refused
-/// too, and the refusal names those rows. Both spellings of one id reach the
-/// canonical step, so both carry the same answer.
 #[test]
 fn the_namespace_refuses_canonical_and_display_name_answers_too() {
     let catalog = catalog(json!([
@@ -2040,10 +1873,6 @@ fn the_namespace_refuses_canonical_and_display_name_answers_too() {
     }
 }
 
-/// A merge answers for several sellers at once, so each adopted limit keeps the
-/// row it came from: the id takes its window from one reseller and its output
-/// cap from another, while `metadataSource` still names the row the entry is
-/// copied from.
 #[test]
 fn a_merged_limit_names_the_seller_it_came_from() {
     let catalog = catalog(json!([
@@ -2118,8 +1947,6 @@ fn a_merged_limit_names_the_seller_it_came_from() {
     assert_eq!(identification.rule, "merge");
 }
 
-/// The catalog the merge cases state: two resellers of one model whose declared
-/// pairs differ, so neither can answer alone and the minimum is visible.
 fn merge_catalog() -> BundledCatalog {
     catalog(json!([
         aggregator(
@@ -2143,10 +1970,6 @@ fn merge_catalog() -> BundledCatalog {
     ]))
 }
 
-/// A limit the descriptor declares is the entry's own number, so the merge's
-/// record of an adopted minimum for that field is not a limit this entry
-/// inherited: `filled` lists only the ones it did. A value equal to the
-/// adopted minimum is still a declaration of its own.
 #[test]
 fn filled_lists_only_the_limits_the_descriptor_did_not_declare() {
     let catalog = merge_catalog();
@@ -2189,9 +2012,6 @@ fn filled_lists_only_the_limits_the_descriptor_did_not_declare() {
     }
 }
 
-/// The same provenance on the list a relay serves: `effective_models` projects
-/// every row of a custom provider, and a row that declares neither limit takes
-/// both from the merge with the seller of each.
 #[test]
 fn a_merge_carries_the_sellers_through_the_effective_models() {
     let catalog = merge_catalog();
@@ -2224,9 +2044,6 @@ fn a_merge_carries_the_sellers_through_the_effective_models() {
     );
 }
 
-/// Every aggregator row that names the same model with the same tag joins, and
-/// the merge takes the safe direction: the smallest window and the smallest
-/// output cap any joining row declares, each naming the row it came from.
 #[test]
 fn an_aggregator_only_model_merges_the_minimum() {
     let catalog = catalog(json!([
@@ -2279,8 +2096,6 @@ fn an_aggregator_only_model_merges_the_minimum() {
     assert_eq!(matched(&entry).1, "acme/precision-8b");
 }
 
-/// The efforts are the intersection over the rows that declare any, never the
-/// union: an option only some sellers accept is not offered.
 #[test]
 fn merged_efforts_are_the_intersection() {
     let catalog = catalog(json!([
@@ -2313,8 +2128,6 @@ fn merged_efforts_are_the_intersection() {
     }
 }
 
-/// A row whose own id carries a tag joins only an input carrying that tag: the
-/// tagged input merges the tagged row, and an untagged input never does.
 #[test]
 fn a_tagged_row_does_not_join_an_untagged_input() {
     let catalog = catalog(json!([
@@ -2369,11 +2182,6 @@ fn a_tagged_row_does_not_join_an_untagged_input() {
     );
 }
 
-/// A listed chat id whose only joining rows are media rows is answered by
-/// none of them. The entry keeps the name, the window, the output cap and the
-/// reasoning toggle the listing declared, and reports no identification at
-/// all, so the picker says nothing named the model instead of naming a video
-/// row as the model it was taken to be.
 #[test]
 fn a_chat_id_joins_no_row_of_another_kind() {
     let catalog = catalog(json!([
@@ -2442,9 +2250,6 @@ fn a_chat_id_joins_no_row_of_another_kind() {
     );
 }
 
-/// A chat id beside a chat row and a media row of the same name merges with
-/// the chat row alone: the numbers are the chat row's, and the media row's
-/// placeholder pair takes no part in the minimum.
 #[test]
 fn a_chat_id_joins_the_chat_row_beside_a_media_row_of_the_same_name() {
     let catalog = catalog(json!([
@@ -2490,9 +2295,6 @@ fn a_chat_id_joins_the_chat_row_beside_a_media_row_of_the_same_name() {
     );
 }
 
-/// A row whose `raw.type` is `"model"` names the JSON object rather than a
-/// kind, so it joins a chat id as a row stating the chat kind does; a row that
-/// states no type at all joins one too.
 #[test]
 fn a_row_stating_no_kind_of_its_own_joins_a_chat_id() {
     let catalog = catalog(json!([
@@ -2528,16 +2330,6 @@ fn a_row_stating_no_kind_of_its_own_joins_a_chat_id() {
     );
 }
 
-/// The kind rule holds on both paths the id's kind travels through here: a
-/// media id joins a row of its own kind and refuses a chat row, and a chat id
-/// takes the chat row. `effective_models` reads a stored row's kind and
-/// `project` reads a listed descriptor's, which are the two paths the kind
-/// reaches identification through.
-///
-/// `identify_entry` is the third caller of that chain and is `pub(crate)`, so
-/// an integration test cannot reach it; its stored-row case is the one
-/// `effective_models` states here, because both read the kind from the entry
-/// they are handed.
 #[test]
 fn a_media_id_joins_only_a_row_of_its_own_kind_on_every_path() {
     let catalog = catalog(json!([
@@ -2610,9 +2402,6 @@ fn a_media_id_joins_only_a_row_of_its_own_kind_on_every_path() {
     );
 }
 
-/// An id that states no kind keeps every row of its name, so a media model a
-/// relay lists without a `type` still merges and still carries the media kind
-/// it inherited. That inherited `type` is what keeps it out of conversations.
 #[test]
 fn a_no_kind_id_keeps_a_media_row_of_one_kind() {
     let catalog = catalog(json!([aggregator(
@@ -2636,9 +2425,6 @@ fn a_no_kind_id_keeps_a_media_row_of_one_kind() {
     assert_eq!(numbers(&entry), numbers(&row));
 }
 
-/// A no-kind id beside a chat row and a media row of the same name merges with
-/// the chat row only: the numbers are the chat row's and the media row's pair
-/// is not in the minimum.
 #[test]
 fn a_no_kind_id_beside_a_chat_row_takes_only_the_chat_row() {
     let catalog = catalog(json!([
@@ -2684,8 +2470,6 @@ fn a_no_kind_id_beside_a_chat_row_takes_only_the_chat_row() {
     );
 }
 
-/// A no-kind id whose only joining rows are media rows of two different kinds
-/// still merges both, which is what a listing that states no kind does today.
 #[test]
 fn a_no_kind_id_keeps_media_rows_of_two_kinds() {
     let catalog = catalog(json!([
@@ -2729,9 +2513,6 @@ fn a_no_kind_id_keeps_media_rows_of_two_kinds() {
     );
 }
 
-/// A listed chat id whose only joining rows are media rows stays unidentified
-/// on the projection path too, and the projection says so rather than naming
-/// the row it refused.
 #[test]
 fn a_chat_id_naming_only_media_rows_stays_unidentified_on_a_projection() {
     let catalog = catalog(json!([aggregator(
@@ -2787,8 +2568,6 @@ fn a_chat_id_naming_only_media_rows_stays_unidentified_on_a_projection() {
     );
 }
 
-/// Two rows that declare one set of numbers are one model, so they settle a
-/// step instead of reporting an ambiguity even when the seller names differ.
 #[test]
 fn an_ambiguous_step_collapses_rows_that_agree() {
     let catalog = catalog(json!([
@@ -2806,9 +2585,6 @@ fn an_ambiguous_step_collapses_rows_that_agree() {
     assert!(identification(&entry).candidates.is_empty());
 }
 
-/// A provider's placeholder pair is its default, not a declaration: the static
-/// path that serves it fills the two limits from the entry the id identifies,
-/// records where they came from, and leaves the row's own capabilities alone.
 #[test]
 fn a_placeholder_limit_is_not_a_declaration() {
     let catalog = catalog(json!([
@@ -2856,10 +2632,6 @@ fn a_placeholder_limit_is_not_a_declaration() {
     assert_eq!(fields, ["contextWindow", "maxOutputTokens"]);
 }
 
-/// The outcome reaches `metadata.identification` for every step: the narrowed
-/// canonical answer states that name and no candidates, the token answer names
-/// its step, and an ambiguity carries the rows that disagree without becoming
-/// a projection error. An id nothing names carries no identification.
 #[test]
 fn the_identification_reaches_the_entry_and_names_an_ambiguity() {
     let catalog = catalog(json!([
@@ -2924,9 +2696,6 @@ fn the_identification_reaches_the_entry_and_names_an_ambiguity() {
     );
 }
 
-/// A relay whose ids carry its own prefix resolves the model under the
-/// stripped id: the strip happens once, at the head, so the numbers are the
-/// bare id's own and the step that named them is the token step.
 #[test]
 fn a_providers_glued_prefix_is_stripped_before_matching() {
     let catalog = prefix_catalog();
@@ -2937,8 +2706,6 @@ fn a_providers_glued_prefix_is_stripped_before_matching() {
         numbers(&bundled(&catalog, "acme", "acme-k3"))
     );
     assert_eq!(rule(&entry), "token");
-    // The strategy reports against the id the provider listed, not the
-    // stripped one, so the entry says how its own id was read.
     assert_eq!(
         entry.metadata.as_ref().unwrap().match_strategy.as_deref(),
         Some("acme-token")
@@ -2955,8 +2722,6 @@ fn a_providers_glued_prefix_is_stripped_before_matching() {
     }
 }
 
-/// The same provider without the statement is unidentified, so the field is
-/// what identifies rather than a guess about the id shape.
 #[test]
 fn a_prefixed_id_without_the_statement_is_unidentified() {
     let catalog = prefix_catalog();
@@ -2972,13 +2737,9 @@ fn a_prefixed_id_without_the_statement_is_unidentified() {
     );
 }
 
-/// Step 1 reads the whole id, so an exact row still wins with the prefix set,
-/// and an id the prefix does not head is left as it is.
 #[test]
 fn an_exact_row_still_wins_with_the_prefix_set() {
     let catalog = prefix_catalog();
-    // The bundle carries only `acme-k3`, so step 1 has no `auto-acme-k3` row
-    // to read and answers from the model this provider added itself.
     let provider = ProviderProjection {
         provider_id: "acme".into(),
         source: Some(ModelSource::Builtin),
@@ -3008,8 +2769,6 @@ fn an_exact_row_still_wins_with_the_prefix_set() {
     assert_eq!(rule(&entry), "provider-exact");
 }
 
-/// The prefix is a token head, so `auto` and `auto-` are one statement, and a
-/// prefix that consumes the whole id leaves nothing to identify.
 #[test]
 fn the_prefix_is_normalised_and_must_leave_a_name() {
     let catalog = prefix_catalog();
@@ -3029,8 +2788,6 @@ fn the_prefix_is_normalised_and_must_leave_a_name() {
     );
 }
 
-/// The catalog the prefix cases state: one vendor row, one reseller router, and
-/// their own ids.
 fn prefix_catalog() -> BundledCatalog {
     catalog(json!([
         vendor(
@@ -3044,8 +2801,6 @@ fn prefix_catalog() -> BundledCatalog {
     ]))
 }
 
-/// The relay projection with the provider's own statement that a listed id
-/// stands for another model.
 fn aliased_relay(catalog: &BundledCatalog, id: &str, target: &str) -> ModelEntry {
     let provider = ProviderProjection {
         provider_id: "my-gateway".into(),
@@ -3056,16 +2811,6 @@ fn aliased_relay(catalog: &BundledCatalog, id: &str, target: &str) -> ModelEntry
     catalog.project(&provider, &json!({ "id": id })).unwrap()
 }
 
-/// A provider's own statement that a listed id stands for another model is
-/// what that id resolves through: the target goes through the same steps, so
-/// the answer carries the target row's numbers and rule, and no second
-/// vocabulary is introduced for the fact that an alias was used.
-///
-/// A `provider/model` target answers through the token step on a relay, not
-/// through the qualified one: the qualified index keys a row by the id the row
-/// carries itself, so a target that no row spells whole is read by its tokens,
-/// with its namespace binding those tokens to that provider. The rule word is
-/// therefore `token`, and the strategy keeps the target's own provider.
 #[test]
 fn a_provider_alias_resolves_an_id_through_the_pipeline() {
     let catalog = alias_catalog();
@@ -3082,8 +2827,6 @@ fn a_provider_alias_resolves_an_id_through_the_pipeline() {
     );
 }
 
-/// An alias on an id no rule can read answers with the target's own rule, not
-/// a rule of its own.
 #[test]
 fn an_alias_on_an_unreadable_id_takes_the_targets_rule() {
     let catalog = alias_catalog();
@@ -3096,8 +2839,6 @@ fn an_alias_on_an_unreadable_id_takes_the_targets_rule() {
     assert_eq!(rule(&entry), "token");
 }
 
-/// An alias whose target is itself ambiguous returns the target's candidates:
-/// an alias names one model, and it may not choose a side of a disagreement.
 #[test]
 fn an_alias_onto_an_ambiguous_target_stays_ambiguous() {
     let catalog = alias_catalog();
@@ -3111,9 +2852,6 @@ fn an_alias_onto_an_ambiguous_target_stays_ambiguous() {
     assert_eq!(candidates(&entry), contested());
 }
 
-/// Without the statement `acme-code-latest` keeps the ambiguity and its
-/// candidates, so the alias is the only change to the id, and an alias that
-/// names nothing leaves the id exactly as it was without one.
 #[test]
 fn an_unaliased_ambiguous_id_keeps_its_candidates_and_a_stale_alias_adds_nothing() {
     let catalog = alias_catalog();
@@ -3128,9 +2866,6 @@ fn an_unaliased_ambiguous_id_keeps_its_candidates_and_a_stale_alias_adds_nothing
     );
 }
 
-/// The catalog the alias cases state: a vendor row its own namespace spells
-/// whole, one id two vendors sell at different numbers, and a row no other id
-/// names.
 fn alias_catalog() -> BundledCatalog {
     catalog(json!([
         vendor(
@@ -3147,19 +2882,12 @@ fn alias_catalog() -> BundledCatalog {
     ]))
 }
 
-/// The two `acme-code-latest` rows the case states, which disagree on the
-/// window and so may not supply numbers.
 fn contested() -> Vec<String> {
     ["acme/acme-code-latest", "globex/acme-code-latest"]
         .map(str::to_owned)
         .to_vec()
 }
 
-/// The static shape of the managed override freeze (#2189): the stored
-/// override is rebased on the row the refresh wrote, so only the fields the
-/// user pinned survive, and every unedited declaration follows the refreshed
-/// row. `effective_models` is the one merge the static and the managed path
-/// share, so the semantics are pinned here once.
 #[test]
 fn an_override_is_rebased_on_the_refreshed_row_and_keeps_only_its_pins() {
     let catalog = BundledCatalog::load().unwrap();
@@ -3188,7 +2916,6 @@ fn an_override_is_rebased_on_the_refreshed_row_and_keeps_only_its_pins() {
     let v1 = row(false, vec!["low", "high"]);
     assert!(!v1.capabilities.vision);
     let base_v1 = catalog.effective_models(&provider, std::slice::from_ref(&v1), &[]);
-    // The user supplies the limits through the edit path.
     let edited = catalog.merge_visible_edit(
         &base_v1[0],
         ModelEdit {
@@ -3197,11 +2924,6 @@ fn an_override_is_rebased_on_the_refreshed_row_and_keeps_only_its_pins() {
             ..Default::default()
         },
     );
-    // The refresh replaces the row with one that declares the capabilities,
-    // and the row-writing refresh rebases the stored override on it before the
-    // merge ever sees the pair: the inference the normalization runs treats the
-    // override as the clone of the row it edited, so only the capability the
-    // clone genuinely diverged on joins its marks.
     let v2 = row(true, vec!["low", "medium", "high", "xhigh"]);
     assert!(
         v2.capabilities.vision,
@@ -3240,8 +2962,6 @@ fn an_override_is_rebased_on_the_refreshed_row_and_keeps_only_its_pins() {
         ["low", "medium", "high", "xhigh"]
     );
 
-    // The pin: an explicit vision edit wins over the refreshed declaration,
-    // while the limits the edit never touched follow the refreshed row.
     let pinned = catalog.merge_visible_edit(
         &base_v1[0],
         ModelEdit {
@@ -3267,9 +2987,6 @@ fn an_override_is_rebased_on_the_refreshed_row_and_keeps_only_its_pins() {
         "a limit the edit never touched follows the refresh"
     );
 
-    // The remaining pin branches walk the same merge: a toolCalling edit pins
-    // tool calling, and a modalityCapabilities edit pins both raw keys, while
-    // the declarations the edit never made still follow the refreshed row.
     let pinned = catalog.merge_visible_edit(
         &base_v1[0],
         ModelEdit {
@@ -3311,9 +3028,6 @@ fn an_override_is_rebased_on_the_refreshed_row_and_keeps_only_its_pins() {
     );
 }
 
-/// The shape an older release deserializes a stored model entry with (#2189):
-/// capability marks and metadata validation as they stood before this change,
-/// without the normalization record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DowngradedEntry {
@@ -3327,9 +3041,6 @@ struct DowngradedEntry {
     metadata: Option<DowngradedMetadata>,
 }
 
-/// The metadata the same older release expects: the field-by-field
-/// validation rejects any key it does not know, which is why the completion
-/// record must sit beside the descriptor rather than inside it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DowngradedMetadata {
@@ -3339,13 +3050,6 @@ struct DowngradedMetadata {
     raw: serde_json::Map<String, serde_json::Value>,
 }
 
-/// The downgrade half of the format decision (#2189): a record written with
-/// the completion record reads back in the shape an older release
-/// deserializes, because the flag sits beside the descriptor where unknown
-/// keys are ignored. The older read cannot tell the override from a legacy
-/// clone, so the clone degrades to the conservative inference instead of the
-/// record being rejected outright — which is what the flag inside the
-/// metadata would cause, since the metadata validates unknown keys.
 #[test]
 fn a_record_with_the_completion_flag_reads_in_the_downgraded_shape() {
     let entry: ModelEntry = serde_json::from_value(json!({
@@ -3358,8 +3062,6 @@ fn a_record_with_the_completion_flag_reads_in_the_downgraded_shape() {
             "contextWindow": 32000, "maxOutputTokens": 4096},
     }))
     .unwrap();
-    // The override a normalizing write stores: the entry it clones plus the
-    // completion record.
     let mut stored = entry.clone();
     stored
         .metadata
@@ -3372,8 +3074,6 @@ fn a_record_with_the_completion_flag_reads_in_the_downgraded_shape() {
         body.contains("normalizedOverride"),
         "the write records the complete pin set: {body}"
     );
-    // The older release reads the entry whole: the record it does not know
-    // is ignored where it sits, and the descriptor itself round-trips.
     let downgraded: DowngradedEntry = serde_json::from_str(&body).unwrap();
     assert_eq!(downgraded.model_id, stored.model_id);
     assert_eq!(downgraded.capabilities, stored.capabilities);
@@ -3388,8 +3088,6 @@ fn a_record_with_the_completion_flag_reads_in_the_downgraded_shape() {
             .map(|metadata| metadata.capability_override_fields.clone()),
         "the pins the override carries survive the downgrade read"
     );
-    // The same flag inside the metadata is what the metadata validation
-    // rejects, which is the failure the placement avoids.
     let mut inside: serde_json::Value = serde_json::from_str(&body).unwrap();
     inside["metadata"]["normalizedOverride"] = json!(true);
     inside.as_object_mut().unwrap().remove("normalizedOverride");

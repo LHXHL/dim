@@ -137,7 +137,7 @@ def main() -> int:
             mark = "  OVER 5%" if rate > 0.05 else ""
             print(f"    {name:22s} false-block {rate:6.1%}{mark}")
         print()
-    print("A criterion over 5% must not block. See trigger-policy.md, L2 门禁.")
+    print("A criterion over 5% must not block. See docs/requirements/eval-and-privacy.md §3.")
     return 0
 
 

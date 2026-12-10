@@ -1,11 +1,6 @@
-//! A forward `session.history` reply is bounded by encoded bytes
-//! (session-history-window D11, §4.4): a page of large facts is answered as a
-//! short page with `done: false`, under the transport frame, and `nextAfter`
-//! reaches the rest in order.
 use super::history_window::{Plan, StreamingModel, new_directory, serve_streaming, turn};
 use super::*;
 
-/// The text of each large append: two of them encode above the 16 MiB frame.
 const BIG: usize = 9 * 1024 * 1024;
 
 async fn append(client: &mut Client, id: &str, bytes: usize) {
@@ -20,7 +15,6 @@ async fn append(client: &mut Client, id: &str, bytes: usize) {
     );
 }
 
-/// Every visible sequence, paging forward with `nextAfter` until `done`.
 async fn sequences_via(client: &mut Client, id: &str, limit: Option<usize>) -> Vec<u64> {
     let mut sequences = Vec::new();
     let mut after = 0;
@@ -52,8 +46,6 @@ async fn a_forward_page_above_the_frame_is_a_short_page_the_cursor_finishes() {
     append(&mut client, &id, BIG).await;
     append(&mut client, &id, BIG).await;
 
-    // The default page and an explicit larger `limit` both run into the byte
-    // budget: each is answered, short, and under the transport frame.
     for limit in [None, Some(4096)] {
         let mut params = json!({"sessionId":id,"branchId":"main","after":0});
         if let Some(limit) = limit {
@@ -80,8 +72,6 @@ async fn a_forward_page_above_the_frame_is_a_short_page_the_cursor_finishes() {
     server.join().await.unwrap();
 }
 
-/// A single batch above the transport frame cannot be carried by any page:
-/// forward paging reaches it and answers `history_too_large`, as a window does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forward_first_batch_above_the_frame_fails_history_too_large() {
     let directory = new_directory("forward-frame");

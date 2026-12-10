@@ -1,14 +1,3 @@
-//! Input history: the last submitted drafts of one working directory, kept in
-//! `<home>/input-history.json` (`{"version":1,"buckets":{cwd:[...]}}`, at most
-//! ten entries per directory, a repeated entry moves to the end). A file that
-//! does not parse is replaced by one holding the appended entry: history is a
-//! recall convenience, and refusing would stop recording for good.
-//!
-//! `append` queues the entry to one writer thread and returns, so the submit
-//! path never waits for the file or its lock; a write that fails is dropped.
-//! If the writer cannot start, entries are dropped for the rest of the process.
-//! `flush` waits for the queue, and the interface calls it on the way out.
-
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -64,9 +53,6 @@ pub fn load(home: &Path, cwd: &str) -> Vec<String> {
     read(home).buckets.remove(key).unwrap_or_default()
 }
 
-/// Hands `entry` for `cwd` to the history's writer thread and returns; the
-/// entry is written under the history's lock, and a write that fails is
-/// dropped.
 pub fn append(home: &Path, cwd: &str, entry: &str) {
     let key = cwd.trim();
     if key.is_empty() || entry.is_empty() {
@@ -79,7 +65,6 @@ pub fn append(home: &Path, cwd: &str, entry: &str) {
     });
 }
 
-/// Waits until every appended entry has been written or dropped.
 pub fn flush() {
     let (flushed, done) = mpsc::channel();
     if writer().send(Message::Flush(flushed)).is_ok() {
@@ -87,8 +72,6 @@ pub fn flush() {
     }
 }
 
-/// [`flush`], waiting at most `limit`: `false` when an entry is still queued,
-/// as when another process keeps the history's lock.
 pub fn flush_within(limit: std::time::Duration) -> bool {
     let (flushed, done) = mpsc::channel();
     writer().send(Message::Flush(flushed)).is_err()
@@ -107,7 +90,6 @@ enum Message {
     Flush(Sender<()>),
 }
 
-/// The one thread that writes this process's history, started on first use.
 fn writer() -> &'static Sender<Message> {
     static WRITER: OnceLock<Sender<Message>> = OnceLock::new();
     WRITER.get_or_init(|| {
@@ -128,8 +110,6 @@ fn writer() -> &'static Sender<Message> {
     })
 }
 
-/// Appends `entry` for `key` under the history's lock, so concurrent writers
-/// inside one process and across processes keep every entry.
 fn write(home: &Path, key: &str, entry: &str) {
     let _ = atomic::update(&path(home), Some(0o600), |current| {
         let mut store = parse(current);
@@ -176,8 +156,6 @@ mod tests {
         }
     }
 
-    /// A file that does not parse is replaced by a valid one holding the
-    /// appended entry, so recording goes on instead of stopping for good.
     #[test]
     fn a_corrupt_file_is_replaced_by_one_holding_the_entry() {
         let dir = tempfile::tempdir().unwrap();
@@ -192,8 +170,6 @@ mod tests {
         assert_eq!(store.buckets["/x"], vec!["ok"]);
     }
 
-    /// A linked history file stays a link, its target takes the append, and
-    /// no lock is left in the linked directory.
     #[cfg(unix)]
     #[test]
     fn a_symlinked_history_stays_a_link() {
@@ -215,7 +191,6 @@ mod tests {
         assert!(!linked.join("input-history.json.lock").exists());
     }
 
-    /// Concurrent appends to one home keep every entry.
     #[test]
     fn concurrent_appends_keep_every_entry() {
         if atomic::test_in_child() {
@@ -247,15 +222,9 @@ mod tests {
         }
     }
 
-    /// Set on the children a cross-process test re-executes, with the home
-    /// and the writer number they write.
     const CHILD_HOME: &str = "DIM_TEST_ATOMIC_CHILD_HOME";
     const CHILD_WRITER: &str = "DIM_TEST_ATOMIC_CHILD_WRITER";
 
-    /// Two processes writing one home keep every key and every entry, so the
-    /// exclusion is a file lock and not one of this process's own. This is
-    /// tested here because both home files are written through the same
-    /// helper, and the layers let only the composer's modules reach both.
     #[test]
     fn the_lock_holds_across_processes() {
         let Some(home) = std::env::var_os(CHILD_HOME) else {
@@ -273,8 +242,6 @@ mod tests {
         flush();
     }
 
-    /// Starts the children of `the_lock_holds_across_processes` and checks
-    /// what they wrote: every key, and every history entry.
     fn across_processes() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();

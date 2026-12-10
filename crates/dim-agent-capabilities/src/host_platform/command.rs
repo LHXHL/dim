@@ -1,5 +1,3 @@
-//! One started command: its merged capture, its supervision and its terminal.
-
 use super::output::{
     EXIT_STDIO_GRACE, OUTPUT_FILE_BYTE_LIMIT, OutputSink, bounded_preview, capture_preview,
     head_bytes, pump, truncate_preview,
@@ -26,8 +24,6 @@ use tokio_util::sync::CancellationToken;
 
 const INLINE_OUTPUT_CHAR_LIMIT: usize = 30_000;
 
-/// Merged canonical output of one command, inline until it outgrows the
-/// budget, then in the output file (TS `ExecOutputCapture`).
 struct Capture {
     path: PathBuf,
     inline: String,
@@ -109,7 +105,6 @@ impl Capture {
 
 pub(crate) struct Output {
     capture: Mutex<Capture>,
-    /// Cancelled when the capture failed; the command is then terminated.
     failed: CancellationToken,
 }
 impl Output {
@@ -183,11 +178,11 @@ impl HostPlatform {
             });
         }
         if let StderrSink::Tail { bytes } = stderr
-            && (bytes == 0 || bytes > MAX_STDERR_TAIL)
+            && (bytes == 0 || bytes > MAX_STDERR_TAIL_BYTES)
         {
             return Err(ProcessSpecError {
                 code: "invalid_request",
-                reason: format!("stderr tail bytes must be between 1 and {MAX_STDERR_TAIL}"),
+                reason: format!("stderr tail bytes must be between 1 and {MAX_STDERR_TAIL_BYTES}"),
             });
         }
         if matches!(stdout, StdoutSink::Capture) {
@@ -378,7 +373,6 @@ impl OutputSink for Output {
     }
 }
 
-/// What ended the wait for a running command.
 #[derive(Clone, Debug)]
 pub(crate) struct CommandExit {
     pub(crate) code: Option<i32>,
@@ -399,20 +393,17 @@ enum Observed {
     OutputFailed,
 }
 
-/// Summary of a settled command's output.
 #[derive(Clone)]
 pub(crate) struct Settled {
     pub(crate) output_path: Option<String>,
     pub(crate) output_bytes: u64,
     pub(crate) truncated: bool,
     pub(crate) preview: String,
-    /// The preview bounds left output out of `preview`.
     pub(crate) preview_truncated: bool,
     pub(crate) inline: String,
     pub(crate) failure: Option<TaskFailure>,
 }
 impl Settled {
-    /// The output text that the result shows.
     pub(crate) fn shown(&self) -> &str {
         match self.output_path {
             Some(_) => &self.preview,
@@ -440,7 +431,6 @@ impl CommandTask {
         self.stderr_tail.clone()
     }
 
-    /// The capture path; absent for a piped stdout.
     pub(crate) fn output_path(&self) -> Option<&Path> {
         self.pipe.is_none().then_some(self.path.as_path())
     }
@@ -498,10 +488,6 @@ impl RunningCommand {
         ));
     }
 
-    /// Starts the bounded pipe drain and waits for output writes to finish.
-    /// A piped stdout on a normal exit waits for every byte the child wrote:
-    /// the buffer back-pressures the child and the reader drains it. Other
-    /// outcomes keep the grace so an explicit cancellation stays prompt.
     async fn close(
         &mut self,
         drain_stdout: bool,
@@ -564,8 +550,6 @@ impl RunningCommand {
         }
     }
 
-    /// A piped stdout whose child exited must reach its slow reader; only an
-    /// explicit kill or shutdown cuts it short.
     async fn drain_stdout(
         &self,
         pump: JoinHandle<()>,
@@ -587,8 +571,6 @@ impl RunningCommand {
         }
     }
 
-    /// The stderr tail keeps the exit grace so a descendant holding the pipe
-    /// cannot hold the terminal.
     async fn drain_stderr(
         &self,
         pump: JoinHandle<()>,
@@ -685,7 +667,6 @@ fn command_terminal(
 }
 
 impl CommandTask {
-    /// Writes `bytes` to the started program's stdin.
     pub(crate) async fn write_stdin(&self, bytes: &[u8]) -> Result<(), super::HostPlatformError> {
         let mut stdin = self.stdin.lock().await;
         let stdin = stdin.as_mut().ok_or_else(|| {
@@ -763,8 +744,6 @@ impl CommandTask {
     }
 }
 
-/// The bounded byte stream behind `stdout: pipe`: producers wait for room, the
-/// consumer drains bytes, and EOF means the pipe closed and every byte was read.
 pub(crate) struct PipeBuffer {
     state: Mutex<PipeState>,
     readable: Notify,
@@ -790,8 +769,6 @@ impl PipeBuffer {
         })
     }
 
-    /// Appends bytes, waiting while the buffer is full. `false` means the
-    /// consumer is shutting the stream down.
     async fn push(&self, data: &[u8], stop: &CancellationToken) -> bool {
         let mut offset = 0;
         while offset < data.len() {
@@ -859,7 +836,6 @@ impl PipeBuffer {
     }
 }
 
-/// The bounded in-memory stderr tail behind `stderr: { tail: { bytes } }`.
 pub(crate) struct StderrTailRing {
     state: Mutex<StderrTailState>,
     bytes: usize,
@@ -870,7 +846,7 @@ struct StderrTailState {
     truncated: bool,
 }
 
-const MAX_STDERR_TAIL: usize = 1024 * 1024;
+const MAX_STDERR_TAIL_BYTES: usize = 1024 * 1024;
 
 impl StderrTailRing {
     fn new(bytes: usize) -> Arc<Self> {

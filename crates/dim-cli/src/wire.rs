@@ -1,4 +1,3 @@
-//! Shared public RPC product-event boundary.
 pub use dim_client::wire::*;
 
 use dim_agent_types::ToolResult;
@@ -10,19 +9,12 @@ use serde_json::Value;
 pub struct Created {
     pub session_id: String,
     pub model: dim_agent_types::ModelId,
-    /// The managed worktree this creation made, when the request asked for
-    /// one (#1451); a daemon without `session.create.worktree` sends none.
     #[serde(default)]
     pub worktree: Option<CreatedWorktree>,
-    /// The shaping floor's raise of the startup's auto-compaction window,
-    /// when the creation's startup applied one (#2235).
     #[serde(default)]
     pub auto_compact_window_elevation: Option<AutoCompactWindowElevation>,
 }
 
-/// The shaping floor's raise of a startup's auto-compaction window, as the
-/// startup replies carry it (#2235): the requested value — `auto`, a
-/// percentage or the resolved token count — and the tokens in force.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoCompactWindowElevation {
@@ -30,18 +22,14 @@ pub struct AutoCompactWindowElevation {
     pub effective_tokens: u64,
 }
 
-/// The requested value of a startup auto-compaction window, as it entered
-/// the startup parameter.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub enum WindowRequest {
-    /// `auto`, or a percentage such as `"40%"`.
     Text(String),
     Tokens(u64),
 }
 
 impl AutoCompactWindowElevation {
-    /// The notice line clients show once per startup (#2235).
     pub fn notice(&self) -> String {
         let requested = match &self.requested {
             WindowRequest::Text(text) => text.clone(),
@@ -54,8 +42,6 @@ impl AutoCompactWindowElevation {
     }
 }
 
-/// The managed worktree a creation made: the task id and its directory
-/// under the product home, from the `worktree` member of the reply.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatedWorktree {
@@ -95,32 +81,24 @@ pub struct CatalogModel {
 pub struct CatalogPreferences {
     pub reasoning: Option<dim_agent_types::ModelReasoning>,
     pub service_tier: Option<dim_agent_types::ModelServiceTier>,
-    /// How the catalog identified this entry's id.
     #[serde(default)]
     pub identification: Option<Identification>,
-    /// The row the projected entry is copied from.
     #[serde(default)]
     pub matched_provider_id: Option<String>,
     #[serde(default)]
     pub matched_model_id: Option<String>,
 }
 
-/// What identification made of one id, as the catalog and the management view
-/// carry it.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Identification {
-    /// The step's own word: `provider-exact`, `qualified`, `token`,
-    /// `canonical`, `custom-provider`, `merge` or `ambiguous`.
     pub rule: String,
     #[serde(default)]
     pub candidates: Vec<Candidate>,
-    /// One entry per limit the row did not declare, naming what supplied it.
     #[serde(default)]
     pub filled: Vec<Filled>,
 }
 
-/// One limit the row did not declare, and the entry that supplied it.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Filled {
@@ -130,7 +108,6 @@ pub struct Filled {
     pub model_id: String,
 }
 
-/// One row an ambiguity refused.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
@@ -138,9 +115,6 @@ pub struct Candidate {
     pub model_id: String,
 }
 
-/// A Workflow run summary as `workflow.status { run_id }` and
-/// `workflow.control` return it. The run archive validates the record; this
-/// is the part the client shows.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct WorkflowRun {
     pub run_id: String,
@@ -153,8 +127,6 @@ pub struct WorkflowRun {
     pub updated_at: u64,
     #[serde(deserialize_with = "optional_timestamp")]
     pub ended_at: Option<u64>,
-    /// The last event the owner published for this run in this process; a
-    /// notice at or below it is already part of this record.
     pub event_sequence: u64,
     pub report: WorkflowReport,
     #[serde(default)]
@@ -163,7 +135,6 @@ pub struct WorkflowRun {
     pub error: Option<WorkflowFailure>,
 }
 
-/// The final result as a bounded preview; the archive keeps the whole one.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct WorkflowResult {
     pub preview: String,
@@ -171,7 +142,6 @@ pub struct WorkflowResult {
     pub bytes: u64,
 }
 
-/// Why a run or an activity failed, as the owner classifies it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct WorkflowFailure {
     pub code: String,
@@ -194,7 +164,6 @@ impl WorkflowState {
         matches!(self, Self::Running | Self::Paused | Self::Stopping)
     }
 
-    /// The state a stored or published name denotes.
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "running" => Self::Running,
@@ -208,7 +177,6 @@ impl WorkflowState {
     }
 }
 
-/// One page of a run's activities, from the status reply.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct WorkflowPage {
     pub items: Vec<WorkflowActivity>,
@@ -218,7 +186,6 @@ pub struct WorkflowPage {
     pub truncated: bool,
 }
 
-/// One stage call of a run.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct WorkflowActivity {
     pub call_index: u32,
@@ -252,7 +219,6 @@ pub enum ActivityState {
 }
 
 impl ActivityState {
-    /// The state a stored or published name denotes.
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "queued" => Self::Queued,
@@ -266,21 +232,17 @@ impl ActivityState {
     }
 }
 
-/// The status reply for one run: its summary and one page of activities.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct WorkflowStatus {
     pub run: WorkflowRun,
     pub activities: WorkflowPage,
 }
 
-/// The recent-runs form of `workflow.status` scoped to a Session: its runs
-/// without their activity pages.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct WorkflowRecent {
     pub runs: Vec<WorkflowRun>,
 }
 
-/// Report settlement, apart from the run's own outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct WorkflowReport {
     pub state: ReportState,
@@ -296,7 +258,6 @@ pub enum ReportState {
 }
 
 impl ReportState {
-    /// The state a stored or published name denotes.
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "none" => Self::None,
@@ -308,15 +269,12 @@ impl ReportState {
     }
 }
 
-/// One change a run owner published as a `session.notice` of source
-/// `workflow`; the archive stays authoritative.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct WorkflowEvent {
     pub run_id: String,
     pub sequence: u64,
     #[serde(rename = "type")]
     pub kind: WorkflowEventKind,
-    /// The state of the run, the activity or the report the event is about.
     pub state: String,
     #[serde(default)]
     pub call_index: Option<u32>,
@@ -357,9 +315,6 @@ fn optional_timestamp<'de, D: serde::Deserializer<'de>>(
     }
 }
 
-/// The run a successful `workflow` tool result names and the state it saw:
-/// `start` and `submit` return `{run_id, name, state}`, `status` the stored
-/// `{run, activities}` and `control` the run summary itself.
 pub fn workflow_tool_run(result: &ToolResult) -> Option<(String, WorkflowState)> {
     #[derive(Deserialize)]
     struct Observed {
@@ -382,7 +337,6 @@ pub fn workflow_tool_run(result: &ToolResult) -> Option<(String, WorkflowState)>
     })
 }
 
-/// The run and outcome of a `<dim-workflow kind="report" ...>` input block.
 pub fn workflow_report(text: &str) -> Option<(String, WorkflowState)> {
     let rest = text.strip_prefix(r#"<dim-workflow kind="report" run=""#)?;
     let (run, rest) = rest.split_once('"')?;
@@ -391,8 +345,6 @@ pub fn workflow_report(text: &str) -> Option<(String, WorkflowState)> {
     Some((unescape(run), status))
 }
 
-/// A `session.submit` receipt: the input the branch wrote, and the checks'
-/// warnings.
 #[derive(Deserialize)]
 pub struct SubmissionReceipt {
     pub event: SubmittedInput,
@@ -400,16 +352,12 @@ pub struct SubmissionReceipt {
     pub warnings: Vec<dim_agent_types::SubmitWarning>,
 }
 
-/// The `input/message` event a submission wrote.
 #[derive(Deserialize)]
 pub struct SubmittedInput {
-    /// The written input's id; empty when the reply names none.
     #[serde(default)]
     pub id: String,
 }
 
-/// The warnings a reply carries: the submit checks' work that did not happen
-/// (Hooks A.6.2). An absent list is no warning.
 pub fn warnings(reply: &Value) -> Vec<dim_agent_types::SubmitWarning> {
     reply
         .get("warnings")
@@ -417,7 +365,6 @@ pub fn warnings(reply: &Value) -> Vec<dim_agent_types::SubmitWarning> {
         .unwrap_or_default()
 }
 
-/// Reverses the marker's attribute escaping.
 fn unescape(text: &str) -> String {
     text.replace("&lt;", "<")
         .replace("&gt;", ">")

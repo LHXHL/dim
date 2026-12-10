@@ -1,5 +1,3 @@
-//! The built-in adapter behind `modality.task.*`: the real product install,
-//! an HTTP stub in place of the provider, and the record each flow leaves.
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
@@ -24,17 +22,10 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 
 const CREDENTIAL: &str = "test-credential";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-stub-image";
-// A 512x288 IHDR stub the MiniMax frame validation accepts: it probes the
-// PNG header the way a real encode starts (signature, length, `IHDR`, then
-// the big-endian width and height), so these bytes satisfy the 256-5760 px
-// and 0.4-2.5 aspect bounds while the `PNG` marker above reads as a width
-// outside them and stays the payload for the routes that never probe it.
 const FRAME_PNG: &[u8] =
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x02\x00\x00\x00\x01\x20\x08\x06-frame";
 const MP3: &[u8] = b"ID3\x04\x00\x00\x00\x00\x00\x00-stub-audio";
 const VIDEO: &[u8] = b"stub-mp4-bytes-for-the-video-download";
-
-// ── Provider stub ───────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug)]
 struct Recorded {
@@ -58,7 +49,6 @@ impl Recorded {
 struct StubState {
     requests: Arc<Mutex<Vec<Recorded>>>,
     polls: Arc<AtomicUsize>,
-    /// The status polls answered `pending` before the job settles.
     pending: usize,
     base: String,
 }
@@ -70,7 +60,6 @@ struct Stub {
 }
 
 impl Stub {
-    /// The requests that started work, one per task.
     fn starts(&self, path: &str) -> usize {
         self.requests
             .lock()
@@ -132,8 +121,6 @@ async fn handle(State(state): State<StubState>, request: Request) -> Response {
         headers,
         body: body.clone(),
     });
-    // A prompt naming "slow" holds the request open, so a test can stop the
-    // server or cancel while the call is in flight.
     if String::from_utf8_lossy(&body).contains("slow") {
         tokio::time::sleep(Duration::from_secs(30)).await;
     }
@@ -151,8 +138,6 @@ async fn handle(State(state): State<StubState>, request: Request) -> Response {
         ("POST", "/v1/videos/generations") => {
             json_reply(StatusCode::OK, json!({"request_id": "req_1"}))
         }
-        // The openai-compatible package's own shape: a multipart start on
-        // /videos, a poll by id and the gateway's inline content download.
         ("POST", "/v1/videos") => json_reply(StatusCode::OK, json!({"id": "vid1"})),
         ("GET", "/v1/videos/vid1") => {
             json_reply(StatusCode::OK, json!({"id": "vid1", "status": "completed"}))
@@ -165,9 +150,6 @@ async fn handle(State(state): State<StubState>, request: Request) -> Response {
             if poll <= state.pending {
                 json_reply(StatusCode::ACCEPTED, json!({"status": "pending"}))
             } else {
-                // A google package appends its API key to a same-origin video
-                // URL (`google/video_model.rs`); the stub hands back that
-                // shape, so the download URL carries a secret in its query.
                 json_reply(
                     StatusCode::OK,
                     json!({"status": "done",
@@ -198,8 +180,6 @@ fn json_reply(status: StatusCode, value: Value) -> Response {
         .into_response()
 }
 
-// ── The product host ────────────────────────────────────────────────────────
-
 fn home(prefix: &str) -> PathBuf {
     let home = std::env::temp_dir().join(format!("dim-c5b-flow-{prefix}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
@@ -224,14 +204,11 @@ async fn start_in(home: PathBuf) -> RunningServer {
     dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
     dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_app_server::collaboration::install(&mut builder);
-    // The product's order: the adapter provides the service before Modality
-    // reads it.
     dim_modality_aimux::install(&mut builder);
     dim_modality::install(&mut builder);
     serve(builder, config).await.unwrap()
 }
 
-/// A specialized adapter claiming one catalog provider beside the built-in one.
 struct Specialized(Arc<dyn dim_modality::ModalityAdapter>);
 
 impl rutis::Plugin for Specialized {
@@ -248,9 +225,6 @@ impl rutis::Plugin for Specialized {
     }
 }
 
-/// The built-in adapter keeps only the family copy, so a specialized adapter
-/// can claim a provider it serves; a second binding for one name would fail
-/// this assembly with `ServiceExists`.
 async fn start_with_specialized(home: PathBuf) -> RunningServer {
     let config = ServerConfig {
         product_home: Some(home.clone()),
@@ -336,7 +310,6 @@ impl Client {
         let id = self.send(method, params).await;
         self.response(id).await
     }
-    /// The next notification `method` names, buffering every other message.
     async fn notice(&mut self, method: &str) -> Value {
         if let Some(index) = self
             .notices
@@ -375,8 +348,6 @@ fn state_of(task: &Value) -> &str {
     task["state"].as_str().unwrap()
 }
 
-/// Points the bundled provider at the stub and enables it with a credential,
-/// as a user does from Provider settings.
 async fn point_at_stub(client: &mut Client, provider_id: &str, base_url: &str) {
     let list = client.rpc("provider.list", json!({})).await;
     assert_ok(&list);
@@ -438,7 +409,6 @@ async fn status(client: &mut Client, task_id: &str) -> Value {
     reply["result"]["task"].clone()
 }
 
-/// The record once `wanted` accepts it, polling the way a client does.
 async fn wait_for(client: &mut Client, task_id: &str, wanted: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
@@ -454,7 +424,6 @@ async fn wait_for(client: &mut Client, task_id: &str, wanted: impl Fn(&Value) ->
     }
 }
 
-/// The record once it reaches `wanted`, polling the way a client does.
 async fn wait_state(client: &mut Client, task_id: &str, wanted: &[&str]) -> Value {
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
@@ -471,8 +440,6 @@ async fn wait_state(client: &mut Client, task_id: &str, wanted: &[&str]) -> Valu
     }
 }
 
-/// The record once the adapter's submit stored its remote handle: the
-/// record's own proof that the job was accepted (Modality A.6 Start).
 async fn wait_handle(client: &mut Client, task_id: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
@@ -512,8 +479,6 @@ fn assert_no_credential(value: &Value) {
         "the credential reached a client reply: {value}"
     );
 }
-
-// ── Flows ───────────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn image_generation_flow_reaches_the_provider_and_stores_the_result() {
@@ -647,8 +612,6 @@ async fn video_polls_the_stub_and_resumes_the_handle_after_a_restart() {
         model("xai", "grok-video-1"),
     )
     .await;
-    // The record turns `running` before `submit` returns the handle, so the
-    // restart waits for the handle itself.
     let running = wait_for(&mut client, &task_id, |task| {
         state_of(task) == "running" && task["remote_handle"].is_string()
     })
@@ -664,8 +627,6 @@ async fn video_polls_the_stub_and_resumes_the_handle_after_a_restart() {
         "the record holds the video URL's key query"
     );
 
-    // Stop the server while the job is still polling, then start a new
-    // generation from the same home.
     server.shutdown();
     server.join().await.unwrap();
     let restarted = start_in(home.clone()).await;
@@ -678,8 +639,6 @@ async fn video_polls_the_stub_and_resumes_the_handle_after_a_restart() {
         read_result(&mut client, &task_id, "video-1.mp4").await,
         VIDEO
     );
-    // The completion's URL carried the key in its query; no reply or record
-    // keeps the URL or the key.
     assert_no_credential(&task);
     assert!(
         !task.to_string().contains("key="),
@@ -705,8 +664,6 @@ async fn video_polls_the_stub_and_resumes_the_handle_after_a_restart() {
         format!("key={CREDENTIAL}"),
         "the download used the completion's URL, key query included"
     );
-    // The download shares the provider's origin, so it carries the credential
-    // exactly as any other request to that connection does.
     assert_eq!(
         downloads[0].header("authorization"),
         Some("Bearer test-credential")
@@ -741,7 +698,7 @@ async fn a_restart_interrupts_a_blocking_task() {
     let restarted = start_in(home.clone()).await;
     let mut client = Client::new(&restarted).await;
     let task = status(&mut client, &task_id).await;
-    assert_eq!(state_of(&task), "interrupted");
+    assert_eq!(state_of(&task), "interrupted", "{task}");
 
     restarted.shutdown();
     restarted.join().await.unwrap();
@@ -767,8 +724,6 @@ async fn cancel_is_local_for_an_image_and_unsupported_for_a_video() {
     )
     .await;
     wait_state(&mut client, &image, &["running"]).await;
-    // A blocking task has no handle; its stub request is held open for 30 s,
-    // so its arrival shows the local cancel has running work to abort.
     let deadline = Instant::now() + Duration::from_secs(40);
     while stub.starts("/v1/images/generations") == 0 {
         assert!(Instant::now() < deadline, "the image job never started");
@@ -794,11 +749,6 @@ async fn cancel_is_local_for_an_image_and_unsupported_for_a_video() {
     )
     .await;
     wait_state(&mut client, &video, &["running"]).await;
-    // A.6 Start writes `running` before the adapter submits, and the drive
-    // re-checks the cancel after opening the submit phase (engine.rs): a
-    // cancel here would settle `cancelled` with no handle and nothing to ask
-    // the executor. The handle is the record's proof the job was accepted;
-    // with it, the cancel keeps the executor's answer (A.6 Cancel).
     wait_handle(&mut client, &video).await;
     let reply = client
         .rpc("modality.task.cancel", json!({"task_id": video}))
@@ -817,12 +767,9 @@ async fn cancel_is_local_for_an_image_and_unsupported_for_a_video() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_realtime_session_relays_its_frames_and_events_over_the_socket() {
-    // The provider side of one realtime session: the catalog entry's
-    // declaration says `/realtime`, and the connection adds the model id.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let stub = tokio::spawn(async move {
-        // tungstenite's own `ErrorResponse` size is not ours to box.
         #[expect(
             clippy::result_large_err,
             reason = "tungstenite's `Callback` hands back its own `ErrorResponse`, which is not ours to box"
@@ -937,9 +884,6 @@ async fn capabilities_show_the_mapped_provider_and_refuse_a_created_one() {
     );
     assert_no_credential(&capabilities);
 
-    // A created provider's id is a UUID, which no vendor row names; a model
-    // that routes outside the OpenAI-compatible family resolves to no media
-    // binding either.
     let created = "018ec73f-0000-7000-8000-00000000c5b0";
     let reply = client
         .rpc(
@@ -1072,9 +1016,6 @@ async fn a_created_providers_media_flows_resolve_by_protocol_family() {
         .await;
     assert_ok(&reply);
 
-    // The created provider's video model runs on the openai-compatible
-    // package: a multipart start on /videos, a poll by id and the gateway's
-    // content download, all with the record's anonymous-no-credential shape.
     let video = submit(
         &mut client,
         "video",
@@ -1088,7 +1029,6 @@ async fn a_created_providers_media_flows_resolve_by_protocol_family() {
     assert_eq!(task["result"]["files"][0]["media_type"], "video/mp4");
     assert_eq!(read_result(&mut client, &video, "video-1.mp4").await, VIDEO);
 
-    // Speech and transcription stay on the OpenAI package's audio paths.
     let speech = submit(
         &mut client,
         "speech",
@@ -1113,8 +1053,6 @@ async fn a_created_providers_media_flows_resolve_by_protocol_family() {
     let task = wait_state(&mut client, &transcription, &["succeeded"]).await;
     assert_eq!(task["result"]["data"]["text"], "hello there");
 
-    // Image generation resolves to the openai-compatible package: the same
-    // /images/generations path, parsed for inline bytes.
     let image = submit(
         &mut client,
         "image",
@@ -1242,9 +1180,6 @@ async fn capabilities_list_a_created_compatible_providers_media_models() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_created_providers_seedance_model_is_unavailable_end_to_end() {
-    // #1927 keeps the Ark route out of this slice: the listing projects the
-    // model as unavailable with the adapter reason, and submit refuses it,
-    // while the same provider's other video model still runs.
     let stub = stub(0).await;
     let home = home("seedance-flow");
     let server = start_in(home.clone()).await;
@@ -1339,7 +1274,6 @@ async fn a_created_providers_seedance_model_is_unavailable_end_to_end() {
         "no video start reaches the gateway"
     );
 
-    // The same provider's non-Ark video model still runs on the family.
     let video = submit(
         &mut client,
         "video",
@@ -1360,11 +1294,6 @@ async fn a_created_providers_seedance_model_is_unavailable_end_to_end() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_created_providers_seedream_model_is_unavailable_end_to_end() {
-    // The generic compatible fallback cannot execute a Seedream image model —
-    // its endpoint answers URLs by default and the compatible package reads
-    // inline b64_json alone — so the listing projects it as unavailable with
-    // the adapter reason and submit refuses it before any request, while the
-    // same provider's other image model still runs.
     let stub = stub(0).await;
     let home = home("seedream-flow");
     let server = start_in(home.clone()).await;
@@ -1455,7 +1384,6 @@ async fn a_created_providers_seedream_model_is_unavailable_end_to_end() {
         "no image generation reaches the gateway"
     );
 
-    // The same provider's non-seedream image model still runs on the family.
     let task_id = submit(
         &mut client,
         "image",
@@ -1480,13 +1408,6 @@ async fn a_created_providers_seedream_model_is_unavailable_end_to_end() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corrected_catalog_video_entries_list_unavailable_with_the_adapter_reason() {
-    // The corrected aihubmix and zenmux rows declare no modalityCapabilities:
-    // recognition infers video.generate from the entry itself, and the
-    // adapter answer then differs by the model id. A seedance row names the
-    // Ark word family the compatible family cannot execute, so it lists
-    // unavailable with the adapter reason and submit refuses it before any
-    // request; a minimax-h3 row is the family's own shape and stays
-    // available end to end.
     let stub = stub(0).await;
     let home = home("catalog-video-availability");
     let server = start_in(home.clone()).await;
@@ -1570,8 +1491,6 @@ async fn corrected_catalog_video_entries_list_unavailable_with_the_adapter_reaso
         "no video start reaches either gateway"
     );
 
-    // The same read's positive entries run on the compatible family: one of
-    // the corrected minimax-h3 rows submits and completes on /videos.
     let task_id = submit(
         &mut client,
         "video",
@@ -1592,11 +1511,6 @@ async fn corrected_catalog_video_entries_list_unavailable_with_the_adapter_reaso
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cataloged_seedream_image_entries_list_unavailable_with_the_adapter_reason() {
-    // The catalog's own seedream rows declare no modalityCapabilities either:
-    // recognition infers image.generate and image.edit, and the generic
-    // compatible fallback refuses the seedream word family, so an aggregator
-    // gateway's rows list unavailable with the adapter reason and submit
-    // refuses them before any request.
     let stub = stub(0).await;
     let home = home("catalog-seedream-availability");
     let server = start_in(home.clone()).await;
@@ -1659,13 +1573,6 @@ async fn cataloged_seedream_image_entries_list_unavailable_with_the_adapter_reas
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undocumented_catalog_image_entries_list_unavailable_while_verified_ones_stay() {
-    // The strict filter is catalog-scoped: an aihubmix or zenmux image entry
-    // whose endpoint documentation proves no inline shape — a schema that
-    // lists `url` alone, no `/v1/images/generations` endpoint, or no schema
-    // at all — lists unavailable with the adapter reason, and a submit is
-    // refused before any request. A schema-verified aihubmix row and a
-    // prefix-answering zenmux row stay available, the verified one runs end
-    // to end, and its start asks the gateway for the inline format.
     let stub = stub(0).await;
     let home = home("catalog-image-strict");
     let server = start_in(home.clone()).await;
@@ -1700,19 +1607,13 @@ async fn undocumented_catalog_image_entries_list_unavailable_while_verified_ones
             .clone()
     };
     for (provider_id, model_id) in [
-        // url-only `response_format` enums, and no `/v1` endpoint at all.
         ("aihubmix", "ideogram-vector-1"),
         ("aihubmix", "qwen-image-3.0"),
         ("aihubmix", "grok-imagine-image-2.0"),
-        // no `response_format` documented, and the id answers base64 by no
-        // documented rule either.
         ("aihubmix", "gemini-3-pro-image"),
         ("aihubmix", "glm-image"),
-        // the gateway's own schema service answers model_not_found.
         ("aihubmix", "gpt-image-1-mini"),
         ("aihubmix", "dall-e-3"),
-        // zenmux publishes no per-model image schema, so its non-prefixed
-        // rows verify nothing — the MiniMax H3 image rows among them.
         ("zenmux", "minimax/minimax-h3-image"),
         ("zenmux", "x-ai/grok-imagine-image-2.0"),
     ] {
@@ -1786,9 +1687,6 @@ async fn undocumented_catalog_image_entries_list_unavailable_while_verified_ones
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_prefixed_catalog_image_entry_sends_no_response_format_and_reads_back() {
-    // A vendor-prefixed `gpt-image-` id still names the inline-answering
-    // family, so the binding asks nothing: the zenmux row runs end to end
-    // and its start body carries no `response_format` at all.
     let stub = stub(0).await;
     let home = home("catalog-prefixed-image");
     let server = start_in(home.clone()).await;
@@ -1826,11 +1724,6 @@ async fn a_prefixed_catalog_image_entry_sends_no_response_format_and_reads_back(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn siliconflow_image_entries_list_unavailable_with_the_adapter_reason() {
-    // siliconflow is a rowless bundled id outside the fallback whitelist:
-    // its image entries — Kwai-Kolors/Kolors among them — list unavailable
-    // with the adapter reason whatever their response shapes are, and a
-    // submit is refused before any request. The catalog entries themselves
-    // keep their inferred operations; it is the binding that refuses them.
     let stub = stub(0).await;
     let home = home("siliconflow-image-availability");
     let server = start_in(home.clone()).await;
@@ -1897,11 +1790,6 @@ async fn siliconflow_image_entries_list_unavailable_with_the_adapter_reason() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_non_whole_word_seedance_id_is_neither_listed_nor_submitted() {
-    // Recognition and routing read the same whole-word families: a neutral
-    // row whose id merely contains `seedance` names no family, so it declares
-    // no video operation and never becomes a video option, and submitting it
-    // is refused before any request; the whole-word spelling of the same
-    // catalog stays an option with the adapter reason.
     let stub = stub(0).await;
     let home = home("seedance-word-family");
     let server = start_in(home.clone()).await;
@@ -2015,12 +1903,6 @@ async fn a_non_whole_word_seedance_id_is_neither_listed_nor_submitted() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-// ── The native-route stub and the Dim account relay fixture (#1927) ─────────
-//
-// The stub above answers the compatible family's shapes; the Ark video
-// protocol and the MiniMax H3 media endpoints are their own routes, served
-// here at the host root the packages append their paths to.
-
 use dim_app_server::managed_provider::{
     AccountSnapshot, CredentialLease, LeaseOwner, ManagedCatalog, ManagedError, ManagedFuture,
     ManagedModel, ManagedProvider, ManagedProviderRow, ProviderDescriptor, WebSearchRequest,
@@ -2037,8 +1919,6 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 struct MediaStub {
-    /// The host root (`http://127.0.0.1:PORT`): the native packages append
-    /// their own paths to it after stripping the chat suffixes.
     root: String,
     requests: Arc<Mutex<Vec<Recorded>>>,
 }
@@ -2090,7 +1970,6 @@ async fn media_handle(State(state): State<StubState>, request: Request) -> Respo
         body: body.clone(),
     });
     match (method.as_str(), path.as_str()) {
-        // The Ark asynchronous task protocol (#1927).
         ("POST", "/contents/generations/tasks") => {
             json_reply(StatusCode::OK, json!({"id": "ark-task-1"}))
         }
@@ -2109,7 +1988,6 @@ async fn media_handle(State(state): State<StubState>, request: Request) -> Respo
                 )
             }
         }
-        // The MiniMax H3 media endpoints (#1928).
         ("POST", "/v2/video_generation") => json_reply(
             StatusCode::OK,
             json!({"task_id": "mm-task-1", "base_resp": {"status_code": 0, "status_msg": ""}}),
@@ -2131,12 +2009,10 @@ async fn media_handle(State(state): State<StubState>, request: Request) -> Respo
                 )
             }
         }
-        // The Ark image endpoint answers URLs by default (#1927).
         ("POST", "/images/generations") => json_reply(
             StatusCode::OK,
             json!({"created": 1, "data": [{"url": format!("{}/image.png", state.base)}]}),
         ),
-        // The MiniMax H3 image endpoint answers one URL per call (#1928).
         ("POST", "/v1/images/generations") => json_reply(
             StatusCode::OK,
             json!({"data": [{"url": format!("{}/image.png", state.base)}],
@@ -2155,9 +2031,6 @@ async fn media_handle(State(state): State<StubState>, request: Request) -> Respo
     }
 }
 
-/// The Dim account relay as the dim-oauth plugin would install it (#1927):
-/// a signed-in managed account whose catalog declares the media entries
-/// dimcode serves, in the shape the live relay's listing carries them.
 struct RelayFixture {
     base_url: String,
     account: StdMutex<AccountSnapshot>,
@@ -2291,8 +2164,6 @@ impl rutis::Plugin for RelayPlugin {
     }
 }
 
-/// The product install with the Dim account relay signed in, pointed at
-/// `base_url` the way the relay's deployment declares its own.
 async fn start_in_relay(home: PathBuf, base_url: &str) -> RunningServer {
     let fixture = Arc::new(RelayFixture {
         base_url: base_url.to_owned(),
@@ -2387,9 +2258,6 @@ fn ark_shape_assertions(body: &Value, first: &[u8], last: &[u8]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_relay_serves_a_seedance_video_on_the_ark_route() {
-    // #1927: the Dim account relay declares the Ark route in the model
-    // name, so its seedance ids execute the asynchronous task protocol the
-    // official endpoint documents.
     let stub = media_stub(1).await;
     let home = home("relay-ark");
     let server = start_in_relay(home.clone(), &stub.root).await;
@@ -2450,9 +2318,6 @@ async fn the_relay_serves_a_seedance_video_on_the_ark_route() {
         );
     }
 
-    // The relay alias names the Seedance 2.0 family, whose documented range is
-    // 4-15 seconds. The upper end reaches the create path; both values outside
-    // it fail locally before any create request.
     let task_id = submit(
         &mut client,
         "video",
@@ -2499,8 +2364,6 @@ async fn the_relay_serves_a_seedance_video_on_the_ark_route() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_bytedance_row_serves_a_seedance_video_on_the_ark_route() {
-    // #1927: the official bytedance vendor row is the same package's other
-    // entry point.
     let stub = media_stub(1).await;
     let home = home("bytedance-ark");
     let server = start_in(home.clone()).await;
@@ -2558,9 +2421,6 @@ async fn the_bytedance_row_serves_a_seedance_video_on_the_ark_route() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_bytedance_seedance_duration_is_gated_by_the_models_own_range() {
-    // Review 6168446740: the advertised range is the selected model's own.
-    // Seedance 1.0 pro documents 2-12 seconds, so both ends reach the create
-    // request and both values outside fail locally before anything is sent.
     let stub = media_stub(0).await;
     let home = home("bytedance-duration");
     let server = start_in(home.clone()).await;
@@ -2620,11 +2480,6 @@ async fn the_bytedance_seedance_duration_is_gated_by_the_models_own_range() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_registered_ark_endpoint_keeps_its_duration_within_the_wire_range() {
-    // Review 6170738534: an Ark endpoint id outside the documented Seedance
-    // families has no model-specific duration limit, so its schema states
-    // only the wire type's range. An ordinary value reaches the create body
-    // unchanged; a value beyond the wire type is refused at submission with
-    // no create request.
     let stub = media_stub(1).await;
     let home = home("ark-endpoint-duration");
     let server = start_in(home.clone()).await;
@@ -2727,9 +2582,6 @@ async fn a_registered_ark_endpoint_keeps_its_duration_within_the_wire_range() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_minimax_row_serves_an_h3_video_on_its_native_route() {
-    // #1928: the minimax vendor rows' native H3 models execute the
-    // `/v2/video_generation` protocol with the credential bridged onto the
-    // Bearer scheme the package sends.
     let stub = media_stub(1).await;
     let home = home("minimax-h3");
     let server = start_in(home.clone()).await;
@@ -2815,8 +2667,6 @@ async fn the_minimax_row_serves_an_h3_video_on_its_native_route() {
         );
     }
 
-    // The per-model tier gates the duration before anything reaches the
-    // endpoint: MiniMax-H3 takes four seconds or more, MiniMax-H3-Max five.
     for (model_id, seconds) in [("MiniMax-H3", 3), ("MiniMax-H3-Max", 4)] {
         let refused = client
             .rpc(
@@ -2850,9 +2700,6 @@ async fn the_minimax_row_serves_an_h3_video_on_its_native_route() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_bytedance_row_serves_a_seedream_image_and_downloads_it() {
-    // #1927: the official bytedance row's Seedream image ids answer URLs by
-    // default, and the package downloads them itself — the reason the
-    // compatible package never served these endpoints.
     let stub = media_stub(0).await;
     let home = home("bytedance-image");
     let server = start_in(home.clone()).await;
@@ -2898,9 +2745,6 @@ async fn the_bytedance_row_serves_a_seedream_image_and_downloads_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_daemon_validation_follows_the_seedream_image_schema() {
-    // #1927: the Seedream route states only what its package accepts; every
-    // unsupported value fails at submit and sends nothing upstream, while a
-    // plain generation and a prompted, mask-free reference edit still run.
     let stub = media_stub(0).await;
     let home = home("seedream-schema");
     let server = start_in(home.clone()).await;
@@ -3019,9 +2863,6 @@ async fn the_daemon_validation_follows_the_seedream_image_schema() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_daemon_validation_follows_the_h3_image_schema() {
-    // #1928: the MiniMax H3 image route states only what its package accepts;
-    // n = 1, no seed, no mask and a prompt are enforced before anything is
-    // sent, and a plain generation still runs.
     let stub = media_stub(0).await;
     let home = home("h3-image-schema");
     let server = start_in(home.clone()).await;
@@ -3100,10 +2941,6 @@ async fn the_daemon_validation_follows_the_h3_image_schema() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_daemon_validation_follows_the_route_schema() {
-    // #1928: the schema a submission validates against is the route's own:
-    // the MiniMax route enumerates its ratios and resolutions and names no
-    // fps or pixel resolution at all, while the compatible family keeps
-    // accepting its pixel spelling.
     let stub = media_stub(0).await;
     let home = home("route-schema");
     let server = start_in(home.clone()).await;
@@ -3146,8 +2983,6 @@ async fn the_daemon_validation_follows_the_route_schema() {
         "every schema refusal sends nothing upstream"
     );
 
-    // `adaptive` is the one value the enum admits beyond the numeric ratios,
-    // so its submission passes validation and starts the task.
     let accepted = client
         .rpc(
             "modality.task.submit",
@@ -3165,8 +3000,6 @@ async fn the_daemon_validation_follows_the_route_schema() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_pixel_resolution_still_validates_on_the_compatible_route() {
-    // The generic route's schema keeps the pixel spelling: the per-route
-    // schemas replace it on the native routes alone.
     let stub = stub(1).await;
     let home = home("pixel-schema");
     let server = start_in_relay(home.clone(), &stub.base_url).await;
@@ -3187,8 +3020,6 @@ async fn the_pixel_resolution_still_validates_on_the_compatible_route() {
                 "files": [], "model": model("dimcode-api-oauth", "minimax-h3")}),
         )
         .await;
-    // minimax-h3 names no seedance word, so the video routes the generic
-    // way; the pixel resolution passes its schema.
     assert_ok(&accepted);
     server.shutdown();
     server.join().await.unwrap();
@@ -3197,10 +3028,6 @@ async fn the_pixel_resolution_still_validates_on_the_compatible_route() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_adaptive_ratio_reaches_the_minimax_wire_through_the_provider_options() {
-    // #1928: `adaptive` is the package's own wire value for a frame-driven
-    // ratio, so it bypasses the numeric parser and travels the provider
-    // options (`dim` writes it there the way §2.4 pins); with frames the
-    // package demands adaptive, which is exactly what arrives.
     let stub = media_stub(0).await;
     let home = home("minimax-adaptive");
     let server = start_in(home.clone()).await;
@@ -3242,9 +3069,6 @@ async fn the_adaptive_ratio_reaches_the_minimax_wire_through_the_provider_option
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_adaptive_ratio_reaches_the_ark_wire_verbatim() {
-    // The Ark package forwards its ratio verbatim: `adaptive` passes
-    // through, and a numeric ratio travels the parsed path onto the same
-    // wire key.
     let stub = media_stub(0).await;
     let home = home("ark-adaptive");
     let server = start_in(home.clone()).await;
@@ -3287,8 +3111,6 @@ async fn the_adaptive_ratio_reaches_the_ark_wire_verbatim() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_last_frame_names_a_url_and_consumes_no_file() {
-    // #1927: a `lastFrame` value that matches no file name travels as the
-    // URL it already is, and every file it did not consume stays an input.
     let stub = media_stub(0).await;
     let home = home("lastframe-url");
     let server = start_in(home.clone()).await;
@@ -3350,9 +3172,6 @@ async fn the_last_frame_names_a_url_and_consumes_no_file() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_video_with_two_unclaimed_inputs_refuses_before_any_request() {
-    // #1927: the route takes one first frame and one named last frame; a
-    // second unclaimed input refuses at the boundary, and nothing billable
-    // ever reaches the endpoint.
     let stub = media_stub(0).await;
     let home = home("multi-input");
     let server = start_in(home.clone()).await;
@@ -3398,9 +3217,6 @@ async fn a_video_with_two_unclaimed_inputs_refuses_before_any_request() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capabilities_list_the_h3_models_available_and_the_legacy_ids_unavailable() {
-    // #1928: the end-to-end counterpart of the narrowing pin — the catalog
-    // entries declare the H3 operations, the vendor rows bind them, and the
-    // legacy ids carry their declaration yet resolve to no binding.
     let stub = stub(0).await;
     let home = home("h3-capabilities");
     let server = start_in(home.clone()).await;
@@ -3496,8 +3312,6 @@ fn operation_entry<'a>(snapshot: &'a Value, category: &str, operation: &str) -> 
         .unwrap_or_else(|| panic!("no {category}.{operation}: {snapshot}"))
 }
 
-/// A product build that implements a category reports a missing model as a
-/// configuration fact, not as a build fact (#2241).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_product_build_without_a_provider_reports_configuration() {
     let home = home("availability-fresh");
@@ -3533,9 +3347,6 @@ async fn a_product_build_without_a_provider_reports_configuration() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A home whose only image model is the bundled generation-only Recraft
-/// preset: generation is served, while edit has no declared candidate and is
-/// a configuration fact in the listing and at submit (#2241 review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_generation_only_image_model_leaves_edit_unconfigured() {
     let stub = stub(0).await;
@@ -3591,9 +3402,6 @@ async fn a_generation_only_image_model_leaves_edit_unconfigured() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A compatible provider whose only model declares `image.edit`: generation
-/// has no declared candidate, so the operation and its submit report a
-/// configuration fact rather than the binding's answer (#2241 review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_edit_only_compatible_provider_leaves_generation_unconfigured() {
     let home = home("availability-image-edit-only");
@@ -3654,8 +3462,6 @@ async fn an_edit_only_compatible_provider_leaves_generation_unconfigured() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The relay's declared media models are candidates, and a category it does
-/// not configure is a configuration fact (#2241).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_relay_reports_an_implemented_category_without_a_candidate() {
     let stub = media_stub(0).await;
@@ -3699,9 +3505,6 @@ async fn the_relay_reports_an_implemented_category_without_a_candidate() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A created provider's media model routes outside the OpenAI-compatible
-/// family: the declared candidate exists, but the binding does not serve it,
-/// which is an adapter fact (#2241).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_candidate_the_family_does_not_serve_reports_the_adapter_reason() {
     let home = home("availability-unserved");
@@ -3793,9 +3596,6 @@ async fn a_candidate_the_family_does_not_serve_reports_the_adapter_reason() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The relay declares media models but no realtime capability: the adapter
-/// answers realtime.voice for every model, yet nothing is configured for the
-/// category, so each realtime operation is a configuration fact (#2241 F1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relay_home_without_a_realtime_declaration_reports_configuration() {
     let stub = media_stub(0).await;
@@ -3828,11 +3628,6 @@ async fn a_relay_home_without_a_realtime_declaration_reports_configuration() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A model whose entry declares `realtime.avatar` with a transport is a
-/// candidate, but the binding serves `realtime.voice` alone: the option
-/// follows the transport declaration, the operation reports the adapter fact
-/// and selects no effective model, and the open refuses it before any
-/// provider connection (#2241 F1, review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_declared_realtime_operation_the_binding_does_not_serve_reports_the_adapter_reason() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3917,9 +3712,6 @@ async fn a_declared_realtime_operation_the_binding_does_not_serve_reports_the_ad
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A video-only home has no declared image model, even though the family
-/// binding would answer image operations for its model: the image category is
-/// a configuration fact, not an adapter one (#2241 F1 sweep).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_implemented_image_category_without_an_image_model_reports_configuration() {
     let home = home("availability-image-model");

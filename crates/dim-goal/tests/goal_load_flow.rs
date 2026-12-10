@@ -266,7 +266,6 @@ async fn e2_an_inherited_check_skips_unrelated_inputs() {
             create_event: Some(create.sequence),
         }),
     );
-    // The first Queue input a completed creation leaves on its line.
     seed.append(
         "child",
         message(vec![raw("line work", None, false)], InputMode::Queue),
@@ -321,10 +320,6 @@ async fn e2_an_inherited_check_skips_unrelated_inputs() {
     env.close().await;
 }
 
-/// D4: a branch whose own segment carries no Goal block rebuilds without the
-/// full fold: the probes read the opening and the inputs, and none of the 13
-/// kinds is read.
-
 #[tokio::test]
 async fn e2_a_branch_without_a_goal_skips_the_full_fold() {
     let env = Env::start_refusing().await;
@@ -367,11 +362,6 @@ async fn e2_a_branch_without_a_goal_skips_the_full_fold() {
     env.close().await;
 }
 
-/// R3: a start clear that also retires the old keys is one retired state
-/// record; the old-key retires in the same input belong to its statement. A
-/// reload whose newest Goal input is one takes the cheap path, not the full
-/// fold.
-
 #[tokio::test]
 async fn e2_a_start_clear_with_old_key_retires_skips_the_full_fold() {
     let env = Env::start_refusing().await;
@@ -383,7 +373,6 @@ async fn e2_a_start_clear_with_old_key_retires_skips_the_full_fold() {
             create_event: None,
         }),
     );
-    // The opening's start clear, with both old keys retired in its input.
     let cleared = texts::start_clear("main", 1, (true, true));
     seed.append(
         "main",
@@ -432,9 +421,7 @@ async fn e2_a_start_clear_with_old_key_retires_skips_the_full_fold() {
 async fn e3_a_change_waits_for_the_branch_rebuild() {
     const SCAN: [&str; 2] = ["branch/start", "session/forked"];
     let env = Env::start_gated().await;
-    // The child's scan, not any read main still owes.
     let (entered, release) = env.gated().hold_read_other_than(&SCAN, Some("main"));
-    // The create is not awaited: its build waits for the rebuild it starts.
     let commands = env.probe.commands("main");
     let at = env.probe.timeline("main").sequence();
     let create = tokio::spawn(async move {
@@ -453,8 +440,6 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
             )
             .await
     });
-    // The child's id is on the parent's committed `branch/create`; the Owner
-    // enters the table at the start of its part's apply, before the rebuild.
     let child = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(create) = env.creates("main").await.last() {
@@ -471,11 +456,12 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
         .expect("the gate signals");
 
     let tools = env.probe.tools();
-    let handler = tools
-        .contributed("goal_update")
-        .expect("goal_update is registered")
-        .handler
-        .clone();
+    let declarations = tools.declarations();
+    let root = <rutis::Ctx as rutis::host::CtxHost>::root().unwrap();
+    let adoption = tools
+        .adopt(&root, declarations.tools, declarations.sources)
+        .expect("goal_update is adopted")
+        .adoption;
     let call = |id: &str| dim_agent_types::ToolCall {
         id: id.to_owned(),
         name: "goal_update".to_owned(),
@@ -489,10 +475,15 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
         request_id: "r62-request".to_owned(),
         branch_id: child.clone(),
     };
-    // The child is still being established, so the line its change names is
-    // not one the Session holds yet.
-    let early = handler
-        .execute(call("r62-call"), context.clone(), CancellationToken::new())
+    let early = tools
+        .run(
+            dim_agent_capabilities::tool_registry::RunCall {
+                adoption: adoption.clone(),
+                call: call("r62-call"),
+                caller: context.clone(),
+            },
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+        )
         .await
         .expect("the tool answers");
     let dim_agent_types::ToolContent::Text(text) = &early.content else {
@@ -509,9 +500,15 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
         .expect("the child opens")
         .expect("the create task");
     assert_eq!(opened.expect("the child branch"), child);
-    // The same change now names the published line and composes it.
-    let result = handler
-        .execute(call("r62-call-2"), context, CancellationToken::new())
+    let result = tools
+        .run(
+            dim_agent_capabilities::tool_registry::RunCall {
+                adoption,
+                call: call("r62-call-2"),
+                caller: context,
+            },
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+        )
         .await
         .expect("the tool runs");
     let dim_agent_types::ToolContent::Text(text) = &result.content else {

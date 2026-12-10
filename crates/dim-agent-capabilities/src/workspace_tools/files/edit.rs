@@ -1,5 +1,3 @@
-//! `edit` (TS `edit.ts`): exact replacement with EOL and Unicode fallbacks.
-
 use super::super::file_reads::{Eol, FileReads, TextFileBinding};
 use super::codec;
 use super::write::write_target;
@@ -16,14 +14,27 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Max combined UTF-16 length of oldText + newText over every replacement.
-const EDIT_INPUT_MAX_CHARS: usize = 10_000;
-/// TS limit: min(1 GiB, V8 `MAX_STRING_LENGTH`).
+const EDIT_INPUT_MAX_UTF16_UNITS: usize = 10_000;
 const EDIT_TARGET_MAX_BYTES: u64 = 536_870_888;
-/// Read size per cancellation check.
 const READ_CHUNK_BYTES: usize = 64 * 1024;
-/// Context lines around each change in the display diff.
-const EDIT_DIFF_CONTEXT: usize = 3;
+const EDIT_DIFF_CONTEXT_LINES: usize = 3;
+
+#[derive(Clone, Copy)]
+enum ResolvedEol {
+    Lf,
+    Crlf,
+    Mixed,
+}
+
+impl ResolvedEol {
+    fn from_binding(eol: Eol) -> Self {
+        match eol {
+            Eol::None | Eol::Lf => Self::Lf,
+            Eol::Crlf => Self::Crlf,
+            Eol::Mixed => Self::Mixed,
+        }
+    }
+}
 
 pub(super) fn definition() -> Value {
     json!({
@@ -70,9 +81,6 @@ struct Input {
     edits: Vec<Replacement>,
 }
 
-/// Reads the replacement list. A recorded call that carries the top-level
-/// `oldText` and `newText` instead is read as one replacement; a call that
-/// carries both shapes, or an empty list, is refused.
 fn parse(input: &JsonObject) -> Result<Input, ToolResult> {
     let Some(Value::String(path)) = field(input, "path").filter(|path| path.as_str() != Some(""))
     else {
@@ -110,9 +118,6 @@ fn parse(input: &JsonObject) -> Result<Input, ToolResult> {
     })
 }
 
-/// One replacement read from `fields`; a failure names its entry through
-/// [`for_index`] at the caller, so a parse failure and an apply failure carry
-/// the same field.
 fn replacement(fields: &JsonObject) -> Result<Replacement, ToolResult> {
     let Some(Value::String(old_text)) = field(fields, "oldText") else {
         return Err(invalid_input("edit requires a string oldText."));
@@ -146,12 +151,12 @@ pub(super) async fn run(
         .iter()
         .map(|replacement| js_len(&replacement.old_text) + js_len(&replacement.new_text))
         .sum::<usize>();
-    if chars > EDIT_INPUT_MAX_CHARS {
+    if chars > EDIT_INPUT_MAX_UTF16_UNITS {
         return Ok(failed(
             format!(
-                "edit input too large: the replacements' oldText and newText total {chars} chars, limit is {EDIT_INPUT_MAX_CHARS} chars."
+                "edit input too large: the replacements' oldText and newText total {chars} chars, limit is {EDIT_INPUT_MAX_UTF16_UNITS} chars."
             ),
-            json!({ "code": "input_too_large", "chars": chars, "limit": EDIT_INPUT_MAX_CHARS }),
+            json!({ "code": "input_too_large", "chars": chars, "limit": EDIT_INPUT_MAX_UTF16_UNITS }),
         ));
     }
     if let Some(index) = input
@@ -248,7 +253,7 @@ fn edit_locked(
                 json!({ "code": "is_directory" }),
             ));
         }
-        Ok(Some(stat)) => stat.len,
+        Ok(Some(stat)) => stat.size_bytes,
         Ok(None) => {
             return done(failed(
                 format!("File not found: {display}"),
@@ -312,10 +317,7 @@ fn edit_locked(
         Ok(text) => text,
         Err(error) => return done(error.into_result()),
     };
-    let eol = match binding.eol {
-        Eol::None => Eol::Lf,
-        eol => eol,
-    };
+    let eol = ResolvedEol::from_binding(binding.eol);
     let (after, count) = match apply(&before, &input.edits, eol, cancel)? {
         Ok(replaced) => replaced,
         Err((index, result)) => return done(for_index(result, index)),
@@ -327,7 +329,7 @@ fn edit_locked(
         Err(error) => return done(error.into_result()),
     };
     Cancelled::check(cancel)?;
-    if let Err(result) = write_target(
+    let warning = match write_target(
         &target,
         &written,
         display,
@@ -341,11 +343,12 @@ fn edit_locked(
             before_sync: None,
         },
     )? {
-        return done(result);
-    }
+        Ok(warning) => warning,
+        Err(result) => return done(result),
+    };
     let raw_revision = revision(&written);
     let result = wrote(
-        format!("Edited {display}"),
+        format!("Edited {display}{}", warning.unwrap_or_default()),
         json!({
             "path": display,
             "replacementCount": count,
@@ -362,7 +365,6 @@ fn edit_locked(
     Ok((result, Some(binding)))
 }
 
-/// `size` is a lower bound when the file grew while being read.
 fn too_large(size: u64) -> ToolResult {
     failed(
         format!(
@@ -387,8 +389,6 @@ fn multiple_matches(matches: usize) -> ToolResult {
     )
 }
 
-/// A replacement's failure names where it sits: `index` in the structured
-/// result, and `edits[<index>]:` before the message the model reads.
 fn for_index(mut result: ToolResult, index: usize) -> ToolResult {
     if let ToolContent::Text(text) = &mut result.content {
         *text = format!("edits[{index}]: {text}");
@@ -401,19 +401,12 @@ fn for_index(mut result: ToolResult, index: usize) -> ToolResult {
     result
 }
 
-/// The first failing entry: its 0-based index and the refusal it produced.
 type EntryFailure = (usize, ToolResult);
 
-/// Applies every replacement in order, each against the text the previous one
-/// produced, and returns the text and the total number of replacements. The
-/// first failure names its index and leaves the caller nothing to write.
-///
-/// Cancellation is observed between entries, before the next one runs, so a
-/// cancelled call stops at an entry boundary and writes nothing.
 fn apply(
     file: &str,
     edits: &[Replacement],
-    eol: Eol,
+    eol: ResolvedEol,
     cancel: &CancellationToken,
 ) -> Result<Result<(String, usize), EntryFailure>, Cancelled> {
     let mut text = file.to_owned();
@@ -431,13 +424,6 @@ fn apply(
     Ok(Ok((text, count)))
 }
 
-/// Refuses an entry whose result would pass [`EDIT_TARGET_MAX_BYTES`] before
-/// the result is built. [`EDIT_INPUT_MAX_CHARS`] bounds the submitted texts,
-/// not what they produce: a `replaceAll` of one byte by many multiplies the
-/// whole text at every entry, so a small input can ask for a terabyte.
-///
-/// Counted on the decoded text in LF space, the same space the match count
-/// comes from.
 fn bound_growth(
     file: &str,
     old_text: &str,
@@ -458,15 +444,11 @@ fn bound_growth(
     Ok(())
 }
 
-/// Exact match in LF space first, then the Unicode/trailing-whitespace
-/// fallback. `eol` is never `None` here.
-///
-/// `newText` is always inserted literally. TS single replacement goes through
-/// JS `String.replace`, which expands `$&`, `$$`, `` $` `` and `$'` in the
-/// replacement, while its `replaceAll` and fuzzy paths do not; that is a JS
-/// API accident, not a tool contract, and it corrupts code that contains
-/// `$$` or `$&` (shell, PHP, regex docs), so Rust keeps every path literal.
-fn replace(file: &str, replacement: &Replacement, eol: Eol) -> Result<(String, usize), ToolResult> {
+fn replace(
+    file: &str,
+    replacement: &Replacement,
+    eol: ResolvedEol,
+) -> Result<(String, usize), ToolResult> {
     let lf_file = to_lf(file);
     let lf_old = to_lf(&replacement.old_text);
     let lf_new = to_lf(&replacement.new_text);
@@ -483,11 +465,11 @@ fn replace(file: &str, replacement: &Replacement, eol: Eol) -> Result<(String, u
             1
         };
         let content = match eol {
-            Eol::Mixed => {
+            ResolvedEol::Mixed => {
                 replace_lf_matches_in_raw(file, &lf_old, &lf_new, replacement.replace_all)
             }
-            Eol::Crlf => to_crlf(&lf_file.replacen(lf_old.as_str(), &lf_new, limit)),
-            _ => lf_file.replacen(lf_old.as_str(), &lf_new, limit),
+            ResolvedEol::Crlf => to_crlf(&lf_file.replacen(lf_old.as_str(), &lf_new, limit)),
+            ResolvedEol::Lf => lf_file.replacen(lf_old.as_str(), &lf_new, limit),
         };
         return Ok((content, replaced));
     }
@@ -521,8 +503,6 @@ fn replace(file: &str, replacement: &Replacement, eol: Eol) -> Result<(String, u
     ))
 }
 
-/// Smart quotes, Unicode dashes and special spaces map to ASCII one char to
-/// one char, so positions within a line carry over by char index.
 fn normalize_char(c: char) -> char {
     match c {
         '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
@@ -533,7 +513,6 @@ fn normalize_char(c: char) -> char {
     }
 }
 
-/// Unicode normalization plus per-line trailing space/tab trim.
 fn normalize(lf_text: &str) -> String {
     lf_text
         .split('\n')
@@ -563,7 +542,7 @@ fn replace_by_normalized_positions(
     normalized_old: &str,
     new_text: &str,
     replace_all: bool,
-    eol: Eol,
+    eol: ResolvedEol,
 ) -> String {
     let lf_file = to_lf(file);
     let lf_lines: Vec<&str> = lf_file.split('\n').collect();
@@ -594,7 +573,7 @@ fn replace_by_normalized_positions(
                 .nth(chars)
                 .map_or(lf_line.len(), |(index, _)| index)
     };
-    let view = matches!(eol, Eol::Mixed).then(|| LfView::new(file));
+    let view = matches!(eol, ResolvedEol::Mixed).then(|| LfView::new(file));
     let mut result = if view.is_some() {
         file.to_owned()
     } else {
@@ -615,15 +594,13 @@ fn replace_by_normalized_positions(
             None => result.replace_range(lf_start..lf_end, new_text),
         }
     }
-    if matches!(eol, Eol::Crlf) {
+    if matches!(eol, ResolvedEol::Crlf) {
         to_crlf(&result)
     } else {
         result
     }
 }
 
-/// Mixed-EOL files are edited in the raw text so untouched line endings keep
-/// their bytes.
 fn replace_lf_matches_in_raw(raw: &str, lf_old: &str, lf_new: &str, replace_all: bool) -> String {
     let view = LfView::new(raw);
     let mut result = raw.to_owned();
@@ -641,7 +618,6 @@ fn replace_lf_matches_in_raw(raw: &str, lf_old: &str, lf_new: &str, replace_all:
     result
 }
 
-/// LF view of raw text with each LF byte offset mapped to its raw offset.
 struct LfView {
     text: String,
     boundaries: Vec<usize>,
@@ -669,7 +645,6 @@ impl LfView {
     }
 }
 
-/// New line breaks follow the matched region's style, else the nearest one.
 fn apply_local_eol(replacement: &str, raw: &str, start: usize, end: usize) -> String {
     match detect_local_eol(&raw[start..end]).or_else(|| nearest_eol(raw, start, end)) {
         Some(Eol::Crlf) => to_crlf(&to_lf(replacement)),
@@ -714,13 +689,12 @@ fn nearest_eol(text: &str, start: usize, end: usize) -> Option<Eol> {
     Some(eol_at(bytes, chosen))
 }
 
-/// Display-only unified diff hunks in LF space.
 pub(super) fn unified_diff(before: &str, after: &str) -> String {
     let diff = similar::TextDiff::from_lines(before, after);
     let mut lines = Vec::new();
     for hunk in diff
         .unified_diff()
-        .context_radius(EDIT_DIFF_CONTEXT)
+        .context_radius(EDIT_DIFF_CONTEXT_LINES)
         .iter_hunks()
     {
         let ops = hunk.ops();

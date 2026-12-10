@@ -1,8 +1,3 @@
-//! The Session side of [#2242]: one `modality` tool over the `modalityTasks`
-//! data face, its declaration, permission tiers, read boundary and failure
-//! vocabulary.
-//!
-//! [#2242]: https://github.com/arcships/dim/issues/2242
 use dim_agent_capabilities::adapters::MockTools;
 use dim_agent_capabilities::file_access::{FileAccessFacts, FileFacts, ReadFileAccessFacts};
 use dim_agent_capabilities::host::{
@@ -38,9 +33,6 @@ use tokio_util::sync::CancellationToken;
 const PROVIDER: &str = "018ec73f-0000-7000-8000-0000000000cc";
 const OPERATIONS: [&str; 3] = ["image.generate", "speech.transcribe", "video.generate"];
 
-// ---------------------------------------------------------------------------
-// A scripted model: queued tool batches, then text; keeps every request.
-// ---------------------------------------------------------------------------
 #[derive(Default)]
 struct Script {
     batches: Mutex<VecDeque<Vec<ToolCall>>>,
@@ -125,11 +117,6 @@ impl ModelDriver for Script {
     }
 }
 
-// ---------------------------------------------------------------------------
-// A fixture adapter: image generation, transcription and video generation.
-// ---------------------------------------------------------------------------
-/// A valid 1x1 PNG, so the Web import path (which prepares an image) accepts
-/// what the fixture adapter writes.
 const PNG: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
@@ -141,11 +128,8 @@ const PNG: &[u8] = &[
 #[derive(Default)]
 struct FixtureAdapter {
     jobs: Mutex<Vec<Job>>,
-    /// A video task's remote cancellation is unsupported, as the relay's is.
     remote_unsupported: Mutex<bool>,
-    /// A transcription's text.
     text: Mutex<Option<String>>,
-    /// Held `wait` calls stay pending until this fires.
     hold: Mutex<Option<CancellationToken>>,
 }
 impl FixtureAdapter {
@@ -299,16 +283,10 @@ impl Plugin for FixturePlugin {
     }
 }
 
-// ---------------------------------------------------------------------------
-// A test file-access fact source: the workspace, and the Session's grants.
-// ---------------------------------------------------------------------------
 #[derive(Default)]
 struct WorkspaceFacts {
     workspace: PathBuf,
     grants: Mutex<Option<Arc<SessionGrantsHost>>>,
-    /// A file to replace, and its replacement: the next `facts` call that
-    /// names it swaps them before answering, so a test can replace an input
-    /// between the authorization and the open without timing.
     swap: Mutex<Option<(PathBuf, PathBuf)>>,
 }
 impl WorkspaceFacts {
@@ -401,10 +379,6 @@ impl DynPlugin for FactsPart {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The face probe: records the process context so a test can call
-// `modalityTasks` over its wire form, without naming the owner's type.
-// ---------------------------------------------------------------------------
 struct FaceProbe(Arc<Mutex<Option<Ctx>>>);
 impl Plugin for FaceProbe {
     type Deps = ();
@@ -417,13 +391,8 @@ impl Plugin for FaceProbe {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The wire client: newline JSON-RPC over the Unix socket.
-// ---------------------------------------------------------------------------
 struct Client {
     stream: BufReader<UnixStream>,
-    /// Bytes of a frame whose newline has not arrived yet: a cancelled read
-    /// keeps what it had read here, so the 20 ms polls lose no frame.
     pending: Vec<u8>,
     id: u64,
     notices: Vec<Value>,
@@ -480,9 +449,6 @@ impl Client {
             self.notices.push(value);
         }
     }
-    /// Reads until the `session.event` of step `name` that names `call_id` in
-    /// its dispatched calls or in its results; notices read on the way stay in
-    /// `notices`.
     async fn event(&mut self, name: &str, call_id: &str) -> Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
@@ -510,8 +476,6 @@ impl Client {
     }
 }
 
-/// Whether `value` is the `session.event` of step `name` that names `call_id`
-/// in its dispatched calls or in its results.
 fn names_call(value: &Value, name: &str, call_id: &str) -> bool {
     let event = &value["params"]["event"];
     let data = &event["data"];
@@ -528,7 +492,6 @@ fn names_call(value: &Value, name: &str, call_id: &str) -> bool {
         && (names(&data["calls"]) || names(&data["results"]))
 }
 
-/// The result of `call_id` in a `step/tool-result` event.
 fn call_result(event: &Value, call_id: &str) -> Value {
     event["data"]["results"]
         .as_array()
@@ -537,11 +500,6 @@ fn call_result(event: &Value, call_id: &str) -> Value {
         .expect("the call's result")
 }
 
-// ---------------------------------------------------------------------------
-// The harness.
-// ---------------------------------------------------------------------------
-/// Creates and selects the fixture provider: the Session's chat model and
-/// the modality model, whose metadata declares the three operations.
 async fn select_provider(client: &mut Client) {
     let caps = CatalogCapabilities::with_limits(128_000, 16_384);
     let models: Vec<Value> = ["alpha", "beta"]
@@ -586,8 +544,6 @@ impl Session {
         Self::start_inner(preset, allowed, install, false).await
     }
 
-    /// A Session server with the authenticated Web entry served beside the
-    /// Unix socket.
     async fn start_web(preset: PermissionPreset, allowed: &[&str]) -> Self {
         Self::start_inner(preset, allowed, true, true).await
     }
@@ -615,8 +571,6 @@ impl Session {
         let workspace = home.join("work").canonicalize().unwrap();
         let model = Arc::new(Script::default());
         let adapter = Arc::new(FixtureAdapter::default());
-        // A home under the worktree's target directory is deeper than
-        // `SUN_LEN` allows; that test passes a short private socket directory.
         if let Some(dir) = &socket_dir {
             use std::os::unix::fs::DirBuilderExt as _;
             std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
@@ -698,8 +652,6 @@ impl Session {
         }
     }
 
-    /// Creates one more Session of this server with `preset` and `allowed`,
-    /// and attaches it.
     async fn create(&mut self, preset: PermissionPreset, allowed: &[&str]) -> String {
         let created = self
             .client
@@ -719,9 +671,6 @@ impl Session {
         id
     }
 
-    /// Submits one ordinary input on Session `id` and answers approval
-    /// requests as they come; returns once the model has answered `turns`
-    /// requests after `before`.
     async fn run_for(&mut self, id: &str, before: usize, target: usize) -> Value {
         let submitted = self
             .client
@@ -782,7 +731,6 @@ impl Session {
         self.run_for(&id, before, target).await
     }
 
-    /// One turn of Session `id` whose model answers `calls`, then text.
     async fn turn_for(&mut self, id: &str, calls: Vec<ToolCall>) {
         let before = self.model.count();
         if calls.is_empty() {
@@ -793,7 +741,6 @@ impl Session {
         }
     }
 
-    /// One turn whose model answers `calls`, then text.
     async fn turn(&mut self, calls: Vec<ToolCall>) {
         let id = self.id.clone();
         self.turn_for(&id, calls).await;
@@ -855,9 +802,6 @@ fn tool_task(session: &Session) -> String {
         .to_owned()
 }
 
-// ---------------------------------------------------------------------------
-// Scenario 2: the one tool, its declaration, and the five actions.
-// ---------------------------------------------------------------------------
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_tool_declares_no_adapter_schema_and_answers_from_the_owner() {
     let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
@@ -962,7 +906,6 @@ async fn submit_status_wait_and_cancel_read_the_task_and_its_result_paths() {
         )])
         .await;
     assert!(tool_text(&session).contains("state: succeeded"));
-    // A transcription's text reaches the reply, not a file copy.
     session
         .adapter
         .text
@@ -1022,9 +965,6 @@ async fn a_transcript_over_the_reply_limit_is_cut_on_a_character_boundary() {
     session.cleanup().await;
 }
 
-// ---------------------------------------------------------------------------
-// Scenario 3: permission tiers and the read boundary.
-// ---------------------------------------------------------------------------
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workspace_write_asks_with_billing_and_video_facts_and_read_only_denies() {
     let mut session = Session::start(PermissionPreset::WorkspaceWrite, &[], true).await;
@@ -1102,9 +1042,6 @@ async fn a_local_input_outside_the_facts_is_refused_before_submission() {
     session.cleanup().await;
 }
 
-// ---------------------------------------------------------------------------
-// Scenario 4: the failure vocabulary, a cancelled wait and a remote cancel.
-// ---------------------------------------------------------------------------
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn errors_keep_the_owner_codes() {
     let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
@@ -1158,8 +1095,6 @@ async fn a_build_unavailable_operation_keeps_the_owner_code_on_the_data_face() {
         })
         .map(|operation| operation["reasons"].as_array().unwrap().clone())
         .expect("music.generate is in the snapshot");
-    // A task call names its caller through the calling row's context; the
-    // management method reaches the same owner and keeps its code as data.
     let refused = session
         .client
         .rpc(
@@ -1223,8 +1158,6 @@ async fn a_build_unavailable_operation_keeps_the_owner_code_and_reasons_in_the_t
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_wait_releases_the_call_without_writing_the_record() {
     let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
-    // Held before the task is driven: the fixture's `wait` blocks, so the
-    // record stays `running` and only the stop can end the waiting call.
     session.adapter.hold();
     session
         .turn(vec![call(
@@ -1297,9 +1230,6 @@ async fn a_video_remote_cancel_is_reported_as_unsupported() {
     session.cleanup().await;
 }
 
-// ---------------------------------------------------------------------------
-// Scenario 5: another Session, a file grant, a branch and a reconnect (Q1).
-// ---------------------------------------------------------------------------
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_session_reads_waits_and_cancels_only_its_own_tasks() {
     let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
@@ -1311,7 +1241,6 @@ async fn a_second_session_reads_waits_and_cancels_only_its_own_tasks() {
         )])
         .await;
     let task_id = tool_task(&session);
-    // A restricted caller: the tool is admitted, the task is not its own.
     let other = session
         .create(PermissionPreset::ReadOnly, &["modality"])
         .await;
@@ -1338,7 +1267,6 @@ async fn a_second_session_reads_waits_and_cancels_only_its_own_tasks() {
         management["result"]["task"]["task_id"], task_id,
         "the management plane still reads it: {management}"
     );
-    // The submitting Session's branch shares the Session's tasks.
     session.model.push(vec![call(
         "b1",
         json!({"action":"status","taskId":task_id}),
@@ -1366,7 +1294,6 @@ async fn a_second_session_reads_waits_and_cancels_only_its_own_tasks() {
         )
         .await;
     assert!(idle.get("error").is_none(), "{idle}");
-    // Reconnecting changes nothing: the caller is the Session, not the client.
     session.client = Client::connect(&session.server).await;
     let attached = session
         .client
@@ -1547,7 +1474,6 @@ async fn a_session_record_is_format_two_and_a_management_record_stays_format_one
     session.cleanup().await;
 }
 
-/// The record text inside the plugin-file envelope (`modality_flow`'s shape).
 fn stored_record(home: &Path, task_id: &str) -> String {
     let path = home.join(format!("modality/tasks/{task_id}/task.json"));
     let envelope: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -1562,8 +1488,6 @@ async fn an_input_replaced_between_authorization_and_open_is_refused() {
     std::fs::write(&path, b"original").unwrap();
     let replacement = session.workspace.join("replacement.mp3");
     std::fs::write(&replacement, b"replacement").unwrap();
-    // The fact source replaces the file while the authorization is being
-    // answered: the open that follows is the one that must refuse it.
     session.facts.replace_on_next_check(path, replacement);
     session
         .turn(vec![call(
@@ -1603,7 +1527,6 @@ async fn a_reloaded_owner_serves_the_open_session() {
         .restart("Modality")
         .await
         .expect("Modality reloads");
-    // The open Session reads the recovered task from the live owner.
     session
         .turn(vec![call("c3", json!({"action":"status","taskId":before}))])
         .await;
@@ -1611,8 +1534,6 @@ async fn a_reloaded_owner_serves_the_open_session() {
         tool_text(&session).contains(&format!("task_id: {before}")),
         "the reloaded owner serves the recovered task"
     );
-    // And a submission made after the reload reaches that owner: the
-    // management plane, which reads the live generation, finds it.
     session
         .turn(vec![call(
             "c4",
@@ -1632,10 +1553,6 @@ async fn a_reloaded_owner_serves_the_open_session() {
     session.cleanup().await;
 }
 
-// ---------------------------------------------------------------------------
-// Scenario 6: a shell-free Web Session retrieves the result (Q2).
-// ---------------------------------------------------------------------------
-/// A frontend directory as `scripts/stage-web.mjs` lays it out.
 fn frontend_fixture() -> PathBuf {
     let assets = std::env::temp_dir().join(format!("dm-web-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(assets.join("assets")).unwrap();
@@ -1653,7 +1570,6 @@ fn frontend_fixture() -> PathBuf {
     assets
 }
 
-/// One HTTP/1.1 exchange on a fresh connection: status, head, body bytes.
 async fn http_bytes(address: &str, request: String) -> (u16, String, Vec<u8>) {
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -1675,7 +1591,6 @@ fn post_with_cookie(address: &str, path: &str, origin: &str, cookie: &str, body:
     )
 }
 
-/// The body of a chunked response.
 fn dechunk(mut body: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     while let Some(end) = body.windows(2).position(|window| window == b"\r\n") {
@@ -1697,7 +1612,6 @@ fn get_with_cookie(address: &str, path: &str, cookie: &str) -> String {
     )
 }
 
-/// The Web entry's authenticated WebSocket, as a browser holds it.
 struct WebClient {
     stream: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -1766,7 +1680,6 @@ impl WebClient {
     }
 }
 
-/// One turn of Web Session `session_id`: the model answers `calls`, then text.
 async fn web_turn(web: &mut WebClient, model: &Script, session_id: &str, calls: Vec<ToolCall>) {
     let before = model.count();
     model.push(calls);
@@ -1799,7 +1712,6 @@ async fn web_turn(web: &mut WebClient, model: &Script, session_id: &str, calls: 
     }
 }
 
-/// The structured task results of `session_id`'s history.
 async fn history_structured(web: &mut WebClient, session_id: &str) -> Vec<Value> {
     let history = web
         .rpc(
@@ -1861,7 +1773,6 @@ async fn a_shell_free_web_session_retrieves_the_result_after_reconnect() {
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let attached = web.rpc("session.attach", json!({"sessionId":id})).await;
     assert!(attached.get("error").is_none(), "{attached}");
-    // The Session has no shell tool: the scripted model sees only `modality`.
     web_turn(
         &mut web,
         &session.model,
@@ -1901,8 +1812,6 @@ async fn a_shell_free_web_session_retrieves_the_result_after_reconnect() {
         .expect("the result names its file");
     let name = file["name"].as_str().unwrap().to_owned();
     assert_eq!(file["mediaType"], "image/png");
-    // Reconnect: a new WebSocket reads the same {task id, file name} from the
-    // committed history.
     drop(web);
     let mut web = WebClient::connect(&address, &cookie).await;
     let attached = web.rpc("session.attach", json!({"sessionId":id})).await;
@@ -1910,8 +1819,6 @@ async fn a_shell_free_web_session_retrieves_the_result_after_reconnect() {
     let structured = history_structured(&mut web, &id).await;
     let last = structured.last().expect("the history keeps the result");
     assert_eq!(last["taskId"], task_id);
-    // The existing Web entry imports the result into the Session and serves
-    // the same bytes back.
     let (status, head, body) = http_bytes(
         &address,
         post_with_cookie(
@@ -1969,10 +1876,6 @@ async fn a_task_action_without_a_task_id_is_invalid_input() {
     }
     session.cleanup().await;
 }
-
-// ---------------------------------------------------------------------------
-// The Session tool shares the one submission budget (#1878).
-// ---------------------------------------------------------------------------
 
 fn session_budget_home(prefix: &str) -> PathBuf {
     let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))

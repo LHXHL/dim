@@ -1,8 +1,3 @@
-//! The `compaction` settings document's contract (#2235 PR 1b): the value
-//! grammar the write boundary's schema and the parser share, the document's
-//! serialization round-trip, the exact/bare/default selection order, and the
-//! shaping both the server and the client compute with the same functions.
-
 use dim_agent_types::compaction_settings::{
     CompactionSettings, CompactionWindowSpec, ShapedWindow, shape_compaction_window,
 };
@@ -61,8 +56,6 @@ fn compaction_window_specs_parse_and_roundtrip() {
         CompactionWindowSpec::parse("999999999m"),
         Ok(CompactionWindowSpec::Tokens(999_999_999_000_000))
     );
-    // The grammar is the write boundary schema's one: neither side of the
-    // wire accepts a value the other refuses.
     for invalid in [
         "",
         "AUTO",

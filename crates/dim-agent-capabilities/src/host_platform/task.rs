@@ -1,7 +1,3 @@
-//! One task table entry for every host process: the common state machine, the
-//! terminal record and the per-kind payload. Payloads own their resources; the
-//! record owns the one terminal watch.
-
 use std::{
     sync::{Arc, Mutex},
     time::Instant,

@@ -9,8 +9,8 @@ export default definePlugin({
     const skills = ctx.use<SkillsCatalog>('skillsCatalog')
     await ctx.use<ManagementMethods>('managementMethods').register(
       'skillprobe',
-      ['register', 'read', 'withdraw'].map(action => ({
-        name: `skillprobe.${action}`, mutating: action !== 'read', interruption: 'report', progress: false,
+      ['register', 'read', 'instructions', 'withdraw'].map(action => ({
+        name: `skillprobe.${action}`, mutating: action !== 'read' && action !== 'instructions', interruption: 'report', progress: false,
       })),
       async call => {
         if (call.method === 'skillprobe.register') {
@@ -18,11 +18,13 @@ export default definePlugin({
           if (params === null || typeof params !== 'object' || Array.isArray(params) || typeof params.root !== 'string') throw new Error('expected root')
           return { kind: 'value', value: await skills.register({ plugin: 'foreign-kit', root: params.root }) }
         }
-        if (call.method === 'skillprobe.withdraw') {
-          const result = await skills.withdraw({ plugin: 'foreign-kit' })
-          if (result !== null) throw new Error('withdraw must return null')
+        if (call.method === 'skillprobe.instructions') {
+          return { kind: 'value', value: await skills.instructions() }
         }
-        return { kind: 'value', value: { plugins: await skills.plugins({}), issues: await skills.issues({ plugin: 'foreign-kit' }) } }
+        if (call.method === 'skillprobe.withdraw') {
+          await skills.withdraw({ plugin: 'foreign-kit' })
+        }
+        return { kind: 'value', value: { plugins: await skills.plugins(), issues: await skills.issues({ plugin: 'foreign-kit' }) } }
       },
     )
   },

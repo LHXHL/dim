@@ -1,12 +1,3 @@
-//! The Scheduler area: the jobs it holds and their runs (`schedule.*`).
-//!
-//! A job is the entry. Its name is the label; its schedule, next window and
-//! last run are its detail; and its own document — the fields `schedule.save`
-//! takes, as `schedule.list` reports them — is what edit writes at the
-//! revision the owner reported. The id and the revision travel with the
-//! request, not in the document, and the owner derives `created_by`,
-//! `disabled_reason` and `enabled_at`.
-
 use dim_agent_types::DEFAULT_BRANCH_ID;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -19,11 +10,8 @@ use crate::model::session::{
 };
 use crate::ui::i18n::{t, tf};
 
-/// How many runs a detail asks for: what the owner calls recent history.
 const RECENT_RUNS: u32 = 20;
 
-/// The fields `schedule.save` takes, as `schedule.list` reports them
-/// (Scheduler A.3). A job's target replaces the stored one whole.
 const EDITABLE: &[&str] = &["name", "schedule", "prompt", "target", "enabled"];
 
 #[derive(Debug, Deserialize)]
@@ -31,7 +19,6 @@ pub struct Catalog {
     pub jobs: Vec<Job>,
 }
 
-/// One job as `schedule.list` reports it.
 #[derive(Debug, Deserialize)]
 pub struct Job {
     pub id: String,
@@ -39,29 +26,21 @@ pub struct Job {
     pub schedule: Schedule,
     pub enabled: bool,
     pub revision: i64,
-    /// Where the job delivers, as the owner reports it (Scheduler §2.1).
     #[serde(default)]
     pub target: Option<Target>,
-    /// Why the owner disabled the job, when it did (Scheduler A.3).
     #[serde(default)]
     pub disabled_reason: Option<DisabledReason>,
-    /// The next window the owner computed; none while the job is disabled,
-    /// or when it cannot use the schedule.
     #[serde(default)]
     pub next_window: Option<String>,
-    /// Why the owner cannot use the schedule, when it cannot.
     #[serde(default)]
     pub schedule_error: Option<String>,
     #[serde(default)]
     pub last_run: Option<Run>,
-    /// The rest of the record, which the document takes from.
     #[serde(flatten)]
     fields: Map<String, Value>,
 }
 
 impl Job {
-    /// The fields `schedule.save` takes, as the owner reported them. A field
-    /// the job did not report is left out rather than invented.
     pub fn document(&self) -> Value {
         let mut document = Map::new();
         for key in EDITABLE {
@@ -84,7 +63,6 @@ impl Job {
     }
 }
 
-/// A job's schedule (Scheduler A.4).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum Schedule {
@@ -101,8 +79,6 @@ pub enum Schedule {
     },
 }
 
-/// Where a job delivers (Scheduler §2.1): one Session branch that receives
-/// its prompt, or a launch target that starts a new Session.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Target {
@@ -132,7 +108,6 @@ fn default_max_run_minutes() -> u64 {
     60
 }
 
-/// The input mode a session target delivers in (Scheduler A.1).
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InputMode {
@@ -153,7 +128,6 @@ impl InputMode {
 }
 
 impl Target {
-    /// The target as `schedule.save` takes it: the stored shape, whole.
     pub fn value(&self) -> Value {
         match self {
             Self::Session {
@@ -188,7 +162,6 @@ impl Target {
         }
     }
 
-    /// Where the job delivers, as one table cell.
     pub fn column(&self) -> String {
         match self {
             Self::Session {
@@ -200,7 +173,6 @@ impl Target {
         }
     }
 
-    /// Where the job delivers, as one line.
     pub fn text(&self) -> String {
         match self {
             Self::Session {
@@ -220,33 +192,27 @@ impl Target {
     }
 }
 
-/// Why the owner disabled a job (Scheduler A.3).
 #[derive(Debug, Clone, Deserialize)]
 pub struct DisabledReason {
     pub code: String,
     pub at: String,
 }
 
-/// One run of a job (Scheduler A.1): `schedule.history` reports these, and
-/// `schedule.run_now` answers with the run it accepted or skipped.
 #[derive(Debug, Deserialize)]
 pub struct Run {
     pub state: String,
     pub created_at: String,
     #[serde(default)]
     pub ended_at: Option<String>,
-    /// Why the run ended that way, when the owner says.
     #[serde(default)]
     pub detail: String,
 }
 
 impl Run {
-    /// When the run ended, or when it was created while it still runs.
     pub fn instant(&self) -> &str {
         self.ended_at.as_deref().unwrap_or(&self.created_at)
     }
 
-    /// What the run came to: its state, and the owner's reason for it.
     pub fn outcome(&self) -> String {
         if self.detail.is_empty() {
             self.state.clone()
@@ -261,7 +227,6 @@ struct Runs {
     runs: Vec<Run>,
 }
 
-/// What `schedule.save` answered for a create.
 #[derive(Debug, Deserialize)]
 struct Saved {
     job: SavedJob,
@@ -272,19 +237,15 @@ struct SavedJob {
     name: String,
 }
 
-/// Why a Scheduler action did not happen.
 pub enum Failure {
-    /// The jobs changed since they were read: nothing was written, and this
-    /// is the area as it now is, or why the read that reports it failed.
     Conflict {
         message: String,
         catalog: Result<Box<Catalog>, String>,
     },
-    /// The action was applied and what follows it could not be read: the
-    /// change was made, the owner's answer is kept when it was read, and this
-    /// is why the jobs are not shown.
-    ReadFailed { note: Option<String>, error: String },
-    /// The daemon or the owner refused it: nothing was written.
+    ReadFailed {
+        note: Option<String>,
+        error: String,
+    },
     Refused(String),
 }
 
@@ -302,26 +263,20 @@ impl std::fmt::Display for Failure {
     }
 }
 
-/// What a Scheduler action came to.
 pub enum Answer {
-    /// The jobs after the action, and what the owner answered when that is
-    /// more than the catalog.
     Jobs {
         catalog: Catalog,
         note: Option<String>,
     },
-    /// An inspect: one job's recent runs, not a view.
     Detail(ManagementDetail),
 }
 
-/// What the owner answered, when its reply says more than the catalog.
 enum Answered {
     Nothing,
     Created(String),
     Run { id: String, run: Run },
 }
 
-/// Performs `action`, then reads the area back as its owner reports it.
 pub async fn apply(client: &mut Client, action: &ManagementAction) -> Result<Answer, Failure> {
     let answered = match action {
         ManagementAction::List | ManagementAction::Reload => Answered::Nothing,
@@ -343,9 +298,6 @@ pub async fn apply(client: &mut Client, action: &ManagementAction) -> Result<Ans
                 Ok(saved) => saved,
                 Err(error) => return Err(conflict(client, &error, ConflictKind::Create).await),
             };
-            // The method returned, so the job was written. What failed is the
-            // answer: reporting a refusal here would keep the draft and invite
-            // a duplicate.
             let saved: Saved =
                 serde_json::from_value(saved).map_err(|error| Failure::ReadFailed {
                     note: None,
@@ -374,7 +326,6 @@ pub async fn apply(client: &mut Client, action: &ManagementAction) -> Result<Ans
             Answered::Nothing
         }
         ManagementAction::Run { id, document, .. } => {
-            // No job carries a run document and neither client sends one.
             if document.is_some() {
                 return Err(Failure::Refused(
                     t("A scheduled job's run takes no input document.").to_owned(),
@@ -384,8 +335,6 @@ pub async fn apply(client: &mut Client, action: &ManagementAction) -> Result<Ans
                 .rpc("schedule.run_now", json!({"job_id": id}))
                 .await
                 .map_err(|error| Failure::Refused(error.to_string()))?;
-            // The method returned, so the run was accepted. What failed is
-            // the answer, not the work.
             let run: Run = serde_json::from_value(run).map_err(|error| Failure::ReadFailed {
                 note: None,
                 error: format!("schedule.run_now: {error}"),
@@ -397,19 +346,13 @@ pub async fn apply(client: &mut Client, action: &ManagementAction) -> Result<Ans
         }
         ManagementAction::Inspect { id, .. } => return detail(client, id).await,
     };
-    // Every action that gets here but a read called a method its owner
-    // declares mutating; `schedule.history` is the other read, and it
-    // returned above.
     let applied = !matches!(action, ManagementAction::List | ManagementAction::Reload);
     let catalog = match catalog(client).await {
         Ok(catalog) => catalog,
         Err(error) if applied => {
-            // The action was applied: only the read that reports the jobs
-            // failed, so the change stands and the owner's answer is kept.
             let note = match &answered {
                 Answered::Nothing => None,
                 Answered::Created(name) => Some(tf("Added {name}.", &[("name", name)])),
-                // The read that names the job failed; the id names it.
                 Answered::Run { id, run } => Some(run_note(id, run)),
             };
             return Err(Failure::ReadFailed { note, error });
@@ -424,11 +367,6 @@ pub async fn apply(client: &mut Client, action: &ManagementAction) -> Result<Ans
     Ok(Answer::Jobs { catalog, note })
 }
 
-/// Writes one job's edit as the members the draft changed. `schedule.save`
-/// merges a patch over the stored job, so the adapter reads the job again,
-/// refuses a draft that is no longer at its revision, and sends only the
-/// members that differ: a member left out would silently keep its stored
-/// value, and one the draft deleted cannot be cleared at all.
 async fn save(
     client: &mut Client,
     id: &str,
@@ -462,8 +400,6 @@ async fn save(
                     patch.insert((*key).to_owned(), value.clone());
                 }
             }
-            // The patch schema has no null: a member the draft deleted would
-            // keep its stored value, so it is refused by name.
             None if stored.contains_key(*key) => {
                 return Err(Failure::Refused(tf(
                     "The document deleted {field}, which the owner cannot clear; nothing was written.",
@@ -491,19 +427,13 @@ async fn save(
     Ok(Answered::Nothing)
 }
 
-/// Whether a conflict concerns one job's revision or the jobs as a whole.
 #[derive(Clone, Copy)]
 enum ConflictKind {
-    /// One job's document changed under the client.
     Job,
-    /// The jobs changed while a new one was being created.
     Create,
-    /// The jobs changed while one was being removed.
     Remove,
 }
 
-/// The owner's sentence for a conflict of `kind`: what changed, and that
-/// nothing was written. Where the text still is belongs to the surface.
 fn conflict_message(kind: ConflictKind) -> &'static str {
     match kind {
         ConflictKind::Job => "The job changed since it was read; nothing was written.",
@@ -512,9 +442,6 @@ fn conflict_message(kind: ConflictKind) -> &'static str {
     }
 }
 
-/// The area after a refusal, when the owner refused because the jobs
-/// changed; any other refusal leaves the draft where it is. A read that
-/// fails is still a conflict, and says why it cannot show the area.
 async fn conflict(client: &mut Client, error: &crate::Error, kind: ConflictKind) -> Failure {
     if crate::client::app_error(error) != Some("schedule_conflict") {
         return Failure::Refused(error.to_string());
@@ -525,7 +452,6 @@ async fn conflict(client: &mut Client, error: &crate::Error, kind: ConflictKind)
     }
 }
 
-/// One job's recent runs, with the name the catalog reports for its title.
 async fn detail(client: &mut Client, id: &str) -> Result<Answer, Failure> {
     let catalog = catalog(client).await.map_err(Failure::Refused)?;
     let job = catalog
@@ -554,7 +480,6 @@ async fn detail(client: &mut Client, id: &str) -> Result<Answer, Failure> {
     }))
 }
 
-/// The jobs as their owner reports them.
 pub async fn catalog(client: &mut Client) -> Result<Catalog, String> {
     client
         .typed("schedule.list", json!({}))
@@ -562,7 +487,6 @@ pub async fn catalog(client: &mut Client) -> Result<Catalog, String> {
         .map_err(|error| error.to_string())
 }
 
-/// The jobs as entries, with the kinds the daemon can serve.
 pub(super) fn view(
     catalog: &Catalog,
     available: &[ActionKind],
@@ -604,8 +528,6 @@ pub(super) fn view(
     }
 }
 
-/// What a job says about itself: its schedule, its next window and how its
-/// last run ended.
 fn detail_lines(job: &Job) -> Vec<String> {
     let mut lines = vec![schedule_text(&job.schedule)];
     match &job.next_window {
@@ -634,7 +556,6 @@ fn detail_lines(job: &Job) -> Vec<String> {
     lines
 }
 
-/// A schedule as one line.
 pub fn schedule_text(schedule: &Schedule) -> String {
     match schedule {
         Schedule::Every { every_minutes } => tf(
@@ -653,7 +574,6 @@ pub fn schedule_text(schedule: &Schedule) -> String {
     }
 }
 
-/// A schedule as the owner wrote it.
 fn schedule_value(schedule: &Schedule) -> Value {
     match schedule {
         Schedule::Every { every_minutes } => json!({"every_minutes": every_minutes}),
@@ -666,7 +586,6 @@ fn schedule_value(schedule: &Schedule) -> Value {
     }
 }
 
-/// What a run reported, as the message after it was sent.
 fn run_note(name: &str, run: &Run) -> String {
     tf(
         "Run {name}: {outcome}.",
@@ -674,7 +593,6 @@ fn run_note(name: &str, run: &Run) -> String {
     )
 }
 
-/// The name the catalog reports for `id`, or the id itself.
 fn label(catalog: &Catalog, id: &str) -> String {
     catalog
         .jobs
@@ -684,8 +602,6 @@ fn label(catalog: &Catalog, id: &str) -> String {
         .unwrap_or_else(|| id.to_owned())
 }
 
-/// The document an add starts from: the owner's create shape, filled with
-/// example values.
 fn create(cwd: &str) -> Value {
     json!({
         "name": "example",

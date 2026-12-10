@@ -1,15 +1,3 @@
-//! The stage runner of the script runtime: one stage is one non-interactive
-//! Session of the process `sessions` service.
-//!
-//! A stage Session is launched under the run's `submission_id` as its
-//! `launchId`, so relaunching an activity whose Session was created but not
-//! recorded answers that same Session instead of creating a second one. The
-//! input carries the same submission id, which makes delivery, lookup and
-//! withdrawal idempotent across a resume.
-//!
-//! The Session is non-interactive, so the `workflow` tool is refused inside a
-//! stage and a stage cannot start another workflow.
-
 use crate::run_archive::{MAX_STAGE_OUTPUT_BYTES, RunArchive, RunRecord, StartedBy};
 use crate::script_engine::{
     StageError, StageFuture, StageLaunch, StageReference, StageRequest, StageRunner, StageSession,
@@ -34,7 +22,6 @@ use tokio_util::sync::CancellationToken;
 const POLL: Duration = Duration::from_secs(1);
 const HISTORY_LIMIT: u64 = 256;
 
-/// A refused call of the process `sessions` service.
 pub(crate) struct ReplyError {
     pub(crate) code: String,
     pub(crate) message: String,
@@ -43,14 +30,10 @@ pub(crate) struct ReplyError {
 }
 
 impl ReplyError {
-    /// The failure's recorded code, which names its owner's own error when it
-    /// has one.
     pub(crate) fn recorded(&self) -> String {
         self.owner_code.clone().unwrap_or_else(|| self.code.clone())
     }
 
-    /// The failure as a caller reports it: the face's message when it has one,
-    /// its code otherwise.
     pub(crate) fn detail(&self) -> String {
         if self.message.is_empty() {
             self.recorded()
@@ -60,7 +43,6 @@ impl ReplyError {
     }
 }
 
-/// One call of a dispatched service; `Ok(Ok(None))` is a null reply.
 pub(crate) async fn sessions(
     service: &dyn HostDispatch,
     method: &str,
@@ -86,7 +68,6 @@ pub(crate) async fn sessions(
     }))
 }
 
-/// One method of a Session line's `timelineContext` service.
 async fn line(
     service: &dyn HostDispatch,
     session_id: &str,
@@ -108,9 +89,6 @@ async fn line(
     .await
 }
 
-/// A refusal that leaves the input's state unknown and may be retried: the
-/// Session face's own codes, and the native owner codes a routed call keeps
-/// beside them.
 pub(crate) fn retryable_refusal(code: &str) -> bool {
     matches!(
         code,
@@ -128,13 +106,10 @@ pub(crate) fn retryable_refusal(code: &str) -> bool {
     )
 }
 
-/// A refusal after which the child's outcome cannot be confirmed: the stage is
-/// uncertain, not failed, and a replay reconciles it through its identity.
 pub(crate) fn uncertain_delivery(code: &str) -> bool {
     retryable_refusal(code) || code == "session_unavailable"
 }
 
-/// The child line can no longer take or report the input.
 fn child_gone(code: &str) -> bool {
     matches!(
         code,
@@ -149,7 +124,6 @@ fn child_gone(code: &str) -> bool {
     )
 }
 
-/// Writes one input and waits for the line to publish it.
 pub(crate) async fn deliver(
     service: &dyn HostDispatch,
     session_id: &str,
@@ -212,13 +186,10 @@ pub(crate) async fn deliver(
     }
 }
 
-/// A delivery that stopped because the run did.
 fn cancelled() -> WorkflowError {
     WorkflowError::new("cancelled", "the input delivery was cancelled")
 }
 
-/// A write whose commit may have happened but whose publication was not
-/// confirmed.
 fn unknown_publication() -> WorkflowError {
     WorkflowError::new("publication_unknown", "publication is unknown")
 }
@@ -245,8 +216,6 @@ pub(crate) async fn lookup(
     }
 }
 
-/// [`lookup`] while the run may abandon the wait: a stage being released
-/// looks the input up again without its cancellation.
 async fn lookup_while(
     service: &dyn HostDispatch,
     session_id: &str,
@@ -301,15 +270,6 @@ pub(crate) async fn stop_line(
     }
 }
 
-/// Deletes the stage Sessions a terminal run recorded and stores the cleanup
-/// marker.
-///
-/// Returns `true` once every distinct recorded Session is confirmed gone and
-/// the marker is written. The activity keeps the Session id as history; a
-/// Session a previous pass already removed is success, so a repeated call is
-/// safe. A refused or unreadable delete leaves the run unmarked, so a later
-/// pass retries it. A run that is not terminal deletes nothing: its stages may
-/// still be running.
 pub(crate) async fn delete_stage_sessions(
     archive: &RunArchive,
     service: &dyn HostDispatch,
@@ -376,23 +336,15 @@ fn refusal(error: ReplyError) -> WorkflowError {
     WorkflowError::new(&error.recorded(), "the line refused the operation")
 }
 
-/// What the Sessions face says about a recorded child.
 enum Child {
     Present,
-    /// The Session is confirmed gone, so its stage is lost rather than
-    /// dispatched again.
     Absent,
-    /// The check could not be read: the child's identity is kept for a
-    /// reconciling replay.
     Unknown,
 }
 
-/// Runs stages as Sessions of the process `sessions` service.
 pub struct SessionStages {
     archive: Arc<RunArchive>,
     sessions: Arc<dyn HostDispatch>,
-    /// The read-only permission service: a tool-started run checks its
-    /// starting branch through it before admitting a stage.
     permissions: Option<Arc<SessionPermissions>>,
 }
 
@@ -409,9 +361,6 @@ impl SessionStages {
         }
     }
 
-    /// The starting branch's state. A reloading index is retried a bounded
-    /// number of times and then reported unknown; every other refusal means
-    /// the branch is gone.
     async fn starter_status(&self, starter: &SessionRef) -> StarterStatus {
         const TRIES: usize = 3;
         let Some(permissions) = &self.permissions else {
@@ -500,7 +449,6 @@ impl SessionStages {
         }
     }
 
-    /// What the Sessions face says about a recorded child.
     async fn session_exists(&self, session_id: &str) -> Child {
         match sessions(
             self.sessions.as_ref(),
@@ -518,7 +466,6 @@ impl SessionStages {
         }
     }
 
-    /// Delivers the stage input unless the Session already holds it.
     async fn ensure_input(
         &self,
         session: &StageSession,
@@ -638,7 +585,6 @@ impl SessionStages {
         }
     }
 
-    /// The input event the stage Session holds for this submission id.
     async fn input_id(
         &self,
         session: &StageSession,
@@ -678,10 +624,6 @@ impl SessionStages {
         }
     }
 
-    /// Releases a Session this launch created or attached to, answering
-    /// whether the owner confirmed it: the input is withdrawn or absent, and
-    /// the line stopped. An owner that cannot answer leaves the outcome to
-    /// reconciliation.
     async fn release_child(&self, session: &StageSession) -> bool {
         let withdrawn = match lookup(
             self.sessions.as_ref(),
@@ -713,8 +655,6 @@ impl SessionStages {
         withdrawn && stopped
     }
 
-    /// The error a launch answers after releasing `session`: an unconfirmed
-    /// release is uncertain, not cancelled.
     async fn released(&self, session: &StageSession, error: StageError) -> StageError {
         if !matches!(error, StageError::Cancelled) {
             return error;
@@ -802,9 +742,6 @@ impl StageRunner for SessionStages {
     }
 }
 
-/// Whether a launch request carries the run's recorded policy cap. An attach
-/// needs none, and a reserved relaunch repeats the original no-policy shape so
-/// the Sessions face answers the child it already created.
 fn carries_policy(run: &RunRecord, prior: Option<&StageReference>) -> bool {
     match prior {
         Some(prior) if prior.session_id.is_some() => false,
@@ -813,13 +750,6 @@ fn carries_policy(run: &RunRecord, prior: Option<&StageReference>) -> bool {
     }
 }
 
-/// The `<dim-workflow kind="stage">` block the stage Session's input carries
-/// before its prompt: the Session guide explains it, and it tells the stage it
-/// is one stage of a run rather than the operator's request.
-///
-/// The display attributes are absent when the script set none, and the marker
-/// is not part of the stage input hash: it repeats what the activity record
-/// already holds.
 fn stage_marker(request: &StageRequest) -> String {
     let mut marker = format!(
         "<dim-workflow kind=\"stage\" run=\"{}\" call=\"{}\"",
@@ -855,19 +785,6 @@ struct Launch {
     starter: Option<Starter>,
 }
 
-/// The launch one stage asks for.
-///
-/// The stage options are the activity's own: the Session it creates declares
-/// the requested tools and offers the requested Skills, and the effective
-/// policy still caps what may run.
-///
-/// Every stage of a tool-started run names the starting branch as its starter,
-/// so the Session service keeps capping it by that branch's current policy, and
-/// carries the policy the run recorded at its first launch. The first launch
-/// records that policy, so a later change of the starting branch can only
-/// narrow a stage, never widen it. A management-started run names no starter:
-/// the run records the host's Session default when it is created, so its first
-/// launch already carries the recorded policy.
 fn stage_launch(run: &RunRecord, request: &StageRequest, use_policy: bool) -> Launch {
     let starter = match run.started_by {
         StartedBy::Tool => Some(Starter {
@@ -895,7 +812,6 @@ struct Starter {
     branch_id: String,
 }
 
-/// One stage's turn as the Session history reports it.
 struct Turn {
     input_id: String,
     after: u64,
@@ -993,9 +909,6 @@ impl Turn {
         }
     }
 
-    /// Releases the stage Session: an unread input is withdrawn, a running
-    /// turn is stopped; answers [`StageError::Cancelled`] only when the owner
-    /// confirmed both, and [`StageError::Lost`] otherwise.
     async fn cancel(&self, service: &dyn HostDispatch, session_id: &str) -> StageError {
         let mut confirmed = true;
         if !self.consumed {

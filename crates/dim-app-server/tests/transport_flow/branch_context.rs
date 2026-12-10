@@ -1,4 +1,3 @@
-//! #2152: a line cut at 0 adopts the Session's initial configuration.
 use super::*;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel},
@@ -28,8 +27,6 @@ impl ResolveContextModel for Window {
     }
 }
 
-/// A strategy that always answers `skipped`: the test needs the step to run,
-/// not a replacement.
 struct KeepsHistory;
 impl CompactionStrategy for KeepsHistory {
     fn name(&self) -> &str {
@@ -55,7 +52,6 @@ impl CompactionStrategy for KeepsHistory {
     }
 }
 
-/// The Session's prompt source, delivered as System text.
 struct InitialSource;
 impl LoadPrompt for InitialSource {
     fn load(
@@ -76,8 +72,6 @@ impl LoadPrompt for InitialSource {
     }
 }
 
-/// What a product Session adopts when a line opens: `SessionConfig.model`
-/// with every prompt source registered then.
 fn initial_configuration() -> ConfigureUpdate {
     ConfigureUpdate {
         sources: vec![PromptSourceTarget {
@@ -166,19 +160,19 @@ async fn create_session(client: &mut Client) -> String {
 
 async fn configure_main(session: &dim_agent_runtime::Session, model: &str) {
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(ModelSelection {
-                    provider_id: "mock".into(),
-                    model_id: model.into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-                ..Default::default()
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(ModelSelection {
+                provider_id: "mock".into(),
+                model_id: model.into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
 }
@@ -227,7 +221,6 @@ async fn model_of(client: &mut Client, session: &str, branch: &str) -> Value {
     reply["result"]["configuration"].clone()
 }
 
-/// The System entries the line adopted into its own state.
 fn adopted_system(history: &[Arc<dim_agent_types::AgentEvent>]) -> Vec<&PromptEntry> {
     history
         .iter()
@@ -242,8 +235,6 @@ fn adopted_system(history: &[Arc<dim_agent_types::AgentEvent>]) -> Vec<&PromptEn
         .collect()
 }
 
-/// A line cut at 0 sits before its parent's adoption, so it adopts the
-/// Session's initial model and System even when the parent changed afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_line_cut_at_zero_answers_context_usage_and_compacts() {
     let server = launch_context(Some(initial_configuration())).await;
@@ -251,11 +242,9 @@ async fn a_line_cut_at_zero_answers_context_usage_and_compacts() {
     let mut client = Client::new_version(&server, false, 3).await;
     let sid = create_session(&mut client).await;
     let session = agent.get_session(&sid).unwrap();
-    // Order one: the parent changes its model before the line is cut.
     configure_main(&session, "parent").await;
     settle(&mut client, &sid, "main").await;
     let line = open_line(&mut client, &sid).await;
-    // Order two: the parent changes again after the line opened.
     configure_main(&session, "later").await;
     settle(&mut client, &sid, &line).await;
     let model = model_of(&mut client, &sid, &line).await;
@@ -286,8 +275,6 @@ async fn a_line_cut_at_zero_answers_context_usage_and_compacts() {
     assert_eq!(compact["result"]["status"], "skipped", "{compact}");
 }
 
-/// The caller names the line: an id this Session does not hold is an invalid
-/// request, while a line that ended answers the ended-branch error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn context_usage_tells_an_absent_line_from_an_ended_one() {
     let server = launch_context(Some(initial_configuration())).await;
@@ -326,8 +313,6 @@ async fn context_usage_tells_an_absent_line_from_an_ended_one() {
     );
 }
 
-/// A line stored without a configuration has one after its next opening:
-/// `branch/resume` delivers the Session's initial model and System.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stored_line_without_configuration_adopts_it_on_resume() {
     let directory = std::env::temp_dir().join(format!("dim-at-zero-{}", uuid::Uuid::new_v4()));

@@ -1,27 +1,32 @@
-//! The `codemode` tool through the real Agent runtime: the model calls it,
-//! the program calls pinned tools through the branch `ToolExecutor` gate, and
-//! child `step/tool-call`/`step/tool-result` facts carry the child call and
-//! its effects before the outer result settles.
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, MockTools},
-    approval::Approval,
+    approval::{Approval, DecideRequest},
     defaults,
     history::HistoryRenderer,
     host::*,
     methods::{RpcError, SessionMethods},
     tool_registry::definition,
 };
-use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, Feature, MemoryTimelineStore, Session, SessionConfig,
+    AgentBuilder, AgentConfig, CancelledFn, Feature, LineCall, MemoryTimelineStore, RouteError,
+    Session, SessionConfig, SessionLines, cancelled_on,
     testing::{MinimalHost, branch_events},
 };
 use dim_agent_types::*;
-use rutis::host::CtxHost;
+use dim_codemode::{
+    CodeModeConfig, CodeModeError, CodeModeLine, CodeModeSlots, CodeModeSlotsError, RunProgram,
+};
+use rutis::host::{CtxHost, Key};
+use rutis_bridge::session::{
+    HostDispatch, Value as BridgeValue, arg, decode_value, host_key, settle,
+};
 use serde_json::json;
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -108,6 +113,34 @@ impl ToolDriver for TestTools {
                 json!({"type": "object", "additionalProperties": false}),
             )
         });
+        definitions.push(ToolDefinition {
+            risk: Some("session".into()),
+            ..definition(
+                "fail",
+                "Return an error tool result.",
+                json!({"type": "object", "additionalProperties": false}),
+            )
+        });
+        definitions.push(ToolDefinition {
+            risk: Some("session".into()),
+            ..definition(
+                "blocks",
+                "Return multi-block error content.",
+                json!({"type": "object", "additionalProperties": false}),
+            )
+        });
+        definitions.push(ToolDefinition {
+            risk: Some("session".into()),
+            ..definition(
+                "slow",
+                "Sleep for millis or until cancelled.",
+                json!({
+                    "type": "object",
+                    "properties": { "millis": { "type": "integer" } },
+                    "additionalProperties": false
+                }),
+            )
+        });
         definitions
     }
 
@@ -132,19 +165,66 @@ impl ToolDriver for TestTools {
                 Ok(result)
             }),
             "run" => Box::pin(async move { Ok(ToolResult::text("ran")) }),
+            "fail" => Box::pin(async move { Ok(ToolResult::error("boom")) }),
+            "blocks" => Box::pin(async move {
+                Ok(ToolResult {
+                    content: ToolContent::Blocks(vec![
+                        ToolContentBlock::Text {
+                            text: "not found".into(),
+                        },
+                        ToolContentBlock::Text {
+                            text: r#"{"code":"missing"}"#.into(),
+                        },
+                    ]),
+                    is_error: Some(true),
+                    ..ToolResult::text("")
+                })
+            }),
+            "slow" => Box::pin(async move {
+                let millis = call
+                    .input
+                    .get("millis")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(200);
+                tokio::select! {
+                    _ = cancel.cancelled() => Err(HostError::Cancelled("slow cancelled".into())),
+                    _ = tokio::time::sleep(Duration::from_millis(millis)) => Ok(ToolResult::text("slow")),
+                }
+            }),
             _ => self.inner.execute(call, context, cancel),
         }
+    }
+}
+
+struct BranchCtxProbe {
+    slot: Arc<Mutex<Option<rutis::Ctx>>>,
+}
+
+impl rutis::Plugin for BranchCtxProbe {
+    type Deps = ();
+    fn name(&self) -> &str {
+        "CodeModeDispatchProbe"
+    }
+    async fn apply(&self, ctx: &rutis::Ctx, (): ()) -> rutis::Result {
+        *self.slot.lock().unwrap() = Some(ctx.clone());
+        Ok(())
     }
 }
 
 struct Fixture {
     agent: MinimalHost,
     model: Arc<Script>,
+    branch_probe: Arc<Mutex<Option<rutis::Ctx>>>,
 }
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_config(CodeModeConfig::default()).await
+    }
+
+    async fn with_config(config: CodeModeConfig) -> Self {
         let model = Arc::new(Script::default());
+        let branch_probe = Arc::new(Mutex::new(None));
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder
             .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
@@ -163,9 +243,57 @@ impl Fixture {
         defaults::install(&mut builder);
         defaults::tool_host(&mut builder, Arc::new(TestTools { inner: MockTools }));
         dim_agent_questions::install(&mut builder);
-        dim_codemode::install_required(&mut builder);
+        dim_codemode::install_required_with_config(&mut builder, config);
+        let slot = branch_probe.clone();
+        builder.require_feature(
+            Feature::new("CodeModeDispatchProbe").branch("CodeModeDispatchProbe", move |_| {
+                Ok(Box::new(BranchCtxProbe { slot: slot.clone() }))
+            }),
+        );
         let agent = MinimalHost::start(&builder).await.unwrap();
-        Self { agent, model }
+        Self {
+            agent,
+            model,
+            branch_probe,
+        }
+    }
+
+    fn dispatch(&self, session: &Session) -> Arc<dyn HostDispatch> {
+        let ctx = self
+            .branch_probe
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("CodeModeDispatchProbe captured the branch context");
+        let diagnostics = session.branch_diagnostics("main").unwrap();
+        let scope = diagnostics
+            .plugins
+            .iter()
+            .find(|plugin| plugin.name == "BranchScope")
+            .expect("BranchScope is mounted");
+        let group = scope.parent.expect("BranchScope runs in the branch group");
+        let instance = diagnostics
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == group)
+            .expect("branch group")
+            .instance;
+        ctx.get_at::<dyn HostDispatch>(&host_key("codeModeLine").instance(instance))
+            .expect("codeModeLine is registered as HostDispatch in branch scope")
+    }
+
+    fn slots(&self) -> Arc<CodeModeSlots> {
+        self.agent
+            .root()
+            .get::<CodeModeSlots>()
+            .expect("codeModeSlots is registered at process scope")
+    }
+
+    fn slots_dispatch(&self) -> Arc<dyn HostDispatch> {
+        self.agent
+            .root()
+            .get_at::<dyn HostDispatch>(&host_key("codeModeSlots"))
+            .expect("codeModeSlots is registered as HostDispatch at process scope")
     }
 
     async fn session(&self) -> Session {
@@ -240,12 +368,9 @@ async fn respond(
     session: &Session,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
-    let methods = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.question.respond")
-        .unwrap();
-    let accepted = methods.accept(
+    let methods = session.session_service::<SessionMethods>().unwrap();
+    let accepted = SessionMethods::call(
+        &methods,
         "session.question.respond".into(),
         params,
         None,
@@ -368,9 +493,6 @@ async fn a_child_ask_user_waits_and_returns_the_answer() {
     })
     .await
     .expect("the child ask_user batch is committed");
-    // The published batch is the history evidence, not readiness: the Questions
-    // waiter registers after the fact, so the answer is retried while the call
-    // is not pending yet, under a bounded deadline.
     let answer = json!({
         "sessionId": session.id(),
         "branchId": "main",
@@ -577,9 +699,13 @@ async fn a_child_approval_names_the_child_call() {
         });
     assert!(child_batch.is_some(), "the approval names the child batch");
     session
-        .service::<Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
         .unwrap()
-        .respond(&approval_id, ApprovalDecision::Allow)
+        .decide(DecideRequest::new(
+            approval_id.to_owned(),
+            ApprovalDecision::Allow,
+        ))
         .await
         .unwrap();
     let result = result(&session, "c1").await;
@@ -736,5 +862,1073 @@ async fn the_declaration_makes_the_title_optional_and_the_program_accepts_it() {
             "the title stays optional"
         );
     }
+    fixture.shutdown().await;
+}
+
+async fn run_one(fixture: &Fixture, tools: Vec<&str>, code: &str) -> ToolResult {
+    let session = fixture
+        .session_with_tools(
+            tools.into_iter().map(str::to_owned).collect(),
+            false,
+            PermissionPolicy::default(),
+        )
+        .await;
+    fixture
+        .model
+        .push(&[("codemode", "c1", json!({ "code": code }))]);
+    session
+        .submit("run".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let out = result(&session, "c1").await;
+    session.close().await.unwrap();
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interpreter_lists_errors_limits_and_isolation() {
+    let fixture = Fixture::new().await;
+
+    let listed = run_one(
+        &fixture,
+        vec!["codemode", "echo", "fail", "write_effect", "slow", "blocks"],
+        "return tools.list().map((tool) => tool.name);",
+    )
+    .await;
+    let names: Vec<String> = serde_json::from_str(text(&listed)).unwrap();
+    assert!(names.contains(&"echo".to_owned()));
+    assert!(names.contains(&"fail".to_owned()));
+    assert!(names.contains(&"write_effect".to_owned()));
+    assert!(names.contains(&"slow".to_owned()));
+    assert!(names.contains(&"blocks".to_owned()));
+    assert!(!names.contains(&"codemode".to_owned()));
+
+    let blocks = run_one(
+        &fixture,
+        vec!["codemode", "blocks"],
+        r#"try { await tools.call("blocks", {}); } catch (error) { return {message: error.message}; }"#,
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(text(&blocks)).unwrap();
+    assert_eq!(value["message"], "not found\n{\"code\":\"missing\"}");
+
+    let caught = run_one(
+        &fixture,
+        vec!["codemode", "fail"],
+        r#"try { await tools.call("fail", {}); } catch (error) { return {code: error.code}; }"#,
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(text(&caught)).unwrap();
+    assert_eq!(value["code"], "tool_error");
+
+    let unawaited = run_one(
+        &fixture,
+        vec!["codemode", "write_effect", "slow"],
+        r#"tools.call("write_effect", {}); await tools.call("slow", {millis: 50}); return "ok";"#,
+    )
+    .await;
+    assert_eq!(
+        unawaited.effects,
+        Some(vec![ToolEffect::FileWritten {
+            path: "/tmp/codemode".into(),
+        }])
+    );
+
+    let js_err = run_one(&fixture, vec!["codemode"], r#"throw new Error("line one")"#).await;
+    assert!(text(&js_err).contains("line one"), "{}", text(&js_err));
+    assert!(
+        !text(&js_err).contains("Some child calls may have completed"),
+        "{}",
+        text(&js_err)
+    );
+
+    let syntax = run_one(&fixture, vec!["codemode"], "return (").await;
+    assert!(
+        text(&syntax).contains("Code Mode program failed"),
+        "{}",
+        text(&syntax)
+    );
+    assert!(
+        !text(&syntax).contains("Exception generated by QuickJS"),
+        "{}",
+        text(&syntax)
+    );
+
+    let hidden = run_one(
+        &fixture,
+        vec!["codemode"],
+        "return typeof globalThis.__codemodeTools;",
+    )
+    .await;
+    assert_eq!(text(&hidden), "\"undefined\"");
+
+    let recursive = run_one(
+        &fixture,
+        vec!["codemode"],
+        r#"try { await tools.call("codemode", {code: "return 1"}); } catch (error) { return error.code; }"#,
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(text(&recursive)).unwrap();
+    assert_eq!(value, "not_allowed");
+
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interpreter_enforces_call_timeout_and_result_budgets() {
+    let call_budget = Fixture::with_config(CodeModeConfig {
+        max_calls: 1,
+        ..Default::default()
+    })
+    .await;
+    let budgeted = run_one(
+        &call_budget,
+        vec!["codemode", "echo"],
+        r#"const values = [];
+            for (let i = 0; i < 2; i++) {
+              try { values.push(await tools.call("echo", {text: String(i)})); }
+              catch (error) { values.push(error.code); }
+            }
+            return values;"#,
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(text(&budgeted)).unwrap();
+    assert_eq!(value[0]["content"], "0");
+    assert_eq!(value[1], "call_limit");
+    call_budget.shutdown().await;
+
+    let result_budget = Fixture::with_config(CodeModeConfig {
+        max_single_result_bytes: 5,
+        ..Default::default()
+    })
+    .await;
+    let oversized = run_one(
+        &result_budget,
+        vec!["codemode", "echo"],
+        r#"try { await tools.call("echo", {text: "0123456789"}); } catch (error) { return error.code; }"#,
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(text(&oversized)).unwrap();
+    assert_eq!(value, "result_too_large");
+    result_budget.shutdown().await;
+
+    let runtime_budget = Fixture::with_config(CodeModeConfig {
+        max_runtime_ms: 60,
+        ..Default::default()
+    })
+    .await;
+    let pending = run_one(
+        &runtime_budget,
+        vec!["codemode"],
+        "await new Promise(() => {}); return 1;",
+    )
+    .await;
+    assert!(
+        text(&pending).starts_with("Code Mode program timed out"),
+        "{}",
+        text(&pending)
+    );
+    assert!(!text(&pending).contains("Some child calls may have completed"));
+
+    let sync_loop = run_one(&runtime_budget, vec!["codemode"], "while (true) {}").await;
+    assert!(
+        text(&sync_loop).starts_with("Code Mode program timed out"),
+        "{}",
+        text(&sync_loop)
+    );
+    runtime_budget.shutdown().await;
+
+    let code_budget = Fixture::with_config(CodeModeConfig {
+        max_code_bytes: 8,
+        ..Default::default()
+    })
+    .await;
+    let too_long = run_one(
+        &code_budget,
+        vec!["codemode"],
+        "return 'exceeds eight bytes';",
+    )
+    .await;
+    assert_eq!(too_long.is_error, Some(true));
+    assert!(
+        text(&too_long).contains("8 byte code limit"),
+        "{}",
+        text(&too_long)
+    );
+    code_budget.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_a_branch_cancels_sync_loops_parallel_waits_and_preserves_effects() {
+    let fixture = Fixture::with_config(CodeModeConfig {
+        max_parallel_calls: 1,
+        ..Default::default()
+    })
+    .await;
+
+    let sync_session = fixture.session().await;
+    fixture
+        .model
+        .push(&[("codemode", "c_sync", json!({ "code": "while (true) {}" }))]);
+    sync_session
+        .submit("loop".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    for _ in 0..1000 {
+        let events = branch_events(&sync_session, "main", ..).await.unwrap();
+        if events
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::ToolCall(data) if data.calls.iter().any(|c| c.id == "c_sync")))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    sync_session.stop("main", "user".into()).await.unwrap();
+    let sync_result = result(&sync_session, "c_sync").await;
+    assert!(
+        text(&sync_result).starts_with("Code Mode program cancelled"),
+        "{}",
+        text(&sync_result)
+    );
+    sync_session.close().await.unwrap();
+
+    let parallel_session = fixture
+        .session_with_tools(
+            vec!["codemode".into(), "slow".into()],
+            false,
+            PermissionPolicy::default(),
+        )
+        .await;
+    fixture.model.push(&[(
+        "codemode",
+        "c_par",
+        json!({
+            "code": r#"await Promise.all([tools.call("slow", {millis: 5000}), tools.call("slow", {millis: 5000})]); return "done";"#
+        }),
+    )]);
+    parallel_session
+        .submit("parallel".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    for _ in 0..1000 {
+        let events = branch_events(&parallel_session, "main", ..).await.unwrap();
+        if events.iter().any(|event| {
+            matches!(&event.kind, EventKind::ToolCall(_))
+                && event.parent_call_id.as_deref() == Some("c_par")
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    parallel_session.stop("main", "user".into()).await.unwrap();
+    let parallel_result = result(&parallel_session, "c_par").await;
+    assert!(
+        text(&parallel_result).starts_with("Code Mode program cancelled"),
+        "{}",
+        text(&parallel_result)
+    );
+    parallel_session.close().await.unwrap();
+
+    let effect_session = fixture
+        .session_with_tools(
+            vec!["codemode".into(), "write_effect".into(), "slow".into()],
+            false,
+            PermissionPolicy::default(),
+        )
+        .await;
+    fixture.model.push(&[(
+        "codemode",
+        "c_eff",
+        json!({
+            "code": r#"await tools.call("write_effect", {}); await tools.call("slow", {millis: 5000}); return "done";"#
+        }),
+    )]);
+    effect_session
+        .submit("effects".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    for _ in 0..1000 {
+        let events = branch_events(&effect_session, "main", ..).await.unwrap();
+        if events.iter().any(|event| {
+            event.parent_call_id.as_deref() == Some("c_eff")
+                && matches!(&event.kind, EventKind::ToolResult(data)
+                    if data.results.iter().any(|item| item.result.effects.is_some()))
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    effect_session.stop("main", "user".into()).await.unwrap();
+    let effect_result = result(&effect_session, "c_eff").await;
+    assert!(
+        text(&effect_result).starts_with("Code Mode program cancelled"),
+        "{}",
+        text(&effect_result)
+    );
+    assert!(
+        text(&effect_result).contains("Some child calls may have completed"),
+        "{}",
+        text(&effect_result)
+    );
+    assert_eq!(
+        effect_result.effects,
+        Some(vec![ToolEffect::FileWritten {
+            path: "/tmp/codemode".into(),
+        }])
+    );
+    effect_session.close().await.unwrap();
+
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn code_mode_line_direct_routed_and_host_dispatch_parity() {
+    let fixture = Fixture::with_config(CodeModeConfig {
+        max_code_bytes: 16,
+        ..Default::default()
+    })
+    .await;
+    let session = fixture.session().await;
+    let line = session.line("main").unwrap();
+    let face = line.service::<CodeModeLine>().unwrap();
+    let dispatch = fixture.dispatch(&session);
+    let routed = fixture.agent.routed_session(session.id()).unwrap();
+    let scope = routed.scope();
+
+    let bad_requests = [
+        RunProgram {
+            outer_call_id: " ".into(),
+            code: "return 1;".into(),
+            context: ToolExecutionContext {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                branch_id: "main".into(),
+            },
+        },
+        RunProgram {
+            outer_call_id: "c1".into(),
+            code: String::new(),
+            context: ToolExecutionContext {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                branch_id: "main".into(),
+            },
+        },
+        RunProgram {
+            outer_call_id: "c1".into(),
+            code: "return 'too long for limit';".into(),
+            context: ToolExecutionContext {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                branch_id: "main".into(),
+            },
+        },
+        RunProgram {
+            outer_call_id: "c1".into(),
+            code: "return 1;".into(),
+            context: ToolExecutionContext {
+                turn_id: "".into(),
+                request_id: "r1".into(),
+                branch_id: "main".into(),
+            },
+        },
+    ];
+
+    for bad in bad_requests {
+        let direct = face.run(bad.clone()).await.unwrap_err();
+        assert!(
+            matches!(direct, CodeModeError::InvalidInput { .. }),
+            "{direct:?}"
+        );
+
+        let wire_reply = dispatch
+            .invoke("run", BridgeValue::List(vec![arg(&bad).unwrap()]))
+            .unwrap();
+        let wire_error = settle(wire_reply).await.unwrap_err();
+        match wire_error {
+            rutis_bridge::session::Error::Remote {
+                name,
+                graph: Some(graph),
+                ..
+            } => {
+                assert_eq!(name, "CodeModeError");
+                let node = &graph["nodes"][0];
+                assert_eq!(node["code"], "invalid_input");
+                assert_eq!(node["data"]["value"]["code"], "invalid_input");
+            }
+            other => panic!("expected remote CodeModeError invalid_input, got {other:?}"),
+        }
+
+        let routed_error = scope
+            .line_call(LineCall::new(
+                "main",
+                "codeModeLine",
+                "run",
+                vec![serde_json::to_value(&bad).unwrap()],
+            ))
+            .await
+            .unwrap_err();
+        match routed_error {
+            RouteError::Owner {
+                code: Some(code),
+                data: Some(data),
+                ..
+            } => {
+                assert_eq!(code, "invalid_input");
+                assert_eq!(data["code"], "invalid_input");
+            }
+            other => panic!("expected routed invalid_input owner error, got {other:?}"),
+        }
+    }
+
+    let valid = RunProgram {
+        outer_call_id: "c1".into(),
+        code: "return 1;".into(),
+        context: ToolExecutionContext {
+            turn_id: "t1".into(),
+            request_id: "r1".into(),
+            branch_id: "main".into(),
+        },
+    };
+    let direct_no_batch = face.run(valid.clone()).await.unwrap();
+    assert_eq!(direct_no_batch.is_error, Some(true));
+    assert!(
+        text(&direct_no_batch).contains("no active tool binding"),
+        "{}",
+        text(&direct_no_batch)
+    );
+
+    let wire_reply = dispatch
+        .invoke("run", BridgeValue::List(vec![arg(&valid).unwrap()]))
+        .unwrap();
+    let wire_value = settle(wire_reply).await.unwrap();
+    let wire_result: ToolResult = decode_value(wire_value).unwrap();
+    assert_eq!(wire_result, direct_no_batch);
+
+    let routed_value = scope
+        .line_call(LineCall::new(
+            "main",
+            "codeModeLine",
+            "run",
+            vec![serde_json::to_value(&valid).unwrap()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let routed_result: ToolResult = serde_json::from_value(routed_value).unwrap();
+    assert_eq!(routed_result, direct_no_batch);
+
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn program_slots_bound_concurrency_and_cancel_waiting_callers() {
+    let fixture = Fixture::with_config(CodeModeConfig {
+        max_programs: 1,
+        ..Default::default()
+    })
+    .await;
+    let first = fixture
+        .session_with_tools(
+            vec!["codemode".into(), "slow".into()],
+            false,
+            PermissionPolicy::default(),
+        )
+        .await;
+    let second = fixture
+        .session_with_tools(
+            vec!["codemode".into(), "slow".into()],
+            false,
+            PermissionPolicy::default(),
+        )
+        .await;
+
+    fixture.model.push(&[(
+        "codemode",
+        "c_hold",
+        json!({ "code": r#"await tools.call("slow", {millis: 5000}); return "held";"# }),
+    )]);
+    first
+        .submit("hold slot".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    for _ in 0..1000 {
+        let events = branch_events(&first, "main", ..).await.unwrap();
+        if events.iter().any(|event| {
+            event.parent_call_id.as_deref() == Some("c_hold")
+                && matches!(&event.kind, EventKind::ToolCall(_))
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    fixture.model.push(&[(
+        "codemode",
+        "c_wait",
+        json!({ "code": r#"return "queued";"# }),
+    )]);
+    second
+        .submit("wait for slot".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    for _ in 0..1000 {
+        let events = branch_events(&second, "main", ..).await.unwrap();
+        if events.iter().any(|event| {
+            matches!(&event.kind, EventKind::ToolCall(data) if data.calls.iter().any(|c| c.id == "c_wait"))
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !branch_events(&second, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::ToolResult(data) if data.results.iter().any(|r| r.call_id == "c_wait"))),
+        "the second program waits while the single process slot is held"
+    );
+
+    second.stop("main", "user".into()).await.unwrap();
+    let waited = result(&second, "c_wait").await;
+    assert_eq!(waited.is_error, Some(true));
+    assert!(
+        text(&waited).contains("cancelled"),
+        "a waiting caller settles promptly when stopped: {}",
+        text(&waited)
+    );
+
+    let line = second.line("main").unwrap();
+    let face = line.service::<CodeModeLine>().unwrap();
+    let dispatch = fixture.dispatch(&second);
+    let dropped_req = RunProgram {
+        outer_call_id: "c_drop".into(),
+        code: "return 1;".into(),
+        context: ToolExecutionContext {
+            turn_id: "t1".into(),
+            request_id: "r1".into(),
+            branch_id: "main".into(),
+        },
+    };
+    let dropped =
+        tokio::time::timeout(Duration::from_millis(40), face.run(dropped_req.clone())).await;
+    assert!(
+        dropped.is_err(),
+        "direct call blocks while the slot is held"
+    );
+
+    first.stop("main", "user".into()).await.unwrap();
+    let _ = result(&first, "c_hold").await;
+
+    let after_drop = face.run(dropped_req.clone()).await.unwrap();
+    assert_eq!(after_drop.is_error, Some(true));
+
+    fixture.model.push(&[(
+        "codemode",
+        "c_close",
+        json!({ "code": r#"await tools.call("slow", {millis: 5000}); return "closing";"# }),
+    )]);
+    first
+        .submit("hold for close".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    for _ in 0..1000 {
+        let events = branch_events(&first, "main", ..).await.unwrap();
+        if events.iter().any(|event| {
+            event.parent_call_id.as_deref() == Some("c_close")
+                && matches!(&event.kind, EventKind::ToolCall(_))
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let queued_wire = dispatch
+        .invoke("run", BridgeValue::List(vec![arg(&dropped_req).unwrap()]))
+        .unwrap();
+    let restart_handle = {
+        let diagnostics = fixture.agent.root().diagnostics();
+        let id = diagnostics
+            .plugins
+            .iter()
+            .find(|plugin| plugin.name == "CodeMode")
+            .unwrap()
+            .id;
+        let view = fixture.agent.root().view(id).unwrap();
+        tokio::spawn(async move { view.restart().await.unwrap() })
+    };
+    let closed_wire = settle(queued_wire).await.unwrap_err();
+    match closed_wire {
+        rutis_bridge::session::Error::Remote {
+            name,
+            graph: Some(graph),
+            ..
+        } => {
+            assert_eq!(name, "CodeModeError");
+            assert_eq!(graph["nodes"][0]["code"], "closed");
+        }
+        other => panic!("expected remote CodeModeError closed, got {other:?}"),
+    }
+    restart_handle.await.unwrap();
+
+    let closed_direct = face.run(dropped_req.clone()).await.unwrap_err();
+    assert!(
+        matches!(closed_direct, CodeModeError::Closed { .. }),
+        "{closed_direct:?}"
+    );
+    let unavailable_wire =
+        dispatch.invoke("run", BridgeValue::List(vec![arg(&dropped_req).unwrap()]));
+    assert!(
+        matches!(
+            unavailable_wire,
+            Err(rutis_bridge::session::Error::Binding {
+                code: Some("unavailable"),
+                ..
+            })
+        ),
+        "unloaded dispatch refuses new calls: {unavailable_wire:?}"
+    );
+
+    second.close().await.unwrap();
+    first.close().await.unwrap();
+    fixture.shutdown().await;
+}
+
+fn never_cancelled_fn() -> CancelledFn {
+    Arc::new(|| Box::pin(std::future::pending()))
+}
+
+fn never_cancelled_wire() -> BridgeValue {
+    BridgeValue::callback(|_| Ok(BridgeValue::future(std::future::pending())))
+}
+
+fn cancelled_wire(token: CancellationToken) -> BridgeValue {
+    BridgeValue::callback(move |_| {
+        let token = token.clone();
+        Ok(BridgeValue::future(async move {
+            token.cancelled().await;
+            Ok(BridgeValue::Undefined)
+        }))
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn code_mode_slots_owner_face_enforces_admission_cancellation_close_and_release() {
+    let fixture = Fixture::with_config(CodeModeConfig {
+        max_programs: 1,
+        ..Default::default()
+    })
+    .await;
+    let session = fixture.session().await;
+
+    let root_diag = fixture.agent.root().diagnostics();
+    let code_mode_id = root_diag
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == "CodeMode")
+        .expect("CodeMode process plugin is mounted")
+        .id;
+    let slots_key = Key::<CodeModeSlots>::of().erase();
+    assert!(
+        root_diag
+            .bindings
+            .iter()
+            .any(|binding| binding.key == slots_key && binding.provider == code_mode_id),
+        "CodeMode provides CodeModeSlots at process scope"
+    );
+    assert!(
+        root_diag.bindings.iter().any(|binding| {
+            binding.key == host_key("codeModeSlots").erase() && binding.provider == code_mode_id
+        }),
+        "CodeMode provides codeModeSlots HostDispatch at process scope"
+    );
+    let branch_diag = session.branch_diagnostics("main").unwrap();
+    let branch_plugin = branch_diag
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == "CodeModeBranch")
+        .expect("CodeModeBranch is mounted");
+    assert!(
+        branch_plugin
+            .injects
+            .iter()
+            .any(|inject| inject.key == slots_key),
+        "CodeModeBranch explicitly declares codeModeSlots in injects"
+    );
+    assert!(
+        branch_plugin
+            .resolved_dependencies
+            .iter()
+            .any(|dep| dep.key == slots_key && dep.provider == code_mode_id),
+        "CodeModeBranch resolves codeModeSlots from the CodeMode process owner"
+    );
+
+    let slots = fixture.slots();
+    let dispatch = fixture.slots_dispatch();
+
+    let typed = CodeModeSlots::run_typed(&slots, CancellationToken::new(), |_| async {
+        (42usize, "typed".to_owned())
+    })
+    .await
+    .unwrap();
+    assert_eq!(typed, (42, "typed".to_owned()));
+
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    let pre_ran = Arc::new(AtomicBool::new(false));
+    let pre_ran_flag = pre_ran.clone();
+    let pre_err = CodeModeSlots::run_typed(&slots, pre_cancelled, move |_| async move {
+        pre_ran_flag.store(true, Ordering::SeqCst);
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(pre_err, CodeModeSlotsError::Cancelled { .. }));
+    assert!(!pre_ran.load(Ordering::SeqCst));
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder = {
+        let slots = slots.clone();
+        tokio::spawn(async move {
+            CodeModeSlots::run_typed(&slots, CancellationToken::new(), move |_| async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                "held"
+            })
+            .await
+        })
+    };
+    entered_rx.await.unwrap();
+
+    let waiter_cancel = CancellationToken::new();
+    let waiter_ran = Arc::new(AtomicBool::new(false));
+    let waiter_handle = {
+        let slots = slots.clone();
+        let cancel = waiter_cancel.clone();
+        let ran = waiter_ran.clone();
+        tokio::spawn(async move {
+            CodeModeSlots::run_typed(&slots, cancel, move |_| async move {
+                ran.store(true, Ordering::SeqCst);
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!waiter_ran.load(Ordering::SeqCst));
+    waiter_cancel.cancel();
+    let waiter_err = waiter_handle.await.unwrap().unwrap_err();
+    assert!(matches!(waiter_err, CodeModeSlotsError::Cancelled { .. }));
+    assert!(!waiter_ran.load(Ordering::SeqCst));
+
+    let dropped_ran = Arc::new(AtomicBool::new(false));
+    let dropped_flag = dropped_ran.clone();
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(30),
+        CodeModeSlots::run_typed(&slots, CancellationToken::new(), move |_| async move {
+            dropped_flag.store(true, Ordering::SeqCst);
+        }),
+    )
+    .await;
+    assert!(dropped.is_err());
+
+    let _ = release_tx.send(());
+    assert_eq!(holder.await.unwrap().unwrap(), "held");
+    assert!(!dropped_ran.load(Ordering::SeqCst));
+
+    let panicked = CodeModeSlots::run_typed(&slots, CancellationToken::new(), |_| async {
+        panic!("slot panic");
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(panicked, CodeModeSlotsError::WorkFailed { .. }));
+
+    let after_panic =
+        CodeModeSlots::run_typed(&slots, CancellationToken::new(), |_| async { "recovered" })
+            .await
+            .unwrap();
+    assert_eq!(after_panic, "recovered");
+
+    let direct_val = slots
+        .run(
+            || Box::pin(async { Ok(json!({"slot": 1})) }),
+            never_cancelled_fn(),
+        )
+        .await
+        .unwrap();
+    let wire_ok = dispatch
+        .invoke(
+            "run",
+            BridgeValue::List(vec![
+                BridgeValue::callback(|_| {
+                    Ok(BridgeValue::future(async {
+                        Ok(BridgeValue::Data(json!({"slot": 1})))
+                    }))
+                }),
+                never_cancelled_wire(),
+            ]),
+        )
+        .unwrap();
+    let wire_val: serde_json::Value = decode_value(settle(wire_ok).await.unwrap()).unwrap();
+    assert_eq!(wire_val, direct_val);
+
+    let direct_fail = slots
+        .run(
+            || {
+                Box::pin(async {
+                    Err(CodeModeSlotsError::WorkFailed {
+                        message: "boom".into(),
+                        cause_code: Some("bad_step".into()),
+                        cause_data: Some(json!({"step": 2})),
+                    })
+                })
+            },
+            never_cancelled_fn(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        direct_fail,
+        CodeModeSlotsError::WorkFailed {
+            cause_code: Some(ref code),
+            ..
+        } if code == "bad_step"
+    ));
+
+    let wire_fail = dispatch
+        .invoke(
+            "run",
+            BridgeValue::List(vec![
+                BridgeValue::callback(|_| {
+                    Ok(BridgeValue::future(async {
+                        Err(rutis_bridge::session::Error::Remote {
+                            name: "StepError".into(),
+                            message: "boom".into(),
+                            graph: Some(json!({
+                                "root": {"type": "reference", "value": 0},
+                                "nodes": [{
+                                    "code": "bad_step",
+                                    "data": {"type": "data", "value": {"step": 2}}
+                                }]
+                            })),
+                        })
+                    }))
+                }),
+                never_cancelled_wire(),
+            ]),
+        )
+        .unwrap();
+    match settle(wire_fail).await.unwrap_err() {
+        rutis_bridge::session::Error::Remote {
+            name,
+            graph: Some(graph),
+            ..
+        } => {
+            assert_eq!(name, "CodeModeSlotsError");
+            assert_eq!(graph["nodes"][0]["code"], "work_failed");
+            assert_eq!(graph["nodes"][0]["data"]["value"]["causeCode"], "bad_step");
+            assert_eq!(
+                graph["nodes"][0]["data"]["value"]["causeData"],
+                json!({"step": 2})
+            );
+        }
+        other => panic!("expected remote CodeModeSlotsError work_failed, got {other:?}"),
+    }
+
+    let (wire_entered_tx, wire_entered_rx) = tokio::sync::oneshot::channel();
+    let (wire_release_tx, wire_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let wire_entered_tx = Arc::new(Mutex::new(Some(wire_entered_tx)));
+    let wire_release_rx = Arc::new(Mutex::new(Some(wire_release_rx)));
+    let wire_holder = tokio::spawn(settle(
+        dispatch
+            .invoke(
+                "run",
+                BridgeValue::List(vec![
+                    BridgeValue::callback(move |_| {
+                        let entered = wire_entered_tx.lock().unwrap().take().unwrap();
+                        let release = wire_release_rx.lock().unwrap().take().unwrap();
+                        Ok(BridgeValue::future(async move {
+                            let _ = entered.send(());
+                            let _ = release.await;
+                            Ok(BridgeValue::Data(json!("wire-held")))
+                        }))
+                    }),
+                    never_cancelled_wire(),
+                ]),
+            )
+            .unwrap(),
+    ));
+    wire_entered_rx.await.unwrap();
+
+    let wait_wire_cancel = CancellationToken::new();
+    let wait_wire_ran = Arc::new(AtomicBool::new(false));
+    let wait_wire_ran_cb = wait_wire_ran.clone();
+    let wait_wire = tokio::spawn(settle(
+        dispatch
+            .invoke(
+                "run",
+                BridgeValue::List(vec![
+                    BridgeValue::callback(move |_| {
+                        wait_wire_ran_cb.store(true, Ordering::SeqCst);
+                        Ok(BridgeValue::future(async {
+                            Ok(BridgeValue::Data(json!("unexpected")))
+                        }))
+                    }),
+                    cancelled_wire(wait_wire_cancel.clone()),
+                ]),
+            )
+            .unwrap(),
+    ));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!wait_wire_ran.load(Ordering::SeqCst));
+    wait_wire_cancel.cancel();
+    match wait_wire.await.unwrap().unwrap_err() {
+        rutis_bridge::session::Error::Remote {
+            name,
+            graph: Some(graph),
+            ..
+        } => {
+            assert_eq!(name, "CodeModeSlotsError");
+            assert_eq!(graph["nodes"][0]["code"], "cancelled");
+        }
+        other => panic!("expected remote CodeModeSlotsError cancelled, got {other:?}"),
+    }
+    assert!(!wait_wire_ran.load(Ordering::SeqCst));
+
+    let _ = wire_release_tx.send(());
+    let held_val: serde_json::Value = decode_value(wire_holder.await.unwrap().unwrap()).unwrap();
+    assert_eq!(held_val, json!("wire-held"));
+
+    let (inflight_entered_tx, inflight_entered_rx) = tokio::sync::oneshot::channel();
+    let inflight_cancel = CancellationToken::new();
+    let inflight = {
+        let slots = slots.clone();
+        let token = inflight_cancel.clone();
+        tokio::spawn(async move {
+            slots
+                .run(
+                    move || {
+                        Box::pin(async move {
+                            let _ = inflight_entered_tx.send(());
+                            std::future::pending::<()>().await;
+                            Ok(json!(null))
+                        })
+                    },
+                    cancelled_on(&token),
+                )
+                .await
+        })
+    };
+    inflight_entered_rx.await.unwrap();
+    inflight_cancel.cancel();
+    assert!(matches!(
+        inflight.await.unwrap(),
+        Err(CodeModeSlotsError::Cancelled { .. })
+    ));
+
+    let after_cancel = slots
+        .run(
+            || Box::pin(async { Ok(json!("released")) }),
+            never_cancelled_fn(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_cancel, json!("released"));
+
+    let (close_entered_tx, close_entered_rx) = tokio::sync::oneshot::channel();
+    let close_entered_tx = Arc::new(Mutex::new(Some(close_entered_tx)));
+    let close_holder = tokio::spawn(settle(
+        dispatch
+            .invoke(
+                "run",
+                BridgeValue::List(vec![
+                    BridgeValue::callback(move |_| {
+                        let entered = close_entered_tx.lock().unwrap().take().unwrap();
+                        Ok(BridgeValue::future(async move {
+                            let _ = entered.send(());
+                            std::future::pending::<()>().await;
+                            Ok(BridgeValue::Data(json!(null)))
+                        }))
+                    }),
+                    never_cancelled_wire(),
+                ]),
+            )
+            .unwrap(),
+    ));
+    close_entered_rx.await.unwrap();
+
+    let queued_ran = Arc::new(AtomicBool::new(false));
+    let queued_ran_cb = queued_ran.clone();
+    let queued_close = tokio::spawn(settle(
+        dispatch
+            .invoke(
+                "run",
+                BridgeValue::List(vec![
+                    BridgeValue::callback(move |_| {
+                        queued_ran_cb.store(true, Ordering::SeqCst);
+                        Ok(BridgeValue::future(async {
+                            Ok(BridgeValue::Data(json!("unexpected")))
+                        }))
+                    }),
+                    never_cancelled_wire(),
+                ]),
+            )
+            .unwrap(),
+    ));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let restart_handle = {
+        let view = fixture.agent.root().view(code_mode_id).unwrap();
+        tokio::spawn(async move { view.restart().await.unwrap() })
+    };
+
+    for pending in [close_holder, queued_close] {
+        match pending.await.unwrap().unwrap_err() {
+            rutis_bridge::session::Error::Remote {
+                name,
+                graph: Some(graph),
+                ..
+            } => {
+                assert_eq!(name, "CodeModeSlotsError");
+                assert_eq!(graph["nodes"][0]["code"], "closed");
+            }
+            other => panic!("expected remote CodeModeSlotsError closed, got {other:?}"),
+        }
+    }
+    assert!(!queued_ran.load(Ordering::SeqCst));
+    restart_handle.await.unwrap();
+
+    let closed_old = CodeModeSlots::run_typed(&slots, CancellationToken::new(), |_| async { 1 })
+        .await
+        .unwrap_err();
+    assert!(matches!(closed_old, CodeModeSlotsError::Closed { .. }));
+
+    let old_dispatch_err = dispatch.invoke(
+        "run",
+        BridgeValue::List(vec![
+            BridgeValue::callback(|_| Ok(BridgeValue::Data(json!(1)))),
+            never_cancelled_wire(),
+        ]),
+    );
+    assert!(matches!(
+        old_dispatch_err,
+        Err(rutis_bridge::session::Error::Binding {
+            code: Some("unavailable"),
+            ..
+        })
+    ));
+
+    let fresh_slots = fixture.slots();
+    let fresh_val = CodeModeSlots::run_typed(&fresh_slots, CancellationToken::new(), |_| async {
+        "restarted"
+    })
+    .await
+    .unwrap();
+    assert_eq!(fresh_val, "restarted");
+
+    session.close().await.unwrap();
     fixture.shutdown().await;
 }

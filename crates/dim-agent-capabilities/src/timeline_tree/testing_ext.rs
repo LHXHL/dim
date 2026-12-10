@@ -1,21 +1,13 @@
-//! The tree's operations as the flow tests drive them.
-//!
-//! The tree is the owner of a Session's lines, and these calls are its own
-//! operations. They are a test binding: the flow tests describe product
-//! behaviour, and they read and change a Session's lines the way the App
-//! Server now does, through the tree rather than a facade.
 use super::{CreateLine, TimelineTree};
 use dim_agent_runtime::{
     BoxFuture, BranchDirectory, BranchDirectoryEntry, BranchOptions, Result, Session, TimelineInfo,
 };
 use dim_agent_types::BranchSource;
 
-/// The Session's tree, which owns its lines.
 pub fn tree(session: &Session) -> Result<std::sync::Arc<TimelineTree>> {
     session.session_service::<TimelineTree>()
 }
 
-/// The tree's operations, under the names the tests read them by.
 pub trait SessionTreeExt {
     fn branch(
         &self,
@@ -96,9 +88,6 @@ impl SessionTreeExt for Session {
         self.complete_directory().lines
     }
     fn complete_directory(&self) -> BranchDirectory {
-        // A closed Session's loaded scope is gone, and its tree with it: the
-        // directory it last answered with is no longer reachable, so the
-        // binding answers an empty one.
         tree(self)
             .map(|tree| tree.directory())
             .unwrap_or(BranchDirectory {
@@ -127,7 +116,6 @@ impl SessionTreeExt for Session {
     }
 }
 
-/// The tree's own operations under the names the tests read them by.
 pub trait TreeTestExt {
     fn line_query(
         &self,

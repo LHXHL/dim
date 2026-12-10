@@ -1,6 +1,3 @@
-//! Conversation layout shared by the transcript and read-only member detail:
-//! gutters, wrapping, reasoning, shell output and the canonical block renderer.
-
 use crate::model::shell::Outcome as ShellOutcome;
 use crate::model::view::{CompactionPart, CompactionPartSize, CompactionState};
 use crate::ui::i18n::{t, tf};
@@ -22,7 +19,6 @@ pub(crate) const SHELL_PREVIEW_LINES: usize = 10;
 const SHELL_COMMAND_LINES: usize = 3;
 const BOUNDARY_MAX_WIDTH: usize = 60;
 
-/// The mark cell(s) of a gutter.
 pub fn gutter_mark(mark: &str, gutter: usize) -> String {
     let first: String = mark.chars().take(1).collect();
     if gutter <= 1 {
@@ -32,22 +28,16 @@ pub fn gutter_mark(mark: &str, gutter: usize) -> String {
     }
 }
 
-/// Plain stand-in for the Markdown renderer.
 #[cfg(test)]
 pub fn render_plain(source: &str, width: usize) -> Vec<String> {
     wrap_cells(source.trim_end_matches('\n'), width)
 }
 
-/// How a user message is painted: its colour (bar and text) and the
-/// surface tint behind both (none in the default structure).
 pub struct UserStyle<'a> {
     pub color: &'a str,
     pub surface: Option<&'a str>,
 }
 
-/// A user message: the bar on every row, the text in its colour, and each
-/// `/skill:<name>` token as one highlighted unit. With a surface tint every row
-/// is padded to the content width so it reads as a band.
 pub fn render_user(text: &str, width: usize, style: &UserStyle<'_>) -> Vec<String> {
     use crate::ui::theme::ansi::{Paint, paint};
     let gutter = gutter_width(width);
@@ -90,9 +80,6 @@ pub fn render_user(text: &str, width: usize, style: &UserStyle<'_>) -> Vec<Strin
         .collect()
 }
 
-/// `body`, the row and any band padding after it, with every character that a
-/// token covers made bold so it reads as one highlighted unit. The padding has
-/// no flag of its own and stays plain.
 fn token_runs(body: &str, covered: &[bool]) -> String {
     use crate::ui::theme::ansi::{Paint, paint};
     let mut out = String::new();
@@ -113,15 +100,7 @@ fn token_runs(body: &str, covered: &[bool]) -> String {
     out
 }
 
-/// Rows of running reasoning under its title and blank row: the newest
-/// text, with one `…` row standing for what scrolled away.
 pub(crate) const THINKING_ROWS: usize = 4;
-/// Running reasoning, in the form its settled block will take so the
-/// transcript never shrinks when the thought ends: expanded, its title and
-/// newest rows behind the bar, growing with the text up to `THINKING_ROWS`
-/// of body (the settled block holds the whole body, so it is never
-/// shorter); collapsed, one row with the newest text, as the settled row
-/// is one. Collapsed callers supply the projection's bounded excerpt.
 pub(crate) fn live_thinking(
     text: &str,
     expanded: bool,
@@ -145,10 +124,6 @@ pub(crate) fn live_thinking(
     rows
 }
 
-/// The body rows of a thought still growing, behind the bar: the tail
-/// renders the Markdown as far as it is written, an open code fence as the
-/// code block it will be. An unfinished diagram fence draws nothing until it
-/// closes, only a bounded notice.
 pub(crate) fn thinking_tail_rows(
     text: &str,
     width: usize,
@@ -168,11 +143,6 @@ pub(crate) fn thinking_tail_rows(
     .collect()
 }
 
-/// The body rows of a finished or committed thought: the source with a
-/// non-diagram fence still open at its end closed, so it renders as the code
-/// block it is, laid out with the assistant renderer and behind the bar. A
-/// diagram fence still open at the end keeps its bounded notice: its lines
-/// never render live, and the settlement must not turn them into source rows.
 pub(crate) fn thinking_body_rows(
     text: &str,
     width: usize,
@@ -191,10 +161,6 @@ pub(crate) fn thinking_body_rows(
         .collect()
 }
 
-/// The bounded notice of a diagram fence still open at the end of `text`:
-/// only that unfinished segment is replaced, so the text written before its
-/// fence keeps rendering as it would without the diagram and an opening
-/// diagram fence never hides the rows ahead of it.
 fn diagram_notice_rows(
     split: &StreamingSplit,
     text: &str,
@@ -247,8 +213,6 @@ pub(crate) fn streamed_thinking(
     rows
 }
 
-/// A settled thought. Collapsed callers supply the projection's excerpt;
-/// expanded callers supply the complete body.
 pub(crate) fn settled_thinking(
     text: &str,
     elapsed_ms: Option<u64>,
@@ -270,7 +234,6 @@ pub(crate) fn settled_thinking(
     vec![thinking_summary_row(&label, text, width, p)]
 }
 
-/// The one-row form of a thought: `◆ label · excerpt`.
 fn thinking_summary_row(label: &str, summary: &str, width: usize, p: &Palette) -> String {
     let gutter = gutter_width(width).min(width);
     let content = width.saturating_sub(gutter);
@@ -289,7 +252,6 @@ fn thinking_summary_row(label: &str, summary: &str, width: usize, p: &Palette) -
     row
 }
 
-/// The title row of a thought shown whole, aligned with its collapsed title.
 fn thinking_title(label: &str, width: usize, p: &Palette) -> String {
     thinking_summary_row(label, "", width, p)
 }
@@ -298,22 +260,16 @@ fn thinking_label(label: &str, p: &Palette) -> String {
     fg(label, &p.muted)
 }
 
-/// One row of reasoning text behind the bar.
 fn thinking_row(text: &str, width: usize, p: &Palette) -> String {
     let bar = gutter_mark(THINKING_BAR, gutter_width(width));
     format!("{}{}", fg(&bar, &p.border), fg(text, &p.muted))
 }
 
-/// One Markdown row of reasoning text behind the bar: the bar keeps its
-/// border colour and the row keeps the renderer's own styling.
 pub(crate) fn thinking_markdown_row(row: &str, width: usize, p: &Palette) -> String {
     let bar = gutter_mark(THINKING_BAR, gutter_width(width));
     format!("{}{}", fg(&bar, &p.border), row)
 }
 
-/// The two rows a thought opens with, the `◆ Thought` title and the blank
-/// gutter row under it. They are chrome around the Markdown body, so the
-/// stream pipeline builds them without rendering the body.
 pub(crate) fn thinking_open_rows(width: usize, p: &Palette) -> Vec<String> {
     vec![
         thinking_title(t("Thought"), width, p),
@@ -321,8 +277,6 @@ pub(crate) fn thinking_open_rows(width: usize, p: &Palette) -> Vec<String> {
     ]
 }
 
-/// The two rows a finished thought closes with, the blank gutter row and the
-/// `Thought for …` line, the same chrome [`streamed_thinking`] appends.
 pub(crate) fn thinking_elapsed_rows(ms: u64, width: usize, p: &Palette) -> Vec<String> {
     vec![
         thinking_row("", width, p),
@@ -334,10 +288,6 @@ pub(crate) fn thinking_elapsed_rows(ms: u64, width: usize, p: &Palette) -> Vec<S
     ]
 }
 
-/// A runtime block a hook wrote: one muted status row naming how many lines it
-/// holds, and with the detail setting expanded, those lines under a blank
-/// gutter. The body is the hook's own words for the model, so it is drawn as
-/// text, not Markdown.
 fn hook_row(row: HookRow, body: &str, expanded: bool, width: usize, p: &Palette) -> Vec<String> {
     let lines = body.trim().lines().count().max(1);
     let label = match row {
@@ -364,14 +314,8 @@ fn hook_row(row: HookRow, body: &str, expanded: bool, width: usize, p: &Palette)
     rows
 }
 
-/// Nonblank rendered rows of a member result shown before the rest folds
-/// away.
 pub(crate) const MEMBER_RESULT_LINES: usize = 6;
 
-/// A member's completed result: a muted header, then the Markdown body under
-/// the gutter. Collapsed, the body stops after [`MEMBER_RESULT_LINES`] nonblank
-/// rendered rows and says how many follow; `interactive` (fullscreen) marks the header
-/// with its disclosure.
 fn member_result(
     label: Option<&str>,
     body: &str,
@@ -427,10 +371,6 @@ fn member_result(
     rows
 }
 
-/// Reasoning text as plain prose wrapped to the content width, its
-/// paragraphs kept: runs of blank lines fold into one, the edges are trimmed
-/// and bold markers dropped. Compaction summaries keep this prose shape;
-/// only thinking bodies render as Markdown.
 fn prose_body(text: &str, width: usize) -> Vec<String> {
     let content = width.saturating_sub(gutter_width(width)).max(1);
     let mut rows: Vec<String> = Vec::new();
@@ -446,12 +386,8 @@ fn prose_body(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// Punctuation that stays on the row of the text it closes.
 const CLOSING: &str = "。，、；：！？）」』】》〉…";
 
-/// Greedy wrap for prose in any script: rows break at spaces and between
-/// wide (CJK) characters, closing punctuation stays with what it closes, and
-/// a word longer than the row is cut.
 fn wrap_prose(line: &str, width: usize) -> Vec<String> {
     use unicode_segmentation::UnicodeSegmentation;
     let mut units: Vec<(String, bool)> = Vec::new();
@@ -500,7 +436,6 @@ fn wrap_prose(line: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// `31.9s`, or `2m 5s` from a minute on.
 fn duration(ms: u64) -> String {
     if ms < 59_950 {
         format!("{:.1}s", ms as f64 / 1000.0)
@@ -510,7 +445,6 @@ fn duration(ms: u64) -> String {
     }
 }
 
-/// A gutter mark and wrapped text in one tone (errors, status notes).
 pub(crate) fn gutter_text(mark: &str, text: &str, width: usize, color: &str) -> Vec<String> {
     use crate::ui::text::wrap_cells;
     let gutter = gutter_width(width);
@@ -533,15 +467,6 @@ pub(crate) fn gutter_text(mark: &str, text: &str, width: usize, color: &str) -> 
         .collect()
 }
 
-/// A shell-mode run: `$ command`, then the newest output under a count of
-/// the rows above it, then a status line.
-///
-/// ```text
-/// $ cargo test
-///   … 120 earlier lines
-///   test result: ok. 42 passed
-///   exit code 1 · not sent to the model
-/// ```
 pub(crate) fn render_shell(
     command: &str,
     private: bool,
@@ -605,8 +530,6 @@ pub(crate) fn render_shell(
     rows
 }
 
-/// A compaction row shows its state and any failure reason or insufficient-space
-/// mark. Interactive rows show a disclosure for the summary body.
 fn render_compaction(
     state: CompactionState,
     text: &str,
@@ -673,8 +596,6 @@ fn render_compaction(
     rows
 }
 
-/// The English key of a part in the insufficient-space mark; the active
-/// locale translates it.
 fn compaction_part_label(part: CompactionPart) -> &'static str {
     match part {
         CompactionPart::SystemPrompt => "system prompt",
@@ -687,9 +608,6 @@ fn compaction_part_label(part: CompactionPart) -> &'static str {
     }
 }
 
-/// A committed chunk owns the blank row that separates it from what came
-/// before, and every row carries the document pad.
-/// A rule centred on `label`, at most [`BOUNDARY_MAX_WIDTH`] wide.
 pub(crate) fn boundary_line(label: &str, width: usize) -> String {
     use crate::ui::text::truncate_cells;
     let width = width.clamp(8, BOUNDARY_MAX_WIDTH);
@@ -706,8 +624,6 @@ pub(crate) fn boundary_line(label: &str, width: usize) -> String {
     )
 }
 
-/// Draws one block as rows at `width` columns, without the spacing row and
-/// the document pad that a commit adds. `interactive` enables compaction disclosures.
 pub(crate) fn render_block(
     block: &Block,
     width: usize,
@@ -920,12 +836,10 @@ pub(crate) fn render_block(
     }
 }
 
-/// Display width of `text`, ignoring CSI/OSC escape sequences.
 pub(crate) fn width_of(text: &str) -> usize {
     clip(text, usize::MAX).1
 }
 
-/// A model failure's details, one per line under its error row.
 fn detail_rows(
     details: &crate::model::view::FailureDetail,
     width: usize,
@@ -1023,8 +937,6 @@ mod tests {
         assert!(!joined.contains("```"), "{joined}");
         assert!(joined.contains("the guide"), "{joined}");
         assert!(!joined.contains("[the guide]"), "{joined}");
-        // A reference whose definition only arrives later never links: the
-        // streaming renderer does not rewrite what it already drew.
         let referenced = thinking_body_rows(
             "See [the guide][ref] here.\n\n[ref]: https://example.com",
             80,
@@ -1061,9 +973,6 @@ mod tests {
         let settled = strip_rows(thinking_body_rows(open, 80, p, &markdown));
         let closed_rows = strip_rows(thinking_body_rows(closed, 80, p, &markdown));
         assert_eq!(settled, closed_rows);
-        // The live tail draws the fence as the block it will be; the line
-        // still being written joins the drawing once it completes, so the
-        // tail is the closed rendering minus at most its last content row.
         let live = strip_rows(thinking_tail_rows(open, 80, p, &markdown));
         assert!(
             closed_rows.starts_with(&live) && live.len() + 1 >= closed_rows.len(),
@@ -1111,9 +1020,6 @@ mod tests {
         assert_eq!(display_width(&strip(&rows[0])), 40);
     }
 
-    /// A `/skill:<name>` token is one highlighted unit: its characters carry
-    /// the bold attribute and the words around it do not, and the visible text
-    /// is unchanged.
     #[test]
     fn a_skill_token_draws_as_one_unit() {
         let (visible, bold) = drawn("run /skill:commit now", 60);
@@ -1127,8 +1033,6 @@ mod tests {
         );
     }
 
-    /// A row keeps the source byte of every character it draws, so a token stays
-    /// one unit when a newline, a tab, a CRLF or a row break stands before it.
     #[test]
     fn a_skill_token_keeps_its_offsets_across_the_drawing() {
         let cases = [
@@ -1147,7 +1051,6 @@ mod tests {
         );
     }
 
-    /// The characters a row draws in order, and the ones among them drawn bold.
     fn drawn(text: &str, width: usize) -> (String, String) {
         let style = UserStyle {
             color: "ansi:2",

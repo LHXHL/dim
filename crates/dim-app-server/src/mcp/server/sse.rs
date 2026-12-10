@@ -1,5 +1,3 @@
-//! Legacy HTTP+SSE: one GET event stream and a server-advertised POST endpoint.
-//! rmcp still owns JSON-RPC, negotiation, correlation and cancellation messages.
 use super::{Authorization, HttpError, McpServerError, Result};
 use futures_util::StreamExt;
 use reqwest_mcp::{

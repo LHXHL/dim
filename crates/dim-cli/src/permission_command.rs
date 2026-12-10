@@ -1,4 +1,3 @@
-//! `/permissions` at the line-mode prompt: permission presets and command rules.
 use crate::{
     Result,
     client::Client,
@@ -11,7 +10,6 @@ use dim_agent_types::PermissionPreset;
 
 const USAGE: &str = "Usage: /permissions [PRESET | allow|deny exact|prefix COMMAND | remove N]";
 
-/// What the prompt says when Ctrl+C arrives while a form is in flight.
 const NOTICE: &str = "Waiting for the permission result before accepting more input.";
 
 fn print_state(display: &mut Display, state: &State) -> Result<()> {
@@ -30,9 +28,6 @@ fn print_state(display: &mut Display, state: &State) -> Result<()> {
     Ok(())
 }
 
-/// Prints `rules` numbered and keeps them as the listing `remove N` numbers
-/// from. Nothing else sets the listing, so a number always refers to the list
-/// printed last; a list that is not printed is not kept.
 fn retain(display: &mut Display, listing: &mut Option<Rules>, rules: Rules) -> Result<()> {
     *listing = None;
     if rules.command_rules.is_empty() {
@@ -61,9 +56,6 @@ fn require_rules(client: &Client) -> Result<()> {
     }
 }
 
-/// Runs `text`, an `/approvals` command line. `listing` is the rule list
-/// printed last, which `remove N` numbers from; its revision makes the write
-/// fail if the rules changed since.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per piece of the prompt, the line and the listing it acts on"
@@ -165,8 +157,6 @@ async fn show(
     display.record(USAGE)
 }
 
-/// Switches `main` from the preset the user saw, after a confirmation for
-/// full access.
 async fn switch(
     client: &mut Client,
     input: &mut Input,

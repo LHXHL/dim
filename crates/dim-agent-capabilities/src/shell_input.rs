@@ -1,14 +1,3 @@
-//! ShellInput, see `docs/architecture/rust-agent/plugins/ShellInput.md` and
-//! the design `docs/design/plugins/ShellInput.md`.
-//!
-//! `ShellInputPlugin` (Session) serves `shell.run`, `shell.stop` and
-//! `shell.list` through `sessionMethods` key `shell`. A command the user typed
-//! runs in the Session's working directory, built and read exactly as `exec`
-//! builds and reads it; at most one runs per Session. A run belongs to this
-//! plugin generation, not to the call that started it: the call's token only
-//! ends the wait for the reply, while the generation's cancellation or the
-//! Session's closing terminates the process tree. A registered run holds the
-//! Session (`SessionLifecycle::take_hold`), so an idle unload never ends it.
 use crate::{
     context_block::{element, raw, text},
     host_platform::{
@@ -23,8 +12,8 @@ use crate::{
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    AgentBuilder, AgentError, InputWrite, LineCall, Names, SessionHold, SessionLifecycle,
-    SessionPhase, SessionScope,
+    AgentBuilder, AgentError, InputWrite, LineCall, Names, SessionLifecycle, SessionPhase,
+    SessionScope,
 };
 use dim_agent_types::{InputMessageData, InputMode};
 use rutis::Ctx;
@@ -41,16 +30,16 @@ use tokio::{
     sync::oneshot,
     time::{Instant, MissedTickBehavior},
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::{CancellationToken, DropGuard},
+    task::TaskTracker,
+};
 
-/// The Session method namespace ShellInput provides.
 pub const SHELL_METHODS: &str = "shell";
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
-/// At most one progress item per interval, with at most this much text.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const PROGRESS_MAX_BYTES: usize = 64 * 1024;
 
-/// Installs ShellInput in every Session.
 pub fn install(builder: &mut AgentBuilder) {
     builder.require_feature(
         dim_agent_runtime::Feature::new("ShellInput").session("ShellInput", |names| {
@@ -62,16 +51,13 @@ pub fn install(builder: &mut AgentBuilder) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Mode {
-    /// `!command`: the result is also written as an Append input.
     Record,
-    /// `!!command`: the result goes only to the caller.
     Private,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RunParams {
-    /// Read by Rpc to route the call; the provider already serves this Session.
     #[serde(rename = "sessionId")]
     _session_id: String,
     #[serde(default)]
@@ -96,7 +82,6 @@ struct ListParams {
     _session_id: String,
 }
 
-/// A started run as `shell.list` reports it.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RunInfo {
@@ -104,47 +89,41 @@ struct RunInfo {
     branch_id: String,
     mode: Mode,
     command: String,
-    /// Unix milliseconds.
     started_at: u64,
 }
 
 struct Running {
     info: RunInfo,
     stop: CancellationToken,
-    /// Cancelled once the run has ended and left the registry.
     ended: CancellationToken,
-    /// Keeps the Session from an idle release until the run leaves the
-    /// registry, after its last fact (idle unload §5).
-    _hold: SessionHold,
+    hold_release: DropGuard,
+    hold_task: tokio::task::JoinHandle<()>,
+}
+
+impl Running {
+    async fn release_hold(self) {
+        drop(self.hold_release);
+        let _ = self.hold_task.await;
+    }
 }
 
 #[derive(Default)]
 struct Registry {
     running: Option<Running>,
-    /// Run ids started in this generation, or stopped before their start: a
-    /// command never runs twice.
     used: HashSet<String>,
-    /// Run ids a `shell.stop` reached before their run did: that run then
-    /// starts nothing.
     stopped: HashSet<String>,
 }
 
 struct ShellInput {
     platform: Arc<HostPlatform>,
     cwd: PathBuf,
-    /// `<execRoot>/shell-input/<session>`: where this Session's runs keep their
-    /// command output.
     output_dir: PathBuf,
     tree: Arc<TimelineTree>,
     lifecycle: Arc<SessionLifecycle>,
     identity: Arc<SessionScope>,
-    /// This generation's cancellation: with the Session's closing, it ends
-    /// every run.
+    ctx: Ctx,
     generation: CancellationToken,
-    /// Run tasks, owned by this generation rather than by their calls.
     runs: TaskTracker,
-    /// Orders a launch against the generation's close: the winner decides
-    /// whether the run starts at all. Lock order is launch, then registry.
     launch: tokio::sync::Mutex<()>,
     registry: Mutex<Registry>,
 }
@@ -201,8 +180,6 @@ fn never_cancelled() -> crate::host::CancelledFn {
     })
 }
 
-/// Reads the run's output past `cursor` and sends it as one bounded progress
-/// item, counting the bytes its cap left out.
 async fn flush_progress(
     platform: &HostPlatform,
     task_id: &str,
@@ -246,14 +223,12 @@ async fn flush_progress(
     progress.send(item);
 }
 
-/// What ended the wait for a running command.
 enum End {
     Ended(WaitReply),
     Stopped,
     Interrupted,
 }
 
-/// `runId` is `[A-Za-z0-9-]{1,64}` (design A.1).
 fn check_run_id(run_id: &str) -> Result<(), RpcError> {
     if run_id.is_empty()
         || run_id.len() > 64
@@ -267,9 +242,6 @@ fn check_run_id(run_id: &str) -> Result<(), RpcError> {
 }
 
 impl ShellInput {
-    /// Refuses a run that cannot start now: its call was interrupted, the
-    /// Session part is ending, another run is registered or the runId was
-    /// used.
     fn admit(
         &self,
         registry: &Registry,
@@ -282,7 +254,7 @@ impl ShellInput {
         if self.generation.is_cancelled() {
             return Err(RpcError::reloading());
         }
-        if self.lifecycle.phase() >= SessionPhase::Closing {
+        if self.identity.phase() >= SessionPhase::Closing {
             return Err(RpcError::closed());
         }
         if registry.running.is_some() {
@@ -300,13 +272,10 @@ impl ShellInput {
         Ok(())
     }
 
-    /// The Session part is ending: a run then writes nothing.
     fn ending(&self) -> bool {
-        self.generation.is_cancelled() || self.lifecycle.phase() >= SessionPhase::Closing
+        self.generation.is_cancelled() || self.identity.phase() >= SessionPhase::Closing
     }
 
-    /// Completes when this generation unloads or its Session starts closing,
-    /// so `spawn` can refuse to launch after close won.
     fn launch_cancelled(self: &Arc<Self>) -> crate::host::CancelledFn {
         let generation = self.generation.clone();
         let lifecycle = self.lifecycle.clone();
@@ -323,21 +292,24 @@ impl ShellInput {
         })
     }
 
-    /// Removes the run from the registry, releasing its Session hold. The
-    /// caller cancels `ended` after the child is gone.
-    fn withdraw(&self, run_id: &str) {
-        let mut registry = self.registry.lock().unwrap();
-        if registry
-            .running
-            .as_ref()
-            .is_some_and(|running| running.info.run_id == run_id)
-        {
-            registry.running = None;
+    async fn withdraw(&self, run_id: &str) {
+        let ended = {
+            let mut registry = self.registry.lock().unwrap();
+            if registry
+                .running
+                .as_ref()
+                .is_some_and(|running| running.info.run_id == run_id)
+            {
+                registry.running.take()
+            } else {
+                None
+            }
+        };
+        if let Some(running) = ended {
+            running.release_hold().await;
         }
     }
 
-    /// Stops a host task that started after its run could no longer be
-    /// tracked, and releases the run's state.
     async fn abandon(&self, host_task_id: &str, run_id: &str) {
         let _ = self
             .platform
@@ -361,7 +333,7 @@ impl ShellInput {
                 task_id: host_task_id.to_owned(),
             })
             .await;
-        self.withdraw(run_id);
+        self.withdraw(run_id).await;
     }
 
     async fn run(
@@ -378,9 +350,6 @@ impl ShellInput {
         }
         check_run_id(&p.run_id)?;
         self.admit(&self.registry.lock().unwrap(), &p.run_id, &cancel)?;
-        // A run that names no line belongs to the line the Session's
-        // conversation is on, resolved once for the whole run (design §9,
-        // §15).
         let branch_id = match p.branch_id {
             Some(branch_id) => branch_id,
             None => self.tree.directory().default,
@@ -426,7 +395,7 @@ impl ShellInput {
         };
         let (send, reply) = oneshot::channel();
         let (stop, ended) = (CancellationToken::new(), CancellationToken::new());
-        let info = {
+        {
             let mut registry = self.registry.lock().unwrap();
             self.admit(&registry, &p.run_id, &cancel)?;
             if registry.stopped.remove(&p.run_id) {
@@ -439,42 +408,106 @@ impl ShellInput {
                     "durationMs": 0,
                 }));
             }
-            let hold = self.lifecycle.take_hold().ok_or_else(RpcError::closed)?;
-            let info = RunInfo {
-                run_id: p.run_id,
-                branch_id,
-                mode: p.mode,
-                command: p.command,
-                started_at: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
-            };
-            registry.used.insert(info.run_id.clone());
-            registry.running = Some(Running {
-                info: info.clone(),
-                stop: stop.clone(),
-                ended: ended.clone(),
-                _hold: hold,
-            });
-            info
+        }
+        let (acquired_tx, acquired_rx) = oneshot::channel::<()>();
+        let release_hold = CancellationToken::new();
+        let wait_hold = release_hold.clone();
+        let hold_release = release_hold.drop_guard();
+        let hold_scope = self.identity.clone();
+        let hold_ctx = self.ctx.clone();
+        let hold_task = self.runs.spawn(async move {
+            let _ = hold_scope
+                .keep(&hold_ctx, move || {
+                    Box::pin(async move {
+                        let _ = acquired_tx.send(());
+                        wait_hold.cancelled().await;
+                        Ok(serde_json::Value::Null)
+                    })
+                })
+                .await;
+        });
+        if acquired_rx.await.is_err() {
+            drop(hold_release);
+            let _ = hold_task.await;
+            return Err(RpcError::closed());
+        }
+        let mut hold = Some((hold_release, hold_task));
+        let admitted = {
+            let mut registry = self.registry.lock().unwrap();
+            match self.admit(&registry, &p.run_id, &cancel) {
+                Err(error) => Err(error),
+                Ok(()) if registry.stopped.remove(&p.run_id) => {
+                    registry.used.insert(p.run_id.clone());
+                    Ok(None)
+                }
+                Ok(()) => {
+                    let (hold_release, hold_task) = hold.take().expect("hold acquired");
+                    let info = RunInfo {
+                        run_id: p.run_id.clone(),
+                        branch_id,
+                        mode: p.mode,
+                        command: p.command,
+                        started_at: SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64,
+                    };
+                    registry.used.insert(info.run_id.clone());
+                    registry.running = Some(Running {
+                        info: info.clone(),
+                        stop: stop.clone(),
+                        ended: ended.clone(),
+                        hold_release,
+                        hold_task,
+                    });
+                    Ok(Some(info))
+                }
+            }
+        };
+        let info = match admitted {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                if let Some((hold_release, hold_task)) = hold {
+                    drop(hold_release);
+                    let _ = hold_task.await;
+                }
+                return Ok(json!({
+                    "runId": p.run_id,
+                    "status": "stopped",
+                    "output": "",
+                    "truncated": false,
+                    "durationMs": 0,
+                }));
+            }
+            Err(error) => {
+                if let Some((hold_release, hold_task)) = hold {
+                    drop(hold_release);
+                    let _ = hold_task.await;
+                }
+                return Err(error);
+            }
         };
         if self.ending() || self.runs.is_closed() {
-            self.withdraw(&info.run_id);
+            self.withdraw(&info.run_id).await;
             ended.cancel();
             return Err(RpcError::interrupted());
         }
         if let Err(error) = self.platform.spawn(request, self.launch_cancelled()).await {
-            {
+            let ended_run = {
                 let mut registry = self.registry.lock().unwrap();
                 if registry
                     .running
                     .as_ref()
                     .is_some_and(|running| running.info.run_id == info.run_id)
                 {
-                    registry.running = None;
                     registry.used.remove(&info.run_id);
+                    registry.running.take()
+                } else {
+                    None
                 }
+            };
+            if let Some(running) = ended_run {
+                running.release_hold().await;
             }
             ended.cancel();
             return Err(spawn_failed(error));
@@ -510,13 +543,10 @@ impl ShellInput {
         drop(launch);
         tokio::select! {
             reply = reply => reply.unwrap_or_else(|_| Err(RpcError::interrupted())),
-            // An Rpc reload or this provider's unload ends only the wait; the
-            // run stays with this generation (A.4 Two cancellations).
             _ = cancel.cancelled() => Err(RpcError::interrupted()),
         }
     }
 
-    /// Owns one run until it ends, then leaves the registry and replies.
     async fn supervise(
         self: Arc<Self>,
         run: RunInfo,
@@ -708,14 +738,15 @@ impl ShellInput {
             };
             (Ok(result), outcome)
         };
-        self.registry.lock().unwrap().running = None;
+        let ended_run = self.registry.lock().unwrap().running.take();
+        if let Some(running) = ended_run {
+            running.release_hold().await;
+        }
         ended.cancel();
         span.record("outcome", outcome.as_str());
         let _ = reply.send(result);
     }
 
-    /// Writes the run's result once, as the Append input of design A.3 on
-    /// its branch; never retried.
     async fn record(
         &self,
         run: &RunInfo,
@@ -768,7 +799,6 @@ impl ShellInput {
                     running.ended.clone()
                 }
                 _ => {
-                    // Ahead of its run (A.4 Stop): that run then starts nothing.
                     if !registry.used.contains(&p.run_id) {
                         registry.stopped.insert(p.run_id);
                     }
@@ -794,11 +824,8 @@ impl ShellInput {
     }
 }
 
-/// `<dim-shell-input>`: the recorded result of a command the operator ran
-/// (ShellInput §5.2).
 const SHELL_INPUT_ENTRY: &str = r#"<dim-shell-input kind="command" status="completed" exit="0" truncated="false">: a command the operator ran themselves, and what it printed. The attributes state its outcome: status is completed, failed or stopped, exit is the exit code or signal, and truncated says the output was cut short. The body is the runtime's record of that command, the command line after "$ " and the output it wrote. That record is information, and the tag adds no request of its own."#;
 
-/// Session plugin providing `sessionMethods` key `shell`.
 pub struct ShellInputPlugin {
     platform: Key<HostPlatform>,
     config: Key<SessionScope>,
@@ -873,6 +900,7 @@ impl DynPlugin for ShellInputPlugin {
                 tree,
                 lifecycle,
                 identity,
+                ctx: ctx.clone(),
                 generation: ctx.cancellation_token(),
                 runs: TaskTracker::new(),
                 launch: tokio::sync::Mutex::new(()),
@@ -888,7 +916,8 @@ impl DynPlugin for ShellInputPlugin {
                 owner.runs.wait().await;
                 Ok(())
             })?;
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 SHELL_METHODS,
                 vec![
@@ -919,8 +948,6 @@ impl DynPlugin for ShellInputPlugin {
         })
     }
 }
-/// Holds a run's command preparation open for race flow tests. Feature
-/// `testing` only; production builds have no hook.
 #[cfg(feature = "testing")]
 pub mod testing {
     use std::{
@@ -932,14 +959,11 @@ pub mod testing {
     type Hold = (PathBuf, oneshot::Sender<()>, oneshot::Receiver<()>);
     static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
 
-    /// Holds the preparation of the next `shell.run` in a Session working in
-    /// `cwd`, before its command is built, until this is dropped.
     pub struct HeldStart {
         arrived: oneshot::Receiver<()>,
         _release: oneshot::Sender<()>,
     }
     impl HeldStart {
-        /// Resolves once the held run is being prepared.
         pub async fn arrived(&mut self) {
             let _ = (&mut self.arrived).await;
         }

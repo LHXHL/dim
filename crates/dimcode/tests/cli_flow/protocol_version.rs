@@ -1,17 +1,6 @@
-//! A client and the App Server disagreeing about a protocol version.
-//!
-//! #1390: a client of a newer protocol reaches, replaces or stops its own
-//! daemon of an older one. The daemon refuses a `hello` it cannot serve with a
-//! typed `protocol_version` error and closes; only that refusal steps the
-//! client one version down, no lower than v3.
-//!
-//! #1459: a Session the daemon refuses for its protocol version is shown with
-//! the daemon's own text and no command to rerun, while a Session recorded at
-//! an older version opens.
 use super::daemon_replace::serve_successor;
 use super::*;
 
-/// The daemon's socket in `home`.
 fn endpoint(home: &Home) -> PathBuf {
     home.0.join("rust/daemon.sock")
 }
@@ -24,7 +13,6 @@ fn listen(home: &Home) -> UnixListener {
     listener
 }
 
-/// The next connection the CLI opens, or a failure naming the wait.
 fn accept(listener: &UnixListener) -> Wire {
     let deadline = Instant::now() + HANG_GUARD;
     loop {
@@ -43,8 +31,6 @@ fn accept(listener: &UnixListener) -> Wire {
     }
 }
 
-/// The connections the CLI opened that the flow never answered. Called after
-/// the CLI exited, so a retry it made is already waiting.
 fn no_connection_left(listener: &UnixListener) {
     match listener.accept() {
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -53,8 +39,6 @@ fn no_connection_left(listener: &UnixListener) {
     }
 }
 
-/// The refusal the transport sends a `hello` of another version, then the
-/// close that ends the connection.
 fn refuse(wire: &mut Wire) {
     let hello = wire.read("hello");
     wire.send(json!({"jsonrpc":"2.0","id":hello["id"],"error":{
@@ -66,11 +50,8 @@ fn refuse(wire: &mut Wire) {
         .unwrap();
 }
 
-/// The build of `alpha.21`, the daemon older than this client.
 const ALPHA_21: &str = "0.1.0-alpha.21";
 
-/// What a v3 daemon of `version` answers a `hello` it admits, with
-/// `features`.
 fn v3_hello(wire: &mut Wire, version: &str, features: &[&str]) {
     let hello = wire.read("hello");
     assert_eq!(hello["params"]["protocolVersion"], 3);
@@ -80,7 +61,6 @@ fn v3_hello(wire: &mut Wire, version: &str, features: &[&str]) {
     );
 }
 
-/// The features a v3 daemon advertises that this client needs.
 const V3_FEATURES: [&str; 5] = [
     "session.create",
     "session.history",
@@ -89,8 +69,6 @@ const V3_FEATURES: [&str; 5] = [
     "daemon.shutdown.ifIdle",
 ];
 
-/// An idle daemon of an older protocol is reached, asked to shut down, and
-/// replaced by this build's daemon.
 #[test]
 fn an_idle_v3_daemon_is_replaced_after_negotiating() {
     let home = Home::new();
@@ -133,8 +111,6 @@ fn an_idle_v3_daemon_is_replaced_after_negotiating() {
     );
 }
 
-/// A busy daemon of an older protocol is not used: one notice, exit 1, and no
-/// request of any kind after the refused idle shutdown.
 #[test]
 fn a_busy_v3_daemon_gets_one_notice_and_no_session() {
     let home = Home::new();
@@ -171,8 +147,6 @@ fn a_busy_v3_daemon_gets_one_notice_and_no_session() {
     assert!(output.stdout.is_empty());
 }
 
-/// A daemon built from this version can still be older in protocol: the
-/// version string alone does not make it this client's daemon.
 #[test]
 fn a_v3_daemon_of_this_version_is_not_reused() {
     let home = Home::new();
@@ -210,8 +184,6 @@ fn a_v3_daemon_of_this_version_is_not_reused() {
     assert!(output.stdout.is_empty());
 }
 
-/// An idle daemon of this version at an older protocol is shut down and
-/// replaced too: the successor speaks v4 and serves the command silently.
 #[test]
 fn an_idle_v3_daemon_of_this_version_is_replaced() {
     let home = Home::new();
@@ -259,9 +231,6 @@ fn an_idle_v3_daemon_of_this_version_is_replaced() {
     );
 }
 
-/// Serves a v3 daemon that refuses v4, admits v3, answers one plain
-/// `daemon.shutdown {}` and closes, then runs `dimcode <arguments>` against
-/// it and checks that the stop succeeded.
 fn stop_a_v3_daemon(home: &Home, arguments: &[&str]) {
     let listener = listen(home);
     let daemon = thread::spawn(move || {
@@ -294,15 +263,11 @@ fn stop_a_v3_daemon(home: &Home, arguments: &[&str]) {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "Daemon stopped.\n");
 }
 
-/// `daemon stop` reaches a daemon of an older protocol and asks it to stop
-/// outright, not only while idle.
 #[test]
 fn daemon_stop_reaches_a_v3_daemon() {
     stop_a_v3_daemon(&Home::new(), &["daemon", "stop"]);
 }
 
-/// `daemon stop` never reads `--server`: the action addresses the home's
-/// daemon, so a flag naming another binary cannot decide the outcome.
 #[test]
 fn daemon_stop_with_a_server_flag_reaches_a_v3_daemon() {
     let home = Home::new();
@@ -314,8 +279,6 @@ fn daemon_stop_with_a_server_flag_reaches_a_v3_daemon() {
     );
 }
 
-/// A refusal that is not the typed protocol one is final: the daemon keeps its
-/// connection and the client reports what it said.
 #[test]
 fn a_refusal_that_is_not_protocol_version_stays_fatal() {
     let home = Home::new();
@@ -340,8 +303,6 @@ fn a_refusal_that_is_not_protocol_version_stays_fatal() {
     assert_eq!(output.status.code(), Some(1));
 }
 
-/// The step-down stops at v3: a daemon that refuses v3 too is reported, and no
-/// v2 attempt is made.
 #[test]
 fn negotiation_stops_at_the_floor() {
     let home = Home::new();
@@ -364,8 +325,6 @@ fn negotiation_stops_at_the_floor() {
     assert_eq!(output.status.code(), Some(1));
 }
 
-/// A `--server` daemon is the operator's own binary: it is greeted once and a
-/// refusal is reported as it is.
 #[test]
 fn a_server_daemon_at_a_lower_protocol_is_not_negotiated() {
     let home = Home::new();
@@ -391,8 +350,6 @@ fn a_server_daemon_at_a_lower_protocol_is_not_negotiated() {
     assert_eq!(output.status.code(), Some(1));
 }
 
-/// The refusal `authorize_version` sends for a Session the daemon will not
-/// open for its protocol version.
 fn refuse_session_version(wire: &mut Wire, request: &Value, message: &str) {
     wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
         "code":-32000,"message":message,"data":{"appError":"session_protocol_version"}}}));
@@ -440,17 +397,12 @@ fn a_resumed_session_of_a_newer_protocol_names_both_versions_and_offers_no_retry
     assert!(!shown.contains("--resume"), "{shown}");
 }
 
-/// A Session recorded at v3, the version the previous build wrote, opens from
-/// this build's CLI: `--resume` attaches it and shows the Session, where
-/// equality refused it.
 #[test]
 #[ignore = "requires DIM_TEST_APP_SERVER pointing to the built production App Server"]
 fn a_resumed_session_of_an_older_protocol_opens() {
     let binary = std::env::var("DIM_TEST_APP_SERVER").expect("DIM_TEST_APP_SERVER");
     let home = Home::new();
     let _daemon = OwnedDaemon(endpoint(&home));
-    // The daemon runs the built App Server with its mock model, so a seed turn
-    // needs no provider. The CLI finds it already serving and reuses it.
     let mut daemon = Command::new(&binary);
     daemon
         .args(["--mock-model", "--unix"])
@@ -471,8 +423,6 @@ fn a_resumed_session_of_an_older_protocol_opens() {
         command.args(["--server", &binary, "--cwd", home.0.to_str().unwrap()]);
         command
     };
-    // A Session created by this build at v4, over the mock daemon's socket, so
-    // the seed needs no provider and no second daemon.
     let stream = UnixStream::connect(endpoint(&home)).unwrap();
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
     let mut wire = BufReader::new(stream);
@@ -509,8 +459,6 @@ fn a_resumed_session_of_an_older_protocol_opens() {
     let _ = daemon.wait();
     let database = home.0.join("rust/dimcode.sqlite");
     let database = rusqlite::Connection::open(&database).unwrap();
-    // The owner row a v3 build wrote: from here the Session is one this
-    // build's protocol is newer than.
     database
         .execute(
             "UPDATE session_owners SET protocol_version=3 WHERE session_id=?1",

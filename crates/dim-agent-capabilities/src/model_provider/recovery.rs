@@ -6,53 +6,28 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// The most attempts one request or one failure chain makes, the first
-/// included: eight attempts ride out an outage of tens of seconds.
 pub const MAX_ATTEMPTS: u8 = 8;
-/// A malformed response is retried once: a repeat of the same unusable
-/// output is likely deterministic.
 const MALFORMED_RETRIES: u8 = 1;
-/// The first retry waits 1 s, so it does not land inside the same outage.
 const BASE_DELAY: Duration = Duration::from_secs(1);
-/// A wait is capped at 30 s, so the last attempts are not minutes apart.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-/// The wait budget of one request, or of the failure chain it continues: it
-/// sleeps at most five minutes in all, and advice that does not fit in what
-/// is left stops the request at once.
 pub const WAIT_BUDGET: Duration = Duration::from_secs(300);
-/// The terminal message of a continuation whose failure chain has spent its
-/// retry budget.
 const SPENT_FAILURE_CHAIN: &str = "the failure chain's retry budget is spent";
 
-/// Reports the wait a retry is about to sleep through. A consumer without a
-/// display implements it for its state as a no-op; `()` already does.
 pub trait RetryObserver {
-    /// The attempt `retry.attempt` starts at `retry.retry_at_ms` after the
-    /// failure `retry.kind` with `retry.reason`; `None` clears the retry when
-    /// the attempt starts or the wait is cancelled.
     fn waiting(&mut self, _retry: Option<RetryWaiting<'_>>) {}
-    /// The policy starts another attempt: what the failed one showed may be
-    /// cleared and the request becomes replaceable again. No other outcome
-    /// calls it.
     fn retrying(&mut self) {}
 }
 
-/// One retry about to sleep, as the progress display shows it.
 pub struct RetryWaiting<'a> {
-    /// The attempt about to run, at least 2.
     pub attempt: u8,
-    /// The total attempt cap.
     pub max_attempts: u8,
-    /// Unix milliseconds at which the attempt starts.
     pub retry_at_ms: u64,
     pub kind: ModelFailureKind,
-    /// The failure's bounded reason.
     pub reason: Option<&'a str>,
 }
 
 impl RetryObserver for () {}
 
-/// Reads one attempt's stream; see [`invoke`].
 pub type Consume<S, T> = for<'a> fn(
     ModelStream,
     &'a mut S,
@@ -60,19 +35,11 @@ pub type Consume<S, T> = for<'a> fn(
     &'a mut bool,
 ) -> futures_util::future::BoxFuture<'a, Result<T, HostError>>;
 
-/// Session history may be reduced after a rejected request. Standalone callers supply every image explicitly.
 pub enum RecoveryContext<'a> {
     Conversation(Option<&'a FailureChain>),
     Standalone,
 }
 
-/// Runs one request over its resolved connection under the product's failure
-/// policy: a retried kind backs off, a rejected credential is recovered
-/// once, and a terminal rejection is settled with its credential owner. A
-/// request that continues a `chain` starts from the attempts and the wait it
-/// spent, so the chain keeps one budget. `consume` reads one attempt's stream
-/// into `state` and clears `replay_safe` once the attempt committed an event
-/// to the Timeline.
 pub async fn invoke<S: Send + RetryObserver, T>(
     host: &ModelHost,
     request: &Arc<ModelRequest>,
@@ -163,9 +130,6 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                     break result;
                 }
                 FailureAction::Retry(delay) => {
-                    // A retry replaces what the failed attempt showed; only
-                    // here may its output be cleared and the request become
-                    // replaceable, before the backoff wait starts.
                     state.retrying();
                     delay
                 }
@@ -263,16 +227,12 @@ fn may_exceed_image_limits(kind: &HostErrorKind, model: Option<&ModelFailureFact
                 .all(|code| matches!(code, "invalid_request_error" | "invalid_argument")))
 }
 
-/// Invocation-local I/O control, not replayable business state or a service.
 #[derive(Default)]
 struct RecoveryState {
     pub attempts: u8,
-    /// Malformed responses met so far, which are limited on their own.
     pub malformed: u8,
-    /// Backoff waits caused so far, which number the delay curve.
     pub backoffs: u8,
     pub waited: Duration,
-    /// The provider's wait that did not fit in the budget left.
     pub retry_after_stop: Option<Duration>,
     pub phase: CredentialRecoveryPhase,
 }
@@ -304,8 +264,6 @@ impl RecoveryState {
             if self.phase == CredentialRecoveryPhase::Recovered {
                 return FailureAction::Stop;
             }
-            // Recovery never sleeps: a rejected credential is refreshed once
-            // at once, whatever `Retry-After` the rejection carried.
             return FailureAction::RecoverCredentials(Duration::ZERO);
         }
         let Some(facts) = facts else {
@@ -320,8 +278,6 @@ impl RecoveryState {
             }
             self.malformed += 1;
         }
-        // The counter is the retry's number: every retry advances it, hinted
-        // or not, so an unhinted n-th retry waits 1 s × 2^(n−1).
         let retry = self.backoffs.saturating_add(1);
         let delay = facts.retry_after.unwrap_or_else(|| backoff(retry, jitter));
         if delay > WAIT_BUDGET.saturating_sub(self.waited) {
@@ -335,8 +291,6 @@ impl RecoveryState {
     }
 }
 
-/// The n-th retry (1-based) waits 1 s doubled per retry, capped at 30 s,
-/// times a uniform jitter in [0.8, 1.0].
 fn backoff(retry: u8, jitter: u8) -> Duration {
     let exponent = u32::from(retry.saturating_sub(1)).min(6);
     let nominal = BASE_DELAY.saturating_mul(1u32 << exponent).min(MAX_BACKOFF);
@@ -344,7 +298,6 @@ fn backoff(retry: u8, jitter: u8) -> Duration {
     Duration::from_secs_f64(nominal.as_secs_f64() * jitter)
 }
 
-/// Unix milliseconds now, the unit `RetryProgress::retry_at_ms` uses.
 fn unix_millis_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

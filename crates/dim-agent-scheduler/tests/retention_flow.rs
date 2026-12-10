@@ -1,6 +1,3 @@
-//! Retention through a real App Server: the run store keeps the newest 100
-//! terminal runs per job, and an expired record leaves the file once a later
-//! run settles and triggers a pass.
 use dim_agent_capabilities::{defaults, history::HistoryRenderer, host::*};
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_agent_scheduler::install;
@@ -16,7 +13,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Answers every request with a text reply.
 struct Reply;
 
 impl ModelDriver for Reply {
@@ -99,8 +95,6 @@ async fn select_model(client: &mut Client) {
         .unwrap();
 }
 
-/// The stored run list, read from the file itself so the count is not limited
-/// by a history page.
 fn stored_runs(home: &Path) -> Vec<Value> {
     let envelope: Value =
         serde_json::from_slice(&std::fs::read(home.join("scheduler/runs.json")).unwrap()).unwrap();

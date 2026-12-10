@@ -28,7 +28,6 @@ use tokio_util::sync::CancellationToken;
 const CREATED: &str = "2026-12-02T00:00:00.000Z";
 const LATER: &str = "2026-12-02T00:00:01.000Z";
 
-/// A runner whose starting branch is present; recovery never launches a stage.
 struct RecoveryRunner;
 
 impl StageRunner for RecoveryRunner {
@@ -59,7 +58,6 @@ impl StageRunner for RecoveryRunner {
     }
 }
 
-/// Keeps the events one process publishes, so recovery's tracking can be read.
 #[derive(Default)]
 struct Recorded {
     events: Mutex<Vec<WorkflowEvent>>,
@@ -899,9 +897,6 @@ async fn a_run_outside_the_recent_index_is_still_readable_and_recovered() {
     );
 }
 
-/// Recovery restores the tracking a later change needs: a recovered paused run
-/// still announces its stop, and a recovered pending report still announces
-/// its delivery, to the Session they belong to.
 #[tokio::test]
 async fn startup_restores_tracking_for_recovered_runs_and_pending_reports() {
     let home = tempfile::tempdir().unwrap();
@@ -964,7 +959,6 @@ async fn startup_restores_tracking_for_recovered_runs_and_pending_reports() {
     );
 }
 
-/// The process `sessions` service of a recovery that records what it deletes.
 #[derive(Default)]
 struct Deletes {
     calls: Mutex<Vec<String>>,
@@ -1008,9 +1002,6 @@ fn stage_session(run_id: &str, call_index: u32, session_id: &str) -> ActivityRec
     activity
 }
 
-/// A terminal run's stage Sessions go at startup and the run is marked, so a
-/// restart does not issue the same delete twice. A running or paused run keeps
-/// its stages because they may still be running.
 #[tokio::test]
 async fn startup_cleanup_deletes_a_terminal_runs_stage_sessions_once() {
     let home = tempfile::tempdir().unwrap();
@@ -1210,7 +1201,6 @@ async fn startup_recovery_reconciles_a_stale_index() {
         .write_result(&ResultRecord::new("run-completed", json!({ "ok": true })).unwrap())
         .unwrap();
 
-    // A crash after both records committed but before either index update.
     archive.write_index(&RunIndex::empty()).unwrap();
 
     let reports = Reports::default();

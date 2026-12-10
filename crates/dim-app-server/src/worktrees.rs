@@ -1,15 +1,3 @@
-//! Managed worktrees under the product home (#1451).
-//!
-//! One Process part owns the root, the task id, the Git calls, the path table
-//! for its own creations and removals, and the list/remove/prune selection. The
-//! records stay with SessionStore: a creation's callback writes them in the
-//! Session's own transaction, and a removal re-checks its path and registers it
-//! as being deleted under the store's ownership lock before it runs its deletion
-//! outside that lock, so a late association or Session creation meets the
-//! registration instead of slipping in. ManagedWorktrees' path table keeps its
-//! own creations and removals apart; a failed callback rolls the directory and
-//! branch back through the same removal. Git is the fact; a record is a
-//! candidate.
 use crate::methods::ManagementMethods;
 use crate::storage::{
     PreparedWorktree, RemovalError, SessionStore, WorktreeDirectory, WorktreeDirectoryRecord,
@@ -31,17 +19,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// How long one Git call may take before the operation fails and the child is
-/// killed. Worktree creation writes many files; the reads are small.
 const GIT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_READ_TIMEOUT: Duration = Duration::from_secs(10);
-/// Bounded retries when a task id or its default branch is taken.
 const ALLOCATION_ATTEMPTS: usize = 3;
 
-/// The managed worktree root and the operations over it. It owns the path
-/// exclusion for its own creations and removals; SessionStore owns the Session
-/// and directory records and the exclusion of a removal against Session
-/// creation.
 pub struct ManagedWorktrees {
     root: PathBuf,
     sessions: Arc<SessionStore>,
@@ -85,7 +66,6 @@ impl PathUse {
     }
 }
 
-/// One `Creating` or `Removing` registration, owned by the operation's task.
 struct PathReservation {
     owner: Arc<ManagedWorktrees>,
     path: PathBuf,
@@ -109,9 +89,6 @@ impl Drop for PathReservation {
     }
 }
 
-/// Settles one accepted creation when its caller leaves or its callback
-/// fails. The cleanup task owns the path registration until Git removal
-/// returns, so another creation cannot take the path in between.
 struct CreationGuard {
     cleanup: Option<CreationCleanup>,
 }
@@ -183,41 +160,55 @@ impl CreationCleanup {
     }
 }
 
-/// A successfully created worktree and the callback's result before the caller
-/// adopts them. Dropping it lets the result discard what it owns and then runs
-/// the worktree rollback; `adopt` releases the path registration and returns
-/// both.
+struct PendingCreation<T: CreationOutcome> {
+    worktree: CreatedWorktree,
+    value: T,
+    guard: CreationGuard,
+}
+
 pub struct Creation<T: CreationOutcome> {
-    worktree: Option<CreatedWorktree>,
-    value: Option<T>,
-    guard: Option<CreationGuard>,
+    pending: Option<PendingCreation<T>>,
 }
 
 impl<T: CreationOutcome> Creation<T> {
+    pub fn value(&self) -> &T {
+        &self
+            .pending
+            .as_ref()
+            .expect("a creation has one result")
+            .value
+    }
+
     pub fn adopt(mut self) -> (CreatedWorktree, T) {
-        let worktree = self.worktree.take().expect("a creation has one worktree");
-        let value = self.value.take().expect("a creation has one result");
-        if let Some(mut guard) = self.guard.take() {
-            guard.disarm();
+        let mut pending = self.pending.take().expect("a creation is adopted once");
+        pending.guard.disarm();
+        (pending.worktree, pending.value)
+    }
+
+    pub async fn discard(mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        pending.value.discard().await;
+        if let Some(rollback) = pending.guard.rollback()
+            && let Err(join) = rollback.await
+        {
+            tracing::warn!(%join, "the unadopted worktree rollback task failed");
         }
-        (worktree, value)
     }
 }
 
 impl<T: CreationOutcome> Drop for Creation<T> {
     fn drop(&mut self) {
-        let Some(value) = self.value.take() else {
-            return;
-        };
-        let Some(guard) = self.guard.take() else {
+        let Some(pending) = self.pending.take() else {
             return;
         };
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
         handle.spawn(async move {
-            value.discard().await;
-            if let Some(rollback) = guard.rollback()
+            pending.value.discard().await;
+            if let Some(rollback) = pending.guard.rollback()
                 && let Err(join) = rollback.await
             {
                 tracing::warn!(%join, "the unadopted worktree rollback task failed");
@@ -226,8 +217,6 @@ impl<T: CreationOutcome> Drop for Creation<T> {
     }
 }
 
-/// Why a managed creation failed: the worktree step, or the callback that
-/// starts the Session and runs its post-checks.
 pub enum CreateError<E> {
     Worktree(WorktreeError),
     Start(E),
@@ -239,9 +228,6 @@ impl<E> From<WorktreeError> for CreateError<E> {
     }
 }
 
-/// What a successful `start` returned. The owner calls `discard` when the
-/// original caller left before the creation was adopted, so a value that owns
-/// a Session can delete it before the worktree rollback runs.
 pub trait CreationOutcome: Send + 'static {
     fn discard(self) -> BoxFuture<'static, ()>;
 }
@@ -252,7 +238,6 @@ impl CreationOutcome for serde_json::Value {
     }
 }
 
-/// Cancels the creation's caller token when the waiting future is dropped.
 struct CallerLifetime {
     token: CancellationToken,
 }
@@ -263,8 +248,6 @@ impl Drop for CallerLifetime {
     }
 }
 
-/// A worktree this call created: the directory, the Session's subtree, the
-/// branch and the base. Its path registration ends when `create` returns.
 #[derive(Debug, Clone)]
 pub struct CreatedWorktree {
     pub task_id: String,
@@ -273,18 +256,12 @@ pub struct CreatedWorktree {
     pub base: String,
 }
 
-/// One row of `worktree.list`: a recorded directory under the managed root,
-/// or an unregistered directory a failed creation left behind.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeView {
     pub task_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
-    /// The canonical source workspace recorded for the Session this directory
-    /// was created for; absent when no associated Session recorded one (its
-    /// creating Session was deleted, it only has discovery associations, or
-    /// the association predates the recorded source).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_cwd: Option<String>,
     pub root: String,
@@ -298,14 +275,11 @@ pub struct WorktreeView {
     pub last_used_at_ms: Option<i64>,
     pub sessions: Vec<String>,
     pub missing: bool,
-    /// The directory exists but Git no longer names it as a worktree.
     pub git_missing: bool,
-    /// The path could not be inspected (I/O or permission); never a candidate.
     pub unknown: bool,
     pub unregistered: bool,
 }
 
-/// The selection a prune would delete and what it keeps, each with a reason.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PruneSelection {
@@ -322,7 +296,6 @@ pub struct KeptWorktree {
 
 #[derive(Debug, Clone)]
 pub enum WorktreeError {
-    /// The daemon has no product home, or the path is not a Git workspace.
     Unavailable(String),
     Invalid(String),
     BranchExists(String),
@@ -330,7 +303,6 @@ pub enum WorktreeError {
     InUse(String),
     Git(String),
     Store(String),
-    /// The caller's connection closed or its load unloaded.
     Interrupted(String),
 }
 
@@ -378,10 +350,6 @@ impl From<AgentError> for WorktreeError {
     }
 }
 
-/// The canonical managed root, or `None` when the optional root is unavailable
-/// and an active read continues without enrichment. Cancellation is reported
-/// before the lookup, while it runs, and after it fails, so a cancelled read
-/// neither waits for the lookup nor falls back to unenriched rows.
 async fn managed_root(
     lookup: impl std::future::Future<Output = Result<PathBuf, WorktreeError>>,
     cancel: &CancellationToken,
@@ -435,8 +403,6 @@ impl ManagedWorktrees {
         }
     }
 
-    /// Holds the next unregistered removal after its content check and
-    /// before the store's final Session check. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub(crate) fn hold_next_unregistered_removal(&self) -> Arc<crate::UnregisteredRemovalHold> {
         let hold = Arc::new(crate::UnregisteredRemovalHold::default());
@@ -453,8 +419,6 @@ impl ManagedWorktrees {
         }
     }
 
-    /// Holds the next recorded removal after it reserved its path and before
-    /// the store checks it. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub(crate) fn hold_next_recorded_removal(&self) -> Arc<crate::WorktreeCreationHold> {
         hold_creation(&self.recorded_removal_hold)
@@ -473,9 +437,6 @@ impl ManagedWorktrees {
         }
     }
 
-    /// Registers `path` for this operation until the returned guard drops. A
-    /// path that is itself, above or below a registered path is refused, so a
-    /// creation and a removal of the same directory never overlap.
     fn reserve_path(
         self: &Arc<Self>,
         path: PathBuf,
@@ -506,8 +467,6 @@ impl ManagedWorktrees {
         })
     }
 
-    /// Names the task id the next allocation tries first, so a test can make a
-    /// creation meet a path a removal registered. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub(crate) fn prefer_next_task_id(&self, task_id: &str) {
         *self.task_id_hold.lock().expect("task id hold") = Some(task_id.to_owned());
@@ -529,22 +488,16 @@ impl ManagedWorktrees {
         }
     }
 
-    /// Holds the next creation after its directory check and before it builds
-    /// there. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub(crate) fn hold_next_creation(&self) -> Arc<crate::WorktreeCreationHold> {
         hold_creation(&self.creation_hold)
     }
 
-    /// Holds the next creation after it found its directory free and before it
-    /// registers that path. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub(crate) fn hold_next_creation_check(&self) -> Arc<crate::WorktreeCreationHold> {
         hold_creation(&self.creation_check_hold)
     }
 
-    /// Holds the next failed creation before its rollback removes the worktree
-    /// it built. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub(crate) fn hold_next_rollback(&self) -> Arc<crate::WorktreeCreationHold> {
         hold_creation(&self.rollback_hold)
@@ -555,15 +508,11 @@ impl ManagedWorktrees {
         self.task_id_hold.lock().expect("task id hold").take()
     }
 
-    /// Holds the next successful creation after its callback returns and before
-    /// the result is handed to the waiting caller. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub(crate) fn hold_next_handoff(&self) -> Arc<crate::WorktreeCreationHold> {
         hold_creation(&self.handoff_hold)
     }
 
-    /// Waits at the handoff hold; a hold the test marked `abandon` makes the
-    /// caller leave there.
     #[cfg(feature = "testing")]
     async fn wait_for_handoff_hold(&self, caller: &CancellationToken) {
         let hold = self.handoff_hold.lock().expect("creation hold").take();
@@ -576,15 +525,6 @@ impl ManagedWorktrees {
         }
     }
 
-    /// Creates one worktree and calls `start` with it before releasing its
-    /// path registration. `start` creates the Session and runs its post-checks;
-    /// a failed `start` must delete that Session before returning, so the
-    /// rollback can remove the directory and branch. The operation belongs to
-    /// the waiting caller: dropping that future cancels its lifetime, and the
-    /// creation task discards the callback's result and runs the same rollback
-    /// before releasing the path registration. A failed start is rolled back
-    /// here without cancellation; the rollback's own failure is logged and the
-    /// start error is returned.
     pub async fn create<T, E, F>(
         self: &Arc<Self>,
         source: PathBuf,
@@ -704,11 +644,6 @@ impl ManagedWorktrees {
                 ));
                 continue;
             }
-            // A removal registers a path under the ownership lock and clears
-            // it only when the deletion returns; a directory that registration
-            // still covers is not built in, even if its files are already gone.
-            // Registering this directory in the same call keeps a removal that
-            // starts while it is built away from it.
             #[cfg(feature = "testing")]
             wait_creation_hold(&self.creation_check_hold).await;
             let _creating = match self.reserve_path(directory.clone(), PathUse::Creating) {
@@ -760,10 +695,6 @@ impl ManagedWorktrees {
             )
             .await;
             if let Err(error) = added {
-                // The path and branch were free when this call checked, so a
-                // failure may belong to another actor that won the race: never
-                // remove either. Only the empty task directory this call
-                // created is ours to drop.
                 last = Some(error);
                 if let Some(parent) = directory.parent() {
                     let _ = tokio::fs::remove_dir(parent).await;
@@ -829,9 +760,11 @@ impl ManagedWorktrees {
                     self.wait_for_handoff_hold(&caller).await;
                     if !caller.is_cancelled() {
                         return Ok(Creation {
-                            worktree: Some(created),
-                            value: Some(started),
-                            guard: Some(guard),
+                            pending: Some(PendingCreation {
+                                worktree: created,
+                                value: started,
+                                guard,
+                            }),
                         });
                     }
                     started.discard().await;
@@ -867,10 +800,6 @@ impl ManagedWorktrees {
         })))
     }
 
-    /// Removes a worktree this call just added under the store's ownership
-    /// exclusion, without `--force` and with a token that cannot be cancelled.
-    /// The branch goes only after Git accepted the removal. A Session or
-    /// content that appeared since the checkout keeps both.
     async fn rollback_add(
         &self,
         repository: &Path,
@@ -926,9 +855,6 @@ impl ManagedWorktrees {
         }
     }
 
-    /// Lists the recorded directories under the managed root, joined with Git
-    /// and with the Session associations. Unregistered directories are listed
-    /// with their task id; they are never removed by `prune`.
     pub async fn list(
         &self,
         cancel: &CancellationToken,
@@ -1011,7 +937,6 @@ impl ManagedWorktrees {
             if !valid_task_id(task_id) {
                 continue;
             }
-            // A task directory is ours; a symlink there is not.
             if !tokio::fs::symlink_metadata(&entry)
                 .await
                 .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
@@ -1089,11 +1014,6 @@ impl ManagedWorktrees {
         Ok(views)
     }
 
-    /// The recorded source workspace of each Session a catalog page lists. A
-    /// Session created outside a managed worktree, or whose creation is not
-    /// recorded, has no entry. Enrichment is optional: an unavailable managed
-    /// root or a failed read leaves the page unenriched, while cancellation is
-    /// reported to the caller.
     pub(crate) async fn session_sources(
         &self,
         sessions: &[String],
@@ -1223,10 +1143,6 @@ impl ManagedWorktrees {
         view
     }
 
-    /// Selects what `prune` would delete: managed, recorded directories with
-    /// no remaining association, aged by the directory record's last use.
-    /// Unknown times never satisfy `--older-than` and count as oldest for
-    /// `--keep`; unregistered and external directories are never selected.
     pub async fn prune_selection(
         &self,
         older_than: Option<Duration>,
@@ -1317,8 +1233,6 @@ impl ManagedWorktrees {
         Ok(PruneSelection { candidates, kept })
     }
 
-    /// Deletes one managed worktree by task id, or an unregistered directory
-    /// that Git does not know. `force` overrides only the content check.
     pub async fn remove(
         self: &Arc<Self>,
         task_id: &str,
@@ -1387,8 +1301,6 @@ impl ManagedWorktrees {
                         .await?;
                         return Ok(());
                     }
-                    // The record's path may have been redirected since the
-                    // caller's check; never follow it.
                     let resolved = canonical(checked.clone()).await?;
                     if resolved != checked {
                         return Err(WorktreeError::Invalid(format!(
@@ -1546,8 +1458,6 @@ async fn git(
         .map_err(|_| WorktreeError::Git("Git returned non-UTF-8 output".into()))
 }
 
-/// Feature `testing`: arms one hold slot and answers the hold the next creation
-/// or rollback at that slot waits on.
 #[cfg(feature = "testing")]
 fn hold_creation(
     slot: &std::sync::Mutex<Option<Arc<crate::WorktreeCreationHold>>>,
@@ -1557,7 +1467,6 @@ fn hold_creation(
     hold
 }
 
-/// Feature `testing`: waits at the slot if it is armed. Feature `testing` only.
 #[cfg(feature = "testing")]
 async fn wait_creation_hold(slot: &std::sync::Mutex<Option<Arc<crate::WorktreeCreationHold>>>) {
     let hold = slot.lock().expect("creation hold").take();
@@ -1567,9 +1476,6 @@ async fn wait_creation_hold(slot: &std::sync::Mutex<Option<Arc<crate::WorktreeCr
     }
 }
 
-/// Whether Git definitively answers that `root` is not a worktree of its own.
-/// A timeout, spawn failure, cancellation or any other Git error is not an
-/// answer: the caller must not fall back to deleting the directory.
 async fn git_unregistered(root: &Path, cancel: &CancellationToken) -> Result<bool, WorktreeError> {
     let output = git_output(
         root,
@@ -1595,8 +1501,6 @@ async fn git_unregistered(root: &Path, cancel: &CancellationToken) -> Result<boo
     }))
 }
 
-/// The exit code of one Git call, for the predicates that use it as the
-/// answer (`show-ref --verify --quiet`).
 async fn git_status(
     cwd: &Path,
     args: &[&str],
@@ -1651,7 +1555,6 @@ async fn canonical(path: PathBuf) -> Result<PathBuf, WorktreeError> {
         .map_err(|error| WorktreeError::Store(format!("{}: {error}", path.display())))
 }
 
-/// Whether `path` exists; an unreadable path is an error, not absence.
 async fn path_exists(path: &Path) -> Result<bool, WorktreeError> {
     match tokio::fs::try_exists(path).await {
         Ok(exists) => Ok(exists),
@@ -1659,9 +1562,6 @@ async fn path_exists(path: &Path) -> Result<bool, WorktreeError> {
     }
 }
 
-/// Whether `path` names a directory entry, without following a symlink: a
-/// dangling `.git` link still counts, so a directory carrying one is never
-/// deleted.
 async fn entry_exists(path: &Path) -> Result<bool, WorktreeError> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(_) => Ok(true),
@@ -1670,9 +1570,6 @@ async fn entry_exists(path: &Path) -> Result<bool, WorktreeError> {
     }
 }
 
-/// A recorded root must still be a plain directory at its canonical path under
-/// the managed root. A swapped task-directory symlink makes `canonical` differ
-/// from the stored path, and the destructive cleanup must not follow it.
 async fn check_recorded_root(root: &Path, managed: &Path) -> Result<(), WorktreeError> {
     match tokio::fs::symlink_metadata(root).await {
         Ok(metadata) => {
@@ -1698,10 +1595,6 @@ async fn check_recorded_root(root: &Path, managed: &Path) -> Result<(), Worktree
     Ok(())
 }
 
-/// The Session's starting directory inside the new worktree: the mapped
-/// source-relative prefix, with every component proven not to be a symlink.
-/// A redirect would make a path outside the checkout (or a sibling subtree)
-/// the Session workspace, which worktree-access §2.2 forbids.
 async fn checked_subtree(root: &Path, relative: &Path) -> Result<PathBuf, WorktreeError> {
     let mut current = root.to_path_buf();
     for part in relative.components() {
@@ -1732,10 +1625,6 @@ async fn checked_subtree(root: &Path, relative: &Path) -> Result<PathBuf, Worktr
     Ok(subtree)
 }
 
-/// The entry-level facts that make a task directory an unregistered
-/// candidate: a plain directory under the managed root without a `.git`
-/// entry. The removal re-reads them in its own task once its path is
-/// registered as being deleted.
 async fn check_unregistered_entry(entry: &Path) -> Result<(), WorktreeError> {
     match tokio::fs::symlink_metadata(entry).await {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
@@ -1756,12 +1645,6 @@ async fn check_unregistered_entry(entry: &Path) -> Result<(), WorktreeError> {
     Ok(())
 }
 
-/// The child-level facts that make a task directory disposable: every
-/// immediate child is a plain directory at its own canonical path under the
-/// managed root without a `.git` entry, and without `force` none has content.
-/// Returns the empty children a non-force removal deletes. The unregistered
-/// condition is the absence of `.git`, so these are filesystem checks only and
-/// the removal runs them without the ownership lock.
 async fn check_unregistered_children(
     entry: &Path,
     root: &Path,
@@ -1823,10 +1706,6 @@ async fn check_unregistered_children(
     Ok(empty_children)
 }
 
-/// Every directory in the tree a removal deletes must be free of Git metadata.
-/// The walk reads entries with `symlink_metadata` and never follows a symlink,
-/// so it stays inside the task directory; a `.git` entry in any form (a
-/// directory, a gitdir file or a dangling link) refuses the whole removal.
 async fn check_unregistered_tree(entry: &Path) -> Result<(), WorktreeError> {
     let mut pending = vec![entry.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -1856,13 +1735,6 @@ async fn check_unregistered_tree(entry: &Path) -> Result<(), WorktreeError> {
     Ok(())
 }
 
-/// A task directory whose checks passed. `force` removes everything; otherwise
-/// only the plain empty subdirectories the check recorded are removed, each by
-/// name from an open directory handle on Unix, so content that appears after
-/// the check fails the removal with `worktree_in_use` instead of being deleted
-/// and a task directory or child swapped for a symlink cannot redirect the
-/// removal. A platform without that handle-relative deletion refuses the
-/// non-force removal instead of deleting by path.
 async fn remove_checked_entry(
     entry: &Path,
     empty_children: &[PathBuf],
@@ -1880,11 +1752,6 @@ async fn remove_checked_entry(
         .map_err(|error| WorktreeError::Store(format!("the removal task failed: {error}")))?
 }
 
-/// Removes the recorded empty children and then the task directory, each by
-/// name from an open directory handle. A name this removes is never resolved
-/// through a symlink, so replacing the task directory or one of its children
-/// with a symlink after the check refuses the removal instead of deleting a
-/// same-named directory outside the managed root.
 #[cfg(unix)]
 fn remove_empty_directories(entry: &Path, empty_children: &[PathBuf]) -> Result<(), WorktreeError> {
     let directory = open_plain_directory(entry)?;
@@ -1904,7 +1771,6 @@ fn remove_empty_directories(entry: &Path, empty_children: &[PathBuf]) -> Result<
     remove_entry(&parent, name, entry)
 }
 
-/// Opens `path` as a directory without following a symlink at it.
 #[cfg(unix)]
 fn open_plain_directory(path: &Path) -> Result<std::fs::File, WorktreeError> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -1920,7 +1786,6 @@ fn open_plain_directory(path: &Path) -> Result<std::fs::File, WorktreeError> {
         })
 }
 
-/// Removes the directory `name` in `directory`, only while it is empty.
 #[cfg(unix)]
 fn remove_entry(directory: &std::fs::File, name: &OsStr, path: &Path) -> Result<(), WorktreeError> {
     use std::os::fd::AsRawFd;
@@ -1945,12 +1810,6 @@ fn remove_entry(directory: &std::fs::File, name: &OsStr, path: &Path) -> Result<
     })
 }
 
-/// Refuses the non-force removal. A non-Unix target deletes a directory by
-/// path and offers no ready-made deletion of only an empty directory relative
-/// to an open directory handle, so a reparse point swapped into a path
-/// component after the check could redirect the deletion outside the managed
-/// root. `--force` removes the tree with `std::fs::remove_dir_all`, which walks
-/// it through directory handles and does not follow a reparse point inside it.
 #[cfg(not(unix))]
 fn remove_empty_directories(
     entry: &Path,
@@ -1962,9 +1821,6 @@ fn remove_empty_directories(
     )))
 }
 
-/// A recorded root that exists but Git no longer names: there is no working
-/// tree to remove. An empty directory is deleted; other content needs the
-/// caller's `--force`; the Git metadata is pruned either way.
 async fn cleanup_unregistered_root(
     repository: &Path,
     root: &Path,
@@ -2032,8 +1888,6 @@ async fn existing_directory(path: &Path) -> Result<PathBuf, WorktreeError> {
     }
 }
 
-/// Six lowercase base32 characters from a fresh UUID. The id is assigned
-/// here and is not the Session id: creation precedes the Session.
 fn task_id() -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let bytes = uuid::Uuid::new_v4().into_bytes();
@@ -2057,8 +1911,6 @@ fn valid_task_id(task_id: &str) -> bool {
             .all(|part| matches!(part, Component::Normal(_)))
 }
 
-/// The managed-worktree reply of `session.create` and `sessions.launch`: the
-/// task id, the management root, and the directory the Session starts in.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatedWorktreeReply {
@@ -2066,8 +1918,6 @@ pub struct CreatedWorktreeReply {
     pub root: String,
     pub cwd: String,
     pub repository: String,
-    /// The canonical source workspace this creation started from, as the
-    /// creation records it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_cwd: Option<String>,
     pub base: String,
@@ -2089,8 +1939,6 @@ impl CreatedWorktree {
     }
 }
 
-/// The public create callback's result: the reply, the callback's own result,
-/// and an optional peer-hosted cleanup for the Session it created.
 struct FaceOutcome {
     reply: CreatedWorktreeReply,
     result: serde_json::Value,
@@ -2118,9 +1966,6 @@ impl CreationOutcome for FaceOutcome {
     }
 }
 
-/// Decodes the SDK's `{result, discard?}` reply. A Node object with a function
-/// member crosses as an object reference; a purely data object crosses as a
-/// record or data object. All three are accepted.
 async fn start_result(
     value: BridgeValue,
 ) -> Result<(serde_json::Value, Option<Reference>), BridgeError> {
@@ -2168,7 +2013,6 @@ async fn start_result(
     }
 }
 
-/// The `managedWorktrees` data face over one generation's owner.
 struct WorktreeFace(Arc<ManagedWorktrees>);
 
 fn worktree_failure(error: WorktreeError) -> rutis_bridge::session::Error {
@@ -2336,12 +2180,12 @@ impl HostDispatch for WorktreeFace {
     }
 }
 
-/// The `worktree` management namespace: host commands that never take part in
-/// Permission approval and are never served to a paired device.
 pub struct ManagedWorktreesPlugin {
     sessions: Key<SessionStore>,
     methods: Key<ManagementMethods>,
     root: PathBuf,
+    #[cfg(feature = "testing")]
+    probe: Option<Arc<crate::AssemblyProbe>>,
 }
 
 impl ManagedWorktreesPlugin {
@@ -2350,7 +2194,15 @@ impl ManagedWorktreesPlugin {
             sessions: names.key()?,
             methods: names.key()?,
             root: home.join("worktrees"),
+            #[cfg(feature = "testing")]
+            probe: None,
         })
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn with_probe(mut self, probe: Option<Arc<crate::AssemblyProbe>>) -> Self {
+        self.probe = probe;
+        self
     }
 }
 
@@ -2366,12 +2218,17 @@ impl DynPlugin for ManagedWorktreesPlugin {
             let sessions = ctx.require_at(&self.sessions)?;
             let methods = ctx.require_at(&self.methods)?;
             let managed = Arc::new(ManagedWorktrees::new(self.root.clone(), sessions));
+            #[cfg(feature = "testing")]
+            if let Some(probe) = &self.probe {
+                probe.hold_provider().await;
+            }
             ctx.provide_as::<ManagedWorktrees>(managed.clone())?;
             ctx.provide_at(
                 host_key("managedWorktrees"),
                 Arc::new(WorktreeFace(managed.clone())) as Arc<dyn HostDispatch>,
             )?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "worktree",
                 vec![
@@ -2485,7 +2342,6 @@ struct PruneParams {
     older_than: Option<String>,
     #[serde(default)]
     keep: Option<usize>,
-    /// The preview's task ids; an apply removes exactly these, rechecked.
     #[serde(default)]
     task_ids: Vec<String>,
     #[serde(default)]
@@ -2512,7 +2368,6 @@ struct PruneReply {
     candidates: Vec<WorktreeView>,
     kept: Vec<KeptWorktree>,
     removed: Vec<String>,
-    /// The candidates an apply could not remove; each keeps its record.
     failed: Vec<PruneFailure>,
 }
 
@@ -2524,7 +2379,6 @@ struct PruneFailure {
     message: String,
 }
 
-/// A count and a unit, `30d`, `12h` or `5m`, as `session cleanup` accepts.
 fn parse_duration(text: &str) -> Result<Duration, RpcError> {
     let mut chars = text.chars();
     let unit = chars
@@ -2557,8 +2411,6 @@ mod tests {
         path
     }
 
-    /// Content that appears in the task directory after the check must refuse
-    /// the non-force removal instead of being deleted with the directory.
     #[cfg(unix)]
     #[tokio::test]
     async fn content_that_appears_after_the_check_is_not_deleted() {
@@ -2578,8 +2430,6 @@ mod tests {
         std::fs::remove_dir_all(&entry).unwrap();
     }
 
-    /// A task directory swapped for a symlink after the check must not
-    /// redirect the recorded empty child removal outside the managed root.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_swapped_task_directory_does_not_redirect_the_removal() {
@@ -2602,8 +2452,6 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
-    /// A child swapped for a symlink after the check is not followed: the
-    /// directory it names is left alone.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_swapped_child_does_not_redirect_the_removal() {
@@ -2626,8 +2474,6 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
-    /// Content that appears in a subdirectory the check recorded as empty must
-    /// refuse the removal before that subdirectory is deleted.
     #[cfg(unix)]
     #[tokio::test]
     async fn content_that_appears_in_a_checked_child_is_not_deleted() {
@@ -2647,8 +2493,6 @@ mod tests {
         std::fs::remove_dir_all(&entry).unwrap();
     }
 
-    /// A cancelled read must report interruption even when the optional root
-    /// is unavailable; an active read is the only one that falls back.
     #[tokio::test]
     async fn a_cancelled_root_lookup_reports_interruption_instead_of_falling_back() {
         let cancel = CancellationToken::new();
@@ -2661,8 +2505,6 @@ mod tests {
         assert!(matches!(result, Err(WorktreeError::Interrupted(_))));
     }
 
-    /// An active read keeps the optional enrichment: an unavailable root
-    /// leaves the rows unenriched rather than failing the read.
     #[tokio::test]
     async fn an_active_root_lookup_falls_back_when_the_root_is_unavailable() {
         let result = managed_root(
@@ -2673,8 +2515,6 @@ mod tests {
         assert_eq!(result.unwrap(), None);
     }
 
-    /// Cancellation abandons a lookup that never answers instead of waiting
-    /// for it.
     #[tokio::test]
     async fn a_pending_root_lookup_is_abandoned_on_cancellation() {
         let cancel = CancellationToken::new();

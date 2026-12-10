@@ -6,22 +6,16 @@ pub type Result<T> = std::result::Result<T, AgentError>;
 pub enum AgentError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
-    /// The resource is still in use: an association, a workspace, or a path
-    /// another operation is changing now.
     #[error("{0} is in use")]
     InUse(String),
     #[error("{0} is closed")]
     Closed(String),
     #[error("unknown branch: {0}")]
     UnknownBranch(String),
-    /// A submit check refused the input: the message is the caller's answer.
     #[error("{0}")]
     InputBlocked(String),
-    /// The line has ended: it accepts no input and no new operation.
     #[error("branch has ended: {0}")]
     BranchEnded(String),
-    /// The tree refused an operation on a line for the named reason; the
-    /// refusal's code is what the protocol answers.
     #[error("{message}")]
     BranchRefused {
         refusal: BranchRefusal,
@@ -29,26 +23,18 @@ pub enum AgentError {
     },
     #[error("storage: {0}")]
     Storage(String),
-    /// The backend reported contention. Only the caller knows whether retrying is safe.
     #[error("storage: {0}")]
     StorageBusy(String),
-    /// A write was accepted, but its publication or required outcome was not
-    /// confirmed. Callers must reconcile committed state before retrying.
     #[error("{0}")]
     PublicationUnknown(String),
     #[error("initialization failed: {0}")]
     Build(String),
     #[error("operation cancelled: {0}")]
     Cancelled(String),
-    /// A capability the operation needs is reloading; the operation did not run.
     #[error("{0} is reloading")]
     Reloading(String),
-    /// More than one input on the branch has this submission id, written
-    /// before branches accepted each id once; nothing was written.
     #[error("more than one input has submission id {0}")]
     AmbiguousSubmission(String),
-    /// A batch's submission ids are partly committed on the branch and partly
-    /// not; nothing was written. The message lists the uncommitted ids.
     #[error("some inputs of the batch have committed on the branch and some have not: {0}")]
     PartialSubmission(String),
     #[error("{component}: {message}")]
@@ -59,12 +45,10 @@ pub enum AgentError {
     Multiple(Vec<AgentError>),
 }
 
-/// A failure reported to a Session. Framework failures carry their diagnostic text.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SessionFault {
     InvalidInput(String),
-    /// A submit check refused the input.
     InputBlocked(String),
     Closed(String),
     UnknownBranch(String),
@@ -142,36 +126,18 @@ impl From<SessionFault> for AgentError {
     }
 }
 
-/// Why the tree refused an operation on a line, named the way the protocol
-/// names it: the codes `session.branch_set_default` answers as its `appError`
-/// and the codes the branch tool answers as its own result
-/// ([timeline branches §11](../../../docs/design/timeline-branches.md#11-the-branch-tool),
-/// [§14](../../../docs/design/timeline-branches.md#14-clients)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchRefusal {
-    /// The target is already the Session's default branch.
     AlreadyDefault,
-    /// The target cannot be the default branch: a plugin line, or a line a
-    /// client opened before `FORMAT` 53.
     NotSelectable,
-    /// The target or an ancestor of it is ending or ended, so an end already
-    /// on its way to it wins.
     Protected,
-    /// The target cannot end: the current default branch, or an ancestor of
-    /// the default branch. The root's own refusal is the operation's input
-    /// error, which its callers already answer.
     CannotEnd,
-    /// The caller may not open a line: only the root, and the current default
-    /// branch, open one.
     NotOpener,
-    /// The Session holds its limit of open tool lines, counting the admitted
-    /// reservations.
     LimitReached,
 }
 
 impl BranchRefusal {
-    /// The code the protocol answers this refusal with.
     pub fn code(self) -> &'static str {
         match self {
             Self::AlreadyDefault => "branch_already_default",
@@ -189,7 +155,6 @@ impl AgentError {
         matches!(self, Self::Storage(_) | Self::StorageBusy(_))
     }
 
-    /// The tree's refusal of an operation on a line.
     pub fn refused(refusal: BranchRefusal, message: impl Into<String>) -> Self {
         Self::BranchRefused {
             refusal,
@@ -203,11 +168,6 @@ impl AgentError {
         }
     }
     pub fn aggregate(errors: Vec<Self>) -> Result<()> {
-        // A cached rutis failure can be observed through both construction and
-        // parent cleanup. Merge those observations by Arc identity, never text
-        // (lifecycle.md §3); collect only clones existing Arcs and must not
-        // allocate new error Arcs that could reuse an address of an already
-        // expanded wrapper.
         fn collect(
             error: AgentError,
             seen: &mut HashSet<*const rutis::host::ErrorKind>,
@@ -261,9 +221,6 @@ impl AgentError {
     pub fn with_cleanup(self, cleanup: Self) -> Self {
         Self::aggregate(vec![self, cleanup]).expect_err("construction and cleanup failed")
     }
-    /// Drops the causes a close answers itself, a cancelled or closed scope,
-    /// and keeps what failed besides them: a build the close interrupted
-    /// reports its cleanup failures.
     pub(crate) fn without_cancellation(self) -> Option<Self> {
         match self {
             Self::Cancelled(_) | Self::Closed(_) => None,
@@ -283,7 +240,6 @@ impl AgentError {
     }
 }
 
-/// Renders a caught panic payload into a diagnostic message.
 pub fn panic_message(value: Box<dyn std::any::Any + Send>) -> String {
     if let Some(message) = value.downcast_ref::<String>() {
         message.clone()
@@ -306,5 +262,12 @@ impl From<rutis::host::CallError> for AgentError {
 impl From<Arc<rutis::host::ErrorKind>> for AgentError {
     fn from(error: Arc<rutis::host::ErrorKind>) -> Self {
         Self::Framework(error)
+    }
+}
+
+impl std::fmt::Display for SessionFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let error = AgentError::from(self.clone());
+        write!(f, "{error}")
     }
 }

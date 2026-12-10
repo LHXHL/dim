@@ -1,4 +1,3 @@
-//! Native Rust samples for verification against the frozen TypeScript types.
 use dim_agent_types::*;
 use std::sync::Arc;
 
@@ -231,7 +230,6 @@ fn native_events() -> Vec<AgentEvent> {
         .collect()
 }
 
-/// Rust-only extensions beyond the frozen union (ADR agent-029); the v1 boundary filters them.
 fn extension_events() -> Vec<AgentEvent> {
     let kinds = vec![
         EventKind::ToolUseStart(ToolUseStartData {

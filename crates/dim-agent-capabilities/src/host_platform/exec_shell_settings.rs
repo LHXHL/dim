@@ -31,8 +31,6 @@ impl From<FileError> for ExecShellSettingsError {
     }
 }
 
-/// What `execShellSettingsHost.update` selects. An absent `executablePath`
-/// restores automatic detection.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateExecShellSettings {
@@ -81,10 +79,6 @@ fn optional_bytes(
     }
 }
 
-/// The `execShellSettingsHost` face: `read` and `update` are its operations,
-/// served under the name for any language and called directly by a Rust reader
-/// through the binding that holds it. It owns the persisted shell preference
-/// and no process.
 #[derive(Clone)]
 pub struct ExecShellSettingsHost {
     storage: Option<(Arc<FileStorage>, usize, PathBuf)>,
@@ -140,7 +134,6 @@ impl ExecShellSettingsHost {
     }
 }
 
-/// Aborts the bridge task however the operation returns, including on `?`.
 struct CancelWaiter(tokio::task::JoinHandle<()>);
 
 impl Drop for CancelWaiter {
@@ -151,8 +144,6 @@ impl Drop for CancelWaiter {
 
 #[rutis::service]
 impl ExecShellSettingsHost {
-    /// Reads the persisted preference and detected choices without changing
-    /// running shells.
     pub async fn read(
         &self,
         _request: crate::port_faces::Empty,
@@ -182,9 +173,6 @@ impl ExecShellSettingsHost {
         }
     }
 
-    /// Atomically selects an available shell, or automatic detection when the
-    /// path is absent. New invocations read this preference; existing processes
-    /// keep their shell.
     pub async fn update(
         &self,
         request: UpdateExecShellSettings,

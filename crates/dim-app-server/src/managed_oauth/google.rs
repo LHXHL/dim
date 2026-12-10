@@ -234,7 +234,6 @@ const fn present(value: Option<&'static str>) -> Option<&'static str> {
     }
 }
 
-// Public packages keep the plan provider disabled pending Google client acceptance.
 pub(crate) const CLIENT: Option<(&str, &str)> =
     if present(option_env!("DIM_RELEASE_BUILD")).is_some() {
         None
@@ -358,7 +357,8 @@ pub(crate) fn provide(
         attempt_id: Uuid,
         callback_url: Url,
     }
-    methods.register(
+    crate::methods::ManagementMethods::register_handler(
+        methods,
         ctx,
         NAMESPACE,
         [

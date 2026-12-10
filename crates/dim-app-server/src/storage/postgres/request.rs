@@ -66,8 +66,6 @@ impl Batch {
         let parent = |key: &str| self.parents.get(key).and_then(Option::as_deref);
         let mut frontier: Vec<&str> = self.roots.iter().map(String::as_str).collect();
         let mut missing = HashSet::new();
-        // A new tail and its stored parent usually fit in the first probe. Larger
-        // fresh suffixes grow the window until we meet an already durable ancestor.
         let mut window = 2;
         while !frontier.is_empty() {
             let mut probes = HashSet::new();
@@ -99,7 +97,6 @@ impl Batch {
             window = (2 * window).min(256);
         }
         let mut missing: Vec<_> = missing.into_iter().collect();
-        // Concurrent branches insert common addresses in the same lock order.
         missing.sort_unstable();
         for keys in missing.chunks(128) {
             let rows = keys.iter().map(|k| &self.rows[*k]);
@@ -112,7 +109,6 @@ impl Batch {
     }
 }
 
-// Slot zero belongs to the event. Following slots belong to request drafts in trace order.
 pub(super) type Refs = Vec<Option<ListReferences>>;
 pub(super) fn roots(refs: &ListReferences) -> impl Iterator<Item = &String> {
     refs.list.iter().chain(&refs.tools).chain(&refs.system)

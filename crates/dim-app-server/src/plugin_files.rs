@@ -1,9 +1,3 @@
-//! Plugin-owned files under one host root: versioned text records and raw bytes.
-//!
-//! `pluginFiles` is a data face on [`PluginFiles`]. Each operation names a path
-//! relative to the configured root; there is no scope or lease object. Text
-//! transactions run through FileStorage's `update`, so the change runs under
-//! the file's key and a `None` text writes nothing.
 use dim_agent_capabilities::file_storage::{
     Bytes, EntryKind, FileError, FileStorage, PathRequest, Permissions, ReadRequest, RootRef,
     UpdateRequest, WriteRequest,
@@ -22,13 +16,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const FORMAT_VERSION: u32 = 1;
 
-/// The largest file a whole-buffer operation accepts. 8 MiB bounds one
-/// allocation and leaves room for both sides' copies; `write` and `read` page
-/// without this limit.
 pub const MAX_WHOLE_FILE_BYTES: usize = 8 * 1024 * 1024;
-/// One page read, matching FileStorage's page size.
 pub const PAGE_BYTES: u64 = 64 * 1024;
-/// The largest inner text a record may hold; its envelope adds a few bytes.
 pub const MAX_TEXT_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
@@ -38,8 +27,6 @@ struct StoredFile {
     text: String,
 }
 
-/// What one `withLock` change returns: the replacement text (`None` keeps the
-/// file as it is) and the value the operation answers.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WithLockChange {
@@ -83,24 +70,18 @@ pub struct WriteRequestBytes {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadReply {
-    /// `None` when the file is absent.
     pub data: Option<Bytes>,
     pub size: u64,
     pub eof: bool,
 }
 
-/// One entry of a [`PluginFiles::list`] result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginFileEntry {
-    /// The entry's path relative to the authorized root, ready to pass to
-    /// another operation.
     pub name: String,
-    /// What the entry is, without following links.
     pub kind: EntryKind,
 }
 
-/// Why a file operation did not run or did not commit.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize)]
 #[serde(tag = "code", content = "message", rename_all = "snake_case")]
 pub enum PluginFileError {
@@ -110,16 +91,10 @@ pub enum PluginFileError {
     Cancelled,
     #[error("the file path is outside the authorized root")]
     InvalidPath,
-    /// The file cannot be used by this operation and is left unchanged: not a
-    /// version 1 text envelope for a text transaction, or larger than
-    /// [`MAX_WHOLE_FILE_BYTES`] for a whole-buffer operation.
     #[error("the stored file cannot be used by this operation; it is left unchanged")]
     InvalidData,
-    /// The change callback failed with `reason`; the file is unchanged.
     #[error("{message}")]
     Rejected { reason: String, message: String },
-    /// The change was applied and visible, but its durability could not be
-    /// confirmed.
     #[error("the file changed, but its durability could not be confirmed: {0}")]
     Unsynced(String),
     #[error("file operation failed: {0}")]
@@ -164,11 +139,6 @@ fn file_error(error: FileError) -> PluginFileError {
     }
 }
 
-/// The name of `leaf` under `prefix`, as these operations spell relative
-/// names: the components the storage resolved, joined by `/`, with `leaf`
-/// appended. The prefix is read component by component, so on Unix a
-/// backslash stays part of a component and on Windows it separates; no
-/// component can contain `/`, so a returned name always round-trips.
 fn join_name(prefix: &Path, leaf: &str) -> String {
     let mut name = prefix
         .components()
@@ -225,7 +195,6 @@ struct Files {
     tasks: TaskTracker,
 }
 
-/// Plugin-owned files under the configured root.
 pub struct PluginFiles(Arc<Files>);
 
 impl PluginFiles {
@@ -258,7 +227,6 @@ impl PluginFiles {
             .into_owned())
     }
 
-    /// Runs one operation after admission, so close waits for it.
     async fn run<T, F, Fut>(&self, operation: F) -> Result<T, PluginFileError>
     where
         T: Send + 'static,
@@ -287,10 +255,6 @@ impl PluginFiles {
 
 #[rutis::service(name = "pluginFiles")]
 impl PluginFiles {
-    /// Runs `change` on the inner text of `name` under the file's key. A
-    /// missing file passes `None`; the returned text replaces the record, and
-    /// `None` keeps the file as it is. The answered value is the change's
-    /// `value`.
     pub async fn with_lock<F>(
         &self,
         caller: &Ctx,
@@ -354,8 +318,6 @@ impl PluginFiles {
         .await
     }
 
-    /// One page of `name`: at most 64 KiB from `offset`. An absent file
-    /// answers `data: null`; `offset > size` is `invalid`.
     pub async fn read(&self, request: Read) -> Result<ReadReply, PluginFileError> {
         if request.length == 0 || request.length > PAGE_BYTES {
             return Err(PluginFileError::InvalidData);
@@ -380,8 +342,6 @@ impl PluginFiles {
         .await
     }
 
-    /// The whole bytes of `name`, or `None` when it is absent. Over
-    /// [`MAX_WHOLE_FILE_BYTES`] fails with [`PluginFileError::InvalidData`].
     pub async fn read_bytes(&self, request: NameRequest) -> Result<Option<Bytes>, PluginFileError> {
         let path = self.path(&request.name).await?;
         self.run(move |files| async move {
@@ -399,8 +359,6 @@ impl PluginFiles {
         .await
     }
 
-    /// Replaces `name` with `bytes`, at most [`MAX_WHOLE_FILE_BYTES`],
-    /// atomically under the file's key.
     pub async fn replace_bytes(
         &self,
         caller: &Ctx,
@@ -437,8 +395,6 @@ impl PluginFiles {
         .await
     }
 
-    /// Replaces `name` with the chunks `source` yields, one at a time, under
-    /// the file's key. No text envelope is involved.
     pub async fn write<F>(
         &self,
         caller: &Ctx,
@@ -472,8 +428,6 @@ impl PluginFiles {
         .await
     }
 
-    /// Makes `name` an existing directory beneath the root, creating every
-    /// missing parent, and answers its absolute path.
     pub async fn create_directory(&self, request: NameRequest) -> Result<String, PluginFileError> {
         let path = self.path(&request.name).await?;
         self.run(move |files| async move {
@@ -487,10 +441,6 @@ impl PluginFiles {
         .await
     }
 
-    /// The entries directly under `prefix`, sorted by name and named relative
-    /// to the root. One level; a directory entry is listed, not entered. An
-    /// entry whose name is not UTF-8 is omitted, because these operations
-    /// address names as strings.
     pub async fn list(
         &self,
         request: ListRequest,
@@ -517,9 +467,6 @@ impl PluginFiles {
         .await
     }
 
-    /// Removes `name`: a file, or a directory and everything beneath it.
-    /// Waits for a writer's key until cancellation; an absent entry counts as
-    /// removed.
     pub async fn remove(&self, caller: &Ctx, request: NameRequest) -> Result<(), PluginFileError> {
         let path = self.path(&request.name).await?;
         let caller = caller.clone();
@@ -538,7 +485,6 @@ impl PluginFiles {
     }
 }
 
-/// The composition root chooses the authorized root; JS cannot register roots.
 #[derive(Clone)]
 pub struct PluginFilesPlugin {
     root: usize,

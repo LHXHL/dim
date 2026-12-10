@@ -16,13 +16,8 @@ fn error_name(value: &Value) -> &str {
     value["error"]["data"]["appError"].as_str().unwrap()
 }
 
-/// The part's name, which carries the private configuration that must never
-/// leave the server.
 const PRIVATE_NAME: &str = "test.fail-child-build /private/config token=test-secret";
 
-/// Fails its own build once the test arms it, with a message that names the
-/// private configuration: a required part that fails to build fails the
-/// mounter that mounts it, so the branch creation fails in every build.
 struct FailChildBuild(rutis::host::Key<dim_agent_runtime::BranchLifecycle>);
 impl FailChildBuild {
     fn new(names: &dim_agent_runtime::Names<'_>) -> rutis::Result<Self> {

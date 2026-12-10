@@ -313,9 +313,6 @@ fn plan_refusal() -> Response {
         .into_response()
 }
 
-/// The synthetic plan endpoint answers by the turn's own prompt: the tool
-/// result proves the function result came back, and the renewal and rejection
-/// turns show which bearer the transport sent.
 async fn plan(
     State(state): State<FixtureState>,
     headers: HeaderMap,
@@ -384,7 +381,6 @@ struct Turn {
     stop: Option<ModelStopReason>,
 }
 
-/// A retried attempt replaces the failed one, as the model flow does.
 impl RetryObserver for Turn {
     fn retrying(&mut self) {
         *self = Self::default();
@@ -590,9 +586,6 @@ async fn google_ultra_plan_entry_tool_turn_renewal_and_rejection_have_no_paid_fa
         request
     };
 
-    // The signed-in account runs an ordinary coding turn: the plan model asks
-    // for a local tool, the tool runs, and its result goes back on the plan
-    // route.
     let first = run_turn(
         &host,
         &resolver,
@@ -653,8 +646,6 @@ async fn google_ultra_plan_entry_tool_turn_renewal_and_rejection_have_no_paid_fa
     assert_eq!(tool_turn.text, "tool result: synthetic-tool-input");
     assert_eq!(tool_turn.stop, Some(ModelStopReason::EndTurn));
 
-    // The plan route rejects the credential. The product refreshes it once and
-    // continues on the renewed bearer, without any paid route.
     let renewed_turn = run_turn(
         &host,
         &resolver,
@@ -687,7 +678,6 @@ async fn google_ultra_plan_entry_tool_turn_renewal_and_rejection_have_no_paid_fa
     ));
     assert!(denied.to_string().contains("plan eligibility denied"));
     assert_eq!(grant.lock().unwrap().refreshes, 1);
-    // A second 401 after refresh is terminal and clears the local account.
     let error = run_turn(
         &host,
         &resolver,

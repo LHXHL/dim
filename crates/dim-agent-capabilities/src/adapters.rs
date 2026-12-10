@@ -1,4 +1,3 @@
-//! Deterministic in-process hosts for prototype and transport tests.
 use crate::{host::*, tool_registry::definition};
 use dim_agent_runtime::{Names, SessionConfig, SessionScope};
 use dim_agent_types::*;
@@ -7,13 +6,10 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// Maximum UTF-8 text or serialized tool-call bytes emitted by a mock host.
-/// Event envelopes and JSON escaping of text are accounted for separately.
 pub const MAX_MOCK_OUTPUT_BYTES: usize = 1024 * 1024;
 
 pub struct EchoModel;
 impl EchoModel {
-    /// Selects the latest mock command or tool result, skipping runtime state and rules.
     pub fn last_message(request: &ModelRequest) -> Option<&Message> {
         let operator = match request
             .metadata

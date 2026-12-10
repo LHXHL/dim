@@ -1,12 +1,3 @@
-//! Submitting a Modality task, waiting for it and fetching its results
-//! (Modality A.3, A.5).
-//!
-//! `modality.task.wait` returns at its own timeout with the record, so the
-//! CLI repeats the call while the state is not terminal; an OCR of a long
-//! document may run for half an hour, and Ctrl+C is the way out. Progress is
-//! drawn on stderr and only when stderr is a terminal, so a pipe stays clean
-//! and stdout carries the record (or the id) alone.
-
 use super::{Modality, refusal};
 use crate::Result;
 use crate::args::ModalityFlags;
@@ -18,32 +9,21 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
-/// The longest one wait asks for; a longer task is waited for in several
-/// calls (A.3).
 pub(crate) const WAIT_MS: u64 = 600_000;
 
-/// The largest chunk one `modality.task.result` call returns (A.3).
 const CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Where a command writes: its stdout, its stderr, and the two flags that
-/// decide what goes there.
 pub(crate) struct Output<'a> {
     pub out: &'a mut dyn Write,
     pub err: &'a mut dyn Write,
-    /// `--json`: print the task record instead of the command's own lines.
     pub json: bool,
-    /// Whether progress may be drawn: only a terminal keeps the stream
-    /// readable (A.5).
     pub progress: bool,
 }
 
-/// Whether `state` ends a task (A.4).
 pub(crate) fn terminal(state: &str) -> bool {
     matches!(state, "succeeded" | "failed" | "cancelled" | "interrupted")
 }
 
-/// Submits one task, then waits for it unless `--no-wait`, and applies the
-/// outcome (A.5, D5, D6).
 pub(crate) async fn submit(
     modality: &mut Modality<'_>,
     request: Value,
@@ -53,8 +33,6 @@ pub(crate) async fn submit(
     let record = modality.submit(request).await?;
     let id = task_id(&record)?.to_owned();
     if flags.no_wait {
-        // `--json` changes only what is printed: the queued record, or the
-        // id alone (D5).
         if output.json {
             line(output.out, &serde_json::to_string(&record)?)?;
         } else {
@@ -63,7 +41,6 @@ pub(crate) async fn submit(
         return Ok(0);
     }
     let Some(record) = wait(modality, &id, output).await? else {
-        // The first Ctrl+C stops waiting; the task continues (A.5, A8).
         line(output.out, &id)?;
         line(output.err, "Stopped waiting; the task continues.")?;
         return Ok(130);
@@ -72,9 +49,6 @@ pub(crate) async fn submit(
     finish(modality, record, Some(&out), output).await
 }
 
-/// Waits for `task_id` until it is terminal, one `modality.task.wait` call at
-/// a time, and renders the progress the daemon sends. `None` means Ctrl+C
-/// stopped the wait.
 pub(crate) async fn wait(
     modality: &mut Modality<'_>,
     task_id: &str,
@@ -100,8 +74,6 @@ pub(crate) async fn wait(
                     {
                         render_progress(output, &params["data"])?;
                     }
-                    // No other request is in flight while a task is waited
-                    // for, so a message for one cannot arrive here.
                     _ => {}
                 }
             }
@@ -119,7 +91,6 @@ pub(crate) async fn wait(
     }
 }
 
-/// Draws one progress report: its fraction, its message, or both.
 fn render_progress(output: &mut Output<'_>, data: &Value) -> Result<()> {
     if !output.progress {
         return Ok(());
@@ -131,7 +102,6 @@ fn render_progress(output: &mut Output<'_>, data: &Value) -> Result<()> {
     Ok(())
 }
 
-/// One progress report as text: its fraction, its message, or both.
 pub(crate) fn progress_text(data: &Value) -> String {
     let mut text = String::new();
     if let Some(fraction) = data["fraction"].as_f64() {
@@ -146,9 +116,6 @@ pub(crate) fn progress_text(data: &Value) -> String {
     text
 }
 
-/// Applies a terminal record: its results are written under `out` when one is
-/// given, `--json` prints the record, and the exit code follows D6 —
-/// succeeded 0, failed 2, cancelled 130, interrupted 1.
 pub(crate) async fn finish(
     modality: &mut Modality<'_>,
     record: Value,
@@ -211,7 +178,6 @@ pub(crate) async fn finish(
     })
 }
 
-/// `code: message` when a code is stated, the message alone otherwise.
 fn nonempty<'a>(code: &'a str, message: &'a str) -> String {
     if code.is_empty() {
         message.to_owned()
@@ -220,24 +186,16 @@ fn nonempty<'a>(code: &'a str, message: &'a str) -> String {
     }
 }
 
-/// What writing a result set did.
 pub(crate) enum Written {
-    /// Every file was placed; these are the paths, in the record's order.
     Files(Vec<PathBuf>),
-    /// The first Ctrl+C stopped the transfer: the temporary is gone and no
-    /// target was touched.
     Stopped,
 }
 
-/// What reading a result file into memory did.
 pub(crate) enum Read {
     Bytes(Vec<u8>),
-    /// The first Ctrl+C stopped the read.
     Stopped,
 }
 
-/// A stopped transfer's answer: the task id, the sentence naming the command
-/// that fetches the results, and exit 130.
 pub(crate) fn stopped_transfer(output: &mut Output<'_>, id: &str) -> Result<i32> {
     line(output.out, id)?;
     line(
@@ -250,9 +208,6 @@ pub(crate) fn stopped_transfer(output: &mut Output<'_>, id: &str) -> Result<i32>
     Ok(130)
 }
 
-/// Writes every result file under `out`; the first Ctrl+C stops the whole
-/// set. No target is replaced, and a file already placed stays when a later
-/// one stops the command.
 pub(crate) async fn write_results(
     modality: &mut Modality<'_>,
     task: &Value,
@@ -268,8 +223,6 @@ pub(crate) async fn write_results(
     if files.is_empty() {
         return Ok(Written::Files(Vec::new()));
     }
-    // A result name is one path component: a name that is a directory or an
-    // absolute path never decides where a file lands (A.4).
     for name in &files {
         if !one_component(name) {
             return Err(format!("{name} is not a result file name").into());
@@ -290,16 +243,11 @@ pub(crate) async fn write_results(
     Ok(Written::Files(written))
 }
 
-/// Whether `name` is exactly one normal path component.
 pub(super) fn one_component(name: &str) -> bool {
     let mut components = Path::new(name).components();
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
-/// Refuses to write any of `names` when one of them exists: a second run in
-/// the same directory would otherwise replace the first run's results. The
-/// task keeps its files, and the message names the command that fetches them
-/// into another directory (D1).
 pub(super) fn check_targets(out: &Path, names: &[String], id: &str) -> Result<()> {
     let existing: Vec<&str> = names
         .iter()
@@ -312,7 +260,6 @@ pub(super) fn check_targets(out: &Path, names: &[String], id: &str) -> Result<()
     Err(refused(&existing, id))
 }
 
-/// The refusal a target that exists, or appeared while a transfer ran, gets.
 fn refused(names: &[&str], id: &str) -> crate::Error {
     format!(
         "{} already exists; nothing was written. Fetch the results into another directory: \
@@ -322,9 +269,6 @@ fn refused(names: &[&str], id: &str) -> crate::Error {
     .into()
 }
 
-/// The temporary a transfer writes. Dropping it before the file is placed
-/// removes it, so a stopped or failed transfer leaves nothing behind; after
-/// the file is placed the same drop removes only the second link.
 struct Partial(PathBuf);
 
 impl Drop for Partial {
@@ -333,8 +277,6 @@ impl Drop for Partial {
     }
 }
 
-/// Reads one result file in chunks into a temporary sibling and places it
-/// under the target name.
 async fn transfer(
     modality: &mut Modality<'_>,
     task_id: &str,
@@ -374,11 +316,6 @@ async fn transfer(
     place(&partial.0, path, name, task_id)
 }
 
-/// Places the transferred file under its target name without replacing
-/// anything. A hard link is tried first because it publishes the complete
-/// file at once. The copy is the fallback where hard links are unsupported,
-/// and it never replaces a file; during that copy the target may briefly be
-/// visible incomplete, which is the cost on such file systems.
 fn place(partial: &Path, path: &Path, name: &str, id: &str) -> Result<()> {
     match std::fs::hard_link(partial, path) {
         Ok(()) => Ok(()),
@@ -389,11 +326,6 @@ fn place(partial: &Path, path: &Path, name: &str, id: &str) -> Result<()> {
     }
 }
 
-/// The fallback where hard links are unsupported: the target is created with
-/// `create_new` (`O_EXCL` on Unix, `CREATE_NEW` on Windows), so an existing
-/// file is refused rather than replaced, and the temporary's bytes are copied
-/// into it. A copy that fails removes the target this call created, which it
-/// owns.
 pub(super) fn copy_in_place(partial: &Path, path: &Path, name: &str, id: &str) -> Result<()> {
     let mut target = match std::fs::File::create_new(path) {
         Ok(file) => file,
@@ -413,7 +345,6 @@ pub(super) fn copy_in_place(partial: &Path, path: &Path, name: &str, id: &str) -
     Ok(())
 }
 
-/// The sibling a transfer writes before it renames it into place.
 fn partial_path(path: &Path) -> PathBuf {
     let name = path
         .file_name()
@@ -434,8 +365,6 @@ fn line(writer: &mut dyn Write, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reads one whole result file into memory, which the first Ctrl+C stops;
-/// only for a file already known to be small (A.3).
 pub(crate) async fn read_result(
     modality: &mut Modality<'_>,
     task_id: &str,

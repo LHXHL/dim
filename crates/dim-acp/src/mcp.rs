@@ -1,4 +1,3 @@
-//! One disposable native MCP binding per Gateway/Session, never shared settings.
 use crate::rpc::{self, Rpc};
 use agent_client_protocol::{Error, schema::v1 as acp};
 use serde_json::{Value, json};

@@ -67,8 +67,6 @@ pub async fn write(
     }
 }
 
-/// Writes the export to `out` as the read's pages arrive, so it holds one page
-/// instead of the whole history.
 async fn stream(
     client: &mut Client,
     session_id: &str,
@@ -89,14 +87,9 @@ async fn stream(
     }
 }
 
-/// Writes the JSON document as the pages arrive. `sessionId`, `branchId` and
-/// `through` precede `events`, so the document header is written when the read
-/// reports its watermark, before the first page's events.
 struct Json<'a, W: Write> {
     out: &'a mut W,
     session_id: &'a str,
-    /// Whether no event has been written yet: the first takes no separator,
-    /// and an array that stays empty closes on its opening line.
     first: bool,
 }
 
@@ -143,11 +136,8 @@ impl<W: Write> HistorySink for Json<'_, W> {
     }
 }
 
-/// Writes the Markdown document as the pages arrive.
 struct Markdown<'a, W: Write> {
     out: &'a mut W,
-    /// The `text` or `thinking` run already opened, by name and request, so
-    /// consecutive deltas of one run share its heading.
     text_request: Option<(String, String)>,
 }
 
@@ -191,8 +181,6 @@ impl<W: Write> HistorySink for Markdown<'_, W> {
                     self.out.write_all(b"\n\n### User\n\n")?;
                     for (index, block) in user.content.iter().enumerate() {
                         match block {
-                            // Only a hook's context leaves the section; a loaded
-                            // Skill's block stays here, as it always has.
                             ContentBlock::Text { text }
                                 if markup::runtime_element(index, text) == Some("dim-hooks") => {}
                             ContentBlock::Text { text } | ContentBlock::Attachment { text, .. } => {
@@ -269,7 +257,6 @@ impl<W: Write> HistorySink for Markdown<'_, W> {
     }
 }
 
-/// Creates an export file: never an existing path, private on Unix.
 fn create(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -281,8 +268,6 @@ fn create(path: &Path) -> Result<File> {
     Ok(options.open(path)?)
 }
 
-/// `dimcode export`: the App Server binary's one-shot Timeline export of
-/// the database, without a daemon (Timeline export design §7).
 pub async fn timeline(
     options: &Options,
     session_id: &str,
@@ -332,7 +317,6 @@ pub async fn timeline(
     result
 }
 
-/// Runs the export and returns its error line as the error.
 async fn run_export(command: &mut tokio::process::Command) -> Result<()> {
     let output = command.spawn()?.wait_with_output().await?;
     if output.status.success() {

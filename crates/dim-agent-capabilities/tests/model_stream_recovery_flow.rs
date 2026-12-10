@@ -1,7 +1,9 @@
+use crate::support;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, MockTools},
     defaults,
     host::*,
+    model_provider::ModelProgress,
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::chain_events;
@@ -18,14 +20,11 @@ use std::{
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-/// The interval `output.rs` shows thinking progress at.
-const THINKING_SHOW_INTERVAL: Duration = Duration::from_millis(250);
-
 fn builder(model: Arc<dyn ModelDriver>, tools: Arc<dyn ToolDriver>) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(tools)))
+        .session_value(Arc::new(ToolHost::new(tools)))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -41,8 +40,6 @@ fn builder(model: Arc<dyn ModelDriver>, tools: Arc<dyn ToolDriver>) -> AgentBuil
     builder
 }
 
-/// Hands each attempt the next scripted stream; a request that runs out of
-/// scripted streams fails the test.
 struct ScriptedModel {
     calls: AtomicUsize,
     streams: Mutex<Vec<mpsc::UnboundedReceiver<std::result::Result<ModelChunk, HostError>>>>,
@@ -157,7 +154,6 @@ fn send(
     }
 }
 
-/// A complete reply, for a stream whose content the test does not inspect.
 fn reply(message_id: &str) -> Vec<std::result::Result<ModelChunk, HostError>> {
     vec![
         Ok(ModelChunk::MessageStart {
@@ -172,8 +168,6 @@ fn reply(message_id: &str) -> Vec<std::result::Result<ModelChunk, HostError>> {
     ]
 }
 
-/// Waits until the branch published `count` usage facts, so everything the
-/// stream sent before the last one was consumed without moving the clock.
 async fn wait_for_usage(session: &Session, count: usize) {
     let mut dispatch = session.dispatch_watch("main").unwrap();
     loop {
@@ -190,8 +184,6 @@ async fn wait_for_usage(session: &Session, count: usize) {
     }
 }
 
-/// Waits until the branch ends its turn; its outcome tells a missing retry
-/// apart from a retry still starting.
 async fn turn_end(session: &Session) -> String {
     let mut dispatch = session.dispatch_watch("main").unwrap();
     loop {
@@ -206,7 +198,6 @@ async fn turn_end(session: &Session) -> String {
     }
 }
 
-/// Takes every progress snapshot the cell published since the last call.
 fn snapshots(progress: &mut tokio::sync::watch::Receiver<ModelProgress>) -> Vec<ModelProgress> {
     let mut taken = Vec::new();
     while progress.has_changed().unwrap_or(false) {
@@ -215,8 +206,6 @@ fn snapshots(progress: &mut tokio::sync::watch::Receiver<ModelProgress>) -> Vec<
     taken
 }
 
-/// Adds the snapshots a subscriber received since the last call, and their
-/// serialized size, to `updates` and `bytes`.
 fn drain(
     progress: &mut tokio::sync::watch::Receiver<ModelProgress>,
     updates: &mut usize,
@@ -248,7 +237,6 @@ fn text_events(events: &[Arc<AgentEvent>]) -> Vec<String> {
         .collect()
 }
 
-/// The terminal fact's failure, as the wire carries it.
 fn model_end_failure(events: &[Arc<AgentEvent>]) -> serde_json::Value {
     let event = events
         .iter()
@@ -274,7 +262,7 @@ async fn a_stream_cut_before_any_committed_event_retries_in_place() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         send(
             &cut,
             vec![
@@ -304,7 +292,7 @@ async fn a_stream_cut_before_any_committed_event_retries_in_place() {
             ended.is_none(),
             "a cut before any committed output retries in place; the turn ended with {ended:?}"
         );
-        let cleared = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let cleared = support::model_progress(&session, "main");
         assert!(
             cleared.thinking.is_empty() && cleared.text.is_empty(),
             "the failed attempt's progress is gone before the retry: {cleared:?}"
@@ -353,7 +341,7 @@ async fn a_stream_cut_before_any_committed_event_retries_in_place() {
             })
         )));
         assert_eq!(
-            session.get::<ModelProgress>("main").unwrap().unwrap(),
+            support::model_progress(&session, "main"),
             ModelProgress::default()
         );
         agent.close().await.unwrap();
@@ -480,8 +468,6 @@ async fn a_usage_fact_before_a_cut_stops_the_retry() {
     .unwrap();
 }
 
-/// The failure the aimux stream builds when no part arrives inside its idle
-/// allowance: a network failure with no provider response behind it.
 fn idle_timeout() -> HostError {
     let reason = "the stream delivered nothing for 300 seconds";
     HostError::Failed {
@@ -506,8 +492,6 @@ fn idle_timeout() -> HostError {
     }
 }
 
-/// An idle timeout before the attempt committed anything is replaced in place,
-/// as any network failure is: one request, two attempts, one reply.
 #[tokio::test(start_paused = true)]
 async fn an_idle_timeout_before_any_committed_event_retries_in_place() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -575,8 +559,6 @@ async fn an_idle_timeout_before_any_committed_event_retries_in_place() {
     .unwrap();
 }
 
-/// An idle timeout after committed text is not replayed: the turn ends with the
-/// network failure and resending is the user's call.
 #[tokio::test(start_paused = true)]
 async fn an_idle_timeout_after_a_committed_event_ends_the_turn_without_retrying() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -627,7 +609,7 @@ async fn an_idle_timeout_after_a_committed_event_ends_the_turn_without_retrying(
 }
 
 #[tokio::test(start_paused = true)]
-async fn thinking_progress_is_shown_once_per_interval() {
+async fn thinking_progress_streams_deltas_directly_and_commits_once_at_block_end() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (chunks, receiver) = mpsc::unbounded_channel();
         let model = Arc::new(ScriptedModel::new(vec![receiver]));
@@ -642,7 +624,7 @@ async fn thinking_progress_is_shown_once_per_interval() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         progress
             .wait_for(|progress| progress.request_id.is_some())
             .await
@@ -652,7 +634,7 @@ async fn thinking_progress_is_shown_once_per_interval() {
             &chunks,
             vec![
                 Ok(ModelChunk::MessageStart {
-                    message_id: "throttle".into(),
+                    message_id: "direct".into(),
                 }),
                 Ok(ModelChunk::Thinking("a".into())),
                 Ok(ModelChunk::Thinking("b".into())),
@@ -661,11 +643,6 @@ async fn thinking_progress_is_shown_once_per_interval() {
             ],
         );
         wait_for_usage(&session, 1).await;
-        let taken = snapshots(&mut progress);
-        assert!(
-            taken.is_empty(),
-            "no snapshot for three deltas inside the interval: {taken:?}"
-        );
         let shown = progress
             .wait_for(|progress| progress.thinking == "abc")
             .await
@@ -682,11 +659,6 @@ async fn thinking_progress_is_shown_once_per_interval() {
             ],
         );
         wait_for_usage(&session, 2).await;
-        let taken = snapshots(&mut progress);
-        assert!(
-            taken.is_empty(),
-            "no snapshot for the next interval's deltas: {taken:?}"
-        );
         let shown = progress
             .wait_for(|progress| progress.thinking == "abcde")
             .await
@@ -703,7 +675,7 @@ async fn thinking_progress_is_shown_once_per_interval() {
                 Ok(ModelChunk::Text("answer".into())),
                 Ok(ModelChunk::TextEnd),
                 Ok(ModelChunk::MessageStop {
-                    message_id: "throttle".into(),
+                    message_id: "direct".into(),
                     reason: ModelStopReason::EndTurn,
                 }),
             ],
@@ -711,7 +683,7 @@ async fn thinking_progress_is_shown_once_per_interval() {
         drop(chunks);
         session.idle("main").await.unwrap();
         assert_eq!(
-            session.get::<ModelProgress>("main").unwrap().unwrap(),
+            support::model_progress(&session, "main"),
             ModelProgress::default()
         );
         let events = chain_events(&session, "main", ..).await.unwrap();
@@ -728,7 +700,7 @@ async fn thinking_progress_is_shown_once_per_interval() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_text_delta_shows_buffered_thinking_at_once() {
+async fn a_text_delta_preserves_prior_thinking_progress() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (chunks, receiver) = mpsc::unbounded_channel();
         let model = Arc::new(ScriptedModel::new(vec![receiver]));
@@ -743,7 +715,7 @@ async fn a_text_delta_shows_buffered_thinking_at_once() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         progress
             .wait_for(|progress| progress.request_id.is_some())
             .await
@@ -760,18 +732,19 @@ async fn a_text_delta_shows_buffered_thinking_at_once() {
             ],
         );
         wait_for_usage(&session, 1).await;
-        let taken = snapshots(&mut progress);
-        assert!(
-            taken.is_empty(),
-            "the buffer waits for the interval: {taken:?}"
-        );
+        let thought = progress
+            .wait_for(|progress| progress.thinking == "plan")
+            .await
+            .unwrap()
+            .clone();
+        assert_eq!(thought.thinking, "plan");
         send(&chunks, vec![Ok(ModelChunk::Text("answer".into()))]);
         let shown = progress
             .wait_for(|progress| progress.text == "answer")
             .await
             .unwrap()
             .clone();
-        assert_eq!(shown.thinking, "plan", "the switch shows the buffer");
+        assert_eq!(shown.thinking, "plan");
         assert_eq!(shown.thinking_offset, 0);
         send(
             &chunks,
@@ -792,7 +765,7 @@ async fn a_text_delta_shows_buffered_thinking_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_tool_start_shows_buffered_thinking_at_once() {
+async fn a_tool_start_preserves_prior_thinking_progress() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (chunks, receiver) = mpsc::unbounded_channel();
         let model = Arc::new(ScriptedModel::new(vec![receiver]));
@@ -807,7 +780,7 @@ async fn a_tool_start_shows_buffered_thinking_at_once() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         progress
             .wait_for(|progress| progress.request_id.is_some())
             .await
@@ -824,11 +797,12 @@ async fn a_tool_start_shows_buffered_thinking_at_once() {
             ],
         );
         wait_for_usage(&session, 1).await;
-        let taken = snapshots(&mut progress);
-        assert!(
-            taken.is_empty(),
-            "the buffer waits for the interval: {taken:?}"
-        );
+        let thought = progress
+            .wait_for(|progress| progress.thinking == "plan")
+            .await
+            .unwrap()
+            .clone();
+        assert_eq!(thought.thinking, "plan");
         send(
             &chunks,
             vec![Ok(ModelChunk::ToolStart {
@@ -841,7 +815,7 @@ async fn a_tool_start_shows_buffered_thinking_at_once() {
             .await
             .unwrap()
             .clone();
-        assert_eq!(shown.thinking, "plan", "the tool start shows the buffer");
+        assert_eq!(shown.thinking, "plan");
         assert_eq!(shown.thinking_offset, 0);
         drop(chunks);
         session.stop("main", "done".into()).await.unwrap();
@@ -853,7 +827,7 @@ async fn a_tool_start_shows_buffered_thinking_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn buffered_thinking_is_shown_within_one_interval_without_another_delta() {
+async fn a_single_thinking_delta_is_shown_immediately() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (chunks, receiver) = mpsc::unbounded_channel();
         let model = Arc::new(ScriptedModel::new(vec![receiver]));
@@ -868,7 +842,7 @@ async fn buffered_thinking_is_shown_within_one_interval_without_another_delta() 
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         progress
             .wait_for(|progress| progress.request_id.is_some())
             .await
@@ -885,11 +859,6 @@ async fn buffered_thinking_is_shown_within_one_interval_without_another_delta() 
             ],
         );
         wait_for_usage(&session, 1).await;
-        let taken = snapshots(&mut progress);
-        assert!(
-            taken.is_empty(),
-            "nothing is shown before the interval elapses: {taken:?}"
-        );
         let shown = progress
             .wait_for(|progress| progress.thinking == "alone")
             .await
@@ -919,7 +888,7 @@ async fn buffered_thinking_is_shown_within_one_interval_without_another_delta() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_thinking_block_end_shows_the_buffer_at_once() {
+async fn a_thinking_block_end_commits_without_duplicating_progress() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (chunks, receiver) = mpsc::unbounded_channel();
         let model = Arc::new(ScriptedModel::new(vec![receiver]));
@@ -934,7 +903,7 @@ async fn a_thinking_block_end_shows_the_buffer_at_once() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         progress
             .wait_for(|progress| progress.request_id.is_some())
             .await
@@ -960,15 +929,14 @@ async fn a_thinking_block_end_shows_the_buffer_at_once() {
         assert_eq!(
             shown.thinking_offset + shown.thinking.len() as u64,
             3,
-            "the block end shows the whole block: {shown:?}"
+            "the block end commits the whole block: {shown:?}"
         );
-        tokio::time::advance(THINKING_SHOW_INTERVAL).await;
         tokio::task::yield_now().await;
-        let settled = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let settled = support::model_progress(&session, "main");
         assert_eq!(
             settled.thinking_offset + settled.thinking.len() as u64,
             3,
-            "the interval does not show the block's thinking again: {settled:?}"
+            "settling does not duplicate the block's thinking: {settled:?}"
         );
         send(
             &chunks,
@@ -990,7 +958,7 @@ async fn a_thinking_block_end_shows_the_buffer_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_pending_thinking_buffer_is_not_shown_after_a_retry() {
+async fn uncommitted_thinking_is_cleared_before_a_retry() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (cut, cut_stream) = mpsc::unbounded_channel();
         let (retry, retry_stream) = mpsc::unbounded_channel();
@@ -1006,7 +974,7 @@ async fn a_pending_thinking_buffer_is_not_shown_after_a_retry() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         progress
             .wait_for(|progress| progress.request_id.is_some())
             .await
@@ -1032,19 +1000,18 @@ async fn a_pending_thinking_buffer_is_not_shown_after_a_retry() {
             ended.is_none(),
             "a cut before any committed output retries in place; the turn ended with {ended:?}"
         );
-        let cleared = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let cleared = support::model_progress(&session, "main");
         assert!(
             cleared.thinking.is_empty(),
-            "the failed attempt's buffered thinking is gone before the retry: {cleared:?}"
+            "the failed attempt's uncommitted thinking is gone before the retry: {cleared:?}"
         );
 
         model.release.notify_one();
-        tokio::time::advance(THINKING_SHOW_INTERVAL).await;
         tokio::task::yield_now().await;
-        let retrying = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let retrying = support::model_progress(&session, "main");
         assert!(
             retrying.thinking.is_empty(),
-            "the retry does not show the failed attempt's buffer: {retrying:?}"
+            "the retry does not resurrect the failed attempt's thinking: {retrying:?}"
         );
 
         send(
@@ -1077,9 +1044,6 @@ async fn a_pending_thinking_buffer_is_not_shown_after_a_retry() {
     .unwrap();
 }
 
-/// Hands each attempt the next scripted stream; the stream that ends in an
-/// error reports the drain that follows it and holds it until the test lets
-/// it end, so an input can arrive while the failed attempt still drains.
 struct DrainingModel {
     calls: AtomicUsize,
     streams: Mutex<Vec<mpsc::UnboundedReceiver<std::result::Result<ModelChunk, HostError>>>>,
@@ -1139,8 +1103,6 @@ impl ModelDriver for DrainingModel {
     }
 }
 
-/// Waits until the applied input's event was dispatched, so every listener,
-/// the steer gate included, handled it.
 async fn wait_input_applied(session: &Session, input_id: &str) {
     let mut dispatch = session.dispatch_watch("main").unwrap();
     loop {
@@ -1160,11 +1122,8 @@ async fn wait_input_applied(session: &Session, input_id: &str) {
     }
 }
 
-/// A steer consumed while the request waits to retry replaces it: the
-/// attempt that showed its thought wrote no fact, so the next attempt starts
-/// without visible output and the request is still replaceable.
 #[tokio::test(start_paused = true)]
-async fn a_steer_during_the_retry_backoff_replaces_the_attempt() {
+async fn a_steer_during_the_retry_backoff_waits_for_the_retried_attempt_then_runs_next() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (cut, cut_stream) = mpsc::unbounded_channel();
         let (retry, retry_stream) = mpsc::unbounded_channel();
@@ -1185,7 +1144,7 @@ async fn a_steer_during_the_retry_backoff_replaces_the_attempt() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         send(
             &cut,
             vec![
@@ -1227,20 +1186,20 @@ async fn a_steer_during_the_retry_backoff_replaces_the_attempt() {
         assert_eq!(
             calls.len(),
             2,
-            "the steer starts one request of its own: {calls:?}"
+            "the retried call finishes and the steer drives the next call: {calls:?}"
         );
         assert!(
             events.iter().any(|event| matches!(
                 &event.kind,
                 EventKind::ModelOutputEnd(ModelOutputEndData {
                     request_id,
-                    outcome: ModelOutputOutcome::Cancelled { reason },
+                    outcome: ModelOutputOutcome::Completed { .. },
                     ..
                 }) if request_id == calls[0]
-                    && reason == dim_agent_capabilities::steer::REPLACED_BY_STEER
             )),
-            "the waiting attempt was replaced instead of retried: {calls:?}"
+            "the retried attempt completes without steer cancelling model output: {calls:?}"
         );
+        assert_eq!(text_events(&events), ["answer", "answer"]);
         assert!(events.iter().any(|event| matches!(
             &event.kind,
             EventKind::TurnEnd(TurnEndData {
@@ -1254,9 +1213,6 @@ async fn a_steer_during_the_retry_backoff_replaces_the_attempt() {
     .unwrap();
 }
 
-/// A steer that arrives while a failed attempt drains does not rewrite a
-/// terminal failure: the gate a shown thought closed stays closed, and the
-/// turn ends with the provider's failure instead of a replacement.
 async fn a_steer_during_a_terminal_failure(kind: ModelFailureKind, retry_after: Option<Duration>) {
     let (cut, cut_stream) = mpsc::unbounded_channel();
     let (steer, steer_stream) = mpsc::unbounded_channel();
@@ -1272,7 +1228,7 @@ async fn a_steer_during_a_terminal_failure(kind: ModelFailureKind, retry_after: 
         .submit("go".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+    let mut progress = support::observe_progress(&session, "main").await;
     send(
         &cut,
         vec![
@@ -1363,8 +1319,6 @@ async fn a_steer_during_a_non_retryable_failure_drain_keeps_the_failure() {
     .unwrap();
 }
 
-/// A retryable failure whose wait does not fit the budget stops at once; a
-/// steer during the drain cannot replace it either.
 #[tokio::test(start_paused = true)]
 async fn a_steer_during_a_spent_retry_budget_drain_keeps_the_failure() {
     tokio::time::timeout(
@@ -1378,8 +1332,6 @@ async fn a_steer_during_a_spent_retry_budget_drain_keeps_the_failure() {
     .unwrap();
 }
 
-/// Rejects the first attempt's credential and holds the refresh until the test
-/// releases it, while the scripted model keeps the next attempt at the driver.
 #[derive(Clone)]
 struct CredentialRefresh {
     refreshing: Arc<Notify>,
@@ -1409,8 +1361,6 @@ impl ResolveModelConnection for CredentialRefresh {
     }
 }
 impl RecoverModelConnection for CredentialRefresh {
-    /// A rejected credential is refreshed once; the refreshed connection
-    /// rejects it for good.
     fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection {
         if !matches!(
             error,
@@ -1458,9 +1408,6 @@ impl Plugin for CredentialRefreshHosts {
     }
 }
 
-/// A credential refresh keeps the failed attempt's shown thought and does not
-/// let a steer replace the request; the retry that follows a successful
-/// refresh starts from nothing and is replaceable again.
 #[tokio::test(start_paused = true)]
 async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1475,7 +1422,7 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
         let refresh = CredentialRefresh::new();
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder
-            .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+            .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
             .session_value(Arc::new(
                 dim_agent_capabilities::history::HistoryRenderer::default(),
             ))
@@ -1505,7 +1452,7 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         send(
             &first,
             vec![
@@ -1519,7 +1466,7 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
             .wait_for(|progress| progress.thinking == "shown")
             .await
             .unwrap();
-        let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let shown = support::model_progress(&session, "main");
         assert!(
             shown.thinking_part_id.is_some(),
             "the shown thought has a block identity: {shown:?}"
@@ -1531,7 +1478,7 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
         drop(first);
 
         refresh.refreshing.notified().await;
-        let refreshing = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let refreshing = support::model_progress(&session, "main");
         assert_eq!(
             refreshing.thinking, "shown",
             "the refresh keeps what the failed attempt showed: {refreshing:?}"
@@ -1541,7 +1488,7 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
             .await
             .unwrap();
         wait_input_applied(&session, &during.id).await;
-        let steered = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let steered = support::model_progress(&session, "main");
         assert_eq!(
             steered.thinking, "shown",
             "a steer during the refresh drops nothing: {steered:?}"
@@ -1557,7 +1504,7 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
             "a steer during the refresh does not replace the request; the turn ended with {ended:?}"
         );
 
-        let retrying = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let retrying = support::model_progress(&session, "main");
         assert!(
             retrying.thinking.is_empty() && retrying.thinking_part_id.is_none(),
             "the retry starts with nothing of the failed attempt shown: {retrying:?}"
@@ -1567,6 +1514,7 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
             .await
             .unwrap();
         wait_input_applied(&session, &after.id).await;
+        send(&retry, reply("retried"));
         drop(retry);
         model.release.notify_one();
         send(&steer, reply("steer"));
@@ -1593,13 +1541,10 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
             })
             .expect("the first request's terminal");
         assert!(
-            matches!(
-                outcome,
-                ModelOutputOutcome::Cancelled { reason }
-                    if reason == dim_agent_capabilities::steer::REPLACED_BY_STEER
-            ),
-            "the retried attempt is replaced by the steer: {outcome:?}"
+            matches!(outcome, ModelOutputOutcome::Completed { .. }),
+            "a steer does not cancel the retried attempt: {outcome:?}"
         );
+        assert_eq!(text_events(&events), ["answer", "answer"]);
         assert!(
             events.iter().any(|event| matches!(
                 &event.kind,
@@ -1616,10 +1561,8 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
     .unwrap();
 }
 
-/// The comparison the pull request reports: 2,000 deltas of 8 bytes, 20 ms
-/// apart, measure the updates and serialized bytes one subscriber sees.
 #[tokio::test(start_paused = true)]
-async fn thinking_progress_volume_is_throttled() {
+async fn thinking_progress_delivers_all_deltas_and_commits_once_at_block_end() {
     let (chunks, receiver) = mpsc::unbounded_channel();
     let model = Arc::new(ScriptedModel::new(vec![receiver]));
     let agent = MinimalHost::start(&builder(model.clone(), Arc::new(MockTools)))
@@ -1633,7 +1576,7 @@ async fn thinking_progress_volume_is_throttled() {
         .submit("go".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+    let mut progress = support::observe_progress(&session, "main").await;
     progress
         .wait_for(|progress| progress.request_id.is_some())
         .await
@@ -1669,21 +1612,15 @@ async fn thinking_progress_volume_is_throttled() {
     drop(chunks);
     session.idle("main").await.unwrap();
     drain(&mut progress, &mut updates, &mut bytes);
-    println!("thinking progress: {updates} updates, {bytes} bytes");
     assert!(
-        updates < 300,
-        "the interval throttles 2,000 deltas to {updates} updates"
+        updates >= 2000,
+        "direct streaming delivers thinking deltas without a producer timer (updates={updates})"
     );
-    assert!(
-        bytes < 2_000_000,
-        "the throttle keeps the snapshots under 2 MB, got {bytes}"
-    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert_eq!(thinking_events(&events), ["abcdefgh".repeat(2000)]);
     agent.close().await.unwrap();
 }
 
-/// A retry that replaces a shown attempt and stops without showing anything
-/// of its own must say so on the terminal fact: the empty progress frame
-/// between the attempts can be coalesced away.
 #[tokio::test(start_paused = true)]
 async fn a_retry_that_emits_no_output_names_its_boundary_on_the_terminal() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1701,7 +1638,7 @@ async fn a_retry_that_emits_no_output_names_its_boundary_on_the_terminal() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         send(
             &cut,
             vec![
@@ -1750,7 +1687,7 @@ async fn a_retry_that_emits_no_output_names_its_boundary_on_the_terminal() {
         );
         assert!(thinking_events(&events).is_empty());
         assert_eq!(
-            session.get::<ModelProgress>("main").unwrap().unwrap(),
+            support::model_progress(&session, "main"),
             ModelProgress::default()
         );
         agent.close().await.unwrap();
@@ -1759,8 +1696,6 @@ async fn a_retry_that_emits_no_output_names_its_boundary_on_the_terminal() {
     .unwrap();
 }
 
-/// The final attempt's own shown thought is not the replaced attempt's: the
-/// terminal fact names the block it left open, so clients keep that row.
 #[tokio::test(start_paused = true)]
 async fn a_retry_that_shows_its_own_thought_names_that_block_on_the_terminal() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1778,7 +1713,7 @@ async fn a_retry_that_shows_its_own_thought_names_that_block_on_the_terminal() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         send(
             &cut,
             vec![
@@ -1815,8 +1750,6 @@ async fn a_retry_that_shows_its_own_thought_names_that_block_on_the_terminal() {
                 Ok(ModelChunk::Thinking("second attempt".into())),
             ],
         );
-        // The guard holds the progress cell; drop it before the request can
-        // clear the progress and finish the turn.
         let part = {
             let shown = progress
                 .wait_for(|progress| progress.thinking == "second attempt")
@@ -1846,7 +1779,6 @@ async fn a_retry_that_shows_its_own_thought_names_that_block_on_the_terminal() {
     .unwrap();
 }
 
-/// A request that was never retried omits the retry boundary.
 #[tokio::test(start_paused = true)]
 async fn a_failure_without_a_retry_omits_the_retry_boundary() {
     tokio::time::timeout(Duration::from_secs(10), async {

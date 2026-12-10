@@ -1,32 +1,3 @@
-//! The `/settings` panel (port of the TS scrollback settings list, limited to
-//! what the native interface runs): sections of rows with their value in a
-//! column on the right. A switch flips with Enter, ←/→ or Space and is
-//! saved at once; a row ending in `›` opens its picker, and closing the
-//! picker comes back here.
-//!
-//! ```text
-//! ╭──────────────────────────────────────────────╮
-//! │ Settings                           esc close │
-//! │   Interface                                  │
-//! │ › Theme                  System ›            │
-//! │   Language               简体中文 ›           │
-//! │   Startup UI form        fullscreen          │
-//! │   Default send mode      queue               │
-//! │   Tool details           collapsed           │
-//! │   Thinking details       collapsed           │
-//! │   Mouse                  on                  │
-//! │   Notify when agent ...  on                  │
-//! │   Show ACP sessions      off                 │
-//! │   Prompt suggestion      off                 │
-//! │   Permissions                                │
-//! │   Permission             Workspace write ›   │
-//! │   Process isolation      ›                   │
-//! │   Tools                                      │
-//! │   Tool mode              Normal ›            │
-//! │ 1 / 11 · ↑↓ move · enter select · ←→/space change · esc close │
-//! ╰──────────────────────────────────────────────╯
-//! ```
-
 use crate::model::session::{PromptField, PromptSetting, SubmitMode};
 use crate::ui::i18n::{t, tf};
 use crate::ui::line_input::LineInput;
@@ -37,7 +8,6 @@ use crate::ui::theme::Palette;
 use crate::ui::transcript::tool_group::Detail;
 use dim_agent_types::compaction_settings::CompactionWindowSpec;
 
-/// The values the rows show, read when the panel opens.
 pub struct Values {
     pub theme: String,
     pub language: String,
@@ -48,52 +18,23 @@ pub struct Values {
     pub mouse: bool,
     pub notify: bool,
     pub acp_sessions: bool,
-    /// Whether the daemon lists the suggestion methods: without them the row
-    /// is absent.
     pub prompt_suggestion_supported: bool,
-    /// The compaction row's state: `Some` is the row as the daemon's
-    /// document resolves it for the current model, and `None` is a read
-    /// that has not happened or failed, which the row shows as unavailable
-    /// (#2235 PR 1b).
     pub compaction: Option<CompactionRow>,
-    /// `Some` is the switch as the daemon reported it; `None` is a read that
-    /// has not happened or failed, which the row shows rather than a value.
     pub prompt_suggestion: Option<bool>,
-    /// The `prompts` source's fields: `Some(custom)` is an override, and
-    /// `None` is a read that has not happened or failed.
     pub prompts: [Option<bool>; 3],
     pub permission: String,
     pub tool_mode: String,
 }
 
-/// The compaction row's read state for the current model: the window in
-/// force at the document's own resolution order — the exact
-/// `<provider>/<model>` key first, then the bare `<model>` key, then
-/// `default` — and the exact key's configured window when the document
-/// carries one, which editing writes and deleting targets (#2235 PR 1b).
-///
-/// `capacity` is the context window the model shapes its compaction with,
-/// when the daemon could read it; the startup fields are the adopted
-/// Session's compaction choice (#2235 PR 1b r4): an explicit startup window
-/// exempts the model from the document, and the row says so beside the
-/// value rather than reading the document as the window in force.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CompactionRow {
     pub effective: CompactionWindowSpec,
     pub entry: Option<CompactionWindowSpec>,
-    /// The model's context window in tokens, when the read could shape
-    /// against one.
     pub capacity: Option<u64>,
-    /// The adopted startup compaction window in tokens; with
-    /// `startup_window_explicit` it holds no value because an explicit
-    /// `auto` carries no number.
     pub startup_window: Option<u64>,
-    /// The startup choice was an explicit `auto` (#2235 PR 1b).
     pub startup_window_explicit: bool,
 }
 
-/// The window in force as one comparable value: `auto` when the model
-/// derives it, else the tokens it fires at.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Window {
     Auto,
@@ -110,9 +51,6 @@ impl Window {
 }
 
 impl CompactionRow {
-    /// The window the document resolves for the model after shaping, and
-    /// the reason shaping changed it when it did. Both are `None` when the
-    /// capacity needed to shape is unknown.
     fn shaped_saved(&self) -> (Option<Window>, Option<&'static str>) {
         use dim_agent_types::compaction_settings::ShapedWindow;
         let Some(capacity) = self.capacity else {
@@ -136,8 +74,6 @@ impl CompactionRow {
         }
     }
 
-    /// The window the literal means without shaping: `auto` and a token
-    /// count resolve, a percentage does not without its capacity.
     fn literal_window(&self) -> Option<Window> {
         match self.effective {
             CompactionWindowSpec::Auto => Some(Window::Auto),
@@ -146,11 +82,6 @@ impl CompactionRow {
         }
     }
 
-    /// The row's detail: the window in force, and — when the saved
-    /// preference is not what runs — the saved literal with why (#2235 PR
-    /// 1b): the startup override wins over it, the floor raised it, or it
-    /// fell back to the model's default over capacity. One value only when
-    /// the two are the same.
     pub fn detail(&self) -> String {
         let literal = self.effective.display();
         let (shaped, shape_reason) = self.shaped_saved();
@@ -193,7 +124,6 @@ impl CompactionRow {
     }
 }
 
-/// One row: a switch flips in place, a link opens its picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting {
     Theme,
@@ -248,7 +178,6 @@ impl Setting {
         ROWS.iter().find(|(_, i)| *i == id).map(|(s, _)| *s)
     }
 
-    /// Flips in place rather than opening a picker.
     fn switch(self) -> bool {
         matches!(
             self,
@@ -306,8 +235,6 @@ fn hint_for(setting: Setting) -> &'static str {
     }
 }
 
-/// The compaction row's hint: the edit and reset keys exist only while the
-/// read they act on is in force (#2235 PR 1b).
 fn compaction_hint(available: bool) -> &'static str {
     if available {
         "Enter edit · r reset"
@@ -327,14 +254,8 @@ fn prompt_origin(prompt: Option<bool>) -> String {
 pub struct SettingsPanel {
     list: ListPanel,
     prompts: [Option<bool>; 3],
-    /// The compaction row's read state, kept for the `r` reset guard: a key
-    /// that exists deletes, a fallback does not (#2235 PR 1b).
     compaction: Option<CompactionRow>,
-    /// The row's inline editor while Enter has it open.
     compaction_edit: Option<LineInput>,
-    /// The validation error the last Enter answered with, drawn under the
-    /// list until the draft changes or the editor closes (#2235 PR 1b):
-    /// an invalid value never reaches the save.
     compaction_error: Option<String>,
 }
 
@@ -443,8 +364,6 @@ impl SettingsPanel {
         }
     }
 
-    /// A paste goes into the inline editor while it is open, else the
-    /// filter.
     pub fn paste(&mut self, text: &str) {
         if self.compaction_edit.is_some() {
             let input = self.compaction_edit.as_mut().expect("checked");
@@ -455,8 +374,6 @@ impl SettingsPanel {
         }
     }
 
-    /// The editor's draft into the row's detail and caret, and clears the
-    /// validation error: it answers one submission, not the next draft.
     fn sync_edit(&mut self) {
         let input = self.compaction_edit.as_ref().expect("the editor is open");
         self.list.set_row_edit(
@@ -466,8 +383,6 @@ impl SettingsPanel {
         self.compaction_error = None;
     }
 
-    /// Closes the editor: the row returns to its read detail, the caret and
-    /// the error go with the draft.
     fn close_edit(&mut self) {
         self.compaction_edit = None;
         self.compaction_error = None;
@@ -479,17 +394,12 @@ impl SettingsPanel {
         self.set_hint();
     }
 
-    /// Drops the draft when the model it was bound to changes: saving it
-    /// would write one model's entry into another's key (#2235 PR 1b), so
-    /// the editor closes and the row reads fresh.
     pub fn cancel_compaction_edit(&mut self) {
         if self.compaction_edit.is_some() {
             self.close_edit();
         }
     }
 
-    /// Shows the compaction row's read state; while its editor is open the
-    /// row keeps the draft.
     pub fn set_compaction(&mut self, state: CompactionRow) {
         self.compaction = Some(state);
         if self.compaction_edit.is_none() {
@@ -503,12 +413,9 @@ impl SettingsPanel {
         }
     }
 
-    /// Shows that the compaction source could not be read.
     pub fn set_compaction_unavailable(&mut self) {
         self.compaction = None;
         if self.compaction_edit.is_some() {
-            // The row's entry can no longer be written, so the draft has no
-            // key left to land in (#2235 PR 1b).
             self.close_edit();
         }
         self.list
@@ -518,19 +425,16 @@ impl SettingsPanel {
         }
     }
 
-    /// Shows a value that was read after the panel opened.
     pub fn set_prompt_suggestion(&mut self, enabled: bool) {
         let value = if enabled { t("on") } else { t("off") };
         self.list.set_detail(Setting::PromptSuggestion.id(), value);
     }
 
-    /// Shows that the source could not be read, rather than a value.
     pub fn set_prompt_suggestion_unavailable(&mut self) {
         self.list
             .set_detail(Setting::PromptSuggestion.id(), t("Not available"));
     }
 
-    /// Shows each prompt text's origin once the source has been read.
     pub fn set_prompts(&mut self, setting: &PromptSetting) {
         for (index, field) in PromptField::ALL.into_iter().enumerate() {
             self.prompts[index] = Some(setting.text(field).is_some());
@@ -539,13 +443,11 @@ impl SettingsPanel {
         }
     }
 
-    /// Shows the mode a read or write reported.
     pub fn set_tool_mode(&mut self, value: &str) {
         self.list
             .set_detail(Setting::ToolMode.id(), format!("{value} ›"));
     }
 
-    /// Shows that the prompts source could not be read.
     pub fn set_prompts_unavailable(&mut self) {
         self.prompts = [None; 3];
         for field in PromptField::ALL {
@@ -572,11 +474,6 @@ impl SettingsPanel {
                         .text()
                         .to_owned();
                     let trimmed = text.trim();
-                    // The draft validates before it leaves the editor: an
-                    // invalid value never reaches the save, and the draft
-                    // stays where the mistake is (#2235 PR 1b). An empty
-                    // submission is the documented removal of the exact
-                    // key, not a value.
                     if !trimmed.is_empty()
                         && let Err(error) =
                             dim_agent_types::compaction_settings::CompactionWindowSpec::parse(
@@ -590,8 +487,6 @@ impl SettingsPanel {
                     return Effect::SaveCompaction(text);
                 }
                 KeyCode::Esc => {
-                    // Inline editing's Esc leaves the editor for the panel
-                    // list; the panel stays open (#2235 PR 1b B1).
                     self.close_edit();
                     return Effect::None;
                 }
@@ -606,9 +501,6 @@ impl SettingsPanel {
         let setting = self.selected();
         if setting == Setting::Compaction && self.compaction.is_some() {
             if key.mods.0 == 0 && key.code == KeyCode::Char('r') {
-                // Deleting guards at the App layer (design §5.1.1): the
-                // panel emits the intent and the App refuses it when the
-                // exact key is absent.
                 return Effect::ResetCompaction;
             }
             if key.mods.0 == 0 && key.code == KeyCode::Enter {
@@ -617,9 +509,6 @@ impl SettingsPanel {
                 self.compaction_edit = Some(input);
                 self.compaction_error = None;
                 self.sync_edit();
-                // The detail holds the draft alone: editing writes the
-                // saved preference, never the window in force the row
-                // shows otherwise (#2235 PR 1b).
                 self.list
                     .set_detail(Setting::Compaction.id(), String::new());
                 self.list
@@ -671,8 +560,6 @@ impl SettingsPanel {
         self.list.set_hint(t(hint).to_owned());
     }
 
-    /// Where the terminal cursor goes in the rendered rows of `width`
-    /// columns: the inline editor's caret, or nothing when no edit is open.
     pub fn cursor(&self, width: usize) -> Option<(usize, usize)> {
         self.compaction_edit.as_ref()?;
 

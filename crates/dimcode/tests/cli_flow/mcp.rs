@@ -1,4 +1,3 @@
-//! `/mcp` and the MCP area through its adapter, over the public wire.
 use super::*;
 use std::sync::mpsc;
 
@@ -64,9 +63,6 @@ fn resumed_mcp_line_commands_use_the_session_workspace_in_both_clients() {
         terminal.until("Disabled");
         if tui {
             terminal.write(b"/new\r");
-            // The palette's own row ("start a new session") shows the words
-            // before `/new` runs; the boundary rule is painted once the
-            // switch cleared the composer.
             terminal.until("─ new session ─");
             terminal.write(b"/mcp list\r");
             terminal.until("launch-only");
@@ -97,7 +93,6 @@ fn hello(wire: &mut Wire) {
     ]);
 }
 
-/// The effective catalog: a user entry, a project entry and a plugin entry.
 fn catalog(docs_enabled: bool, project_error: Option<&str>) -> Value {
     json!({
         "userRevision": "user:1",
@@ -135,8 +130,6 @@ fn metrics() -> Value {
     }})
 }
 
-/// The same entry after a patch removed its OAuth settings: the stored
-/// header is still reported.
 fn metrics_without_oauth() -> Value {
     json!({"revision": "project:2", "enabled": false, "configuration": {
         "type": "http", "endpoint": "https://metrics.example.com",
@@ -150,18 +143,14 @@ fn notes() -> Value {
     }})
 }
 
-/// One entry's configuration read, answered in the order the catalog lists
-/// its source.
 fn configuration(wire: &mut Wire, id: &str, source: &str, reply: Value) {
     let request = wire.read("mcp.configuration");
     assert_eq!(request["params"]["id"], id);
     assert_eq!(request["params"]["source"], source);
-    // The panel reads the Session's workspace, and a command its own cwd.
     assert!(request["params"]["cwd"].is_string());
     wire.reply(&request, reply);
 }
 
-/// The whole view read: the catalog, then one configuration per entry.
 fn area(wire: &mut Wire, built: Value, docs: Value) {
     let request = wire.read("mcp.catalog");
     wire.reply(&request, built);
@@ -170,14 +159,11 @@ fn area(wire: &mut Wire, built: Value, docs: Value) {
     configuration(wire, "notes", "plugin", notes());
 }
 
-/// A write resolves the entry's source from a catalog read of its own.
 fn source(wire: &mut Wire) {
     let request = wire.read("mcp.catalog");
     wire.reply(&request, catalog(true, None));
 }
 
-/// The Session handshake every terminal flow performs before its own
-/// requests.
 fn started(wire: &mut Wire) {
     hello(wire);
     let attach = wire.read("session.attach");
@@ -199,9 +185,6 @@ fn started(wire: &mut Wire) {
     }
 }
 
-/// `/mcp` lists the effective catalog, and every kind calls the method its
-/// design names: Enter toggles, Ctrl+T tests, Tab inspects, Ctrl+X removes;
-/// a plugin entry offers no write.
 #[test]
 fn tui_mcp_panel_lists_manages_and_tests_entries() {
     let home = Home::new();
@@ -210,7 +193,6 @@ fn tui_mcp_panel_lists_manages_and_tests_entries() {
         started(wire);
         wait_shown.recv_timeout(PATIENCE).unwrap();
         area(wire, catalog(true, None), docs(true));
-        // Enter disables the selected user entry at the catalog's revision.
         source(wire);
         let request = wire.read("mcp.set_enabled");
         assert_eq!(
@@ -220,8 +202,6 @@ fn tui_mcp_panel_lists_manages_and_tests_entries() {
         );
         wire.reply(&request, json!({}));
         area(wire, catalog(false, None), docs(false));
-        // Ctrl+T tests the stored entry; the answer is the tool detail and
-        // the area is not read again.
         source(wire);
         let request = wire.read("mcp.test");
         assert_eq!(
@@ -235,7 +215,6 @@ fn tui_mcp_panel_lists_manages_and_tests_entries() {
                  "inputSchema": {"type": "object"}},
             ]}),
         );
-        // Tab inspects the effective entry and its connections.
         source(wire);
         let request = wire.read("mcp.inspect");
         assert_eq!(
@@ -256,7 +235,6 @@ fn tui_mcp_panel_lists_manages_and_tests_entries() {
                 ]}],
             }),
         );
-        // Ctrl+X asks, Enter removes at the source revision.
         source(wire);
         let request = wire.read("mcp.remove");
         assert_eq!(
@@ -283,7 +261,6 @@ fn tui_mcp_panel_lists_manages_and_tests_entries() {
         );
         configuration(wire, "metrics", "project", metrics());
         configuration(wire, "notes", "plugin", notes());
-        // /mcp list keeps the report the bare command had.
         let request = wire.read("mcp.catalog");
         wire.reply(&request, catalog(false, None));
         let state = wire.read("session.mcp");
@@ -291,8 +268,6 @@ fn tui_mcp_panel_lists_manages_and_tests_entries() {
             &state,
             json!({"sessionId": "session", "servers": [], "catalogError": null, "closed": false}),
         );
-        // Nothing offered a remove for the plugin entry: no mcp.remove may
-        // arrive after it.
         let mut line = String::new();
         while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
             if let Ok(value) = serde_json::from_str::<Value>(&line) {
@@ -323,8 +298,6 @@ fn tui_mcp_panel_lists_manages_and_tests_entries() {
     terminal.until("docs? Enter confirm");
     terminal.raw(b"\r");
     terminal.until("Removed docs.");
-    // The plugin entry is selected next; it shows its state and its owner,
-    // and Ctrl+X sends nothing.
     terminal.raw(b"\x1b[B");
     terminal.until("read-only");
     terminal.until("Owned by a plugin; change it through Plugins.");
@@ -339,8 +312,6 @@ fn tui_mcp_panel_lists_manages_and_tests_entries() {
     daemon.join().unwrap();
 }
 
-/// An editor that writes a patch for a seed and a new entry for the create
-/// template.
 fn editor(home: &Home, name: &str, script: &str) -> PathBuf {
     let path = home.0.join(name);
     fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -362,9 +333,6 @@ const EDITS_THE_ENTRY: &str = "case \"$(cat \"$1\")\" in\n\
     *) printf '%s' '{\"command\":\"npx\",\"cwd\":\"/workspace\",\"env\":{\"DOCS_TOKEN\":\"value\"}}' > \"$1\";;\n\
     esac";
 
-/// Ctrl+E opens the patch without a stored value, Ctrl+N the create
-/// document, and each writes with the method its kind names, in both
-/// terminal modes.
 #[test]
 fn tui_mcp_panel_edits_and_creates_entries() {
     for fullscreen in [false, true] {
@@ -375,7 +343,6 @@ fn tui_mcp_panel_edits_and_creates_entries() {
             started(wire);
             wait_shown.recv_timeout(PATIENCE).unwrap();
             area(wire, catalog(true, None), docs(true));
-            // Ctrl+E writes the patch at the revision the view read.
             source(wire);
             let request = wire.read("mcp.update");
             assert_eq!(
@@ -387,8 +354,6 @@ fn tui_mcp_panel_edits_and_creates_entries() {
             );
             wire.reply(&request, json!({}));
             area(wire, catalog(true, None), docs(true));
-            // Ctrl+N writes the entry with the source revision, not a
-            // revision of its own.
             source(wire);
             let request = wire.read("mcp.save");
             assert_eq!(
@@ -423,9 +388,6 @@ fn tui_mcp_panel_edits_and_creates_entries() {
     }
 }
 
-/// A remote entry's edit seed names no stored value: the endpoint, the
-/// header names and the stored values stay out of it. A patch that changes
-/// another field keeps the stored header, which the next read reports.
 #[test]
 fn tui_mcp_panel_seeds_a_remote_patch_without_stored_values() {
     let home = Home::new();
@@ -443,7 +405,6 @@ fn tui_mcp_panel_seeds_a_remote_patch_without_stored_values() {
         started(wire);
         wait_shown.recv_timeout(PATIENCE).unwrap();
         area(wire, catalog(true, None), docs(true));
-        // Ctrl+E writes the patch the seed produced at the read's revision.
         source(wire);
         let request = wire.read("mcp.update");
         assert_eq!(
@@ -453,8 +414,6 @@ fn tui_mcp_panel_seeds_a_remote_patch_without_stored_values() {
                    "patch": {"oauth": {"action": "remove"}}})
         );
         wire.reply(&request, json!({}));
-        // The read after the write reports the settings the patch removed
-        // and the stored header it left alone.
         let request = wire.read("mcp.catalog");
         wire.reply(&request, catalog(true, None));
         configuration(wire, "docs", "user", docs(true));
@@ -472,10 +431,7 @@ fn tui_mcp_panel_seeds_a_remote_patch_without_stored_values() {
     terminal.raw(b"\x1b[B");
     terminal.until("OAuth: configured (client ID client-1)");
     terminal.raw(b"\x05");
-    // The read after the write reports the OAuth settings the patch removed.
     terminal.until("OAuth: not configured");
-    // The nearest header line before the entry's OAuth line is the one this
-    // read reported: the stored header the patch kept.
     let at = terminal.transcript.rfind("OAuth: not configured").unwrap();
     let header = terminal.transcript[..at].rfind("Header names:").unwrap();
     assert!(
@@ -488,8 +444,6 @@ fn tui_mcp_panel_seeds_a_remote_patch_without_stored_values() {
     daemon.join().unwrap();
 }
 
-/// One entry's configuration read fails: that entry shows the error, and the
-/// entries beside it keep their detail.
 #[test]
 fn tui_mcp_panel_shows_one_entries_failed_configuration_read() {
     let home = Home::new();
@@ -513,10 +467,8 @@ fn tui_mcp_panel_shows_one_entries_failed_configuration_read() {
     terminal.until("test / model");
     shown.send(()).unwrap();
     terminal.write(b"/mcp\r");
-    // The failed entry is marked, and its error stands under it.
     terminal.until("invalid");
     terminal.until("MCP settings are unavailable");
-    // The entry after it kept the detail its own read supplied.
     terminal.raw(b"\x1b[B");
     terminal.until("Endpoint: https://metrics.example.com");
     home.kill(&terminal);
@@ -524,8 +476,6 @@ fn tui_mcp_panel_shows_one_entries_failed_configuration_read() {
     daemon.join().unwrap();
 }
 
-/// A daemon older than `mcp.configuration` lists its entries from the
-/// catalog: no detail, no error, and no entry marked invalid.
 #[test]
 fn tui_mcp_panel_lists_entries_when_the_read_is_absent() {
     let home = Home::new();
@@ -551,7 +501,6 @@ fn tui_mcp_panel_lists_entries_when_the_read_is_absent() {
         wait_shown.recv_timeout(PATIENCE).unwrap();
         let request = wire.read("mcp.catalog");
         wire.reply(&request, catalog(true, None));
-        // A client that asks anyway is answered as this daemon would.
         let mut line = String::new();
         while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
             if let Ok(request) = serde_json::from_str::<Value>(&line)
@@ -568,7 +517,6 @@ fn tui_mcp_panel_lists_entries_when_the_read_is_absent() {
     terminal.until("test / model");
     shown.send(()).unwrap();
     terminal.write(b"/mcp\r");
-    // The catalog's own line stands for the entry, with nothing under it.
     terminal.until("user · stdio · signed in");
     assert!(
         !terminal.transcript.contains("invalid"),
@@ -585,8 +533,6 @@ fn tui_mcp_panel_lists_entries_when_the_read_is_absent() {
     daemon.join().unwrap();
 }
 
-/// A stale revision writes nothing, says so, reads the area again, and the
-/// next edit opens the stored entry, in both terminal modes.
 #[test]
 fn tui_mcp_panel_keeps_the_users_text_when_the_revision_is_stale() {
     for fullscreen in [false, true] {
@@ -604,8 +550,6 @@ fn tui_mcp_panel_keeps_the_users_text_when_the_revision_is_stale() {
                 "code":-32000,
                 "message":"The MCP settings changed; read them before updating",
                 "data":{"appError":"mcp_settings_conflict"}}}));
-            // Nothing was written: the area is read again, and the panel
-            // moves to the newer revision.
             let request = wire.read("mcp.catalog");
             wire.reply(&request, catalog(true, None));
             let request = wire.read("mcp.configuration");
@@ -618,7 +562,6 @@ fn tui_mcp_panel_keeps_the_users_text_when_the_revision_is_stale() {
             );
             configuration(wire, "metrics", "project", metrics());
             configuration(wire, "notes", "plugin", notes());
-            // The next edit opens the stored entry at that revision.
             source(wire);
             let request = wire.read("mcp.update");
             assert_eq!(request["params"]["expectedVersion"], "user:2");
@@ -652,8 +595,6 @@ fn tui_mcp_panel_keeps_the_users_text_when_the_revision_is_stale() {
     }
 }
 
-/// A write the owner refuses keeps the draft's revision, so the next edit
-/// opens the user's text and writes it again.
 #[test]
 fn tui_mcp_panel_reports_a_refused_write() {
     let home = Home::new();
@@ -670,7 +611,6 @@ fn tui_mcp_panel_reports_a_refused_write() {
             "code":-32000,
             "message":"invalid MCP transport configuration",
             "data":{"appError":"mcp_invalid_config"}}}));
-        // The same revision writes the same text again.
         source(wire);
         let request = wire.read("mcp.update");
         assert_eq!(request["params"]["expectedVersion"], "user:1");
@@ -703,8 +643,6 @@ fn tui_mcp_panel_reports_a_refused_write() {
     daemon.join().unwrap();
 }
 
-/// Tool text is third-party: an escape sequence and a line break in a
-/// description are drawn sanitized, on one row.
 #[test]
 fn tui_mcp_panel_draws_tool_text_sanitized() {
     let home = Home::new();
@@ -744,8 +682,6 @@ fn tui_mcp_panel_draws_tool_text_sanitized() {
     daemon.join().unwrap();
 }
 
-/// A failed catalog read on opening `/mcp` is not an applied reload: the
-/// panel shows the error where the list would be, and no `Reloaded.`.
 #[test]
 fn tui_mcp_panel_shows_a_failed_catalog_read() {
     let home = Home::new();
@@ -778,13 +714,10 @@ fn tui_mcp_panel_shows_a_failed_catalog_read() {
     daemon.join().unwrap();
 }
 
-/// A `mcp.catalog` reply for the standalone commands: the same entries, and
-/// a source revision the tests write at.
 fn cli_catalog() -> Value {
     catalog(true, None)
 }
 
-/// The create document `mcp add` takes, as the panel's template has it.
 fn new_entry(source: &str) -> Value {
     json!({
         "id": "example",
@@ -799,8 +732,6 @@ fn new_entry(source: &str) -> Value {
     })
 }
 
-/// `mcp add` reads the catalog once for the id check and the source
-/// revision, writes `mcp.save`, and reports the area again.
 #[test]
 fn mcp_add_creates_an_entry_with_the_sources_revision() {
     for (stdin, source, expected) in [(false, "user", "user:1"), (true, "project", "project:1")] {
@@ -859,9 +790,6 @@ fn mcp_add_creates_an_entry_with_the_sources_revision() {
     }
 }
 
-/// An id the catalog already lists is refused before anything is written:
-/// `mcp.save` would replace that entry. The refusal names the step the
-/// existing entry leaves open, which for a plugin entry is another id.
 #[test]
 fn mcp_add_refuses_an_id_the_catalog_lists() {
     for (id, sentence) in [
@@ -907,11 +835,8 @@ fn mcp_add_refuses_an_id_the_catalog_lists() {
     }
 }
 
-/// A literal value in the imported document. The client sends it to the
-/// owner and never prints it.
 const IMPORT_TOKEN: &str = "sk-import-fixture-never-print";
 
-/// A standard `mcpServers` document whose entries cover every preview status.
 fn import_document() -> String {
     json!({
         "mcpServers": {
@@ -926,9 +851,6 @@ fn import_document() -> String {
     .to_string()
 }
 
-/// The owner's preview of [`import_document`] against the user source: an
-/// identical, a changed, a conflict and an invalid entry, plus one unknown
-/// top-level member.
 fn import_preview() -> Value {
     json!({
         "revision": "user:1",
@@ -950,8 +872,6 @@ fn import_preview() -> Value {
     })
 }
 
-/// The owner's preview against the project source, where `docs` carries
-/// literal fields the workspace file does not record.
 fn import_preview_project() -> Value {
     json!({
         "revision": "project:1",
@@ -967,21 +887,14 @@ fn import_preview_project() -> Value {
     })
 }
 
-/// The rows [`import_preview`] prints, one per entry in the document's order.
-/// `--yes` prints them too, before the applied rows.
 const IMPORT_PREVIEW_ROWS: &str = "\"keeps\"\tidentical\tstdio\t—\t—\t—\n\
     \"docs\"\tchanged\tstdio\targs:array, enabled:boolean\tx-extra:kept-unused\t—\n\
     \"taken\"\tconflict\thttp\turl:string\t—\t—\n\
     \"broken\"\tinvalid\t—\t—\tauth.audience:dropped\tbroken: type is stdio, http or sse\n";
 
-/// The rows [`import_preview_project`] prints.
 const IMPORT_PREVIEW_PROJECT_ROWS: &str = "\"keeps\"\tidentical\tstdio\t—\t—\t—\n\
     \"docs\"\tchanged\tstdio\targs:array, env:object\t—\t—\n";
 
-/// `mcp import` previews through the owner: one row per entry with its
-/// status, changed and unsupported field names and error, then the unknown
-/// top-level members and the revision. The document's literal value goes to
-/// the owner and never appears in the output.
 #[test]
 fn mcp_import_previews_every_status_without_printing_a_value() {
     let home = Home::new();
@@ -1028,9 +941,6 @@ fn mcp_import_previews_every_status_without_printing_a_value() {
     assert!(!stderr.contains(IMPORT_TOKEN), "{stderr}");
 }
 
-/// `--yes` prints the preview first, then applies the default selection at
-/// the preview's revision: changed and identical entries import, conflict and
-/// invalid entries skip.
 #[test]
 fn mcp_import_yes_applies_the_default_selection() {
     let home = Home::new();
@@ -1100,8 +1010,6 @@ fn mcp_import_yes_applies_the_default_selection() {
     );
 }
 
-/// `--replace` replaces the target's entry and `--rename OLD=NEW` writes
-/// under a new id; each resolution carries the action the flag names.
 #[test]
 fn mcp_import_yes_applies_replace_and_rename() {
     let home = Home::new();
@@ -1153,9 +1061,6 @@ fn mcp_import_yes_applies_replace_and_rename() {
     );
 }
 
-/// A project import takes no confirmation: the preview says the workspace
-/// file receives the public skeleton and the withheld values go to the
-/// user-scope record, and the apply sends the plain resolutions.
 #[test]
 fn mcp_import_project_sends_withheld_values_to_the_user_record() {
     let home = Home::new();
@@ -1207,8 +1112,6 @@ fn mcp_import_project_sends_withheld_values_to_the_user_record() {
     );
 }
 
-/// A source that changed since the preview refuses the apply; the preview it
-/// printed stays, no entry is written and the command says to preview again.
 #[test]
 fn mcp_import_reports_a_stale_revision() {
     let home = Home::new();
@@ -1246,8 +1149,6 @@ fn mcp_import_reports_a_stale_revision() {
     );
 }
 
-/// A daemon that does not serve the import pair is refused before the file
-/// is read.
 #[test]
 fn mcp_import_refuses_a_daemon_without_the_import_methods() {
     let home = Home::new();
@@ -1273,8 +1174,6 @@ fn mcp_import_refuses_a_daemon_without_the_import_methods() {
     );
 }
 
-/// `--discover` lists every known store with its state and no value. The
-/// client names the stores; the owner reads them.
 #[test]
 fn mcp_import_discover_lists_known_stores_without_a_value() {
     let home = Home::new();
@@ -1323,8 +1222,6 @@ fn mcp_import_discover_lists_known_stores_without_a_value() {
         "{stderr}"
     );
 
-    // A daemon without the discovery read is refused before a file or a
-    // store is named.
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         wire.hello(&[]);
@@ -1339,8 +1236,6 @@ fn mcp_import_discover_lists_known_stores_without_a_value() {
     assert_eq!(output.status.code(), Some(1));
 }
 
-/// `--from` names one known store: the preview and the apply carry its id
-/// and the digest the preview answered, never its text.
 #[test]
 fn mcp_import_from_previews_and_applies_a_known_store() {
     let home = Home::new();
@@ -1382,8 +1277,6 @@ fn mcp_import_from_previews_and_applies_a_known_store() {
     );
 }
 
-/// `mcp import` reads one document: a path, `--from` or `--discover`; a
-/// discovery takes no selection flags.
 #[test]
 fn mcp_import_takes_one_source() {
     let home = Home::new();
@@ -1412,8 +1305,6 @@ fn mcp_import_takes_one_source() {
     }
 }
 
-/// `mcp edit` opens the patch the configuration read seeds, without a
-/// stored argument or value, and writes it at that revision.
 #[test]
 fn mcp_edit_opens_the_patch_without_stored_values() {
     let home = Home::new();
@@ -1460,8 +1351,6 @@ fn mcp_edit_opens_the_patch_without_stored_values() {
     );
 }
 
-/// `mcp set` reads the entry's revision immediately before the write, and
-/// text that says what is stored writes nothing.
 #[test]
 fn mcp_set_reads_the_revision_immediately_before_the_write() {
     let home = Home::new();
@@ -1498,7 +1387,6 @@ fn mcp_set_reads_the_revision_immediately_before_the_write() {
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "Saved docs.\n");
 
-    // The seed's own text is no change, and no write.
     let home = Home::new();
     let path = home.0.join("patch.json");
     fs::write(
@@ -1528,8 +1416,6 @@ fn mcp_set_reads_the_revision_immediately_before_the_write() {
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "No change.\n");
 }
 
-/// A stale revision writes nothing, reads the area again, and names the
-/// file that keeps the user's text.
 #[test]
 fn mcp_set_keeps_the_users_text_on_a_conflict() {
     let home = Home::new();
@@ -1570,9 +1456,6 @@ fn mcp_set_keeps_the_users_text_on_a_conflict() {
     assert!(error.contains(path.to_str().unwrap()), "{error}");
 }
 
-/// A conflict whose re-read fails is still a conflict: nothing was written,
-/// the command says so with the read error that followed, and the user's
-/// text is kept.
 #[test]
 fn mcp_set_reports_a_conflict_when_the_read_after_it_fails() {
     let home = Home::new();
@@ -1594,8 +1477,6 @@ fn mcp_set_reports_a_conflict_when_the_read_after_it_fails() {
             "code":-32000,
             "message":"The MCP settings changed; read them before updating",
             "data":{"appError":"mcp_settings_conflict"}}}));
-        // The conflict wrote nothing, and the read of the area as it now is
-        // fails.
         let request = wire.read("mcp.catalog");
         wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
             "code":-32000,
@@ -1620,8 +1501,6 @@ fn mcp_set_reports_a_conflict_when_the_read_after_it_fails() {
     assert!(error.contains(path.to_str().unwrap()), "{error}");
 }
 
-/// `mcp remove` deletes at the source revision; when the read after it
-/// fails, the removal stands and the error goes to stderr with exit 0.
 #[test]
 fn mcp_remove_removes_at_the_sources_revision() {
     let home = Home::new();
@@ -1635,9 +1514,6 @@ fn mcp_remove_removes_at_the_sources_revision() {
         assert_eq!(request["params"]["expectedVersion"], "user:1");
         assert!(request["params"]["cwd"].is_string());
         wire.reply(&request, json!({}));
-        // The command prints the removal; the read that reports the area
-        // after the write is the adapter's, and its view belongs to the
-        // panel, so no configuration is read here.
         let request = wire.read("mcp.catalog");
         wire.reply(&request, cli_catalog());
     });
@@ -1654,7 +1530,6 @@ fn mcp_remove_removes_at_the_sources_revision() {
     daemon.join().unwrap();
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "Removed docs.\n");
 
-    // The entry was removed; the read that reports the area failed.
     let home = Home::new();
     let daemon = home.daemon(move |wire| {
         hello(wire);
@@ -1683,8 +1558,6 @@ fn mcp_remove_removes_at_the_sources_revision() {
     );
 }
 
-/// A plugin entry's write is refused before the request is formed: its
-/// source has no Settings revision.
 #[test]
 fn mcp_remove_refuses_a_plugin_entry() {
     let home = Home::new();
@@ -1711,8 +1584,6 @@ fn mcp_remove_refuses_a_plugin_entry() {
     );
 }
 
-/// `mcp test` prints one row per tool, and a test that finds none says so
-/// without a row.
 #[test]
 fn mcp_test_prints_the_tools() {
     let home = Home::new();
@@ -1779,7 +1650,6 @@ fn mcp_test_prints_the_tools() {
     );
 }
 
-/// A failed test is the owner's refusal, with its message and exit 1.
 #[test]
 fn mcp_test_reports_a_failed_probe() {
     let home = Home::new();
@@ -1809,8 +1679,6 @@ fn mcp_test_reports_a_failed_probe() {
     );
 }
 
-/// `mcp inspect` prints the effective entry and its connections, and
-/// writes nothing back.
 #[test]
 fn mcp_inspect_prints_the_effective_entry_and_connections() {
     let home = Home::new();
@@ -1874,7 +1742,6 @@ fn mcp_inspect_prints_the_effective_entry_and_connections() {
     );
 }
 
-/// #953: `mcp add` takes `timeout` as a member of the definition document.
 #[test]
 fn mcp_add_passes_a_tool_call_timeout_through() {
     let home = Home::new();
@@ -1916,7 +1783,6 @@ fn mcp_add_passes_a_tool_call_timeout_through() {
     );
 }
 
-/// #953: `mcp set` writes a `timeout` and clears one with `null`.
 #[test]
 fn mcp_set_writes_and_clears_a_tool_call_timeout() {
     for (text, patch) in [
@@ -1954,7 +1820,6 @@ fn mcp_set_writes_and_clears_a_tool_call_timeout() {
     }
 }
 
-/// #953: an entry's stated limit shows in `mcp inspect`.
 #[test]
 fn mcp_inspect_shows_a_stated_tool_call_timeout() {
     let home = Home::new();
@@ -1990,7 +1855,6 @@ fn mcp_inspect_shows_a_stated_tool_call_timeout() {
     assert!(stdout.contains("Tool call timeout: 1000 ms"), "{stdout}");
 }
 
-/// A daemon without the namespace refuses each new verb before any read.
 #[test]
 fn mcp_commands_refuse_a_daemon_without_the_namespace() {
     for verb in ["add", "set", "remove", "test", "inspect"] {
@@ -2026,7 +1890,6 @@ fn mcp_commands_refuse_a_daemon_without_the_namespace() {
     }
 }
 
-/// A daemon that serves the catalog but not a verb's method names that verb.
 #[test]
 fn mcp_commands_name_the_verb_the_daemon_cannot_serve() {
     for (verb, sentence) in [
@@ -2073,7 +1936,6 @@ fn mcp_commands_name_the_verb_the_daemon_cannot_serve() {
     }
 }
 
-/// `--help` names every MCP management verb.
 #[test]
 fn mcp_help_names_every_management_verb() {
     let home = Home::new();
@@ -2094,8 +1956,6 @@ fn mcp_help_names_every_management_verb() {
     }
 }
 
-/// `mcp list` prints each source application's error, the plugin source
-/// included.
 #[test]
 fn mcp_list_prints_every_sources_errors() {
     let home = Home::new();
@@ -2124,9 +1984,6 @@ fn mcp_list_prints_every_sources_errors() {
     );
 }
 
-/// A source, a transport, an auth status or a scope name that holds a
-/// break stays on its row, and a source's error stays on its note:
-/// `mcp list` prints each server as one line.
 #[test]
 fn mcp_list_keeps_a_fields_breaks_on_its_row() {
     let home = Home::new();
@@ -2180,8 +2037,6 @@ fn mcp_list_keeps_a_fields_breaks_on_its_row() {
     );
 }
 
-/// The Session's report keeps each server's state, message and refusal on
-/// its own line, with the Session's catalog error after them.
 #[test]
 fn tui_mcp_list_keeps_a_session_state_on_one_line() {
     let home = Home::new();
@@ -2229,7 +2084,6 @@ fn tui_mcp_list_keeps_a_session_state_on_one_line() {
     daemon.join().unwrap();
 }
 
-/// A source that holds a break stays on the enablement sentence's line.
 #[test]
 fn mcp_enable_keeps_the_source_on_one_line() {
     let home = Home::new();
@@ -2269,8 +2123,6 @@ fn mcp_enable_keeps_the_source_on_one_line() {
     );
 }
 
-/// A disable that withdraws the record without a readable catalog keeps
-/// the read's error on the note's line.
 #[test]
 fn mcp_disable_keeps_the_catalog_error_on_one_line() {
     let home = Home::new();
@@ -2315,8 +2167,6 @@ fn mcp_disable_keeps_the_catalog_error_on_one_line() {
     );
 }
 
-/// `mcp enable` and `mcp disable` keep printing what they printed before
-/// the panel shared their implementation.
 #[test]
 fn mcp_enable_keeps_its_existing_output() {
     let home = Home::new();
@@ -2391,9 +2241,6 @@ fn mcp_enable_keeps_its_existing_output() {
     );
 }
 
-/// `mcp disconnect` closes the entry's live connections over the owner's
-/// method and reports them closed; the line command does the same, and an
-/// unknown id is refused before any request.
 #[test]
 fn mcp_disconnect_closes_the_entry_connections() {
     let home = Home::new();
@@ -2474,8 +2321,6 @@ fn mcp_disconnect_closes_the_entry_connections() {
     daemon.join().unwrap();
 }
 
-/// A create the owner refuses over a newer document keeps the user's text
-/// and reads the area again; the next add writes it at the newer revision.
 #[test]
 fn tui_mcp_panel_keeps_the_users_text_when_a_create_finds_a_conflict() {
     let home = Home::new();
@@ -2492,10 +2337,7 @@ fn tui_mcp_panel_keeps_the_users_text_when_a_create_finds_a_conflict() {
             "code":-32000,
             "message":"The MCP settings changed; read them before updating",
             "data":{"appError":"mcp_settings_conflict"}}}));
-        // The conflict writes nothing: the area is read again.
         area(wire, catalog(true, None), docs(true));
-        // The next add reopens the user's text and writes it at the
-        // revision the catalog reports now.
         let request = wire.read("mcp.catalog");
         wire.reply(
             &request,
@@ -2537,8 +2379,6 @@ fn tui_mcp_panel_keeps_the_users_text_when_a_create_finds_a_conflict() {
     daemon.join().unwrap();
 }
 
-/// Tool text from a third-party server is drawn on one line, without the
-/// escape sequences it carries.
 #[test]
 fn mcp_test_sanitizes_tool_text() {
     let home = Home::new();
@@ -2571,9 +2411,6 @@ fn mcp_test_sanitizes_tool_text() {
     assert!(!String::from_utf8_lossy(&output.stderr).contains("[2J"));
 }
 
-/// The typed patch and the owner's decoder agree, through the real App
-/// Server: add with the panel's template, patch one env key and `cwd`,
-/// inspect what the store holds, remove, and list again.
 #[test]
 #[ignore = "requires DIM_TEST_APP_SERVER pointing to the built production App Server"]
 fn mcp_entries_round_trip_through_the_real_app_server() {
@@ -2681,7 +2518,6 @@ fn mcp_entries_round_trip_through_the_real_app_server() {
     );
 }
 
-/// The catalog with one entry that did not decode beside its valid entries.
 fn broken_catalog() -> Value {
     let mut listed = catalog(true, None);
     listed["invalid"] = json!([{
@@ -2692,8 +2528,6 @@ fn broken_catalog() -> Value {
     listed
 }
 
-/// `mcp list` prints a broken entry on its own row, with its source and its
-/// error, after the valid rows.
 #[test]
 fn mcp_list_prints_a_broken_entry_with_its_error() {
     let home = Home::new();
@@ -2723,7 +2557,6 @@ fn mcp_list_prints_a_broken_entry_with_its_error() {
     );
 }
 
-/// `mcp remove` removes a broken entry at its source revision.
 #[test]
 fn mcp_remove_removes_a_broken_entry_at_its_sources_revision() {
     let home = Home::new();
@@ -2757,8 +2590,6 @@ fn mcp_remove_removes_a_broken_entry_at_its_sources_revision() {
     );
 }
 
-/// An add whose id names a broken entry of the same source replaces it and
-/// says so; it is not refused as a duplicate.
 #[test]
 fn mcp_add_replaces_a_broken_entry() {
     let home = Home::new();
@@ -2797,8 +2628,6 @@ fn mcp_add_replaces_a_broken_entry() {
     );
 }
 
-/// A broken entry is not enableable: the command refuses it with its own
-/// error before any write.
 #[test]
 fn mcp_enable_refuses_a_broken_entry_with_its_error() {
     let home = Home::new();
@@ -2831,8 +2660,6 @@ fn mcp_enable_refuses_a_broken_entry_with_its_error() {
     );
 }
 
-/// `/mcp` marks a broken entry invalid, shows its error, and offers only
-/// removal: Enter and Ctrl+T send nothing, and Ctrl+X removes it.
 #[test]
 fn tui_mcp_panel_marks_a_broken_entry_invalid_and_offers_removal() {
     let home = Home::new();
@@ -2841,8 +2668,6 @@ fn tui_mcp_panel_marks_a_broken_entry_invalid_and_offers_removal() {
         started(wire);
         wait_shown.recv_timeout(PATIENCE).unwrap();
         area(wire, broken_catalog(), docs(true));
-        // The removal reads the entry's source, then writes at its revision
-        // and reports the area again.
         let request = wire.read("mcp.catalog");
         wire.reply(&request, broken_catalog());
         let request = wire.read("mcp.remove");
@@ -2863,12 +2688,10 @@ fn tui_mcp_panel_marks_a_broken_entry_invalid_and_offers_removal() {
     shown.send(()).unwrap();
     terminal.write(b"/mcp\r");
     terminal.until("user · stdio · signed in (missing scopes: repo)");
-    // The broken row follows the valid user entry.
     terminal.raw(b"\x1b[B");
     terminal.until("broken");
     terminal.until("user · invalid");
     terminal.until("must be http or sse");
-    // Enter and Ctrl+T are not offered; removal is.
     terminal.raw(b"\r");
     thread::sleep(Duration::from_millis(200));
     terminal.raw(b"\x14");
@@ -2884,8 +2707,6 @@ fn tui_mcp_panel_marks_a_broken_entry_invalid_and_offers_removal() {
     daemon.join().unwrap();
 }
 
-/// The catalog of the reviewer's scenario: a valid user entry and a broken
-/// project entry of one id.
 fn two_sources_catalog() -> Value {
     let mut listed = catalog(true, None);
     listed["servers"] = json!([
@@ -2900,8 +2721,6 @@ fn two_sources_catalog() -> Value {
     listed
 }
 
-/// Two sources' valid entries of one id: the user entry enabled, the project
-/// entry disabled.
 fn two_valid_sources_catalog() -> Value {
     let mut listed = catalog(true, None);
     listed["servers"] = json!([
@@ -2913,8 +2732,6 @@ fn two_valid_sources_catalog() -> Value {
     listed
 }
 
-/// A valid plugin entry and a broken project entry of one id: the plugin
-/// first in catalog order, as the catalog reports it.
 fn plugin_and_broken_catalog() -> Value {
     let mut listed = catalog(true, None);
     listed["servers"] = json!([
@@ -2928,9 +2745,6 @@ fn plugin_and_broken_catalog() -> Value {
     listed
 }
 
-/// `/mcp` lists two sources' entries of one id as two rows, and removing the
-/// broken project row removes the project entry: the user entry of the same
-/// id is untouched.
 #[test]
 fn tui_mcp_panel_removes_the_row_of_the_source_it_names() {
     let home = Home::new();
@@ -2938,12 +2752,9 @@ fn tui_mcp_panel_removes_the_row_of_the_source_it_names() {
     let daemon = home.daemon(move |wire| {
         started(wire);
         wait_shown.recv_timeout(PATIENCE).unwrap();
-        // The area read: the catalog, then the valid entry's configuration.
         let request = wire.read("mcp.catalog");
         wire.reply(&request, two_sources_catalog());
         configuration(wire, "docs", "user", docs(true));
-        // The removal resolves the selected row's source, then writes at the
-        // project revision: the user entry is not the one it names.
         let request = wire.read("mcp.catalog");
         wire.reply(&request, two_sources_catalog());
         let request = wire.read("mcp.remove");
@@ -2953,7 +2764,6 @@ fn tui_mcp_panel_removes_the_row_of_the_source_it_names() {
                    "expectedVersion": "project:1"})
         );
         wire.reply(&request, json!({}));
-        // The area after it keeps the user entry, which the panel reads.
         area(wire, catalog(true, None), docs(true));
         let mut line = String::new();
         while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
@@ -2969,7 +2779,6 @@ fn tui_mcp_panel_removes_the_row_of_the_source_it_names() {
     terminal.write(b"/mcp\r");
     terminal.until("user · stdio · signed in");
     terminal.until("Environment names: DOCS_TOKEN");
-    // The broken project row is the second row of the id.
     terminal.raw(b"\x1b[B");
     terminal.until("project · invalid");
     terminal.until("must be http or sse");
@@ -2984,8 +2793,6 @@ fn tui_mcp_panel_removes_the_row_of_the_source_it_names() {
     daemon.join().unwrap();
 }
 
-/// `mcp remove` refuses an id more than one source lists, naming every
-/// source and the flag that settles one, and writes nothing.
 #[test]
 fn mcp_remove_refuses_an_id_that_more_than_one_source_lists() {
     let home = Home::new();
@@ -3020,8 +2827,6 @@ fn mcp_remove_refuses_an_id_that_more_than_one_source_lists() {
     assert!(output.stdout.is_empty(), "{output:?}");
 }
 
-/// `mcp remove ID --source SOURCE` removes that source's entry and leaves
-/// the other source's entry of the id alone.
 #[test]
 fn mcp_remove_takes_the_source_that_picks_the_entry() {
     let home = Home::new();
@@ -3053,8 +2858,6 @@ fn mcp_remove_takes_the_source_that_picks_the_entry() {
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
-/// `--source` picks one source: an id that source does not list is refused
-/// with the source named, and nothing is written.
 #[test]
 fn mcp_remove_refuses_a_source_that_does_not_list_the_id() {
     let home = Home::new();
@@ -3084,9 +2887,6 @@ fn mcp_remove_refuses_a_source_that_does_not_list_the_id() {
     );
 }
 
-/// The in-session `/mcp` commands take the source their refusal asks for: an
-/// id more than one source lists is refused without it, and with it the
-/// named source's entry is the one written.
 #[test]
 fn tui_mcp_line_commands_take_the_source_that_picks_the_entry() {
     let home = Home::new();
@@ -3094,11 +2894,8 @@ fn tui_mcp_line_commands_take_the_source_that_picks_the_entry() {
     let daemon = home.daemon(move |wire| {
         started(wire);
         wait_shown.recv_timeout(PATIENCE).unwrap();
-        // `/mcp disable docs` reads the catalog and refuses: two sources list it.
         let request = wire.read("mcp.catalog");
         wire.reply(&request, two_valid_sources_catalog());
-        // `/mcp enable docs --source project` resolves the project entry and
-        // writes at the project revision.
         let request = wire.read("mcp.catalog");
         wire.reply(&request, two_valid_sources_catalog());
         let set = wire.read("mcp.set_enabled");
@@ -3132,9 +2929,6 @@ fn tui_mcp_line_commands_take_the_source_that_picks_the_entry() {
     daemon.join().unwrap();
 }
 
-/// A valid plugin entry and a broken project entry of one id: the broken
-/// row is removable by its source. The id-first lookup found the plugin
-/// first and refused the write, so this row could not be removed at all.
 #[test]
 fn mcp_remove_reaches_a_broken_row_beside_a_valid_plugin_entry() {
     let home = Home::new();
@@ -3165,7 +2959,6 @@ fn mcp_remove_reaches_a_broken_row_beside_a_valid_plugin_entry() {
     assert_eq!(output.stdout, b"Removed docs.\n");
 }
 
-/// `mcp list` prints the referenced and unset names the daemon reports.
 #[test]
 fn mcp_list_names_referenced_and_unset_variables() {
     let home = Home::new();
@@ -3210,7 +3003,6 @@ fn mcp_list_names_referenced_and_unset_variables() {
     );
 }
 
-/// `mcp inspect` keeps an endpoint reference as written and prints the names.
 #[test]
 fn mcp_configuration_keeps_a_reference() {
     let home = Home::new();
@@ -3257,8 +3049,6 @@ fn mcp_configuration_keeps_a_reference() {
     assert!(stdout.contains("Unset variables: MCP_TOKEN"), "{stdout}");
 }
 
-/// `--from` prints the store the preview read, in the same words
-/// `mcp.import.sources` reports it.
 #[test]
 fn mcp_import_names_the_store_it_read() {
     let home = Home::new();

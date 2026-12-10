@@ -1,15 +1,3 @@
-//! The exact version the shipped `plugin-authoring` Skill gives the SDK.
-//!
-//! The Skill teaches an author to install the SDK into the plugin's own package,
-//! and rutis refuses a peer that speaks another session protocol at the
-//! handshake (ADR 025), so the spec the Skill's `package.json` example gives for
-//! `@arcships/rutis` is the one `runtime/package.json` declares.
-//!
-//! The Skill names that one version and no other: the install example carries
-//! it, and a note about another release states the history without a version
-//! number. The prose scan below therefore refuses every other version instead
-//! of guessing which ones were meant as history.
-
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -17,7 +5,6 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const SKILL: &str = "runtime/plugins/plugin-authoring/skills/plugin-authoring/SKILL.md";
 const SDK: &str = "@arcships/rutis";
 
-/// The objects in `text`'s fenced `json` blocks, in order.
 fn json_examples(text: &str) -> Result<Vec<serde_json::Value>> {
     let mut examples = Vec::new();
     let mut lines = text.lines();
@@ -42,7 +29,6 @@ fn json_examples(text: &str) -> Result<Vec<serde_json::Value>> {
     Ok(examples)
 }
 
-/// The whole spec every JSON example gives the SDK, such as `0.23.0`.
 fn example_specs(examples: &[serde_json::Value]) -> Result<Vec<&str>> {
     let mut specs = Vec::new();
     for example in examples {
@@ -62,7 +48,6 @@ fn example_specs(examples: &[serde_json::Value]) -> Result<Vec<&str>> {
     Ok(specs)
 }
 
-/// Every version `text` gives the SDK, such as `0.23.0`.
 fn versions(text: &str) -> Vec<&str> {
     let mut named = Vec::new();
     for (at, _) in text.match_indices(SDK) {
@@ -86,7 +71,6 @@ fn versions(text: &str) -> Vec<&str> {
     named
 }
 
-/// The three-part version at the start of `text`, such as `0.23.0`.
 fn version_at(text: &str) -> Option<&str> {
     let bytes = text.as_bytes();
     let mut end = 0;
@@ -108,7 +92,6 @@ fn version_at(text: &str) -> Option<&str> {
     Some(&text[..end])
 }
 
-/// Whether `version` pins all three components, such as `0.23.0`.
 fn is_exact(version: &str) -> bool {
     let parts: Vec<&str> = version.split('.').collect();
     parts.len() == 3
@@ -176,7 +159,6 @@ pub fn check(root: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// A tree whose runtime manifest declares 0.23.0 and whose Skill is `skill`.
     fn tree(name: &str, skill: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!(
             "dim-xtask-plugin-skill-{name}-{}",
@@ -192,14 +174,12 @@ mod tests {
         root
     }
 
-    /// A Skill whose `package.json` example gives `spec`, after `prose`.
     fn skill(prose: &str, spec: &str) -> String {
         format!(
             "{prose}\n```json\n{{ \"dependencies\": {{ \"@arcships/rutis\": \"{spec}\" }} }}\n```\n"
         )
     }
 
-    /// The error `check` gives for a tree whose Skill is `skill`.
     fn error_for(name: &str, skill: &str) -> String {
         let root = tree(name, skill);
         let error = check(&root).unwrap_err().to_string();
@@ -207,7 +187,6 @@ mod tests {
         error
     }
 
-    /// Asserts that `check` accepts a tree whose Skill is `skill`.
     fn passes(name: &str, skill: &str) {
         let root = tree(name, skill);
         check(&root).unwrap();

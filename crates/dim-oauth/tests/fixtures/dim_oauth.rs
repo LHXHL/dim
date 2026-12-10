@@ -1,6 +1,3 @@
-//! A local account service and relay for DimOAuth flows: device and browser
-//! token grants, refresh rotation, userinfo, the `type=dim` model list, usage
-//! and a streaming chat endpoint.
 #![expect(
     dead_code,
     reason = "the fixture serves every account flow; each test uses part of it"
@@ -26,24 +23,18 @@ type Svc = Arc<Service>;
 
 #[derive(Default)]
 pub struct Service {
-    /// `METHOD path` of every request, with its grant type for tokens.
     pub calls: Mutex<Vec<String>>,
-    /// Bearer tokens the chat endpoint answered.
     pub chat_bearers: Mutex<Vec<String>>,
-    /// Bearer tokens the relay rejects with 401.
     pub rejected: Mutex<Vec<String>>,
     pub issued: AtomicUsize,
     pub refreshes: AtomicUsize,
     pub refresh_wait: AtomicBool,
-    /// Signalled when a held refresh request has started and holds the account
-    /// lease.
     pub refresh_started: tokio::sync::Notify,
     pub refresh_release: tokio::sync::Notify,
     pub reject_refresh: AtomicBool,
     pub revoke_wait: AtomicBool,
     pub revoke_started: tokio::sync::Notify,
     pub revoke_release: tokio::sync::Notify,
-    /// `expires_in` of the next issued token only; absent means one hour.
     pub expires_in: Mutex<Option<Value>>,
     pub models: Mutex<Option<Value>>,
     pub models_wait: AtomicBool,

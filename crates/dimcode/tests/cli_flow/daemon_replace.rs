@@ -1,17 +1,9 @@
-//! Start decisions over the scripted and the real daemon: one client at a
-//! time decides, a daemon of another build is replaced only while it is idle,
-//! and a busy one is kept with a notice (#1213).
 use super::*;
 use std::os::unix::process::ExitStatusExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// How many trailing lines of `<home>/rust/daemon.log` a failed client's
-/// message carries.
 const DAEMON_LOG_TAIL_LINES: usize = 40;
 
-/// The facts a non-zero exit needs: `success()` is false for a signal as
-/// well as for an exit code, and a client that ends without a word on stderr
-/// leaves its evidence in stdout and the daemon log (#1577).
 pub(super) fn describe_client(home: &Home, output: &Output) -> String {
     let status = match output.status.signal() {
         Some(signal) => format!("{:?} (signal: {signal})", output.status),
@@ -133,7 +125,6 @@ fn old_hello(server: &str, features: Value) -> Value {
     })
 }
 
-/// What a daemon that advertises the idle shutdown reports.
 fn new_style_features() -> Value {
     json!([
         "session.create",
@@ -144,9 +135,6 @@ fn new_style_features() -> Value {
     ])
 }
 
-/// Serves one connection that the CLI makes after a replacement: hello at
-/// this build, then the command's next call. Returns the hello it read, for a
-/// flow that checks what the successor was greeted with.
 pub(super) fn serve_successor(successor: &UnixListener) -> Value {
     let deadline = Instant::now() + HANG_GUARD;
     loop {
@@ -177,8 +165,6 @@ pub(super) fn serve_successor(successor: &UnixListener) -> Value {
     }
 }
 
-/// An idle daemon of another build, judged by `session.summaries`, is stopped
-/// once and replaced by this build's daemon.
 #[test]
 fn an_idle_daemon_of_another_build_is_replaced() {
     let home = Home::new();
@@ -230,9 +216,6 @@ fn an_idle_daemon_of_another_build_is_replaced() {
     );
 }
 
-/// A daemon of another build that serves an attached Session, a running turn,
-/// or an unreadable summary set is kept: no shutdown, and the command runs
-/// against it with one notice on stderr.
 #[test]
 fn a_daemon_of_another_build_in_use_is_kept() {
     for case in ["attached", "running", "unreadable"] {
@@ -289,9 +272,6 @@ fn a_daemon_of_another_build_in_use_is_kept() {
     }
 }
 
-/// A daemon that advertises `daemon.shutdown.ifIdle` decides for itself: a
-/// `daemon_busy` refusal keeps it (the notice carries its counts), and an
-/// accepted idle shutdown lets the client replace it.
 #[test]
 fn a_new_style_daemon_decides_whether_it_is_idle() {
     {
@@ -359,8 +339,6 @@ fn a_new_style_daemon_decides_whether_it_is_idle() {
     }
 }
 
-/// Two clients starting together against an idle daemon of another build
-/// replace it once: one shutdown, one spawn, both clients served.
 #[test]
 fn two_starting_clients_replace_an_idle_daemon_once() {
     for iteration in 0..10 {
@@ -421,7 +399,6 @@ fn two_starting_clients_replace_an_idle_daemon_once() {
     }
 }
 
-/// Two clients starting together with no daemon start one and both connect.
 #[test]
 fn two_starting_clients_with_no_daemon_start_one() {
     let home = Home::new();
@@ -450,8 +427,6 @@ fn two_starting_clients_with_no_daemon_start_one() {
     );
 }
 
-/// The notice a kept daemon produces never reaches `exec --json`'s stdout:
-/// every line there stays JSON.
 #[test]
 fn the_daemon_notice_never_reaches_json_stdout() {
     let home = Home::new();
@@ -510,17 +485,10 @@ fn the_daemon_notice_never_reaches_json_stdout() {
     }
 }
 
-/// A daemon of this same version and protocol is told apart by the artifact
-/// stamp it reports, not by its version: another stamp, or none at all, is kept
-/// with one notice and no shutdown, whether or not it is idle, and a matching
-/// stamp says nothing. `DIM_TEST_BUILD_ID` is a debug-build stand-in for the
-/// stamp a distributable build embeds, so this is a debug-build check.
 #[cfg(all(debug_assertions, feature = "dev-tests"))]
 mod build_identity {
     use super::*;
 
-    /// The hello a daemon of this version reports, with `build_id` when it has
-    /// one.
     fn same_version_hello(build_id: Option<&str>) -> Value {
         let mut hello = json!({
             "instanceId": "same-version",
@@ -541,9 +509,6 @@ mod build_identity {
         hello
     }
 
-    /// A daemon of this version that serves one `models fixture` call and must
-    /// never see a shutdown: not even `daemon.shutdown {ifIdle}`, which would
-    /// replace it.
     fn daemon_of_build(home: &Home, build_id: Option<&'static str>) -> thread::JoinHandle<()> {
         home.daemon(move |wire| {
             let hello = wire.read("hello");
@@ -558,7 +523,6 @@ mod build_identity {
         })
     }
 
-    /// Runs `models fixture` as a client stamped `build_id`.
     fn run_client(home: &Home, build_id: &str) -> Output {
         home.command()
             .env("DIM_TEST_BUILD_ID", build_id)
@@ -689,8 +653,6 @@ mod build_identity {
         );
     }
 
-    /// An explicitly named server is not this executable's daemon: its build is
-    /// expected to differ, so the embedded-build notice does not apply.
     #[test]
     fn an_explicit_server_gets_no_embedded_build_notice() {
         let home = Home::new();

@@ -1,5 +1,3 @@
-//! Public RPC transport shared by native Dim clients; each connection negotiates its version.
-
 pub mod callback;
 pub mod configuration;
 pub mod question;
@@ -26,7 +24,6 @@ const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 struct Hello {
     instance_id: String,
     server_version: String,
-    /// The daemon's artifact stamp; absent from a daemon whose build left none.
     #[serde(default)]
     build_id: Option<String>,
     protocol_version: u32,
@@ -75,7 +72,6 @@ impl std::fmt::Display for RpcError {
     }
 }
 impl std::error::Error for RpcError {}
-/// The App Server error code of a failed call, if the error is one.
 pub fn app_error(error: &crate::Error) -> Option<&str> {
     error
         .downcast_ref::<RpcError>()?
@@ -103,7 +99,6 @@ pub enum Message {
     },
 }
 
-/// Endpoint, identity and profile of one independently owned connection.
 #[derive(Clone, Debug)]
 pub struct ConnectionConfig {
     pub endpoint: PathBuf,
@@ -111,8 +106,6 @@ pub struct ConnectionConfig {
     pub profile: Option<DaemonProfile>,
     pub client_kind: &'static str,
     pub client_name: &'static str,
-    /// The protocol this connection negotiates. The ACP gateway stays on 3
-    /// until its projection can group child batches; other clients use 4.
     pub protocol_version: u32,
 }
 
@@ -123,7 +116,6 @@ pub struct Client {
     next_id: u64,
     frame: Vec<u8>,
     pub notices: VecDeque<Message>,
-    /// The methods and capabilities the server's hello listed.
     features: Vec<String>,
     #[cfg(windows)]
     _bridge: tokio::process::Child,
@@ -132,8 +124,6 @@ pub struct Client {
     build_id: Option<String>,
 }
 impl Client {
-    /// Opens the protected transport. Only a host that just started its daemon
-    /// passes `starting` while that owner finishes securing its endpoint.
     pub async fn open(config: &ConnectionConfig, _starting: bool) -> io::Result<Self> {
         let endpoint = &config.endpoint;
         #[cfg(windows)]
@@ -308,7 +298,6 @@ impl Client {
         }
     }
 
-    /// Whether the daemon advertised every named method.
     pub fn supports(&self, methods: &[&str]) -> bool {
         methods
             .iter()
@@ -327,9 +316,6 @@ impl Client {
         self.response(id).await
     }
 
-    /// Waits for the reply to `id`. Replies to other requests still in
-    /// flight (sent with [`Client::send`]) and notices are kept, in order,
-    /// for [`Client::next`].
     pub async fn response(&mut self, id: u64) -> Result<Value> {
         if let Some(index) = self.notices.iter().position(
             |message| matches!(message, Message::Response { id: queued, .. } if *queued == id),
@@ -359,14 +345,6 @@ impl Client {
         serde_json::from_value(value).map_err(|_| format!("Invalid {method} response").into())
     }
 
-    /// Negotiates the configured RPC version, checks the host's explicit model
-    /// profile and returns the server version.
-    ///
-    /// The reply carries no bound of its own: a server that is bound but not yet
-    /// open answers nothing until its startup finishes, and how long that may
-    /// take is the caller's startup contract, not this transport's. A caller
-    /// without one bounds this call itself, as a reconnect inside its own
-    /// deadline does.
     pub async fn hello(&mut self) -> Result<String> {
         let id = self.greet().await?;
         match self.response(id).await {
@@ -380,15 +358,10 @@ impl Client {
         }
     }
 
-    /// Sends `hello` and returns the request identity, so a caller with a wait
-    /// of its own takes the reply through [`Client::response`] and checks it
-    /// with [`Client::complete_hello`].
     pub async fn greet(&mut self) -> Result<u64> {
         self.greet_with(true).await
     }
 
-    /// Retries `hello` without declared features, for a daemon that predates
-    /// the feature list.
     pub async fn greet_without_features(&mut self) -> Result<u64> {
         self.greet_with(false).await
     }
@@ -411,8 +384,6 @@ impl Client {
         self.send("hello", params).await
     }
 
-    /// Checks a `hello` reply taken after [`Client::greet`] and records what it
-    /// negotiates.
     pub fn complete_hello(&mut self, value: Value) -> Result<String> {
         let version = self.config.protocol_version;
         let hello: Hello =
@@ -446,8 +417,6 @@ impl Client {
         Ok(self.server_version.clone())
     }
 
-    /// Whether the server's hello offered `feature` (a method name, or a
-    /// capability such as `session.fork`).
     pub fn offers(&self, feature: &str) -> bool {
         self.features.iter().any(|offered| offered == feature)
     }
@@ -458,16 +427,12 @@ impl Client {
     pub fn instance_id(&self) -> &str {
         &self.instance_id
     }
-    /// The version the daemon's hello reported, empty before the hello.
     pub fn server_version(&self) -> &str {
         &self.server_version
     }
-    /// The artifact stamp the daemon's hello reported, `None` when its build
-    /// left none.
     pub fn build_id(&self) -> Option<&str> {
         self.build_id.as_deref()
     }
-    /// Reconnects without starting or replacing a daemon.
     pub async fn connect(config: &ConnectionConfig) -> Result<Self> {
         let mut client = Self::open(config, false).await?;
         client.hello().await?;
@@ -478,7 +443,6 @@ impl Client {
         &self.config
     }
 
-    /// Waits for transport EOF and the authenticated Windows bridge to exit.
     pub async fn wait_closed(&mut self) -> Result<()> {
         loop {
             let buffer = self.read.fill_buf().await?;
@@ -496,7 +460,6 @@ impl Client {
     }
 }
 
-/// Executable used for the authenticated Windows pipe bridge.
 #[derive(Clone, Debug)]
 pub struct Server {
     pub program: std::path::PathBuf,

@@ -1,9 +1,3 @@
-//! Contributions registered with their owner
-//! ([ADR 006 D4](../../../docs/adr/006-plugin-contract.md#d4-a-service-is-a-name-in-one-group-and-the-catalog-is-the-contract)).
-//!
-//! An owner such as ToolRegistry keeps one table of the contributions parts
-//! register with it. A registration is an effect of its caller: it is
-//! withdrawn when the caller unloads.
 use rutis::host::ErrorKind;
 use rutis::{Ctx, Error};
 use std::{
@@ -12,7 +6,6 @@ use std::{
 };
 use tokio::sync::watch;
 
-/// One registration: what was registered, under which name.
 pub struct Registration<T> {
     pub name: String,
     pub value: T,
@@ -24,7 +17,6 @@ struct State<T> {
     entries: BTreeMap<String, Arc<Registration<T>>>,
 }
 
-/// An owner's table of registered contributions, by name.
 pub struct Registrations<T> {
     state: Mutex<State<T>>,
     version: watch::Sender<u64>,
@@ -43,9 +35,6 @@ impl<T> Default for Registrations<T> {
 }
 
 impl<T: Send + Sync + 'static> Registrations<T> {
-    /// Registers `value` under `name` on behalf of the part that owns `ctx`,
-    /// until that part unloads. A name registered already fails, as a second
-    /// provider of a name does.
     pub fn register(
         self: &Arc<Self>,
         ctx: &Ctx,
@@ -102,12 +91,10 @@ impl<T: Send + Sync + 'static> Registrations<T> {
         }
     }
 
-    /// The registration of `name`, if one is registered now.
     pub fn get(&self, name: &str) -> Option<Arc<Registration<T>>> {
         self.state.lock().unwrap().entries.get(name).cloned()
     }
 
-    /// Every registration now, by name.
     pub fn all(&self) -> Vec<Arc<Registration<T>>> {
         self.state
             .lock()
@@ -118,7 +105,6 @@ impl<T: Send + Sync + 'static> Registrations<T> {
             .collect()
     }
 
-    /// Changes with every registration and withdrawal.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.version.subscribe()
     }

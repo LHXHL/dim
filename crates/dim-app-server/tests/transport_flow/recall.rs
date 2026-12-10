@@ -1,12 +1,7 @@
-//! Recall in the tool table of the product and the `--models` profile: both
-//! assemble `defaults::install_local_execution`, where Recall is installed
-//! beside `wait` (`docs/design/plugins/Recall.md` §13, §14).
 use super::*;
 use axum::{Json, Router, extract::State, routing::post};
 use std::{path::Path, process::Stdio, sync::Mutex};
 
-/// An OpenAI-compatible provider: answers every request and keeps the bodies
-/// the model saw, so the tool table can be read off them.
 #[derive(Default)]
 struct Provider {
     requests: Mutex<Vec<Value>>,
@@ -24,7 +19,6 @@ impl Provider {
             .collect()
     }
 
-    /// The `recall` declaration the model last saw.
     fn recall(&self) -> Value {
         let requests = self.requests.lock().unwrap();
         let body = requests.last().expect("the model was called");
@@ -51,8 +45,6 @@ struct Server {
     socket: std::path::PathBuf,
 }
 
-/// Launches the binary for `profile`, which selects the product home or a
-/// model configuration.
 async fn launch(directory: &Path, profile: &[&str]) -> Server {
     let socket = directory.join("ipc/server.sock");
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))

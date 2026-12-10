@@ -1,14 +1,9 @@
-//! The `provider` settings source: the User-Agent dim puts on its model
-//! requests, when the user replaces the built-in one.
-//!
-//! Provider owns its process configuration
-//! (`docs/design/appserver/provider-management.md` §2), so this source belongs
-//! here. It holds no Provider record: a record's own `headers` stay the
-//! record's, and a User-Agent there still wins for that Provider alone.
 use crate::settings::{
-    Settings, SettingsChanged, SettingsScope, SourceDeclaration, settings_changes,
+    ReadSettings, Settings, SettingsChanged, SettingsScope, SourceDeclaration, SourceId,
+    settings_changes,
 };
 use dim_agent_aimux::ModelIdentity;
+use dim_agent_capabilities::host::cancelled_on;
 use dim_agent_runtime::Names;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
@@ -18,9 +13,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-/// The source name, as `settings.update` names it.
 const SOURCE: &str = "provider";
-/// The document file under the settings root.
 const USER_FILE: &str = "provider.json";
 
 fn source_declaration() -> SourceDeclaration {
@@ -44,8 +37,6 @@ fn source_declaration() -> SourceDeclaration {
     }
 }
 
-/// The document the source stores. `userAgent` replaces dim's whole User-Agent
-/// string; `DIM_USER_AGENT` wins over it when that is set.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Document {
@@ -55,11 +46,7 @@ struct Document {
 
 pub struct ProviderSettingsPlugin {
     settings: Key<Settings>,
-    /// The identity of this App Server's Aimux part: the state this row
-    /// writes, and the one its model requests read.
     identity: ModelIdentity,
-    /// Serializes the read and the publish, so an older document cannot be
-    /// published after a newer one.
     order: Arc<Mutex<()>>,
 }
 
@@ -86,8 +73,8 @@ impl DynPlugin for ProviderSettingsPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let identity = self.identity.clone();
-            settings.register(ctx, source_declaration())?;
-            if let Err(error) = apply(&settings, &identity, &self.order).await {
+            let source = settings.register(ctx, source_declaration())?;
+            if let Err(error) = apply(&settings, &source, &identity, &self.order).await {
                 return Err(rutis::Error::from(ErrorKind::PluginFailed(error)));
             }
             if let Err(error) = ctx.effect(|| {
@@ -107,10 +94,11 @@ impl DynPlugin for ProviderSettingsPlugin {
                 .name(settings_changes(SOURCE))
                 .on(move |_, _| {
                     let settings = settings.clone();
+                    let source = source.clone();
                     let identity = identity.clone();
                     let order = order.clone();
                     async move {
-                        if let Err(error) = apply(&settings, &identity, &order).await {
+                        if let Err(error) = apply(&settings, &source, &identity, &order).await {
                             tracing::warn!(%error, "the model request User-Agent was not updated");
                         }
                         Ok(None)
@@ -121,20 +109,24 @@ impl DynPlugin for ProviderSettingsPlugin {
     }
 }
 
-/// Publishes the document's value on this App Server's identity.
-///
-/// A missing document publishes no configured override, so dim keeps its
-/// built-in User-Agent. An unreadable or invalid one fails the row's mount:
-/// reading the source propagates the error, as the model-log source's does.
 async fn apply(
     settings: &Settings,
+    source: &SourceId,
     identity: &ModelIdentity,
     order: &Mutex<()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _order = order.lock().await;
     let cancel = CancellationToken::new();
-    let snapshot = settings.read(SOURCE, SettingsScope::User, &cancel).await?;
-    let document: Document = serde_json::from_value(snapshot.document)?;
+    let value = settings
+        .read(
+            ReadSettings {
+                source: source.clone(),
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&cancel),
+        )
+        .await?;
+    let document: Document = serde_json::from_value(value)?;
     identity.set_configured(document.user_agent);
     Ok(())
 }

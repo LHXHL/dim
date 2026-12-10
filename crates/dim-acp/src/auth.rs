@@ -1,4 +1,3 @@
-//! Managed-provider login stays in the provider; the host supplies browser I/O policy.
 use crate::rpc::Rpc;
 use agent_client_protocol::{Error, RequestCancellation, schema::v1 as acp};
 use dim_client::{Client, callback::Capture};
@@ -104,7 +103,6 @@ pub(crate) async fn discover(
     ))
 }
 
-/// Resolve an advertised terminal ID again against the current native discovery.
 pub async fn terminal_method(client: &mut Client, id: &str) -> dim_client::Result<(String, bool)> {
     let providers: Vec<Provider> = client.typed("account.providers", json!({})).await?;
     let method = methods(providers, false, Some(&[]))

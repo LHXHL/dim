@@ -1,10 +1,4 @@
 #![cfg(unix)]
-//! End-to-end evidence for UI leaves (Tui design §3.6): the interactive
-//! `dimcode` process is a rutis kernel in session with the daemon, running
-//! its own `Tui`. It keeps the shell's terminal until it leaves and returns
-//! the TUI's exit code; `ui.close` and daemon shutdown close the session,
-//! the process restores the terminal and exits. Before the first message,
-//! Home owns neither a Session nor a registered UI leaf.
 
 #[path = "support/daemon.rs"]
 #[expect(dead_code, reason = "the test uses part of the shared daemon helper")]
@@ -77,8 +71,6 @@ impl Pty {
         termios.c_lflag
     }
 
-    /// Reads whatever the terminal shows for `duration`, so a TUI never
-    /// blocks on a full buffer while the test waits for something else.
     fn drain(&self, duration: Duration) -> String {
         let deadline = Instant::now() + duration;
         let mut output = Vec::new();
@@ -217,7 +209,6 @@ fn wait_socket(path: &Path) {
     panic!("daemon socket did not appear at {}", path.display());
 }
 
-/// A product home with the offline model configuration and a Web build.
 struct Home {
     root: PathBuf,
     home: PathBuf,
@@ -229,7 +220,6 @@ impl Home {
         Self::in_root(PathBuf::from("/tmp").join(format!("dim-{name}-{}", uuid::Uuid::new_v4())))
     }
 
-    /// A home whose canonical `rust/daemon.sock` is exactly `length` bytes.
     fn with_socket_length(length: usize) -> Self {
         let base = PathBuf::from("/tmp").join(format!(
             "dim-long-{}",
@@ -267,7 +257,6 @@ impl Home {
         self.home.join("rust/daemon.sock")
     }
 
-    /// Runs `dimcode` on `pty` through a shell that prints its exit code.
     fn dimcode(&self, pty: &Pty, args: &[&str]) -> Child {
         let binary = Path::new(env!("CARGO_BIN_EXE_dimcode"));
         let model_config =
@@ -331,7 +320,6 @@ fn instances(rpc: &mut Rpc) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// Waits for an online leaf other than `known`, reading `pty` meanwhile.
 fn wait_new_online(rpc: &mut Rpc, pty: &Pty, known: &[String]) -> Value {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -354,8 +342,6 @@ fn wait_unregistered(rpc: &mut Rpc, pty: &Pty, ui_id: &str) {
     }
 }
 
-/// Waits for the shell around `dimcode` to exit, reading the terminal so
-/// no write blocks, and returns what it showed.
 fn wait_exit(child: &mut Child, pty: &Pty) -> String {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut shown = String::new();
@@ -420,10 +406,6 @@ fn normal_dimcode_is_the_leaf_until_it_leaves() {
             assert!(Instant::now() < deadline, "Web switch: {status}");
         }
     }
-    // `/new` goes home; the first message starts the Session the leaf moves to.
-    // The palette row ("start a new session") carries the words before `/new`
-    // runs, so wait for the boundary rule the switch paints after it cleared
-    // the composer.
     pty.write(b"/new\r");
     pty.read_until("─ new session ─");
     pty.write(b"leaf-switch-proof\r");

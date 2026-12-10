@@ -259,6 +259,37 @@ async fn managed_launch_maps_root_and_subtree_and_restores_after_host_restart() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_launch_reads_the_root_published_after_agents_applies() {
+    let store = Store::new();
+    let repo = repository(&store);
+    let probe = Arc::new(dim_app_server::AssemblyProbe::default());
+    let configured = store.database().exists();
+    let task = tokio::spawn(serve_with(Setup {
+        database: Some(store.database()),
+        home: Some(store.0.clone()),
+        assembly_probe: Some(probe.clone()),
+        ..Default::default()
+    }));
+    probe.provider_reached().await;
+    tokio::time::timeout(Duration::from_secs(10), probe.agents_applied())
+        .await
+        .expect("Agents applies while the managed root is held");
+    probe.release_provider();
+    let mut served = task.await.unwrap();
+    if !configured {
+        super::super::process_typescript::select_model(&mut served.client).await;
+    }
+    client_session(&mut served.client, &served.agent, host_policy()).await;
+    let reply = served
+        .sessions
+        .ok("launch", json!({"cwd":repo,"worktree":{"base":"HEAD"}}))
+        .await;
+    assert!(reply["worktree"].is_object(), "{reply}");
+    served.server.shutdown();
+    served.server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_launch_refuses_conflicts_and_rolls_back_failed_association() {
     let store = Store::new();
     let repo = repository(&store);
@@ -300,7 +331,7 @@ async fn managed_launch_refuses_conflicts_and_rolls_back_failed_association() {
             sessions
                 .error("launch", json!({"cwd":repo,"worktree":worktree}))
                 .await,
-            "rejected"
+            "bad-argument"
         );
         let reply = client
             .rpc("session.create", json!({"cwd":repo,"worktree":worktree}))

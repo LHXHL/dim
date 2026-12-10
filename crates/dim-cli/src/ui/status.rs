@@ -1,37 +1,3 @@
-//! The run's state as the terminal keeps it: OSC 7501, the Program Status
-//! Protocol (<https://www.superlogical.com/rex/docs/build/program-status>).
-//!
-//! A notification (`notify`) is a one-time event; this is the terminal's
-//! record of what is true now: at the prompt, running, waiting on a
-//! permission or a question, or done with or failed in a run the interface
-//! watched. Tab indicators, session pickers and agent inboxes read the record
-//! instead of the screen. It does not interrupt the user, so it is on
-//! independently of `tuiNotifyOnComplete`.
-//!
-//! dim reports on the root record (no `id`) and names itself in every report,
-//! since a report replaces its record whole. A report is written only when
-//! the status changes; the first one always is, so the terminal learns that
-//! dim reports. Once one is written, handing the terminal back clears the
-//! record (`terminal::modes::Mode::Status`): on exit, the restore after a
-//! panic or a signal, so no record outlives the interface.
-//!
-//! The clear names no `id`, and so removes every record on the terminal: the
-//! root record has no id, and the protocol has no narrower way to remove it.
-//! Records other programs left under their own ids go too. None of dim's own
-//! processes report meanwhile: the App Server, and the tools it runs, have a
-//! session of their own and no terminal. Leaving the record to the terminal would not do:
-//! `idle`, `done` and `error` may outlive the process, and a terminal drops
-//! `working` and `blocked` only when the process it watches exits, which
-//! over SSH is `ssh`, not dim.
-//!
-//! Terminals must ignore an OSC they do not know, so every terminal gets the
-//! reports. Inside tmux they stop at tmux, which keeps an unknown OSC to
-//! itself. They are not wrapped for passthrough as OSC 52 is: the outer
-//! terminal would hold one record for every pane of the tmux client, and
-//! would keep a killed pane's `working`, since its own process lives on.
-//! `DIM_TERMINAL_STATUS=off` turns the reports off for a terminal that
-//! shows them as text.
-
 use std::collections::HashSet;
 
 use base64::Engine;
@@ -39,35 +5,22 @@ use base64::Engine;
 use crate::model::view::{TurnEnd, ViewSnapshot};
 use crate::ui::i18n::tf;
 
-/// The environment switch: `off` writes no report.
 const ENV_KEY: &str = "DIM_TERMINAL_STATUS";
-/// The protocol's `app`: the program's stable identifier.
 const APP: &str = "dim";
-/// Longest `msg` in UTF-8 bytes, which is at most 2732 in base64; the
-/// protocol discards a report above either.
 const MSG_MAX: usize = 2048;
 
-/// The run as the protocol names it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Status {
-    /// At the prompt with nothing running; also after an interrupted run.
     #[default]
     Idle,
     Working,
-    /// `blocked`: a permission request for the named tool waits. The
-    /// report's `msg` names the tool, the one thing the state does not say.
     Permission(String),
-    /// `blocked`: a question waits for the user's answer.
     Question,
-    /// A run the interface watched finished.
     Done,
-    /// A run the interface watched failed, or the interface lost its App
-    /// Server.
     Error,
 }
 
 impl Status {
-    /// The report: `OSC 7501 ; pairs ST`, with ST as `ESC \`.
     pub fn sequence(&self) -> Vec<u8> {
         let (state, kind, msg) = match self {
             Self::Idle => ("idle", None, None),
@@ -97,17 +50,10 @@ impl Status {
     }
 }
 
-/// Whether this process writes program status reports, i.e.
-/// `DIM_TERMINAL_STATUS` is not `off`. The startup probe asks for the
-/// capability only when it does, since a run that reports nothing has no use
-/// for the answer.
 pub fn reports() -> bool {
     !std::env::var(ENV_KEY).is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
 }
 
-/// A `msg` value: one line of UTF-8 within the limit, in standard base64. A
-/// control character, newline and tab included, would have the terminal
-/// discard the whole report.
 fn encode(text: &str) -> String {
     let mut line = String::new();
     for c in text.chars().filter(|c| !c.is_control()) {
@@ -119,23 +65,14 @@ fn encode(text: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(line)
 }
 
-/// Follows one Session's runs to tell which turn ends are results. A switch
-/// to another Session starts a new one.
 #[derive(Debug, Default)]
 pub struct Runs {
-    /// The newest turn end accounted for; `None` before the Session's first
-    /// snapshot, whose history is not a result.
     seen: Option<u64>,
     running: bool,
-    /// What the last run came to: `Idle`, `Done` or `Error`.
     settled: Status,
 }
 
 impl Runs {
-    /// Folds in the Session's next snapshot. A turn end is a result once it
-    /// is newer than the first snapshot, wherever it falls against the
-    /// running flag: the two arrive separately and a snapshot may carry a
-    /// whole short run.
     pub fn observe(&mut self, snapshot: &ViewSnapshot) {
         if snapshot.running && !self.running {
             self.settled = Status::Idle;
@@ -155,11 +92,6 @@ impl Runs {
         }
     }
 
-    /// The status while `snapshot` is the Session's newest: a request waiting
-    /// for the user outranks the run it holds up. `answered` holds the
-    /// permission requests answered here that the App Server has not
-    /// confirmed yet. A question waits until its call's result arrives, as
-    /// its prompt does.
     pub fn status(&self, snapshot: &ViewSnapshot, answered: &HashSet<(String, String)>) -> Status {
         if let Some(approval) = snapshot
             .approvals
@@ -179,17 +111,13 @@ impl Runs {
     }
 }
 
-/// Writes a report only when the status changes.
 #[derive(Debug)]
 pub struct Reporter {
     enabled: bool,
-    /// What the terminal was last told: `None` before the first report and
-    /// once the record was cleared.
     told: Option<Status>,
 }
 
 impl Reporter {
-    /// Reports unless `DIM_TERMINAL_STATUS` is `off`.
     pub fn from_env() -> Self {
         Self::new(reports())
     }
@@ -201,8 +129,6 @@ impl Reporter {
         }
     }
 
-    /// The report that tells the terminal `status`, unless it was told so
-    /// already.
     pub fn report(&mut self, status: Status) -> Option<Vec<u8>> {
         if !self.enabled || self.told.as_ref() == Some(&status) {
             return None;
@@ -212,8 +138,6 @@ impl Reporter {
         Some(report)
     }
 
-    /// The terminal was handed back, which cleared the record: the next
-    /// status is reported again.
     pub fn forget(&mut self) {
         self.told = None;
     }
@@ -228,7 +152,6 @@ mod tests {
         String::from_utf8(status.sequence()).unwrap()
     }
 
-    /// The `msg` of a report, decoded.
     fn msg(report: &str) -> String {
         let value = report
             .strip_suffix("\x1b\\")
@@ -282,7 +205,6 @@ mod tests {
         assert!(!line.chars().any(char::is_control), "{line:?}");
     }
 
-    /// A Session as a snapshot shows it.
     struct Session {
         snapshot: ViewSnapshot,
         answered: HashSet<(String, String)>,
@@ -290,7 +212,6 @@ mod tests {
     }
 
     impl Session {
-        /// A Session whose history ended a completed turn at `ended`.
         fn opened(ended: Option<u64>) -> Self {
             let mut session = Self {
                 snapshot: ViewSnapshot {

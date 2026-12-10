@@ -1,9 +1,6 @@
-//! Provider-owned model and preference writes share the record's CAS transaction.
 use super::*;
 use crate::model_catalog::FieldUpdate;
 
-/// A model write's reply: the full catalog by default, the committed version
-/// alone for a caller that rereads only the rows it needs.
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum ModelUpdateReply {
@@ -11,8 +8,6 @@ pub enum ModelUpdateReply {
     Summary(VersionReply),
 }
 
-/// A preference write's reply: the full management view by default, the
-/// committed version alone for a summary caller.
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum PreferencesUpdateReply {
@@ -85,8 +80,6 @@ impl PreferencesPatch {
     }
 }
 
-/// The rows one known-target static write owns: descriptor rows by source,
-/// state fields, the target's selection and whether its name row changes.
 struct TargetWrite {
     models: Vec<(&'static str, Option<ModelEntry>)>,
     state: Vec<(&'static str, Option<Value>)>,
@@ -541,11 +534,6 @@ impl ProviderService {
                             "Account catalogs do not accept user models".into(),
                         ));
                     }
-                    // A user model states its own limits, so what it declares
-                    // is what the bundle must not override. It is not an
-                    // override, so the normalization mark the server's own
-                    // override writes carry (#2189) is not the client's to
-                    // state.
                     model.normalized_override = false;
                     model.restore_service_tier();
                     if model.capabilities.context_window.is_some() {
@@ -765,10 +753,6 @@ impl ProviderService {
             ));
         }
         let endpoint = edit.as_mut().and_then(|edit| edit.endpoint.take());
-        // An alias is the provider's statement about its ids, so it is written
-        // to the record's map rather than to a descriptor override: an edit
-        // that names one writes no override, which the reset path could
-        // otherwise not remove.
         let alias = edit.as_mut().and_then(|edit| edit.alias.take());
         let named = edit.as_ref().is_some_and(|edit| {
             edit.display_name.is_some()
@@ -780,8 +764,6 @@ impl ProviderService {
                 || edit.reasoning.is_some()
                 || edit.modality_capabilities.is_some()
         });
-        // An edit that names only an endpoint or an alias writes no descriptor,
-        // which is the difference between an edit and a reset of one.
         let descriptor = edit.is_some() && (named || (endpoint.is_none() && alias.is_none()));
         if !self.oauth.contains(&provider_id, cancel).await? {
             let available = self.account_available(&provider_id, cancel).await?;
@@ -884,11 +866,6 @@ impl ProviderService {
                                     record.user_models[user] = next.clone();
                                     write.models.push(("user", Some(next)));
                                 } else {
-                                    // The edit writes a clone of the row it
-                                    // applies to with every edit marked, so
-                                    // the override is normalized the moment it
-                                    // is stored (#2189); a user model is not
-                                    // an override and never carries the mark.
                                     next.normalized_override = true;
                                     if let Some(index) = index {
                                         record.model_config_overrides[index] = next.clone();
@@ -995,15 +972,6 @@ impl ProviderService {
                                 match edit {
                                     Some(edit) if descriptor => {
                                         let names = edit.display_name.is_some();
-                                        // The edit may clone the record's stored
-                                        // override, which a pre-upgrade write left
-                                        // as a legacy clone: its pin set is not
-                                        // complete, so the pins it carries must be
-                                        // fastened against the row before the edit
-                                        // may declare the clone normalized. The
-                                        // static branch needs no such step because
-                                        // it clones the effective entry, which the
-                                        // read path has already inferred (#2189).
                                         let mut base = index
                                             .map(|index| {
                                                 record.model_config_overrides[index].clone()
@@ -1011,10 +979,6 @@ impl ProviderService {
                                             .unwrap_or_else(|| default.entry.clone());
                                         infer_capability_edits(&default.entry, &mut base);
                                         let mut next = bundled.merge_visible_edit(&base, edit);
-                                        // As on the static record: the edit writes
-                                        // a clone whose every edit is marked, so
-                                        // the stored override is normalized at
-                                        // birth (#2189).
                                         next.normalized_override = true;
                                         if let Some(index) = index {
                                             record.model_config_overrides[index] = next.clone();
@@ -1024,8 +988,6 @@ impl ProviderService {
                                         write.models.push(("override", Some(next)));
                                         write.name |= names;
                                     }
-                                    // An alias-only edit writes no descriptor, the
-                                    // same as on a static record.
                                     Some(_) => {}
                                     None => {
                                         record
@@ -1231,9 +1193,6 @@ impl ProviderService {
                                 "Model is unavailable".into(),
                             ));
                         }
-                        // A whole-set write governs the entries the provider
-                        // can use: an unavailable entry keeps the enablement
-                        // it has, whether the set names it or omits it.
                         let governed: Vec<String> =
                             static_models(&bundled, &scoped, record, available, None)
                                 .into_iter()
@@ -1276,11 +1235,6 @@ impl ProviderService {
                                     "Model is unavailable".into(),
                                 ));
                             }
-                            // The set governs the entries this account can use,
-                            // as the effective limits make them: a model this
-                            // area's own edit made usable is governed even
-                            // while the stored reason still records the base
-                            // entry.
                             let governed: Vec<String> = record
                                 .effective_models(&bundled)
                                 .into_iter()

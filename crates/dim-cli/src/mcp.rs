@@ -1,8 +1,3 @@
-//! The MCP protocol both clients share: catalog and Session state reports,
-//! sign-in targets and replies, error hints, and the loopback listener that
-//! catches a browser callback. Commands that print or prompt are in
-//! `mcp_command` (line client) and `session_host` (TUI).
-
 use crate::{Result, client::Client, sanitize::safe_line};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,19 +8,13 @@ pub struct Catalog {
     pub user_revision: String,
     pub project_revision: Option<String>,
     pub servers: Vec<Server>,
-    /// Entries that did not decode. A daemon older than this list reports
-    /// none; its catalog omitted their whole source instead.
     #[serde(default)]
     pub invalid: Vec<Invalid>,
     pub user_application: Application,
-    /// The plugin source's application row; a daemon older than that row
-    /// reports none.
     #[serde(default)]
     pub plugin_application: Option<Application>,
     pub project_application: Option<Application>,
 }
-/// One entry that did not decode, with an error that names the entry and the
-/// field and never repeats a value.
 #[derive(Clone, Deserialize)]
 pub struct Invalid {
     pub id: String,
@@ -36,22 +25,18 @@ pub struct Invalid {
 #[serde(rename_all = "camelCase")]
 pub struct Server {
     pub id: String,
-    /// `user`, `project` or `plugin`.
     pub source: String,
     pub enabled: bool,
     pub transport: String,
     pub auth: Option<Auth>,
-    /// Names only, sorted. A daemon older than this field reports none.
     #[serde(default)]
     pub referenced_variables: Vec<String>,
-    /// Names only, sorted. A daemon older than this field reports none.
     #[serde(default)]
     pub unset_variables: Vec<String>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Auth {
-    /// `required`, `authorized` or `expired`.
     pub status: String,
     pub missing_scopes: Option<Vec<String>>,
 }
@@ -62,7 +47,6 @@ pub struct Application {
     pub cleanup_error: Option<String>,
 }
 
-/// What `mcp list` prints: the rows on stdout, then the notes on stderr.
 pub async fn catalog_report(client: &mut Client, cwd: &str) -> Result<(Vec<String>, Vec<String>)> {
     let catalog: Catalog = client.typed("mcp.catalog", json!({"cwd": cwd})).await?;
     let mut rows = Vec::new();
@@ -114,7 +98,6 @@ pub async fn catalog_report(client: &mut Client, cwd: &str) -> Result<(Vec<Strin
             safe_line(&entry.error)
         ));
     }
-    // The columns describe rows: with no row, the report says so instead.
     let mut notes = if rows.is_empty() {
         vec!["No MCP server is configured.".to_owned()]
     } else {
@@ -139,18 +122,12 @@ pub async fn catalog_report(client: &mut Client, cwd: &str) -> Result<(Vec<Strin
     Ok((rows, notes))
 }
 
-/// The sources an entry can be in, as `mcp list` prints them. `--source`
-/// takes one of these, on the command line and in a slash command alike.
 pub const SOURCES: [&str; 3] = ["user", "project", "plugin"];
 
-/// `value` when it names one of [`SOURCES`].
 pub fn source(value: &str) -> Option<&str> {
     SOURCES.into_iter().find(|source| *source == value)
 }
 
-/// Takes the `--source SOURCE` a slash command names out of its `words`,
-/// wherever it stands after the verb, and returns it beside the words that
-/// name the entry. The value is checked by [`source`].
 pub fn take_source<'a>(
     words: &[&'a str],
 ) -> std::result::Result<(Option<&'a str>, Vec<&'a str>), String> {
@@ -178,11 +155,8 @@ pub fn take_source<'a>(
     }
 }
 
-/// One entry a catalog lists, valid or broken, and the source holding it.
 pub enum Resolved {
     Server(Server),
-    /// An entry that did not decode, with the error that keeps it out of the
-    /// effective catalog.
     Broken(Invalid),
 }
 
@@ -194,7 +168,6 @@ impl Resolved {
         }
     }
 
-    /// The effective entry, or the error the broken one carries instead.
     pub fn server(self) -> std::result::Result<Server, String> {
         match self {
             Self::Server(server) => Ok(server),
@@ -203,12 +176,6 @@ impl Resolved {
     }
 }
 
-/// The one entry `(id, source)` names in `catalog`, valid or broken.
-///
-/// With a `source`, the entry that source lists, or `Ok(None)` when it lists
-/// none. Without one, the entry when exactly one source lists the id, and
-/// the sources when more do: the client never guesses which row the user
-/// meant.
 pub fn resolve(
     catalog: &Catalog,
     id: &str,
@@ -230,8 +197,6 @@ pub fn resolve(
                 .map(Resolved::Broken),
         )
         .collect();
-    // The sources in catalog order, each once: a source lists one entry per
-    // id, and the two lists are walked in the order the catalog reports.
     let mut sources: Vec<String> = Vec::new();
     for entry in &listed {
         let source = entry.source();
@@ -288,13 +253,9 @@ pub struct Started {
     pub redirect_uri: String,
     pub resource: String,
     pub issuer: String,
-    /// Unix milliseconds.
     pub expires_at: u64,
 }
 
-/// Each server's state in the Session, with the reason under it: a failure's
-/// message, a refused tool-source version, or the catalog error for the
-/// whole Session.
 pub async fn session_report(client: &mut Client, session: &str) -> Result<Vec<String>> {
     let state: State = client
         .typed("session.mcp", json!({"sessionId":session}))
@@ -308,7 +269,6 @@ pub async fn session_report(client: &mut Client, session: &str) -> Result<Vec<St
                 server.id, server.id
             ));
         } else if let Some(message) = &server.message {
-            // `auth_required` says the same thing through its hint above.
             lines.push(format!("  {}", safe_line(message)));
         }
         if let Some(rejection) = &server.rejection {
@@ -338,10 +298,8 @@ pub struct State {
 pub struct Status {
     pub id: String,
     pub state: String,
-    /// Why the server failed, from `session.mcp`.
     #[serde(default)]
     pub message: Option<String>,
-    /// The last tool-source version the Session refused.
     #[serde(default)]
     pub rejection: Option<Rejection>,
 }

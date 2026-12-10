@@ -1,9 +1,8 @@
-use aimux_core::shared::SharedProviderMetadata;
+use aimux_provider::shared::SharedProviderMetadata;
 use dim_agent_capabilities::host::{HostError, ModelProtocol};
 use dim_agent_types::{ContentMetadata, MessagePart};
 use serde_json::Value;
 
-/// Interpret only native continuation fields; unrelated diagnostics stay in aimux.
 pub(super) fn metadata(
     protocol: ModelProtocol,
     value: Option<&SharedProviderMetadata>,
@@ -28,8 +27,6 @@ pub(super) fn metadata(
             ))),
         }
     };
-    // A continuation field carries a value only when it is nonempty: an empty
-    // signature, redacted payload or encrypted payload is the same as absent.
     let continuation = |key: &str| -> Result<Option<String>, HostError> {
         Ok(string(key)?.filter(|value| !value.is_empty()))
     };

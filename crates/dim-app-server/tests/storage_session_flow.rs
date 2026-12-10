@@ -50,7 +50,7 @@ impl DynPlugin for CaptureTimeline {
             self.timelines
                 .lock()
                 .unwrap()
-                .insert(identity.branch_id().clone(), timeline.as_ref().clone());
+                .insert(identity.identity().branch_id, timeline.as_ref().clone());
             Ok(Effect::Done)
         })
     }
@@ -92,24 +92,33 @@ impl DynPlugin for GenericCleanupFault {
             let identity = ctx.require_at(&self.identity)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let tree = ctx.require_at(&self.commands)?;
-            if identity.branch_id() != "main" {
+            if identity.identity().branch_id != "main" {
                 return Ok(Effect::Done);
             }
             *self.tree.lock().unwrap() = Some(tree);
-            dispatcher.subscribe(ctx, self.name(), &["input/message"], |event| {
-                Box::pin(async move {
-                    if matches!(&event.kind, EventKind::InputMessage(data) if matches!(
-                        data.user.as_ref().map(|user| user.content.as_slice()),
-                        Some([ContentBlock::Text { text }]) if text == "generic cleanup fault"
-                    )) {
-                        return Err(AgentError::fault(
-                            "cleanup fixture",
-                            "first generic failure",
-                        ));
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                self.name().to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(|event| {
+                    Box::pin(async move {
+                        let result: std::result::Result<(), AgentError> = async move {
+                            if matches!(&event.kind, EventKind::InputMessage(data) if matches!(
+                                data.user.as_ref().map(|user| user.content.as_slice()),
+                                Some([ContentBlock::Text { text }]) if text == "generic cleanup fault"
+                            )) {
+                                return Err(AgentError::fault(
+                                    "cleanup fixture",
+                                    "first generic failure",
+                                ));
+                            }
+                            Ok(())
+                        }
+                        .await;
+                        result.map_err(Into::into)
+                    })
+                }),
+            )?;
             ctx.effect(|| async move {
                 timeline.append(EventDraft {
                     id: None,
@@ -162,8 +171,6 @@ async fn storage_failure_during_generic_cleanup_supersedes_the_session_fault() {
                     title: None,
 }).await.unwrap();
         session.idle(&idle).await.unwrap();
-        // The holder closes the idle sibling without ending it, which is the
-        // close this test exercises.
         session.line_of(&idle).unwrap().close().await.unwrap();
         assert!(session.line_of(&idle).unwrap().is_closing());
         session.idle("main").await.unwrap();
@@ -173,7 +180,7 @@ async fn storage_failure_during_generic_cleanup_supersedes_the_session_fault() {
         assert!(session.closed().await.is_err());
         for branch in ["main", idle.as_str()] {
             let timeline = timelines.lock().unwrap().get(branch).unwrap().clone();
-            assert!(matches!(timeline.failure(), Some(AgentError::Storage(message)) if message.contains("cleanup storage failure")));
+            assert!(matches!(timeline.failure(), Some(dim_agent_runtime::SessionFault::Storage(message)) if message.contains("cleanup storage failure")));
             assert!(matches!(timeline.append(EventKind::StopInterrupt(StopInterruptData { reason: "filler".into(), scope: InterruptScope::Turn }).into()), Err(AgentError::Storage(message)) if message.contains("cleanup storage failure")));
             assert!(matches!(session.submit("late input".into(), InputMode::Queue, branch).await, Err(AgentError::Storage(message)) if message.contains("cleanup storage failure")));
         }
@@ -230,7 +237,7 @@ async fn sqlite_session_failure_rejects_writes_on_an_idle_sibling_timeline() {
         assert!(session.closed().await.unwrap_err().to_string().contains("injected sibling output failure"));
         for branch in [failed, idle] {
             let timeline = timelines.lock().unwrap().get(branch).unwrap().clone();
-            assert!(matches!(timeline.failure(), Some(AgentError::Storage(message)) if message.contains("injected sibling output failure")));
+            assert!(matches!(timeline.failure(), Some(dim_agent_runtime::SessionFault::Storage(message)) if message.contains("injected sibling output failure")));
             assert!(matches!(timeline.append(EventKind::InputMessage(InputMessageData::text(
                 "late direct write", Some(InputMode::Queue),
             )).into()), Err(AgentError::Storage(message)) if message.contains("injected sibling output failure")));

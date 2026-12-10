@@ -1,7 +1,3 @@
-//! `dimcode session rename|delete|cleanup`: the manual title of a Session,
-//! permanent deletion, and cleanup composed from `session.summaries` and
-//! `session.delete` ([S5c §5.1](../../../docs/design/appserver/session-deletion-and-fork.md#51-cleanup-by-age-or-count)).
-
 use crate::{
     Result,
     client::{Client, RpcError},
@@ -18,8 +14,6 @@ use std::{
 const RENAME_UNSUPPORTED: &str = "This daemon does not support renaming Sessions";
 pub(crate) const DELETE_UNSUPPORTED: &str = "This daemon does not support deleting Sessions";
 const CLEANUP_UNSUPPORTED: &str = "This daemon does not support cleaning up Sessions";
-/// `includeClosed` and `requireInactive` land together, so a server that
-/// refuses one refuses both, and cleanup cannot delete safely there.
 const TOO_OLD: &str =
     "This App Server is too old to clean up Sessions safely; nothing was deleted.";
 
@@ -28,40 +22,30 @@ struct Renamed {
     title: Option<String>,
 }
 
-/// The `session.delete` reply. An App Server before the field answers `{}`,
-/// which reads as `None` and as a delete that removed the rows.
 #[derive(Deserialize)]
 pub(crate) struct Deleted {
     #[serde(default)]
     pub(crate) deleted: Option<bool>,
 }
 
-/// One stored Session as `session.summaries` reports it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Summary {
     session_id: String,
-    /// When the Session was last active, in milliseconds since the epoch:
-    /// its newest stored event, or its creation when it has none.
     updated_at: u64,
     #[serde(default)]
     title: Option<String>,
-    /// Whether this daemon closed the Session; its rows stay stored.
     #[serde(default)]
     closed: bool,
-    /// Whether a turn is running on the Session's `main` line.
     #[serde(default)]
     running: bool,
-    /// How many clients are attached to the Session.
     #[serde(default)]
     attached_clients: usize,
-    /// The Session's creation origin; absent on a daemon that records none.
     #[serde(default)]
     origin: Option<String>,
 }
 
 impl Summary {
-    /// Why cleanup keeps an active Session, or `None` when it is idle.
     fn active_reason(&self) -> Option<String> {
         let mut reasons = Vec::new();
         if self.running {
@@ -74,22 +58,11 @@ impl Summary {
         }
         (!reasons.is_empty()).then(|| reasons.join(", "))
     }
-    /// The origin classes `/resume`'s default list keeps: a conversation,
-    /// `client` or `unknown`
-    /// ([classification](../../../docs/design/appserver/session-classification.md)).
-    /// Cleanup selects across every workspace and removes no Session
-    /// `/resume` hides: a member goes with its leader's delete, a launched
-    /// Session with its plugin, and an ACP Session is deleted by its id
-    /// ([session deletion and cleanup](../../../docs/design/cli-commands.md#session-deletion-and-cleanup)).
-    /// The list is positive, so a destructive command never selects an origin
-    /// it does not know.
     fn resumable(&self) -> bool {
         matches!(self.origin.as_deref(), None | Some("client" | "unknown"))
     }
 }
 
-/// `dimcode session rename`: sets the manual title, or clears it when `title`
-/// is `None`, and prints what the server reports.
 pub async fn rename(client: &mut Client, session_id: &str, title: Option<&str>) -> Result<()> {
     match set_title(client, session_id, title).await {
         RenameReply::Titled(title) => {
@@ -105,13 +78,6 @@ pub async fn rename(client: &mut Client, session_id: &str, title: Option<&str>) 
     }
 }
 
-/// Sets or clears the manual title, as both `dimcode session rename` and
-/// `/rename` report it.
-///
-/// `session.rename` is a Session method, so `hello.features` does not list
-/// it: calling it is how a client finds out whether the Session serves it,
-/// and `unknown_method` is the answer that it does not
-/// ([session boundary](../../../docs/design/contracts/session-boundary.md)).
 pub(crate) async fn set_title(
     client: &mut Client,
     session_id: &str,
@@ -135,11 +101,6 @@ pub(crate) async fn set_title(
     }
 }
 
-/// `dimcode session delete`: permanently deletes the named Session.
-///
-/// The reply says whether this call removed it. An id this daemon holds no
-/// rows of is still a success, but nothing was deleted, and the command
-/// reports that instead of a delete.
 pub async fn delete(client: &mut Client, session_id: &str) -> Result<()> {
     if !client.supports(&["session.delete"]) {
         return Err(DELETE_UNSUPPORTED.into());
@@ -158,11 +119,6 @@ pub async fn delete(client: &mut Client, session_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// `dimcode session cleanup`: shows the Sessions one selector names, asks for
-/// confirmation, then deletes every one of them. A Session `/resume` hides
-/// (origin `internal` or `acp`) is never selected. A Session with a running
-/// turn or an attached client is shown as kept and never deleted, and
-/// `--keep N` counts it as kept without its consuming one of the N.
 pub async fn cleanup(
     client: &mut Client,
     older_than: Option<Duration>,
@@ -250,10 +206,6 @@ pub async fn cleanup(
             )
             .await
         {
-            // An explicit `false` means another caller removed it first:
-            // neither deleted by this run nor a failure. A reply without the
-            // field is from a server before it, and the rows are gone either
-            // way.
             Ok(Deleted {
                 deleted: Some(false),
             }) => println!("Already gone: {}", one_line(&session.session_id)),
@@ -261,26 +213,20 @@ pub async fn cleanup(
                 deleted += 1;
                 println!("Deleted {}", one_line(&session.session_id));
             }
-            Err(error) => {
-                match crate::client::app_error(&error) {
-                    // The preview kept what the summaries showed as inactive;
-                    // the owner is the one that knows at the delete.
-                    Some("session_active") => refused.push((session, reason(&error))),
-                    // `requireInactive` joins `includeClosed`, so a server that
-                    // refuses it here is the too-old one; nothing was deleted.
-                    Some("invalid_params") if deleted == 0 && failed.is_empty() => {
-                        return Err(TOO_OLD.into());
-                    }
-                    _ => {
-                        eprintln!(
-                            "Cannot delete {}: {}",
-                            one_line(&session.session_id),
-                            crate::sanitize::safe(&error.to_string()).replace('\n', " ")
-                        );
-                        failed.push(session.session_id.clone());
-                    }
+            Err(error) => match crate::client::app_error(&error) {
+                Some("session_active") => refused.push((session, reason(&error))),
+                Some("invalid_params") if deleted == 0 && failed.is_empty() => {
+                    return Err(TOO_OLD.into());
                 }
-            }
+                _ => {
+                    eprintln!(
+                        "Cannot delete {}: {}",
+                        one_line(&session.session_id),
+                        crate::sanitize::safe(&error.to_string()).replace('\n', " ")
+                    );
+                    failed.push(session.session_id.clone());
+                }
+            },
         }
     }
     if !refused.is_empty() {
@@ -308,8 +254,6 @@ pub async fn cleanup(
     Ok(1)
 }
 
-/// Asks on the terminal, where only `y` or `yes` confirms; elsewhere the
-/// caller's `--yes` is the only confirmation.
 fn confirmed(count: usize) -> Result<bool> {
     if !std::io::stdin().is_terminal() {
         return Err(
@@ -327,7 +271,6 @@ fn confirmed(count: usize) -> Result<bool> {
     ))
 }
 
-/// The title column of the preview, or `-` when the Session has none.
 fn session_title(session: &Summary) -> String {
     session
         .title
@@ -336,9 +279,6 @@ fn session_title(session: &Summary) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
-/// Every stored Session `session.summaries` reports, the ones this daemon
-/// closed included. A server that refuses the field is too old to clean up
-/// safely, so the run stops before it deletes anything.
 async fn summaries(client: &mut Client) -> Result<Vec<Summary>> {
     match client
         .typed("session.summaries", json!({"includeClosed": true}))
@@ -352,7 +292,6 @@ async fn summaries(client: &mut Client) -> Result<Vec<Summary>> {
     }
 }
 
-/// The App Server's own sentence for a refused call, as one printable line.
 pub(crate) fn reason(error: &crate::Error) -> String {
     match error.downcast_ref::<RpcError>() {
         Some(error) if !error.message.is_empty() => one_line(&error.message),
@@ -366,8 +305,6 @@ fn now_ms() -> u64 {
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
-/// An `--older-than` length as the count and unit that flag takes, measured
-/// in the largest unit that divides it exactly.
 fn age_label(age: Duration) -> String {
     let seconds = age.as_secs();
     for (size, unit) in [(86_400, "d"), (3_600, "h")] {
@@ -378,7 +315,6 @@ fn age_label(age: Duration) -> String {
     format!("{}m", seconds / 60)
 }
 
-/// Text a daemon supplies as one printable line.
 fn one_line(text: &str) -> String {
     safe(text).replace(['\n', '\t'], " ")
 }

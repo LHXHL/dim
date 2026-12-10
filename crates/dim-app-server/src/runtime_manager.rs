@@ -1,8 +1,3 @@
-//! RuntimeManager (docs/design/plugins/RuntimeManager.md): acquires the Node
-//! and Python rutis runtimes, and the uv tool, into `<home>/runtimes/`,
-//! verified against their publishers' checksums. A runtime's launch command is
-//! provided once it is installed, and its connection row injects it, so rutis
-//! starts it then; uv launches no runtime and is only installed.
 use crate::methods::ManagementMethods;
 use crate::session_typescript::{ForeignRuntime, RuntimeState, RuntimeStatus};
 use dim_agent_capabilities::methods::{
@@ -32,8 +27,6 @@ const PINS: &str = include_str!("../../../runtime/runtimes.json");
 const NODE_PACKAGE: &str = include_str!("../../../runtime/package.json");
 const NODE_LOCK: &str = include_str!("../../../runtime/package-lock.json");
 const PYTHON_REQUIREMENTS: &str = include_str!("../../../runtime/python-requirements.txt");
-/// npm's cache for one install: a scratch directory beside or inside what is
-/// installed, removed before the call returns.
 const NPM_CACHE: &str = ".npm-cache";
 
 #[derive(Deserialize)]
@@ -58,7 +51,6 @@ struct Archive {
     checksums: String,
 }
 
-/// Where a runtime's interpreter comes from (design §2.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
@@ -66,8 +58,6 @@ pub enum Source {
     System,
 }
 
-/// What RuntimeManager supplies: the two runtimes plugin code runs in, and the
-/// uv tool that launches Python MCP servers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
     Node,
@@ -83,10 +73,6 @@ impl Kind {
             Kind::Uv => "uv",
         }
     }
-    /// Whether rutis starts a runtime process for it from a launch command.
-    /// Node and Python do: each has a connection row, a `RuntimeStatus` and
-    /// plugin rows waiting for its session. uv is a tool that launches no
-    /// runtime; it is installed for the user's own commands.
     pub fn launches_runtime(self) -> bool {
         match self {
             Kind::Node | Kind::Python => true,
@@ -98,45 +84,28 @@ impl Kind {
     }
 }
 
-/// One runtime's configuration and the paths it is installed at.
 #[derive(Clone, Debug)]
 pub struct Plan {
     pub source: Source,
     pub auto: bool,
     pub version: String,
-    /// The interpreter the runtime runs with.
     pub interpreter: PathBuf,
     archive: Option<(Archive, PathBuf)>,
     sources: Vec<String>,
-    /// The packages directory: Node's `npm ci` tree, Python's `pip --target`.
-    /// A tool that launches no runtime has none.
     pub packages: Option<PathBuf>,
     indexes: Vec<String>,
 }
 
-/// What `Runtimes` reads from its host's environment (§2.2), a plain value
-/// like the home: the `PATH` a `system` runtime resolves on, and the
-/// variables that put the user's own sources first.
 #[derive(Clone, Debug, Default)]
 pub struct Environment {
-    /// `PATH`: the search path a `system` runtime resolves on; an environment
-    /// with none resolves no `system` runtime.
     pub path: OsString,
-    /// `DIMCODE_NODE_MIRROR`: a base URL the Node archive's file name is
-    /// appended to.
     pub node_mirror: Option<String>,
-    /// `DIMCODE_PYTHON_MIRROR`: the same for the Python archive.
     pub python_mirror: Option<String>,
-    /// `DIMCODE_UV_MIRROR`: the same for the uv archive.
     pub uv_mirror: Option<String>,
-    /// `DIMCODE_NPM_REGISTRY`: the registry npm tries first.
     pub npm_registry: Option<String>,
-    /// `DIMCODE_PYTHON_INDEX`: the index pip tries first.
     pub python_index: Option<String>,
 }
 impl Environment {
-    /// One of the variables above, unset when the host sets none or sets it
-    /// empty.
     fn variable(&self, variable: &str) -> Option<String> {
         let value = match variable {
             "DIMCODE_NODE_MIRROR" => self.node_mirror.as_ref(),
@@ -150,19 +119,10 @@ impl Environment {
     }
 }
 
-/// The runtimes of a home (design §2.3): every path follows from the fixed
-/// versions, the configuration and the home.
 #[derive(Clone, Debug)]
 pub struct Runtimes {
     root: PathBuf,
-    /// The home the configuration was read from, kept so an action can read it
-    /// again (§2.2).
     home: PathBuf,
-    /// The host's environment, an embedding host's input like the home:
-    /// `None` reads the process (its `PATH` at each lookup, its mirror and
-    /// registry variables at start), and a host that gives one is read
-    /// instead, out of the process environment entirely. Production leaves
-    /// it `None`.
     environment: Option<Environment>,
     preset: Choices,
     node: Plan,
@@ -170,7 +130,6 @@ pub struct Runtimes {
     uv: Plan,
 }
 
-/// One runtime's entry in the `runtimes` section (RuntimeManager §2.2).
 #[derive(Serialize, Deserialize, Default, Clone, Copy, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Choice {
@@ -178,12 +137,9 @@ pub struct Choice {
     pub auto: Option<bool>,
 }
 
-/// The `runtimes` section of the default configuration file, by runtime name.
 pub type Choices = BTreeMap<String, Choice>;
 
 impl Runtimes {
-    /// The runtimes of `home`: the default configuration file's `preset`,
-    /// overridden by `<home>/runtimes/config.json`, read under `environment`.
     pub fn load(
         home: &Path,
         preset: &Choices,
@@ -205,10 +161,6 @@ impl Runtimes {
         Self::new(home, root, preset.clone(), environment, &user)
     }
 
-    /// The configuration this value was loaded with, read again (§2.2): the
-    /// action that applies a changed `source` or `auto` reads `config.json` and
-    /// the environment at that moment instead of at startup. `runtime.list`
-    /// keeps reporting the runtime in effect until such an action runs.
     pub fn reload(&self) -> Result<Self, String> {
         Self::load(&self.home, &self.preset, self.environment.clone())
     }
@@ -362,11 +314,9 @@ impl Runtimes {
             Kind::Uv => &self.uv,
         }
     }
-    /// The home this configuration was read from.
     pub fn home(&self) -> &Path {
         &self.home
     }
-    /// `@arcships/rutis-runtime` in the Node packages directory.
     pub fn js_runtime(&self) -> PathBuf {
         self.node
             .packages
@@ -374,7 +324,6 @@ impl Runtimes {
             .expect("Node has a packages directory")
             .join("node_modules/@arcships/rutis-runtime")
     }
-    /// The anchor Node resolves packages from.
     pub fn anchor(&self) -> PathBuf {
         self.node
             .packages
@@ -385,8 +334,6 @@ impl Runtimes {
     fn record_file(&self) -> PathBuf {
         self.root.join("runtimes.json")
     }
-    /// The user's override (§2.2): the file `runtime.configure` writes and
-    /// every action that applies a configuration reads.
     fn config_file(&self) -> PathBuf {
         self.root.join("config.json")
     }
@@ -417,9 +364,6 @@ fn which(program: &str, search: Option<&OsStr>) -> Option<PathBuf> {
     };
     std::env::split_paths(&path).find_map(|directory| {
         let candidate = directory.join(&file);
-        // An entry may be relative, or empty for the current directory
-        // (§5). Resolve it lexically, so every caller gets the absolute
-        // path the entry names from any working directory.
         let candidate = if candidate.is_absolute() {
             candidate
         } else {
@@ -450,7 +394,6 @@ struct Record {
     version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sha256: Option<String>,
-    /// The packages directory; absent for a tool that launches no runtime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     packages: Option<String>,
 }
@@ -476,12 +419,6 @@ fn read_records(path: &Path) -> BTreeMap<String, Record> {
         .unwrap_or_default()
 }
 
-/// Whether `record` has `plan` installed under the plan in effect (§2.4): the
-/// record is this plan's with `version`, and the directories it names are
-/// present. For a tool that launches no runtime, the executable itself must
-/// also be there: a `system` record cannot vouch for a file the user removed.
-/// An acquisition skips the download on it, `runtime.list` reports `path` on
-/// it and `install` acquires again without it.
 fn is_installed(kind: Kind, plan: &Plan, version: &str, record: Option<&Record>) -> bool {
     record.is_some_and(|record| *record == Record::of(plan, version, record.sha256.clone()))
         && plan
@@ -495,10 +432,6 @@ fn is_installed(kind: Kind, plan: &Plan, version: &str, record: Option<&Record>)
         && (kind.launches_runtime() || plan.interpreter.is_file())
 }
 
-/// `plan` as HostPlatform sees it (§5): a downloaded runtime installed under
-/// the plan in effect contributes its interpreter's directory and the archive
-/// directory that contains it. A `system` plan has no archive and contributes
-/// nothing.
 fn installed_toolchain(
     kind: Kind,
     plan: &Plan,
@@ -514,13 +447,8 @@ fn installed_toolchain(
     })
 }
 
-/// The text of Python's PEP 668 marker (§7): pip refuses to install into an
-/// interpreter that carries it, and names a virtual environment or uv.
 const EXTERNALLY_MANAGED: &str = "[externally-managed]\nError=This Python runtime is managed by Dim and is replaced when Dim updates it. Create a virtual environment (python3 -m venv .venv) or use uv for project packages.\n";
 
-/// The interpreter's stdlib directory inside its archive directory
-/// (`sysconfig.get_path("stdlib")`): `lib/python3.<minor>` on Unix, `Lib` on
-/// Windows.
 fn python_stdlib(plan: &Plan) -> Option<PathBuf> {
     if cfg!(windows) {
         return Some(PathBuf::from("Lib"));
@@ -529,8 +457,6 @@ fn python_stdlib(plan: &Plan) -> Option<PathBuf> {
     Some(PathBuf::from("lib").join(format!("python3.{minor}")))
 }
 
-/// The PEP 668 marker of a downloaded Python (§7). `system` interpreters are
-/// never touched, and every other runtime has none.
 fn externally_managed(plan: &Plan) -> Option<PathBuf> {
     let (_, directory) = plan.archive.as_ref()?;
     Some(
@@ -540,7 +466,6 @@ fn externally_managed(plan: &Plan) -> Option<PathBuf> {
     )
 }
 
-/// Writes the marker when it is absent; one already there is left as it is.
 fn create_externally_managed(marker: &Path) -> Result<(), String> {
     if marker.is_file() {
         return Ok(());
@@ -553,37 +478,24 @@ fn create_externally_managed(marker: &Path) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", marker.display()))
 }
 
-/// A runtime's entry in `runtime.list` (design §5).
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct RuntimeEntry {
     pub name: &'static str,
     pub source: Source,
-    /// The configuration's `auto` (§2.2): whether every start acquires it.
     pub auto: bool,
-    /// The fixed version for `download`; for `system`, the version of the
-    /// checked interpreter, absent until it is checked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// The interpreter the daemon resolved, present while the record marks
-    /// this runtime installed under the plan in effect (§2.4).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// `off`, `acquiring`, `failed`, or `ready` for a tool that launches no
-    /// runtime, once installed; for a runtime, once its launch command is
-    /// provided, its connection's status: `starting`, `ready`, `down`.
     pub status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
 enum Step {
-    /// An acquisition is in flight; it owns its plan, so nothing changes.
     Busy,
-    /// The runtime keeps running; its plan is the fresh one.
     Keep,
     Acquire,
-    /// Dispose the launch command it was given, then acquire (`true`) or
-    /// provide again.
     Restart(Option<Disposer>, bool),
 }
 
@@ -591,26 +503,20 @@ enum State {
     Off,
     Acquiring,
     Failed(String),
-    /// Its launch command is provided; `None` while it is provided again.
     Provided(Option<Disposer>),
-    /// A tool that launches no runtime: installed under the plan in effect.
     Installed,
 }
 
-/// One open `runtime.watch` call. Its handler owns the items; the map only
-/// ends the call when a later watch on the same connection takes over.
 struct Watch {
     connection: String,
     takeover: CancellationToken,
 }
 
-/// One `runtime.watch` item: its sequence number and what changed.
 fn watch_item(seq: u64, mut data: Map<String, Value>) -> Value {
     data.insert("seq".into(), seq.into());
     Value::Object(data)
 }
 
-/// The item naming a runtime: the client re-reads its `runtime.list` entry.
 fn runtime_item(name: &'static str) -> Map<String, Value> {
     let mut data = Map::new();
     data.insert("kind".into(), Value::from("runtime"));
@@ -618,8 +524,6 @@ fn runtime_item(name: &'static str) -> Map<String, Value> {
     data
 }
 
-/// Why `RuntimeService::install_packages` failed (§5, §9 R1): its code and
-/// message.
 #[derive(Debug)]
 pub struct PackagesError {
     pub code: &'static str,
@@ -639,18 +543,10 @@ impl std::fmt::Display for PackagesError {
     }
 }
 
-/// The process service of RuntimeManager: what other process parts (and the
-/// `runtime` methods) call.
 pub struct RuntimeService {
-    /// The configuration file's home and preset (§2.2), which an action reads
-    /// again; `plans` is what each runtime is actually on.
     runtimes: Mutex<Arc<Runtimes>>,
-    /// One runtime's plan in effect. Applying a runtime replaces its own entry
-    /// only, so the other runtime keeps reporting what it is running.
     plans: Mutex<[Plan; 3]>,
-    /// Serializes the read-modify-write of the user's configuration file.
     config: Mutex<()>,
-    /// One per kind: the launch command for a runtime, `None` for a tool.
     local: Mutex<[Option<ForeignRuntime>; 3]>,
     states: Mutex<[State; 3]>,
     versions: Mutex<[Option<String>; 3]>,
@@ -658,22 +554,16 @@ pub struct RuntimeService {
     ctx: Ctx,
     stop: CancellationToken,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    /// One name per committed change of a runtime or of its connection row:
-    /// `runtime.watch` reads it (design §10).
     changes: broadcast::Sender<&'static str>,
-    /// The open `runtime.watch` calls of this generation, one per connection.
     watchers: Mutex<HashMap<String, Arc<Watch>>>,
 }
 impl RuntimeService {
     fn index(kind: Kind) -> usize {
         kind as usize
     }
-    /// Announces one runtime's committed change to the connections watching.
     fn changed(&self, name: &'static str) {
         let _ = self.changes.send(name);
     }
-    /// Registers this connection's watch, ending the one it replaces: one
-    /// watch per connection.
     fn register(&self, connection: &str) -> Arc<Watch> {
         let watch = Arc::new(Watch {
             connection: connection.to_owned(),
@@ -689,7 +579,6 @@ impl RuntimeService {
         }
         watch
     }
-    /// Removes this call's watch, unless a later one replaced it.
     fn forget(&self, watch: &Arc<Watch>) {
         let mut watchers = self.watchers.lock().unwrap();
         if watchers
@@ -699,7 +588,6 @@ impl RuntimeService {
             watchers.remove(&watch.connection);
         }
     }
-    /// Every runtime's status.
     pub fn list(&self) -> Vec<RuntimeEntry> {
         let records = read_records(&self.runtimes.lock().unwrap().record_file());
         let plans = self.plans.lock().unwrap().clone();
@@ -721,8 +609,6 @@ impl RuntimeService {
                     State::Off => ("off", None),
                     State::Acquiring => ("acquiring", None),
                     State::Failed(reason) => ("failed", Some(reason.clone())),
-                    // A tool has no connection: it is ready exactly while its
-                    // record marks it installed under the plan in effect.
                     State::Installed if installed => ("ready", None),
                     State::Installed => ("off", None),
                     State::Provided(_) => match self.status(kind) {
@@ -757,11 +643,6 @@ impl RuntimeService {
             .collect()
     }
 
-    /// The downloaded runtimes installed under the plan in effect (§2.4), node
-    /// first: the directories HostPlatform appends to a started process's
-    /// `PATH` and grants a confined one read-only. A `system` interpreter is
-    /// the user's own and contributes nothing; the user's `PATH` already
-    /// reaches it.
     pub fn toolchains(&self) -> Vec<InstalledToolchain> {
         let records = read_records(&self.runtimes.lock().unwrap().record_file());
         let plans = self.plans.lock().unwrap().clone();
@@ -773,9 +654,6 @@ impl RuntimeService {
             .collect()
     }
 
-    /// The status of `kind`'s connection; `starting` while its row has not
-    /// started. A tool launches no runtime, so it has no row and no status of
-    /// its own.
     fn status(&self, kind: Kind) -> RuntimeState {
         let row = self.local.lock().unwrap()[Self::index(kind)]
             .as_ref()
@@ -787,8 +665,6 @@ impl RuntimeService {
         })
     }
 
-    /// Provides `kind`'s launch command; a tool that launches no runtime has
-    /// none, so an acquisition leaves it installed.
     fn provide(self: &Arc<Self>, kind: Kind) -> State {
         if !kind.launches_runtime() {
             return State::Installed;
@@ -796,7 +672,6 @@ impl RuntimeService {
         let runtime = self.local.lock().unwrap()[Self::index(kind)]
             .clone()
             .expect("a launching kind has a launch command");
-        // Subscribed before the row starts: its first state is then a change.
         let status = runtime.launch.status().subscribe();
         match self
             .ctx
@@ -810,9 +685,6 @@ impl RuntimeService {
         }
     }
 
-    /// Forwards every state the row writes to the change signal. The cell
-    /// belongs to the command, so it serves every generation that command
-    /// starts; the task ends with this generation.
     fn forward_status(self: &Arc<Self>, kind: Kind, mut status: watch::Receiver<RuntimeState>) {
         let service = self.clone();
         let stop = self.stop.clone();
@@ -832,31 +704,13 @@ impl RuntimeService {
         self.tasks.lock().unwrap().push(forwarded);
     }
 
-    /// Turns `kind` on and applies the configuration in effect. It reads
-    /// `<home>/runtimes/config.json` again (§2.2) and makes what it gives that
-    /// runtime's plan: when the `source` differs from the one it is on, it
-    /// withdraws the launch command by disposing it, then disposes the running
-    /// connection and acquires under the new source. A tool has no launch
-    /// command to withdraw; its changed source only acquires again. Only that
-    /// runtime's plan changes; the other keeps reporting what it is running.
-    /// While an acquisition is in flight the call changes nothing, so one
-    /// acquisition never sees two plans: a change made meanwhile applies on the
-    /// next call. A configuration that does not read fails here and leaves the
-    /// runtime as it was.
     pub fn install(self: &Arc<Self>, kind: Kind) -> Result<(), String> {
         let fresh = self.runtimes.lock().unwrap().reload()?.plan(kind).clone();
         let index = Self::index(kind);
-        // The decision, the plan it decides on and the command that plan starts
-        // are one critical section: releasing the state lock in between would
-        // let a second call commit its own plan and command after this one
-        // reserved the transition, and the transition would be lost.
         let step = {
             let mut states = self.states.lock().unwrap();
             let plan = self.plans.lock().unwrap()[index].clone();
             let changed = plan.source != fresh.source;
-            // The same predicate `runtime.list` reports `ready` and `path`
-            // with, so the two cannot disagree about whether `kind` is still
-            // installed.
             let records = read_records(&self.runtimes.lock().unwrap().record_file());
             let version = match plan.source {
                 Source::Download => Some(plan.version.clone()),
@@ -881,10 +735,6 @@ impl RuntimeService {
                     states[index] = State::Acquiring;
                     Step::Acquire
                 }
-                // A tool has no launch command to withdraw: a changed source
-                // or a record that no longer holds (its executable is gone,
-                // say) acquires again, and otherwise the call leaves it
-                // installed.
                 State::Installed => {
                     if changed || !installed {
                         Step::Restart(None, true)
@@ -944,16 +794,6 @@ impl RuntimeService {
         }
     }
 
-    /// Installs a plugin's locked npm dependencies into `dir` (§5, §9 R1):
-    /// when Node is off, turns it on and waits for its acquisition on this
-    /// service's own state, then runs the managed (or `system`) Node's own npm
-    /// over `dir/package-lock.json`, trying the registries in the plan's
-    /// order, and returns when npm exits.
-    ///
-    /// Nothing is recorded and nothing under `<home>/runtimes/` is written:
-    /// `dir` belongs to the caller, which renames or deletes it. npm's cache
-    /// is `dir/.npm-cache`, inside that directory, and is removed before
-    /// returning. `cancel` kills npm and leaves `dir` to its caller.
     pub async fn install_packages(
         self: &Arc<Self>,
         dir: &Path,
@@ -963,8 +803,6 @@ impl RuntimeService {
             return Err(PackagesError::new("cancelled", "the call was cancelled"));
         }
         let index = Self::index(Kind::Node);
-        // Subscribed before the state is read, so a change between the read
-        // and the wait below is not missed.
         let mut changes = self.changes.subscribe();
         if !matches!(self.states.lock().unwrap()[index], State::Provided(_)) {
             self.install(Kind::Node)
@@ -1020,10 +858,6 @@ impl RuntimeService {
         }
     }
 
-    /// Writes `kind`'s `source` and `auto` into the user's configuration
-    /// (§2.2) and applies it, as `runtime.install` does. The file keeps the
-    /// merge over the preset: only the fields given change. A file it cannot
-    /// read or write is the caller's error.
     pub fn configure(
         self: &Arc<Self>,
         kind: Kind,
@@ -1071,8 +905,6 @@ impl RuntimeService {
         self.install(kind)
     }
 
-    /// Acquires `kind` and provides its launch command; `None` when the
-    /// service is stopping, which leaves the runtime as it is.
     async fn acquired(self: &Arc<Self>, kind: Kind) -> Option<State> {
         let result = tokio::select! {
             result = self.acquire(kind) => result,
@@ -1116,8 +948,6 @@ impl RuntimeService {
             read_records(&runtimes.record_file()).get(kind.name()),
         );
         if installed {
-            // A downloaded Python installed before the marker existed gets it
-            // at the next start (§7).
             if let Some(marker) = &marker
                 && let Err(error) = create_externally_managed(marker)
             {
@@ -1130,10 +960,6 @@ impl RuntimeService {
             Some((archive, directory)) => {
                 let client = client()?;
                 let sha256 = checksum(&client, archive).await?;
-                // A tool is present only while its executable is: a directory
-                // left without it is replaced, so `install` can repair a
-                // damaged download. A runtime keeps its directory until the
-                // pinned version changes (§2.4).
                 let present = if kind.launches_runtime() {
                     directory.is_dir()
                 } else {
@@ -1173,8 +999,6 @@ impl RuntimeService {
             }
             .map_err(with_recovery)?;
         }
-        // A Python directory that was already unpacked when this started gets
-        // the marker here, before the record marks it installed.
         if let Some(marker) = &marker
             && let Err(error) = create_externally_managed(marker)
         {
@@ -1193,9 +1017,6 @@ impl RuntimeService {
     }
 }
 
-/// `kind`'s launch command for `runtimes` (RuntimeManager §2.3): what its
-/// connection row starts, rebuilt when `runtime.install` applies a changed
-/// configuration. A tool that launches no runtime has none.
 fn launch(kind: Kind, plan: &Plan, runtimes: &Runtimes) -> Option<ForeignRuntime> {
     if !kind.launches_runtime() {
         return None;
@@ -1213,8 +1034,6 @@ fn launch(kind: Kind, plan: &Plan, runtimes: &Runtimes) -> Option<ForeignRuntime
     })
 }
 
-/// The launch command of a launching kind, from the two the App Server built
-/// at startup. A tool that launches no runtime has none.
 fn launch_command(
     kind: Kind,
     node: &ForeignRuntime,
@@ -1230,7 +1049,6 @@ fn launch_command(
     })
 }
 
-/// `path` with `suffix` appended to its whole file name.
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_owned();
     name.push(suffix);
@@ -1276,9 +1094,6 @@ async fn download(
     file: &str,
     sha256: &str,
     directory: &Path,
-    // The PEP 668 marker's path inside `directory`, written into the
-    // `.partial` directory before the rename so the archive directory never
-    // exists without it.
     marker: Option<PathBuf>,
 ) -> Result<(), String> {
     let partial = sibling(directory, ".partial");
@@ -1431,10 +1246,6 @@ fn unpack(name: &str, archive: &Path, into: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Unpacks a zip archive. A release may wrap every entry in one top-level
-/// directory (Node's `node-v…-win-x64/`) or place the executables at the root
-/// (uv's `uv.exe` and `uvx.exe`); a wrapper is stripped only when every entry
-/// is under the same top-level directory.
 fn unzip(archive: &Path, into: &Path) -> Result<(), String> {
     let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
@@ -1491,9 +1302,6 @@ fn unzip(archive: &Path, into: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether every zip entry sits under the same top-level directory, which is
-/// the release's wrapper rather than content. A flat archive, whose entries
-/// share no directory, keeps its paths.
 fn wrapped(names: &[String]) -> bool {
     let mut top: Option<std::ffi::OsString> = None;
     let mut nested = false;
@@ -1535,7 +1343,6 @@ async fn run(mut command: tokio::process::Command, what: &str) -> Result<String,
     ))
 }
 
-/// Checks a `system` interpreter (design §2.2) and returns its version.
 async fn check_system(kind: Kind, interpreter: &Path) -> Result<String, String> {
     let mut command = tokio::process::Command::new(interpreter);
     let (minimum, accepts): (&str, fn(u32, u32) -> bool) = match kind {
@@ -1564,7 +1371,6 @@ async fn check_system(kind: Kind, interpreter: &Path) -> Result<String, String> 
     let what = format!("{} {}", kind.name(), interpreter.display());
     let output = run(command, &what).await?;
     let version = match kind {
-        // `uv --version` prints `uv <version> (<commit> <date>)`.
         Kind::Uv => output
             .split_whitespace()
             .nth(1)
@@ -1597,7 +1403,6 @@ async fn check_system(kind: Kind, interpreter: &Path) -> Result<String, String> 
     Ok(version)
 }
 
-/// `uvx` beside `uv`: the tool runs `uvx <server>` itself.
 fn uvx(uv: &Path) -> PathBuf {
     uv.with_file_name(if cfg!(windows) { "uvx.exe" } else { "uvx" })
 }
@@ -1629,13 +1434,6 @@ async fn npm_ci(plan: &Plan, packages: &Path) -> Result<(), String> {
     std::fs::rename(&partial, packages).map_err(|e| e.to_string())
 }
 
-/// Runs `npm ci` inside `dir` with `plan`'s own npm over `dir`'s lock, trying
-/// each registry in the plan's order, and returns the failures joined when
-/// none succeeds. `--workspaces=false` keeps npm from walking up to an
-/// ancestor workspace root and making that root its project. Both the
-/// runtime's own packages (`npm_ci`) and a plugin's locked dependencies
-/// (`RuntimeService::install_packages`) run here; the caller owns `dir` and
-/// `cache`.
 async fn install_locked(plan: &Plan, dir: &Path, cache: &Path) -> Result<(), String> {
     let mut errors = Vec::new();
     for registry in &plan.indexes {
@@ -1719,12 +1517,6 @@ async fn pip_install(plan: &Plan, packages: &Path) -> Result<(), String> {
     std::fs::rename(&partial, packages).map_err(|e| e.to_string())
 }
 
-/// The port HostPlatform reads: RuntimeService is resolved at each call
-/// through an optional dependency, so RuntimeManager's reload neither reloads
-/// HostPlatform nor leaves it holding a withdrawn service.
-/// The process row `ToolchainSource`: provides the port that carries the
-/// installed runtimes' bin directories to HostPlatform. It reads
-/// RuntimeService optionally, so it exists on hosts without RuntimeManager.
 pub struct ToolchainSourcePlugin {
     service: Key<RuntimeService>,
 }
@@ -1754,13 +1546,10 @@ impl DynPlugin for ToolchainSourcePlugin {
     }
 }
 
-/// The process row `RuntimeManager`.
 pub struct RuntimeManagerPlugin {
     methods: Key<ManagementMethods>,
     service: Key<RuntimeService>,
     runtimes: Arc<Runtimes>,
-    /// One per kind in `Kind::ALL` order: a launch command for a runtime,
-    /// `None` for a tool.
     local: [Option<ForeignRuntime>; 3],
 }
 impl RuntimeManagerPlugin {
@@ -1814,7 +1603,8 @@ impl DynPlugin for RuntimeManagerPlugin {
             })?;
             ctx.provide_at(self.service.clone(), service.clone())?;
             let handler = service.clone();
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "runtime",
                 vec![
@@ -2172,9 +1962,6 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// The uv Windows archive holds `uv.exe` and `uvx.exe` at its root, while
-    /// the Node one wraps its files in a directory; both unpack to the same
-    /// layout, the executables in the archive directory.
     #[test]
     fn a_zip_without_a_wrapper_keeps_its_entries_at_the_root() {
         use std::io::Write;
@@ -2200,8 +1987,6 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A fresh acquisition writes PEP 668's marker into the `.partial`
-    /// directory, so the archive directory never exists without it (§7).
     #[tokio::test]
     async fn an_acquired_python_carries_the_marker_before_its_directory_is_renamed() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2258,8 +2043,6 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A directory installed before the marker existed gets it at the next
-    /// start, and an existing marker is left as it is.
     #[test]
     fn an_installed_directory_gets_the_marker_only_when_it_is_missing() {
         let root = scratch("marker-start");
@@ -2277,8 +2060,6 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// The marker path follows the archive's layout: the interpreter is at
-    /// `bin/python3`, so `sysconfig`'s stdlib is the sibling `lib/python3.12`.
     #[cfg(unix)]
     #[test]
     fn the_marker_path_is_the_stdlib_directory_of_the_archive_layout() {
@@ -2305,9 +2086,6 @@ mod tests {
         );
     }
 
-    /// Only a downloaded, installed runtime is a toolchain: its `bin` is the
-    /// interpreter's directory and its `root` is the archive directory. A
-    /// `system` interpreter is the user's own and contributes nothing.
     #[test]
     fn only_a_downloaded_runtime_is_a_toolchain() {
         use dim_agent_capabilities::toolchain::InstalledToolchain;
@@ -2357,8 +2135,6 @@ mod tests {
             None,
             "a system interpreter contributes nothing"
         );
-        // A tool's executable is part of "installed": the archive directory
-        // that remains without it is not a toolchain.
         let tool = Plan {
             source: Source::Download,
             auto: false,

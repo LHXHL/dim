@@ -1,5 +1,3 @@
-//! The input entry's atomic batch: several validated inputs commit together
-//! or not at all, and a replayed batch returns what the branch already holds.
 use crate::support;
 
 use std::{
@@ -14,10 +12,9 @@ use dim_agent_capabilities::{defaults, timeline_tree::TimelineTree};
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{MinimalHost, branch_events};
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, AgentError, BoxFuture, Feature, LoopSnapshot, LoopState,
-    MemoryTimelineStore, PublishCallback, QueryPage, QueryResult, QuerySpec, Result, Session,
-    SessionConfig, StoredBranch, StoredEvent, TimelineKey, TimelineReadScope, TimelineStore,
-    TimelineTrace,
+    AgentBuilder, AgentConfig, AgentError, BoxFuture, Feature, MemoryTimelineStore,
+    PublishCallback, QueryPage, QueryResult, QuerySpec, Result, Session, SessionConfig,
+    StoredBranch, StoredEvent, TimelineKey, TimelineReadScope, TimelineStore, TimelineTrace,
 };
 use dim_agent_types::{AgentEvent, ContentBlock, EventKind, InputMessageData, InputMode};
 use support::Events;
@@ -47,7 +44,6 @@ fn attached(id: &str, name: &str) -> InputMessageData {
     message
 }
 
-/// The text one committed input carries.
 fn text_of(event: &AgentEvent) -> String {
     let EventKind::InputMessage(data) = &event.kind else {
         panic!("not an input: {event:?}");
@@ -58,7 +54,6 @@ fn text_of(event: &AgentEvent) -> String {
     }
 }
 
-/// Every input/message the branch published, oldest first.
 async fn published_inputs(session: &Session) -> Vec<Arc<AgentEvent>> {
     branch_events(session, "main", ..)
         .await
@@ -90,24 +85,13 @@ fn memory() -> Arc<dyn TimelineStore> {
     Arc::new(MemoryTimelineStore::default())
 }
 
-/// A Session on the tree alone, with no Loop or InputQueue taking inputs off
-/// the head the append checks.
 async fn quiet() -> Fixture {
     use dim_agent_capabilities::{
         prompt_guide::PromptGuidePlugin,
         timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
     };
-    use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
-    struct QuietLoopState(tokio::sync::watch::Sender<LoopSnapshot>);
-    impl LoopState for QuietLoopState {
-        fn state(&self) -> LoopSnapshot {
-            LoopSnapshot::default()
-        }
-        fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-            self.0.subscribe()
-        }
-    }
-    struct QuietLoop(Key<dyn LoopState>);
+    use rutis::host::{DynPlugin, Effect, TypeKey};
+    struct QuietLoop(rutis::host::InstanceId);
     impl DynPlugin for QuietLoop {
         fn name(&self) -> &str {
             "QuietLoop"
@@ -120,12 +104,7 @@ async fn quiet() -> Fixture {
             ctx: &'a rutis::Ctx,
         ) -> rutis::host::BoxFuture<'a, rutis::Result<Effect>> {
             Box::pin(async move {
-                ctx.provide_at(
-                    self.0.clone(),
-                    Arc::new(QuietLoopState(
-                        tokio::sync::watch::channel(LoopSnapshot::default()).0,
-                    )) as Arc<dyn LoopState>,
-                )?;
+                crate::support::provide_idle_loop_face(ctx, self.0)?;
                 Ok(Effect::Done)
             })
         }
@@ -144,10 +123,11 @@ async fn quiet() -> Fixture {
     builder.require_feature(Feature::new("Prompt").session("PromptGuide", |names| {
         Ok(Box::new(PromptGuidePlugin::new(names)?))
     }));
-    builder.require_feature(
-        Feature::new("QuietLoop")
-            .branch("QuietLoop", |names| Ok(Box::new(QuietLoop(names.key()?)))),
-    );
+    builder.require_feature(Feature::new("QuietLoop").branch("QuietLoop", |names| {
+        Ok(Box::new(QuietLoop(
+            names.instance(dim_agent_runtime::BRANCH_GROUP)?,
+        )))
+    }));
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(memory()));
     let host = MinimalHost::start(&builder).await.unwrap();
     let session = host
@@ -214,9 +194,6 @@ async fn a_batch_commits_in_order_at_contiguous_sequences() {
     host.close().await.unwrap();
 }
 
-/// The store appended the batch as one write, so its publication is one
-/// callback: until it runs, no subscriber and no reader sees any input, and
-/// once it runs both arrive in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subscriber_receives_the_batch_in_order_and_nothing_before_it_commits() {
     let store = Arc::new(GatedStore::default());
@@ -463,25 +440,21 @@ async fn a_partial_replay_fails_and_writes_nothing() {
     host.close().await.unwrap();
 }
 
-/// [`MemoryTimelineStore`] that holds the publication of the append carrying
-/// the second input.
+type DeletedGate = (oneshot::Sender<()>, oneshot::Receiver<Result<()>>);
+
 #[derive(Default)]
 struct GatedStore {
     memory: MemoryTimelineStore,
     armed: AtomicBool,
-    /// Input messages appended since the gate was armed.
     inputs: AtomicUsize,
     entered: Mutex<Option<oneshot::Sender<()>>>,
     release: Mutex<Option<oneshot::Receiver<()>>>,
+    deleted_gate: Mutex<Option<DeletedGate>>,
     query_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     submission_queries: AtomicUsize,
 }
 
 impl GatedStore {
-    /// Arms the gate: the returned receiver fires once the append carrying the
-    /// second input is stored, and its publication waits for the returned
-    /// sender. One input per append (a commit of separate inputs) holds the
-    /// second append; one append carrying both holds that append.
     fn hold_second_input(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, waiting) = oneshot::channel();
         let (release, held) = oneshot::channel();
@@ -489,6 +462,13 @@ impl GatedStore {
         *self.release.lock().unwrap() = Some(held);
         self.inputs.store(0, Ordering::SeqCst);
         self.armed.store(true, Ordering::SeqCst);
+        (waiting, release)
+    }
+
+    fn hold_next_deleted(&self) -> (oneshot::Receiver<()>, oneshot::Sender<Result<()>>) {
+        let (entered, waiting) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        *self.deleted_gate.lock().unwrap() = Some((entered, held));
         (waiting, release)
     }
 }
@@ -553,6 +533,23 @@ impl TimelineStore for GatedStore {
                     );
                 }
             }
+        }
+        if events
+            .iter()
+            .any(|stored| matches!(stored.event.kind, EventKind::InputDeleted(_)))
+            && let Some((entered, release)) = self.deleted_gate.lock().unwrap().take()
+        {
+            return self.memory.append(
+                key,
+                events,
+                Box::new(move |result| {
+                    tokio::spawn(async move {
+                        let _ = entered.send(());
+                        let outcome = release.await.unwrap_or(result);
+                        publish(outcome);
+                    });
+                }),
+            );
         }
         self.memory.append(key, events, publish)
     }
@@ -844,4 +841,612 @@ async fn concurrent_non_input_writes_do_not_retry_submission_checks_while_input_
             .is_none()
     );
     host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
+    use dim_agent_capabilities::{
+        input_queue::{InputQueue, InputQueuePlugin, PendingRequest, SubmitChecks, Withdrawal},
+        prompt_guide::PromptGuidePlugin,
+        timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
+    };
+    use dim_agent_types::InputWithdrawData;
+    use rutis::host::{DynPlugin, Effect, TypeKey};
+
+    struct QuietLoop(rutis::host::InstanceId);
+    impl DynPlugin for QuietLoop {
+        fn name(&self) -> &str {
+            "QuietLoop"
+        }
+        fn injects(&self) -> Vec<TypeKey> {
+            Vec::new()
+        }
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::host::BoxFuture<'a, rutis::Result<Effect>> {
+            Box::pin(async move {
+                crate::support::provide_idle_loop_face(ctx, self.0)?;
+                Ok(Effect::Done)
+            })
+        }
+    }
+
+    let store = Arc::new(GatedStore::default());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_agent_capabilities::register_names(&mut builder);
+    builder.require_feature(
+        Feature::new("TimelineTree")
+            .session("TimelineTree", |names| {
+                Ok(Box::new(TimelineTreePlugin::new(names)?))
+            })
+            .branch("TreeTimeline", |names| {
+                Ok(Box::new(TreeTimelinePlugin::new(names)?))
+            }),
+    );
+    builder.require_feature(Feature::new("Prompt").session("PromptGuide", |names| {
+        Ok(Box::new(PromptGuidePlugin::new(names)?))
+    }));
+    builder.session_value(Arc::new(SubmitChecks::default()));
+    builder.require_feature(Feature::new("InputQueue").branch("InputQueue", |names| {
+        Ok(Box::new(InputQueuePlugin::new(names)?))
+    }));
+    builder.require_feature(Feature::new("QuietLoop").branch("QuietLoop", |names| {
+        Ok(Box::new(QuietLoop(
+            names.instance(dim_agent_runtime::BRANCH_GROUP)?,
+        )))
+    }));
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+    let host = MinimalHost::start(&builder).await.unwrap();
+    let session = host
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let queue = session
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
+    let timeline = session.line_of("main").unwrap().timeline().clone();
+
+    session
+        .input(input("test:withdraw-start", "hold the queue"), "main")
+        .await
+        .unwrap();
+    let delayed = session
+        .input(input("test:withdraw-delayed", "delayed"), "main")
+        .await
+        .unwrap();
+    assert!(
+        queue
+            .pending(PendingRequest {
+                input_id: delayed.id.clone(),
+                published_cutoff: Some(delayed.sequence),
+            })
+            .await
+            .unwrap()
+            .pending
+    );
+
+    let (entered, release) = store.hold_next_deleted();
+    let withdrawing = tokio::spawn({
+        let queue = queue.clone();
+        let input_id = delayed.id.clone();
+        async move {
+            queue
+                .withdraw(InputWithdrawData {
+                    input_id,
+                    reason: None,
+                    steer: None,
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !withdrawing.is_finished(),
+        "plain withdrawal must wait until input/deleted is published"
+    );
+    release.send(Ok(())).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), withdrawing)
+        .await
+        .expect("withdrawal wakes when publication finishes with no later events")
+        .unwrap()
+        .unwrap();
+    let Withdrawal::Deleted { sequence } = outcome.withdrawal else {
+        panic!("expected Deleted, got {:?}", outcome.withdrawal);
+    };
+    assert!(timeline.sequence() >= sequence);
+
+    let mut raced = Vec::new();
+    for i in 0..25 {
+        raced.push(
+            session
+                .input(input(&format!("test:withdraw-race-{i}"), "race"), "main")
+                .await
+                .unwrap(),
+        );
+    }
+    for item in raced {
+        let (entered, release) = store.hold_next_deleted();
+        tokio::spawn(async move {
+            let _ = entered.await;
+            let _ = release.send(Ok(()));
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            queue.withdraw(InputWithdrawData {
+                input_id: item.id.clone(),
+                reason: None,
+                steer: None,
+            }),
+        )
+        .await
+        .expect("racing publication must never lose a withdrawal wakeup")
+        .unwrap();
+        assert!(matches!(outcome.withdrawal, Withdrawal::Deleted { .. }));
+    }
+
+    let failing = session
+        .input(input("test:withdraw-fail", "fail"), "main")
+        .await
+        .unwrap();
+    let (entered, release) = store.hold_next_deleted();
+    let failed = tokio::spawn({
+        let queue = queue.clone();
+        let input_id = failing.id.clone();
+        async move {
+            queue
+                .withdraw(InputWithdrawData {
+                    input_id,
+                    reason: None,
+                    steer: None,
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    release
+        .send(Err(AgentError::Storage("disk full".into())))
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), failed)
+        .await
+        .expect("storage failure wakes a waiting withdrawal")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentError::PublicationUnknown(_)),
+        "storage failure reports unknown publication: {error:?}"
+    );
+    assert!(
+        session.close().await.is_err(),
+        "closing the Session after a storage fault surfaces that fault"
+    );
+    assert!(
+        host.close().await.is_ok(),
+        "a host whose faulted Session already closed shuts down cleanly"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_input_update_preserves_order_recovers_after_restart_and_honors_submit_checks() {
+    use dim_agent_capabilities::{
+        input_queue::{
+            CheckCancelled, InputMethodsPlugin, InputQueue, InputQueuePlugin, InputUpdate,
+            InputUpdateRequest, PendingRequest, SubmitCheckReply, SubmitCheckRequest, SubmitChecks,
+        },
+        methods::SessionMethodsPlugin,
+        prompt_guide::PromptGuidePlugin,
+        timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
+    };
+    use dim_agent_types::{InputBlock, TurnEndData, TurnOutcome, TurnStartData, UserInput};
+    use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
+
+    struct QuietLoop(rutis::host::InstanceId);
+    impl DynPlugin for QuietLoop {
+        fn name(&self) -> &str {
+            "QuietLoop"
+        }
+        fn injects(&self) -> Vec<TypeKey> {
+            Vec::new()
+        }
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::host::BoxFuture<'a, rutis::Result<Effect>> {
+            Box::pin(async move {
+                crate::support::provide_idle_loop_face(ctx, self.0)?;
+                Ok(Effect::Done)
+            })
+        }
+    }
+
+    struct ToggleCheck {
+        block: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl ToggleCheck {
+        async fn check(
+            &self,
+            _request: SubmitCheckRequest,
+            _cancel: CheckCancelled,
+        ) -> std::result::Result<SubmitCheckReply, dim_agent_capabilities::host::HostError>
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.block.load(Ordering::SeqCst) {
+                Ok(SubmitCheckReply::Block {
+                    message: "blocked by policy".into(),
+                })
+            } else {
+                Ok(SubmitCheckReply::Proceed {
+                    blocks: vec!["<dim-hooks kind=\"prompt-submit\">checked</dim-hooks>".into()],
+                    warnings: vec!["policy warning".into()],
+                })
+            }
+        }
+    }
+
+    struct RegisterCheck {
+        checks: Key<SubmitChecks>,
+        block: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl DynPlugin for RegisterCheck {
+        fn name(&self) -> &str {
+            "RegisterCheck"
+        }
+        fn injects(&self) -> Vec<TypeKey> {
+            vec![self.checks.erase()]
+        }
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::host::BoxFuture<'a, rutis::Result<Effect>> {
+            let block = self.block.clone();
+            let calls = self.calls.clone();
+            Box::pin(async move {
+                let checks = ctx.require_at(&self.checks)?;
+                let check = Arc::new(ToggleCheck { block, calls });
+                checks.register(ctx, "policy".to_owned(), move |request, cancelled| {
+                    let check = check.clone();
+                    Box::pin(async move { check.check(request, cancelled).await })
+                })?;
+                Ok(Effect::Done)
+            })
+        }
+    }
+
+    let make_builder = |store: Arc<GatedStore>, block: Arc<AtomicBool>, calls: Arc<AtomicUsize>| {
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        dim_agent_capabilities::register_names(&mut builder);
+        builder.require_feature(
+            Feature::new("TimelineTree")
+                .session("TimelineTree", |names| {
+                    Ok(Box::new(TimelineTreePlugin::new(names)?))
+                })
+                .branch("TreeTimeline", |names| {
+                    Ok(Box::new(TreeTimelinePlugin::new(names)?))
+                }),
+        );
+        builder.require_feature(Feature::new("Prompt").session("PromptGuide", |names| {
+            Ok(Box::new(PromptGuidePlugin::new(names)?))
+        }));
+        builder.require_feature(
+            Feature::new("SessionMethods").session("SessionMethods", SessionMethodsPlugin::part),
+        );
+        builder.require_feature(
+            Feature::new("InputQueue")
+                .session("InputMethods", |names| {
+                    Ok(Box::new(InputMethodsPlugin::new(names)?))
+                })
+                .branch("InputQueue", |names| {
+                    Ok(Box::new(InputQueuePlugin::new(names)?))
+                }),
+        );
+        builder.require_feature(Feature::new("RegisterCheck").session(
+            "RegisterCheck",
+            move |names| {
+                Ok(Box::new(RegisterCheck {
+                    checks: names.key()?,
+                    block: block.clone(),
+                    calls: calls.clone(),
+                }))
+            },
+        ));
+        builder.require_feature(Feature::new("QuietLoop").branch("QuietLoop", |names| {
+            Ok(Box::new(QuietLoop(
+                names.instance(dim_agent_runtime::BRANCH_GROUP)?,
+            )))
+        }));
+        builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
+        builder
+    };
+
+    let store = Arc::new(GatedStore::default());
+    let block = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let host = MinimalHost::start(&make_builder(store.clone(), block.clone(), calls.clone()))
+        .await
+        .unwrap();
+    let session = host
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let session_id = session.id().to_owned();
+    let queue = session
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
+    let timeline = session.line_of("main").unwrap().timeline().clone();
+
+    let driving = session
+        .input(input("test:upd-driving", "driving"), "main")
+        .await
+        .unwrap();
+    timeline
+        .append(
+            EventKind::TurnStart(TurnStartData {
+                turn_id: "turn-1".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    let keep_first = session
+        .input(input("test:upd-keep", "keep first"), "main")
+        .await
+        .unwrap();
+    let mut edit_target = input("test:upd-target", "original target");
+    edit_target.web_search = Some(true);
+    let target = session.input(edit_target, "main").await.unwrap();
+    let hidden = session
+        .input(
+            InputMessageData {
+                submission_id: Some("test:upd-hidden".into()),
+                user: None,
+                blocks: vec![InputBlock::Raw {
+                    text: "<dim-automation kind=\"cron\">hidden</dim-automation>".into(),
+                    key: None,
+                    retire: false,
+                }],
+                mode: Some(InputMode::Queue),
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    let mut trailing = attached("test:upd-tail", "tail.txt");
+    trailing.web_search = Some(true);
+    let tail = session.input(trailing, "main").await.unwrap();
+    assert!(
+        queue
+            .pending(PendingRequest {
+                input_id: tail.id.clone(),
+                published_cutoff: Some(tail.sequence),
+            })
+            .await
+            .unwrap()
+            .pending
+    );
+
+    let err = queue
+        .update(InputUpdateRequest {
+            input_id: hidden.id.clone(),
+            user: UserInput {
+                content: vec![ContentBlock::Text {
+                    text: "mutate hidden".into(),
+                }],
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AgentError::InvalidInput(_)), "{err:?}");
+
+    block.store(true, Ordering::SeqCst);
+    let blocked = queue
+        .update(InputUpdateRequest {
+            input_id: target.id.clone(),
+            user: UserInput {
+                content: vec![ContentBlock::Text {
+                    text: "blocked edit".into(),
+                }],
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(blocked, AgentError::InputBlocked(_)),
+        "{blocked:?}"
+    );
+    block.store(false, Ordering::SeqCst);
+
+    let outcome = queue
+        .update(InputUpdateRequest {
+            input_id: target.id.clone(),
+            user: UserInput {
+                content: vec![ContentBlock::Text {
+                    text: "edited target".into(),
+                }],
+            },
+        })
+        .await
+        .unwrap();
+    let InputUpdate::Updated {
+        input_id: edited_id,
+        sequence: edited_seq,
+    } = outcome.update
+    else {
+        panic!("expected Updated, got {:?}", outcome.update);
+    };
+    assert_ne!(edited_id, target.id);
+    assert_eq!(outcome.warnings.len(), 1);
+    assert_eq!(outcome.warnings[0].message, "policy warning");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::InputDeleted(ref d) if d.input_id == keep_first.id)),
+        "items ahead of the edited input must not be deleted"
+    );
+    assert!(
+        !events.iter().any(
+            |event| matches!(event.kind, EventKind::InputDeleted(ref d) if d.input_id == hidden.id)
+        ),
+        "hidden automation inputs must never be deleted or duplicated by operator edits"
+    );
+    let hidden_count = events
+        .iter()
+        .filter(|event| matches!(&event.kind, EventKind::InputMessage(d) if d.user.is_none()))
+        .count();
+    assert_eq!(hidden_count, 1);
+
+    let edited_event = events
+        .iter()
+        .find(|event| event.id == edited_id && event.sequence == edited_seq)
+        .expect("replacement input exists");
+    let EventKind::InputMessage(edited_data) = &edited_event.kind else {
+        panic!("expected InputMessage");
+    };
+    assert_eq!(edited_data.web_search, Some(true));
+    assert_eq!(edited_data.submission_id, None);
+    let edited_user = edited_data.user.as_ref().unwrap();
+    assert_eq!(edited_user.content.len(), 2);
+    assert_eq!(
+        edited_user.content[0],
+        ContentBlock::Text {
+            text: "edited target".into()
+        }
+    );
+
+    let deleted_target_seq = events
+        .iter()
+        .find(|event| matches!(&event.kind, EventKind::InputDeleted(d) if d.input_id == target.id))
+        .expect("old target deleted")
+        .sequence;
+    assert!(
+        edited_seq < deleted_target_seq,
+        "replacement InputMessage must commit before InputDeleted in the atomic batch"
+    );
+    let deleted_tail_seq = events
+        .iter()
+        .find(|event| matches!(&event.kind, EventKind::InputDeleted(d) if d.input_id == tail.id))
+        .expect("old tail deleted")
+        .sequence;
+    let new_tail = events
+        .iter()
+        .find(|event| {
+            event.sequence > edited_seq
+                && event.sequence < deleted_tail_seq
+                && matches!(&event.kind, EventKind::InputMessage(_))
+        })
+        .expect("trailing operator input re-inserted atomically");
+    let EventKind::InputMessage(new_tail_data) = &new_tail.kind else {
+        unreachable!()
+    };
+    assert_eq!(new_tail_data.web_search, Some(true));
+    assert_eq!(new_tail_data.submission_id, None);
+    let preceding = events
+        .iter()
+        .find(|event| event.sequence + 1 == new_tail.sequence);
+    let refs =
+        dim_agent_types::ReferencedAttachments::preceding(new_tail, preceding.map(|e| e.as_ref()))
+            .unwrap()
+            .expect("trailing input must retain attachments/referenced companion");
+    assert_eq!(refs.attachments[0].file_id, "tail.txt");
+
+    let driving_outcome = queue
+        .update(InputUpdateRequest {
+            input_id: driving.id.clone(),
+            user: UserInput {
+                content: vec![ContentBlock::Text {
+                    text: "already active".into(),
+                }],
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(driving_outcome.update, InputUpdate::NotHeld);
+    assert!(driving_outcome.warnings.is_empty());
+
+    timeline
+        .append(
+            EventKind::TurnEnd(TurnEndData {
+                turn_id: "turn-1".into(),
+                outcome: TurnOutcome::Completed {
+                    reason: "end_turn".into(),
+                },
+            })
+            .into(),
+        )
+        .unwrap();
+    host.close().await.unwrap();
+
+    let restarted = MinimalHost::start(&make_builder(store.clone(), block.clone(), calls.clone()))
+        .await
+        .unwrap();
+    let restored = restarted
+        .restore_session(session_id, Default::default())
+        .await
+        .unwrap();
+    let restored_events = branch_events(&restored, "main", ..).await.unwrap();
+    assert!(
+        restored_events.iter().any(|event| {
+            matches!(&event.kind, EventKind::InputApplied(d) if d.input_id == keep_first.id)
+        }),
+        "first surviving held input releases after TurnEnd / restart"
+    );
+    assert!(
+        !restored_events.iter().any(|event| {
+            matches!(&event.kind, EventKind::InputApplied(d) if d.input_id == target.id || d.input_id == tail.id)
+        }),
+        "deleted originals must never release after restart"
+    );
+
+    let restored_queue = restored
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
+    let (entered, release) = store.hold_next_deleted();
+    let failing = tokio::spawn({
+        let queue = restored_queue.clone();
+        let id = edited_id.clone();
+        async move {
+            queue
+                .update(InputUpdateRequest {
+                    input_id: id,
+                    user: UserInput {
+                        content: vec![ContentBlock::Text {
+                            text: "storage fail".into(),
+                        }],
+                    },
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    release
+        .send(Err(AgentError::Storage("disk full".into())))
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), failing)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentError::PublicationUnknown(_)),
+        "storage failure during update reports unknown publication: {error:?}"
+    );
+    assert!(restored.close().await.is_err());
+    assert!(restarted.close().await.is_ok());
 }

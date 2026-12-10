@@ -1,7 +1,3 @@
-//! The PDF engine: PDFKit reads the document, its own text layer is preferred,
-//! and a page without usable text is drawn into a bitmap for Vision. Every call
-//! runs on the main thread of the helper process, which handles one call and
-//! exits.
 use crate::contract::{HelperError, MAX_PAGE_PIXELS, MAX_PDF_PAGES, RENDER_DPI};
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -12,19 +8,15 @@ use objc2_pdf_kit::{PDFDisplayBox, PDFDocument, PDFPage};
 use std::path::Path;
 use std::ptr::NonNull;
 
-/// The points in an inch; `RENDER_DPI` is measured against it.
 const POINTS_PER_INCH: f64 = 72.0;
 
-/// The alpha component of the bitmap: premultiplied RGBA, 8 bits per channel.
 const PREMULTIPLIED_RGBA: u32 = 1;
 
-/// A PDF the helper can read pages from.
 pub struct PdfDocument {
     document: Retained<PDFDocument>,
 }
 
 impl PdfDocument {
-    /// Opens the PDF at `path`; a document that needs a password is refused.
     pub fn open(path: &Path) -> Result<Self, HelperError> {
         let text = path
             .to_str()
@@ -49,19 +41,17 @@ impl PdfDocument {
         Ok(Self { document })
     }
 
-    /// The number of pages the document has.
     pub fn page_count(&self) -> u32 {
         (unsafe { self.document.pageCount() }) as u32
     }
 
-    /// The 0-based page at `index`.
     pub fn page(&self, index: u32) -> Result<Retained<PDFPage>, HelperError> {
+        debug_assert!(index < self.page_count());
         // SAFETY: the index is below `page_count`.
         unsafe { self.document.pageAtIndex(index as usize) }
             .ok_or_else(|| HelperError::failed("A PDF page could not be read"))
     }
 
-    /// The page's own text layer, normalized; empty when it has none.
     pub fn native_text(&self, page: &PDFPage) -> String {
         // SAFETY: `page` belongs to a live document.
         unsafe { page.string() }
@@ -69,8 +59,6 @@ impl PdfDocument {
             .unwrap_or_default()
     }
 
-    /// The pixel size the page is represented at: `RENDER_DPI`, shrunk
-    /// uniformly when the page would exceed the pixel limit.
     pub fn pixel_size(&self, page: &PDFPage) -> Result<(u32, u32), HelperError> {
         let bounds = page_bounds(page);
         let (width, height) = (bounds.size.width, bounds.size.height);
@@ -88,7 +76,6 @@ impl PdfDocument {
         ))
     }
 
-    /// Renders the page into a white bitmap of `width` × `height` pixels.
     pub fn render(
         &self,
         page: &PDFPage,
@@ -122,13 +109,11 @@ impl PdfDocument {
     }
 }
 
-/// The page's media box, the box the helper recognizes.
 fn page_bounds(page: &PDFPage) -> CGRect {
     // SAFETY: `page` belongs to a live document.
     unsafe { page.boundsForBox(PDFDisplayBox::MediaBox) }
 }
 
-/// A premultiplied RGBA bitmap context of `width` × `height` pixels.
 fn bitmap_context(width: u32, height: u32) -> Result<CFRetained<CGContext>, HelperError> {
     let space = CGColorSpace::new_device_rgb()
         .ok_or_else(|| HelperError::failed("The bitmap color space could not be created"))?;
@@ -151,9 +136,6 @@ fn bitmap_context(width: u32, height: u32) -> Result<CFRetained<CGContext>, Help
 }
 
 unsafe extern "C-unwind" {
-    /// `CGContextRef CGBitmapContextCreate(void *, size_t, size_t, size_t,
-    /// size_t, CGColorSpaceRef, uint32_t)`. The binding crate does not expose
-    /// it, so the helper declares the documented symbol itself.
     #[link_name = "CGBitmapContextCreate"]
     fn CGBitmapContextCreate(
         data: *mut std::ffi::c_void,
@@ -166,8 +148,6 @@ unsafe extern "C-unwind" {
     ) -> Option<NonNull<CGContext>>;
 }
 
-/// Normalizes a text layer: `\r\n` and `\r` become `\n`, trailing blanks on
-/// each line and the whole text are trimmed.
 fn normalize_text(text: &str) -> String {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let text = text

@@ -192,7 +192,7 @@ def problems(suite: str, run_type: str, exit_code: int, run: dict | None,
         found.append(Problem(f"{suite}/regression",
                              f"[eval] {suite} {run_type}: regression against the baseline",
                              "The paired comparison against the baseline breached a "
-                             "blocking criterion (docs/eval/trigger-policy.md, L2 门禁).\n\n"
+                             "blocking criterion (docs/requirements/eval-and-privacy.md §3).\n\n"
                              + "\n".join(details) + "\n\n" + context))
     return [Problem(p.key, redact(p.title), redact(p.body)) for p in found]
 

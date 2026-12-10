@@ -15,10 +15,6 @@ async fn owner_contributions_survive_reload_and_keep_entry_boundaries() {
         },
     )
     .await;
-    // Methods contract §3.2: Rpc depends on the management table but
-    // reaches no management owner (a part that registers with the table)
-    // through its dependencies, directly or through Agents, so no owner can
-    // keep Rpc from loading or reload it.
     let snapshot = server.diagnostics();
     let rpc = snapshot.plugins.iter().find(|p| p.name == "Rpc").unwrap();
     let owners: std::collections::BTreeSet<_> = snapshot

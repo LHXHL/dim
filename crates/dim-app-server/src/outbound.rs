@@ -15,14 +15,10 @@ pub(crate) struct Frame {
     _slot: OwnedSemaphorePermit,
     _budget: OwnedSemaphorePermit,
 }
-/// Why a frame was not admitted. A frame over the limit leaves the
-/// connection open; one the allowance cannot take makes the client a slow
-/// consumer, as any reliable frame does.
 pub(crate) enum Admission {
     TooLarge,
     Full,
 }
-/// The frames and encoded bytes one class of frames may hold until written.
 struct Allowance {
     frames: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
@@ -35,24 +31,9 @@ impl Allowance {
         }
     }
 }
-/// A connection's single ordered outbound queue. Replies and notices share
-/// one allowance; a call's held notifications have their own, so they never
-/// take a reply's room; call progress has its own too.
-///
-/// ```text
-/// send(reply | notice) --> reliable allowance --+--> FIFO queue --> writer
-///                          full: close          |
-/// hold(notification) ----> held allowance ------+
-///                          full: close          |
-/// offer(progress) -------> progress allowance --+
-///                          full: drop the frame
-/// ```
 pub(crate) struct Sender {
     queue: mpsc::UnboundedSender<Frame>,
     reliable: Allowance,
-    /// The room unfinished calls' held notifications take until they are
-    /// queued behind their calls' replies: the same limits as `reliable`,
-    /// separate, so a held frame never refuses a reply.
     held: Allowance,
     progress: Allowance,
     closed: CancellationToken,
@@ -71,9 +52,6 @@ impl Sender {
             receiver,
         )
     }
-    /// Admission is synchronous: slow consumers close rather than parking
-    /// arbitrarily many producers behind a full queue. Durable notices are
-    /// never silently dropped while leaving the connection healthy.
     pub fn send(
         &self,
         value: Outbound,
@@ -88,20 +66,11 @@ impl Sender {
         }
         result
     }
-    /// Queues call progress (methods contract A.2), which is best effort: a
-    /// frame its allowance cannot take, including one over the frame limit,
-    /// is dropped and the connection stays open. A dropped frame is never
-    /// queued, so it cannot reorder the frames around it.
     pub fn offer(&self, value: Outbound) {
         if let Ok((frame, _)) = self.admit(&self.progress, &value, false) {
             self.push(frame);
         }
     }
-    /// Encodes `value` once and takes room in the held allowance now,
-    /// without queueing it: a call's held notifications (methods contract
-    /// A.2) never take the room a reply is admitted against. A frame the
-    /// held allowance cannot take is a slow consumer and closes the
-    /// connection; one over the frame limit leaves it open.
     pub fn hold(&self, value: Outbound) -> Result<Frame, Admission> {
         let result = self
             .admit(&self.held, &value, false)
@@ -111,14 +80,9 @@ impl Sender {
         }
         result
     }
-    /// Queues a frame [`hold`](Self::hold) admitted; false when the writer is
-    /// gone. The frame is dropped then, releasing its room.
     pub fn push(&self, frame: Frame) -> bool {
         self.queue.send(frame).is_ok()
     }
-    /// One encode per frame, under the allowance's byte budget: the frame
-    /// limit and the budget refuse before a larger copy is built, and the
-    /// bytes are then moved into the frame.
     fn admit(
         &self,
         allowance: &Allowance,

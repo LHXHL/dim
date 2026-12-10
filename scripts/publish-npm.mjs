@@ -36,7 +36,9 @@ const platforms = [
 ];
 assert(Array.isArray(manifest.npmPackages), 'Missing npm package manifest');
 const shipped = platforms.filter(([platform]) => manifest.npmPackages.some(({ name }) => name === `dimcode-${platform}`));
-if (fromRelease && tag === 'alpha') assert.equal(manifest.account, true, 'CI alphas require the Dim account build');
+if (fromRelease && (tag === 'alpha' || tag === 'beta')) {
+  assert.equal(manifest.account, true, `CI ${tag} releases require the Dim account build`);
+}
 assert(shipped.length === platforms.length || (!fromRelease && tag === 'alpha' && shipped.length > 0),
   'Release must contain all six platform packages and one wrapper');
 const wrapper = tag === 'alpha' ? 'dimcode-alpha' : 'dimcode';
@@ -80,6 +82,7 @@ for (const name of names) {
       assert.deepEqual(Object.keys(metadata.bin ?? {}), ['dima'], 'An alpha installs only the dima command');
       assert(typeof metadata.bin.dima === 'string' && metadata.bin.dima.length > 0, 'Missing dima command');
     } else {
+      assert.deepEqual(Object.keys(metadata.bin ?? {}).sort(), ['dim', 'dimcode'], 'dimcode installs only dim and dimcode');
       assert.equal(typeof metadata.bin?.dim, 'string', 'Missing dim command');
       assert(metadata.bin.dim.length > 0 && metadata.bin.dimcode === metadata.bin.dim,
         'dim and dimcode must use the same wrapper');
@@ -137,6 +140,20 @@ async function registryField(spec, field, deadline) {
   }
 }
 
+const isPrereleaseChannel = tag === 'alpha' || tag === 'beta';
+const stagingTag = `${tag}-staging`;
+const publishTag = (name) => (fromRelease && isPrereleaseChannel && name === wrapper ? stagingTag : tag);
+const channelVersionPattern = new RegExp(`^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)-${tag}\\.(0|[1-9]\\d*)$`);
+const compareChannelVersions = (left, right) => {
+  const a = left.match(channelVersionPattern).slice(1).map(BigInt);
+  const b = right.match(channelVersionPattern).slice(1).map(BigInt);
+  const index = a.findIndex((part, position) => part !== b[position]);
+  return index === -1 ? 0 : a[index] < b[index] ? -1 : 1;
+};
+if (tag === 'beta') {
+  assert(compareChannelVersions(version, '0.6.0-beta.0') >= 0, `Beta ${version} must be at least 0.6.0-beta.0`);
+}
+
 console.log(`Validated ${archives.length} npm packages for ${version} (${sourceCommit}).`);
 if (mode) {
   const deadline = Date.now() + settleMilliseconds;
@@ -154,12 +171,15 @@ if (mode) {
   const pending = [];
   for (const [index, archive] of archives.entries()) {
     const name = names[index];
-    if (fromRelease && tag === 'alpha') {
-      for (const label of name === wrapper ? ['alpha', 'latest'] : ['alpha']) {
+    if (fromRelease && isPrereleaseChannel) {
+      const checkedLabels = name === wrapper
+        ? (tag === 'alpha' ? ['alpha', 'latest', stagingTag] : ['beta', stagingTag])
+        : [tag];
+      for (const label of checkedLabels) {
         const current = await registryField(name + '@' + label, 'version', deadline);
         if (current !== undefined) {
-          assert(/^\d+\.\d+\.\d+-alpha\.\d+$/.test(current), `Unexpected ${label} tag on ${name}: ${current}`);
-          assert(current.localeCompare(version, 'en', { numeric: true }) <= 0, `${name}@${label} already points to newer ${current}`);
+          assert(channelVersionPattern.test(current), `Unexpected ${label} tag on ${name}: ${current}`);
+          assert(compareChannelVersions(current, version) <= 0, `${name}@${label} already points to newer ${current}`);
         }
       }
     }
@@ -169,12 +189,13 @@ if (mode) {
       assert.equal(metadata.integrity, integrity, `Existing version has different content: ${name}`);
       console.log(`Already published with matching integrity: ${name}@${version}`);
     } else {
-      pending.push(archive);
+      pending.push(name);
     }
   }
   if (mode !== '--check-release') {
-    for (const archive of pending) {
-      const published = spawnSync('npm', ['publish', archive, '--access', 'public', '--tag', tag,
+    for (const name of pending) {
+      const archive = archives[names.indexOf(name)];
+      const published = spawnSync('npm', ['publish', archive, '--access', 'public', '--tag', publishTag(name),
         '--ignore-scripts', '--registry', 'https://registry.npmjs.org'], { stdio: fromRelease ? ['ignore', 'inherit', 'inherit'] : 'inherit' });
       assert.ifError(published.error);
       assert.equal(published.status, 0, `npm publish failed: ${path.basename(archive)}`);

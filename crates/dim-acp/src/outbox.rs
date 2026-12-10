@@ -1,4 +1,3 @@
-//! Account reliable application output until the transport flushes each frame.
 use agent_client_protocol::{
     Client, ConnectionTo, Error, RequestCancellation, Responder, UntypedMessage,
 };
@@ -76,7 +75,6 @@ impl Outbox {
         overflow()
     }
     pub(crate) fn flushed(&self, line: &str) {
-        // Lines is the SDK's serialized transport boundary, including SDK-owned errors.
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return;
         };

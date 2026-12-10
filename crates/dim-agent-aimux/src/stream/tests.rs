@@ -10,8 +10,9 @@ use std::{
     time::Duration,
 };
 
-use aimux_core::result::Source;
-use aimux_core::types::{FinishReason, InputTokenUsage, OutputTokenUsage};
+use aimux_provider::result::Source;
+use aimux_provider::shared::provider_namespace;
+use aimux_provider::types::{FinishReason, InputTokenUsage, OutputTokenUsage};
 use futures_util::{FutureExt, Stream};
 use serde_json::json;
 
@@ -47,7 +48,6 @@ fn fixture(
     fixture_with(parts, false)
 }
 
-/// A fixture whose stream ends instead of stalling once its parts are read.
 fn fixture_ending(
     parts: Vec<Result<StreamPart, AiMuxError>>,
 ) -> (ModelStream, CancellationToken, AbortSignal, Arc<AtomicBool>) {
@@ -82,8 +82,6 @@ fn fixture_with(
     (stream, cancel, abort, dropped)
 }
 
-/// The next chunk; a fixture stream that stalls instead of ending fails the
-/// case rather than hanging the suite.
 async fn next_or_stall(
     stream: &mut ModelStream,
     case: &str,
@@ -93,8 +91,6 @@ async fn next_or_stall(
         .unwrap_or_else(|_| panic!("{case}: the stream stalled instead of ending"))
 }
 
-/// Every chunk of `stream`; a fixture stream that stalls instead of ending
-/// fails the case rather than hanging the suite.
 async fn collect_or_stall(stream: ModelStream, case: &str) -> Vec<Result<ModelChunk, HostError>> {
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -104,8 +100,6 @@ async fn collect_or_stall(stream: ModelStream, case: &str) -> Vec<Result<ModelCh
     .unwrap_or_else(|_| panic!("{case}: the stream stalled instead of ending"))
 }
 
-/// A fixture that delivers only the parts the test feeds it and stalls while
-/// its queue is empty, so a test can let virtual time pass inside one wait.
 fn feedable() -> (ModelStream, Feed) {
     let parts = Arc::new(Mutex::new(VecDeque::new()));
     let result = StreamResult {
@@ -150,8 +144,6 @@ impl Stream for FeedStream {
     }
 }
 
-/// One poll of the next chunk, so a test can hold a wait open while it advances
-/// the clock and feeds a part, then poll again where the idle deadline decides.
 fn poll_once(stream: &mut ModelStream) -> Poll<Option<Result<ModelChunk, HostError>>> {
     let mut next = Box::pin(stream.next());
     let mut context = Context::from_waker(futures_util::task::noop_waker_ref());
@@ -216,7 +208,7 @@ async fn native_content_and_tools_convert_in_order_to_agent_chunks() {
             }],
         }),
         Ok(StreamPart::ResponseMetadata(
-            aimux_core::types::ResponseMetadata {
+            aimux_provider::types::ResponseMetadata {
                 id: Some("provider-id".into()),
                 timestamp: None,
                 model_id: None,
@@ -229,9 +221,7 @@ async fn native_content_and_tools_convert_in_order_to_agent_chunks() {
         Ok(StreamPart::ReasoningDelta {
             id: "reasoning".into(),
             delta: "thinking".into(),
-            provider_metadata: Some(
-                aimux_core::shared::provider_namespace("openai", json!({"new_key":true})).unwrap(),
-            ),
+            provider_metadata: Some(provider_namespace("openai", json!({"new_key":true})).unwrap()),
         }),
         Ok(StreamPart::ReasoningEnd {
             id: "reasoning".into(),
@@ -415,9 +405,6 @@ async fn missing_usage_is_distinct_from_zero_and_length_remains_max_tokens() {
     }
 }
 
-/// A reply that completes with neither non-whitespace text nor a tool call is
-/// the one failure the converter names itself: the provider called it a
-/// success and there is nothing for the turn to say.
 #[tokio::test]
 async fn a_completed_reply_with_no_answer_is_a_malformed_response() {
     let text = |content: &str| {
@@ -495,7 +482,6 @@ async fn a_completed_reply_with_no_answer_is_a_malformed_response() {
             "{case}"
         );
     }
-    // A reply with text, and one with a tool call only, complete as before.
     for (parts, case) in [
         (
             {
@@ -555,12 +541,12 @@ async fn cancellation_wins_ready_output_and_releases_pending_transport() {
 #[tokio::test]
 async fn errors_release_transport_and_do_not_expose_request_or_tool_input() {
     let secret = "private input text";
-    let mut api_error = aimux_core::error::ApiCallError::new(
+    let mut api_error = aimux_provider::error::ApiCallError::new(
         "Rate limited",
         "https://test.invalid",
         json!({"secret":secret}),
     )
-    .with_origin(aimux_core::ApiCallErrorOrigin::HttpResponse);
+    .with_origin(aimux_provider::ApiCallErrorOrigin::HttpResponse);
     api_error.status_code = Some(429);
     api_error.provider_code = Some("rate_limit_exceeded".into());
     api_error.response_body = Some(secret.into());
@@ -603,7 +589,6 @@ async fn errors_release_transport_and_do_not_expose_request_or_tool_input() {
         assert!(stream.next().await.is_none());
     }
 
-    // A tool argument failure names the tool and never its input.
     let (mut stream, cancel, abort, dropped) = fixture(vec![
         Ok(start()),
         Ok(tool(secret)),
@@ -675,10 +660,6 @@ async fn unsupported_parameters_and_results_end_the_call() {
     }
 }
 
-/// A finish reason that fails the reply is the one failure no provider error
-/// object describes, so the bridge names its kind from the reason alone: a
-/// content filter is `content_filtered`, and a provider generation error or an
-/// unrecognized reason is `unknown`.
 #[tokio::test]
 async fn finish_reason_failures_carry_their_kind() {
     for (reason, kind, reason_sentence, line) in [
@@ -738,10 +719,6 @@ async fn dropping_output_stream_releases_transport_without_another_poll() {
 
 #[tokio::test]
 async fn malformed_tool_lifecycles_fail_and_release_transport() {
-    // The lifecycles strict mode now rejects (a delta before its start, a
-    // repeated start, a late end) are covered by the provider-level guard and
-    // by `malformed_native_block_lifecycle_is_a_classified_failure`; what
-    // stays here are the checks the adapter itself makes.
     let input_start = || StreamPart::ToolInputStart {
         id: "call-1".into(),
         tool_name: "lookup".into(),
@@ -798,7 +775,6 @@ async fn malformed_tool_lifecycles_fail_and_release_transport() {
         assert!(abort.is_aborted());
         assert!(dropped.load(Ordering::SeqCst));
     }
-    // A tool call whose name disagrees with its started input is mismatched.
     let mut mismatched = call("call-1", "different", "{}");
     mismatched.tool_call_id = "call-1".into();
     let (stream, _, abort, _) = fixture(vec![
@@ -859,9 +835,6 @@ async fn whole_tool_with_input_end_and_truncated_open_blocks_remain_valid() {
     }
 }
 
-/// An interrupted tool call keeps its parse failure when the stream reports no
-/// finish reason at all: a stream that ends, an error part and a stream error
-/// all keep the malformed response the call already caused.
 #[tokio::test]
 async fn an_interrupted_tool_call_keeps_its_failure_without_a_finish_reason() {
     let interrupted = || {
@@ -912,10 +885,6 @@ async fn an_interrupted_tool_call_keeps_its_failure_without_a_finish_reason() {
     }
 }
 
-/// A content-filter finish reason the stream delivers behind a call whose
-/// arguments it cut short is the reply's terminal: the failure is
-/// `content_filtered`, and the interrupted call is never announced as a
-/// completed call.
 #[tokio::test]
 async fn a_cut_tool_call_takes_a_content_filter_queued_behind_it() {
     let (stream, _, abort, dropped) = fixture_ending(vec![
@@ -955,9 +924,6 @@ async fn a_cut_tool_call_takes_a_content_filter_queued_behind_it() {
     assert!(dropped.load(Ordering::SeqCst));
 }
 
-/// A stream that stops after a call whose arguments cannot be parsed has no
-/// terminal to explain the call, so the parse failure is final at once and the
-/// transport is released instead of the request being held open.
 #[tokio::test]
 async fn a_stalled_stream_after_a_cut_tool_call_keeps_its_parse_failure() {
     let (mut stream, _, abort, dropped) = fixture(vec![
@@ -1010,9 +976,6 @@ async fn a_stalled_stream_after_a_cut_tool_call_keeps_its_parse_failure() {
     );
 }
 
-/// Cancelling after a cut tool call wins over a part the stream has already
-/// delivered: the cut call settles as cancelled rather than as its parse
-/// failure.
 #[tokio::test]
 async fn cancelling_a_cut_tool_call_wins_a_ready_part() {
     let cancel = CancellationToken::new();
@@ -1064,19 +1027,14 @@ async fn cancelling_a_cut_tool_call_wins_a_ready_part() {
     assert!(stream.next().await.is_none());
 }
 
-/// The real Responses adapter with strict streaming, the assembly every
-/// request uses, delivers a cut client call and the content-filter terminal
-/// that explains it next to each other: the strict stream holds the call
-/// until `Finish`, so the bridge sees the terminal on its next read even
-/// though the adapter queues the call and the terminal in separate events.
 #[tokio::test]
 async fn a_strict_responses_stream_delivers_a_cut_call_next_to_its_filter() {
     use std::sync::Mutex;
 
-    use aimux_core::language_model::LanguageModel;
-    use aimux_core::language_model_message::convert_to_language_model_prompt;
-    use aimux_core::message::ModelMessage;
-    use aimux_core::options::CallOptions;
+    use aimux_core::prompt::convert_to_language_model_prompt;
+    use aimux_provider::language_model::LanguageModel;
+    use aimux_provider::options::CallOptions;
+    use aimux_provider_utils::message::ModelMessage;
     use aimux_providers::openai::{OpenAIProviderSettings, create_openai};
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
@@ -1194,9 +1152,6 @@ async fn a_strict_responses_stream_delivers_a_cut_call_next_to_its_filter() {
 
 #[tokio::test]
 async fn a_text_block_can_reopen_after_its_end() {
-    // Strict mode rejects an end for a block that never started, a repeated
-    // start and a repeated end; what remains here is the adapter's own
-    // behavior for a provider that reuses a block id.
     let text_start = || StreamPart::TextStart {
         id: "block".into(),
         provider_metadata: None,
@@ -1253,10 +1208,11 @@ async fn a_text_block_can_reopen_after_its_end() {
 
 #[test]
 fn a_failure_kind_follows_one_precedence_rule() {
-    use aimux_core::ApiCallErrorOrigin::{HttpResponse as Http, StreamEvent as Event, Transport};
+    use aimux_provider::ApiCallErrorOrigin::{
+        HttpResponse as Http, StreamEvent as Event, Transport,
+    };
 
     let cases: [(ApiCallErrorOrigin, Option<u16>, &[&str], ModelFailureKind); 22] = [
-        // A condition code decides at any status.
         (
             Http,
             Some(400),
@@ -1281,15 +1237,12 @@ fn a_failure_kind_follows_one_precedence_rule() {
             &["invalid_api_key"],
             ModelFailureKind::AuthRejected,
         ),
-        // A non-retried condition wins over a retried one beside it.
         (
             Http,
             Some(429),
             &["insufficient_quota", "rate_limit_error"],
             ModelFailureKind::QuotaExhausted,
         ),
-        // An error status decides once no condition does; a 2xx or 3xx one,
-        // which says nothing about the kind, lets the class label decide.
         (
             Http,
             Some(422),
@@ -1325,7 +1278,6 @@ fn a_failure_kind_follows_one_precedence_rule() {
         ),
         (Http, Some(200), &[], ModelFailureKind::Unknown),
         (Http, Some(302), &[], ModelFailureKind::Unknown),
-        // A transport failure is a network failure once no condition decides.
         (Transport, None, &[], ModelFailureKind::Network),
         (Transport, None, &["api_error"], ModelFailureKind::Network),
         (
@@ -1334,9 +1286,6 @@ fn a_failure_kind_follows_one_precedence_rule() {
             &["rate_limit_exceeded"],
             ModelFailureKind::RateLimited,
         ),
-        // A stream event's status is the provider's mapping of the event's own
-        // strings, not a response status, so only its codes decide. The empty
-        // row with 500 is OpenAI's default guess for an unmatched event.
         (Event, Some(500), &[], ModelFailureKind::Unknown),
         (
             Event,
@@ -1395,22 +1344,26 @@ fn a_timeout_is_unknown_and_not_retried() {
 
 #[test]
 fn a_deep_transport_chain_keeps_its_innermost_frame_as_the_reason() {
-    let mut cause = aimux_core::SourceError {
+    let mut cause = aimux_provider::SourceError {
         message: "frame 8".into(),
         cause: None,
     };
     for frame in (1..8).rev() {
-        cause = aimux_core::SourceError {
+        cause = aimux_provider::SourceError {
             message: format!("frame {frame}"),
             cause: Some(Box::new(cause)),
         };
     }
-    let detail = aimux_core::ApiCallError {
+    let detail = aimux_provider::ApiCallError {
         status_code: None,
         is_retryable: true,
         cause: Some(ErrorCause::Source(cause)),
-        origin: aimux_core::ApiCallErrorOrigin::Transport,
-        ..aimux_core::ApiCallError::new("frame 0", "http://example.test/v1", serde_json::json!({}))
+        origin: aimux_provider::ApiCallErrorOrigin::Transport,
+        ..aimux_provider::ApiCallError::new(
+            "frame 0",
+            "http://example.test/v1",
+            serde_json::json!({}),
+        )
     };
     let failure = error(
         AiMuxError::ApiCall(Box::new(detail)),
@@ -1464,7 +1417,7 @@ fn a_repair_failure_classifies_as_its_inner_failure() {
     let inner = AiMuxError::InvalidToolInput {
         tool_name: "lookup".into(),
         tool_input: "private tool input".into(),
-        cause: ErrorCause::Source(aimux_core::SourceError {
+        cause: ErrorCause::Source(aimux_provider::SourceError {
             message: "expected value".into(),
             cause: None,
         }),
@@ -1502,7 +1455,7 @@ fn a_repair_failure_classifies_as_its_inner_failure() {
 
 #[test]
 fn provider_codes_and_request_ids_are_one_bounded_line() {
-    let mut detail = aimux_core::ApiCallError::new(
+    let mut detail = aimux_provider::ApiCallError::new(
         "request rejected",
         "https://test.invalid",
         serde_json::json!({}),
@@ -1541,9 +1494,6 @@ fn provider_codes_and_request_ids_are_one_bounded_line() {
     assert!(request_id.starts_with("first "), "{request_id}");
 }
 
-/// A recorded Chat Completions usage carrying
-/// `completion_tokens_details.reasoning_tokens` reaches the agent usage with
-/// its reasoning share.
 #[tokio::test]
 async fn recorded_reasoning_tokens_reach_the_agent_usage() {
     let usage = NativeUsage {
@@ -1591,10 +1541,8 @@ async fn recorded_reasoning_tokens_reach_the_agent_usage() {
     );
 }
 
-/// The documented allowance: five minutes without a part is a lost connection.
 const IDLE_ALLOWANCE: Duration = Duration::from_secs(300);
 
-/// A text block and one delta of it, as the parts a provider delivers.
 fn text_part(delta: &str) -> Vec<Result<StreamPart, AiMuxError>> {
     vec![
         Ok(StreamPart::TextStart {
@@ -1609,8 +1557,6 @@ fn text_part(delta: &str) -> Vec<Result<StreamPart, AiMuxError>> {
     ]
 }
 
-/// The idle failure of one poll, asserted to carry the network kind and the
-/// facts the retry policy reads.
 fn idle_failure(
     outcome: Poll<Option<Result<ModelChunk, HostError>>>,
 ) -> (String, ModelFailureFacts) {
@@ -1629,8 +1575,6 @@ fn idle_failure(
     (message, *facts)
 }
 
-/// Five minutes without a part is a lost connection: the request fails as a
-/// network failure, which the retry policy retries while nothing was committed.
 #[tokio::test(start_paused = true)]
 async fn a_stream_silent_for_the_idle_allowance_fails_as_a_network_failure() {
     let (mut stream, feed) = feedable();
@@ -1654,8 +1598,6 @@ async fn a_stream_silent_for_the_idle_allowance_fails_as_a_network_failure() {
     );
 }
 
-/// A part that arrives inside the allowance restarts it, so a reply that keeps
-/// streaming is never cut however long it takes.
 #[tokio::test(start_paused = true)]
 async fn a_part_inside_the_idle_allowance_keeps_the_stream_open() {
     let (mut stream, feed) = feedable();
@@ -1678,8 +1620,6 @@ async fn a_part_inside_the_idle_allowance_keeps_the_stream_open() {
     }
 }
 
-/// A deadline that has passed outranks a part ready at the same moment: the
-/// connection was silent for the whole allowance even though data arrived.
 #[tokio::test(start_paused = true)]
 async fn an_idle_deadline_outranks_a_part_that_is_ready_at_the_same_time() {
     let (mut stream, feed) = feedable();
@@ -1696,15 +1636,13 @@ async fn an_idle_deadline_outranks_a_part_that_is_ready_at_the_same_time() {
     idle_failure(waiting.as_mut().poll(&mut context));
 }
 
-/// One provider call failure: the origin and status aimux reports, the error
-/// data the provider sent and the code aimux normalizes separately.
 fn call_failure(
-    origin: aimux_core::ApiCallErrorOrigin,
+    origin: aimux_provider::ApiCallErrorOrigin,
     status: Option<u16>,
     data: serde_json::Value,
     provider_code: Option<&str>,
 ) -> AiMuxError {
-    let mut detail = aimux_core::ApiCallError::new(
+    let mut detail = aimux_provider::ApiCallError::new(
         "request failed",
         "https://test.invalid",
         serde_json::json!({}),
@@ -1716,7 +1654,6 @@ fn call_failure(
     AiMuxError::ApiCall(Box::new(detail))
 }
 
-/// The classified facts of one failure.
 fn classified(failure: AiMuxError) -> (HostErrorKind, ModelFailureFacts) {
     let HostError::Failed {
         kind,
@@ -1729,13 +1666,11 @@ fn classified(failure: AiMuxError) -> (HostErrorKind, ModelFailureFacts) {
     (kind, *model)
 }
 
-/// The status a stream event writes as its own code names a class, the same
-/// way a response status does. It decides after a condition, after a
-/// transport failure and after a response's own status, and before the
-/// unknown kind.
 #[test]
 fn a_stream_event_status_decides_after_a_condition_and_a_response_status() {
-    use aimux_core::ApiCallErrorOrigin::{HttpResponse as Http, StreamEvent as Event, Transport};
+    use aimux_provider::ApiCallErrorOrigin::{
+        HttpResponse as Http, StreamEvent as Event, Transport,
+    };
 
     type Case = (
         ApiCallErrorOrigin,
@@ -1745,7 +1680,6 @@ fn a_stream_event_status_decides_after_a_condition_and_a_response_status() {
         ModelFailureKind,
     );
     let cases: [Case; 13] = [
-        // The event's own code decides, not the status aimux guessed for it.
         (
             Event,
             Some(500),
@@ -1788,7 +1722,6 @@ fn a_stream_event_status_decides_after_a_condition_and_a_response_status() {
             &[],
             ModelFailureKind::AuthRejected,
         ),
-        // A condition beside the event's own status still decides.
         (
             Event,
             Some(500),
@@ -1796,7 +1729,6 @@ fn a_stream_event_status_decides_after_a_condition_and_a_response_status() {
             &["insufficient_quota"],
             ModelFailureKind::QuotaExhausted,
         ),
-        // The event's own status outranks a named class label beside it.
         (
             Event,
             Some(500),
@@ -1805,8 +1737,6 @@ fn a_stream_event_status_decides_after_a_condition_and_a_response_status() {
             ModelFailureKind::ServerError,
         ),
         (Event, Some(500), None, &[], ModelFailureKind::Unknown),
-        // A transport failure stays a network failure once no condition
-        // decides.
         (
             Transport,
             None,
@@ -1821,7 +1751,6 @@ fn a_stream_event_status_decides_after_a_condition_and_a_response_status() {
             &["api_error"],
             ModelFailureKind::Network,
         ),
-        // A response's own status decides before its body's class label.
         (
             Http,
             Some(422),
@@ -1852,12 +1781,9 @@ fn a_stream_event_status_decides_after_a_condition_and_a_response_status() {
     assert!(mismatched.is_empty(), "{mismatched:#?}");
 }
 
-/// A stream event that writes its status as a JSON integer is read through
-/// the same three digits, in its own shape or one level down in the response
-/// envelope, and a number outside 400 to 599 is not read as a code at all.
 #[test]
 fn a_stream_event_status_written_as_a_number_is_a_class_label() {
-    use aimux_core::ApiCallErrorOrigin::StreamEvent as Event;
+    use aimux_provider::ApiCallErrorOrigin::StreamEvent as Event;
 
     let (kind, facts) = classified(call_failure(
         Event,
@@ -1874,8 +1800,6 @@ fn a_stream_event_status_written_as_a_number_is_a_class_label() {
         }
     );
 
-    // A provider that writes the status as a number and names its own status
-    // word as the provider code is read from the number.
     let (_, facts) = classified(call_failure(
         Event,
         Some(503),
@@ -1893,8 +1817,6 @@ fn a_stream_event_status_written_as_a_number_is_a_class_label() {
     ));
     assert_eq!(facts.kind, ModelFailureKind::RateLimited);
 
-    // The response envelope carries the number one level down, and a status
-    // aimux guessed for the event does not decide the kind.
     let (_, facts) = classified(call_failure(
         Event,
         Some(500),
@@ -1903,9 +1825,6 @@ fn a_stream_event_status_written_as_a_number_is_a_class_label() {
     ));
     assert_eq!(facts.kind, ModelFailureKind::ServerError);
 
-    // A number outside the status classes decides nothing, and the code it
-    // was read from stays empty: the status aimux guessed for the event does
-    // not decide the kind either.
     for code in [399, 600, 1000] {
         let (kind, facts) = classified(call_failure(
             Event,
@@ -1925,11 +1844,9 @@ fn a_stream_event_status_written_as_a_number_is_a_class_label() {
     }
 }
 
-/// Only a stream event writes its status as a number: a response's own status
-/// decides, and a number its body carries is not read.
 #[test]
 fn a_response_status_outranks_the_status_code_in_its_body() {
-    use aimux_core::ApiCallErrorOrigin::HttpResponse as Http;
+    use aimux_provider::ApiCallErrorOrigin::HttpResponse as Http;
 
     let (kind, facts) = classified(call_failure(
         Http,
@@ -1955,12 +1872,9 @@ fn a_response_status_outranks_the_status_code_in_its_body() {
     assert_eq!(facts.kind, ModelFailureKind::Unknown);
 }
 
-/// A three-digit number is a status only where a stream event writes it as
-/// its own code: an opaque numeric `type` or provider code keeps only its
-/// named classes, and an unknown one stays unknown.
 #[test]
 fn a_numeric_type_or_provider_code_is_not_a_status() {
-    use aimux_core::ApiCallErrorOrigin::StreamEvent as Event;
+    use aimux_provider::ApiCallErrorOrigin::StreamEvent as Event;
 
     for label in ["502", "504"] {
         let (kind, facts) = classified(call_failure(
@@ -1997,12 +1911,9 @@ fn a_numeric_type_or_provider_code_is_not_a_status() {
     );
 }
 
-/// A stream event that writes its status as an exactly three-digit decimal
-/// string is read through the same status table as the JSON integer, and its
-/// `code` keeps the string.
 #[test]
 fn a_stream_event_status_written_as_a_string_is_a_class_label() {
-    use aimux_core::ApiCallErrorOrigin::StreamEvent as Event;
+    use aimux_provider::ApiCallErrorOrigin::StreamEvent as Event;
 
     for (code, want) in [
         ("502", ModelFailureKind::ServerError),
@@ -2028,12 +1939,9 @@ fn a_stream_event_status_written_as_a_string_is_a_class_label() {
     }
 }
 
-/// A string code is a status only in a stream event's own code, exactly three
-/// ASCII digits and inside 400 to 599: anything else keeps the normalized
-/// string as an opaque code, and a response's own status still decides.
 #[test]
 fn a_string_code_is_a_status_only_when_it_is_exactly_three_digits_in_range() {
-    use aimux_core::ApiCallErrorOrigin::{HttpResponse as Http, StreamEvent as Event};
+    use aimux_provider::ApiCallErrorOrigin::{HttpResponse as Http, StreamEvent as Event};
 
     for code in ["399", "600", "0502"] {
         let (kind, facts) = classified(call_failure(
@@ -2053,8 +1961,6 @@ fn a_string_code_is_a_status_only_when_it_is_exactly_three_digits_in_range() {
         );
     }
 
-    // The extraction itself yields no status outside 400 to 599, in either
-    // form.
     for code in [json!(399), json!(600), json!("399"), json!("600")] {
         assert_eq!(stream_event_status(&code), None, "{code}");
     }

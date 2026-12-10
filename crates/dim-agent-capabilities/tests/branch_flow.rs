@@ -34,7 +34,6 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-/// How many events one page of a line reads.
 const LINE_PAGE: usize = 10_000;
 use support::{Broadcast, Committed, held_writers};
 
@@ -43,22 +42,18 @@ async fn soon<T>(future: impl std::future::Future<Output = T>) -> T {
         .await
         .expect("branch flow completed")
 }
-/// [`soon`] for the waits a loaded machine can stretch.
 async fn patient<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), future)
         .await
         .expect("branch flow completed")
 }
 
-/// [`patient`] for a wait whose timeout must name what it waited for.
 async fn patient_for<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), future)
         .await
         .unwrap_or_else(|_| panic!("branch flow did not complete: {what}"))
 }
 
-/// The mark [`Compact`] writes into its summary when the replaced prefix
-/// already held the answer to the running turn's operator command.
 const ANSWERED_OPERATOR: &str = "the replaced prefix already answered this turn's operator input";
 
 struct FlowModel;
@@ -178,8 +173,6 @@ enum Rewrite {
     #[default]
     None,
     Business(BranchCreateAt, String),
-    Identity(String),
-    Title(String),
 }
 #[derive(Default)]
 struct Probe {
@@ -192,28 +185,18 @@ struct Probe {
     child_builds: AtomicUsize,
     child_cleanups: Arc<AtomicUsize>,
     commands: Mutex<Option<Arc<TimelineTree>>>,
-    /// The Session's tool registry, so a test can call the `branch` tool itself.
     tool_registry: Mutex<Option<Arc<ToolRegistry>>>,
-    /// main's Timeline as its capabilities receive it, for direct writes.
     main_timeline: Mutex<Option<Arc<Timeline>>>,
-    /// A line's own Timeline: the binding its file tools keep reads in.
     child_timeline: Mutex<Option<Arc<Timeline>>>,
-    /// When set, main's apply reads its first atomic batch while it opens,
-    /// after a rebuild read; the outcomes go to `opening_reads`.
     read_while_opening: AtomicBool,
     opening_reads: Mutex<Vec<BatchReads>>,
     session: Mutex<Option<Session>>,
     publication_checks: Mutex<Vec<(bool, bool)>>,
     fail_child: AtomicBool,
-    /// A child capability that is Active when the build fails; its cleanup
-    /// writes a terminal fact and records whether the write was accepted.
     writer_ready: Notify,
     cleanup_write: Mutex<Option<bool>>,
 }
-/// The sequences each of [`batch_reads`] returns, or its error.
 type BatchReads = Vec<std::result::Result<Vec<u64>, String>>;
-/// Reads whose range ends inside (sequence 1) or at the end (2) of the
-/// atomic batch committed at sequences 1 and 2.
 async fn batch_reads(timeline: &Timeline) -> BatchReads {
     fn sequences(read: Result<Vec<Arc<AgentEvent>>>) -> std::result::Result<Vec<u64>, String> {
         read.map(|events| events.iter().map(|event| event.sequence).collect())
@@ -269,7 +252,7 @@ impl DynPlugin for ProbePlugin {
             let probe = self.probe.clone();
             *probe.commands.lock().unwrap() = Some(commands);
             *probe.tool_registry.lock().unwrap() = Some(registry);
-            if identity.branch_id() == "main" {
+            if identity.identity().branch_id == "main" {
                 *probe.main_timeline.lock().unwrap() = Some(timeline.clone());
                 if probe.read_while_opening.load(Ordering::SeqCst) {
                     timeline_events(
@@ -290,8 +273,6 @@ impl DynPlugin for ProbePlugin {
                     Ok(())
                 })?;
                 probe.child_entered.notify_one();
-                // Holds the child's build open until the test releases it, then
-                // fails the apply: creation fails in debug and release alike.
                 if probe.delay_child.load(Ordering::SeqCst) {
                     tokio::select! {
                         _ = probe.child_release.notified() => {}
@@ -311,8 +292,9 @@ impl DynPlugin for ProbePlugin {
                     )));
                 }
                 let observer = probe.clone();
-                let branch = identity.branch_id();
-                timeline.before(
+                let branch = identity.identity().branch_id;
+                dim_agent_runtime::testing::timeline_before(
+                    &timeline,
                     ctx,
                     "observe publication",
                     &["branch/start", "input/message"],
@@ -331,7 +313,8 @@ impl DynPlugin for ProbePlugin {
                 )?;
             }
             let before = probe.clone();
-            timeline.before(
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
                 ctx,
                 "rewrite branch",
                 &["branch/create"],
@@ -345,17 +328,15 @@ impl DynPlugin for ProbePlugin {
                             data.at = *at;
                             data.prompt = prompt.clone();
                         }
-                        Rewrite::Identity(id) => data.branch = id.clone(),
-                        Rewrite::Title(title) => data.title = Some(title.clone()),
                     }
                     Ok(event)
                 },
             )?;
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "pause before create",
-                &["input/message"],
-                move |event| {
+                "pause before create".to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(move |event| {
                     let probe = probe.clone();
                     Box::pin(async move {
                         if matches!(&event.kind, EventKind::InputMessage(data) if matches!(
@@ -367,13 +348,12 @@ impl DynPlugin for ProbePlugin {
                         }
                         Ok(())
                     })
-                },
+                }),
             )?;
             Ok(Effect::Done)
         })
     }
 }
-/// Child-branch capability whose cleanup writes to the branch Timeline.
 struct CleanupWriter {
     probe: Arc<Probe>,
     timeline: Key<Timeline>,
@@ -399,7 +379,9 @@ impl DynPlugin for CleanupWriter {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let identity = ctx.require_at(&self.identity)?;
-            if identity.branch_id() == "main" || !self.probe.fail_child.load(Ordering::SeqCst) {
+            if identity.identity().branch_id == "main"
+                || !self.probe.fail_child.load(Ordering::SeqCst)
+            {
                 return Ok(Effect::Done);
             }
             let probe = self.probe.clone();
@@ -428,9 +410,6 @@ fn builder(probe: &Arc<Probe>) -> AgentBuilder {
     builder_with(probe, defaults::install)
 }
 
-/// [`FlowModel`] with two gates: a request whose last text is `GATE-MAIN` or
-/// `GATE-LINE` waits at that gate until released, then answers with an `echo`
-/// call, so the turn stays running while the test drives the other line.
 #[derive(Default)]
 struct GateModel {
     main_entered: Notify,
@@ -493,8 +472,6 @@ impl ModelDriver for GateModel {
     }
 }
 
-/// One assistant message that calls `calls`, the shape a model uses to put two
-/// tool calls in one turn.
 fn calls_model(calls: Vec<(&str, JsonObject)>) -> ModelStream {
     let message = uuid::Uuid::new_v4().to_string();
     let mut chunks = vec![Ok(ModelChunk::MessageStart {
@@ -518,8 +495,6 @@ fn calls_model(calls: Vec<(&str, JsonObject)>) -> ModelStream {
     }));
     Box::pin(futures_util::stream::iter(chunks))
 }
-/// [`FlowModel`] that calls the branch tool's `end` once released, so a test
-/// can keep a turn open while it writes another input.
 #[derive(Default)]
 struct EndWithHeldModel {
     entered: Notify,
@@ -558,10 +533,6 @@ impl ModelDriver for EndWithHeldModel {
         })
     }
 }
-/// [`FlowModel`] that scripts the two tool calls a test needs from `main`: an
-/// `echo` call in the step after the result of a `branch` create (a later step
-/// of the same turn, after the line exists), and an `echo` call in answer to a
-/// message from a line.
 #[derive(Default)]
 struct ActingModel;
 impl ModelDriver for ActingModel {
@@ -594,10 +565,6 @@ impl ModelDriver for ActingModel {
         })
     }
 }
-/// [`FlowModel`] that answers a line's purpose with its tool call when the
-/// purpose is a `tool:` command. It reads only the last message, so a parent
-/// block written over the purpose hides the command, as it would from a real
-/// model.
 #[derive(Default)]
 struct PurposeModel;
 impl ModelDriver for PurposeModel {
@@ -666,8 +633,6 @@ fn builder_with_store(probe: &Arc<Probe>, store: Arc<dyn TimelineStore>) -> Agen
     probe_features(&mut builder, probe);
     builder
 }
-/// [`builder_with_store`](builder_with_store) with the branch texts at a
-/// candidate's factory configuration.
 fn builder_with_store_config(
     probe: &Arc<Probe>,
     store: Arc<dyn TimelineStore>,
@@ -680,7 +645,6 @@ fn builder_with_store_config(
     probe_features(&mut builder, probe);
     builder
 }
-/// [`builder_with`](builder_with) with `tools` in place of [`MockTools`].
 fn builder_with_tools(probe: &Arc<Probe>, tools: Arc<dyn ToolDriver>) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
@@ -697,8 +661,6 @@ fn builder_with_tools(probe: &Arc<Probe>, tools: Arc<dyn ToolDriver>) -> AgentBu
     builder
 }
 
-/// An `echo` tool and nothing else, so the registry's `wait` is Wait's own
-/// rather than the host [`MockTools`] declares.
 struct EchoOnly;
 impl ToolDriver for EchoOnly {
     fn definitions(&self) -> Vec<ToolDefinition> {
@@ -728,8 +690,6 @@ impl ToolDriver for EchoOnly {
     }
 }
 
-/// [`builder_with`](builder_with) with Wait installed and a host that declares
-/// only `echo`, so a `tool:wait` call runs the capability's `wait`.
 fn builder_with_wait(probe: &Arc<Probe>, model: Arc<dyn ModelDriver>) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
@@ -757,9 +717,6 @@ fn probe_features(builder: &mut AgentBuilder, probe: &Arc<Probe>) {
     );
 }
 
-/// [`builder`] with the branch texts at a candidate's factory configuration
-/// ([timeline branches §12.4](../../../docs/design/timeline-branches.md#124-texts-and-their-classes)):
-/// BranchLine reads the roster's closing sentence from its member.
 fn builder_with_branch_config(probe: &Arc<Probe>, config: BranchToolConfig) -> AgentBuilder {
     builder_with(probe, move |builder| {
         defaults::install_with_branch_config(builder, config)
@@ -783,10 +740,6 @@ fn create_event(events: &[Arc<AgentEvent>]) -> Arc<AgentEvent> {
         .unwrap()
         .clone()
 }
-/// Appends a completed turn to a hand-built Timeline and returns its end.
-/// A later turn of `main` a line must hear about: the operator tells `main`
-/// something, then the turn runs and ends. The operator input is what counts
-/// as new activity ([timeline branches §7.1.1](../../../docs/design/timeline-branches.md#711-the-parent-block-branchparent)).
 fn moved_turn(timeline: &Timeline, turn: &str) -> Arc<AgentEvent> {
     timeline
         .append(
@@ -834,7 +787,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
     let input = |text: &str| {
         EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append))).into()
     };
-    main.append_batch_registered(vec![input("first"), input("second")], |_| Ok(()))
+    main.append_batch(vec![input("first"), input("second")])
         .unwrap();
     let failed = main
         .append(
@@ -1412,9 +1365,6 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #2146: a tool end settles every input the line did not consume before
-/// `branch/ended`; a consumed input keeps its own terminal and a held queue
-/// input starts no new turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tool_end_settles_a_held_input_without_starting_a_turn() {
     let probe = Arc::new(Probe::default());
@@ -1507,8 +1457,6 @@ async fn a_tool_end_settles_a_held_input_without_starting_a_turn() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #2146: a close settles an input it applied but did not consume after that
-/// application, and the settlement lands before the parent records the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_close_settles_an_applied_input_before_the_line_records_its_end() {
     let probe = Arc::new(Probe::default());
@@ -1723,8 +1671,6 @@ async fn a_reloaded_ending_line_ignores_the_branch_scope_interrupt_of_its_close(
     soon(agent.close()).await.unwrap();
 }
 
-/// #2146: a restore completes an interrupted end by settling the line's
-/// unconsumed inputs first, so its fixed head includes that settlement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restore_settles_a_stored_ends_inputs_before_its_result() {
     let store = Arc::new(MemoryTimelineStore::default());
@@ -1824,63 +1770,28 @@ async fn a_restore_settles_a_stored_ends_inputs_before_its_result() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A memory store for tests that records every `query`, and can fail reads on
-/// purpose. [`for_memory`](TestStore::for_memory) wraps an existing store; an
-/// [armed](TestStore::arm) store fails one line's opening query, so a creation
-/// can be made to fail at that read
-/// ([§7.1.1](../../../docs/design/timeline-branches.md#711-the-parent-block-branchparent)).
-/// Every other read, like the boundary checks a creation makes of a line,
-/// keeps working, so a refusal lands on the read it was aimed at.
 #[derive(Default)]
 struct TestStore {
     memory: Arc<MemoryTimelineStore>,
     queries: Mutex<Vec<(String, Vec<String>)>>,
     event_queries: Mutex<Vec<String>>,
     armed: Mutex<Option<String>>,
-    /// The branch whose opening reads stall for the duration, the shape slow
-    /// storage takes on a cold path.
     slow: Mutex<Option<(String, Duration)>>,
-    /// The branch whose next final-message delivery answers its publish
-    /// callback with an error, the failure shape a store reports after
-    /// accepting a batch.
     fail_delivery: Mutex<Option<String>>,
-    /// The branch whose next submission lookup fails at the read, before the
-    /// store writes anything: a transitory failure a delivery can retry.
     fail_lookup: Mutex<Option<String>>,
-    /// The branch whose next `data.source` lookup fails at the read: the
-    /// diagnostic enrichment a restart tries before it settles an interrupted
-    /// create.
     fail_source_lookup: Mutex<Option<String>>,
-    /// The branches `data.source` was looked up on, in the order restores
-    /// asked.
     source_lookups: Mutex<Vec<String>>,
-    /// The hold seam and the queue it keeps back, under one lock so arming a
-    /// hold and deciding that an append queues behind it cannot interleave.
     seam: Mutex<Seam>,
-    /// Wakes the test that waits for a hold to be taken.
     holding: tokio::sync::Notify,
-    /// The Session whose close waits in `release_session` until the test has
-    /// read the captured tree inside the window, with the notifications that
-    /// mark the window open and let the close go.
     close_window: Mutex<Option<CloseWindow>>,
 }
 
-/// A held Session close: its id, the notification that opens the window, and
-/// the one that lets the close go.
 type CloseWindow = (String, Arc<Notify>, Arc<Notify>);
 
-/// One batch's admission: its events and the callback that answers it.
 type QueuedBatch = (TimelineKey, Vec<StoredEvent>, PublishCallback);
 
-/// A store's hold seam: the next append to a branch that it accepts and does
-/// not commit, the batch that append became, and every later append to the same
-/// branch, in the order the store accepted them. `TimelineStore` runs one
-/// branch's publish callbacks in sequence order (`timeline_store.rs:75`), so a
-/// batch behind another may not commit first.
 #[derive(Default)]
 struct Seam {
-    /// The branch whose next append of a kind is held. The kind is an event key;
-    /// `branch-final` stands for a tool end's final message on the parent.
     armed: Option<(String, String)>,
     front: Option<QueuedBatch>,
     behind: Vec<QueuedBatch>,
@@ -1892,52 +1803,36 @@ impl TestStore {
             ..Self::default()
         }
     }
-    /// Fails `query` on `branch` while it selects the kinds a line's opening
-    /// reads.
     fn arm(&self, branch: &str) {
         *self.armed.lock().unwrap() = Some(branch.into());
     }
     fn disarm(&self) {
         *self.armed.lock().unwrap() = None;
     }
-    /// Delays `query` on `branch` while it selects the kinds a line's opening
-    /// reads, then answers normally.
     fn slow_opening_read(&self, branch: &str, delay: Duration) {
         *self.slow.lock().unwrap() = Some((branch.into(), delay));
     }
     fn unslow(&self) {
         *self.slow.lock().unwrap() = None;
     }
-    /// Fails the next `branch-final:` delivery to `branch` through its
-    /// publish callback.
     fn fail_next_delivery(&self, branch: &str) {
         *self.fail_delivery.lock().unwrap() = Some(branch.into());
     }
-    /// Fails the next submission lookup on `branch`, then answers normally.
     fn fail_next_lookup(&self, branch: &str) {
         *self.fail_lookup.lock().unwrap() = Some(branch.into());
     }
-    /// Fails the next `data.source` lookup on `branch`, then answers normally.
     fn fail_next_source_lookup(&self, branch: &str) {
         *self.fail_source_lookup.lock().unwrap() = Some(branch.into());
     }
-    /// The branches whose `data.source` the restores looked up.
     fn source_lookups(&self) -> Vec<String> {
         self.source_lookups.lock().unwrap().clone()
     }
-    /// Accepts the next `branch/default` append to `branch` and holds its
-    /// publication, so a caller can assert what the tree answers before the
-    /// commit. Every later append to that branch queues behind the held batch
-    /// until it settles.
     fn hold_next_default(&self, branch: &str) {
         self.seam.lock().unwrap().armed = Some((branch.into(), "branch/default".into()));
     }
-    /// Accepts the next final message a tool end delivers to `branch` and holds
-    /// its commit. Every later append to that branch queues behind it.
     fn hold_next_final(&self, branch: &str) {
         self.seam.lock().unwrap().armed = Some((branch.into(), "branch-final".into()));
     }
-    /// Waits until a held publication is there to release.
     async fn wait_holding(&self) {
         loop {
             let notified = self.holding.notified();
@@ -1949,9 +1844,6 @@ impl TestStore {
             notified.await;
         }
     }
-    /// Writes the held batch and answers it as committed, then commits what the
-    /// store accepted behind it, in the order it came: the writer drains its
-    /// queue once the batch in front settles.
     fn release(&self) {
         let mut seam = self.seam.lock().unwrap();
         let (key, events, publish) = seam.front.take().expect("a held append");
@@ -1960,10 +1852,6 @@ impl TestStore {
             self.memory.append(key, events, publish).unwrap();
         }
     }
-    /// Answers the held append as a failed transaction that wrote nothing and
-    /// settles every batch already queued behind it in the same Session with
-    /// the same failure. A later append of that Session writes directly, and
-    /// another Session queued on the same line still commits.
     fn release_failed(&self) {
         let mut seam = self.seam.lock().unwrap();
         let (front, _, publish) = seam.front.take().expect("a held append");
@@ -1977,7 +1865,6 @@ impl TestStore {
             }
         }
     }
-    /// The pages `branch` was read with while selecting exactly `kinds`.
     fn pages(&self, branch: &str, kinds: &[&str]) -> usize {
         self.queries
             .lock()
@@ -2211,11 +2098,6 @@ impl TimelineStore for TestStore {
     }
 }
 
-/// #1064: a restore resolves a line's own end from one selection page over the
-/// whole line, and reads no stored range. `A` has an end its parent never
-/// recorded (the restore must complete it from `branch/end`); `B` has none and
-/// is long enough that a window grown 32, 256, 2048 … would need four pages
-/// and four round trips to answer the same question.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restore_reads_a_line_end_in_one_page_and_no_range() {
     let store = Arc::new(MemoryTimelineStore::default());
@@ -2465,7 +2347,7 @@ impl DynPlugin for SettleOnActivation {
             let session = ctx.require_at(&self.session)?;
             let identity = ctx.require_at(&self.identity)?;
             let child = self.child.clone();
-            if identity.branch_id() != "main" {
+            if identity.identity().branch_id != "main" {
                 return Ok(Effect::Done);
             }
             let source = self.source.clone();
@@ -2743,7 +2625,6 @@ async fn pause(session: &Session, probe: &Probe) {
         .unwrap();
     soon(probe.entered.notified()).await;
 }
-/// The create is committed while the probe holds dispatch.
 async fn wait_create(session: &Session, after: u64) -> Arc<AgentEvent> {
     let mut events = Committed::after(session, "main", after);
     soon(async {
@@ -2879,9 +2760,6 @@ async fn ending_a_line_ends_its_children_first_and_records_one_result_each() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A branch identity this Session never had stays unknown: the lifecycle
-/// lookup decides open, ended and unknown in one tree read, so an unknown
-/// line is never reported as an ended one (session catalog §3.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_branch_this_session_never_had_is_unknown() {
     let probe = Arc::new(Probe::default());
@@ -3418,7 +3296,7 @@ async fn a_host_line_opens_with_its_identity_block_and_the_creator_prompt() {
         EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append))).into()
     };
     let batch = timeline
-        .append_batch_registered(vec![input("first"), input("second")], |_| Ok(()))
+        .append_batch(vec![input("first"), input("second")])
         .unwrap();
     session
         .end_branch(
@@ -3530,9 +3408,6 @@ async fn a_line_reports_the_source_its_create_recorded_open_or_restored() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A data-method caller can leave while its committed child is still being
-/// built. Its cancellation wait is call-owned and must release with the
-/// caller; the tree still settles the accepted creation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn data_creation_releases_its_cancellation_wait_when_the_caller_leaves() {
     let probe = Arc::new(Probe::default());
@@ -3628,11 +3503,7 @@ async fn final_prompt_position_and_fixed_ancestor_prefix_drive_creation() {
         Some(high),
         "a caller's head remains a fixed cut while the parent can advance"
     );
-    *probe.rewrite.lock().unwrap() = Rewrite::Business(
-        BranchCreateAt::Sequence { sequence: 1 },
-        "final prompt".into(),
-    );
-    let child = soon(session.branch("main".into(), high, options("candidate")))
+    let child = soon(session.branch("main".into(), 1, options("final prompt")))
         .await
         .unwrap();
     soon(session.idle(&child)).await.unwrap();
@@ -3699,9 +3570,8 @@ async fn final_prompt_position_and_fixed_ancestor_prefix_drive_creation() {
             .iter()
             .any(|event| event.id == create.id)
     );
-    *probe.rewrite.lock().unwrap() =
-        Rewrite::Business(BranchCreateAt::Create {}, "tail prompt".into());
-    let tail = soon(session.branch("main".into(), 0, options("ignored")))
+    let head = session.sequence("main").unwrap();
+    let tail = soon(session.branch("main".into(), head, options("tail prompt")))
         .await
         .unwrap();
     let tail_create = create_event(&branch_events(&session, "main", ..).await.unwrap());
@@ -3710,16 +3580,13 @@ async fn final_prompt_position_and_fixed_ancestor_prefix_drive_creation() {
         .into_iter()
         .find(|info| info.id == tail)
         .unwrap();
-    assert_eq!(tail_info.branch_point, Some(tail_create.sequence));
+    assert_eq!(tail_info.branch_point, Some(head));
     assert_eq!(tail_info.create_anchor, Some(tail_create.sequence));
     assert_eq!(
         chain_events(&session, &tail, ..=0).await.unwrap(),
-        chain_events(&session, "main", ..=tail_create.sequence)
-            .await
-            .unwrap()
+        chain_events(&session, "main", ..=head).await.unwrap()
     );
     soon(session.idle(&tail)).await.unwrap();
-    *probe.rewrite.lock().unwrap() = Rewrite::None;
     let grandchild = soon(session.branch(tail.clone(), 0, options("grandchild")))
         .await
         .unwrap();
@@ -3829,47 +3696,58 @@ async fn close_releases_an_unconsumed_create_without_waiting_for_dispatch() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #2550: a `before` may rewrite a creation's title. The fact and the
-/// directory carry the final value, and a final title that names no single
-/// line is refused before either exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rewritten_title_is_validated_before_the_fact_and_names_the_line() {
+async fn a_title_is_validated_before_the_fact_and_names_the_line() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
     let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let events = branch_events(&session, "main", ..).await.unwrap().len();
-    *probe.rewrite.lock().unwrap() = Rewrite::Title("a\nb".into());
-    let refused = session.branch("main".into(), 0, options("candidate")).await;
+    let refused = session
+        .branch(
+            "main".into(),
+            0,
+            BranchOptions {
+                title: Some("a\nb".into()),
+                ..options("candidate")
+            },
+        )
+        .await;
     match refused {
         Err(AgentError::InvalidInput(message)) => assert_eq!(
             message,
             "branch title must be a single non-empty line of at most 120 characters"
         ),
-        other => panic!("a two-line rewritten title was not refused: {other:?}"),
+        other => panic!("a two-line title was not refused: {other:?}"),
     }
     let after = branch_events(&session, "main", ..).await.unwrap();
     assert_eq!(
         after.len(),
         events,
-        "a refused rewritten title writes no fact: {after:#?}"
+        "a refused title writes no fact: {after:#?}"
     );
     assert!(
         session
             .branches()
             .iter()
             .all(|info| info.parent.as_deref() != Some("main")),
-        "a refused rewritten title reserves no line"
+        "a refused title reserves no line"
     );
-    *probe.rewrite.lock().unwrap() = Rewrite::Title("ci watch".into());
-    let child = soon(session.branch("main".into(), 0, options("candidate")))
-        .await
-        .unwrap();
+    let child = soon(session.branch(
+        "main".into(),
+        0,
+        BranchOptions {
+            title: Some("ci watch".into()),
+            ..options("candidate")
+        },
+    ))
+    .await
+    .unwrap();
     let create = create_event(&branch_events(&session, "main", ..).await.unwrap());
     assert!(
         matches!(&create.kind, EventKind::BranchCreate(data) if data.title.as_deref() == Some("ci watch")),
-        "the fact carries the rewritten title: {create:#?}"
+        "the fact carries the title: {create:#?}"
     );
     let info = session
         .branches()
@@ -4034,11 +3912,9 @@ async fn candidates_remain_private_until_the_initial_input_is_accepted() {
             .is_err()
     );
     assert_eq!(session.branches().len(), 1);
-    *probe.rewrite.lock().unwrap() = Rewrite::Identity("transformed-child".into());
     let child = soon(session.branch("main".into(), 0, options("accepted")))
         .await
         .unwrap();
-    assert_eq!(child, "transformed-child");
     let checks = probe.publication_checks.lock().unwrap().clone();
     assert!(
         checks.len() >= 3,
@@ -4061,19 +3937,11 @@ async fn candidates_remain_private_until_the_initial_input_is_accepted() {
                 ))
             )
     );
-    let before = session.sequence("main").unwrap();
-    assert!(matches!(
-        soon(session.branch("main".into(), 0, options("collision"))).await,
-        Err(AgentError::InvalidInput(_))
-    ));
-    assert_eq!(session.sequence("main").unwrap(), before);
     assert_eq!(session.branches().len(), 2);
     probe.session.lock().unwrap().take();
     soon(agent.close()).await.unwrap();
 }
 
-/// The loop covers both direct user input and a trusted hook selecting the
-/// same unusable cut.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_batch_cut_settles_creation_without_faulting_the_session() {
     let probe = Arc::new(Probe::default());
@@ -4083,7 +3951,7 @@ async fn invalid_batch_cut_settles_creation_without_faulting_the_session() {
         .unwrap();
     let timeline = probe.main_timeline.lock().unwrap().clone().unwrap();
     let batch = timeline
-        .append_batch_registered(vec![interrupt().into(), interrupt().into()], |_| Ok(()))
+        .append_batch(vec![interrupt().into(), interrupt().into()])
         .unwrap();
     for rewrite in [false, true] {
         if rewrite {
@@ -4286,8 +4154,6 @@ async fn call(session: &Session, branch: &str, arguments: &str) -> (String, Stri
             .to_string(),
     )
 }
-/// The events of one line, whole batches, the way a host pages a line: the tree
-/// serves both an open line and one that ended.
 async fn line_events(session: &Session, branch: &str) -> Result<Vec<Arc<AgentEvent>>> {
     session
         .session_service::<TimelineTree>()?
@@ -4311,9 +4177,6 @@ async fn until_events(
             return read.unwrap();
         }
         if published.is_none() || session.ended_head(branch).is_some() {
-            // The line ended while this read was in flight. Read the final
-            // committed history once before failing; the target event may
-            // have committed between the read and the ended check.
             if let Ok(events) = line_events(session, branch).await
                 && done(&events)
             {
@@ -4336,14 +4199,12 @@ async fn until_events(
 fn line_block(events: &[Arc<AgentEvent>]) -> Option<(String, bool)> {
     keyed_block(events, "branch:line")
 }
-/// The latest block under the roster's own key, `branch:roster`.
 fn roster_block(events: &[Arc<AgentEvent>]) -> Option<(String, bool)> {
     keyed_block(events, "branch:roster")
 }
 fn keyed_block(events: &[Arc<AgentEvent>], keyed: &str) -> Option<(String, bool)> {
     keyed_blocks(events, keyed).last().cloned()
 }
-/// Every block under `keyed`, in commit order, with its retire flag.
 fn keyed_blocks(events: &[Arc<AgentEvent>], keyed: &str) -> Vec<(String, bool)> {
     events
         .iter()
@@ -4380,7 +4241,6 @@ fn blocks_with(events: &[Arc<AgentEvent>], marker: &str) -> Vec<String> {
         })
         .collect()
 }
-/// The page a `branch` read returned.
 fn page_of(result: &ToolResult) -> serde_json::Value {
     assert_eq!(result.is_error, None, "{:?}", result.content);
     serde_json::Value::Object(
@@ -4398,7 +4258,6 @@ fn page_sequences(page: &serde_json::Value) -> Vec<u64> {
         .filter_map(|item| item.get("sequence").and_then(serde_json::Value::as_u64))
         .collect()
 }
-/// The `head` and `after` a `<dim-branch-parent>` block reports.
 fn parent_block(text: &str) -> (u64, u64) {
     let attr = |name: &str| {
         let start = text.find(&format!("{name}=\"")).expect("attribute") + name.len() + 2;
@@ -4409,13 +4268,11 @@ fn parent_block(text: &str) -> (u64, u64) {
     };
     (attr("head"), attr("after"))
 }
-/// The line a `<dim-branch-parent>` block names.
 fn parent_block_line(text: &str) -> String {
     let start = text.find("branch=\"").expect("the block names its branch") + "branch=\"".len();
     let rest = &text[start..];
     rest[..rest.find('"').expect("the attribute ends")].to_string()
 }
-/// The parent block inputs on a line, by event sequence.
 fn parent_block_events(events: &[Arc<AgentEvent>]) -> Vec<(u64, String)> {
     events
         .iter()
@@ -4435,7 +4292,6 @@ fn block_held(events: &[Arc<AgentEvent>], sequence: u64) -> bool {
         |event| matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == block.id),
     )
 }
-/// Waits for a restored Session to publish one of its branches.
 async fn until_branch(session: &Session, branch: &str) {
     for _ in 0..600 {
         if session.sequence(branch).is_ok() {
@@ -4445,8 +4301,6 @@ async fn until_branch(session: &Session, branch: &str) {
     }
     panic!("branch {branch} was not restored");
 }
-/// Waits for a held parent block covering the parent's latest operator input
-/// or tool use. Returns its sequence, text and the parent's observed head.
 async fn settle_line(session: &Session, branch: &str) -> (u64, String, u64) {
     for _ in 0..400 {
         patient(session.idle("main")).await.unwrap();
@@ -4458,8 +4312,6 @@ async fn settle_line(session: &Session, branch: &str) -> (u64, String, u64) {
             continue;
         };
         if !block_held(&events, sequence) {
-            // A consumed block at the head means the turn that consumed it is
-            // waking the parent; wait for that turn to land.
             tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         }
@@ -4481,8 +4333,6 @@ async fn settle_line(session: &Session, branch: &str) -> (u64, String, u64) {
             patient(session.idle(branch)).await.unwrap();
             continue;
         }
-        // Held at the head: an in-flight wake of the parent would show itself
-        // as a new head and block within this window.
         tokio::time::sleep(Duration::from_millis(20)).await;
         if session.sequence("main").unwrap() != head {
             continue;
@@ -4571,8 +4421,6 @@ async fn a_refused_branch_call_writes_nothing() {
             format!("Line {host} was not opened with this tool; it follows its own protocol.")
         )
     );
-    // A refused call writes no message to its target; the runtime may still
-    // write its own parent block on an open line.
     for event in branch_events(&session, &host, ..)
         .await
         .unwrap()
@@ -4618,8 +4466,6 @@ async fn a_refused_branch_call_writes_nothing() {
                 .into()
         )
     );
-    // A refused call writes no message to its target; the runtime may still
-    // write its own parent block on an open line.
     for line in [&host, &tool_line] {
         let events = branch_events(&session, line, ..).await.unwrap();
         for event in &events {
@@ -4695,10 +4541,6 @@ async fn a_refused_branch_call_writes_nothing() {
     soon(agent.close()).await.unwrap();
 }
 
-/// The reach of the tool: a line messages and reads the line it was cut from
-/// and each tool line it opened, while a line the user opened is on no roster
-/// and under no coordination of the line it was cut from, which neither
-/// messages nor reads it (design §6, §20.1, §20.3a).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_line_messages_and_reads_its_parent_and_the_lines_it_opened() {
     let probe = Arc::new(Probe::default());
@@ -4747,8 +4589,6 @@ async fn a_line_messages_and_reads_its_parent_and_the_lines_it_opened() {
         "a line reads the line it was cut from: {page}"
     );
 
-    // The user opens a line of its own at the root's head, which must end a
-    // committed batch rather than sit inside the root's answer to the line.
     soon(session.idle("main")).await.unwrap();
     let cut = session.sequence("main").unwrap();
     let user = soon(session.branch(
@@ -4816,9 +4656,6 @@ async fn a_line_messages_and_reads_its_parent_and_the_lines_it_opened() {
         ended_notices,
         "and no ended notice either"
     );
-    // A line the user opened messages the line it was cut from in both modes:
-    // an append rides its next request and starts no turn, a steer wakes it
-    // (design §6, §20.2).
     let before = session.sequence("main").unwrap();
     let sent = tool_call(
         &session,
@@ -4885,8 +4722,6 @@ async fn a_line_messages_and_reads_its_parent_and_the_lines_it_opened() {
         "a read of the line it was cut from starts at its cut {cut}: {sequences:?}"
     );
 
-    // A plugin line's protocol is its creator's: it is never on a roster, and
-    // the line that opened it reaches it only to be told so (design §6).
     let plugin = soon(session.branch(tool_line.clone(), 0, options("a plugin line")))
         .await
         .unwrap();
@@ -4922,10 +4757,6 @@ async fn a_line_messages_and_reads_its_parent_and_the_lines_it_opened() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A plugin line coordinates nothing through the tool, in either direction: it
-/// sends the line it was cut from no message, and the refusal names the caller
-/// as the line that was not opened with this tool, while a line's read of its
-/// opener still works (design §6, §20.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_host_line_sends_the_line_it_was_cut_from_no_message() {
     let probe = Arc::new(Probe::default());
@@ -4975,7 +4806,6 @@ async fn a_host_line_sends_the_line_it_was_cut_from_no_message() {
     soon(agent.close()).await.unwrap();
 }
 
-/// The message block carrying `content`, as its receiver stored it.
 fn marked_message(events: &[Arc<AgentEvent>], content: &str) -> String {
     blocks_with(events, "<dim-branch-message")
         .into_iter()
@@ -4983,7 +4813,6 @@ fn marked_message(events: &[Arc<AgentEvent>], content: &str) -> String {
         .expect("the message block")
 }
 
-/// The sequence of the input carrying the message `content`, and its mode.
 fn message_at(events: &[Arc<AgentEvent>], content: &str) -> Option<(u64, InputMode)> {
     events.iter().find_map(|event| match &event.kind {
         EventKind::InputMessage(data)
@@ -4997,7 +4826,6 @@ fn message_at(events: &[Arc<AgentEvent>], content: &str) -> Option<(u64, InputMo
     })
 }
 
-/// How many message blocks each of `lines` holds in its own history.
 async fn messages_written(session: &Session, lines: &[&String]) -> Vec<usize> {
     let mut counts = Vec::new();
     for line in lines {
@@ -5006,9 +4834,6 @@ async fn messages_written(session: &Session, lines: &[&String]) -> Vec<usize> {
     counts
 }
 
-/// Siblings and a line's grandparent are refused `branch_not_kin` and write
-/// nothing: the pair the tool serves is one edge of the tree (design §6,
-/// §20.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sibling_or_grandparent_is_refused_with_nothing_written() {
     let probe = Arc::new(Probe::default());
@@ -5142,8 +4967,6 @@ async fn open_line(session: &Session, purpose: &str) -> String {
     open_line_from(session, "main", purpose).await
 }
 
-/// Opens a tool line from `opener`, which must be the root or the current
-/// default branch, and waits until it is idle.
 async fn open_line_from(session: &Session, opener: &str, purpose: &str) -> String {
     let before = line_ids(session);
     let call = serde_json::json!({"action": "create", "prompt": purpose}).to_string();
@@ -5152,7 +4975,6 @@ async fn open_line_from(session: &Session, opener: &str, purpose: &str) -> Strin
     wait_new_line(session, &before).await
 }
 
-/// The open lines' ids at this moment.
 fn line_ids(session: &Session) -> std::collections::BTreeSet<String> {
     session
         .branches()
@@ -5161,7 +4983,6 @@ fn line_ids(session: &Session) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// Waits until a line outside `before` is listed and idle, and answers its id.
 async fn wait_new_line(session: &Session, before: &std::collections::BTreeSet<String>) -> String {
     let child = soon(async {
         loop {
@@ -5181,17 +5002,12 @@ async fn wait_new_line(session: &Session, before: &std::collections::BTreeSet<St
     child
 }
 
-/// The operator tells `main` something and its turn runs, so the line's next
-/// parent turn end is activity it must hear about.
 async fn move_main(session: &Session) {
     soon(session.submit("MOVE-ON".into(), InputMode::Queue, "main"))
         .await
         .unwrap();
     soon(session.idle("main")).await.unwrap();
 }
-/// Waits until the line's purpose turn, and the parent's answers to what the
-/// line wrote, have landed. A parent turn that only reads a line's block is not
-/// activity, so a later movement must be the only one left.
 async fn quiet(session: &Session, line: &str) {
     let mut last = (u64::MAX, u64::MAX);
     let mut stable = 0;
@@ -5270,9 +5086,6 @@ async fn the_root_lists_its_open_tool_lines_under_the_roster_key() {
     soon(agent.close()).await.unwrap();
 }
 
-/// The roster's closing sentence is the factory member
-/// `BranchToolConfig::roster_closing`, and a configured value reaches the
-/// roster byte for byte in place of the built-in sentence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_configured_roster_closing_reaches_the_roster() {
     let closing = "Configured: report once and end your wait when nothing is left to tell.";
@@ -5309,10 +5122,6 @@ async fn a_configured_roster_closing_reaches_the_roster() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A note's `How you work here:` block is the factory member
-/// `BranchToolConfig::default_note`: a configured value reaches the note byte
-/// for byte, with the line ids its `{parent}` and `{other}` placeholders name,
-/// while the note's protocol sentences stay the code's (design §12.1, §12.4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_configured_note_block_reaches_the_note() {
     let block = "- Configured guidance for {parent}, switched from {other}.";
@@ -5345,10 +5154,6 @@ async fn a_configured_note_block_reaches_the_note() {
     soon(agent.close()).await.unwrap();
 }
 
-/// The note a move writes on a tool line that becomes the default branch: its
-/// birth identity, then the sentences the move changes, and no `How you work
-/// here:` block, because `BranchToolConfig` sets no note member. `{line}` and
-/// `{purpose}` stand where the code substitutes them.
 const PROTOCOL_ONLY_TOOL_NOTE: &str = r#"<dim-branch-line branch="{line}" parent="main" source="tool" default="true">
 You are line {line} of this session. Line main opened you at this point of its history to work in parallel with it. You are the same agent as main: everything above is your own history, and you continue from here on your own line. main keeps working on its line; you can read its work after this point, and it can read yours. Messages above that were addressed to main, such as its list of open lines, are main's, not yours.
 
@@ -5365,10 +5170,6 @@ How you work with main:
 This line is now the session's default branch, switched from line main. While this block is your latest one: answer the user here; you can open lines with create; you send no automatic idle notice to main; you cannot call end on yourself. Line main stays open and keeps the lines it opened.
 </dim-branch-line>"#;
 
-/// The product configures no note member, so the note a move writes carries
-/// the protocol sentences and no `How you work here:` block, and the line's
-/// next request carries that note byte for byte (timeline branches §12.1,
-/// §12.4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_default_configuration_writes_no_guidance_block() {
     let purpose = "the purpose of B";
@@ -5424,11 +5225,6 @@ async fn the_default_configuration_writes_no_guidance_block() {
     soon(agent.close()).await.unwrap();
 }
 
-/// The note a move writes on a line the user opened is the factory member
-/// `BranchToolConfig::user_default_note`: the product sets no member, so the
-/// note carries no `How you work here:` block, and a configured value reaches
-/// the line's next model request with its `{parent}` and `{other}` placeholders
-/// replaced (design §12.1, §12.4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_user_lines_default_note_reaches_the_model_request() {
     let block = "- Configured user guidance for {parent}, moved from {other}.";
@@ -5513,12 +5309,6 @@ async fn a_user_lines_default_note_reaches_the_model_request() {
     }
 }
 
-/// The note a move writes on the former default branch is the factory member
-/// `BranchToolConfig::former_default_note`, for a tool line too: the product
-/// sets no member, so the note carries no `How you work here:` block, and a
-/// configured value reaches the line's next model request with its `{parent}`
-/// and `{other}` placeholders replaced by the line that holds the default
-/// branch (design §12.1, §12.4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_former_default_tool_lines_note_reaches_the_model_request() {
     let block = "- Configured former guidance for {parent}, moved to {other}.";
@@ -5610,11 +5400,6 @@ async fn a_former_default_tool_lines_note_reaches_the_model_request() {
     }
 }
 
-/// The note a move writes goes in as `append` input, and an append input never
-/// starts a turn: the former default line, idle when the move happens, holds
-/// the note as its head without making a request for it, and the next input is
-/// what wakes it. The user-line scenario sends that input for this reason
-/// (design §5, model-prompts §9.8).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_appended_note_does_not_wake_the_idle_former_default() {
     let probe = Arc::new(Probe::default());
@@ -5693,9 +5478,6 @@ async fn an_appended_note_does_not_wake_the_idle_former_default() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #549: a description set at the declaring owner's factory configuration
-/// reaches the model request byte for byte, carried through ToolRegistry and
-/// ToolBinding by the shipped assembly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_configured_description_reaches_the_request_declaration() {
     let description =
@@ -5734,14 +5516,8 @@ async fn a_configured_description_reaches_the_request_declaration() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #552: `<dim-branch-line>` is written by the Session part TimelineTree, so
-/// its guide entry is registered there, at the Session, and a line carries it
-/// even where no branch part is loaded. `<dim-branch-lines>` stays with
-/// BranchLine, which writes the roster.
 const IDENTITY_ENTRY: &str = r#"<dim-branch-line branch="C" parent="P" source="tool">: which line of this session you are, placed by the runtime at the start of a line's own history. A later block of this name replaces the earlier one; a block carrying `default` is the note a move writes. Both are state about the line, not requests."#;
 const ROSTER_ENTRY: &str = r#"<dim-branch-lines branch="O">: the lines you opened, under the key `branch:roster` and apart from your own identity under `branch:line`: the runtime lists the tool lines you opened that are still open, each with the first line of its purpose. A later block of this name replaces the earlier one; it is state about the lines, not a request."#;
-/// #987: the parent block can arrive only on a line with a parent, so main's
-/// guide carries no entry for it.
 const PARENT_ENTRY: &str = r#"<dim-branch-parent branch="P" head="H" after="A">: on a line, the runtime reports that the line it was cut from has moved past where this line last read it, and where the next read starts. A later block of this name replaces the earlier one; it is state about that line, not a request."#;
 const MESSAGE_ENTRY: &str = r#"<dim-branch-message from="C" to="P">: a message from another line of this session, in that line's own words and not the operator's. dim-branch-idle and dim-branch-ended are the runtime's reports about a line you opened: information, not requests."#;
 
@@ -5759,7 +5535,6 @@ fn system_text(prompt: &SystemPrompt) -> String {
     }
 }
 
-/// The system of a branch's last model call.
 async fn last_system(session: &Session, branch: &str) -> String {
     chain_events(session, branch, ..)
         .await
@@ -5783,8 +5558,6 @@ async fn each_line_carries_the_entry_of_the_marker_its_part_writes() {
     let child = open_line(&session, "watch the tests").await;
     soon(session.idle("main")).await.unwrap();
 
-    // main writes the roster and sees it: its marker and its entry. The
-    // entries registered for the whole Session are on main too.
     let main = last_system(&session, "main").await;
     assert_eq!(main.matches(IDENTITY_ENTRY).count(), 1, "{main:?}");
     assert_eq!(main.matches(ROSTER_ENTRY).count(), 1, "{main:?}");
@@ -5799,8 +5572,6 @@ async fn each_line_carries_the_entry_of_the_marker_its_part_writes() {
         "the root writes no identity: {identity:?}"
     );
 
-    // The line carries its identity marker, and the Session's writer
-    // explains it there.
     let opening = line_block(&chain_events(&session, &child, ..).await.unwrap())
         .expect("the line's opening input carries its identity");
     assert!(opening.0.starts_with(&format!(
@@ -5812,7 +5583,6 @@ async fn each_line_carries_the_entry_of_the_marker_its_part_writes() {
     soon(agent.close()).await.unwrap();
 }
 
-/// The system of a branch's first model call on the branch itself.
 async fn first_system(session: &Session, branch: &str) -> String {
     local_events(session, branch)
         .await
@@ -5824,7 +5594,6 @@ async fn first_system(session: &Session, branch: &str) -> String {
         .expect("the first model call carries the system")
 }
 
-/// The system of a branch's last model call at or before `sequence`.
 async fn system_at(session: &Session, branch: &str, sequence: u64) -> String {
     local_events(session, branch)
         .await
@@ -5838,9 +5607,6 @@ async fn system_at(session: &Session, branch: &str, sequence: u64) -> String {
         .expect("a model call at the cut carries the system")
 }
 
-/// A child's first request reuses its parent's cached prefix: its System is
-/// the parent's System in the request that opened it, byte for byte
-/// ([§7.3](../../../docs/design/timeline-branches.md#73-cache-prefix)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_childs_first_system_is_its_parents_at_the_cut() {
     let probe = Arc::new(Probe::default());
@@ -5865,9 +5631,6 @@ async fn a_childs_first_system_is_its_parents_at_the_cut() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #637: the workspace rule names the stale copy in the words the result
-/// carries. The tool's side is a write through the line's own read binding,
-/// the guard the design relies on (§8).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_line_names_the_stale_file_failure_the_way_the_tool_reports_it() {
     let probe = Arc::new(Probe::default());
@@ -5942,9 +5705,6 @@ async fn file_call(
         .unwrap()
 }
 
-/// #552: the branch tool's actions, modes and schema are protocol, so they
-/// are asserted here; the description's policy sentences are judged by the
-/// §12.3 evaluation instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_branch_tool_declares_its_actions_and_modes() {
     let probe = Arc::new(Probe::default());
@@ -6015,7 +5775,6 @@ async fn the_branch_tool_declares_its_actions_and_modes() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #552: a malformed call is a refusal of the tool's own argument rules.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_branch_tool_reports_invalid_arguments() {
     let probe = Arc::new(Probe::default());
@@ -6044,10 +5803,6 @@ async fn the_branch_tool_reports_invalid_arguments() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #2000: a line takes an optional `title`, one non-empty line, which names
-/// it in the directory and its opener's roster; `prompt` stays the line's own
-/// first input and its purpose, and a call that leaves `title` out names the
-/// line by the prompt's first line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_title_is_refused_with_what_names_a_line() {
     let probe = Arc::new(Probe::default());
@@ -6176,8 +5931,6 @@ async fn a_title_is_refused_with_what_names_a_line() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #2000: a title outside `create`, or one that is blank or a second line,
-/// is refused by the tool before it writes any fact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_branch_title_must_name_one_line_before_any_fact() {
     let probe = Arc::new(Probe::default());
@@ -6254,8 +6007,6 @@ async fn a_branch_title_must_name_one_line_before_any_fact() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #2000: the tree refuses a title no boundary earlier rejected, before its
-/// creation event is appended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_tree_refuses_a_title_that_names_no_single_line() {
     let probe = Arc::new(Probe::default());
@@ -6305,8 +6056,6 @@ async fn the_tree_refuses_a_title_that_names_no_single_line() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A title of exactly `characters` Unicode scalar values, mixing multibyte
-/// characters with ASCII.
 fn bounded_title(characters: usize) -> String {
     ["中", "🙂", "a"]
         .into_iter()
@@ -6315,8 +6064,6 @@ fn bounded_title(characters: usize) -> String {
         .collect()
 }
 
-/// #2550: a title at the 120-character bound names the line, and one
-/// character more is refused before any fact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_branch_title_at_the_limit_passes_and_one_more_character_is_refused() {
     let probe = Arc::new(Probe::default());
@@ -6362,8 +6109,6 @@ async fn a_branch_title_at_the_limit_passes_and_one_more_character_is_refused() 
     soon(agent.close()).await.unwrap();
 }
 
-/// #2550: the tree takes a title at the 120-character bound and refuses one
-/// character more before its creation event is appended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_tree_takes_a_title_at_the_limit_and_refuses_one_more() {
     let probe = Arc::new(Probe::default());
@@ -6425,9 +6170,6 @@ async fn the_tree_takes_a_title_at_the_limit_and_refuses_one_more() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #2000: a load reconciles the roster from the stored `branch/create` facts:
-/// a line whose event carries no title keeps the name its prompt's first line
-/// gives, and a stored name that disagrees is rewritten.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_load_names_a_titleless_line_by_its_prompts_first_line_in_the_roster() {
     let first = Arc::new(MemoryTimelineStore::default());
@@ -6450,8 +6192,6 @@ async fn a_load_names_a_titleless_line_by_its_prompts_first_line_in_the_roster()
     soon(session.close()).await.unwrap();
     soon(agent.close()).await.unwrap();
 
-    // The stored Session as a pre-title daemon left it: no title in the
-    // creation fact, and a stale roster the load must replace.
     let second = Arc::new(MemoryTimelineStore::default());
     copy_session(&first, &second, &id, |branch, mut records| {
         for record in &mut records {
@@ -6510,9 +6250,6 @@ async fn a_load_names_a_titleless_line_by_its_prompts_first_line_in_the_roster()
     soon(session.close()).await.unwrap();
     soon(agent.close()).await.unwrap();
 }
-/// #2000: the TypeScript binding and the Rust side share one creation payload:
-/// `title` is optional camelCase beside `prompt`, and absent when the line has
-/// none.
 #[test]
 fn the_timeline_tree_create_wire_carries_a_short_title() {
     let titled = dim_agent_capabilities::timeline_tree::CreateLine {
@@ -6766,8 +6503,6 @@ async fn a_first_parent_read_starts_after_the_cut() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A tool whose result declares the effects its input names, the way a
-/// workspace tool declares its own result (session boundary A.6).
 struct EffectTools;
 impl ToolDriver for EffectTools {
     fn definitions(&self) -> Vec<ToolDefinition> {
@@ -6818,10 +6553,6 @@ impl ToolDriver for EffectTools {
     }
 }
 
-/// A page carries the effects its parent's tool results declared: the path
-/// verbatim, a command cut at 200 characters with the cut marked, and no
-/// `effects` member when the result declared none; the `tool_call` items are
-/// unchanged (#1033).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_parent_read_carries_the_effects_its_tool_results_declared() {
     let probe = Arc::new(Probe::default());
@@ -6878,26 +6609,31 @@ async fn a_parent_read_carries_the_effects_its_tool_results_declared() {
         .unwrap()
         .clone()
         .expect("the Session registers its tools");
-    registry.definitions();
+    let declarations = registry.declarations();
+    let root = rutis::Ctx::root().unwrap();
+    let adoption = registry
+        .adopt(&root, declarations.tools, declarations.sources)
+        .unwrap()
+        .adoption;
     let result = registry
-        .contributed("branch")
-        .expect("the branch tool")
-        .handler
-        .execute(
-            ToolCall {
-                id: "parent-read".into(),
-                name: "branch".into(),
-                input: serde_json::json!({"action": "read", "branch": "main"})
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
+        .run(
+            dim_agent_capabilities::tool_registry::RunCall {
+                adoption,
+                call: ToolCall {
+                    id: "parent-read".into(),
+                    name: "branch".into(),
+                    input: serde_json::json!({"action": "read", "branch": "main"})
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+                caller: ToolExecutionContext {
+                    turn_id: "parent-read".into(),
+                    request_id: "parent-read".into(),
+                    branch_id: child.clone(),
+                },
             },
-            ToolExecutionContext {
-                turn_id: "parent-read".into(),
-                request_id: "parent-read".into(),
-                branch_id: child.clone(),
-            },
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
         )
         .await
         .unwrap();
@@ -6987,9 +6723,6 @@ async fn an_after_below_the_cut_is_raised_to_it() {
     soon(agent.close()).await.unwrap();
 }
 
-/// An `after` past the target's head is a mistake, so the read refuses it and
-/// stores nothing, keeping the stored cursor valid by construction
-/// ([§20.11](../../../docs/design/timeline-branches.md#20-acceptance)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_after_past_the_targets_head_is_refused_and_the_cursor_stays() {
     let probe = Arc::new(Probe::default());
@@ -6997,8 +6730,6 @@ async fn an_after_past_the_targets_head_is_refused_and_the_cursor_stays() {
     let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
-    // A host line writes no idle notice, so main has no turn in flight and
-    // its head stays where the test reads it.
     let line = open_host_line(&session, "main", "check the parser").await;
     let first = page_of(&tool_call(&session, &line, r#"{"action":"read","branch":"main"}"#).await);
     let cursor = first["nextCursor"].as_u64().unwrap();
@@ -7041,7 +6772,6 @@ async fn a_read_without_after_continues_from_the_last_page_in_both_directions() 
         .await
         .unwrap();
     let child = open_line(&session, "check the parser").await;
-    // line to main: a partial page, then main moves, then a read with no after.
     let first = page_of(
         &tool_call(
             &session,
@@ -7067,7 +6797,6 @@ async fn a_read_without_after_continues_from_the_last_page_in_both_directions() 
         second.to_string().contains("AFTER-THE-FIRST-PAGE"),
         "the second read covers the parent's new activity: {second}"
     );
-    // main to line: the same rule.
     let first = page_of(
         &tool_call(
             &session,
@@ -7318,17 +7047,13 @@ async fn a_running_line_gets_the_block_with_its_next_request_once() {
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
-    // The creating turn only answered the call that opened the line, so no
-    // block is held yet; the gated turn below is the movement.
     let events = local_events(&session, &child).await;
     assert!(parent_block_events(&events).is_empty(), "{events:#?}");
-    // main is held in a turn, so only it moves the line's parent when released.
     patient(session.submit("GATE-MAIN".into(), InputMode::Queue, "main"))
         .await
         .unwrap();
     patient(gates.main_entered.notified()).await;
     let line_head = session.sequence(&child).unwrap();
-    // the line is running, held at its own gate.
     patient(session.submit("GATE-LINE".into(), InputMode::Queue, &child))
         .await
         .unwrap();
@@ -7455,7 +7180,6 @@ async fn two_parent_turns_while_the_line_is_idle_write_one_block() {
     patient(agent.close()).await.unwrap();
 }
 
-/// A host line under `parent`, opened at its current head and settled.
 async fn open_host_line(session: &Session, parent: &str, purpose: &str) -> String {
     let at = session.sequence(parent).unwrap();
     let line = soon(session.branch(parent.into(), at, options(purpose)))
@@ -7465,8 +7189,6 @@ async fn open_host_line(session: &Session, parent: &str, purpose: &str) -> Strin
     line
 }
 
-/// The parent blocks on `branch` once one follows `after`, or a panic naming
-/// what was there instead.
 async fn second_parent_block(session: &Session, branch: &str, after: u64) -> Vec<(u64, String)> {
     let mut events = Vec::new();
     for _ in 0..300 {
@@ -7485,9 +7207,6 @@ async fn second_parent_block(session: &Session, branch: &str, after: u64) -> Vec
     );
 }
 
-/// A parent move that lands while a block is held is written once the line
-/// consumes that block, with no later parent turn
-/// ([§20.12](../../../docs/design/timeline-branches.md#20-acceptance)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_move_while_a_block_is_held_is_written_after_the_block_is_consumed() {
     let probe = Arc::new(Probe::default());
@@ -7498,8 +7217,6 @@ async fn a_move_while_a_block_is_held_is_written_after_the_block_is_consumed() {
     let session = patient(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
-    // A host line writes no idle notice, so main's turn stays where the test
-    // holds it and cannot be the signal that writes the next block.
     let line = open_host_line(&session, "main", "watch the tests").await;
     move_main(&session).await;
     let (first, _, first_head) = settle_line(&session, &line).await;
@@ -7535,7 +7252,6 @@ async fn a_move_while_a_block_is_held_is_written_after_the_block_is_consumed() {
     patient(agent.close()).await.unwrap();
 }
 
-/// A deleted parent block releases the move that arrived while it was held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_move_while_a_block_is_held_is_written_after_the_block_is_deleted() {
     let probe = Arc::new(Probe::default());
@@ -7577,8 +7293,6 @@ async fn a_move_while_a_block_is_held_is_written_after_the_block_is_deleted() {
     patient(agent.close()).await.unwrap();
 }
 
-/// A parent block whose turn is interrupted still reports the move the held
-/// block swallowed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_move_while_a_block_is_held_is_written_after_the_block_is_interrupted() {
     let probe = Arc::new(Probe::default());
@@ -7627,8 +7341,6 @@ async fn a_move_while_a_block_is_held_is_written_after_the_block_is_interrupted(
     patient(agent.close()).await.unwrap();
 }
 
-/// The blocks of a line's opening input: the message that carries its
-/// identity, each as its key, its text and whether it retires the key.
 fn opening_blocks(events: &[Arc<AgentEvent>]) -> Vec<(Option<String>, String, bool)> {
     events
         .iter()
@@ -7664,7 +7376,7 @@ async fn a_nested_line_is_told_its_own_parent_at_open() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -7694,7 +7406,6 @@ async fn a_nested_line_is_told_its_own_parent_at_open() {
         .and_then(|info| info.branch_point)
         .expect("the inner line's cut");
 
-    // 1. The opening input: the identity, then the block naming the outer line.
     let events = local_events(&session, &inner).await;
     let opening = opening_blocks(&events);
     assert_eq!(
@@ -7733,14 +7444,12 @@ async fn a_nested_line_is_told_its_own_parent_at_open() {
         .expect("the opening input event")
         .sequence;
 
-    // 2. The line's latest live parent block names its own parent.
     let latest = parent_block_events(&events)
         .last()
         .cloned()
         .expect("the opening block is on the line");
     assert_eq!(parent_block_line(&latest.1), outer, "{latest:?}");
 
-    // 3. A compaction replays that block, and never one naming main.
     for text in ["x".repeat(1500), "y".repeat(1500)] {
         session
             .submit(text, InputMode::Queue, &inner)
@@ -7764,7 +7473,6 @@ async fn a_nested_line_is_told_its_own_parent_at_open() {
         "the replayed block never names main: {text}"
     );
 
-    // 4. When the outer line moves, the usual block follows, after the cut.
     patient(session.submit("OUTER-MOVES".into(), InputMode::Queue, &outer))
         .await
         .unwrap();
@@ -7782,7 +7490,6 @@ async fn a_nested_line_is_told_its_own_parent_at_open() {
         "the read cursor is still the cut: {blocks:?}"
     );
 
-    // 5. A line cut from main gets no such block.
     let plain = open_host_line(&session, "main", "plain line").await;
     let plain_events = local_events(&session, &plain).await;
     let plain_opening = opening_blocks(&plain_events);
@@ -7801,7 +7508,6 @@ async fn a_nested_line_is_told_its_own_parent_at_open() {
         "no parent block is written or carried"
     );
 
-    // 6. The reads still follow the chain.
     let (code, _) = call(&session, &inner, r#"{"action":"read","branch":"main"}"#).await;
     assert_eq!(code, "branch_not_kin", "the inner line cannot read main");
     let page = page_of(
@@ -7819,11 +7525,6 @@ async fn a_nested_line_is_told_its_own_parent_at_open() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A read that fails while a nested line opens fails that create: the caller
-/// gets the error, the line the child was cut from records
-/// `branch/create-failed` for it, and that line keeps dispatching, so a later
-/// create under it opens
-/// ([§7.1.1](../../../docs/design/timeline-branches.md#711-the-parent-block-branchparent)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_nested_line_whose_opening_read_fails_is_a_failed_create() {
     let store = Arc::new(TestStore::default());
@@ -7832,7 +7533,7 @@ async fn a_nested_line_whose_opening_read_fails_is_a_failed_create() {
         .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -7847,8 +7548,6 @@ async fn a_nested_line_whose_opening_read_fails_is_a_failed_create() {
         .await
         .unwrap();
     let outer = open_host_line(&session, "main", "outer line").await;
-    // The outer line hears main's move and writes the live parent block the
-    // inner line's opening read looks for; the refusal then fails that read.
     move_main(&session).await;
     let (_, text, _) = settle_line(&session, &outer).await;
     assert_eq!(
@@ -7986,8 +7685,6 @@ async fn a_restore_writes_a_due_parent_block_once_and_none_without_movement() {
     assert_eq!(after, create.sequence, "the due block names the line's cut");
     soon(agent.close()).await.unwrap();
 
-    // The same saved state, but the line's last block already reports the
-    // parent's head: a restore writes nothing.
     let store = Arc::new(MemoryTimelineStore::default());
     store
         .create_session("saved", &SessionConfig::default())
@@ -8200,7 +7897,7 @@ async fn the_parent_block_replays_after_a_compaction() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -8252,7 +7949,6 @@ async fn the_creating_turn_alone_does_not_tell_the_line() {
     let child = open_line(&session, "watch the tests").await;
     soon(session.idle("main")).await.unwrap();
     soon(session.idle(&child)).await.unwrap();
-    // Stands in for the parent-block writer handling the creating turn's end.
     tokio::time::sleep(Duration::from_millis(50)).await;
     let events = local_events(&session, &child).await;
     assert!(
@@ -8327,7 +8023,6 @@ async fn a_line_message_answered_with_text_tells_the_line_nothing() {
     assert_eq!(result.is_error, None, "{:?}", result.content);
     soon(session.idle("main")).await.unwrap();
     soon(session.idle(&child)).await.unwrap();
-    // Stands in for the parent-block writer handling the creating turn's end.
     tokio::time::sleep(Duration::from_millis(50)).await;
     let events = local_events(&session, &child).await;
     assert!(
@@ -8360,11 +8055,7 @@ async fn a_host_line_is_told_when_its_parent_makes_a_tool_call() {
         .unwrap()
         .branch_point
         .unwrap();
-    // A cut at the parent's head becomes the create event's own sequence.
     assert!(cut >= at);
-    // A host line cannot message main, so a tool line's steer is the movement:
-    // it reaches main as a block, and the echo call main answers with is the
-    // only activity after the host line's cut.
     let call = serde_json::json!({
         "action": "message",
         "to": "main",
@@ -8426,10 +8117,6 @@ async fn a_purpose_tool_call_is_the_lines_first_step() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A `main` that already ran an operator input and a tool call, with a tool
-/// line that can steer it without operator input, then a host line opened at
-/// `at` (0, or the end of a first turn). Returns the agent, the session, the
-/// host line, the tool line and the cut.
 async fn a_host_line_opened_after_main_moved(
     probe: &Arc<Probe>,
     older_cut: bool,
@@ -8464,8 +8151,6 @@ async fn a_host_line_opened_after_main_moved(
     (agent, session, host, tool, at)
 }
 
-/// A message from a tool line is a block, not operator input: it moves `main`
-/// without making the turn's end news.
 async fn steer_main_from(session: &Session, line: &str) {
     let call = serde_json::json!({
         "action": "message",
@@ -8484,7 +8169,6 @@ async fn a_host_line_cut_at_the_start_is_not_told_what_happened_before_it() {
     let (agent, session, host, tool, _) = a_host_line_opened_after_main_moved(&probe, false).await;
     steer_main_from(&session, &tool).await;
     quiet(&session, &host).await;
-    // Stands in for the parent-block writer handling the parent's turn end.
     tokio::time::sleep(Duration::from_millis(50)).await;
     let events = local_events(&session, &host).await;
     assert!(
@@ -8562,7 +8246,6 @@ async fn a_host_line_cut_before_it_was_opened_is_not_told_about_the_gap() {
     );
     steer_main_from(&session, &tool).await;
     quiet(&session, &host).await;
-    // Stands in for the parent-block writer handling the parent's turn end.
     tokio::time::sleep(Duration::from_millis(50)).await;
     let events = local_events(&session, &host).await;
     assert!(
@@ -9147,8 +8830,6 @@ async fn a_host_lines_end_says_nothing_to_main() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A page that stops inside a two-event batch hands back the batch boundary it
-/// stopped at, so the continuation never starts inside the batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plain_page_continues_on_its_batch_boundary() {
     let probe = Arc::new(Probe::default());
@@ -9161,7 +8842,7 @@ async fn a_plain_page_continues_on_its_batch_boundary() {
         EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append))).into()
     };
     let batch = timeline
-        .append_batch_registered(vec![input("first"), input("second")], |_| Ok(()))
+        .append_batch(vec![input("first"), input("second")])
         .unwrap();
     let batch_first = batch.first().unwrap().sequence;
     timeline.append(input("third")).unwrap();
@@ -9200,8 +8881,6 @@ async fn a_plain_page_continues_on_its_batch_boundary() {
         panic!("a page short of its cutoff answers a continuation")
     };
     query.page.as_mut().unwrap().after = Some(next);
-    // The line moves on between the pages: a continuation that took a fresh
-    // head would answer a later cutoff and could see the new event.
     timeline.append(input("after the first page")).unwrap();
     let second = tree.read("main".into(), query).await.unwrap();
     assert_eq!(
@@ -9226,8 +8905,6 @@ async fn a_plain_page_continues_on_its_batch_boundary() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A read that is not a plain event page sees only a line that published: a
-/// held opening stays invisible to it too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_filtered_read_does_not_see_a_held_opening() {
     let probe = Arc::new(Probe::default());
@@ -9314,8 +8991,6 @@ async fn a_filtered_read_does_not_see_a_held_opening() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A plain event page that stops before the frozen cutoff hands the reader a
-/// continuation; following it reaches the cutoff without losing events.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_event_page_before_its_cutoff_answers_a_continuation() {
     let probe = Arc::new(Probe::default());
@@ -9371,8 +9046,6 @@ async fn an_event_page_before_its_cutoff_answers_a_continuation() {
     soon(agent.close()).await.unwrap();
 }
 
-/// The tree's page never cuts an atomic batch: `through` must end one, for an
-/// open line and for an ended one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tree_page_refuses_a_through_inside_a_batch() {
     let probe = Arc::new(Probe::default());
@@ -9387,10 +9060,7 @@ async fn a_tree_page_refuses_a_through_inside_a_batch() {
         EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append))).into()
     };
     let batch = timeline
-        .append_batch_registered(
-            vec![input("first"), input("second"), input("third")],
-            |_| Ok(()),
-        )
+        .append_batch(vec![input("first"), input("second"), input("third")])
         .unwrap();
     let (inside, end) = (batch[0].sequence, batch[2].sequence);
     let after_batch = timeline.append(input("fourth")).unwrap().sequence;
@@ -9609,11 +9279,6 @@ async fn until_events_reads_an_already_ended_line() {
     soon(agent.close()).await.unwrap();
 }
 
-/// Starts Wait's `wait` in a turn on `main` and answers its call id and
-/// sequence once the call is written and no result has landed, so a notice
-/// written after this reaches a wait that is still waiting. The wait uses its
-/// default timeout: these tests end it from a notice before any timeout, and a
-/// short timeout only races the runner.
 async fn start_wait(session: &Session) -> (String, u64) {
     soon(session.submit(r#"tool:wait {}"#.into(), InputMode::Queue, "main"))
         .await
@@ -9642,7 +9307,6 @@ async fn start_wait(session: &Session) -> (String, u64) {
     (call, sequence)
 }
 
-/// The text of the result the wait call `call` ended with on `main`.
 async fn wait_ended(session: &Session, call: &str) -> String {
     let events = until_events(session, "main", |events| {
         events.iter().any(|event| {
@@ -9669,8 +9333,6 @@ async fn wait_ended(session: &Session, call: &str) -> String {
     text
 }
 
-/// The notice block at or after `after` on `main`, as a steer, and the first
-/// request after it that carries it.
 async fn notice_in_a_request(session: &Session, after: u64, marker: &str) -> String {
     let events = until_events(session, "main", |events| {
         events.iter().any(|event| {
@@ -9722,7 +9384,12 @@ async fn an_idle_line_wakes_the_wait_of_the_main_that_opened_it() {
         .await
         .unwrap();
     patient(gates.line_entered.notified()).await;
-    let mut subscribed = session.service::<Wait>("main").unwrap().subscription();
+    let mut subscribed = dim_agent_capabilities::wait::subscribe(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<Wait>())
+            .unwrap(),
+    );
     let (call, at) = start_wait(&session).await;
     patient(subscribed.subscribed()).await;
     gates.line_release.notify_one();
@@ -9748,7 +9415,12 @@ async fn an_ended_line_wakes_the_wait_of_the_main_that_opened_it() {
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
     soon(session.idle("main")).await.unwrap();
-    let mut subscribed = session.service::<Wait>("main").unwrap().subscription();
+    let mut subscribed = dim_agent_capabilities::wait::subscribe(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<Wait>())
+            .unwrap(),
+    );
     let (call, at) = start_wait(&session).await;
     soon(subscribed.subscribed()).await;
     soon(session.end_branch(
@@ -9779,7 +9451,12 @@ async fn a_steer_message_from_a_line_wakes_the_wait_of_the_main_that_opened_it()
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
     soon(session.idle("main")).await.unwrap();
-    let mut subscribed = session.service::<Wait>("main").unwrap().subscription();
+    let mut subscribed = dim_agent_capabilities::wait::subscribe(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<Wait>())
+            .unwrap(),
+    );
     let (call, at) = start_wait(&session).await;
     soon(subscribed.subscribed()).await;
     let sent = tool_call(
@@ -9975,7 +9652,7 @@ async fn a_roster_and_an_identity_replay_separately_after_a_compaction() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -10029,8 +9706,6 @@ async fn a_roster_and_an_identity_replay_separately_after_a_compaction() {
     soon(agent.close()).await.unwrap();
 }
 
-/// [`Compact`] with a 29,000-token window, so a manual step has a cut that
-/// keeps the last turn inside the retention bound.
 #[derive(Clone, Copy)]
 struct Roomy;
 impl ResolveContextModel for Roomy {
@@ -10072,11 +9747,6 @@ impl CompactionStrategy for Roomy {
     }
 }
 
-/// A manual compaction, the one `session.context.compact` asks the loop for,
-/// replays a line's identity the way an automatic one does: the request after
-/// it still carries which line it is (Timeline branches §12.3). The identity
-/// probe of the compact scenario now reads a manual compaction, so this is the
-/// property that probe depends on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_manual_compaction_replays_a_lines_identity() {
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -10086,7 +9756,7 @@ async fn a_manual_compaction_replays_a_lines_identity() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Roomy)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Roomy)))))
@@ -10097,8 +9767,6 @@ async fn a_manual_compaction_replays_a_lines_identity() {
         );
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    // The Session's own model: a manual compaction at idle has no request to
-    // adopt one from.
     let session = soon(agent.create_session(
         SessionConfig {
             model: ModelSelection {
@@ -10119,32 +9787,28 @@ async fn a_manual_compaction_replays_a_lines_identity() {
         session.submit(text, InputMode::Queue, &line).await.unwrap();
         patient(session.idle(&line)).await.unwrap();
     }
-    // The manual step reads the configuration the branch adopted; a flow test
-    // adopts none until it configures one.
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(ModelSelection {
-                    provider_id: "test".into(),
-                    model_id: "flow".into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-                ..Default::default()
-            },
-            &line,
-        )
+        .line(&line)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(ModelSelection {
+                provider_id: "test".into(),
+                model_id: "flow".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
-    let command = dim_agent_capabilities::agent_loop::compact(
-        &session
-            .service::<dim_agent_capabilities::agent_loop::AgentLoop>(&line)
-            .unwrap(),
-    )
-    .unwrap();
-    // A compaction is not a turn: `session.idle` returns before its step has
-    // written its result.
+    let command = session
+        .line(&line)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     patient(async {
         loop {
             let events = chain_events(&session, &line, ..).await.unwrap();
@@ -10188,8 +9852,6 @@ async fn a_manual_compaction_replays_a_lines_identity() {
         )),
         "{text}"
     );
-    // The request after the compaction carries that baseline: the opening input
-    // that carried the identity is behind the cut.
     let request = events
         .iter()
         .filter(|event| event.sequence > at)
@@ -10198,8 +9860,6 @@ async fn a_manual_compaction_replays_a_lines_identity() {
             _ => None,
         })
         .expect("the request after the compaction");
-    // One identity message and no second copy from the history: the opening
-    // input that carried it is behind the cut.
     let identities = request
         .messages
         .iter()
@@ -10209,8 +9869,6 @@ async fn a_manual_compaction_replays_a_lines_identity() {
     soon(agent.close()).await.unwrap();
 }
 
-/// The compaction above and the child's replay need a line cut after its
-/// opener wrote a roster, so the inherited block is in the child's prefix.
 async fn wait_for_roster(session: &Session, line: &str) {
     let events = until_events(session, "main", |events| {
         blocks_with(events, "<dim-branch-lines")
@@ -10221,7 +9879,6 @@ async fn wait_for_roster(session: &Session, line: &str) {
     let roster = roster_block(&events).expect("the roster is keyed `branch:roster`");
     assert!(!roster.1, "the live roster is not retired: {roster:?}");
 }
-/// Two turns long enough to make the line compact.
 async fn compact_line(session: &Session, line: &str) {
     for text in ["x".repeat(1500), "y".repeat(1500)] {
         session.submit(text, InputMode::Queue, line).await.unwrap();
@@ -10229,11 +9886,6 @@ async fn compact_line(session: &Session, line: &str) {
     }
 }
 
-/// Case 1a: a child cut after its opener wrote a roster inherits that block,
-/// and its opening input retires it; a child cut before the roster gets no
-/// such block, and its opening input is what it was. The retirement lives
-/// under the roster's key alone, so a status note on the same line leaves it
-/// standing (design §7.1, §20.1a).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_cut_after_a_roster_retires_it_and_one_cut_before_gets_nothing() {
     let probe = Arc::new(Probe::default());
@@ -10333,7 +9985,7 @@ impl DynPlugin for CaptureTreeDispatch {
             let tree = ctx.require_at(&self.tree)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let identity = ctx.require_at(&self.identity)?;
-            if identity.branch_id() == "main" {
+            if identity.identity().branch_id == "main" {
                 *self.ports.lock().unwrap() = Some((tree, dispatcher, ctx.clone()));
             }
             Ok(Effect::Done)
@@ -10341,8 +9993,6 @@ impl DynPlugin for CaptureTreeDispatch {
     }
 }
 
-/// The handler is installed after readiness, and the current-thread runtime is
-/// required so the spawned build is not polled before the callback.
 #[tokio::test]
 async fn closing_after_dispatch_before_the_build_first_poll_is_a_normal_cancellation() {
     let ports = Arc::new(Mutex::new(None));
@@ -10362,14 +10012,14 @@ async fn closing_after_dispatch_before_the_build_first_poll_is_a_normal_cancella
         .unwrap();
     let (tree, dispatcher, root) = ports.lock().unwrap().take().unwrap();
     dispatcher
-        .subscribe(
+        .listen(
             &root,
-            "close after create dispatch",
-            &["branch/create"],
-            move |_| {
+            "close after create dispatch".to_owned(),
+            vec!["branch/create".to_owned()],
+            Arc::new(move |_| {
                 tree.begin_close();
                 Box::pin(async { Ok(()) })
-            },
+            }),
         )
         .unwrap();
     assert!(
@@ -10388,9 +10038,6 @@ fn interrupt() -> EventKind {
     })
 }
 
-/// A stop does not wait for a branch the `branch` tool already created: the
-/// tool call settles as cancelled and the turn ends, while the tree still
-/// carries the build and settles the creation itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_settles_the_branch_tool_while_the_tree_still_builds_the_child() {
     let probe = Arc::new(Probe::default());
@@ -10477,19 +10124,25 @@ impl DynPlugin for GatePlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let identity = ctx.require_at(&self.identity)?;
             let gate = self.gate.clone();
-            let branch = identity.branch_id();
-            dispatcher.subscribe(ctx, "gate", &["branch/end"], move |_event| {
-                let gate = gate.clone();
-                let branch = branch.clone();
-                Box::pin(async move {
-                    let mine = gate.target.lock().unwrap().as_deref() == Some(branch.as_str());
-                    if mine && gate.armed.swap(false, Ordering::SeqCst) {
-                        gate.entered.notify_one();
-                        gate.release.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            let branch = identity.identity().branch_id;
+            dispatcher.listen(
+                ctx,
+                "gate".to_owned(),
+                vec!["branch/end".to_owned()],
+                Arc::new(move |_event| {
+                    let _event = Arc::new(_event);
+                    let gate = gate.clone();
+                    let branch = branch.clone();
+                    Box::pin(async move {
+                        let mine = gate.target.lock().unwrap().as_deref() == Some(branch.as_str());
+                        if mine && gate.armed.swap(false, Ordering::SeqCst) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -10567,9 +10220,6 @@ async fn an_ancestors_end_closes_a_pending_end_whose_delivery_was_held() {
                 .await
         })
     };
-    // Stands in for the ancestor's end reaching the child's held end: its own
-    // commit only proves `end()` was polled, and the cascade that waits for
-    // the child runs on a task spawned from that commit's delivery.
     tokio::time::sleep(Duration::from_millis(300)).await;
     gate.release.notify_one();
     patient_for(
@@ -10868,8 +10518,6 @@ async fn tree_chain_queries_preserve_inherited_cuts_after_ending_and_restore() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A chain read pages on the queried branch, so a page that ends in an
-/// ancestor continues at that fact rather than restarting on the branch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_chain_read_continues_past_a_page_that_ended_in_an_ancestor() {
     let probe = Arc::new(Probe::default());
@@ -10934,9 +10582,6 @@ async fn a_chain_read_continues_past_a_page_that_ended_in_an_ancestor() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #1165: the tree's directory lists open lines and ended lines, `main`
-/// first, and an ended line's `endEvent` is its own `branch/end`, cascaded
-/// ends included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_directory_lists_open_and_cascade_ended_lines_with_their_end_events() {
     let probe = Arc::new(Probe::default());
@@ -11023,9 +10668,6 @@ async fn the_directory_lists_open_and_cascade_ended_lines_with_their_end_events(
     soon(agent.close()).await.unwrap();
 }
 
-/// #1165: a tool-sourced end commits while the turn that wrote it still runs;
-/// the directory reports the line as ending with its committed `branch/end`
-/// and a live head, then as ended with the same event and a fixed head.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_directory_reports_a_line_whose_end_is_pending_as_ending() {
     let probe = Arc::new(Probe::default());
@@ -11147,9 +10789,6 @@ async fn the_directory_reports_a_line_whose_end_is_pending_as_ending() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #1165: a host end commits `branch/end` and closes the line in one flow.
-/// While the close is held, the directory reports the line as ending with its
-/// own end event and a live head, before its ended row exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_directory_reports_a_host_end_as_ending_before_its_ended_row() {
     let probe = Arc::new(Probe::default());
@@ -11228,9 +10867,6 @@ async fn the_directory_reports_a_host_end_as_ending_before_its_ended_row() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #1165: a cascade end commits a descendant's own `branch/end`. While that
-/// descendant's close is held, the directory reports it as ending with its own
-/// end event, before its ended row exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_directory_reports_a_cascaded_end_as_ending_before_its_ended_row() {
     let probe = Arc::new(Probe::default());
@@ -11389,9 +11025,7 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
             .into()
         })
         .collect();
-    let batch = timeline
-        .append_batch_registered(inputs, |_| Ok(()))
-        .unwrap();
+    let batch = timeline.append_batch(inputs).unwrap();
     assert_eq!(
         timeline.sequence(),
         2,
@@ -11452,7 +11086,7 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(boundary, json!({"sequence":2}));
+    assert_eq!(boundary, json!(2));
     let invalid = wire
         .invoke(
             "batchEnd",
@@ -11473,8 +11107,8 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         native.batch_end(&key, 1).await.unwrap_err().to_string()
     );
     assert!(
-        wire.invoke("head", json!([["parity", "main"]]).into())
-            .is_err()
+        wire.invoke("head", json!(["not a key"]).into()).is_err(),
+        "a malformed call is refused"
     );
     let mut local = StoredEvent {
         event: batch[1].clone(),
@@ -11495,7 +11129,7 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(admitted, json!({"accepted":true}));
+    assert_eq!(admitted, serde_json::Value::Null);
     assert_eq!(native.head(&key).await.unwrap(), 3);
     wire.invoke("releaseSession", json!([{"sessionId":"parity"}]).into())
         .unwrap()
@@ -11516,7 +11150,6 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
     host.close().await.unwrap();
 }
 
-/// The tree's refusal code and message for a `TimelineTree` call.
 fn refusal(error: &Result<()>) -> (&'static str, String) {
     match error {
         Err(AgentError::BranchRefused { refusal, message }) => (refusal.code(), message.clone()),
@@ -11636,10 +11269,6 @@ async fn a_restore_reads_one_fact_for_a_multi_line_session_and_none_for_a_single
     soon(restored.close()).await.unwrap();
 }
 
-/// #1862: a fork's `session/forked` names no branch, and a fork that opened
-/// a line has more than one line, so restore reads that fact. The kind must
-/// answer before the branch, or every restart of such a fork panics
-/// (design §5, §20.20).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restore_of_a_fork_that_opened_a_line_keeps_the_root_default() {
     let store = Arc::new(MemoryTimelineStore::default());
@@ -11694,7 +11323,6 @@ async fn a_restore_of_a_fork_that_opened_a_line_keeps_the_root_default() {
         EventKind::InputMessage(InputMessageData::text("work on a", Some(InputMode::Queue))).into(),
     )
     .unwrap();
-    // A fork appends this after the copied facts; it carries no `branch`.
     main.append(EventKind::SessionForked(SessionForkedData {}).into())
         .unwrap();
     for timeline in [&a, &main] {
@@ -11719,10 +11347,6 @@ async fn a_restore_of_a_fork_that_opened_a_line_keeps_the_root_default() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #1862: an end whose final message fails to reach its parent must not be
-/// finalized, or restore skips the ended line and the message is lost. The line
-/// stays ending; the next restore delivers the message once under the id the
-/// end derives, and a second restore writes nothing (design §10, §20.26b).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_end_whose_final_message_fails_is_delivered_by_the_next_restore() {
     let store = Arc::new(TestStore::default());
@@ -11768,8 +11392,6 @@ async fn an_end_whose_final_message_fails_is_delivered_by_the_next_restore() {
         0,
         "the failed delivery left nothing on the parent"
     );
-    // A store that publishes an error faults the Session, so its close is the
-    // point where the end has settled.
     let _ = soon(session.close()).await;
     assert!(
         session.ended_head(&line).is_none(),
@@ -11823,11 +11445,6 @@ async fn an_end_whose_final_message_fails_is_delivered_by_the_next_restore() {
     soon(again.close()).await.unwrap();
 }
 
-/// #1862: a final message the store refused is a state of the line, not a
-/// one-shot error. A later end answers the same failure while the store still
-/// refuses and retries the delivery once it reads again, under the id
-/// `branch/end` derives, so the message arrives once and the line is recorded
-/// as ended (design §10, §20.26b).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_end_retries_an_undelivered_final_message() {
     let store = Arc::new(TestStore::default());
@@ -11872,8 +11489,6 @@ async fn a_second_end_retries_an_undelivered_final_message() {
         soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
     let third =
         soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
-    // Bounded: a caller left waiting, or a line never recorded as ended, fails
-    // here instead of stalling the suite.
     soon(async {
         while session.ended_head(&line).is_none() {
             tokio::task::yield_now().await;
@@ -11897,16 +11512,9 @@ async fn a_second_end_retries_an_undelivered_final_message() {
         session.ended_head(&line).is_some(),
         "the line is recorded as ended"
     );
-    // The refused deliveries stay in the tree's cleanup errors, which close
-    // reports.
     let _ = soon(agent.close()).await;
 }
 
-/// #1862: ending a line whose descendant still owes a final message answers
-/// instead of waiting. The cascade retries the descendant; because the parent
-/// is ending, the delivery answers `branch_ended` and the descendant is
-/// recorded as ended, then the ancestor's own end completes (design §10,
-/// §20.26b).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ending_the_parent_of_a_line_with_an_undelivered_message_answers() {
     let store = Arc::new(TestStore::default());
@@ -12080,9 +11688,6 @@ async fn a_user_opened_line_records_its_own_source() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A line the user opened reads the end rule it lives under: the line cannot
-/// end itself and the user ends it, which no move changes, and the note that
-/// makes it the default branch states the rule once (design §4, §12.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_user_opened_line_states_the_end_rule_that_never_changes() {
     let probe = Arc::new(Probe::default());
@@ -12138,9 +11743,6 @@ async fn a_default_branch_that_was_a_tool_line_stops_sending_its_idle_notice() {
         .await
         .unwrap();
     let line = open_line(&session, "work alone").await;
-    // The opening turn ends without a word, so its idle notice is what a line
-    // that is not the default branch sends; wait for it to land so the count
-    // below is a baseline rather than a race.
     until_events(&session, "main", |events| {
         !blocks_with(events, "<dim-branch-idle").is_empty()
     })
@@ -12175,11 +11777,6 @@ async fn a_default_branch_that_was_a_tool_line_stops_sending_its_idle_notice() {
     .last()
     .expect("the turn ended")
     .sequence;
-    // The ordering point. The line's dispatcher runs its subscribers before it
-    // reports the sequence, so reaching this `turn/end` means BranchLine folded
-    // it and queued its idle decision; the parent block below is written by the
-    // same writer later in that queue, so by the time it lands the idle decision
-    // has been decided.
     let mut dispatched = session.dispatch_watch(&line).unwrap();
     while dispatched.borrow().sequence < turn_end {
         dispatched.changed().await.unwrap();
@@ -12202,10 +11799,6 @@ async fn a_default_branch_that_was_a_tool_line_stops_sending_its_idle_notice() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A note a move writes survives the line's next compaction: the tool line the
-/// move makes the default branch, the tool line it displaced, a line the user
-/// opened, and the root, which gets no note and so keeps no block with a
-/// parent (design §5, §12.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_switched_line_keeps_its_identity_after_a_compaction() {
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -12215,7 +11808,7 @@ async fn a_switched_line_keeps_its_identity_after_a_compaction() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -12230,8 +11823,6 @@ async fn a_switched_line_keeps_its_identity_after_a_compaction() {
         .await
         .unwrap();
 
-    // The tool line the first move makes the default branch, and the tool line
-    // the next move displaces it with.
     let line = open_line(&session, "the parser race").await;
     let other = open_line(&session, "the renderer race").await;
     switch(&session, &line).await;
@@ -12259,7 +11850,6 @@ async fn a_switched_line_keeps_its_identity_after_a_compaction() {
     );
     assert!(!note.1, "the note is live");
 
-    // The tool line the next move displaces.
     switch(&session, &other).await;
     owed_notes(&session, &line, 2).await;
     compact_line(&session, &line).await;
@@ -12293,7 +11883,6 @@ async fn a_switched_line_keeps_its_identity_after_a_compaction() {
     );
     assert!(!note.1, "the note is live");
 
-    // A line the user opened, which the move makes the default branch.
     let cut = idle_cut(&session, "main").await;
     let opened = soon(session.branch(
         "main".into(),
@@ -12334,8 +11923,6 @@ async fn a_switched_line_keeps_its_identity_after_a_compaction() {
     assert!(!note.0.contains("Your purpose, as"), "{}", note.0);
     assert!(!note.1, "the note is live");
 
-    // The root: a move back to it writes no note, so its compaction replays no
-    // identity block and the note it would carry names no parent.
     switch(&session, "main").await;
     compact_line(&session, "main").await;
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -12379,10 +11966,6 @@ async fn a_switched_line_keeps_its_identity_after_a_compaction() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A mid-turn compaction replaces the turn's executed tool exchange and pins
-/// its `tool:branch` input ahead of the replayed roster: the pinned command
-/// must not run again, its turn's next invocation echoes the note, and a later
-/// turn that submits the same text still runs once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pinned_branch_command_is_not_replayed_after_a_compaction() {
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -12392,7 +11975,7 @@ async fn a_pinned_branch_command_is_not_replayed_after_a_compaction() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -12540,9 +12123,6 @@ async fn a_pinned_branch_command_is_not_replayed_after_a_compaction() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #1862: a tool line's purpose is the structured prompt its `branch/create`
-/// recorded, so a move and a compaction restate every paragraph and the
-/// escaped characters byte for byte (design §12.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_multi_paragraph_purpose_survives_a_move_and_a_compaction() {
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -12552,7 +12132,7 @@ async fn a_multi_paragraph_purpose_survives_a_move_and_a_compaction() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -12608,12 +12188,6 @@ async fn a_multi_paragraph_purpose_survives_a_move_and_a_compaction() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A move appends one note at the end of the line's own history, so everything
-/// the line had before it is unchanged: that is what keeps the new default
-/// branch's cached request prefix intact (design §7.3).
-/// Whether the input carrying the latest `branch:line` block has its
-/// `input/applied`, so a page read after it holds both the write and its
-/// application.
 fn identity_block_applied(events: &[Arc<AgentEvent>]) -> bool {
     let Some(at) = events.iter().rposition(|event| match &event.kind {
         EventKind::InputMessage(data) => data.blocks.iter().any(
@@ -12680,9 +12254,6 @@ async fn a_move_leaves_the_new_default_branchs_prefix_unchanged() {
     soon(agent.close()).await.unwrap();
 }
 
-/// The number of status notes each line holds, by the line they are on. A note
-/// is a `branch:line` block with a `default` attribute; a birth identity has
-/// none, so this counts only what a move wrote.
 async fn default_notes(session: &Session, lines: &[&str]) -> Vec<(String, usize)> {
     let mut counted = Vec::new();
     for line in lines {
@@ -12696,8 +12267,6 @@ async fn default_notes(session: &Session, lines: &[&str]) -> Vec<(String, usize)
     counted
 }
 
-/// §20.21: every participant of a move that is not the root receives exactly
-/// one note, and the root receives none in either direction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_move_writes_one_note_per_participant_that_is_not_the_root() {
     let probe = Arc::new(Probe::default());
@@ -12772,11 +12341,6 @@ async fn a_move_writes_one_note_per_participant_that_is_not_the_root() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.21, §12.1: two moves committed before a writer runs still earn one note
-/// each, in commit order, and the line's next request carries its latest note.
-/// The note test above waits for each note before the next move; this one does
-/// not. One worker thread, so both moves commit before the writer is scheduled:
-/// that is the order that left a line with no note at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn moves_that_overtake_their_writer_each_reach_their_participants() {
     let probe = Arc::new(Probe::default());
@@ -12860,10 +12424,6 @@ async fn moves_that_overtake_their_writer_each_reach_their_participants() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.21: a move answers only once its fact is durable. While the store holds
-/// the batch, the tree keeps the old default and a conflicting end waits; the
-/// committed move answers, and the end is then refused because the line it
-/// would end is now the default branch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_move_answers_only_after_its_fact_is_durable() {
     let store = Arc::new(TestStore::default());
@@ -12873,8 +12433,6 @@ async fn a_move_answers_only_after_its_fact_is_durable() {
         .unwrap();
     let line = open_line(&session, "continue on").await;
     let tree = session.session_service::<TimelineTree>().unwrap();
-    // The line's turn and its parent's roster writes settle before the store
-    // is armed, so the held batch is the move's own.
     tokio::time::sleep(Duration::from_millis(50)).await;
     store.hold_next_default("main");
     let mut moved = Box::pin(tree.set_default_branch(
@@ -12917,9 +12475,6 @@ async fn a_move_answers_only_after_its_fact_is_durable() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.21: a move whose transaction fails answers its error and changes
-/// nothing: the tree keeps the old default, no participant is told, and a
-/// restart reads the old default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_move_whose_write_fails_changes_nothing() {
     let store = Arc::new(TestStore::default());
@@ -12930,8 +12485,6 @@ async fn a_move_whose_write_fails_changes_nothing() {
     let session_id = session.id().to_owned();
     let line = open_line(&session, "stay on main").await;
     let tree = session.session_service::<TimelineTree>().unwrap();
-    // The line's turn and its parent's roster writes settle before the store
-    // is armed, so the held batch is the move's own.
     tokio::time::sleep(Duration::from_millis(50)).await;
     store.hold_next_default("main");
     let mut moved = Box::pin(tree.set_default_branch(
@@ -12957,8 +12510,6 @@ async fn a_move_whose_write_fails_changes_nothing() {
         [("main".to_owned(), 0), (line.clone(), 0)],
         "a failed move writes no note"
     );
-    // A store that publishes an error faults the Session; its close is where
-    // the failed batch has settled.
     let _ = soon(session.close()).await;
     let _ = soon(agent.close()).await;
     let restored = MinimalHost::start(&builder_with_store(
@@ -12979,9 +12530,6 @@ async fn a_move_whose_write_fails_changes_nothing() {
     soon(restored.close()).await.unwrap();
 }
 
-/// §20.20, last sentence: a recorded target that is a plugin line or was
-/// created through a client before the upgrade answers the root, as one that
-/// has ended does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restore_falls_back_to_the_root_for_a_target_it_cannot_select() {
     for source in [
@@ -13068,8 +12616,6 @@ async fn a_restore_falls_back_to_the_root_for_a_target_it_cannot_select() {
     }
 }
 
-/// §20.20: a recorded target that has ended answers the root, because a move
-/// can never select a line that is already ending or ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restore_falls_back_to_the_root_for_a_target_that_has_ended() {
     let store = Arc::new(MemoryTimelineStore::default());
@@ -13163,9 +12709,6 @@ async fn a_restore_falls_back_to_the_root_for_a_target_that_has_ended() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.21: each refusal of a move writes nothing. The four cases are the line
-/// already holding the role, a plugin line, an ended line and a line whose own
-/// end has committed but whose close is still ahead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_refusal_of_a_move_writes_nothing() {
     let probe = Arc::new(Probe::default());
@@ -13248,9 +12791,6 @@ async fn every_refusal_of_a_move_writes_nothing() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.25: after two moves no stale instruction is left. The root holds no
-/// note, A holds the note saying it lost the role, and A's end is refused while
-/// it is B's ancestor and admitted once the root holds the role again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_former_default_branch_keeps_no_stale_instruction_and_ends_after_a_move_back() {
     let probe = Arc::new(Probe::default());
@@ -13360,8 +12900,6 @@ async fn a_former_default_branch_keeps_no_stale_instruction_and_ends_after_a_mov
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.23, second half: once another line holds the role, the former tool line
-/// sends its idle notice again and may end itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_former_default_branch_resumes_its_idle_notice_and_may_end_itself() {
     let probe = Arc::new(Probe::default());
@@ -13422,10 +12960,6 @@ async fn a_former_default_branch_resumes_its_idle_notice_and_may_end_itself() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.26: a switch and an end are admitted in one order, and the refused one
-/// writes nothing. The order is the order the two calls are made in: a switch
-/// makes B the default branch, which puts A above it, and an end of A ends every
-/// line below it, so whichever call completes first decides the other's answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_switch_and_an_end_admit_in_one_order_and_the_refusal_writes_nothing() {
     for end_first in [true, false] {
@@ -13505,10 +13039,6 @@ async fn a_switch_and_an_end_admit_in_one_order_and_the_refusal_writes_nothing()
     }
 }
 
-/// §20.28, the tree half: a line whose stored source is `host`, as a client's
-/// pre-upgrade `session.branch_create` row wrote it, is refused as a target with
-/// `branch_not_selectable`, and a line opened with `User` is accepted. The
-/// storage half is `a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pre_upgrade_host_line_is_refused_and_a_user_line_is_accepted() {
     let probe = Arc::new(Probe::default());
@@ -13577,8 +13107,6 @@ async fn a_pre_upgrade_host_line_is_refused_and_a_user_line_is_accepted() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.26a: a switch and a tool line's own end are admitted in one order, and a
-/// refused end writes no `branch/end` and no final message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_switch_and_a_tool_lines_end_admit_in_one_order_without_a_refused_ones_message() {
     for end_first in [true, false] {
@@ -13654,9 +13182,6 @@ async fn a_switch_and_a_tool_lines_end_admit_in_one_order_without_a_refused_ones
     }
 }
 
-/// §20.26b: a tool end's final message survives a stop between its `branch/end`
-/// and the parent's steer. Restore delivers it once, and a second restart writes
-/// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_delivers_a_tool_ends_final_message_exactly_once() {
     let store = Arc::new(MemoryTimelineStore::default());
@@ -13805,12 +13330,6 @@ async fn a_restart_delivers_a_tool_ends_final_message_exactly_once() {
     soon(again.close()).await.unwrap();
 }
 
-/// §5: a clean restart writes nothing. After `main -> B -> C -> D` has
-/// settled, B's latest note says it handed the role to C and C's says it
-/// handed it to D, while the fact names D: neither B nor C took part in
-/// `C -> D`. A restart compares each line's own role with the tree and finds
-/// them in agreement, so B keeps the counterpart its own note named instead
-/// of gaining one that names D.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clean_restart_writes_no_status_note() {
     let store = Arc::new(MemoryTimelineStore::default());
@@ -13893,11 +13412,6 @@ async fn a_clean_restart_writes_no_status_note() {
     soon(again.close()).await.unwrap();
 }
 
-/// The `<dim-branch-line>` note origin/main (fc46080) wrote when a tool line
-/// became the default branch, rendered by its own `status_note` and
-/// `tool_line_body`: the birth bullet forbids opening lines, and the change
-/// names no right to open one. `{line}`, `{parent}` and `{prompt}` stand where
-/// that code substituted them.
 const OLD_TOOL_NOTE: &str = r#"<dim-branch-line branch="{line}" parent="{parent}" source="tool" default="true">
 You are line {line} of this session. Line {parent} opened you at this point of its history to work in parallel with it. You are the same agent as {parent}: everything above is your own history, and you continue from here on your own line. {parent} keeps working on its line; you can read its work after this point, and it can read yours. Messages above that were addressed to {parent}, such as its list of open lines, are {parent}'s, not yours.
 
@@ -13914,17 +13428,12 @@ How you work with {parent}:
 This line is now the session's default branch, switched from line {parent}. While this block is your latest one: answer the user here; you send no automatic idle notice to {parent}; you cannot call end on yourself. Line {parent} stays open and keeps the lines it opened.
 </dim-branch-line>"#;
 
-/// The same for a line the user opened.
 const OLD_USER_NOTE: &str = r#"<dim-branch-line branch="{line}" parent="{parent}" source="user" default="true">
 You are line {line} of this session, opened by the user from line {parent} at this point of its history. You are the same agent as {parent}: everything above is your own history, and you continue from here on your own line, in parallel with {parent}. You can read {parent}'s work after this point. Unless the user makes this line the default branch, you cannot call end on yourself. Messages above that were addressed to {parent} are {parent}'s, not yours. The message after this one is from the user for this line.
 
 The user has now made this line the session's default branch, switched from line {parent}. While this block is your latest one: answer the user here; you cannot call end on yourself; the user ends this line. Line {parent} stays open and keeps the lines it opened.
 </dim-branch-line>"#;
 
-/// §5: a Session that moved its default branch under the older rule keeps that
-/// note on the line, and the tool admits its `create` while the note still
-/// forbids it. The load replaces it once, before the line's first request, and a
-/// second load writes nothing.
 async fn a_stale_note_is_replaced_once(old: &str, user: bool) {
     let purpose = "the purpose of B";
     let first = Arc::new(MemoryTimelineStore::default());
@@ -13962,8 +13471,6 @@ async fn a_stale_note_is_replaced_once(old: &str, user: bool) {
     soon(session.close()).await.unwrap();
     soon(agent.close()).await.unwrap();
 
-    // The store now holds the Session as the older code left it: B's latest
-    // note is the one that code wrote, byte for byte.
     let old = old
         .replace("{line}", &b)
         .replace("{parent}", "main")
@@ -13991,8 +13498,6 @@ async fn a_stale_note_is_replaced_once(old: &str, user: bool) {
     })
     .await;
 
-    // The writer is held, so only the load can write the note it owes, and the
-    // line's first request still carries it.
     let mut held = dim_agent_capabilities::timeline_tree::testing::hold_writers(&id);
     let agent = MinimalHost::start(&builder_with_store(
         &Arc::new(Probe::default()),
@@ -14069,29 +13574,23 @@ async fn a_stale_note_is_replaced_once(old: &str, user: bool) {
     soon(third.close()).await.unwrap();
 }
 
-/// §5: the reviewer's case. A tool line was made the default branch under the
-/// older rule, so its stored note forbids the `create` the tool now admits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tool_lines_note_from_older_rules_is_replaced_once_at_load() {
     a_stale_note_is_replaced_once(OLD_TOOL_NOTE, false).await;
 }
 
-/// §5: the same for a line the user opened and made the default branch under
-/// the older rule.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_user_lines_note_from_older_rules_is_replaced_once_at_load() {
     a_stale_note_is_replaced_once(OLD_USER_NOTE, true).await;
 }
 
-/// A Session whose model compacts, over `store`, for a test that restarts it:
-/// the summary strategy [`Compact`] and the hosts the branch tool needs.
 fn compacting_builder(store: Arc<dyn TimelineStore>) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -14104,10 +13603,6 @@ fn compacting_builder(store: Arc<dyn TimelineStore>) -> AgentBuilder {
     builder
 }
 
-/// A Session stored before the roster took its own key keeps the root's roster
-/// under `branch:line`; its first load under the new code retires that key,
-/// writes the roster under `branch:roster`, and a second load writes neither
-/// (design §7.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_roots_roster_from_before_the_key_split_is_retired_at_load() {
     let first = Arc::new(MemoryTimelineStore::default());
@@ -14128,8 +13623,6 @@ async fn the_roots_roster_from_before_the_key_split_is_retired_at_load() {
     soon(session.close()).await.unwrap();
     soon(agent.close()).await.unwrap();
 
-    // The stored Session as the code before the key split left it: `main`'s
-    // roster stands under `branch:line`, and no line holds `branch:roster`.
     let second = Arc::new(MemoryTimelineStore::default());
     copy_session(&first, &second, &id, |branch, mut records| {
         for record in &mut records {
@@ -14230,13 +13723,6 @@ async fn the_roots_roster_from_before_the_key_split_is_retired_at_load() {
     soon(third.close()).await.unwrap();
 }
 
-/// §20.24a: a move that stopped between its fact and its notes is completed at
-/// load. The first move runs live, so B holds the note production wrote; the
-/// second move's fact is appended to the root by hand, with no note beside it,
-/// which is what a daemon that stopped right after the commit leaves. After the
-/// restart B gets its `default="false"` note and C its `default="true"` one, C's
-/// names B from the fact's `from`, `main` gets none, and a second restart writes
-/// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_move_that_stopped_between_its_fact_and_its_notes_is_completed_at_load() {
     let store = Arc::new(MemoryTimelineStore::default());
@@ -14268,8 +13754,6 @@ async fn a_move_that_stopped_between_its_fact_and_its_notes_is_completed_at_load
     soon(session.close()).await.unwrap();
     soon(agent.close()).await.unwrap();
 
-    // The store now holds a completed first move. The second move's fact is the
-    // one write the stopped daemon made.
     {
         let root_store: Arc<dyn TimelineStore> = store.clone();
         let head = root_store
@@ -14386,10 +13870,6 @@ async fn a_move_that_stopped_between_its_fact_and_its_notes_is_completed_at_load
     soon(again.close()).await.unwrap();
 }
 
-/// §5, §20.24a: a restored line owes its note before it can answer a
-/// request. The store holds a durable `main -> B` fact and no note, and B's
-/// restored writer is stopped at the seam, so only the load can write it; the
-/// first request B builds already carries it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restore_writes_the_owed_note_before_the_line_answers() {
     let store = Arc::new(MemoryTimelineStore::default());
@@ -14408,8 +13888,6 @@ async fn a_restore_writes_the_owed_note_before_the_line_answers() {
     soon(session.close()).await.unwrap();
     soon(agent.close()).await.unwrap();
 
-    // The store now holds the moved fact and no note beside it, which is what
-    // a daemon that stopped right after the commit leaves.
     {
         let root_store: Arc<dyn TimelineStore> = store.clone();
         let key = TimelineKey {
@@ -14479,9 +13957,6 @@ async fn a_restore_writes_the_owed_note_before_the_line_answers() {
     soon(agent.close()).await.unwrap();
 }
 
-/// The first model request a line prepared after its latest `branch/resume`,
-/// with its sequence: requests before the resume are the previous
-/// generation's.
 fn request_after_resume(events: &[Arc<AgentEvent>]) -> Option<(u64, &ContextPrepareData)> {
     let resume = events
         .iter()
@@ -14492,7 +13967,6 @@ fn request_after_resume(events: &[Arc<AgentEvent>]) -> Option<(u64, &ContextPrep
     })
 }
 
-/// The status notes a line holds, in commit order.
 fn status_notes(events: &[Arc<AgentEvent>]) -> Vec<String> {
     blocks_with(events, "<dim-branch-line ")
         .into_iter()
@@ -14500,8 +13974,6 @@ fn status_notes(events: &[Arc<AgentEvent>]) -> Vec<String> {
         .collect()
 }
 
-/// Waits, bounded, for `line` to hold `count` status notes; a line left owing
-/// one fails here with what it holds instead of stalling the suite.
 async fn owed_notes(session: &Session, line: &str, count: usize) -> Vec<String> {
     for _ in 0..600 {
         let notes = status_notes(&local_events(session, line).await);
@@ -14517,8 +13989,6 @@ async fn owed_notes(session: &Session, line: &str, count: usize) -> Vec<String> 
     );
 }
 
-/// Waits, bounded, for the tree to answer `line` as the default branch: an
-/// admitted `branch/default` settles even when its caller went away.
 async fn answers_default(tree: &TimelineTree, line: &str) {
     for _ in 0..600 {
         if tree.default_branch().is_ok_and(|default| default == line) {
@@ -14531,8 +14001,6 @@ async fn answers_default(tree: &TimelineTree, line: &str) {
     );
 }
 
-/// Waits, bounded, for the tree to record `line` as ended: an admitted end
-/// settles even when its caller went away.
 async fn records_end(session: &Session, line: &str) {
     for _ in 0..600 {
         if session.ended_head(line).is_some() {
@@ -14543,13 +14011,6 @@ async fn records_end(session: &Session, line: &str) {
     panic!("line {line} was never recorded as ended: an admitted end must settle under the tree");
 }
 
-/// §20.21: a move that commits in the window between a line becoming
-/// selectable and its writer starting still owes that line its note, and a
-/// queued move keeps its own role and counterpart: `main -> B -> C -> B`
-/// leaves B a `true` note naming `main`, a `false` one naming C and a `true`
-/// one naming C, in that order. The writer is stopped at a test seam, so the
-/// three moves are committed while the lines are ready and unstarted, not by
-/// racing them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_move_committed_before_its_writer_starts_still_owes_its_note() {
     let probe = Arc::new(Probe::default());
@@ -14648,9 +14109,6 @@ async fn a_move_committed_before_its_writer_starts_still_owes_its_note() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.21: a move whose caller goes away after `branch/default` is admitted
-/// settles under the tree: the fact commits, the default moves, the target is
-/// protected from `end`, and its note is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_move_cancelled_after_admission_settles_under_the_tree() {
     let store = Arc::new(TestStore::default());
@@ -14660,8 +14118,6 @@ async fn a_move_cancelled_after_admission_settles_under_the_tree() {
         .unwrap();
     let line = open_line(&session, "switched while cancelled").await;
     let tree = session.session_service::<TimelineTree>().unwrap();
-    // The line's turn and its parent's roster writes settle before the store is
-    // armed, so the held batch is the move's own.
     tokio::time::sleep(Duration::from_millis(50)).await;
     store.hold_next_default("main");
     let mut moved = Box::pin(tree.set_default_branch(
@@ -14695,10 +14151,6 @@ async fn a_move_cancelled_after_admission_settles_under_the_tree() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.21: a publication that fails after the caller went away still changes
-/// nothing, and the tree keeps the admitted operation's guard until it has
-/// settled: the next move waits for that settlement and then answers the
-/// faulted root's error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_move_whose_publication_fails_keeps_the_tree_until_it_settles() {
     let store = Arc::new(TestStore::default());
@@ -14734,9 +14186,6 @@ async fn a_cancelled_move_whose_publication_fails_keeps_the_tree_until_it_settle
             .is_err(),
         "a second move must wait for the admitted one to settle"
     );
-    // The failed batch faults the Session; its close is where it has settled.
-    // Arm the close window before the failure so the supervisor's close cannot
-    // pass `release_session` first.
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     *store.close_window.lock().unwrap() =
@@ -14813,10 +14262,6 @@ async fn a_cancelled_move_whose_publication_fails_keeps_the_tree_until_it_settle
     let _ = soon(agent.close()).await;
 }
 
-/// §20.26b: the one end path whose settlement the caller's future owned is a
-/// refused end's retried final message. Once that retry's input is admitted,
-/// the tree finishes the end even if the caller goes away: the line is
-/// recorded, the message is delivered once, and a later end answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_end_retry_cancelled_after_admission_settles_under_the_tree() {
     let store = Arc::new(TestStore::default());
@@ -14881,15 +14326,9 @@ async fn an_end_retry_cancelled_after_admission_settles_under_the_tree() {
         matches!(again, Err(AgentError::BranchEnded(_))),
         "a later end answers once the tree recorded the end: {again:?}"
     );
-    // The refused first delivery stays in the tree's cleanup errors, which
-    // close reports.
     let _ = soon(agent.close()).await;
 }
 
-/// §20.21: a close that starts while an admitted move's batch is still held
-/// waits for that settlement, answers within a bound once the store settles
-/// the batch, and a restore reads the fact the store committed. A batch that
-/// fails changes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_close_waits_for_an_admitted_move_and_a_restore_reads_its_fact() {
     let store = Arc::new(TestStore::default());
@@ -14944,9 +14383,6 @@ async fn a_close_waits_for_an_admitted_move_and_a_restore_reads_its_fact() {
     );
 }
 
-/// Opens a line, holds the next `branch/default` its move writes and answers
-/// the line once that move's batch sits in the store, admitted and unsettled,
-/// with its caller gone: the tree owns what happens to it.
 async fn move_admitted_while_held(session: &Session, store: &Arc<TestStore>) -> String {
     let line = open_line(session, "moved while closing").await;
     let tree = session.session_service::<TimelineTree>().unwrap();
@@ -14966,8 +14402,6 @@ async fn move_admitted_while_held(session: &Session, store: &Arc<TestStore>) -> 
     line
 }
 
-/// Restores `id` over `store` once its Session is closed and answers the
-/// default branch: what a restart reads from the facts the store holds.
 async fn restore_default(store: &Arc<TestStore>, id: &str) -> String {
     let restored = MinimalHost::start(&builder_with_store(
         &Arc::new(Probe::default()),
@@ -14984,8 +14418,6 @@ async fn restore_default(store: &Arc<TestStore>, id: &str) -> String {
     default
 }
 
-/// The branch tool's configuration with a Session cap, as the design's cap
-/// cases state it.
 fn capped(max_open_lines: usize) -> BranchToolConfig {
     BranchToolConfig {
         max_open_lines: Some(max_open_lines),
@@ -14993,8 +14425,6 @@ fn capped(max_open_lines: usize) -> BranchToolConfig {
     }
 }
 
-/// Moves the Session's conversation to `line` and answers once the move is
-/// durable; a participant's note may still be on its way.
 async fn switch(session: &Session, line: &str) {
     soon(session.set_default_branch(
         line,
@@ -15006,9 +14436,6 @@ async fn switch(session: &Session, line: &str) {
     .unwrap();
 }
 
-/// The head of `line` while it is idle: a committed boundary, so a turn that
-/// starts afterwards cannot leave the position inside an unfinished model
-/// output.
 async fn idle_cut(session: &Session, line: &str) -> u64 {
     soon(session.idle(line)).await.unwrap();
     session.sequence(line).unwrap()
@@ -15017,8 +14444,6 @@ async fn idle_cut(session: &Session, line: &str) -> u64 {
 const NOT_OPENER: &str = "Only the root and the default branch open lines. Tell one of them if more parallel work is needed.";
 const LIMIT_REACHED: &str = "This Session holds its limit of open lines. Continue on this line, or end one of its open lines first.";
 
-/// The branch tool's own `create`, called as a tool call so a test can hold the
-/// tree and stop the call at its admission, or let it answer there.
 async fn open_with_tool(
     probe: &Probe,
     opener: &str,
@@ -15031,30 +14456,36 @@ async fn open_with_tool(
         .unwrap()
         .clone()
         .expect("the Session registers its tools");
-    // A read takes in what is registered now, so the tool is in the snapshot.
-    registry.definitions();
-    let tool = registry.contributed("branch").expect("the branch tool");
-    tool.handler
-        .execute(
-            ToolCall {
-                id: "call".into(),
-                name: "branch".into(),
-                input: serde_json::json!({"action": "create", "prompt": prompt, "at": at})
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
+    let declarations = registry.declarations();
+    let root = rutis::Ctx::root().unwrap();
+    let adoption = registry
+        .adopt(&root, declarations.tools, declarations.sources)
+        .expect("branch tool adopted")
+        .adoption;
+    registry
+        .run(
+            dim_agent_capabilities::tool_registry::RunCall {
+                adoption,
+                call: ToolCall {
+                    id: "call".into(),
+                    name: "branch".into(),
+                    input: serde_json::json!({"action": "create", "prompt": prompt, "at": at})
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+                caller: ToolExecutionContext {
+                    turn_id: "turn".into(),
+                    request_id: "request".into(),
+                    branch_id: opener.into(),
+                },
             },
-            ToolExecutionContext {
-                turn_id: "turn".into(),
-                request_id: "request".into(),
-                branch_id: opener.into(),
-            },
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
         )
         .await
+        .map_err(|error| HostError::failed(error.to_string()))
 }
 
-/// The refusal a tool call answers, as the tool's structured error.
 fn tool_refusal(result: &ToolResult) -> (String, String) {
     let structured = result.structured_content.clone().unwrap_or_default();
     let field = |name: &str| {
@@ -15067,7 +14498,6 @@ fn tool_refusal(result: &ToolResult) -> (String, String) {
     (field("error"), field("message"))
 }
 
-/// The `branch/create` facts a line holds.
 fn creates(events: &[Arc<AgentEvent>]) -> usize {
     events
         .iter()
@@ -15075,9 +14505,6 @@ fn creates(events: &[Arc<AgentEvent>]) -> usize {
         .count()
 }
 
-/// §20.29: the root opens a line while another line is the default branch, so
-/// the new line starts from the root's history at the cut the root names,
-/// reports to the root, and the default branch hears nothing about it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_root_opens_a_line_while_another_line_is_default() {
     let probe = Arc::new(Probe::default());
@@ -15085,8 +14512,6 @@ async fn the_root_opens_a_line_while_another_line_is_default() {
     let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
-    // C inherits the root's history through a completed turn: the cut ends a
-    // committed batch, so no later turn can split it.
     soon(session.submit("first turn".into(), InputMode::Queue, "main"))
         .await
         .unwrap();
@@ -15178,8 +14603,6 @@ async fn the_root_opens_a_line_while_another_line_is_default() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.23: the current default branch opens a line of its own, which reports to
-/// it and not to the root. The note a move writes on it states the rule.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_default_branch_opens_a_line() {
     let probe = Arc::new(Probe::default());
@@ -15236,8 +14659,6 @@ async fn the_default_branch_opens_a_line() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.32: every line but the two openers is refused `create` and writes
-/// nothing. A former default branch keeps its lines, messages and reads them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_former_default_branch_keeps_its_lines_and_opens_none() {
     let probe = Arc::new(Probe::default());
@@ -15315,7 +14736,6 @@ async fn a_former_default_branch_keeps_its_lines_and_opens_none() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.32: a plugin line is never an opener, whatever it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plugin_line_never_opens_a_line() {
     let probe = Arc::new(Probe::default());
@@ -15340,8 +14760,6 @@ async fn a_plugin_line_never_opens_a_line() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.3, §20.32: a tool line that is not the default branch is refused and
-/// writes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_line_still_cannot_open_a_line() {
     let probe = Arc::new(Probe::default());
@@ -15366,8 +14784,6 @@ async fn a_tool_line_still_cannot_open_a_line() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.30: continuing on tool children does not fill the cap, because the
-/// default branch and its ancestors do not count.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_cap_does_not_count_the_default_branch_or_its_ancestors() {
     let probe = Arc::new(Probe::default());
@@ -15402,8 +14818,6 @@ async fn the_cap_does_not_count_the_default_branch_or_its_ancestors() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.31: a switch that leaves the Session over the cap refuses new opens and
-/// closes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_switch_over_the_cap_closes_nothing() {
     let probe = Arc::new(Probe::default());
@@ -15433,8 +14847,6 @@ async fn a_switch_over_the_cap_closes_nothing() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.34: a switch that frees a slot admits the next open, and nothing is
-/// closed to free it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_switch_that_frees_a_slot_admits_the_next_open() {
     let probe = Arc::new(Probe::default());
@@ -15461,9 +14873,6 @@ async fn a_switch_that_frees_a_slot_admits_the_next_open() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.33 and §20.35: the cap is charged where the line is reserved, so the
-/// last slot admits one open only, and a reservation holds a slot before its
-/// line publishes and frees it when the creation fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_cap_is_refused_under_the_tree_lock() {
     let probe = Arc::new(Probe::default());
@@ -15561,10 +14970,6 @@ async fn the_cap_is_refused_under_the_tree_lock() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §6.1, §14: an open decides in one order with every move and end. The root's
-/// `create` is called while `A → main` holds the tree lock, before its fact is
-/// published: the open waits, and then counts A as off the protected path, so
-/// the cap refuses it. The refusal writes nothing and adds no line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_open_after_a_move_waits_and_counts_the_moves_result() {
     let store = Arc::new(TestStore::default());
@@ -15623,9 +15028,6 @@ async fn an_open_after_a_move_waits_and_counts_the_moves_result() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §6.1, §14: the same order for the opener. `B` holds the role and opens a line
-/// while `B → main` holds the tree lock: once the move settles, `B` is no longer
-/// an opener, and the refusal writes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_open_from_the_moving_line_is_refused_once_the_move_settles() {
     let store = Arc::new(TestStore::default());
@@ -15685,8 +15087,6 @@ async fn an_open_from_the_moving_line_is_refused_once_the_move_settles() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §6.1, §14: the guard covers the admission only. A child whose build is paused
-/// after its reservation does not keep a later move from settling.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_paused_build_does_not_hold_the_tree_lock() {
     let probe = Arc::new(Probe::default());
@@ -15731,9 +15131,6 @@ async fn a_paused_build_does_not_hold_the_tree_lock() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §6.1, §20.31: an open admitted before a move stands. It counts after the
-/// move, which can leave the Session over the cap, and the next open is what
-/// refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_open_admitted_before_a_move_still_stands() {
     let probe = Arc::new(Probe::default());
@@ -15761,8 +15158,6 @@ async fn an_open_admitted_before_a_move_still_stands() {
     soon(agent.close()).await.unwrap();
 }
 
-/// The opener's two keys stay apart: a line that is not the root keeps the
-/// identity its move wrote and the roster of the lines it opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_opener_that_is_not_the_root_keeps_its_identity_and_its_roster() {
     let probe = Arc::new(Probe::default());
@@ -15816,8 +15211,6 @@ async fn an_opener_that_is_not_the_root_keeps_its_identity_and_its_roster() {
     soon(agent.close()).await.unwrap();
 }
 
-/// §20.3a, second half: a line the user opened that becomes the default branch
-/// opens a tool line, lists it, messages and reads it, and its notices reach it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_user_opened_default_branch_coordinates_the_line_it_opens() {
     let probe = Arc::new(Probe::default());
@@ -15878,8 +15271,6 @@ async fn a_user_opened_default_branch_coordinates_the_line_it_opens() {
     soon(agent.close()).await.unwrap();
 }
 
-/// The status note and the roster are two keys: neither block retires the
-/// other, on the way into the role and on the way out (design §7.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_status_note_and_a_live_roster_do_not_retire_each_other() {
     let probe = Arc::new(Probe::default());
@@ -15936,8 +15327,6 @@ async fn a_status_note_and_a_live_roster_do_not_retire_each_other() {
     soon(agent.close()).await.unwrap();
 }
 
-/// E3: cold restore with two openers, the root and the default branch, each
-/// holding open tool lines. Run with `--release --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn measure_e3_cold_restore_with_two_openers() {
@@ -15994,8 +15383,6 @@ async fn measure_e3_cold_restore_with_two_openers() {
     );
 }
 
-/// A subscriber that keeps every event it sees, so a test can assert an
-/// operator-facing log line and its fields without a global subscriber.
 #[derive(Clone, Default)]
 struct CapturedLog {
     events: Arc<Mutex<Vec<CapturedEvent>>>,
@@ -16038,7 +15425,6 @@ impl tracing::Subscriber for CapturedLog {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// The text of a result that failed, if it is one.
 fn result_error(result: &ToolResult) -> Option<String> {
     match (result.is_error, &result.content) {
         (Some(true), ToolContent::Text(text)) => Some(text.clone()),
@@ -16046,9 +15432,6 @@ fn result_error(result: &ToolResult) -> Option<String> {
     }
 }
 
-/// A session closing while a child's `branch/create` is being dispatched
-/// records the creation as cancelled: the close stopped the opening, and a
-/// closed session is not a failed create (timeline branches §6.1).
 #[tokio::test]
 async fn closing_after_create_dispatch_records_cancellation_not_failure() {
     let probe = Arc::new(Probe::default());
@@ -16069,14 +15452,14 @@ async fn closing_after_create_dispatch_records_cancellation_not_failure() {
     let (_tree, dispatcher, root) = ports.lock().unwrap().take().unwrap();
     let closing = session.clone();
     dispatcher
-        .subscribe(
+        .listen(
             &root,
-            "close during create dispatch",
-            &["branch/create"],
-            move |_| {
+            "close during create dispatch".to_owned(),
+            vec!["branch/create".to_owned()],
+            Arc::new(move |_| {
                 drop(closing.close());
                 Box::pin(async { Ok(()) })
-            },
+            }),
         )
         .unwrap();
     let create = soon(session.branch("main".into(), 0, options("closed while opening"))).await;
@@ -16117,8 +15500,6 @@ async fn closing_after_create_dispatch_records_cancellation_not_failure() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A keyed-live opening read that outlives the start budget reports the step
-/// it stalled in, so the timeout names where the opening stopped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn opening_timeout_names_the_stalled_step() {
     let probe = Arc::new(Probe::default());
@@ -16145,9 +15526,6 @@ async fn opening_timeout_names_the_stalled_step() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A failed create logs the original error with the Session, both line ids and
-/// the creating call, while the recorded event keeps its fixed text (timeline
-/// branches §7.1.1).
 #[tokio::test]
 async fn failed_create_logs_the_original_error_and_source() {
     let log = CapturedLog::default();
@@ -16227,9 +15605,6 @@ async fn failed_create_logs_the_original_error_and_source() {
     soon(agent.close()).await.unwrap();
 }
 
-/// Seeds a Session whose process stopped after `main` committed a child's
-/// `branch/create` and before the child's first queued input. The child keeps
-/// only its `branch/start`.
 async fn seed_interrupted_create(store: Arc<dyn TimelineStore>, source: BranchSource) -> u64 {
     store
         .create_session("saved", &SessionConfig::default())
@@ -16283,7 +15658,6 @@ async fn seed_interrupted_create(store: Arc<dyn TimelineStore>, source: BranchSo
     create.sequence
 }
 
-/// The failed-create facts `parent` holds.
 async fn create_failures(session: &Session, parent: &str) -> Vec<BranchCreateFailedData> {
     branch_events(session, parent, ..)
         .await
@@ -16296,7 +15670,6 @@ async fn create_failures(session: &Session, parent: &str) -> Vec<BranchCreateFai
         .collect()
 }
 
-/// The ERROR lines `log` captured for `branch`.
 fn failure_logs(
     log: &CapturedLog,
     branch: &str,
@@ -16313,9 +15686,6 @@ fn failure_logs(
         .collect()
 }
 
-/// A restart that interrupts a create after `branch/create` logs the source
-/// recorded at the parent's creation anchor, and one sanitized failure fact
-/// that stays single across restores (timeline branches §7.1.1).
 #[tokio::test]
 async fn a_restart_settles_an_interrupted_create_with_its_original_source() {
     let log = CapturedLog::default();
@@ -16389,8 +15759,6 @@ async fn a_restart_settles_an_interrupted_create_with_its_original_source() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A restart whose source lookup fails still settles the interrupted create:
-/// the failure is logged without a source and recorded once.
 #[tokio::test]
 async fn a_restart_settles_an_interrupted_create_when_the_source_lookup_fails() {
     let log = CapturedLog::default();
@@ -16435,4 +15803,166 @@ async fn a_restart_settles_an_interrupted_create_when_the_source_lookup_fails() 
         "the restart tried the source lookup"
     );
     soon(agent.close()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branch_read_excludes_deleted_pre_edit_inputs_across_pages_and_fresh_reads() {
+    use dim_agent_capabilities::input_queue::{
+        InputQueue, InputUpdate, InputUpdateRequest, PendingRequest,
+    };
+
+    let probe = Arc::new(Probe::default());
+    let gates = Arc::new(GateModel::default());
+    let agent = MinimalHost::start(&builder_with_gates(&probe, &gates))
+        .await
+        .unwrap();
+    let session = patient(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let child = open_line(&session, "inspect parent edits").await;
+    patient(session.idle("main")).await.unwrap();
+    patient(session.idle(&child)).await.unwrap();
+
+    patient(session.submit("GATE-MAIN".into(), InputMode::Queue, "main"))
+        .await
+        .unwrap();
+    patient(gates.main_entered.notified()).await;
+
+    let original = patient(session.submit("pre-edit draft".into(), InputMode::Queue, "main"))
+        .await
+        .unwrap();
+    let trailing = patient(session.submit("keep trailing".into(), InputMode::Queue, "main"))
+        .await
+        .unwrap();
+    let queue = session
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
+    assert!(
+        queue
+            .pending(PendingRequest {
+                input_id: trailing.id.clone(),
+                published_cutoff: Some(trailing.sequence),
+            })
+            .await
+            .unwrap()
+            .pending
+    );
+
+    let outcome = queue
+        .update(InputUpdateRequest {
+            input_id: original.id.clone(),
+            user: UserInput {
+                content: vec![ContentBlock::Text {
+                    text: "post-edit final".into(),
+                }],
+            },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome.update, InputUpdate::Updated { .. }));
+
+    gates.main_release.notify_one();
+    patient(session.idle("main")).await.unwrap();
+
+    let extract_inputs = |items: &[serde_json::Value]| -> Vec<String> {
+        items
+            .iter()
+            .filter(|item| item["type"] == "input")
+            .filter_map(|item| {
+                item["user"]["content"]
+                    .as_array()?
+                    .first()?
+                    .get("text")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect()
+    };
+
+    let fresh = tool_call(
+        &session,
+        &child,
+        r#"{"action":"read","branch":"main","after":0,"limit":200}"#,
+    )
+    .await;
+    assert_eq!(fresh.is_error, None, "{:?}", fresh.content);
+    let fresh_page = fresh.structured_content.unwrap();
+    assert_eq!(fresh_page["done"], serde_json::json!(true));
+    let fresh_head = fresh_page["nextCursor"].as_u64().unwrap();
+    let fresh_texts = extract_inputs(fresh_page["items"].as_array().unwrap());
+    assert!(
+        !fresh_texts.iter().any(|text| text == "pre-edit draft"),
+        "fresh read from 0 must exclude deleted pre-edit input: {fresh_texts:?}"
+    );
+    assert_eq!(
+        fresh_texts
+            .iter()
+            .filter(|text| text.as_str() == "post-edit final")
+            .count(),
+        1,
+        "{fresh_texts:?}"
+    );
+    assert_eq!(
+        fresh_texts
+            .iter()
+            .filter(|text| text.as_str() == "keep trailing")
+            .count(),
+        1,
+        "{fresh_texts:?}"
+    );
+
+    let boundary = tool_call(
+        &session,
+        &child,
+        &format!(
+            r#"{{"action":"read","branch":"main","after":{},"limit":1}}"#,
+            original.sequence - 1
+        ),
+    )
+    .await;
+    assert_eq!(boundary.is_error, None, "{:?}", boundary.content);
+    let boundary_page = boundary.structured_content.unwrap();
+    assert_eq!(
+        boundary_page["nextCursor"],
+        serde_json::json!(original.sequence)
+    );
+    let boundary_texts = extract_inputs(boundary_page["items"].as_array().unwrap());
+    assert!(
+        boundary_texts.is_empty(),
+        "a page ending between original input and its deletion must not expose pre-edit text: {boundary_texts:?}"
+    );
+
+    let mut cursor = 0u64;
+    let mut paged_texts = Vec::new();
+    while cursor < fresh_head {
+        let reply = tool_call(
+            &session,
+            &child,
+            &format!(r#"{{"action":"read","branch":"main","after":{cursor},"limit":2}}"#),
+        )
+        .await;
+        assert_eq!(reply.is_error, None, "{:?}", reply.content);
+        let page = reply.structured_content.unwrap();
+        let items: Vec<_> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["sequence"].as_u64().unwrap() <= fresh_head)
+            .cloned()
+            .collect();
+        paged_texts.extend(extract_inputs(&items));
+        let next = page["nextCursor"].as_u64().unwrap();
+        assert!(
+            next > cursor,
+            "paged read must advance cursor past {cursor}"
+        );
+        cursor = next;
+    }
+    assert_eq!(
+        paged_texts, fresh_texts,
+        "paged reads across the edit boundary must match fresh reads from 0"
+    );
+
+    patient(agent.close()).await.unwrap();
 }

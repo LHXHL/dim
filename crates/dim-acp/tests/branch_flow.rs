@@ -24,7 +24,6 @@ async fn frame(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Value {
     read_frame(reader).await.expect("the peer stays open")
 }
 
-/// The reply to `id`, skipping the notifications that may come first.
 async fn reply(reader: &mut (impl AsyncBufReadExt + Unpin), id: u64) -> Value {
     loop {
         let frame = frame(reader).await;
@@ -42,8 +41,6 @@ async fn send(writer: &mut (impl AsyncWriteExt + Unpin), value: Value) {
     writer.flush().await.unwrap();
 }
 
-/// An ACP call names no line: the gateway reads the Session's default branch
-/// once and every call it makes reaches it (design §4, §9, §14).
 #[tokio::test]
 async fn a_gateway_call_without_a_line_targets_the_default_branch() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -203,8 +200,6 @@ async fn a_gateway_call_without_a_line_targets_the_default_branch() {
         .await
         .unwrap()
         .unwrap();
-    // The prompt is answered on the line the default branch names; the reply
-    // itself is not this test's subject.
     drop(read);
     let _ = write.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(5), finished).await;
@@ -213,7 +208,6 @@ async fn a_gateway_call_without_a_line_targets_the_default_branch() {
     server.await.unwrap();
 }
 
-/// The option a session reply or a config update states for `id`.
 fn option<'a>(value: &'a Value, id: &str) -> &'a Value {
     value
         .pointer("/result/configOptions")
@@ -225,7 +219,6 @@ fn option<'a>(value: &'a Value, id: &str) -> &'a Value {
         .expect("the named option")
 }
 
-/// The next `session/update` that carries config options.
 async fn config_update(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Value {
     loop {
         let frame = frame(reader).await;
@@ -235,11 +228,6 @@ async fn config_update(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Value {
     }
 }
 
-/// The model is the loaded line's own, at or below its cursor: the attach
-/// reply's model is the root's (design §14), so a Session whose conversation is
-/// on a line shows the configuration that line adopted, and only the root takes
-/// the reply's. The reply names the line and the directory only answers for a
-/// server that does not carry the field (design §14).
 #[tokio::test]
 async fn a_gateway_load_folds_the_default_branchs_cursor() {
     for (line, cursor, listed_line) in [
@@ -375,8 +363,6 @@ async fn a_gateway_load_folds_the_default_branchs_cursor() {
         send(&mut write,json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"session","cwd":cwd,"mcpServers":[]}})).await;
         let loaded = reply(&mut read, 2).await;
         assert!(loaded["error"].is_null(), "{loaded}");
-        // The reply's model is the root's, so only the root shows it; a line
-        // shows the configuration its own window adopted at or below the cursor.
         assert_eq!(
             option(&loaded, "model")["currentValue"],
             json!(if line == "main" { "A" } else { "B" }),
@@ -402,10 +388,6 @@ async fn a_gateway_load_folds_the_default_branchs_cursor() {
     }
 }
 
-/// The production display transcript omits `context/configured`: a line's
-/// adopted model comes from `session.model.get` at the cursor its attach
-/// reply names, and a superseded model update refreshes from the same read
-/// rather than the reply's root configuration.
 #[tokio::test]
 async fn a_gateway_line_reads_its_model_when_display_omits_the_configuration() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -565,9 +547,6 @@ async fn a_gateway_line_reads_its_model_when_display_omits_the_configuration() {
     server.await.unwrap();
 }
 
-/// A superseded refresh re-reads the line's configuration at its own cutoff:
-/// a configuration older than that cutoff arrives late and must not replace
-/// the refreshed model.
 #[tokio::test]
 async fn a_gateway_refresh_keeps_its_cutoff_against_a_delayed_configuration() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -743,8 +722,6 @@ async fn a_gateway_refresh_keeps_its_cutoff_against_a_delayed_configuration() {
     server.await.unwrap();
 }
 
-/// The requests a recovered Session makes, answered as a Session on `line`
-/// would answer them.
 async fn serve_recovery(
     read: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     write: &mut tokio::net::unix::OwnedWriteHalf,
@@ -825,8 +802,6 @@ async fn serve_recovery(
                     .as_object()
                     .is_some_and(|params| params.contains_key("inputId"))
                 {
-                    // The moved default holds no such input: a real server
-                    // answers nothing for it, and this fixture says so.
                     send(
                         write,
                         json!({"jsonrpc":"2.0","id":id,"error":{
@@ -852,10 +827,6 @@ async fn serve_recovery(
     }
 }
 
-/// A prompt in flight when the default branch moved is settled on the line that
-/// accepted it: the reattach follows the new default, so this connection can no
-/// longer carry the old line's turn, and the prompt is answered instead of
-/// reading the new line for the old input (design §14).
 #[tokio::test]
 async fn a_recovery_settles_the_prompt_the_moved_default_left_behind() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -965,8 +936,6 @@ async fn a_recovery_settles_the_prompt_the_moved_default_left_behind() {
         }
         drop(write);
         drop(read);
-        // The client reconnects and recovers; the default moved to `line-1`
-        // while it was away.
         let (stream, _) = listener.accept().await.unwrap();
         let (read, mut write) = stream.into_split();
         let mut read = BufReader::new(read);
@@ -1024,11 +993,6 @@ async fn a_recovery_settles_the_prompt_the_moved_default_left_behind() {
     server.await.unwrap();
 }
 
-/// A load whose default branch is a line hands the request's `expectedConfig`
-/// to the checked attach, reads the directory only after the attach passed,
-/// and shows that line's own model instead of the attach reply's root model.
-/// Writing the model afterwards targets the line, and a temporary route keeps
-/// the catalog provider the model was chosen under (design §14).
 #[tokio::test]
 async fn a_gateway_load_keeps_the_default_line_apart_from_the_root() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -1157,4 +1121,271 @@ async fn a_gateway_load_keeps_the_default_line_apart_from_the_root() {
     mounted.dispose().await.unwrap();
     root.shutdown().await.unwrap();
     server.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_negotiates_entry_range_history_and_falls_back_without_entries_feature() {
+    use dim_client::window::{
+        EARLIER_ENTRIES, EARLIER_ENTRIES_LIMIT, INITIAL_ENTRIES, INITIAL_ENTRIES_LIMIT,
+    };
+    use std::sync::Arc;
+
+    for advertise_entries in [true, false] {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let cwd = home.path().to_str().unwrap().to_owned();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let daemon_cwd = cwd.clone();
+        let recorded = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let recorded_server = recorded.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read);
+            let hello = frame(&mut read).await;
+            let mut features = vec![
+                "session.create",
+                "session.attach",
+                "session.attach.expectedCwd",
+                "session.branches",
+                "session.detach",
+                "session.exec.pending",
+                "session.history",
+                "session.history.display",
+                "session.history.detail",
+                "session.history.display.tail",
+                "session.history.display.transcript",
+                "session.history.latestTurn",
+                "session.input.pending",
+                "session.input_lookup",
+                "session.methods",
+                "session.model.get",
+                "session.model.update",
+                "session.question.pending",
+                "session.stop",
+                "session.submit",
+                "session.summaries",
+                "session.turn.get",
+                "provider.models.query",
+            ];
+            if advertise_entries {
+                features.push("session.history.display.entries");
+            }
+            send(
+                &mut write,
+                json!({
+                    "jsonrpc": "2.0", "id": hello["id"],
+                    "result": {
+                        "instanceId": "fixture", "serverVersion": "fixture",
+                        "protocolVersion": 3, "daemonProfile": {"kind": "product"},
+                        "features": features
+                    }
+                }),
+            )
+            .await;
+            while let Some(request) = read_frame(&mut read).await {
+                let method = request["method"].as_str().unwrap_or_default().to_owned();
+                let id = request["id"].clone();
+                match method.as_str() {
+                    "session.attach" => {
+                        send(
+                            &mut write,
+                            json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "result": {
+                                    "sequence": 10, "cwd": daemon_cwd,
+                                    "model": {"providerId": "fixture", "modelId": "A"}
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    "session.branches" => {
+                        send(
+                            &mut write,
+                            json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "result": {
+                                    "defaultBranchId": "main",
+                                    "branches": [{"branchId": "main", "state": "open", "head": 10}]
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    "session.history.display" => {
+                        recorded_server.lock().await.push(request["params"].clone());
+                        let before = request["params"].get("before").and_then(Value::as_u64);
+                        let reply = if before.is_none() {
+                            json!({
+                                "items": [{
+                                    "id": "e10", "sequence": 10, "create_at": 10,
+                                    "type": "input", "name": "message",
+                                    "data": {"user": {"content": [{"type": "text", "text": "hi"}]}}
+                                }],
+                                "through": 10, "nextBefore": 10, "nextAfter": 10, "done": false
+                            })
+                        } else {
+                            json!({
+                                "items": [{
+                                    "id": "e1", "sequence": 1, "create_at": 1,
+                                    "type": "input", "name": "message",
+                                    "data": {"user": {"content": [{"type": "text", "text": "old"}]}}
+                                }],
+                                "through": 10, "nextBefore": 1, "nextAfter": 10, "done": true
+                            })
+                        };
+                        send(
+                            &mut write,
+                            json!({"jsonrpc": "2.0", "id": id, "result": reply}),
+                        )
+                        .await;
+                    }
+                    "session.methods" => {
+                        send(
+                            &mut write,
+                            json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "result": {"methods": [
+                                    {"name": "session.input.pending", "mutating": false},
+                                    {"name": "session.question.pending", "mutating": false},
+                                    {"name": "session.exec.pending", "mutating": false},
+                                    {"name": "session.turn.get", "mutating": false}
+                                ]}
+                            }),
+                        )
+                        .await;
+                    }
+                    "provider.models.query" => {
+                        send(
+                            &mut write,
+                            json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "result": {"models": [{"providerId": "fixture", "model": {"id": "A", "name": "A"}}], "next": null}
+                            }),
+                        )
+                        .await;
+                    }
+                    "session.question.pending" => {
+                        send(
+                            &mut write,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"branchId": "main", "through": 10, "batches": [], "next": null}}),
+                        )
+                        .await;
+                    }
+                    "session.input.pending" => {
+                        send(
+                            &mut write,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"branchId": "main", "through": 10, "inputs": [], "next": null}}),
+                        )
+                        .await;
+                    }
+                    "session.exec.pending" => {
+                        send(
+                            &mut write,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"branchId": "main", "through": 10, "tasks": [], "next": null}}),
+                        )
+                        .await;
+                    }
+                    "session.turn.get" => {
+                        send(
+                            &mut write,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"branchId": "main", "through": 10, "turn": null, "output": null}}),
+                        )
+                        .await;
+                    }
+                    "session.detach" => {
+                        send(
+                            &mut write,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+                        )
+                        .await;
+                        break;
+                    }
+                    other => panic!("unexpected {other}: {request}"),
+                }
+            }
+        });
+        let client = Client::connect(&ConnectionConfig {
+            endpoint,
+            server: Server {
+                program: "unused".into(),
+                embedded: false,
+            },
+            profile: Some(DaemonProfile::Product),
+            client_kind: "other",
+            client_name: "AcpGateway",
+            protocol_version: 3,
+        })
+        .await
+        .unwrap();
+        let (peer, transport) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(transport);
+        let (gateway, finished) = AcpGateway::new(
+            client,
+            Io {
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+            },
+            None,
+            env!("CARGO_PKG_VERSION").to_owned(),
+        );
+        let root = rutis::Ctx::root().unwrap();
+        let mounted = root.plugin(gateway);
+        (&mounted).await.unwrap();
+        let (read, mut write) = tokio::io::split(peer);
+        let mut read = BufReader::new(read);
+        send(
+            &mut write,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+        )
+        .await;
+        assert!(reply(&mut read, 1).await["error"].is_null());
+        send(
+            &mut write,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": "session", "cwd": cwd, "mcpServers": []}}),
+        )
+        .await;
+        let loaded = reply(&mut read, 2).await;
+        assert!(loaded["error"].is_null(), "{loaded}");
+        send(
+            &mut write,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "_lody/session/history/read", "params": {"sessionId": "session", "version": 2, "before": 10, "through": 10}}),
+        )
+        .await;
+        let history = reply(&mut read, 3).await;
+        assert!(history["error"].is_null(), "{history}");
+
+        let requests = recorded.lock().await;
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        if advertise_entries {
+            assert_eq!(requests[0]["tail"], true);
+            assert_eq!(requests[0]["transcript"], true);
+            assert_eq!(requests[0]["entries"], INITIAL_ENTRIES);
+            assert_eq!(requests[0]["limit"], INITIAL_ENTRIES_LIMIT);
+            assert_eq!(requests[1]["tail"], true);
+            assert_eq!(requests[1]["transcript"], true);
+            assert_eq!(requests[1]["entries"], EARLIER_ENTRIES);
+            assert_eq!(requests[1]["limit"], EARLIER_ENTRIES_LIMIT);
+            assert_eq!(requests[1]["before"], 10);
+        } else {
+            assert_eq!(requests[0]["tail"], true);
+            assert_eq!(requests[0]["transcript"], true);
+            assert!(requests[0].get("entries").is_none());
+            assert_eq!(requests[0]["limit"], 32);
+            assert_eq!(requests[1]["tail"], true);
+            assert_eq!(requests[1]["transcript"], true);
+            assert!(requests[1].get("entries").is_none());
+            assert_eq!(requests[1]["limit"], 64);
+        }
+        drop(requests);
+        drop(read);
+        let _ = write.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), finished).await;
+        mounted.dispose().await.unwrap();
+        root.shutdown().await.unwrap();
+        server.await.unwrap();
+    }
 }

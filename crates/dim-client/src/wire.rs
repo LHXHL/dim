@@ -1,20 +1,12 @@
-//! Public RPC product-event and progress boundary types.
-//!
-//! These are decoded once at the boundary and handed to the projection and
-//! the scrollback printer as plain values. Nothing else parses these shapes.
-
 use crate::Result;
 use dim_agent_types::*;
 use serde::Deserialize;
 use serde_json::Value;
 
 pub struct Event {
-    /// The Timeline's event id, used by held-input and delegation controls.
     pub id: String,
     pub sequence: u64,
-    /// Unix milliseconds the runtime wrote the event at.
     pub create_at: u64,
-    /// v4 only: the outer call of a child tool batch.
     pub parent_call_id: Option<String>,
     pub content: EventContent,
 }
@@ -50,34 +42,22 @@ pub struct Configuration {
     #[serde(default)]
     pub catalog_provider_id: Option<String>,
     pub model_id: String,
-    /// The adopted model's capability declaration, including temporary routes.
     #[serde(default)]
     pub capability_snapshot: Option<Box<ModelCapabilitySnapshot>>,
-    /// The effective preferences the adopted configuration sends; absent when
-    /// it carries none.
     #[serde(default)]
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
-    /// The adopted startup compaction window in tokens, when the
-    /// configuration carries one (#2235 PR 1b); `auto_compact_window_explicit`
-    /// marks the explicit `auto` adoption that holds no value.
     #[serde(default)]
     pub auto_compact_window: Option<u64>,
     #[serde(default)]
     pub auto_compact_window_explicit: bool,
 }
-/// The reply to `session.model.get`: one line's adopted configuration at that
-/// line's own committed cutoff (design §14).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdoptedConfiguration {
     pub branch_id: String,
-    /// The requested line's committed cutoff, never an ancestor's sequence.
     pub through: u64,
-    /// The line's configuration at that cutoff; `None` when it adopted none.
     pub configuration: Option<AdoptedModel>,
 }
-/// The configuration `session.model.get` answers with: the values a
-/// `context/configured` event carries, under the adopted model's identity.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdoptedModel {
@@ -112,30 +92,20 @@ pub enum EventContent {
     BranchCreateFailed(BranchCreateFailedData),
     BranchEnd(BranchEndData),
     BranchEnded(BranchEndedData),
-    /// The fork's own opening: the facts before it are copied from the parent.
     SessionForked(SessionForkedData),
     Configuration(Configuration),
     Input(InputMessageData),
-    /// InputQueue released the input to the turn.
     InputApplied(InputAppliedData),
-    /// InputQueue dropped a held input, on withdrawal.
     InputDeleted(InputDeletedData),
     TurnEnd(TurnEndData),
-    /// A command moved from the `exec` call to the background.
     ExecStarted(ExecStartedData),
-    /// A background command ended.
     ExecEnded(ExecEndedData),
-    /// The leader delegated a task to a member agent.
     CollaborationRequest(CollaborationRequestData),
-    /// Delivery binds a delegation's request event to its actual member.
     CollaborationDelivered(CollaborationDeliveredData),
-    /// A member's final result reached the leader.
     CollaborationResult(CollaborationResultData),
-    /// The branch's permission policy changed, from any client.
     PermissionChanged(PermissionChangedData),
     ModelStart(ModelStartData),
     Thinking(ThinkingData),
-    /// A paged transcript's complete reasoning block and its durable close time.
     SettledThinking(ThinkingData, u64),
     Text(TextData),
     ToolUse(ToolUseView),
@@ -186,9 +156,6 @@ impl<'de> Deserialize<'de> for Event {
             ("branch", "create") => {
                 let mut data: BranchCreateData =
                     serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?;
-                // v3 and v4 carry the line's title in the event envelope, which
-                // a client that predates the field ignores; a server that
-                // predates the envelope names the line in the data.
                 data.title = wire.title.or(data.title);
                 EventContent::BranchCreate(data)
             }
@@ -306,32 +273,25 @@ pub struct Progress {
     pub session_id: String,
     pub branch_id: String,
     pub request_id: Option<String>,
-    /// Stable identity of the open thinking block, when one exists.
     pub thinking_part_id: Option<String>,
     pub text: String,
     pub text_offset: u64,
-    /// Reasoning not written to the Timeline yet: it follows the first
-    /// `thinking_offset` characters of the request's `step/thinking` deltas.
     pub thinking: String,
     pub thinking_offset: u64,
-    /// Unix milliseconds at which the open thinking block started; present
-    /// while a thinking block is open.
+    #[serde(default)]
+    pub thinking_delta: Option<String>,
+    #[serde(default)]
+    pub thinking_base_length: Option<u64>,
     pub thinking_started_at: Option<u64>,
-    /// The retry this request is waiting to make, while it sleeps.
     pub retry: Option<RetryProgress>,
 }
-/// A retry a request is waiting for, shown while it sleeps.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RetryProgress {
-    /// The attempt about to run, at least 2.
     pub attempt: u8,
-    /// The total cap on attempts.
     pub max_attempts: u8,
-    /// Unix milliseconds at which the attempt starts.
     pub retry_at_ms: u64,
     pub kind: ModelFailureKind,
-    /// The failure's bounded reason.
     pub reason: Option<String>,
 }
 
@@ -344,8 +304,6 @@ pub struct History {
     done: bool,
 }
 impl History {
-    /// Checks a page read from `after` against the read's fixed watermark
-    /// and returns the next cursor, or `None` when the read is complete.
     pub fn next(&self, after: u64, through: Option<u64>) -> Result<Option<u64>> {
         if through.is_some_and(|through| through != self.through)
             || self.through > dim_agent_types::JS_MAX_SAFE_INTEGER
@@ -382,7 +340,6 @@ pub struct HistoryWindow {
     next_after: u64,
 }
 
-/// A display page contains complete product events or explicit display summaries.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DisplayPage {
@@ -394,8 +351,6 @@ pub struct DisplayPage {
 }
 
 impl DisplayPage {
-    /// Whether the page reached the branch's start. A transcript leaves the
-    /// branch's own first events out, so `next_before` alone cannot say.
     pub fn done(&self) -> bool {
         self.done
     }
@@ -424,8 +379,6 @@ impl From<DisplayPage> for History {
 }
 
 impl HistoryWindow {
-    /// Validates a backward page against its exclusive upper bound and fixed
-    /// cutoff. A latest-turn boundary does not end the branch's history.
     pub fn next(&self, before: Option<u64>, through: Option<u64>) -> Result<Option<u64>> {
         if self.through > JS_MAX_SAFE_INTEGER
             || through.is_some_and(|head| head != self.through)
@@ -457,9 +410,6 @@ impl HistoryWindow {
     }
 }
 
-/// The line the Session's conversation is on, with that line's own sequence:
-/// the branch-qualified cursor beside [`Attached::sequence`], which stays the
-/// root's (design §14).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchCursor {
@@ -467,19 +417,13 @@ pub struct BranchCursor {
     pub sequence: u64,
 }
 
-/// The record `session.attach` replies for the Session it opened. A server
-/// from before the record existed replies `{}`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Attached {
     #[serde(default)]
     pub sequence: u64,
-    /// The line the conversation is on and its own cursor; absent from a
-    /// server older than the field, whose Session is on its root (design §14).
     #[serde(default)]
     pub default_branch: Option<BranchCursor>,
-    /// The default line's active turn; absent while the line is idle,
-    /// reloading, or the server predates the field (#2290).
     #[serde(default)]
     pub turn_id: Option<String>,
     #[serde(default)]
@@ -488,30 +432,20 @@ pub struct Attached {
     pub catalog_provider_id: Option<String>,
     #[serde(default)]
     pub capability_snapshot: Option<Box<dim_agent_types::ModelCapabilitySnapshot>>,
-    /// The adopted configuration's preferences; absent when it carries none.
     #[serde(default)]
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
-    /// The Session's workspace; absent from servers older than the record.
     #[serde(default)]
     pub cwd: Option<String>,
-    /// The Session's stored title; absent from servers older than the title
-    /// fields, and `None` when it has none.
     #[serde(default)]
     pub title: Option<String>,
-    /// The title's revision; 0 on a server that reports none.
     #[serde(default)]
     pub title_revision: u64,
-    /// The adopted startup compaction window in tokens, when the Session
-    /// carries one (#2235 PR 1b); absent on a server older than the field.
     #[serde(default)]
     pub auto_compact_window: Option<u64>,
     #[serde(default)]
     pub auto_compact_window_explicit: bool,
 }
 impl Attached {
-    /// The reply's own configuration, which is the Session's and so the root's:
-    /// a conversation on a line reads that line's through `session.model.get`
-    /// (design §14).
     pub fn configuration(&self) -> Option<Configuration> {
         self.model.as_ref().map(|model| Configuration {
             provider_id: model.provider_id.clone(),
@@ -525,9 +459,6 @@ impl Attached {
     }
 }
 
-/// The cursor a client resumes `line` from: the attach reply's own
-/// `defaultBranch`, or the root's `sequence` on a server that predates the
-/// field, whose Session is on its root (design §14).
 pub fn resume_cursor(
     default_branch: Option<&BranchCursor>,
     sequence: u64,
@@ -577,7 +508,6 @@ pub struct FinishedTasks {
     pub branch_id: String,
     pub through: u64,
     pub tasks: Vec<dim_agent_types::FinishedExec>,
-    /// An opaque cursor for older finished tasks at the same cutoff.
     #[serde(default)]
     pub next: Option<Value>,
 }
@@ -587,7 +517,6 @@ pub struct FinishedDelegations<Row = dim_agent_types::FinishedDelegation> {
     pub branch_id: String,
     pub through: u64,
     pub requests: Vec<Row>,
-    /// An opaque cursor for older terminal rows at the same cutoff.
     #[serde(default)]
     pub next: Option<Value>,
 }
@@ -615,17 +544,12 @@ pub struct TurnBoundary {
 #[serde(rename_all = "camelCase")]
 pub struct BranchDirectory {
     pub branches: Vec<BranchEntry>,
-    /// The line the Session's conversation is on (design §14). A server that
-    /// predates `session.branch_set_default` reports none, and such a Session
-    /// is on its root.
     #[serde(default)]
     pub default_branch_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchEntry {
-    /// The line's short name; absent from a server older than the field, and
-    /// on the root.
     #[serde(default)]
     pub title: Option<String>,
     pub purpose: Option<String>,

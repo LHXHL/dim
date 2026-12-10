@@ -1,46 +1,107 @@
-//! Publish and delivery (design §2.3–§2.5, §3.1, §3.2, A.2): one input per
-//! target branch, at most eight `sessions` calls at a time across the
-//! install, one receipt, and the publish's subscription changes in one
-//! transaction after its deliveries settle.
 use crate::{
     catalog::Declaration,
-    error::{EventHubError, SessionsFailure, TRANSPORT, sessions_code},
+    error::{EventHubError, TRANSPORT},
     hub::Shared,
-    model::{BODY_LIMIT, PREVIEW_BYTES, PublishRequest, Target, validate_publish},
+    model::{INLINE_BODY_LIMIT_BYTES, PREVIEW_BYTES, PublishRequest, Target, validate_publish},
     state::{InstanceState, KeyedLock, MAX_DELIVERIES_IN_FLIGHT},
     store::{Document, GuideRecord, LastFailure, Store, Subscription},
     subscribe::{refresh_submission, write_live_guide},
     text::{digest, preview, stamp},
 };
 use dim_agent_capabilities::host::{SessionFiles, StoredSessionFile};
-use dim_agent_types::{InputMode, markup::escaped};
+use dim_agent_runtime::InputWrite;
+use dim_agent_types::{AgentEvent, InputBlock, InputMessageData, InputMode, markup::escaped};
+use dim_app_server::{CallRequest, SessionRequest, Sessions, SessionsError, SessionsErrorKind};
 use futures_util::{StreamExt, stream};
 use jiff::Timestamp;
 use rutis::Ctx;
 use rutis::host::CtxHost;
-use rutis_bridge::session::{HostDispatch, settle};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
-/// The file name an overflowed body is stored as (design §3.2).
 const EVENT_FILE: &str = "event.txt";
 
-/// `publish`'s reply (design A.2).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Receipt {
+pub struct Receipt {
     pub event_id: String,
     pub deliveries: Vec<Delivery>,
 }
 
-/// One target branch's outcome (design §2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoneCode {
+    BranchMissing,
+    BranchEnded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailedCode {
+    SessionClosed,
+    BranchMissing,
+    BranchEnded,
+    Reloading,
+    Rejected,
+    Ambiguous,
+    PublicationUnknown,
+    Transport,
+    Failed,
+}
+
+impl FailedCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionClosed => "session_closed",
+            Self::BranchMissing => "branch_missing",
+            Self::BranchEnded => "branch_ended",
+            Self::Reloading => "reloading",
+            Self::Rejected => "rejected",
+            Self::Ambiguous => "ambiguous",
+            Self::PublicationUnknown => "publication_unknown",
+            Self::Transport => TRANSPORT,
+            Self::Failed => "failed",
+        }
+    }
+
+    fn from_error(error: &EventHubError) -> Self {
+        match error {
+            EventHubError::SessionClosed { .. } => Self::SessionClosed,
+            EventHubError::BranchMissing { .. } => Self::BranchMissing,
+            EventHubError::BranchEnded { .. } => Self::BranchEnded,
+            EventHubError::Reloading { .. } => Self::Reloading,
+            EventHubError::Rejected { .. } => Self::Rejected,
+            EventHubError::Ambiguous { .. } => Self::Ambiguous,
+            EventHubError::PublicationUnknown { .. } => Self::PublicationUnknown,
+            EventHubError::Transport { .. } => Self::Transport,
+            _ => Self::Failed,
+        }
+    }
+}
+
+fn delivery_code(error: &SessionsError) -> Result<GoneCode, FailedCode> {
+    match error.kind() {
+        SessionsErrorKind::BranchMissing => Ok(GoneCode::BranchMissing),
+        SessionsErrorKind::BranchEnded => Ok(GoneCode::BranchEnded),
+        SessionsErrorKind::SessionClosed => Err(FailedCode::SessionClosed),
+        SessionsErrorKind::Reloading => Err(FailedCode::Reloading),
+        SessionsErrorKind::Rejected => Err(FailedCode::Rejected),
+        SessionsErrorKind::Ambiguous => Err(FailedCode::Ambiguous),
+        SessionsErrorKind::PublicationUnknown => Err(FailedCode::PublicationUnknown),
+        SessionsErrorKind::Transport => Err(FailedCode::Transport),
+        SessionsErrorKind::AgentUnknown
+        | SessionsErrorKind::SessionUnavailable
+        | SessionsErrorKind::Failed => Err(FailedCode::Failed),
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
-pub(crate) enum Delivery {
+pub enum Delivery {
     #[serde(rename_all = "camelCase")]
     Delivered {
         session_id: String,
@@ -58,33 +119,25 @@ pub(crate) enum Delivery {
         session_id: String,
         branch_id: String,
         subscription_ids: Vec<String>,
-        code: String,
+        code: GoneCode,
     },
     #[serde(rename_all = "camelCase")]
     Failed {
         session_id: String,
-        /// Absent when an omitted branch could not be resolved: the target
-        /// names no line.
         #[serde(skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
         subscription_ids: Vec<String>,
-        code: String,
+        code: FailedCode,
         message: String,
     },
 }
 
-/// One branch a publish delivers to, merged from `to` and the matching
-/// subscriptions (design §3.1).
 struct PlannedTarget {
     session_id: String,
     branch_id: String,
     subscription_ids: Vec<String>,
-    /// The first `to` entry's own mode for this branch, when one names it.
     explicit_mode: Option<InputMode>,
-    /// The effective modes of the matching subscriptions.
     effective_modes: Vec<InputMode>,
-    /// The mode the delivery uses: the `to` entry's, else the strongest
-    /// effective mode, else the type's declared mode (design §3.1).
     mode: InputMode,
 }
 
@@ -97,88 +150,67 @@ impl PlannedTarget {
     }
 }
 
-/// The source whose guide a delivery writes before its event, when the
-/// branch's record is stale (design §3.3).
 struct GuideRefresh {
     source: String,
 }
 
-/// One delivery to make, or one branch that already holds the event.
 enum Planned {
-    /// The branch holds this event's input already: a retry answers the first
-    /// input's ids without writing a file or a second input (design §3.2).
     Already(Delivery),
     Dispatch(DeliveryJob),
 }
 
-/// Publishes one event for the row that owns `ctx` (design A.2). The
-/// arguments and the caller's hold of the source answer before the task
-/// starts; everything after runs in it.
 pub(crate) async fn publish(
     shared: Arc<Shared>,
     ctx: &Ctx,
     request: PublishRequest,
-) -> Result<Value, EventHubError> {
+) -> Result<Receipt, EventHubError> {
+    if shared.stop.is_cancelled() {
+        return Err(EventHubError::service_reloading("EventHub is closing"));
+    }
     validate_publish(&request)?;
-    let activity = shared
-        .activity
-        .take_hold()
-        .ok_or_else(|| EventHubError::new("service_reloading", "Process admission is paused"))?;
     let owner = ctx.instance();
-    let declaration = shared
-        .state
-        .catalog()
-        .held_by(&request.source, owner)
-        .ok_or_else(|| {
-            EventHubError::unknown_source(format!(
-                "the calling row holds no source {}",
-                request.source
-            ))
-        })?;
-    let declared_mode = declaration
-        .types
-        .get(&request.r#type)
-        .map(|declared| declared.mode)
-        .ok_or_else(|| {
-            EventHubError::unknown_type(format!(
-                "source {} declares no type {}",
-                request.source, request.r#type
-            ))
-        })?;
-    // Admission, source ownership and the type all answer first: only an
-    // admitted publish resolves its omitted targets, so a refused one never
-    // restores a cold Session (design §2.3, timeline branches §20.22).
-    let (to, unresolved) = resolved_to(&shared, request.to).await;
-    let request = PublishRequest { to, ..request };
-    // Once the publish starts it runs to completion in a task EventHub owns:
-    // a caller that drops its reply, or a reload, neither stops it nor frees
-    // the event lock (design §2.4).
+    let activity = shared.activity.clone();
+    let keep_ctx = shared.state.admission_ctx(&shared.ctx);
     tokio::spawn(async move {
-        let _activity = activity;
-        publish_to_completion(shared, request, unresolved, declaration, declared_mode).await
+        dim_app_server::ProcessActivity::keep_typed(&activity, &keep_ctx, move || async move {
+            let declaration = shared
+                .state
+                .catalog()
+                .held_by(&request.source, owner)
+                .ok_or_else(|| {
+                    EventHubError::unknown_source(format!(
+                        "the calling row holds no source {}",
+                        request.source
+                    ))
+                })?;
+            let declared_mode = declaration
+                .types
+                .get(&request.r#type)
+                .map(|declared| declared.mode)
+                .ok_or_else(|| {
+                    EventHubError::unknown_type(format!(
+                        "source {} declares no type {}",
+                        request.source, request.r#type
+                    ))
+                })?;
+            let (to, unresolved) = resolved_to(&shared, request.to).await;
+            let request = PublishRequest { to, ..request };
+            publish_to_completion(shared, request, unresolved, declaration, declared_mode).await
+        })
+        .await
+        .map_err(crate::hub::admission_error)?
     })
     .await
     .map_err(|error| EventHubError::transport(format!("the publish task ended: {error}")))?
 }
 
-/// A `to` target whose omitted branch could not be resolved: its failure is
-/// the target's own receipt entry, and the rest of the publish is planned and
-/// delivered as usual (design §2.3, §3.2).
 #[derive(Clone)]
 struct UnresolvedTarget {
     session_id: String,
-    code: String,
+    code: FailedCode,
     message: String,
 }
 
-/// One explicit `to` target with its branch filled in (timeline branches
-/// §20.22); an admitted `publish` resolves them once per request before the
-/// task starts, reading a Session named by two entries once and holding the
-/// hub's delivery budget across each cold read. A Session's answer, its
-/// branch or its failure, serves every entry that names it, so a failed read
-/// cannot turn a later duplicate into a delivery. A target that cannot be
-/// resolved is answered in its own receipt entry instead of failing the
-/// publish, whatever the read answered.
 async fn resolved_to(
     shared: &Shared,
     to: Vec<crate::model::ToTarget>,
@@ -198,8 +230,8 @@ async fn resolved_to(
                         Ok(branch_id) => Ok(branch_id),
                         Err(error) => Err(UnresolvedTarget {
                             session_id: target.session_id.clone(),
-                            code: error.code.to_owned(),
-                            message: error.message,
+                            code: FailedCode::from_error(&error),
+                            message: error.message().to_owned(),
                         }),
                     };
                     defaults.insert(target.session_id.clone(), answer.clone());
@@ -209,8 +241,6 @@ async fn resolved_to(
             match answer {
                 Ok(branch_id) => target.branch_id = Some(branch_id),
                 Err(failure) => {
-                    // The resolution is the Session's, so duplicate entries
-                    // for it answer one receipt entry, not one each.
                     if !unresolved
                         .iter()
                         .any(|seen: &UnresolvedTarget| seen.session_id == failure.session_id)
@@ -226,26 +256,22 @@ async fn resolved_to(
     (resolved, unresolved)
 }
 
-/// One publish from taking its event lock to its receipt, in the task
-/// `publish` spawns (design §2.4).
 async fn publish_to_completion(
     shared: Arc<Shared>,
     request: PublishRequest,
     unresolved: Vec<UnresolvedTarget>,
     declaration: Declaration,
     declared_mode: InputMode,
-) -> Result<Value, EventHubError> {
+) -> Result<Receipt, EventHubError> {
     let event_id = request
         .id
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let submission = submission_id(&request.source, &event_id);
-    // Two publishes of one id never interleave: the second finds the first's
-    // inputs and writes no file for a branch that holds one (design §2.4).
     let event = shared.state.event_lock(&submission).await;
     let document = shared.store.document();
     let plans = plan_targets(&document.subscriptions, &request, declared_mode);
-    let truncated = request.body.len() > BODY_LIMIT;
+    let truncated = request.body.len() > INLINE_BODY_LIMIT_BYTES;
     let guide_digest = digest(&declaration.guide);
     let (repeated, lookup_failed) = looked_up(&shared, &plans, &submission).await;
     let pending: Vec<&PlannedTarget> = plans
@@ -273,9 +299,6 @@ async fn publish_to_completion(
                     repeated: Some(true),
                 });
             }
-            // A branch whose lookup failed gets no file: its input carries
-            // the preview with `truncated: true`, the put-failed row of
-            // design §3.2 (design §2.4).
             let file = if lookup_failed.contains(&(plan.session_id.clone(), plan.branch_id.clone()))
             {
                 None
@@ -307,9 +330,6 @@ async fn publish_to_completion(
     let store = shared.store.clone();
     let state = shared.state.clone();
     let width = planned.len().max(1);
-    // Every pending delivery waits for one of the install's eight permits, so
-    // concurrent publishes share the budget (design §2.5); `buffered` keeps
-    // the receipt in target order.
     let outcomes: Vec<(Delivery, Option<GuideRecord>)> = stream::iter(planned)
         .map(|planned| {
             let service = service.clone();
@@ -330,9 +350,6 @@ async fn publish_to_completion(
         .await;
     let (mut deliveries, refreshes): (Vec<Delivery>, Vec<Option<GuideRecord>>) =
         outcomes.into_iter().unzip();
-    // A target whose line was never resolved has no branch to plan; its answer
-    // follows the planned deliveries as the same failed receipt entry a
-    // delivery to a gone Session would give (design §2.3, §3.2).
     deliveries.extend(unresolved.into_iter().map(|target| Delivery::Failed {
         session_id: target.session_id,
         branch_id: None,
@@ -341,22 +358,16 @@ async fn publish_to_completion(
         message: target.message,
     }));
     let refreshes: Vec<GuideRecord> = refreshes.into_iter().flatten().collect();
-    // A Session Agents says is gone takes its subscriptions with it (design
-    // §3.4); the notice stays the prompt path.
     reconcile_closed(&shared, &deliveries).await;
     if let Err(error) = apply_changes(&shared, &deliveries, &refreshes).await {
-        // The receipt stands and the in-memory set keeps its old value; the
-        // next publish whose outcome changes it writes again (Appendix B).
         tracing::warn!(%error, "EventHub could not record a publish's subscription changes");
     }
-    Ok(json!(Receipt {
+    Ok(Receipt {
         event_id,
         deliveries,
-    }))
+    })
 }
 
-/// Builds one target per branch: the resolved `to` targets plus the in-memory
-/// matches as they stand when the publish starts, in that order (design §3.1).
 fn plan_targets(
     subscriptions: &[Subscription],
     request: &PublishRequest,
@@ -416,8 +427,6 @@ fn plan_targets(
     plans
 }
 
-/// The strongest of the effective modes, `steer` over `queue` over `append`
-/// (design §3.1).
 fn strongest(modes: &[InputMode]) -> Option<InputMode> {
     modes.iter().copied().max_by_key(|mode| match mode {
         InputMode::Steer => 3,
@@ -426,22 +435,12 @@ fn strongest(modes: &[InputMode]) -> Option<InputMode> {
     })
 }
 
-/// One branch's answer to a lookup (design §2.4).
 enum Lookup {
-    /// The branch holds this event's input: its id and sequence.
     Held(String, u64),
-    /// The branch took no input for this id.
     NotHeld,
-    /// The lookup failed, so whether the branch holds the input is unknown.
     Failed,
 }
 
-/// The branches that already hold this event's input, by `sessions.lookup`
-/// (design §2.4, §3.2), and the branches whose lookup failed. Every publish
-/// asks, for every body, under a delivery permit of the install's budget;
-/// a branch that held the input answers `repeated` with the first input's id
-/// and sequence. A failed lookup is not "not held": that branch goes on to
-/// `sessions.input`, which answers by its own dedupe (design §2.4).
 async fn looked_up(
     shared: &Shared,
     plans: &[PlannedTarget],
@@ -450,11 +449,6 @@ async fn looked_up(
     HashMap<(String, String), (String, u64)>,
     HashSet<(String, String)>,
 ) {
-    // The lookups run the way the deliveries do: concurrently, at most
-    // `MAX_DELIVERIES_IN_FLIGHT` at a time, each under one permit of the
-    // install's budget. The budget bounds the lookups and the inputs
-    // together, so one slow branch does not hold up the others and one
-    // publish cannot crowd out another (design §2.4, §2.5).
     let jobs: Vec<(String, String)> = plans
         .iter()
         .map(|plan| (plan.session_id.clone(), plan.branch_id.clone()))
@@ -487,9 +481,6 @@ async fn looked_up(
     (held, failed)
 }
 
-/// One branch's `sessions.lookup`, under one permit of the install's
-/// delivery budget, which bounds lookups and inputs together (design §2.4,
-/// §2.5).
 async fn lookup_branch(
     shared: &Shared,
     session_id: String,
@@ -497,30 +488,27 @@ async fn lookup_branch(
     submission: String,
 ) -> Lookup {
     let _permit = shared.state.delivery_permit().await;
-    let answer = line(
-        shared.sessions.as_ref(),
-        &session_id,
-        &branch_id,
-        "lookup",
-        vec![json!(submission)],
-    )
-    .await;
+    let answer = shared
+        .sessions
+        .call(CallRequest::line(
+            session_id,
+            branch_id,
+            "timelineContext",
+            "lookup",
+            vec![Value::String(submission)],
+        ))
+        .await
+        .into_option();
     match answer {
-        Ok(Ok(Some(Value::Null))) => Lookup::NotHeld,
-        Ok(Ok(Some(event))) => match (event["id"].as_str(), event["sequence"].as_u64()) {
-            (Some(input_id), Some(sequence)) => Lookup::Held(input_id.to_owned(), sequence),
-            _ => Lookup::NotHeld,
+        Ok(Some(Value::Null)) => Lookup::NotHeld,
+        Ok(Some(value)) => match serde_json::from_value::<AgentEvent>(value) {
+            Ok(event) => Lookup::Held(event.id, event.sequence),
+            Err(_) => Lookup::NotHeld,
         },
-        Ok(Ok(None)) => Lookup::Failed,
-        _ => Lookup::Failed,
+        Ok(None) | Err(_) => Lookup::Failed,
     }
 }
 
-/// Stores an overflowed body once per target Session (design §3.2), and
-/// answers the file each Session got, if any. A Session whose every branch
-/// already holds the input gets no file, and neither does one whose pending
-/// branch's lookup failed: its inputs carry the preview with `truncated`
-/// (design §2.4).
 async fn overflow_files(
     shared: &Shared,
     plans: &[&PlannedTarget],
@@ -538,7 +526,6 @@ async fn overflow_files(
         }
     }
     let Some(service) = shared.ctx.get::<SessionFiles>() else {
-        // No native store: the markers carry `truncated="true"` (design §3.2).
         return sessions
             .into_iter()
             .map(|session| (session, None))
@@ -551,9 +538,6 @@ async fn overflow_files(
             let body = body.clone();
             let cancel = shared.stop.clone();
             async move {
-                // A retry in the same process reuses the file the first
-                // attempt stored, under the event lock this publish holds
-                // (design §3.2).
                 if let Some(file) = event.files().get(&session_id).cloned() {
                     return (session_id, Some(file));
                 }
@@ -578,9 +562,6 @@ async fn overflow_files(
         .await
 }
 
-/// The refresh a delivery writes before its event, when the branch's recorded
-/// guide differs from the current declaration (design §3.3). A branch reached
-/// only through `to` has no record and gets no guide write.
 fn guide_refresh(
     document: &Document,
     plan: &PlannedTarget,
@@ -598,9 +579,6 @@ fn guide_refresh(
     }
 }
 
-/// One delivery's inputs: the branch, the mode, the marker, the submission id
-/// and, when the recorded guide is stale, the guide to write first (design
-/// §2.4, §3.3).
 struct DeliveryJob {
     session_id: String,
     branch_id: String,
@@ -612,10 +590,8 @@ struct DeliveryJob {
     refresh: Option<GuideRefresh>,
 }
 
-/// Delivers the event to one branch and answers its outcome, plus the guide
-/// record the delivery refreshed (design §2.3, §3.3).
 async fn deliver(
-    service: Arc<dyn HostDispatch>,
+    service: Arc<Sessions>,
     store: Arc<Store>,
     state: Arc<InstanceState>,
     job: DeliveryJob,
@@ -629,13 +605,18 @@ async fn deliver(
         job.branch_id.clone(),
         job.subscription_ids.clone(),
     );
-    let write = json!({
-        "submission_id": job.submission_id,
-        "mode": job.mode,
-        "blocks": [{ "type": "raw", "text": job.marker }],
-    });
+    let write = InputMessageData {
+        submission_id: Some(job.submission_id),
+        mode: Some(job.mode),
+        blocks: vec![InputBlock::Raw {
+            text: job.marker,
+            key: None,
+            retire: false,
+        }],
+        ..Default::default()
+    };
     let delivery = match write_published(service.as_ref(), &session_id, &branch_id, write).await {
-        Ok(Ok((input_id, sequence))) => Delivery::Delivered {
+        Ok((input_id, sequence)) => Delivery::Delivered {
             session_id: session_id.clone(),
             branch_id: branch_id.clone(),
             subscription_ids: subscription_ids.clone(),
@@ -644,54 +625,27 @@ async fn deliver(
             truncated: job.truncated.then_some(true),
             repeated: None,
         },
-        Ok(Err(failure)) => {
-            // A closed Session is not gone: it keeps its rows and restores, so
-            // its subscription stays and the failure is recorded as
-            // `session_closed`; `sessions.exists` then decides
-            // (design §Delivery). Only a line that is missing or ended is gone.
-            let gone = matches!(
-                sessions_code(&failure.code),
-                "branch_missing" | "branch_ended"
-            );
-            if gone {
-                Delivery::Gone {
-                    session_id: session_id.clone(),
-                    branch_id: branch_id.clone(),
-                    subscription_ids: subscription_ids.clone(),
-                    code: sessions_code(&failure.code).to_owned(),
-                }
-            } else {
-                Delivery::Failed {
-                    session_id: session_id.clone(),
-                    branch_id: Some(branch_id.clone()),
-                    subscription_ids: subscription_ids.clone(),
-                    code: sessions_code(&failure.code).to_owned(),
-                    message: failure.message,
-                }
-            }
-        }
-        // The call failed or its reply could not be read: whether the input
-        // was written is unknown (design Appendix C's `transport`).
-        Err(message) => Delivery::Failed {
-            session_id: session_id.clone(),
-            branch_id: Some(branch_id.clone()),
-            subscription_ids: subscription_ids.clone(),
-            code: TRANSPORT.into(),
-            message,
+        Err(error) => match delivery_code(&error) {
+            Ok(code) => Delivery::Gone {
+                session_id: session_id.clone(),
+                branch_id: branch_id.clone(),
+                subscription_ids: subscription_ids.clone(),
+                code,
+            },
+            Err(code) => Delivery::Failed {
+                session_id: session_id.clone(),
+                branch_id: Some(branch_id.clone()),
+                subscription_ids: subscription_ids.clone(),
+                code,
+                message: error.to_string(),
+            },
         },
     };
     (delivery, refreshed)
 }
 
-/// Writes the current guide to the branch before its event, under that
-/// Session's lock, and only while a stored subscription on that branch still
-/// names the source (design §3.3). The declaration is read again here, under
-/// the delivery's permit, so the branch gets the text that is current at the
-/// write and the record carries that text's digest, not the plan's. A refresh
-/// that cannot be written leaves the record stale, so the next delivery tries
-/// again.
 async fn refresh_guide(
-    service: &Arc<dyn HostDispatch>,
+    service: &Arc<Sessions>,
     store: &Arc<Store>,
     state: &Arc<InstanceState>,
     job: &DeliveryJob,
@@ -725,10 +679,6 @@ async fn refresh_guide(
     }
 }
 
-/// Applies a publish's subscription changes in one transaction after its
-/// deliveries settle (design §2.3): `gone` removes each listed subscription,
-/// `failed` sets `lastFailure`, `delivered` clears it, and a refreshed guide
-/// records its digest, each only when the value changes.
 async fn apply_changes(
     shared: &Shared,
     deliveries: &[Delivery],
@@ -736,7 +686,7 @@ async fn apply_changes(
 ) -> Result<(), EventHubError> {
     let mut removed: HashSet<String> = HashSet::new();
     let mut cleared: HashSet<String> = HashSet::new();
-    let mut failed: HashMap<String, String> = HashMap::new();
+    let mut failed: HashMap<String, FailedCode> = HashMap::new();
     for delivery in deliveries {
         match delivery {
             Delivery::Delivered {
@@ -749,7 +699,7 @@ async fn apply_changes(
                 subscription_ids,
                 code,
                 ..
-            } => failed.extend(subscription_ids.iter().map(|id| (id.clone(), code.clone()))),
+            } => failed.extend(subscription_ids.iter().map(|id| (id.clone(), *code))),
         }
     }
     if removed.is_empty() && cleared.is_empty() && failed.is_empty() && refreshes.is_empty() {
@@ -766,7 +716,7 @@ async fn apply_changes(
                 .retain(|subscription| !removed.contains(subscription.id.as_str()));
             let mut changed = document.subscriptions.len() != before;
             for subscription in &mut document.subscriptions {
-                if let Some(code) = failed.get(subscription.id.as_str()) {
+                if let Some(&code) = failed.get(subscription.id.as_str()) {
                     if subscription
                         .last_failure
                         .as_ref()
@@ -774,7 +724,7 @@ async fn apply_changes(
                         != Some(code.as_str())
                     {
                         subscription.last_failure = Some(LastFailure {
-                            code: (*code).to_owned(),
+                            code: code.as_str().to_owned(),
                             at: now.clone(),
                         });
                         changed = true;
@@ -796,82 +746,77 @@ async fn apply_changes(
         .await
 }
 
-/// Asks Agents whether each Session a delivery failed `session_closed` for
-/// still exists, and removes the subscriptions of one it says is gone (design
-/// §3.4). An error keeps them.
 async fn reconcile_closed(shared: &Shared, deliveries: &[Delivery]) {
     let mut sessions: Vec<String> = Vec::new();
     for delivery in deliveries {
         if let Delivery::Failed {
             session_id, code, ..
         } = delivery
-            && code == "session_closed"
+            && *code == FailedCode::SessionClosed
             && !sessions.contains(session_id)
         {
             sessions.push(session_id.clone());
         }
     }
     for session_id in sessions {
-        if session_exists(shared, &session_id).await == Some(false) {
+        if session_exists(shared, &session_id).await == SessionPresence::Missing {
             shared.remove_session(&session_id).await;
         }
     }
 }
 
-/// The reconciliation an `apply` runs: for each Session the stored
-/// subscriptions target, `sessions.exists`; a `false` removes that Session's
-/// subscriptions in one transaction, at most eight reads at a time (design
-/// §3.4). Any error keeps them.
 pub(crate) async fn reconcile(shared: Arc<Shared>) {
-    let Some(_activity) = shared.activity.take_hold() else {
-        return;
-    };
-    let mut sessions: Vec<String> = Vec::new();
-    for subscription in shared.store.read() {
-        if !sessions.contains(&subscription.target.session_id) {
-            sessions.push(subscription.target.session_id);
-        }
-    }
-    stream::iter(sessions)
-        .map(|session_id| {
-            let shared = shared.clone();
-            async move {
-                if !shared.stop.is_cancelled()
-                    && session_exists(&shared, &session_id).await == Some(false)
-                {
-                    shared.remove_session(&session_id).await;
-                }
+    let _ = dim_app_server::ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || async {
+        let mut sessions: Vec<String> = Vec::new();
+        for subscription in shared.store.read() {
+            if !sessions.contains(&subscription.target.session_id) {
+                sessions.push(subscription.target.session_id);
             }
-        })
-        .buffered(MAX_DELIVERIES_IN_FLIGHT)
-        .collect::<Vec<()>>()
-        .await;
+        }
+        stream::iter(sessions)
+            .map(|session_id| {
+                let shared = shared.clone();
+                async move {
+                    if !shared.stop.is_cancelled()
+                        && session_exists(&shared, &session_id).await == SessionPresence::Missing
+                    {
+                        shared.remove_session(&session_id).await;
+                    }
+                }
+            })
+            .buffered(MAX_DELIVERIES_IN_FLIGHT)
+            .collect::<Vec<()>>()
+            .await;
+    })
+    .await;
 }
 
-/// `sessions.exists` (design §3.4, §9.2). An error or a malformed reply is
-/// `None`, which keeps the subscriptions.
-async fn session_exists(shared: &Shared, session_id: &str) -> Option<bool> {
-    match sessions(
-        shared.sessions.as_ref(),
-        "exists",
-        json!({ "sessionId": session_id }),
-    )
-    .await
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionPresence {
+    Exists,
+    Missing,
+    Unknown,
+}
+
+async fn session_exists(shared: &Shared, session_id: &str) -> SessionPresence {
+    match shared
+        .sessions
+        .exists(SessionRequest {
+            session_id: session_id.to_owned(),
+        })
+        .await
+        .into_result()
     {
-        Ok(Ok(Some(value))) => value["exists"].as_bool(),
-        _ => None,
+        Ok(reply) if reply.exists => SessionPresence::Exists,
+        Ok(_) => SessionPresence::Missing,
+        Err(_) => SessionPresence::Unknown,
     }
 }
 
-/// The submission id every delivery of one event uses (design §2.4). The
-/// `eventhub:` prefix is a name EventHub alone owns; a guide write starts
-/// `eventhub-guide`, so a guide never shares it.
 pub(crate) fn submission_id(source: &str, event_id: &str) -> String {
     format!("eventhub:{source}:{event_id}")
 }
 
-/// The marker's text: the title line and the body, or the start of the body
-/// when it was stored as a file (design §3.2).
 fn event_text(title: Option<&str>, body: &str, truncated: bool) -> String {
     let body = if truncated {
         preview(body, PREVIEW_BYTES)
@@ -884,8 +829,6 @@ fn event_text(title: Option<&str>, body: &str, truncated: bool) -> String {
     }
 }
 
-/// The `dim-event` marker (design A.2, §7): every attribute value, the title
-/// and the body escaped, so no producer text can open or close a tag.
 fn marker(
     source: &str,
     event_type: &str,
@@ -920,97 +863,40 @@ fn marker(
     marker
 }
 
-/// A `sessions` call. The outer error is a transport failure, whose outcome
-/// is unknown; the inner error is the service's own code and message.
-pub(crate) async fn sessions(
-    service: &dyn HostDispatch,
-    method: &str,
-    args: Value,
-) -> Result<Result<Option<Value>, SessionsFailure>, String> {
-    let call = service
-        .invoke(method, json!([args]).into())
-        .map_err(|error| error.to_string())?;
-    let envelope = settle(call)
-        .await
-        .map_err(|error| error.to_string())?
-        .json()
-        .map_err(|error| error.to_string())?;
-    if envelope["ok"] == json!(true) {
-        return Ok(Ok(envelope.get("value").cloned()));
-    }
-    // A failure the target owner wrote is reported under the owner's own
-    // code: that is the code a delivery record keeps.
-    let error = &envelope["error"];
-    let code = error["owner_code"]
-        .as_str()
-        .or_else(|| error["code"].as_str())
-        .unwrap_or("failed");
-    Ok(Err(SessionsFailure::new(
-        code,
-        error["message"]
-            .as_str()
-            .unwrap_or("the sessions service refused the input"),
-    )))
-}
-
-/// One `timelineContext` operation on a line, by `(session, line)`.
-async fn line(
-    service: &dyn HostDispatch,
-    session_id: &str,
-    branch_id: &str,
-    method: &str,
-    args: Vec<Value>,
-) -> Result<Result<Option<Value>, SessionsFailure>, String> {
-    sessions(
-        service,
-        "call",
-        json!({
-            "sessionId": session_id,
-            "lineId": branch_id,
-            "service": "timelineContext",
-            "method": method,
-            "args": args,
-        }),
-    )
-    .await
-}
-
-/// Writes one input on a line and answers its id and sequence once the line
-/// published it. A publication that was not confirmed is an unknown outcome.
 pub(crate) async fn write_published(
-    service: &dyn HostDispatch,
+    service: &Sessions,
     session_id: &str,
     branch_id: &str,
-    input: Value,
-) -> Result<Result<(String, u64), SessionsFailure>, String> {
-    let reply = match line(service, session_id, branch_id, "input", vec![input]).await? {
-        Ok(Some(reply)) => reply,
-        Ok(None) => return Err("input answered no write".to_owned()),
-        Err(failure) => return Ok(Err(failure)),
-    };
-    let event = &reply["event"];
-    let (Some(input_id), Some(sequence)) = (event["id"].as_str(), event["sequence"].as_u64())
-    else {
-        return Err("input reply has no committed event".to_owned());
-    };
-    match line(
-        service,
-        session_id,
-        branch_id,
-        "waitPublished",
-        vec![json!(sequence)],
-    )
-    .await?
-    {
-        Ok(_) => Ok(Ok((input_id.to_owned(), sequence))),
-        // The input committed and only its publication is unconfirmed: that is
-        // `publication_unknown`, not a transport failure (design Appendix C).
-        Err(failure) => Ok(Err(SessionsFailure {
-            code: "publication_unknown".to_owned(),
-            message: format!(
-                "the input's publication was not confirmed: {}",
-                failure.message
-            ),
-        })),
-    }
+    input: InputMessageData,
+) -> Result<(String, u64), SessionsError> {
+    let value = service
+        .call(CallRequest::line(
+            session_id,
+            branch_id,
+            "timelineContext",
+            "input",
+            vec![serde_json::to_value(&input).expect("input message serializes")],
+        ))
+        .await
+        .into_result()?;
+    let written: InputWrite =
+        serde_json::from_value(value).map_err(|error| SessionsError::Failed {
+            message: format!("input reply has no committed event: {error}"),
+        })?;
+    let input_id = written.event.id.clone();
+    let sequence = written.event.sequence;
+    service
+        .call(CallRequest::line(
+            session_id,
+            branch_id,
+            "timelineContext",
+            "waitPublished",
+            vec![Value::from(sequence)],
+        ))
+        .await
+        .into_option()
+        .map_err(|error| SessionsError::PublicationUnknown {
+            message: format!("the input's publication was not confirmed: {error}"),
+        })?;
+    Ok((input_id, sequence))
 }

@@ -83,7 +83,6 @@ pub(super) fn require_empty_sessions(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// The caller holds the native database lease for each binding transition.
 pub(super) fn begin_import(database: &Path, id: &str) -> Result<()> {
     if read_binding(database)?.is_none() {
         let id = Uuid::parse_str(id).map_err(storage)?;
@@ -94,7 +93,6 @@ pub(super) fn begin_import(database: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Clear a pending import only after the original target rules out a previous commit.
 pub(super) fn clear_pending_import(database: &Path) -> Result<()> {
     if matches!(read_binding(database)?, Some(Binding::Pending(_))) {
         fs::remove_file(marker(database)).map_err(storage)?;
@@ -103,7 +101,6 @@ pub(super) fn clear_pending_import(database: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Binds the local file tree. A repeated claim for the same target is idempotent.
 pub(super) fn claim(database: &Path, id: &str) -> Result<()> {
     let id = Uuid::parse_str(id).map_err(storage)?;
     match read_binding(database)? {

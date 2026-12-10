@@ -1,6 +1,5 @@
 use tokio::sync::watch;
 
-/// A capability owns one state cell; readers get snapshots or a watch receiver.
 #[derive(Clone)]
 pub struct StateCell<T: Clone> {
     sender: watch::Sender<T>,

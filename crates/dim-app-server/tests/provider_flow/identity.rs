@@ -1,7 +1,3 @@
-//! The configured User-Agent belongs to one App Server: two Servers in one
-//! process keep theirs apart, and one shutting down leaves the other's in
-//! place (`docs/design/appserver/provider-management.md` §2, Model request
-//! identity).
 use super::*;
 use dim_agent_capabilities::{
     defaults,
@@ -14,7 +10,6 @@ use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use std::{path::Path, time::Duration};
 
-/// The User-Agent of every model request the fixture endpoint received.
 type UserAgents = Arc<Mutex<Vec<String>>>;
 
 async fn endpoint(
@@ -49,7 +44,6 @@ fn identity_home(name: &str) -> PathBuf {
     directory.canonicalize().unwrap()
 }
 
-/// Writes the user's own `provider.json` under `home`.
 fn write_provider_document(home: &Path, user_agent: &str) {
     std::fs::write(
         home.join("provider.json"),
@@ -58,8 +52,6 @@ fn write_provider_document(home: &Path, user_agent: &str) {
     .unwrap();
 }
 
-/// One App Server with its own product home, so each reads its own
-/// `provider.json`.
 async fn launch_identity_server(home: &Path) -> RunningServer {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install_local_execution(
@@ -85,7 +77,6 @@ async fn launch_identity_server(home: &Path) -> RunningServer {
     .unwrap()
 }
 
-/// The User-Agent one model request through `server` carries.
 async fn sent_user_agent(server: &RunningServer, seen: &UserAgents, base: &str) -> String {
     let host = server.service::<ModelHost>().expect("a model host");
     let request = Arc::new(ModelRequest::new(
@@ -113,8 +104,6 @@ async fn sent_user_agent(server: &RunningServer, seen: &UserAgents, base: &str) 
     seen.lock().unwrap().pop().expect("one request arrived")
 }
 
-/// Two Servers in one process keep their own configured User-Agent, and one
-/// closing leaves the other's in place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_app_servers_keep_their_configured_user_agent_apart() {
     tokio::time::timeout(Duration::from_secs(60), async {
@@ -162,9 +151,6 @@ async fn two_app_servers_keep_their_configured_user_agent_apart() {
     .unwrap();
 }
 
-/// `DIM_USER_AGENT` wins over the configured setting, and clearing the
-/// setting falls back to the environment's value rather than the built-in
-/// identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_environment_value_wins_over_the_configured_identity() {
     tokio::time::timeout(Duration::from_secs(60), async {
@@ -208,25 +194,28 @@ async fn the_environment_value_wins_over_the_configured_identity() {
         );
 
         let settings = server
-            .service::<dim_app_server::settings::SettingsService>()
+            .service::<dim_app_server::settings::Settings>()
             .expect("the Server serves settings");
         let cancel = CancellationToken::new();
         let current = settings
-            .read_declared(
-                "provider",
-                dim_app_server::settings::SettingsScope::User,
-                &cancel,
+            .read_user(
+                dim_app_server::settings::ReadUser {
+                    source: "provider".into(),
+                    scope: dim_app_server::settings::SettingsScope::User,
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
             )
             .await
             .unwrap();
         settings
-            .update_declared(
-                "provider",
-                dim_app_server::settings::SettingsScope::User,
-                &current.revision,
-                json!({}),
-                dim_app_server::settings::Writer::Client,
-                &cancel,
+            .replace_user(
+                dim_app_server::settings::ReplaceUser {
+                    source: "provider".into(),
+                    scope: dim_app_server::settings::SettingsScope::User,
+                    expected_revision: current.revision,
+                    document: json!({}),
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
             )
             .await
             .unwrap();

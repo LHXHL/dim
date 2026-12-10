@@ -1,13 +1,3 @@
-//! `dimcode settings ...`: the operator's surface over the declared Settings
-//! sources through the App Server's `settings.sources`, `settings.read` and
-//! `settings.update` methods (cli-commands.md "Settings documents", #2235
-//! PR 2). User scope only; the daemon owns validation, and every write is a
-//! compare-and-swap of the whole document.
-//!
-//! A native user scope import reads `<home>/<source>.json` once and never
-//! syncs the file again; `settings.sources` does not expose the registered
-//! file name, so the dead-file warning checks the file of the conventional
-//! name every built-in source uses.
 use crate::{Result, args::Options, client::Client, management::editor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,19 +12,15 @@ pub enum Command {
     Reset { source: String },
 }
 
-/// The empty parameters of `settings.sources`.
 #[derive(Serialize)]
 struct SourcesRequest {}
 
-/// `settings.read` and `settings.update` take `{source, scope, ...}`; the
-/// CLI manages the user scope only.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 enum Scope {
     User,
 }
 
-/// A `settings.read` request.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ReadRequest {
@@ -42,8 +28,6 @@ struct ReadRequest {
     scope: Scope,
 }
 
-/// A `settings.update` request: the whole document under the revision it
-/// was read at.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateRequest {
@@ -53,14 +37,12 @@ struct UpdateRequest {
     document: Value,
 }
 
-/// The `settings.sources` reply.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SourcesReply {
     sources: Vec<SourceListing>,
 }
 
-/// One declared source in the `settings.sources` reply.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SourceListing {
@@ -68,8 +50,6 @@ struct SourceListing {
     schema: Value,
 }
 
-/// The `settings.read` and `settings.update` reply: the stored document,
-/// whose missing members the server fills with their schema defaults.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsDocument {
@@ -91,8 +71,6 @@ pub async fn run(client: &mut Client, options: &Options, command: Command) -> Re
     }
 }
 
-/// The parameters of one typed request, plain data whose serialization
-/// cannot fail.
 fn params(request: impl Serialize) -> Value {
     serde_json::to_value(request).expect("a settings request is plain data")
 }
@@ -111,10 +89,6 @@ async fn read(client: &mut Client, options: &Options, source: &str) -> Result<Se
     Ok(snapshot)
 }
 
-/// `<home>/<source>.json` is the file a native user scope import reads once
-/// and never syncs again. It is a dead file only for a client of the local
-/// daemon serving the native store: a remote endpoint's files are not this
-/// machine's, and any other profile keeps the file live.
 fn warn_dead_file(options: &Options, source: &str, snapshot: &SettingsDocument) {
     if options.endpoint.is_some() || !snapshot.revision.starts_with("native:user/") {
         return;
@@ -132,10 +106,6 @@ fn warn_dead_file(options: &Options, source: &str, snapshot: &SettingsDocument) 
     }
 }
 
-/// A source name the store can hold: the same `[a-z0-9_-]` rule the server
-/// applies to the document namespace a declaration registers. A source that
-/// fails it cannot be declared, so the command refuses it locally instead
-/// of asking, and no value of it ever reaches a file name.
 fn valid_name(source: &str) -> bool {
     !source.is_empty()
         && source
@@ -143,10 +113,6 @@ fn valid_name(source: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
 }
 
-/// Fills missing members that have a `default`, through `properties` only:
-/// the rule the server's fill applies to every document it stores, so the
-/// client computes the default document and detects no-change writes with
-/// the same result.
 fn fill(schema: &Value, value: &mut Value) {
     let (Some(properties), Value::Object(members)) =
         (schema.get("properties").and_then(Value::as_object), value)
@@ -165,16 +131,12 @@ fn fill(schema: &Value, value: &mut Value) {
     }
 }
 
-/// The document the source holds when the user never wrote one: every
-/// schema default filled, as the server fills them.
 fn default_document(schema: &Value) -> Value {
     let mut document = json!({});
     fill(schema, &mut document);
     document
 }
 
-/// Whether `document` says exactly what the filled form of `candidate` says,
-/// so writing a document that only omits defaults is no change.
 fn unchanged(schema: &Value, candidate: &Value, document: &Value) -> bool {
     let mut candidate = candidate.clone();
     fill(schema, &mut candidate);
@@ -188,9 +150,6 @@ async fn declarations(client: &mut Client) -> Result<Vec<SourceListing>> {
     Ok(reply.sources)
 }
 
-/// The one source `name` declares, or the refusal before the document is
-/// read. A malformed name is refused locally: it cannot be a declared source,
-/// and the preflight the writes share must end before any input is consumed.
 async fn declaration(client: &mut Client, source: &str) -> Result<SourceListing> {
     if !valid_name(source) {
         return Err(format!("invalid settings source: {source}").into());
@@ -229,9 +188,6 @@ async fn get(client: &mut Client, options: &Options, source: &str) -> Result<i32
     Ok(0)
 }
 
-/// Writes `document` over the source's stored document when it differs, and
-/// reports no change when it does not. `saved` is the one-word report of a
-/// written change.
 async fn write(
     client: &mut Client,
     listing: &SourceListing,
@@ -258,17 +214,10 @@ async fn write(
     Ok(0)
 }
 
-/// `error` with the draft's recovery location: once the input is staged,
-/// every refusal names the file that keeps it.
 fn kept(error: crate::Error, draft: &editor::Draft) -> crate::Error {
     format!("{error} Your text is kept in {}.", draft.path().display()).into()
 }
 
-/// The error of a failed staging whose draft is dropped: the staging error
-/// unchanged when the removal clears the draft. When the removal is refused
-/// or the draft outlives it, the error keeps the partial file and says what
-/// it is — not a recovery copy of the input — and carries a refused removal's
-/// own error.
 fn drop_error(
     error: crate::Error,
     removal: std::io::Result<()>,
@@ -292,15 +241,6 @@ fn drop_error(
     .into()
 }
 
-/// Standard input, staged before it is consumed. The draft is already open
-/// when the first byte is read, its file keeps the bytes exactly as piped,
-/// and decoding happens only once every byte is safe: any refusal after this
-/// point names the draft, and a refusal before any byte was staged — the
-/// preflight or the draft itself — leaves the input unread. A draft that
-/// never became the whole input is not the text the user piped, so a failure
-/// opening it or copying into it drops it instead of reporting it as the
-/// copy the error keeps, and a draft the drop cannot remove is reported as
-/// what it is: a partially written file, not a recovery copy.
 fn stdin_text(draft: &editor::Draft) -> Result<String> {
     let staged = (|| -> Result<()> {
         let mut file = std::fs::OpenOptions::new()
@@ -323,12 +263,6 @@ fn stdin_text(draft: &editor::Draft) -> Result<String> {
 }
 
 async fn set(client: &mut Client, options: &Options, source: &str, path: &str) -> Result<i32> {
-    // The input decides the order. Standard input is staged first: the
-    // declaration preflights before the draft opens, the draft opens before
-    // the first byte is read, and the bytes are safe in it before any
-    // decoding, so nothing the user piped is lost to a refusal. A file input
-    // is its own copy and needs neither, so it keeps its read order: read,
-    // parse, and only then the daemon.
     let (document, listing, draft) = if path == "-" {
         let listing = declaration(client, source).await?;
         let draft = editor::Draft::open_text(&options.home, "stdin", "json", "")
@@ -439,22 +373,15 @@ mod drop_error_tests {
         format!("{error}")
     }
 
-    /// A staging failure drops its draft: the error the removal outcome
-    /// leaves is the staging error alone when no draft remains, and a
-    /// refusal otherwise, naming the partial file as what it is — never the
-    /// recovery copy `kept` reports (#2378).
     #[test]
     fn drop_error_keeps_the_staging_error_and_reports_a_draft_the_drop_leaves() {
         let home = tempfile::tempdir().unwrap();
 
-        // The removal clears the draft: the staging error is unchanged.
         let draft = editor::Draft::open_text(home.path(), "stdin", "json", "").unwrap();
         let removal = std::fs::remove_file(draft.path());
         let error = drop_error(staging_error(), removal, &draft);
         assert_eq!(format!("{error}"), "the copy broke");
 
-        // The removal is refused: the refusal names the partial file, says it
-        // is not a recovery copy, and carries the removal's own error.
         let draft = editor::Draft::open_text(home.path(), "stdin", "json", "").unwrap();
         let path = draft.path().to_owned();
         let refused = Err(std::io::Error::new(
@@ -478,8 +405,6 @@ mod drop_error_tests {
         assert!(!error.contains("Your text is kept in"), "{error}");
         std::fs::remove_file(&path).unwrap();
 
-        // The removal reports success but the draft is still there: the same
-        // refusal, with no removal error to carry.
         let draft = editor::Draft::open_text(home.path(), "stdin", "json", "").unwrap();
         let path = draft.path().to_owned();
         let error = refusal(drop_error(staging_error(), Ok(()), &draft));

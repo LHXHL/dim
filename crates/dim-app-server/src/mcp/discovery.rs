@@ -1,11 +1,3 @@
-//! The known MCP configuration stores of other local clients.
-//!
-//! `mcp.import.sources` reports them, and `mcp.import.preview`/`apply` consume
-//! one through their `from` input. The converted document never leaves the
-//! daemon: the import methods name the store, read it here and use the text
-//! in place of the client's `document`, so no value of another client's
-//! configuration reaches a client (D26).
-
 use super::import::{MAX_DOCUMENT_BYTES, MAX_ENTRIES};
 use serde::{
     Serialize,
@@ -22,12 +14,8 @@ use std::{
     rc::Rc,
 };
 
-/// The largest store file read. `~/.claude.json` holds application state
-/// beside the MCP servers, so it is larger than a configuration document; the
-/// converted document is still held to the import's own limits.
 pub(crate) const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 
-/// The largest message a row or an error carries.
 const MAX_MESSAGE_BYTES: usize = 4 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,7 +68,6 @@ impl StoreId {
         }
     }
 
-    /// Stores whose file or record is found through the authorized workspace.
     pub(crate) fn requires_workspace(self) -> bool {
         matches!(
             self,
@@ -88,7 +75,6 @@ impl StoreId {
         )
     }
 
-    /// Stores whose file lives inside the workspace.
     fn workspace_file(self) -> bool {
         matches!(self, Self::CodexProject | Self::OmpProject)
     }
@@ -122,7 +108,6 @@ pub(crate) enum State {
     Malformed,
 }
 
-/// Why one store could not be read. It names the problem, never a value.
 #[derive(Clone, Debug)]
 pub(crate) struct StoreError {
     pub(crate) state: State,
@@ -165,8 +150,6 @@ impl StoreError {
     }
 }
 
-/// One row of `mcp.import.sources`. It carries the store's identity, the file
-/// read, its state and how many entries it holds; no entry id and no value.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Source {
@@ -181,8 +164,6 @@ pub(crate) struct Source {
     pub(crate) error: Option<String>,
 }
 
-/// One store converted to the standard `mcpServers` document, and the digest
-/// that tells one read of it from another.
 pub(crate) struct Document {
     pub(crate) text: String,
     pub(crate) revision: String,
@@ -197,15 +178,12 @@ impl std::fmt::Debug for Document {
     }
 }
 
-/// The authorized workspace a project store belongs to: its canonical path,
-/// and the string the request named it by (Claude Code records either).
 #[derive(Clone, Debug)]
 pub(crate) struct Workspace {
     pub(crate) canonical: PathBuf,
     pub(crate) request: String,
 }
 
-/// The daemon's user home and the two documented store overrides.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Environment {
     home: Option<PathBuf>,
@@ -265,9 +243,6 @@ struct Prepared {
     entries: usize,
 }
 
-/// The rows of `mcp.import.sources`: the three user stores, and with an
-/// authorized workspace also Claude Code's local record and the two project
-/// stores. Each distinct file is read once.
 pub(crate) fn sources(environment: &Environment, workspace: Option<&Workspace>) -> Vec<Source> {
     let mut rows = Vec::with_capacity(6);
     let claude = environment
@@ -318,10 +293,6 @@ pub(crate) fn sources(environment: &Environment, workspace: Option<&Workspace>) 
     rows
 }
 
-/// Reads one store and converts it to the standard document. `document()` is
-/// the import's input; `sources()` reports the same store's state. The identity
-/// row comes from that same read, so a preview names its store without reading
-/// any other store.
 pub(crate) fn document(
     store: StoreId,
     environment: &Environment,
@@ -351,9 +322,6 @@ fn store_source(
     }
 }
 
-/// A store's identity: the id, client, scope and display path. Every row of
-/// `mcp.import.sources` and the store an import preview read report it, and
-/// one builder keeps the two from naming the same store differently.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Identity {
@@ -363,8 +331,6 @@ pub(crate) struct Identity {
     pub(crate) path: String,
 }
 
-/// Builds a store's identity row. `project` is the `projects` record the local
-/// Claude store matched, which its display path reports.
 fn identity(
     store: StoreId,
     environment: &Environment,
@@ -410,8 +376,6 @@ fn failed(identity: Identity, error: StoreError) -> Source {
     }
 }
 
-/// Converts one store, with the `projects` record it matched when the store is
-/// the local Claude one.
 fn prepare(
     store: StoreId,
     environment: &Environment,
@@ -455,9 +419,6 @@ fn prepare(
     }
 }
 
-/// The file a project store names, resolved and confined to the workspace.
-/// A user store's file is read through a symlink; a project store's target
-/// must stay inside the workspace the request authorized.
 fn store_path(
     store: StoreId,
     environment: &Environment,
@@ -555,10 +516,6 @@ fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, StoreError> {
     Ok(bytes)
 }
 
-/// Opens a store file after the same checks every source gets: it must exist,
-/// be a regular file, be openable, and its metadata must not exceed `limit`.
-/// The open file is measured again, and the read paths measure what they
-/// actually read, because the file can grow after this check.
 fn open_source(path: &Path, limit: u64) -> Result<std::fs::File, StoreError> {
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
@@ -598,14 +555,6 @@ fn servers_of(object: &Map<String, Value>) -> Result<Map<String, Value>, StoreEr
     }
 }
 
-/// The part of `~/.claude.json` the two Claude rows use. Every other member
-/// and every other project's record is skipped with `IgnoredAny`, so the parse
-/// never builds it; a file with thousands of project records costs one scan,
-/// not one tree.
-///
-/// `Debug` is redacted: this type and `Projects` hold the raw `mcpServers`
-/// values, which may be an environment, a header or a bearer token. It names
-/// the type and counts, never a value, as `Document` does.
 struct ClaudeFile {
     mcp_servers: Option<Value>,
     projects: Option<Projects>,
@@ -626,11 +575,8 @@ impl fmt::Debug for ClaudeFile {
     }
 }
 
-/// The `projects` member of `ClaudeFile`; see there for the redacted `Debug`.
 enum Projects {
     NotObject,
-    /// The record under the canonical cwd and the one under the request's
-    /// string. At most those two are built; the selection prefers the first.
     Records {
         canonical: Option<Value>,
         request: Option<Value>,
@@ -650,7 +596,6 @@ impl fmt::Debug for Projects {
 }
 
 impl Projects {
-    /// How many project records the parse kept.
     fn retained(&self) -> usize {
         match self {
             Self::NotObject => 0,
@@ -661,8 +606,6 @@ impl Projects {
     }
 }
 
-/// Reads and parses one Claude file. `limit` is the size cap; production
-/// passes `MAX_SOURCE_BYTES`.
 fn read_claude(
     path: &Path,
     workspace: Option<&Workspace>,
@@ -671,10 +614,6 @@ fn read_claude(
     parse_claude(open_source(path, limit)?, workspace, limit)
 }
 
-/// Parses the file as it streams through the capped reader, so a discovery
-/// call holds no copy of the file and its memory does not follow the file's
-/// size. The size was already checked from the metadata by `open_source`;
-/// `limit` bounds this read too, in case the file grew since.
 fn parse_claude<R: Read>(
     reader: R,
     workspace: Option<&Workspace>,
@@ -699,8 +638,6 @@ fn parse_claude<R: Read>(
         },
         Err(error) => Err(invalid_json(error)),
     };
-    // The cap follows what the read saw, not what the parse needed: a file
-    // that reaches the capped end is too large whatever the parse made of it.
     if read.get() > limit {
         return Err(StoreError::too_large(format!(
             "the file exceeds {limit} bytes"
@@ -709,7 +646,6 @@ fn parse_claude<R: Read>(
     parsed
 }
 
-/// Counts the bytes a parser pulls, so the size cap follows the read.
 struct CountingReader<R> {
     inner: R,
     read: Rc<Cell<u64>>,
@@ -731,9 +667,6 @@ fn invalid_json(error: serde_json::Error) -> StoreError {
     ))
 }
 
-/// The top-level reader: `Some` for the configuration object and `None` for a
-/// value of another shape, which keeps its old message. Every shape reaches
-/// the parser the same way, so long leading whitespace still counts as one.
 struct ClaudeTopSeed<'a> {
     workspace: Option<&'a Workspace>,
 }
@@ -957,8 +890,6 @@ fn claude_user(file: &ClaudeFile) -> Result<Prepared, StoreError> {
     prepared(servers, Map::new())
 }
 
-/// The workspace's record inside `projects`, under the canonical path and then
-/// the request's string. No other record was built, so none is enumerated.
 fn claude_local(
     file: &ClaudeFile,
     workspace: &Workspace,
@@ -993,8 +924,6 @@ fn claude_local(
     Ok((prepared(servers_of(record)?, Map::new())?, key))
 }
 
-/// OMP's file is itself an MCP document: the servers member plus the
-/// top-level members the import does not carry, so the preview names them.
 fn omp(value: &Value) -> Result<Prepared, StoreError> {
     let object = object_of(value)?;
     let servers = servers_of(object)?;
@@ -1047,8 +976,6 @@ fn codex_entries(text: &str) -> Result<Map<String, Value>, StoreError> {
     Ok(servers)
 }
 
-/// One Codex `[mcp_servers.<id>]` table in Dim's vocabulary. A member that
-/// does not map stays as written, so the preview reports it unused.
 fn codex_entry(value: toml::Value) -> Value {
     let toml::Value::Table(table) = value else {
         return json_of(value);
@@ -1140,8 +1067,6 @@ fn parse_toml(text: &str) -> Result<toml::Value, StoreError> {
                 format!(" at line {line} column {column}")
             })
             .unwrap_or_default();
-        // The parser's own message can quote the source line, which may hold
-        // a credential; only its position is reported.
         StoreError::malformed(format!("the file is not valid TOML{position}"))
     })
 }
@@ -1253,9 +1178,6 @@ env_http_headers = { "X-Env" = "OTHER" }
         assert!(servers(&local).get("user").is_none());
     }
 
-    /// Another project's record is skipped whole: a value that is not a server
-    /// map there cannot change either row, and only the records a request
-    /// could name are ever built.
     #[test]
     fn another_projects_record_is_never_built() {
         let text = r#"{
@@ -1273,7 +1195,6 @@ env_http_headers = { "X-Env" = "OTHER" }
         let (local, key) = claude_local(&file, &selected).unwrap();
         assert_eq!(key, "/workspace");
         assert_eq!(servers(&local), json!({"local": {"command": "l"}}));
-        // The skipped record is malformed only when a later request names it.
         let other = workspace("/other");
         let file = parse_claude(text.as_bytes(), Some(&other), MAX_SOURCE_BYTES).unwrap();
         let error = match claude_local(&file, &other) {
@@ -1302,15 +1223,11 @@ env_http_headers = { "X-Env" = "OTHER" }
             "{}",
             error.message
         );
-        // Leading whitespace may run past any read buffer; the shape still
-        // counts, so a file of either shape reaches the same parser.
         let text = format!("{}  {{\"mcpServers\": {{}}}}", " ".repeat(9 * 1024));
         let file = parse_claude(text.as_bytes(), None, MAX_SOURCE_BYTES).unwrap();
         assert_eq!(file.mcp_servers, Some(json!({})));
     }
 
-    /// The parsed-store types format counts only: a fixture secret must not
-    /// reach a log through `{:?}`.
     #[test]
     fn parsed_store_values_stay_out_of_debug() {
         const SECRET: &str = "fixture-store-secret";
@@ -1426,8 +1343,6 @@ env_http_headers = { "X-Env" = "OTHER" }
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The reader's cap is what the read saw: one byte over a lowered cap is
-    /// `too-large`, even though the JSON itself parses.
     #[test]
     fn a_claude_file_just_over_a_lowered_cap_is_too_large() {
         let root = std::env::temp_dir().join(format!("dim-discovery-{}", uuid::Uuid::new_v4()));
@@ -1445,10 +1360,6 @@ env_http_headers = { "X-Env" = "OTHER" }
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The size is classified from the metadata before the parse, so a syntax
-    /// error near the start cannot answer `malformed` for a file over the
-    /// cap. The lowered cap is above the parser's read buffer: a larger read
-    /// would trip the counting reader's own cap and hide the metadata check.
     #[test]
     fn a_malformed_claude_file_just_over_a_lowered_cap_is_too_large() {
         const LIMIT: u64 = 64 * 1024;
@@ -1465,7 +1376,6 @@ env_http_headers = { "X-Env" = "OTHER" }
         };
         assert_eq!(error.state, State::TooLarge);
         assert_eq!(error.message, format!("the file exceeds {LIMIT} bytes"));
-        // At the cap the parse runs and reports the syntax error.
         let error = match read_claude(&path, None, text.len() as u64) {
             Ok(_) => panic!("the malformed file parses"),
             Err(error) => error,
@@ -1474,8 +1384,6 @@ env_http_headers = { "X-Env" = "OTHER" }
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Every store reads through `open_source`, so the OMP row is classified
-    /// from its metadata too.
     #[test]
     fn a_malformed_omp_file_just_over_a_lowered_cap_is_too_large() {
         const LIMIT: u64 = 64 * 1024;
@@ -1492,9 +1400,6 @@ env_http_headers = { "X-Env" = "OTHER" }
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Both reads of one store answer `too-large`: the `sources` row and the
-    /// `from` document the import reads. The fixture file is sparse, so it
-    /// costs no disk space.
     #[test]
     fn an_oversized_malformed_store_is_too_large_from_sources_and_from() {
         use std::io::Write;

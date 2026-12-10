@@ -1,4 +1,3 @@
-//! Reproducible acceptance measurements over the public TimelineStore API.
 mod allocation {
     include!("../../../xtask/src/allocation.rs");
     pub fn reset_peak() {
@@ -7,6 +6,8 @@ mod allocation {
 }
 #[path = "timeline_acceptance/durable_vfs.rs"]
 mod durable_vfs;
+#[path = "timeline_acceptance/read_latency.rs"]
+mod read_latency;
 #[path = "timeline_acceptance/replay.rs"]
 mod replay;
 #[global_allocator]
@@ -163,7 +164,6 @@ impl ContextModel for BoundedContext {
             / 4.
     }
 }
-/// Replaces the history before the retained turns with a fixed summary.
 struct FixedSummary;
 impl CompactionStrategy for FixedSummary {
     fn name(&self) -> &str {
@@ -234,10 +234,15 @@ impl rutis::host::DynPlugin for CaptureStop {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let observed = self.observed.clone();
-            dispatcher.subscribe(ctx, self.name(), &["stop/interrupt"], move |_| {
-                observed.lock().unwrap().push(Instant::now());
-                Box::pin(async { Ok(()) })
-            })?;
+            dispatcher.listen(
+                ctx,
+                self.name().to_owned(),
+                vec!["stop/interrupt".to_owned()],
+                Arc::new(move |_| {
+                    observed.lock().unwrap().push(Instant::now());
+                    Box::pin(async { Ok(()) })
+                }),
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -258,7 +263,7 @@ async fn memory(steps: usize) -> std::result::Result<(), Error> {
         .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compactor {
             samples: samples.clone(),
@@ -352,9 +357,6 @@ async fn memory(steps: usize) -> std::result::Result<(), Error> {
     db.close().await?;
     Ok(())
 }
-/// Appends `kind` at `sequence` to `session`'s `main`; the receiver yields
-/// the publish result, the delay in ms, and the WAL syncs so far, which
-/// identify the write round that published it.
 fn timed(
     store: &SqliteTimelineStore,
     session: &str,
@@ -378,11 +380,6 @@ enum ChainKind {
     Turn,
     Consumed,
 }
-/// `rounds [BRANCHES [PER_SECOND [CHAINS [EVENT]]]]`: for five seconds each of
-/// BRANCHES Sessions appends a 128-byte `step/text` delta PER_SECOND times a
-/// second, the branches spread over the period, while each of CHAINS more
-/// Sessions runs chains of ten EVENT writes, each appended once the previous
-/// one is published, 20 to 80 ms apart.
 async fn rounds(
     branches: usize,
     per_second: f64,
@@ -565,12 +562,6 @@ async fn paged_reads() -> std::result::Result<(), Error> {
     db.close().await?;
     Ok(())
 }
-/// `read-load [STREAMS [PER_SECOND [EVENTS]]]`: STREAMS Sessions append a
-/// 128-byte delta PER_SECOND times a second, two readers read the head and a
-/// 64-event page of a Session of EVENTS 2 KiB events, and two Sessions each
-/// append the next `turn/start` once the previous one is published. It
-/// reports read and publication latency over an idle window, during a fork of
-/// the large Session and during a delete of the fork.
 async fn read_load(
     streams: usize,
     per_second: f64,
@@ -1030,7 +1021,7 @@ async fn interruption_child(
             mode: mode.clone(),
         }),
     );
-    timeline.append_batch_registered(interrupted_batch(), |_| Ok(()))?;
+    timeline.append_batch(interrupted_batch())?;
     if mode == "before" {
         assert_eq!(timeline.sequence(), 0);
         println!("QUEUED_BEFORE_COMMIT");
@@ -1099,7 +1090,6 @@ async fn crash_parent() -> std::result::Result<(), Error> {
     }
     Ok(())
 }
-/// An input and the request prepared from it, one atomic batch.
 fn interrupted_batch() -> Vec<EventDraft> {
     vec![
         EventKind::InputMessage(InputMessageData::text("durable input", None)).into(),
@@ -1116,7 +1106,6 @@ fn interrupted_batch() -> Vec<EventDraft> {
         .into(),
     ]
 }
-/// The first `messages` messages of the interrupted Session's requests.
 fn interrupted_request(messages: usize) -> Arc<ModelRequest> {
     Arc::new(ModelRequest::new(
         "mock",
@@ -1126,7 +1115,6 @@ fn interrupted_request(messages: usize) -> Arc<ModelRequest> {
             .collect(),
     ))
 }
-/// The rows of the interrupted Session, as stored.
 fn interrupted_rows(path: &Path) -> std::result::Result<Vec<String>, Error> {
     let connection = Connection::open(path)?;
     let mut rows = vec![];
@@ -1140,11 +1128,6 @@ fn interrupted_rows(path: &Path) -> std::result::Result<Vec<String>, Error> {
     }
     Ok(rows)
 }
-/// Recovery after an interruption: the Session validates (contiguous
-/// sequences, every request list's nodes present) and its events read
-/// back. A request written after the restart, with a cold writer memo,
-/// leaves the same rows as the same events written without interruption.
-/// Returns the recovered head.
 async fn continue_after_recovery(path: &Path, label: &str) -> std::result::Result<u64, Error> {
     let db = SqliteStorage::open(path.to_owned())?;
     let store = SqliteTimelineStore::new(db.clone());
@@ -1249,6 +1232,13 @@ async fn main() -> std::result::Result<(), Error> {
         }
         Some("replay") if args.next().is_none() => replay::run().await,
         Some("identity-reads") if args.next().is_none() => replay::identity_reads().await,
+        Some("read-latency") => {
+            let usage = "usage: read-latency DATABASE [GROUP]";
+            let path = args.next().ok_or(usage)?;
+            let group = args.next().unwrap_or_else(|| "A".into());
+            if args.next().is_some() { return Err(usage.into()); }
+            read_latency::run(path.into(), group).await
+        }
         Some("verify-replay") => {
             let usage = "usage: verify-replay DATABASE";
             let path = args.next().ok_or(usage)?;

@@ -1,13 +1,3 @@
-//! Markup shared by the runtime's writers and readers: the escape for an
-//! element attribute or its text, and the element names the runtime writes.
-//!
-//! Which reader belongs to which block kind: a message's `ContentBlock::Text`
-//! blocks use [`runtime_element`]/[`runtime_context`], where the first block is
-//! always the operator's own words; a raw input block (`InputBlock::Raw`) uses
-//! [`element`], which is never the operator's, whatever its position.
-
-/// Escapes a value for one XML attribute or for element text, so text a
-/// producer or a job wrote cannot open or close a tag.
 pub fn escaped(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -16,39 +6,32 @@ pub fn escaped(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// The element names the runtime writes for its own content, each with the
-/// capability that writes it. A name matches a whole element, so
-/// `dim-branch-line` does not match `<dim-branch-lines>`.
 const MARKERS: &[&str] = &[
-    "dim-agent-approval",       // Collaboration: a member's pending tool action
-    "dim-agent-approval-ended", // Collaboration: that action was answered
-    "dim-agent-message",        // Collaboration: a message from another agent
-    "dim-agent-report",         // Collaboration: a member's report
-    "dim-branch-ended",         // BranchLine: a line the agent opened ended
-    "dim-branch-idle",          // BranchLine: a line the agent opened went idle
-    "dim-branch-line",          // TimelineTree: which line of the Session this is
-    "dim-branch-lines",         // BranchLine: the roster of open lines on main
-    "dim-branch-message",       // BranchLine: another line's message
-    "dim-branch-parent",        // TimelineTree: the line this one was cut from
-    "dim-digest",               // ContextCompaction: what tools did earlier
-    "dim-event",                // EventHub: an event a source delivered
-    "dim-event-guide",          // EventHub: what a source's events mean
-    "dim-goal",                 // Goal: a branch's goal and its reports
-    "dim-hooks",                // Hooks: a hook's context
-    "dim-notification",         // BackgroundExec: a background command ended
-    "dim-rule",                 // Prompt: an instruction in effect
-    "dim-scheduler",            // Scheduler: scheduled jobs and loop rounds
-    "dim-shell-input",          // ShellInput: a command the operator ran
-    "dim-skill",                // Skills: a loaded Skill's instructions
-    "dim-state",                // Prompt: a piece of state
-    "dim-summary",              // ContextCompaction: a summary of earlier history
-    "dim-workflow",             // Workflow: a run's report and its stage markers
+    "dim-agent-approval",
+    "dim-agent-approval-ended",
+    "dim-agent-message",
+    "dim-agent-report",
+    "dim-branch-ended",
+    "dim-branch-idle",
+    "dim-branch-line",
+    "dim-branch-lines",
+    "dim-branch-message",
+    "dim-branch-parent",
+    "dim-digest",
+    "dim-event",
+    "dim-event-guide",
+    "dim-goal",
+    "dim-hooks",
+    "dim-notification",
+    "dim-rule",
+    "dim-scheduler",
+    "dim-shell-input",
+    "dim-skill",
+    "dim-state",
+    "dim-summary",
+    "dim-workflow",
 ];
 
-/// The element name `text` opens, when it is one of the runtime's own blocks.
-///
-/// Unlike [`runtime_element`] no index rule applies: a raw input block is
-/// never the operator's words, whatever its position.
 pub fn element(text: &str) -> Option<&'static str> {
     let open = text.strip_prefix('<')?;
     MARKERS.iter().copied().find(|marker| {
@@ -57,20 +40,10 @@ pub fn element(text: &str) -> Option<&'static str> {
     })
 }
 
-/// The element name of the runtime block at `index`, when the text block is
-/// one a capability wrote rather than the operator's own words.
-///
-/// The first block is always the operator's: a message can start with a
-/// marker because the operator pasted one, and it stays their text.
-///
-/// A reader that shows different elements differently dispatches on the name;
-/// one that only wants the operator's words asks [`runtime_context`].
 pub fn runtime_element(index: usize, text: &str) -> Option<&'static str> {
     (index != 0).then(|| element(text)).flatten()
 }
 
-/// Whether the text block at `index` is runtime context a capability injected
-/// rather than the operator's own words.
 pub fn runtime_context(index: usize, text: &str) -> bool {
     runtime_element(index, text).is_some()
 }
@@ -207,8 +180,6 @@ mod tests {
             "a sentence that mentions <dim-hooks>",
             "<div>ordinary markup</div>",
             "<dim-",
-            // A longer name is a different element, so a marker name that is a
-            // prefix of it must not match it.
             "<dim-branch-lines-extra branch=\"main\">not the roster</dim-branch-lines-extra>",
         ] {
             assert!(!runtime_context(1, text), "{text}");
@@ -216,8 +187,6 @@ mod tests {
         }
     }
 
-    /// A raw input block is never the operator's words, so the element name
-    /// needs no index: a follow-up reads the same at every position.
     #[test]
     fn a_raw_blocks_element_name_holds_at_any_position() {
         let text = "<dim-hooks kind=\"follow-up\">\nrun the suite\n</dim-hooks>";

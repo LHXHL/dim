@@ -1,5 +1,3 @@
-/// Host-only bounds of one Code Mode program. These are not tool parameters,
-/// not model-visible limits, and not part of the prompt.
 #[derive(Debug, Clone)]
 pub struct CodeModeConfig {
     pub max_code_bytes: usize,

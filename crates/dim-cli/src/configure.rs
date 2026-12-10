@@ -1,6 +1,3 @@
-//! The Session configuration commands both clients offer: `/effort` and
-//! `/reasoning` (reasoning effort), `/fast` (service tier) and `/agent`.
-
 use crate::{
     Result,
     client::Client,
@@ -10,14 +7,10 @@ use dim_agent_types::ModelPreferences;
 use serde::Deserialize;
 use serde_json::json;
 
-/// The tool mode the interface last saved for new Sessions, read from the
-/// interface's `config.json`.
 pub(crate) fn saved_tool_mode(home: &std::path::Path) -> Option<String> {
     crate::config::read(home, "tool_mode").and_then(|value| value.as_str().map(str::to_owned))
 }
 
-/// Saves the tool mode the interface remembers for new Sessions; the error
-/// text on failure.
 pub(crate) fn save_tool_mode(home: &std::path::Path, mode: &str) -> Option<String> {
     crate::config::write(home, "tool_mode", mode.into())
 }
@@ -27,7 +20,6 @@ struct Configured {
     outcome: String,
 }
 
-/// The adopted model's advertised reasoning efforts and effective selection.
 #[derive(Debug, PartialEq)]
 pub struct EffortChoices {
     pub model: String,
@@ -35,48 +27,31 @@ pub struct EffortChoices {
     pub choices: Vec<String>,
 }
 
-/// What a configuration command did.
 pub struct Report {
     pub lines: Vec<String>,
-    /// The Session's configuration changed, so its history has new events.
     pub changed: bool,
-    /// Present for a bare reasoning-effort query.
     pub effort: Option<EffortChoices>,
 }
 
-/// What a `/effort`, `/reasoning` or `/fast` line asks of the model it names.
 pub enum Preference {
-    /// The `modelPreferences` members to apply, and the value the line named.
     Apply {
         preferences: ModelPreferences,
         value: String,
     },
-    /// The line a bare command reports, and the choices the effort dialog draws.
     List {
         line: String,
         effort: Option<EffortChoices>,
     },
 }
 
-/// The notice for a preference command with no model to read: Home shown
-/// before the daemon resolved one.
 pub const NO_MODEL: &str =
     "No model to configure: sign in with /login or choose a model with /models.";
 
-/// Whether `text` writes the shown Session: `/agent ID` switches the profile
-/// the Session runs, so it needs one. The preference commands act on the
-/// model the interface shows, which at Home is the one the first message's
-/// Session adopts. Bare commands read advertised choices and answer on their
-/// own.
 pub fn needs_session(text: &str) -> bool {
     let mut words = text.split_whitespace();
     words.next() == Some("/agent") && words.next().is_some()
 }
 
-/// Resolves `text`'s preference command against `model`, the model a client
-/// shows: the members its value names, or the choices its bare form lists.
-/// The declaration comes from the configuration's own snapshot, else from
-/// `provider.catalog`. Writes nothing.
 pub async fn preference(
     client: &mut Client,
     model: &Configuration,
@@ -185,9 +160,6 @@ pub async fn preference(
     })
 }
 
-/// Runs `text`, a configuration command line; `model` is the model the
-/// Session adopted, which the preference commands read choices for, and
-/// `branch` is the line the command acts on.
 pub async fn run(
     client: &mut Client,
     session_id: &str,

@@ -424,9 +424,6 @@ async fn mcp_import_writes_project_entries_through_the_withheld_record() {
     for id in ids {
         assert_eq!(catalog_entry(&catalog, id)["enabled"], false, "{id}");
     }
-    // The record carries every withheld value, references and literal
-    // defaults included: the source reads back as the document's
-    // configuration with no field left to change.
     let preview = client
         .rpc(
             "mcp.import.preview",
@@ -438,8 +435,6 @@ async fn mcp_import_writes_project_entries_through_the_withheld_record() {
         assert_eq!(entry(&preview, id)["status"], "identical", "{id}");
         assert!(fields(entry(&preview, id)).is_empty(), "{id}");
     }
-    // An identical entry is replaceable and renamable: the split writes the
-    // same pair, and the destination gets its own record.
     let revision = preview["result"]["revision"].clone();
     let rewritten = client
         .rpc(
@@ -509,7 +504,6 @@ async fn mcp_import_replaces_a_withheld_record_without_an_entry() {
     )
     .await;
     let mut client = Client::new_version(&server, false, 3).await;
-    // `kept` keeps its args in `mcp-secrets`; `plain` leaves no record.
     move_to_project(
         &mut client,
         &project,
@@ -522,7 +516,6 @@ async fn mcp_import_replaces_a_withheld_record_without_an_entry() {
         let revision = project_revision(&mut client, &project).await;
         assert_ok(&client.rpc("mcp.set_enabled", json!({"source":"project","id":id,"cwd":project,"expectedVersion":revision,"enabled":true})).await);
     }
-    // An external edit removes both entries; their records stay.
     std::fs::write(
         project.join(".mcp.json"),
         json!({"mcpServers":{}}).to_string(),
@@ -542,9 +535,6 @@ async fn mcp_import_replaces_a_withheld_record_without_an_entry() {
     for id in ["kept", "plain"] {
         assert_eq!(entry(&preview, id)["status"], "changed", "{id}");
     }
-    // The import writes the destination's record itself, so a leftover
-    // record neither refuses the import nor merges into it: an entry with no
-    // withheld part removes the record.
     let revision = project_revision(&mut client, &project).await;
     assert_ok(
         &client
@@ -572,8 +562,6 @@ async fn mcp_import_replaces_a_withheld_record_without_an_entry() {
         "the leftover record was replaced by what the import carried"
     );
     assert_eq!(kept["result"]["configuration"]["argsCount"], 0);
-    // The stale enablement record of `plain` is withdrawn before the write,
-    // so the entry the import writes starts disabled (D24).
     let revision = project_revision(&mut client, &project).await;
     assert_ok(
         &client
@@ -711,10 +699,6 @@ async fn project_revision(client: &mut Client, project: &std::path::Path) -> Val
     catalog["result"]["projectRevision"].clone()
 }
 
-/// A source compare-and-set that fails writes no entry, but it withdraws
-/// enablement before the source write, so the entry it would have replaced
-/// stays disabled: the fail-closed direction, which `mcp.set_enabled`
-/// reverses. The source keeps the winner's write and nothing of the loser's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_import_that_loses_the_source_cas_leaves_the_entry_disabled() {
     let home = scratch("dm-import-cas");
@@ -780,9 +764,6 @@ async fn mcp_import_that_loses_the_source_cas_leaves_the_entry_disabled() {
     assert_eq!(catalog_entry(&catalog, "alpha")["enabled"], true);
     assert_eq!(catalog_entry(&catalog, "beta")["enabled"], true);
     let revision = catalog["result"]["projectRevision"].clone();
-    // Each document changes its entry's public skeleton, so the source
-    // revision moves: a replace that only rewrote withheld values would
-    // leave the bytes equal and the loser's compare-and-set would pass.
     let alpha = servers_document(json!({"alpha": {"command":"alpha-two","args":["--three"]}}));
     let beta = servers_document(json!({"beta": {"command":"beta-two","args":["--four"]}}));
     let alpha_id = client
@@ -860,10 +841,6 @@ async fn mcp_import_that_loses_the_source_cas_leaves_the_entry_disabled() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A record write that fails after the source commits answers
-/// `mcp_import_partial`: the entries stay written and disabled with no
-/// withheld value, and replacing them again once the store accepts writes
-/// rewrites both stores.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_import_answers_partial_when_the_record_write_fails() {
     let home = scratch("dm-import-partial");
@@ -896,10 +873,6 @@ async fn mcp_import_answers_partial_when_the_record_write_fails() {
         )
         .await;
     assert_ok(&preview);
-    // The native store holds the user documents. A trigger that refuses
-    // updates to the withheld-record row leaves every read working — the
-    // preview above read the store — and fails the withheld-record write
-    // alone; the enablement withdrawal before the source write is not it.
     let native = std::fs::canonicalize(home.join("native")).unwrap();
     let database = rusqlite::Connection::open(native.join("dimcode.sqlite")).unwrap();
     database
@@ -952,7 +925,6 @@ async fn mcp_import_answers_partial_when_the_record_write_fails() {
     for id in ["held", "plain"] {
         assert_eq!(catalog_entry(&catalog, id)["enabled"], false, "{id}");
     }
-    // Restoring the store and replacing the entries writes both stores.
     let preview = client
         .rpc(
             "mcp.import.preview",
@@ -1012,10 +984,6 @@ async fn mcp_import_answers_partial_when_the_record_write_fails() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Extension members are not configuration: an entry whose declared members
-/// match is `identical` whatever extension members either side holds, so an
-/// import writes nothing, and a replace writes the document's entry as it
-/// stands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_import_ignores_extension_members_in_the_comparison() {
     let home = scratch("dm-import-extension");
@@ -1048,8 +1016,6 @@ async fn mcp_import_ignores_extension_members_in_the_comparison() {
         )
         .await;
     assert_ok(&preview);
-    // The target's extension member is not compared, and the document's is
-    // reported as unsupported rather than as a change.
     let kept = entry(&preview, "kept");
     assert_eq!(kept["status"], "identical");
     assert_eq!(fields(kept), Vec::<&str>::new());
@@ -1058,7 +1024,6 @@ async fn mcp_import_ignores_extension_members_in_the_comparison() {
     assert_eq!(gained["status"], "identical");
     assert_eq!(fields(gained), Vec::<&str>::new());
     assert_eq!(unsupported(gained), [("x-note", "kept-unused")]);
-    // An import of identical entries writes nothing.
     let before = std::fs::read(project.join(".mcp.json")).unwrap();
     assert_ok(
         &client
@@ -1082,8 +1047,6 @@ async fn mcp_import_ignores_extension_members_in_the_comparison() {
         before,
         "an import of identical entries leaves the source untouched"
     );
-    // A replace writes the document's entry as it stands: the extension
-    // member only the target held is not kept.
     let preview = client
         .rpc(
             "mcp.import.preview",
@@ -1122,10 +1085,6 @@ async fn mcp_import_ignores_extension_members_in_the_comparison() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// `oauth`'s unknown names are extension members too: a target that carries
-/// one and a document that does not compare `identical`, the document's are
-/// named `oauth.<name>`, and an import writes neither store; a declared
-/// `oauth` difference is still a `conflict`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_import_ignores_oauth_extension_members_in_the_comparison() {
     let home = scratch("dm-import-oauth-extension");
@@ -1147,8 +1106,6 @@ async fn mcp_import_ignores_oauth_extension_members_in_the_comparison() {
     )
     .await;
     let mut client = Client::new_version(&server, false, 3).await;
-    // Import the entries the comparison reads; a project import keeps the
-    // `kept` entry's oauth extension member in the withheld record.
     let seeded = servers_document(json!({
         "kept": {"type":"http","url":"https://example.test/mcp","oauth":{"clientId":"x","x-note":"a"}},
         "gained": {"type":"http","url":"https://example.test/mcp","oauth":{"clientId":"x"}},
@@ -1191,21 +1148,17 @@ async fn mcp_import_ignores_oauth_extension_members_in_the_comparison() {
         )
         .await;
     assert_ok(&preview);
-    // The target-only oauth extension member is not compared.
     let kept = entry(&preview, "kept");
     assert_eq!(kept["status"], "identical");
     assert_eq!(fields(kept), Vec::<&str>::new());
     assert_eq!(unsupported(kept), Vec::new());
-    // The document-only one is unsupported, not a change.
     let gained = entry(&preview, "gained");
     assert_eq!(gained["status"], "identical");
     assert_eq!(fields(gained), Vec::<&str>::new());
     assert_eq!(unsupported(gained), [("oauth.x-note", "kept-unused")]);
-    // A declared oauth difference is still a conflict.
     let changed = entry(&preview, "changed");
     assert_eq!(changed["status"], "conflict");
     assert_eq!(fields(changed), ["oauth"]);
-    // The import writes neither store.
     fn records(database: &rusqlite::Connection) -> Option<String> {
         database
             .query_row(
@@ -1260,8 +1213,6 @@ async fn mcp_import_ignores_oauth_extension_members_in_the_comparison() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Saves an entry in user scope and moves it into the project source, where a
-/// literal value becomes a withheld `mcp-secrets` record.
 async fn move_to_project(
     client: &mut Client,
     project: &std::path::Path,
@@ -1281,9 +1232,6 @@ async fn move_to_project(
     assert_ok(&client.rpc("mcp.move", json!({"id":id,"from":"user","to":"project","cwd":project,"expectedFromVersion":catalog["result"]["userRevision"],"expectedToVersion":catalog["result"]["projectRevision"]})).await);
 }
 
-/// The reply reports a bounded number of names per list and counts the rest,
-/// so a document of long unknown field names cannot push the reply past the
-/// transport frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_import_bounds_the_field_names_one_entry_reports() {
     const MAX: usize = 32;
@@ -1314,9 +1262,6 @@ async fn mcp_import_bounds_the_field_names_one_entry_reports() {
     assert_ok(&preview);
     let wide = entry(&preview, "wide");
     assert_eq!(wide["status"], "changed");
-    // `changes` compares against the free id and names only the entry's
-    // declared `command` and `enabled` members; `unsupported` names the
-    // members the decoder does not act on.
     assert_eq!(fields(wide), ["command", "enabled"]);
     assert_eq!(unsupported(wide).len(), MAX);
     assert_eq!(
@@ -1331,9 +1276,6 @@ async fn mcp_import_bounds_the_field_names_one_entry_reports() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A document just under the size cap whose entry carries long unknown member
-/// names still produces a reply: each name is reported once, so the reply
-/// stays under the transport frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_import_answers_a_document_of_long_field_names() {
     const LONG: usize = 253_000;
@@ -1388,9 +1330,6 @@ async fn mcp_import_answers_a_document_of_long_field_names() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A document just under the size cap whose entries do not decode still
-/// produces a reply: each entry's long id is reported once, in `id`, so the
-/// reply stays under the transport frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_import_answers_a_document_of_long_ids() {
     const ID: usize = 8_378;
@@ -1408,7 +1347,6 @@ async fn mcp_import_answers_a_document_of_long_ids() {
     let mut client = Client::new_version(&server, false, 3).await;
     let mut servers = serde_json::Map::new();
     for index in 0..ENTRIES {
-        // A non-object value does not decode; the key is the entry's id.
         servers.insert(format!("{index:04}{}", "a".repeat(ID - 4)), json!(index));
     }
     let document = json!({"mcpServers": servers}).to_string();
@@ -1593,7 +1531,6 @@ async fn mcp_import_answers_stale_revisions_and_refuses_oversize_documents() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The withheld `args` of one project entry, as the owner stores them.
 fn withheld_args(home: &std::path::Path, workspace: &str, id: &str) -> Value {
     let native = std::fs::canonicalize(home.join("native")).unwrap();
     let database = rusqlite::Connection::open(native.join("dimcode.sqlite")).unwrap();
@@ -1608,8 +1545,6 @@ fn withheld_args(home: &std::path::Path, workspace: &str, id: &str) -> Value {
     secrets["entries"][workspace][id]["args"].clone()
 }
 
-/// A document whose one entry differs from the seeded one only in a withheld
-/// member, so importing it leaves `.mcp.json` byte for byte as it was.
 fn arguments_document(argument: &str) -> String {
     json!({"mcpServers":{"guarded":{"command":"echo","args":[argument]}}}).to_string()
 }
@@ -1647,8 +1582,6 @@ fn conflict(value: &Value) -> bool {
     value["error"]["data"]["appError"] == json!("mcp_settings_conflict")
 }
 
-/// A project token names the file and the workspace's withheld records, so an
-/// import that changed only a record leaves a preview's token stale.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_project_token_covers_the_withheld_records() {
     let home = scratch("dm-import-token");
@@ -1672,8 +1605,6 @@ async fn a_project_token_covers_the_withheld_records() {
     .await;
     let mut client = Client::new_version(&server, false, 3).await;
 
-    // The first import writes the withheld record; its skeleton is the one
-    // already in the file.
     let first = arguments_document("first-arg");
     let preview = preview_project(&mut client, &project, &first).await;
     assert_ok(&preview);
@@ -1692,13 +1623,11 @@ async fn a_project_token_covers_the_withheld_records() {
         json!(["first-arg"])
     );
 
-    // The preview the user reads.
     let second = arguments_document("second-arg");
     let preview = preview_project(&mut client, &project, &second).await;
     assert_ok(&preview);
     let token = preview["result"]["revision"].clone();
 
-    // Another import changes only the record; the file keeps its bytes.
     let third = arguments_document("third-arg");
     assert_ok(&apply_project(&mut client, &project, &third, &token).await);
     assert_eq!(
@@ -1730,8 +1659,6 @@ async fn a_project_token_covers_the_withheld_records() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The same token guards `mcp.update` and `mcp.remove`, which read the entry
-/// with its record merged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_project_token_covers_the_withheld_records_for_update_and_remove() {
     let home = scratch("dm-import-token-edit");
@@ -1770,7 +1697,6 @@ async fn a_project_token_covers_the_withheld_records_for_update_and_remove() {
     assert_ok(&catalog);
     let token = catalog["result"]["projectRevision"].clone();
 
-    // A record-only change after the token was taken.
     let second = arguments_document("second-arg");
     let preview = preview_project(&mut client, &project, &second).await;
     assert_ok(&preview);
@@ -1817,8 +1743,6 @@ async fn a_project_token_covers_the_withheld_records_for_update_and_remove() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A record written in another workspace is not part of this workspace's
-/// token, so it neither refreshes nor refuses this one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_workspaces_records_leave_a_project_token_valid() {
     let home = scratch("dm-import-token-workspaces");
@@ -1889,9 +1813,6 @@ async fn another_workspaces_records_leave_a_project_token_valid() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A withheld record another import renewed between this import's plan and
-/// its record write is not replaced: the skeleton is already committed, so the
-/// import answers `mcp_import_partial` and keeps the newer record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_project_import_keeps_a_record_it_did_not_plan() {
     use dim_app_server::mcp::import_testing::hold_import;
@@ -1923,7 +1844,6 @@ async fn a_project_import_keeps_a_record_it_did_not_plan() {
     assert_ok(&preview);
     let token = preview["result"]["revision"].clone();
 
-    // The first import commits its skeleton and stops before its record.
     let mut held = hold_import(&workspace);
     let request = client
         .send(
@@ -1942,7 +1862,6 @@ async fn a_project_import_keeps_a_record_it_did_not_plan() {
         .expect("the import reaches its record write")
         .expect("the hold stays registered");
 
-    // The second import plans against the same state and writes its record.
     let second = arguments_document("second-arg");
     let preview = preview_project(&mut other, &project, &second).await;
     assert_ok(&preview);

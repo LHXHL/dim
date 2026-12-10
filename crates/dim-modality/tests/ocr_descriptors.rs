@@ -1,6 +1,3 @@
-//! One layout OCR task under a lowered descriptor limit: the host path opens
-//! and copies one artifact at a time, so a task publishes every page while the
-//! process holds far fewer descriptors than the page count.
 use base64::Engine;
 use dim_agent_capabilities::{adapters::MockTools, defaults};
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
@@ -11,12 +8,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-/// The pages the stub helper writes; well above [`FD_MARGIN`].
 const PAGES: u32 = 200;
-/// Descriptors the test allows above its measured baseline. The task must run
-/// with fewer free descriptors than the page count.
 const FD_MARGIN: u64 = 100;
-/// The input's bytes; the engine never decodes them.
 const IMAGE_BASE64: &str = "aW1hZ2U=";
 
 fn home() -> std::path::PathBuf {
@@ -26,8 +19,6 @@ fn home() -> std::path::PathBuf {
     home
 }
 
-/// The stub helper: writes `result.json`, `text.txt` and [`PAGES`] page
-/// images, one file at a time.
 fn stub_helper(home: &std::path::Path) -> std::path::PathBuf {
     let path = home.join("stub-ocr-helper.sh");
     std::fs::write(
@@ -69,8 +60,6 @@ printf '{{"ok":true,"pageCount":%d}}\n' "$pages"
     path
 }
 
-/// Removes a test's temporary directory when its runtime drops the task that
-/// holds this guard.
 struct CleanupDir(std::path::PathBuf);
 impl Drop for CleanupDir {
     fn drop(&mut self) {
@@ -203,14 +192,12 @@ async fn result_bytes(client: &mut Client, task_id: &str, name: &str, length: us
         .unwrap()
 }
 
-/// The descriptors this process holds now.
 fn open_descriptors() -> u64 {
     std::fs::read_dir("/dev/fd")
         .map(|entries| entries.count() as u64)
         .unwrap_or(0)
 }
 
-/// Lowers the soft descriptor limit to the current usage plus [`FD_MARGIN`].
 fn lower_descriptor_limit() -> (u64, u64) {
     let mut limits = libc::rlimit {
         rlim_cur: 0,
@@ -284,8 +271,6 @@ async fn a_layout_task_publishes_every_page_under_a_low_descriptor_limit() {
     let done = wait_terminal(&mut client, &task_id).await;
     assert_eq!(done["state"], "succeeded", "{done}");
 
-    // Every page is published at the size the helper wrote, with no page lost
-    // to a descriptor shortage.
     let files = done["result"]["files"].as_array().unwrap();
     assert_eq!(files.len(), PAGES as usize + 2, "{done}");
     let mut published: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
@@ -302,7 +287,6 @@ async fn a_layout_task_publishes_every_page_under_a_low_descriptor_limit() {
         assert_eq!(published.get(&name), Some(&3), "{name}: {published:?}");
     }
 
-    // data.pages is the published result.json.
     let result_json = result_bytes(&mut client, &task_id, "result.json", 1 << 20).await;
     let document: Value = serde_json::from_slice(&result_json).unwrap();
     let expected: Vec<Value> = document["pages"]

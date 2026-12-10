@@ -27,7 +27,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Model list refreshed" => "Liste des modèles actualisée",
         "Model list refresh failed: {reason}" => "Échec de l’actualisation des modèles : {reason}",
         "Refreshing model list… · esc close" => "Actualisation des modèles… · Échap ferme",
-        // providers_panel.rs
         "Providers" => "Fournisseurs",
         "Enter open · Esc clear/close" => "Enter ouvrir · Esc effacer/fermer",
         "↑↓/Tab move · Enter activate · Ctrl+R reread · Esc back" => {
@@ -60,7 +59,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "error" => "erreur",
         "not connected" => "non connecté",
         "Add custom provider" => "Ajouter un fournisseur personnalisé",
-        // oauth_view.rs
         "Checking account…" => "Vérification du compte…",
         "Not signed in" => "Non connecté",
         "Signed in as {account}" => "Connecté: {account}",

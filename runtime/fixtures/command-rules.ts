@@ -1,21 +1,23 @@
 import { definePlugin } from '@arcships/rutis'
 import { partRow } from './part-row.ts'
-import type { CommandRules, MethodReply, SessionMethods } from '../../npm/plugin.js'
+import type { MethodReply, PermissionRules, SessionMethods } from '../../npm/plugin.js'
 import type { SessionScope } from '../../npm/branch-services.js'
 
 export const part = definePlugin({
   name: 'CommandRulesFixture',
   provides: {},
-  inject: ['commandRules', 'sessionMethods', 'sessionScope'],
+  inject: ['permissionRules', 'sessionMethods', 'sessionScope'],
   async apply(ctx) {
-    const rules = ctx.use<CommandRules>('commandRules')
+    const rules = ctx.use<PermissionRules>('permissionRules')
     const identity = await ctx.use<SessionScope>('sessionScope').describe()
-    await ctx.use<SessionMethods>('sessionMethods').register(
+    const methods = ctx.use<SessionMethods>('sessionMethods')
+    await methods.register(
       'session.commandrules',
       [{ name: 'session.commandrules.read', mutating: false, interruption: 'report', progress: false }],
-      async (): Promise<MethodReply> => {
+      async (call): Promise<MethodReply> => {
+        const cancelled = () => methods.cancelled(call.callId).then(c => { if (!c) return new Promise<void>(() => {}) })
         try {
-          return { kind: 'value', value: { sessionId: identity.sessionId, reply: await rules.read({}) } }
+          return { kind: 'value', value: { sessionId: identity.sessionId, reply: await rules.rules(cancelled) } }
         } catch (error) {
           if (!(error instanceof Error) || !('code' in error) || typeof error.code !== 'string') throw error
           return { kind: 'value', value: { sessionId: identity.sessionId, error: { code: error.code, message: error.message } } }

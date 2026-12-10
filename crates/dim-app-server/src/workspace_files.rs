@@ -1,13 +1,10 @@
-//! The sessionless workspace file search, `workspace.files.search`
-//! (WorkspaceTools §1). The row injects the process `MentionIndex` the
-//! WorkspaceTools owner provides, so the Session part that serves
-//! `session.files.search` reads the same walked index. It is assembled only
-//! where the profile requires the WorkspaceTools part. A local connection is
-//! the user: an absolute, canonical, readable directory is the whole
-//! authorization, as `skills.catalog` decides, and nothing is registered with
-//! Settings.
+use crate::agents::AgentIndex;
 use crate::methods::ManagementMethods;
+use crate::protocol::{PROTOCOL_VERSION, WorkspaceSummaries, Workspaces};
+use crate::settings::{self, Settings};
 use dim_agent_capabilities::{
+    file_storage::FileStorage,
+    host::cancelled_on,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
     workspace_tools::{
         mentions::{self, MentionIndex},
@@ -18,7 +15,7 @@ use dim_agent_types::native_files;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod completion;
@@ -26,17 +23,37 @@ mod completion;
 const NAMESPACE: &str = "workspace.files";
 const DIRECTORIES: &str = "workspace.files.directories";
 const SEARCH_METHOD: &str = "workspace.files.search";
+pub(crate) const SEARCH_PROJECT: &str = "workspace.files.search_project";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Search {
+    cwd: String,
+    query: String,
+    limit: Option<usize>,
+}
+
+#[derive(serde::Serialize)]
+struct SearchReply {
+    candidates: Vec<mentions::Candidate>,
+}
 
 pub(crate) struct WorkspaceFilesPlugin {
     methods: Key<ManagementMethods>,
     index: Key<MentionIndex>,
+    projects: Option<(Key<Settings>, Key<FileStorage>, Key<AgentIndex>)>,
 }
 
 impl WorkspaceFilesPlugin {
-    pub(crate) fn new(names: &dim_agent_runtime::Names<'_>) -> rutis::Result<Self> {
+    pub(crate) fn new(names: &dim_agent_runtime::Names<'_>, projects: bool) -> rutis::Result<Self> {
         Ok(Self {
             methods: names.key()?,
             index: names.key()?,
+            projects: if projects {
+                Some((names.key()?, names.key()?, names.key()?))
+            } else {
+                None
+            },
         })
     }
 }
@@ -46,30 +63,45 @@ impl DynPlugin for WorkspaceFilesPlugin {
         "WorkspaceFiles"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.methods.erase(), self.index.erase()]
+        let mut dependencies = vec![self.methods.erase(), self.index.erase()];
+        if let Some((settings, files, agents)) = &self.projects {
+            dependencies.extend([settings.erase(), files.erase(), agents.erase()]);
+        }
+        dependencies
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let methods = ctx.require_at(&self.methods)?;
-            // The owner's one index: the WorkspaceTools Session part reads the
-            // same service, so both entry points share one walk.
             let index = ctx.require_at(&self.index)?;
-            methods.register(
+            let mut declarations = vec![
+                MethodDecl::new(SEARCH_METHOD, false, Interruption::Report),
+                MethodDecl::new("workspace.files.complete", false, Interruption::Report),
+                MethodDecl::new(native_files::WORKTREES, false, Interruption::Report),
+                MethodDecl::new(DIRECTORIES, false, Interruption::Report),
+            ];
+            let projects = if let Some((settings, files, agents)) = &self.projects {
+                declarations.push(MethodDecl::new(SEARCH_PROJECT, false, Interruption::Report));
+                Some((
+                    ctx.require_at(settings)?,
+                    ctx.require_at(files)?,
+                    ctx.require_at(agents)?,
+                ))
+            } else {
+                None
+            };
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 NAMESPACE,
-                vec![
-                    MethodDecl::new(SEARCH_METHOD, false, Interruption::Report),
-                    MethodDecl::new("workspace.files.complete", false, Interruption::Report),
-                    MethodDecl::new(native_files::WORKTREES, false, Interruption::Report),
-                    MethodDecl::new(DIRECTORIES, false, Interruption::Report),
-                ],
-                Arc::new(move |call, _, _| {
+                declarations,
+                Arc::new(move |call, cancel, _| {
                     let MethodCall {
                         method,
                         params: value,
                         ..
                     } = call;
                     let index = index.clone();
+                    let projects = projects.clone();
                     Box::pin(async move {
                         if method == native_files::WORKTREES {
                             let native_files::Worktrees { cwd } = params(value)?;
@@ -97,15 +129,69 @@ impl DynPlugin for WorkspaceFilesPlugin {
                                 })??;
                             return reply(page);
                         }
-                        #[derive(serde::Deserialize)]
-                        #[serde(deny_unknown_fields)]
-                        struct Params {
-                            cwd: String,
-                            query: String,
-                            limit: Option<usize>,
-                        }
-                        let Params { cwd, query, limit } = params(value)?;
+                        let Search { cwd, query, limit } = params(value)?;
                         let limit = mentions::parse_limit(limit);
+                        if method == SEARCH_PROJECT {
+                            let (settings, files, agents) =
+                                projects.expect("registered project search");
+                            let root = match settings::project_root(&settings, Path::new(&cwd)) {
+                                Some(root) => root,
+                                None => {
+                                    let request = WorkspaceSummaries {
+                                        cwds: Some(Workspaces::from(cwd.clone())),
+                                        limit: Some(1),
+                                        ..Default::default()
+                                    };
+                                    let page = agents
+                                        .session_workspace_summaries(
+                                            request,
+                                            PROTOCOL_VERSION,
+                                            cancel.clone(),
+                                        )
+                                        .await
+                                        .map_err(|_| {
+                                            RpcError::service(
+                                                "session_files_failed",
+                                                "Could not check whether this project is authorized",
+                                            )
+                                        })?;
+                                    if page.workspaces.is_empty() {
+                                        return Err(RpcError::service(
+                                            "project_not_authorized",
+                                            "File search requires an authorized project",
+                                        ));
+                                    }
+                                    settings
+                                        .authorize_project(
+                                            settings::AuthorizeProject { cwd: cwd.clone() },
+                                            cancelled_on(&cancel),
+                                        )
+                                        .await
+                                        .map_err(|_| {
+                                            RpcError::service(
+                                                "session_files_failed",
+                                                "Could not open this project",
+                                            )
+                                        })?
+                                }
+                            };
+                            let candidates = mentions::search_project(
+                                &files,
+                                root,
+                                Path::new(&cwd),
+                                &query,
+                                limit,
+                                &cancel,
+                            )
+                            .await
+                            .map_err(|_| {
+                                RpcError::service(
+                                    "session_files_failed",
+                                    "Could not search this project",
+                                )
+                            })?;
+                            return reply(SearchReply { candidates });
+                        }
                         let root = tokio::task::spawn_blocking(move || canonical_cwd(&cwd))
                             .await
                             .map_err(|error| {
@@ -126,7 +212,6 @@ impl DynPlugin for WorkspaceFilesPlugin {
     }
 }
 
-/// `cwd` as the search root: absolute, canonical and an existing directory.
 fn canonical_cwd(cwd: &str) -> Result<PathBuf, RpcError> {
     let path = PathBuf::from(cwd);
     if !path.is_absolute() {

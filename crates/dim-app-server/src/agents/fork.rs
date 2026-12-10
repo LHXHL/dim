@@ -182,9 +182,6 @@ fn reject(cause: &str) -> Result<()> {
     )))
 }
 
-/// The one-event query both a fork's rest-point check and an attach's
-/// configuration check read: the named line's facts at a fixed cursor, with
-/// nothing still being published.
 pub(super) fn one_event(
     scope: TimelineQueryScope,
     through: u64,

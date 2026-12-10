@@ -1,44 +1,9 @@
-//! Replacing a file whole, under a cross-process lock.
-
 #[cfg(unix)]
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-/// Replacing a file whole, under a cross-process lock.
-///
-/// Writers queue on an exclusive lock over `<path>.lock`, beside the path the
-/// caller names, so two processes that share a home keep each other's
-/// changes. A writer waits for the lock while another one holds it and writes
-/// once it is released, so contention is never a failed write; a lock that
-/// cannot be taken at all is reported with its error, and the write is not
-/// attempted without one, because a home whose filesystem refuses locks
-/// cannot hold the `dimcode.sqlite` beside the file either.
-///
-/// The file is resolved first: a `path` that is a symbolic link is followed,
-/// and the temp file, the rename and the directory sync go beside the
-/// resolved file, so the link stays a link and its target takes the write,
-/// as `std::fs::write` did before. A path that does not exist yet is used as
-/// given; any other resolution error is returned and the file is left alone.
-/// The lock still sits beside the named path, not beside the resolved file,
-/// so a linked `config.json` leaves no lock in the user's linked directory.
-/// The new bytes go to a sibling temp file that is synced and renamed over
-/// the resolved file, so a reader, which takes no lock, sees either the old
-/// file or the new one.
-///
-/// On Unix `mode`, when given, is set on every write; without one an
-/// existing file keeps its mode, read through the link. A failure before the
-/// rename leaves the file as it was and removes the temp file, a failure
-/// after it reports that the file was replaced but that its directory could
-/// not be synced, and a file that cannot be read is left alone rather than
-/// treated as an absent one.
-///
-/// The `.lock` file stays after the write: removing it would let two
-/// writers lock two different files. The temp file is
-/// `<resolved>.<pid>.tmp`; a stale one is removed first and the new one is
-/// opened with `create_new`, so a planted symlink at the path is not
-/// followed.
 pub fn update(
     path: &Path,
     mode: Option<u32>,
@@ -86,8 +51,6 @@ pub fn update(
     })
 }
 
-/// The file a write replaces: the target when `path` is a link, and `path`
-/// itself when it does not exist yet.
 fn resolve(path: &Path) -> io::Result<PathBuf> {
     match std::fs::canonicalize(path) {
         Ok(file) => Ok(file),
@@ -116,7 +79,6 @@ fn write_temp(temp: &Path, path: &Path, mode: Option<u32>, bytes: &[u8]) -> io::
     file.sync_all()
 }
 
-/// A rename is durable once its directory is synced.
 fn sync_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -198,8 +160,6 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// A writer waits while another holds the lock, then writes, instead of
-    /// reporting contention as a failed write.
     #[test]
     fn a_write_waits_for_a_held_lock_and_then_writes() {
         if test_in_child() {

@@ -1,6 +1,3 @@
-//! Brazilian Portuguese, keyed by the English text, one table per area of the
-//! interface.
-
 mod chrome;
 mod failures;
 pub(super) mod management;

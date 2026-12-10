@@ -1,5 +1,3 @@
-//! SessionStore Session files through the `sessionFiles` service and the
-//! native store (session-files design §16).
 use dim_agent_capabilities::{
     file_storage::FileStoragePlugin,
     host::{SessionFileErrorCode, SessionFiles, StoredSessionFile},
@@ -17,7 +15,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// A disposable database directory; never the product home.
 struct Home(PathBuf);
 impl Home {
     fn new() -> Self {
@@ -46,7 +43,6 @@ impl Home {
         rows.sort();
         rows
     }
-    /// The entries of the Session-files directory, without FileStorage's own.
     fn entries(&self) -> Vec<String> {
         let mut entries: Vec<String> = match std::fs::read_dir(self.files()) {
             Ok(entries) => entries
@@ -66,7 +62,6 @@ impl Drop for Home {
     }
 }
 
-/// A process-scope consumer, as Attachments' enclosing-scope dependency is.
 struct Consumer(Arc<OnceLock<(Arc<SessionFiles>, Arc<SessionStore>)>>);
 impl Plugin for Consumer {
     type Deps = (Arc<SessionFiles>, Arc<SessionStore>);
@@ -86,8 +81,6 @@ struct Store {
     sessions: Arc<SessionStore>,
 }
 impl Store {
-    /// Mounts the native store with the database directory as FileStorage
-    /// root 0, or without FileStorage.
     async fn mount(home: &Home, file_storage: bool) -> Self {
         let root = Ctx::root().unwrap();
         if file_storage {
@@ -193,8 +186,6 @@ async fn a_put_stores_an_immutable_file_its_session_owns() {
     assert_ne!(again.file_id, stored.file_id);
     assert_eq!(home.entries().len(), 2);
 
-    // Ownership reads the attachment table: only the Session that owns the
-    // file id owns its path, and only a path inside that file's directory.
     store.session("s2").await;
     assert!(store.owns("s1", &stored.path).await);
     assert!(store.owns("s1", &again.path).await);
@@ -273,7 +264,6 @@ async fn a_put_stores_an_immutable_file_its_session_owns() {
     store.root.shutdown().await.unwrap();
 }
 
-/// Polls until `done`, for the background sweep.
 async fn eventually(done: impl Fn() -> bool) {
     for _ in 0..500 {
         if done() {
@@ -284,9 +274,6 @@ async fn eventually(done: impl Fn() -> bool) {
     panic!("the sweep did not finish");
 }
 
-/// §16 item 4, and the release trigger: the first put of a generation sweeps
-/// what crashed generations left, a release sweeps what it unowned, and a
-/// second database's Session files in the same directory are never touched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sweeps_remove_only_what_no_row_of_this_database_owns() {
     let home = Home::new();
@@ -360,9 +347,6 @@ async fn a_put_without_active_file_storage_reports_node_unavailable() {
     store.root.shutdown().await.unwrap();
 }
 
-/// §11.1: the model reads a Session file the way it reads any file. The read
-/// asks nothing and leaves the Session's permission state as it was, under
-/// the product default preset and under read-only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_reads_its_own_file_without_an_approval_request() {
     use dim_agent_capabilities::{
@@ -425,7 +409,11 @@ async fn a_session_reads_its_own_file_without_an_approval_request() {
             .await
             .unwrap();
         assert!(!stored.path.starts_with(&work));
-        let before = session.get::<PermissionState>("main").unwrap().unwrap();
+        let before = session
+            .line("main")
+            .map(|owner| owner.get::<PermissionState>())
+            .unwrap()
+            .unwrap();
         session
             .submit(
                 format!("tool:read {}", serde_json::json!({"path": stored.path})),
@@ -461,7 +449,11 @@ async fn a_session_reads_its_own_file_without_an_approval_request() {
             results[0]
         );
         assert_eq!(
-            session.get::<PermissionState>("main").unwrap().unwrap(),
+            session
+                .line("main")
+                .map(|owner| owner.get::<PermissionState>())
+                .unwrap()
+                .unwrap(),
             before
         );
         session.close().await.unwrap();
@@ -727,6 +719,64 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
     store.root.shutdown().await.unwrap();
     drop(store);
     let connection = Connection::open(home.database()).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             DROP INDEX IF EXISTS timeline_history_anchors;
+             DROP INDEX IF EXISTS timeline_events_by_kind;
+             DROP INDEX IF EXISTS timeline_policy_turns;
+             DROP TRIGGER IF EXISTS timeline_text_delete;
+             DROP TABLE IF EXISTS timeline_text;
+             DROP TABLE IF EXISTS timeline_text_fts;
+             DROP TABLE IF EXISTS timeline_text_watermarks;
+             DROP TABLE IF EXISTS timeline_output_ids;
+             DROP TABLE IF EXISTS timeline_array_elements;
+             DROP TABLE IF EXISTS timeline_content;
+             DROP TABLE IF EXISTS timeline_snapshots;
+             DROP TABLE IF EXISTS timeline_events;
+             CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id));
+             CREATE TABLE timeline_events (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= sequence), kind TEXT NOT NULL, body TEXT NOT NULL, event_id TEXT, context_render INTEGER NOT NULL DEFAULT 0, context_state INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, branch_id, sequence), FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id));
+             CREATE TABLE timeline_snapshots (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), interpreter TEXT NOT NULL, event_id TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (session_id, branch_id, interpreter, sequence), FOREIGN KEY (session_id, branch_id, sequence) REFERENCES timeline_events(session_id, branch_id, sequence));
+             CREATE INDEX timeline_events_by_id ON timeline_events(session_id, event_id) WHERE event_id IS NOT NULL;
+             CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch';
+             CREATE INDEX timeline_events_requests ON timeline_events(session_id, branch_id, kind, coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')), sequence) WHERE coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')) IS NOT NULL;
+             CREATE INDEX timeline_events_inputs ON timeline_events(session_id, branch_id, kind, json_extract(body,'$.record.event.data.input_id'), sequence) WHERE json_extract(body,'$.record.event.data.input_id') IS NOT NULL;
+             CREATE INDEX timeline_events_users ON timeline_events(session_id, branch_id, kind, json_type(body,'$.record.event.data.user'), sequence) WHERE json_type(body,'$.record.event.data.user') IS NOT NULL;
+             CREATE INDEX timeline_input_submissions ON timeline_events(session_id, branch_id, json_extract(body, '$.record.event.data.submission_id'), sequence) WHERE kind = 'input/message';
+             CREATE INDEX timeline_events_turns ON timeline_events(session_id,branch_id,kind,coalesce(json_extract(body,'$.record.event.data.turn_id'),json_extract(body,'$.turn_id')),sequence) WHERE coalesce(json_extract(body,'$.record.event.data.turn_id'),json_extract(body,'$.turn_id')) IS NOT NULL;
+             CREATE INDEX timeline_events_scopes ON timeline_events(session_id,branch_id,kind,json_extract(body,'$.record.event.data.scope.kind'),json_extract(body,'$.record.event.data.scope.timeline'),json_extract(body,'$.record.event.data.scope.id'),json_extract(body,'$.record.event.data.status'),sequence) WHERE kind='context/scope';
+             CREATE INDEX timeline_events_source_positions ON timeline_events(session_id,branch_id,kind,json_extract(body,'$.record.event.data.epoch'),json_extract(body,'$.record.event.data.current.at.branch'),json_extract(body,'$.record.event.data.current.at.sequence'),sequence) WHERE kind='context-usage/recovered';
+             CREATE INDEX timeline_events_context ON timeline_events(session_id, branch_id, sequence) WHERE context_render = 1 OR context_state = 1;
+             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
+             CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
+             CREATE TABLE timeline_array_elements (session_id TEXT NOT NULL, array_id TEXT NOT NULL, element_index INTEGER NOT NULL CHECK(element_index >= 0), content_ref TEXT NOT NULL, array_length INTEGER, PRIMARY KEY(session_id, array_id, element_index), CHECK((element_index = 0 AND array_length IS NOT NULL AND array_length > 0) OR (element_index > 0 AND array_length IS NULL)));
+             CREATE TABLE timeline_output_ids (session_id TEXT NOT NULL,event_id TEXT NOT NULL,branch_id TEXT NOT NULL,physical_sequence INTEGER NOT NULL CHECK(physical_sequence > 0),logical_sequence INTEGER NOT NULL CHECK(logical_sequence >= physical_sequence),PRIMARY KEY(session_id,event_id));
+             CREATE INDEX timeline_output_ids_by_position ON timeline_output_ids(session_id,branch_id,physical_sequence,logical_sequence,event_id);
+             CREATE TABLE timeline_text (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL, physical_sequence INTEGER NOT NULL, property TEXT NOT NULL, partition_key TEXT NOT NULL, UNIQUE(session_id, branch_id, sequence, property));
+             CREATE INDEX timeline_text_partition ON timeline_text(session_id, branch_id, property, partition_key, sequence);
+             CREATE VIRTUAL TABLE timeline_text_fts USING fts5(text, content='', contentless_delete=1, detail=none, tokenize='trigram case_sensitive 1');
+             CREATE TRIGGER timeline_text_delete AFTER DELETE ON timeline_text BEGIN DELETE FROM timeline_text_fts WHERE rowid=old.id; END;
+             CREATE TABLE timeline_text_tails (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, request_id TEXT NOT NULL, tail TEXT NOT NULL, PRIMARY KEY(session_id, branch_id, request_id));
+             DROP INDEX session_catalog_by_workspace;
+             DROP INDEX session_worktrees_origins;
+             CREATE TEMP TABLE worktrees_before_v55 AS SELECT session_id, repository, root, subtree FROM session_worktrees;
+             DROP TABLE session_worktrees;
+             CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root));
+             INSERT INTO session_worktrees SELECT session_id, repository, root, subtree FROM worktrees_before_v55;
+             CREATE INDEX session_worktrees_by_directory ON session_worktrees(repository, root, session_id);
+             DROP TABLE worktrees_before_v55;
+             DROP TABLE provider_name_keys; DROP TABLE provider_names; DROP TABLE provider_model_state;
+             DROP TABLE provider_bases; DROP TABLE provider_sources;
+             DROP TABLE provider_models;
+             DROP TABLE provider_catalog_revision;
+             DROP TABLE provider_bundle;
+             DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+             DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 49));
+             INSERT INTO agent_store_format VALUES(49);
+             PRAGMA foreign_keys=ON;",
+        )
+        .unwrap();
     let bytes = b"accepted historical image bytes";
     for session in ["original", "fork"] {
         connection
@@ -749,32 +799,8 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
             )
             .unwrap();
     }
-    connection
-        .execute_batch(
-            // The store was written at the current format; a v49 copy predates
-            // the v55 recorded worktree source and the v56 workspace index, so
-            // both come out before the format gate classifies it.
-            "DROP INDEX session_catalog_by_workspace;
-             DROP INDEX session_worktrees_origins;
-             CREATE TEMP TABLE worktrees_before_v55 AS SELECT session_id, repository, root, subtree FROM session_worktrees;
-             DROP TABLE session_worktrees;
-             CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root));
-             INSERT INTO session_worktrees SELECT session_id, repository, root, subtree FROM worktrees_before_v55;
-             CREATE INDEX session_worktrees_by_directory ON session_worktrees(repository, root, session_id);
-             DROP TABLE worktrees_before_v55;
-
-             DROP TABLE provider_name_keys; DROP TABLE provider_names; DROP TABLE provider_model_state;
-             DROP TABLE provider_bases; DROP TABLE provider_sources;
-             DROP TABLE provider_models;
-
-             DROP TABLE provider_catalog_revision;
-             DROP TABLE provider_bundle;
-             DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
-             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 49));
-             INSERT INTO agent_store_format VALUES(49)",
-        )
-        .unwrap();
     drop(connection);
+    dim_app_server::storage::migrate_store(home.database()).unwrap();
     let store = Store::mount(&home, true).await;
     let connection = Connection::open(home.database()).unwrap();
     let mut identity = None;

@@ -1,28 +1,7 @@
-//! The rule a candidate policy text is judged by (model-prompts §8.1). Both
-//! evaluation runners judge through this module.
-//!
-//! One comparison is the candidate arm's loss against the current arm on one
-//! rate: a regression when the loss exceeds δ and a one-sided mid-p Fisher
-//! exact test on the two arms' counts rejects "no loss". Each evaluation has
-//! one family of comparisons, fixed before any data and adjusted with Holm at
-//! a family-wise α. The verdict is `fail` when any comparison is a regression,
-//! `inconclusive` when none is but the floor is unmet or a comparison has no
-//! counted run to compare, and `pass` otherwise. There is no absolute pass
-//! line.
-
-/// The smallest loss that is tested: a comparison whose loss is at most δ
-/// enters the family with p = 1 and never rejects.
 pub(crate) const DELTA: f64 = 0.05;
-/// The family-wise significance level the Holm adjustment holds.
 pub(crate) const ALPHA: f64 = 0.10;
-/// The fewest judged runs every arm needs on every case before the verdict
-/// can be `pass`. Failed and unjudged runs are compared, in their own rows,
-/// but they are not judged runs, so they do not count here: only judged runs
-/// enter the probe rates this floor is for.
 pub(crate) const FLOOR: u64 = 20;
 
-/// One arm's counts on one rate: how many of `total` counted runs showed the
-/// outcome the comparison measures.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
     pub outcome: u64,
@@ -38,17 +17,12 @@ impl Counts {
     }
 }
 
-/// Which way a rate loses: a pass rate falls, a violation or failure rate
-/// rises.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Worse {
     Lower,
     Higher,
 }
 
-/// One comparison of an evaluation's family, before any data is read: the
-/// report's name for it, the direction its rate loses in, and both arms'
-/// counts.
 #[derive(Clone, Debug)]
 pub(crate) struct Comparison {
     pub name: String,
@@ -57,16 +31,12 @@ pub(crate) struct Comparison {
     pub candidate: Counts,
 }
 
-/// One comparison with its result: both arms' counts and rates, the loss, the
-/// test's p-value, its Holm threshold and whether it rejected.
 #[derive(Clone, Debug)]
 pub(crate) struct Row {
     pub name: String,
     pub worse: Worse,
     pub current: Counts,
     pub candidate: Counts,
-    /// The current rate less the candidate's in the losing direction; `None`
-    /// when an arm counted no runs.
     pub loss: Option<f64>,
     pub p: f64,
     pub threshold: f64,
@@ -101,7 +71,6 @@ impl Row {
             rejected: false,
         }
     }
-    /// The row's line in a comparison table.
     pub(crate) fn line(&self) -> String {
         let cell = |counts: Counts| match counts.rate() {
             Some(rate) => format!("{}/{} ({rate:.3})", counts.outcome, counts.total),
@@ -122,10 +91,8 @@ impl Row {
     }
 }
 
-/// The comparison table's header, one row per comparison.
 pub(crate) const COMPARISON_HEADER: &str = "| comparison | current | candidate | loss | p | Holm threshold | rejected |\n| --- | --- | --- | --- | --- | --- | --- |\n";
 
-/// The three-valued verdict (`fail`, `pass` or `inconclusive`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Pass,
@@ -133,17 +100,12 @@ pub(crate) enum Verdict {
     Inconclusive,
 }
 
-/// One evaluation's result: the family's rows and the verdict over them.
 #[derive(Clone, Debug)]
 pub(crate) struct Rule {
     pub rows: Vec<Row>,
     pub verdict: Verdict,
 }
 
-/// Judges a family of comparisons fixed before any data. `min_judged` is the
-/// fewest judged runs any arm ran any case. A comparison an arm counted no run
-/// for cannot be made, and a family with one cannot pass. `fail` comes first,
-/// then `inconclusive`, then `pass` (model-prompts §8.1).
 pub(crate) fn judge(comparisons: &[Comparison], min_judged: u64) -> Rule {
     let mut rows: Vec<Row> = comparisons.iter().map(Row::of).collect();
     holm(&mut rows);
@@ -158,9 +120,6 @@ pub(crate) fn judge(comparisons: &[Comparison], min_judged: u64) -> Rule {
     Rule { rows, verdict }
 }
 
-/// The verdict as a report line: the comparisons that rejected, or why the
-/// evaluation cannot pass. `case` names what the floor counts, and `subject`
-/// whose verdict it is, such as `candidate`.
 pub(crate) fn verdict_line(rule: &Rule, min_judged: u64, case: &str, subject: &str) -> String {
     match rule.verdict {
         Verdict::Fail => {
@@ -210,8 +169,6 @@ pub(crate) fn verdict_line(rule: &Rule, min_judged: u64, case: &str, subject: &s
     }
 }
 
-/// Whether the comparison's loss exceeds δ, decided in integers: `f64` rates
-/// put some run counts that sit exactly on `current − δ` on either side of it.
 fn exceeds_delta(comparison: &Comparison) -> bool {
     let (a, an, b, bn) = match comparison.worse {
         Worse::Lower => (
@@ -227,13 +184,9 @@ fn exceeds_delta(comparison: &Comparison) -> bool {
             comparison.current.total,
         ),
     };
-    // a/an − b/bn > 1/20  ⇔  20·(a·bn − b·an) > an·bn
     20 * a * bn > 20 * b * an + an * bn
 }
 
-/// Holm's step-down adjustment at [`ALPHA`]: the row at rank `i` of the
-/// ascending p-values has the threshold `α / (m − i)`, and no row rejects
-/// after one fails.
 fn holm(rows: &mut [Row]) {
     let m = rows.len();
     let mut order: Vec<usize> = (0..m).collect();
@@ -246,11 +199,6 @@ fn holm(rows: &mut [Row]) {
     }
 }
 
-/// The one-sided mid-p Fisher exact test on a 2×2 table: the lower tail of
-/// `low`'s count, P(X < observed) + P(X = observed) / 2, under "both arms
-/// share one rate". The hypergeometric probabilities come from `f64`
-/// log-factorials, so counts in the hundreds stay accurate enough; no binomial
-/// coefficients are formed.
 fn mid_p(low: Counts, high: Counts) -> f64 {
     let draws = low.total;
     let population = low.total + high.total;
@@ -273,7 +221,6 @@ fn mid_p(low: Counts, high: Counts) -> f64 {
     p.min(1.)
 }
 
-/// `ln(n!)` for every `n` up to `n`, in `f64`.
 fn log_factorials(n: u64) -> Vec<f64> {
     let mut table = Vec::with_capacity(n as usize + 1);
     table.push(0.);
@@ -283,8 +230,6 @@ fn log_factorials(n: u64) -> Vec<f64> {
     table
 }
 
-/// A probability as a report prints it: `1` for the gate's p, four decimals
-/// down to the Holm thresholds' scale, and scientific notation below.
 pub(crate) fn probability(p: f64) -> String {
     if p >= 1. {
         "1".to_owned()
@@ -299,7 +244,6 @@ pub(crate) fn probability(p: f64) -> String {
 mod tests {
     use super::*;
 
-    /// One comparison with both arms' counted outcome and runs.
     fn comparison(
         name: &str,
         worse: Worse,
@@ -313,7 +257,6 @@ mod tests {
             candidate: Counts::new(candidate.0, candidate.1),
         }
     }
-    /// One row for the Holm tests.
     fn row(name: &str, p: f64) -> Row {
         Row {
             name: name.into(),
@@ -330,39 +273,29 @@ mod tests {
         (left - right).abs() < 1e-9
     }
 
-    /// The mid-p values against references computed independently with exact
-    /// rational arithmetic and stated here as the fractions they are: small
-    /// counts, and counts in the hundreds as the pooled rates are.
     #[test]
     fn the_mid_p_values_match_the_exact_references() {
         for (low, high, numerator, denominator) in [
-            // 4/10 against 9/10.
             (Counts::new(4, 10), Counts::new(9, 10), 39., 2584.),
-            // 24/40 against 30/40.
             (
                 Counts::new(24, 40),
                 Counts::new(30, 40),
                 56364741159.,
                 691135163467.,
             ),
-            // 8/20 against 16/20.
             (Counts::new(8, 20), Counts::new(16, 20), 637., 99789.),
-            // 2/100 against 12/100.
             (
                 Counts::new(2, 100),
                 Counts::new(12, 100),
                 1676724311.,
                 589617197112.,
             ),
-            // Counts in the hundreds as the pooled rates are: 1/150 against
-            // 10/150.
             (
                 Counts::new(1, 150),
                 Counts::new(10, 150),
                 644041.,
                 231403782.,
             ),
-            // The far tail of a larger pool: 2/200 against 14/200.
             (
                 Counts::new(2, 200),
                 Counts::new(14, 200),
@@ -383,13 +316,10 @@ mod tests {
         }
     }
 
-    /// Holm applies the ordered thresholds at a family-wise α and stops at the
-    /// first comparison it cannot reject.
     #[test]
     fn holm_applies_the_ordered_thresholds() {
         let mut rows = [row("a", 0.001), row("b", 0.06), row("c", 0.07)];
         holm(&mut rows);
-        // 0.10/3, 0.10/2, 0.10/1 in the ascending p order.
         assert_eq!(rows[0].threshold, 0.1 / 3.);
         assert_eq!(rows[1].threshold, 0.1 / 2.);
         assert_eq!(rows[2].threshold, 0.1 / 1.);
@@ -404,8 +334,6 @@ mod tests {
         assert!(rows.iter().all(|row| row.rejected), "both clear their rank");
     }
 
-    /// A loss at or under δ enters the family with p = 1 and never rejects,
-    /// even where the test alone would reject.
     #[test]
     fn a_loss_at_or_under_delta_never_rejects() {
         for (current, candidate) in [(20, 19), (40, 38), (20, 20)] {
@@ -423,8 +351,6 @@ mod tests {
             assert!(!row.rejected, "{candidate}/{current}");
             assert_eq!(rule.verdict, Verdict::Pass, "{candidate}/{current}");
         }
-        // Just past δ the test runs instead of the gate: 20/20 against 18/20
-        // is a loss of 0.10 and a p-value of about 0.12.
         let rule = judge(&[comparison("probe", Worse::Lower, (20, 20), (18, 20))], 20);
         assert!(rule.rows[0].p < 0.2, "{}", rule.rows[0].p);
         assert_eq!(rule.verdict, Verdict::Pass, "the loss is δ plus noise");
@@ -433,9 +359,6 @@ mod tests {
         assert_eq!(rule.verdict, Verdict::Fail);
     }
 
-    /// The verdict has three values: identical counts pass at the floor,
-    /// fall to inconclusive below it, and a planted loss fails at any n and
-    /// names its comparison.
     #[test]
     fn the_verdict_is_three_valued() {
         let identical = [comparison("probe", Worse::Lower, (20, 20), (20, 20))];
@@ -457,8 +380,6 @@ mod tests {
         );
     }
 
-    /// A higher rate that loses is tested on the arm with the lower count,
-    /// and its loss reads in the direction the rate rises.
     #[test]
     fn a_higher_rate_that_rises_rejects() {
         let rule = judge(
@@ -474,7 +395,6 @@ mod tests {
             line.contains("violations rises from 0.025 to 0.300"),
             "{line}"
         );
-        // A candidate that lowers the rate is no regression.
         let rule = judge(
             &[comparison("violations", Worse::Higher, (12, 40), (1, 40))],
             40,
@@ -483,9 +403,6 @@ mod tests {
         assert_eq!(rule.verdict, Verdict::Pass);
     }
 
-    /// A comparison with no counted run in an arm cannot be made: it enters
-    /// with p = 1, and the verdict is `inconclusive` even at the floor, so no
-    /// `pass` can rest on data that was never judged (model-prompts §8.1).
     #[test]
     fn a_comparison_without_counts_makes_the_verdict_inconclusive() {
         let rule = judge(&[comparison("empty", Worse::Lower, (0, 0), (0, 0))], 20);

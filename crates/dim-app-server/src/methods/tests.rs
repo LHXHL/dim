@@ -1,7 +1,7 @@
-//! Per-call lookup, provider-owned calls and namespace ownership contracts.
 use super::*;
 use dim_agent_capabilities::methods::{Handler, Interruption, MethodCall};
 use dim_agent_runtime::{Modules, Names, names::register, register_part, wait_active};
+use rutis::Plugin;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
 use rutis_loader::{Layer, LoaderPlugin, Patch};
 use serde_json::json;
@@ -10,7 +10,6 @@ use std::{
     time::Duration,
 };
 
-/// Provides one namespace with a fixed handler.
 struct Owner {
     name: &'static str,
     namespace: &'static str,
@@ -47,7 +46,8 @@ impl DynPlugin for Owner {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let methods = ctx.require_at(&self.methods)?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 self.namespace,
                 self.declarations.clone(),
@@ -58,7 +58,6 @@ impl DynPlugin for Owner {
     }
 }
 
-/// A provider that stays Pending on a service nobody provides.
 struct Missing;
 struct Waiting {
     missing: Key<Missing>,
@@ -82,7 +81,8 @@ impl DynPlugin for Waiting {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let methods = ctx.require_at(&self.methods)?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "pending",
                 vec![decl("pending.read", Interruption::Drain)],
@@ -93,7 +93,6 @@ impl DynPlugin for Waiting {
     }
 }
 
-/// A provider whose apply fails before it registers `broken`.
 struct Broken;
 impl Plugin for Broken {
     type Deps = ();
@@ -107,7 +106,6 @@ impl Plugin for Broken {
     }
 }
 
-/// Registers `make`'s part as a process row and returns its name.
 fn part<P: DynPlugin + 'static>(
     builtins: &mut Modules,
     make: impl Fn(&Names<'_>) -> rutis::Result<P> + Send + Sync + 'static,
@@ -130,16 +128,12 @@ fn rejected(result: Result<Accepted, RpcError>) -> String {
     result.err().unwrap().data.unwrap().app_error
 }
 
-/// Owner rows in a real loader, as the process assembles them, and the
-/// management table they register with.
 struct Assembly {
     root: Ctx,
     loader: Loader,
     table: Arc<ManagementMethods>,
 }
 impl Assembly {
-    /// `rows` registers each row and returns its loader rows; the table's
-    /// row comes first.
     async fn new(rows: impl FnOnce(&mut Modules) -> Vec<Value>) -> Self {
         let root = Ctx::root().unwrap();
         let mut builtins = Modules::new();
@@ -179,9 +173,8 @@ impl Assembly {
         }
     }
     fn dispatch(&self, method: &str, entry: &CancellationToken) -> Result<Accepted, RpcError> {
-        dispatch(
+        ManagementMethods::call(
             &self.table,
-            &self.loader,
             method.into(),
             json!({}),
             None,
@@ -224,11 +217,8 @@ struct State {
     release: tokio::sync::Notify,
     cancelled: tokio::sync::Notify,
     cancelled_count: AtomicUsize,
-    /// Its next generations fail before registering.
     fail_again: std::sync::atomic::AtomicBool,
 }
-/// `fixture.*` with a blocking Drain write, a Report wait and a Drain read
-/// that returns the provider generation.
 struct Fixture {
     state: Arc<State>,
     methods: Key<ManagementMethods>,
@@ -258,7 +248,8 @@ impl DynPlugin for Fixture {
                     "fixture fails again".into(),
                 )));
             }
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "fixture",
                 vec![
@@ -540,7 +531,6 @@ async fn namespace_validation_and_nested_ownership_follow_the_longest_provided_n
     }
 }
 
-/// The reservation question for one method of a namespace.
 fn reserved_request(
     namespace: &str,
     name: &str,
@@ -556,9 +546,6 @@ fn reserved_request(
     }
 }
 
-/// Methods contract A.2: a contributed notification may not take a built-in
-/// notification's wire name, in either table, so a provider cannot
-/// impersonate a notification its connections already read.
 #[test]
 fn both_checks_refuse_a_built_in_notification_name() {
     let with = |name: &str, notification: &str| {
@@ -600,4 +587,227 @@ fn both_checks_refuse_a_built_in_notification_name() {
             "session.event.read",
         ))
         .expect("a name of its own is fine");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn management_methods_face_supports_registration_progress_cancellation_and_closing() {
+    use dim_agent_capabilities::methods::{
+        DirectReply, ForeignMethodCall, ForeignMethodReply, MethodRegistrationError,
+    };
+
+    let assembly = Assembly::new(|_| vec![]).await;
+    let owner_ctx_slot = Arc::new(std::sync::OnceLock::new());
+    struct ProbeOwner(Arc<std::sync::OnceLock<Ctx>>);
+    impl Plugin for ProbeOwner {
+        type Deps = ();
+        fn name(&self) -> &str {
+            "ProbeOwner"
+        }
+        async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
+            let _ = self.0.set(ctx.clone());
+            Ok(())
+        }
+    }
+    let owner_view = assembly.root.plugin(ProbeOwner(owner_ctx_slot.clone()));
+    (&owner_view).await.unwrap();
+    let owner_ctx = owner_ctx_slot.get().unwrap().clone();
+
+    let reserved_err = assembly
+        .table
+        .register(
+            &owner_ctx,
+            "daemon.extra".into(),
+            vec![MethodDecl {
+                name: "daemon.extra.read".into(),
+                mutating: false,
+                interruption: Interruption::Report,
+                progress: false,
+                notifications: vec![],
+            }],
+            |_| {
+                Box::pin(async {
+                    Ok(ForeignMethodReply::Value {
+                        kind: DirectReply::Value,
+                        value: json!({}),
+                    })
+                })
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        reserved_err,
+        MethodRegistrationError::Reserved { .. }
+    ));
+
+    let invalid_err = assembly
+        .table
+        .register(
+            &owner_ctx,
+            "BadNamespace".into(),
+            vec![MethodDecl {
+                name: "BadNamespace.read".into(),
+                mutating: false,
+                interruption: Interruption::Report,
+                progress: false,
+                notifications: vec![],
+            }],
+            |_| {
+                Box::pin(async {
+                    Ok(ForeignMethodReply::Value {
+                        kind: DirectReply::Value,
+                        value: json!({}),
+                    })
+                })
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        invalid_err,
+        MethodRegistrationError::Invalid { .. }
+    ));
+
+    let table = assembly.table.clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_cb = entered.clone();
+    assembly
+        .table
+        .register(
+            &owner_ctx,
+            "probe".into(),
+            vec![
+                MethodDecl {
+                    name: "probe.echo".into(),
+                    mutating: false,
+                    interruption: Interruption::Drain,
+                    progress: true,
+                    notifications: vec![],
+                },
+                MethodDecl {
+                    name: "probe.wait".into(),
+                    mutating: false,
+                    interruption: Interruption::Report,
+                    progress: false,
+                    notifications: vec![],
+                },
+            ],
+            move |call: ForeignMethodCall| {
+                let table = table.clone();
+                let entered = entered_cb.clone();
+                Box::pin(async move {
+                    if call.method == "probe.wait" {
+                        entered.notify_one();
+                        let cancelled = table.cancelled(call.call_id).await;
+                        return Ok(ForeignMethodReply::Value {
+                            kind: DirectReply::Value,
+                            value: json!({"cancelled": cancelled}),
+                        });
+                    }
+                    table.progress(call.call_id.clone(), json!({"step": 1}));
+                    Ok(ForeignMethodReply::Value {
+                        kind: DirectReply::Value,
+                        value: json!({"echo": call.params}),
+                    })
+                })
+            },
+        )
+        .unwrap();
+
+    let dup_err = assembly
+        .table
+        .register(
+            &owner_ctx,
+            "probe".into(),
+            vec![MethodDecl {
+                name: "probe.other".into(),
+                mutating: false,
+                interruption: Interruption::Drain,
+                progress: false,
+                notifications: vec![],
+            }],
+            |_| {
+                Box::pin(async {
+                    Ok(ForeignMethodReply::Value {
+                        kind: DirectReply::Value,
+                        value: json!({}),
+                    })
+                })
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(dup_err, MethodRegistrationError::Duplicate { .. }));
+
+    assert!(assembly.table.holds("probe.echo"));
+    assert!(!assembly.table.holds("other.missing"));
+    assert_eq!(assembly.listed(), ["probe.echo", "probe.wait"]);
+
+    let progress_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let progress_sink = progress_seen.clone();
+    let accepted = ManagementMethods::call(
+        &assembly.table,
+        "probe.echo".into(),
+        json!({"hi": true}),
+        None,
+        CancellationToken::new(),
+        move |value| progress_sink.lock().unwrap().push(value),
+    )
+    .unwrap();
+    let reply = accepted.reply.await.unwrap().unwrap();
+    assert_eq!(reply, json!({"echo": {"hi": true}}));
+    let _ = accepted.settled.await;
+    assert_eq!(*progress_seen.lock().unwrap(), vec![json!({"step": 1})]);
+
+    let cancel = CancellationToken::new();
+    let wait = ManagementMethods::call(
+        &assembly.table,
+        "probe.wait".into(),
+        json!({}),
+        None,
+        cancel.clone(),
+        |_| {},
+    )
+    .unwrap();
+    entered.notified().await;
+    cancel.cancel();
+    let wait_err = wait.reply.await.unwrap().unwrap_err();
+    assert_eq!(wait_err.data.unwrap().app_error, "operation_interrupted");
+    let _ = wait.settled.await;
+
+    owner_view.shutdown().await.unwrap();
+    assert!(assembly.listed().is_empty());
+
+    let table_ref = assembly.table.clone();
+    assembly.root.shutdown().await.unwrap();
+    let closed_err = table_ref
+        .register(
+            &owner_ctx,
+            "afterclose".into(),
+            vec![MethodDecl {
+                name: "afterclose.read".into(),
+                mutating: false,
+                interruption: Interruption::Drain,
+                progress: false,
+                notifications: vec![],
+            }],
+            |_| {
+                Box::pin(async {
+                    Ok(ForeignMethodReply::Value {
+                        kind: DirectReply::Value,
+                        value: json!({}),
+                    })
+                })
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(closed_err, MethodRegistrationError::Closed { .. }));
+    assert_eq!(
+        rejected(ManagementMethods::call(
+            &table_ref,
+            "probe.echo".into(),
+            json!({}),
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )),
+        "service_reloading"
+    );
 }

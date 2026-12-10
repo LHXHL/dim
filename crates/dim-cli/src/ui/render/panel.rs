@@ -1,17 +1,11 @@
-//! Bordered panels shared by the palette, the queue strip and the prompts
-//! (ports of `renderBorderedBlock`, `panelChoices` and `ConfirmPanel`).
-
 use crate::ui::text::{display_width, truncate_cells};
 use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::{Paint, fg, paint};
 
 pub const SELECTED_MARKER: &str = "› ";
 pub const IDLE_MARKER: &str = "  ";
+pub const CONTENT_PREFIX: &str = "│ ";
 
-/// The first row of a list window of `page` rows over `len` rows that
-/// shows `selected`: the window stays where it was (`start`) and moves only
-/// as far as the selection needs, so moving up inside it moves the
-/// highlight rather than the list.
 pub fn follow_window(start: usize, selected: usize, page: usize, len: usize) -> usize {
     let page = page.max(1);
     let start = start.min(len.saturating_sub(page));
@@ -24,12 +18,10 @@ pub fn follow_window(start: usize, selected: usize, page: usize, len: usize) -> 
     }
 }
 
-/// Display width ignoring SGR/OSC sequences.
 pub fn visible_width(text: &str) -> usize {
     display_width(&strip_escapes(text))
 }
 
-/// The text of a row without its SGR/OSC sequences.
 pub fn strip_escapes(text: &str) -> String {
     let mut plain = String::new();
     let mut chars = text.chars().peekable();
@@ -65,8 +57,6 @@ pub fn strip_escapes(text: &str) -> String {
     plain
 }
 
-/// Greedy word wrap (port of `wrapWordsCells`): words longer than the row are
-/// cut by display width.
 pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
     if width == 0 {
         return vec![String::new()];
@@ -94,7 +84,6 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
     result
 }
 
-/// `text` broken into rows of at most `width` columns, by grapheme.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
     use unicode_segmentation::UnicodeSegmentation;
     let mut rows = vec![String::new()];
@@ -113,8 +102,6 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// The longest prefix of `text` that fits `max` columns (escapes kept and
-/// free), and the width it takes.
 pub fn clip(text: &str, max: usize) -> (String, usize) {
     use unicode_segmentation::UnicodeSegmentation;
     let mut out = String::new();
@@ -141,8 +128,6 @@ pub fn clip(text: &str, max: usize) -> (String, usize) {
     (out, width)
 }
 
-/// Bytes of the CSI or OSC sequence that `text` starts with (a lone ESC is
-/// one byte); 0 when `text` does not start with ESC.
 pub fn escape_len(text: &str) -> usize {
     let Some(after) = text.strip_prefix('\x1b') else {
         return 0;
@@ -173,9 +158,6 @@ pub fn escape_len(text: &str) -> usize {
     len.min(text.len())
 }
 
-/// Borders in `color`, one column of padding, rows padded with blanks to
-/// `height` when given. `title` sits in the top border (`╭─ Queue (1) ──╮`)
-/// and `hint` at the right of the bottom one (`╰── Esc close ─╯`).
 pub fn bordered(
     content: &[String],
     width: usize,
@@ -203,8 +185,8 @@ pub fn bordered(
     for line in content.iter().take(body_rows.unwrap_or(usize::MAX)) {
         let used = visible_width(line);
         out.push(format!(
-            "{} {line}{} {}",
-            edge("│"),
+            "{}{line}{} {}",
+            edge(CONTENT_PREFIX),
             " ".repeat(content_width.saturating_sub(used)),
             edge("│")
         ));
@@ -228,9 +210,6 @@ pub fn bordered(
     out
 }
 
-/// A `key action · key action` hint as painted in a bottom border:
-/// each key (the first word of a part) in the keybinding colour, the rest
-/// muted.
 pub fn key_hints(hint: &str, p: &Palette) -> String {
     hint.split(" · ")
         .map(|part| match part.split_once(' ') {
@@ -245,7 +224,6 @@ pub fn key_hints(hint: &str, p: &Palette) -> String {
         .join(&fg(" · ", &p.muted))
 }
 
-/// Horizontal choice row: the focused option carries the accent marker.
 pub fn choices(labels: &[String], focused: usize, p: &Palette) -> String {
     labels
         .iter()
@@ -268,7 +246,6 @@ pub fn choices(labels: &[String], focused: usize, p: &Palette) -> String {
         .join("   ")
 }
 
-/// A warning-titled confirmation: title, optional body, choices, hint.
 pub fn confirm_panel(
     title: &str,
     body: &[String],

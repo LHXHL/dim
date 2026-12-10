@@ -1,12 +1,3 @@
-//! Copying text from the terminal UI to the operator's clipboard.
-//!
-//! OSC 52 reaches the clipboard of the machine the terminal runs on, also
-//! over SSH; terminals without it (Apple Terminal) are covered locally on
-//! macOS by `pbcopy`.
-
-/// The OSC 52 sequence that puts `text` on the terminal's clipboard. Inside
-/// tmux it is wrapped for passthrough to the outer terminal (tmux needs
-/// `allow-passthrough on`), as tmux keeps a bare OSC 52 to itself.
 pub fn osc52(text: &str, tmux: bool) -> Vec<u8> {
     let mut seq = b"\x1b]52;c;".to_vec();
     seq.extend_from_slice(base64(text.as_bytes()).as_bytes());
@@ -25,8 +16,6 @@ pub fn osc52(text: &str, tmux: bool) -> Vec<u8> {
     out
 }
 
-/// macOS supplies a native writer even in terminals without OSC 52 support.
-/// Over SSH the clipboard belongs to the terminal, not the remote machine.
 pub fn native_writer() -> Option<std::process::Command> {
     if cfg!(target_os = "macos") && !super::terminal::native_unreachable() {
         let mut command = std::process::Command::new("pbcopy");
@@ -57,7 +46,6 @@ pub fn write_native(mut command: std::process::Command, text: &str) -> std::io::
     Ok(())
 }
 
-/// Also hands a selection to the local clipboard without blocking its caller.
 pub fn copy_local(text: &str) {
     if let Some(command) = native_writer() {
         let text = text.to_owned();

@@ -1,5 +1,3 @@
-//! `PermissionPolicy::cap` and `within` against the shared policy-cap fixtures
-//! that the App Server launch and the Scheduler both rely on.
 use dim_agent_types::PermissionPolicy;
 use serde_json::Value;
 use std::collections::BTreeSet;

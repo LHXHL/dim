@@ -1,4 +1,3 @@
-//! User-source SQLite authority. Import commits the document and provenance atomically.
 use super::*;
 use crate::storage::{ImportUser, ReplaceUser, UserDecision, UserDocument, UserWriteError};
 
@@ -31,7 +30,7 @@ fn decode<F: Format>(
         },
     ))
 }
-impl SettingsService {
+impl SettingsEngine {
     pub(super) async fn native_read<F: Format>(
         &self,
         format: Arc<F>,
@@ -99,7 +98,17 @@ impl SettingsService {
         check: impl FnOnce(&F::Document, &F::Document) -> Result<()> + Send + 'static,
         cancel: &CancellationToken,
     ) -> Result<SettingsSnapshot<F::Document>> {
-        let (version, current) = self.native_read(format.clone(), path, cancel).await?;
+        let (version, current) = self
+            .native_read(format.clone(), path, cancel)
+            .await
+            .map_err(|error| match error {
+                SettingsError::Invalid(_)
+                | SettingsError::Document(_)
+                | SettingsError::DocumentShape { .. } => {
+                    SettingsError::Storage(FileError::rejected("invalid", error.to_string()))
+                }
+                other => other,
+            })?;
         let _publication = self.native_publication.lock().await;
         self.check_open(cancel)?;
         if current.revision != expected {
@@ -130,10 +139,14 @@ impl SettingsService {
             .map_err(write_error)?
             .map_err(|error| match error {
                 UserWriteError::Conflict => SettingsError::Conflict,
-                UserWriteError::Missing => {
-                    SettingsError::Invalid("persisted settings source is missing")
-                }
-                UserWriteError::Overflow => SettingsError::Invalid("settings revision overflow"),
+                UserWriteError::Missing => SettingsError::Storage(FileError::rejected(
+                    "invalid",
+                    "persisted settings source is missing",
+                )),
+                UserWriteError::Overflow => SettingsError::Storage(FileError::rejected(
+                    "invalid",
+                    "settings revision overflow",
+                )),
                 UserWriteError::Rejected(field) => SettingsError::UserOnlyField(field),
             })?;
         let revision = token(format.source(), version);

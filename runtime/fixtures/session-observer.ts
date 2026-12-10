@@ -13,7 +13,8 @@ export function observer(namespace: string, declaration: Record<string, Record<s
       const generation = crypto.randomUUID()
       const records: any[] = []
       const changed = new Set<() => void>()
-      const description = await ctx.use<Services['sessionScope']>('sessionScope').describe()
+      const scope = ctx.use<Services['sessionScope']>('sessionScope')
+      const description = await scope.describe()
       const lifecycle = ctx.use<Services['sessionLifecycle']>('sessionLifecycle')
       const binding = description
       let closed = false
@@ -21,6 +22,10 @@ export function observer(namespace: string, declaration: Record<string, Record<s
       let entered = false
       let throwing = false
       let release: (() => void) | undefined
+      let keepEntered = false
+      let keepSettled = false
+      let releaseKeep: (() => void) | undefined
+      let failKeep: ((error: Error) => void) | undefined
       let work: Promise<void> | undefined
       let settled = false
       const notify = () => { for (const wake of changed) wake() }
@@ -57,18 +62,62 @@ export function observer(namespace: string, declaration: Record<string, Record<s
       })
       await ctx.use<SessionMethods>('sessionMethods').register(
         namespace,
-        ['status', 'through', 'arm', 'entered', 'release', 'throw', 'activated', 'hold_session', 'release_session'].map(name => ({
+        ['status', 'through', 'arm', 'entered', 'release', 'throw', 'activated', 'keep_session', 'keep_hang', 'keep_entered', 'keep_settled', 'release_keep', 'fail_keep'].map(name => ({
           name: `${namespace}.${name}`, mutating: false, interruption: 'report', progress: false,
         })),
-        async (call: { method: string; params: { sequence?: number; after?: number; branchId?: string; id?: number } }) => {
+        async (
+          call: { method: string; params: { sequence?: number; after?: number; branchId?: string; mode?: string; value?: any } },
+        ) => {
           const action = call.method.slice(namespace.length + 1)
           if (action === 'arm') { hold = true; entered = false }
           if (action === 'entered') await until(() => entered || closed)
           if (action === 'release') { hold = false; release?.() }
           if (action === 'throw') throwing = true
           if (action === 'activated') return { kind: 'value', value: await lifecycle.activated() }
-          if (action === 'hold_session') return { kind: 'value', value: await lifecycle.hold() }
-          if (action === 'release_session') return { kind: 'value', value: await lifecycle.release(call.params.id!) }
+          if (action === 'keep_entered') {
+            await until(() => keepEntered || closed)
+            return { kind: 'value', value: keepEntered }
+          }
+          if (action === 'keep_settled') {
+            await until(() => keepSettled || closed)
+            return { kind: 'value', value: keepSettled }
+          }
+          if (action === 'release_keep') {
+            releaseKeep?.()
+            return { kind: 'value', value: true }
+          }
+          if (action === 'fail_keep') {
+            failKeep?.(new Error('keep interrupted'))
+            return { kind: 'value', value: true }
+          }
+          if (action === 'keep_hang') {
+            keepEntered = false
+            keepSettled = false
+            void scope.keep(async () => {
+              keepEntered = true; notify()
+              await new Promise<void>(() => {})
+            }).catch(() => {}).finally(() => { keepSettled = true; notify() })
+            await until(() => keepEntered || keepSettled || closed)
+            return { kind: 'value', value: { entered: keepEntered } }
+          }
+          if (action === 'keep_session') {
+            keepEntered = false
+            keepSettled = false
+            try {
+              const value = await scope.keep(async () => {
+                keepEntered = true; notify()
+                if (call.params.mode === 'fail') {
+                  await new Promise<void>((_, reject) => { failKeep = reject })
+                } else {
+                  await new Promise<void>(resolve => { releaseKeep = resolve })
+                }
+                return call.params.value ?? null
+              })
+              return { kind: 'value', value }
+            } finally {
+              keepSettled = true; notify()
+            }
+          }
           if (action === 'through') await until(() => closed || records.some(record =>
             record.branchId === (call.params.branchId ?? 'main') && record.event.sequence === call.params.sequence))
           return { kind: 'value', value: {

@@ -1,14 +1,17 @@
-//! PostgreSQL projections for the Session picker and revisioned titles.
 use super::{PostgresStorage, db_error};
 use crate::{
     protocol::{Catalog, SessionInfo, SessionOrigin, SessionSummary, WorkspaceSummary, Workspaces},
     storage::{
         MetadataError, SessionMetadata, Title, TitleSource,
-        catalog::{CatalogWindow, activity, input_preview},
+        catalog::{
+            CatalogWindow, RootBranchFacts, activity, input_preview, needs_failed_children_check,
+            partition_branch_directories, summarize_branches,
+        },
     },
 };
-use dim_agent_runtime::{AgentError, Result, StoredEvent, TimelineKey};
+use dim_agent_runtime::{AgentError, BranchRecord, Result, StoredBranch, StoredEvent, TimelineKey};
 use dim_agent_types::{AgentEvent, EventKind, ModelId, ROOT_BRANCH_ID};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio_postgres::{Row, Transaction, types::ToSql};
 use tokio_util::sync::CancellationToken;
 
@@ -39,9 +42,6 @@ fn model_fields(config: &serde_json::Value) -> (Option<&[u8]>, Option<&[u8]>) {
     )
 }
 
-// Match v57's visibility rule for malformed imported models. PostgreSQL JSON
-// extraction rejects an escaped NUL even in an unrelated configuration field.
-// Decode the original wire in Rust and leave a missing string SQL NULL.
 pub(super) async fn import_models(tx: &Transaction<'_>) -> Result<()> {
     let query = tx.prepare("SELECT c.session_id, s.config FROM session_catalog c JOIN agent_sessions s ON s.session_id=c.session_id COLLATE \"default\" ORDER BY c.session_id").await.map_err(db_error)?;
     let cursor = tx.bind(&query, &[]).await.map_err(db_error)?;
@@ -177,8 +177,6 @@ fn decode_metadata(row: &Row, column: usize) -> Result<SessionMetadata> {
     Ok(SessionMetadata { revision, title })
 }
 
-// The same valid model strings qualify a row for both a catalog page and the
-// workspace counts. A malformed persisted config is skipped before pagination.
 const DECODABLE: &str = "c.model_provider_id IS NOT NULL AND c.model_id IS NOT NULL";
 
 fn summary(row: &Row, id: String, updated_at: u64) -> Result<SessionSummary> {
@@ -209,6 +207,7 @@ fn summary(row: &Row, id: String, updated_at: u64) -> Result<SessionSummary> {
         closed: false,
         attention: None,
         source_cwd: None,
+        branches: None,
     })
 }
 
@@ -235,8 +234,6 @@ impl PostgresStorage {
             .transpose()
     }
 
-    // A cancel request uses a separate connection. Retire the interrupted
-    // checkout so a delayed cancellation can never reach a later operation.
     pub(super) async fn query_cancellable(
         &self,
         sql: &str,
@@ -255,9 +252,6 @@ impl PostgresStorage {
             _ = cancel.cancelled() => {}
         }
         let client = deadpool_postgres::Object::take(client);
-        // Dropping the query future stops unsent protocol steps. A Sync behind
-        // any step already sent settles after it, even if cancellation raced
-        // the start of execution on the server's separate connection.
         let settled = client.batch_execute("");
         tokio::pin!(settled);
         loop {
@@ -290,8 +284,6 @@ impl PostgresStorage {
         let query = request.query.map(|text| text.to_lowercase().into_bytes());
         let (time, id) = cursor.map(|(time, id)| (time as i64, id)).unzip();
         let limit = request.limit.map(|limit| (limit + 1) as i64);
-        // Directory order uses C, while the Session primary keys use the
-        // database collation. Matching the latter on joins permits index seeks.
         let sql = format!(
             "SELECT c.session_id, c.cwd, s.created_at_ms, b.sequence, o.agent_id, \
             COALESCE(m.revision,0), m.title, m.title_source, c.preview, c.updated_at_ms, \
@@ -350,6 +342,230 @@ impl PostgresStorage {
             }
         }
         Ok(window)
+    }
+
+    pub(in crate::storage) async fn attach_branch_summaries(
+        &self,
+        sessions: &mut [SessionSummary],
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        let session_ids: Vec<String> = sessions
+            .iter()
+            .map(|summary| summary.session.session_id.clone())
+            .collect();
+        if session_ids.is_empty() {
+            return Ok(());
+        }
+        let rows = self
+            .query_cancellable(
+                "SELECT b.session_id, b.branch_id, b.parent, b.branch_point, b.create_anchor, \
+                 b.sequence, b.title IS NOT NULL, \
+                 CASE WHEN b.branch_id = 'main' THEN FALSE ELSE EXISTS(\
+                     SELECT 1 FROM timeline_events e \
+                     WHERE e.session_id = b.session_id AND e.branch_id = b.branch_id \
+                     AND e.kind = 'branch/end'\
+                 ) END \
+                 FROM timeline_branches b \
+                 WHERE b.session_id = ANY($1)",
+                &[&session_ids],
+                cancel.clone(),
+            )
+            .await?;
+        let mut grouped: HashMap<String, (BTreeMap<String, StoredBranch>, HashSet<String>)> =
+            HashMap::with_capacity(session_ids.len());
+        let mut corrupt = HashSet::new();
+        for row in rows {
+            let session_id: String = row.try_get(0).map_err(db_error)?;
+            if corrupt.contains(&session_id) {
+                continue;
+            }
+            let branch_id: String = row.try_get(1).map_err(db_error)?;
+            let parent: Option<String> = row.try_get(2).map_err(db_error)?;
+            let branch_point = match row.try_get::<_, Option<i64>>(3).map_err(db_error)? {
+                Some(value) => match u64::try_from(value) {
+                    Ok(value) => Some(value),
+                    Err(_) => {
+                        corrupt.insert(session_id);
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            let create_anchor = match row.try_get::<_, Option<i64>>(4).map_err(db_error)? {
+                Some(value) => match u64::try_from(value) {
+                    Ok(value) => Some(value),
+                    Err(_) => {
+                        corrupt.insert(session_id);
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            let sequence = match number(&row, 5) {
+                Ok(sequence) => sequence,
+                Err(_) => {
+                    corrupt.insert(session_id);
+                    continue;
+                }
+            };
+            let has_title: bool = row.try_get(6).map_err(db_error)?;
+            let has_end: bool = row.try_get(7).map_err(db_error)?;
+            let entry = grouped.entry(session_id).or_default();
+            if has_end {
+                entry.1.insert(branch_id.clone());
+            }
+            entry.0.insert(
+                branch_id.clone(),
+                StoredBranch {
+                    info: BranchRecord {
+                        id: branch_id,
+                        parent,
+                        branch_point,
+                        create_anchor,
+                        title: has_title.then(String::new),
+                    },
+                    sequence,
+                },
+            );
+        }
+
+        for session_id in &corrupt {
+            tracing::warn!(session_id = %session_id, "Branch summary unavailable for catalog row");
+        }
+        let (mut resolved, multi) =
+            partition_branch_directories(session_ids.iter().map(String::as_str), grouped, &corrupt);
+
+        if !multi.is_empty() {
+            let multi_ids: Vec<String> = multi.keys().cloned().collect();
+            let mut facts: HashMap<String, RootBranchFacts> = multi_ids
+                .iter()
+                .map(|id| (id.clone(), RootBranchFacts::default()))
+                .collect();
+            let default_rows = self
+                .query_cancellable(
+                    "SELECT DISTINCT ON (session_id) session_id, kind, default_branch \
+                     FROM timeline_events \
+                     WHERE session_id = ANY($1) AND branch_id = 'main' \
+                     AND kind IN ('branch/default', 'session/forked') \
+                     ORDER BY session_id, sequence DESC",
+                    &[&multi_ids],
+                    cancel.clone(),
+                )
+                .await?;
+            for row in default_rows {
+                let session_id: String = row.try_get(0).map_err(db_error)?;
+                let kind: String = row.try_get(1).map_err(db_error)?;
+                let default_branch: Option<String> = row.try_get(2).map_err(db_error)?;
+                if let Some(entry) = facts.get_mut(&session_id) {
+                    if kind == "branch/default" {
+                        if let Some(branch) = default_branch {
+                            entry.default_branch = Some(branch);
+                        } else {
+                            entry.default_corrupt = true;
+                        }
+                    } else if kind == "session/forked" {
+                        entry.default_branch = None;
+                    }
+                }
+            }
+
+            let zero_seq_ids: Vec<String> = multi
+                .iter()
+                .filter(|(_, validated)| {
+                    validated.branches.iter().any(|branch| {
+                        branch.sequence == 0
+                            && branch.info.parent.as_deref() == Some(ROOT_BRANCH_ID)
+                    })
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !zero_seq_ids.is_empty() {
+                let fork_rows = self
+                    .query_cancellable(
+                        "SELECT session_id, MAX(sequence) \
+                         FROM timeline_events \
+                         WHERE session_id = ANY($1) AND branch_id = 'main' \
+                         AND kind = 'session/forked' \
+                         GROUP BY session_id",
+                        &[&zero_seq_ids],
+                        cancel.clone(),
+                    )
+                    .await?;
+                for row in fork_rows {
+                    let session_id: String = row.try_get(0).map_err(db_error)?;
+                    let forked_at = number(&row, 1)?;
+                    if let Some(entry) = facts.get_mut(&session_id) {
+                        entry.forked_at = Some(forked_at);
+                    }
+                }
+                let check_failed_ids: Vec<String> = multi
+                    .iter()
+                    .filter(|(id, validated)| {
+                        facts.get(*id).is_some_and(|entry| {
+                            !entry.default_corrupt
+                                && needs_failed_children_check(validated, entry.forked_at)
+                        })
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if !check_failed_ids.is_empty() {
+                    for id in &check_failed_ids {
+                        if let Some(entry) = facts.get_mut(id) {
+                            entry.failed_children = Some(HashSet::new());
+                        }
+                    }
+                    let failed_rows = self
+                        .query_cancellable(
+                            "SELECT e.session_id, p.body \
+                             FROM timeline_events e \
+                             JOIN timeline_payloads p USING (session_id, branch_id, sequence) \
+                             WHERE e.session_id = ANY($1) AND e.branch_id = 'main' \
+                             AND e.kind = 'branch/create-failed'",
+                            &[&check_failed_ids],
+                            cancel,
+                        )
+                        .await?;
+                    for row in failed_rows {
+                        let session_id: String = row.try_get(0).map_err(db_error)?;
+                        let body: &[u8] = row.try_get(1).map_err(db_error)?;
+                        if let Some(entry) = facts.get_mut(&session_id) {
+                            match serde_json::from_slice::<EventKind>(body) {
+                                Ok(EventKind::BranchCreateFailed(
+                                    dim_agent_types::BranchCreateFailedData::Failed {
+                                        branch, ..
+                                    }
+                                    | dim_agent_types::BranchCreateFailedData::Cancelled {
+                                        branch,
+                                        ..
+                                    },
+                                )) => {
+                                    if let Some(failed) = entry.failed_children.as_mut() {
+                                        failed.insert(branch);
+                                    }
+                                }
+                                _ => {
+                                    entry.failed_children = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (session_id, validated) in &multi {
+                let entry = facts.get(session_id).expect("multi session facts");
+                if let Some(summary) = summarize_branches(validated, entry) {
+                    resolved.insert(session_id.clone(), summary);
+                } else {
+                    tracing::warn!(session_id = %session_id, "Branch summary unavailable for catalog row");
+                }
+            }
+        }
+
+        for summary in sessions {
+            summary.branches = resolved.remove(&summary.session.session_id);
+        }
+        Ok(())
     }
 
     pub(in crate::storage) async fn workspace_summaries(
@@ -413,8 +629,6 @@ impl PostgresStorage {
         Ok(decode_metadata(&row, 0)?)
     }
 
-    /// A missing metadata row represents revision zero. Lock the parent for
-    /// the statement so concurrent deletion and the very first write agree.
     pub(in crate::storage) async fn set_title(
         &self,
         session: &str,

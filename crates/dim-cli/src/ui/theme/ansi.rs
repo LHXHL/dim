@@ -1,13 +1,3 @@
-//! SGR helpers for plain-string rows.
-//!
-//! A colour is a spec string, the one form every theme role takes:
-//! - `#rrggbb`: that exact colour (truecolor escape; the palettes are
-//!   already snapped to what a lower-depth terminal shows),
-//! - `ansi:N`: slot `N` of the terminal's own palette, so the role follows
-//!   the user's colour scheme (as the default theme does),
-//! - `default`: the terminal's default foreground,
-//! - `dim`: the default foreground with the faint attribute (foreground only).
-
 #[derive(Default, Clone, Copy)]
 pub struct Paint<'a> {
     pub fg: Option<&'a str>,
@@ -18,7 +8,6 @@ pub struct Paint<'a> {
     pub underline: bool,
 }
 
-/// What a colour spec asks the terminal for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Spec {
     Rgb(u8, u8, u8),
@@ -46,8 +35,6 @@ pub fn spec(color: &str) -> Option<Spec> {
     Some(Spec::Rgb(r, g, b))
 }
 
-/// The SGR parameters for `color`. Slots 0-15 use the 16-colour codes every
-/// terminal understands.
 fn color_code(color: &str, background: bool) -> Option<String> {
     let base = if background { 40 } else { 30 };
     Some(match spec(color)? {
@@ -61,8 +48,6 @@ fn color_code(color: &str, background: bool) -> Option<String> {
     })
 }
 
-/// `color` for cell-based renderers (Markdown, the composer); `dim` has no
-/// colour of its own and reads as the default foreground there.
 pub fn tui_color(color: &str) -> Option<ratatui::style::Color> {
     use ratatui::style::Color;
     Some(match spec(color)? {
@@ -72,8 +57,6 @@ pub fn tui_color(color: &str) -> Option<ratatui::style::Color> {
     })
 }
 
-/// `text` styled with `paint`; empty text and an empty paint pass through.
-/// Codes are written bold, dim, italic, underline, then colours.
 pub fn paint(text: &str, paint: Paint<'_>) -> String {
     if text.is_empty() {
         return String::new();

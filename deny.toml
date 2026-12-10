@@ -5,7 +5,7 @@ all-features = true
 unmaintained = "all"
 unsound = "all"
 unused-ignored-advisory = "deny"
-# See docs/release/README.md for the maintenance and unreachable-API decisions.
+# Each ignored advisory carries its own compatibility or upstream-upgrade reason below.
 ignore = [
     { id = "RUSTSEC-2025-0141", reason = "Syntect 5.3's syntax-set format uses bincode 1; no maintained compatible release exists." },
     { id = "RUSTSEC-2024-0320", reason = "Syntect 5.3's syntax definition loader uses yaml-rust; replacement belongs with the vendored highlighter update." },
@@ -17,7 +17,7 @@ ignore = [
 
 [licenses]
 include-dev = true
-allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "MIT-0", "Unicode-3.0", "Zlib"]
+allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "MIT-0", "Unicode-3.0", "Zlib"]
 # The certificate datasets have a data license, scoped to their owning crates.
 exceptions = [
     { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },

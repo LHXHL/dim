@@ -1,6 +1,3 @@
-//! A host-owned helper process: its own file and network boundary, a timeout
-//! and bounded output, see
-//! `docs/architecture/rust-agent/plugins/HostPlatform.md`.
 use super::{HostPlatform, ProcessSpec, ProcessTree, env_var};
 use std::{
     ffi::{OsStr, OsString},
@@ -15,65 +12,39 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// The system services a host-owned helper may reach beyond its files. The
-/// set is closed: every rule a variant adds is recorded in
-/// `docs/architecture/rust-agent/plugins/HostPlatform.md` with the denial it
-/// answers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SystemServices {
-    /// No system service: the helper reads the system baseline, its own
-    /// executable and [`Confinement::read`], and writes [`Confinement::write`];
-    /// everything else is denied.
     #[default]
     None,
-    /// On-device text recognition: Apple Vision, the Apple Neural Engine and
-    /// the GPU, and the sandbox extension that hands the framework's cache to
-    /// the neural-engine compiler service.
     OnDeviceRecognition,
 }
 
-/// The boundary of one host-owned helper.
 #[derive(Debug)]
 pub struct Confinement {
-    /// Files or directories the helper may read, each absolute and existing.
     pub read: Vec<PathBuf>,
-    /// Directories the helper may read and write, each absolute and existing;
-    /// the first is its working directory.
     pub write: Vec<PathBuf>,
-    /// Bounds the whole call, including output collection.
     pub timeout: Duration,
-    /// The most bytes the helper may write to standard output.
     pub stdout_limit: usize,
-    /// The most bytes the helper may write to standard error.
     pub stderr_limit: usize,
-    /// The system services the helper may reach, beyond its files.
     pub services: SystemServices,
 }
 
-/// The program a host-owned helper starts. Its working directory is the first
-/// write directory of the [`Confinement`].
 #[derive(Debug)]
 pub struct ConfinedSpec {
     pub executable: PathBuf,
     pub args: Vec<OsString>,
-    /// Entries added to the minimal environment allowlist. The service's other
-    /// variables never reach the helper.
     pub env: Vec<(OsString, OsString)>,
 }
 
-/// How a confined helper ended and what it printed. Output is present only
-/// when the helper exited within its timeout and output limits.
 #[derive(Debug)]
 pub struct ConfinedOutput {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    /// False only where the platform cannot confine.
     pub confined: bool,
 }
 
-/// The output stream that reached its limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfinedStream {
@@ -81,21 +52,13 @@ pub enum ConfinedStream {
     Stderr,
 }
 
-/// Why a confined helper produced no output.
 #[derive(Debug)]
 pub enum ConfinedError {
-    /// A path was relative, missing, or of the wrong kind. Nothing started.
     InvalidPath { path: PathBuf, reason: String },
-    /// The helper could not start, or its output could not be read.
     Spawn(io::Error),
-    /// The helper exited, but ending its process tree could not be confirmed.
     Cleanup(io::Error),
-    /// The helper outlived its timeout; its process tree was killed.
     TimedOut,
-    /// The helper filled one stream past its limit; its process tree was
-    /// killed.
     OutputLimit { stream: ConfinedStream },
-    /// The caller cancelled; the process tree was killed.
     Cancelled,
 }
 
@@ -143,42 +106,7 @@ impl std::error::Error for ConfinedError {
 }
 
 impl HostPlatform {
-    /// Starts a host-owned helper under its own boundary and collects its
-    /// bounded output. The helper reads the system baseline, its executable
-    /// and `confinement.read`; writes only inside `confinement.write`; reaches
-    /// only the system services `confinement.services` names; has no network;
-    /// receives the minimal environment allowlist plus `spec.env`;
-    /// and runs in the first write directory. Seatbelt on macOS and bubblewrap
-    /// on Linux apply whatever the user's Process isolation switch says,
-    /// because that switch governs agent commands and this is a host-owned
-    /// helper. Where the platform cannot confine (Windows, and Linux without
-    /// bubblewrap) the helper runs with the same timeout, caps, environment
-    /// and cancellation and the result reports `confined: false`; the caller
-    /// decides whether that is acceptable. Windows has no confinement here, as
-    /// it has none for agent commands.
-    ///
-    /// The timeout, either output limit and `cancel` kill the helper's process
-    /// tree with the existing tree-kill and return the typed error. Both
-    /// streams are read concurrently, so a full pipe never blocks the helper.
-    /// No partial output is returned with an error.
-    ///
-    /// When the root exits, the call ends its tree and then drains what the
-    /// pipes still hold until EOF or a fixed drain bound, whichever comes
-    /// first; bytes already read are returned with the root's status, so a
-    /// descendant holding a pipe cannot turn a completed helper into a timeout.
-    /// `Ok` means the helper's tree was confirmed ended; a failed confirmation
-    /// is `Cleanup`. On Linux with bubblewrap the helper runs in its own PID
-    /// namespace (`--unshare-pid --die-with-parent`), so every descendant ends
-    /// with it, including one that left the process group. On Windows the job
-    /// object holds every descendant, with no breakaway limit, and terminating
-    /// the job ends them all. On macOS, and on Linux without bubblewrap, the
-    /// process group ends; a descendant that leaves the group with `setsid` or
-    /// `setpgrp` is not reached, and on macOS it stays under the same Seatbelt
-    /// profile. A caller that publishes results or deletes its work directory
-    /// must not rely on the directory being quiescent on macOS or unconfined
-    /// Linux: a process that left the group may still write to the `write`
-    /// directories after `Ok`.
-    pub async fn spawn_confined_process(
+    pub(super) async fn spawn_confined_process(
         &self,
         spec: ConfinedSpec,
         confinement: Confinement,
@@ -222,9 +150,6 @@ impl HostPlatform {
         }
     }
 
-    /// The process to start, with its environment, working directory and, where
-    /// the platform can confine, its boundary. The paths of `confinement` are
-    /// checked before anything starts.
     async fn confined_spec(
         &self,
         spec: ConfinedSpec,
@@ -287,8 +212,6 @@ impl HostPlatform {
         Ok((process, false))
     }
 
-    /// The minimal environment allowlist from the captured service environment,
-    /// with the helper's own entries replacing a name it repeats.
     fn confined_environment(&self, extra: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
         let mut env: Vec<(OsString, OsString)> = Vec::new();
         for name in super::ENVIRONMENT {
@@ -309,7 +232,6 @@ impl HostPlatform {
     }
 }
 
-/// Environment names are case-insensitive on Windows.
 fn same_name(left: &OsStr, right: &OsStr) -> bool {
     if cfg!(windows) {
         left.to_str()
@@ -327,8 +249,6 @@ enum Kind {
     Any,
 }
 
-/// Checks that one path is absolute, exists, resolves and has the required
-/// kind.
 async fn resolve(path: &Path, kind: Kind) -> Result<(), ConfinedError> {
     let invalid = |reason: String| ConfinedError::InvalidPath {
         path: path.to_owned(),
@@ -361,7 +281,6 @@ async fn resolve(path: &Path, kind: Kind) -> Result<(), ConfinedError> {
     Ok(())
 }
 
-/// What ended a confined call.
 enum Outcome {
     Exited {
         status: ExitStatus,
@@ -377,9 +296,6 @@ enum Outcome {
     Cancelled,
 }
 
-/// Ends the tree after a limit or cancellation, then returns the error to
-/// report. The tree's drop still kills what a failed termination leaves
-/// behind, so this path only logs.
 async fn killed(tree: &mut ProcessTree, error: ConfinedError) -> ConfinedError {
     if let Err(failure) = tree.terminate().await {
         tracing::warn!(%failure, "confined helper termination failed");
@@ -387,15 +303,10 @@ async fn killed(tree: &mut ProcessTree, error: ConfinedError) -> ConfinedError {
     error
 }
 
-/// The bound on reading what the pipes still hold after the root exited and
-/// its tree ended. EOF normally arrives at once; only a writer outside the
-/// group can hold a pipe open longer.
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
-/// Bytes read from one pipe per poll.
-const READ_CHUNK: usize = 16 * 1024;
+const READ_CHUNK_BYTES: usize = 16 * 1024;
 
-/// What a branch of [`collect`] reported.
 enum Event {
     Exited(io::Result<ExitStatus>),
     Stdout(io::Result<usize>),
@@ -403,10 +314,6 @@ enum Event {
     Drained,
 }
 
-/// Reads both streams while waiting for the root. The root's exit ends the
-/// tree at once and then bounds the rest of the read, so a descendant holding
-/// a pipe cannot keep a finished helper waiting. A stream that closed early
-/// does not end the call: the root may still be running.
 async fn collect(
     tree: &mut ProcessTree,
     mut stdout_pipe: ChildStdout,
@@ -417,8 +324,8 @@ async fn collect(
     let mut stderr = Vec::new();
     let mut stdout_open = true;
     let mut stderr_open = true;
-    let mut stdout_chunk = [0u8; READ_CHUNK];
-    let mut stderr_chunk = [0u8; READ_CHUNK];
+    let mut stdout_chunk = [0u8; READ_CHUNK_BYTES];
+    let mut stderr_chunk = [0u8; READ_CHUNK_BYTES];
     let mut status = None;
     let mut drain = None;
     loop {
@@ -480,4 +387,16 @@ async fn collect(
             };
         }
     }
+}
+
+#[cfg(feature = "testing")]
+pub async fn confined_for_test(
+    platform: &HostPlatform,
+    spec: ConfinedSpec,
+    confinement: Confinement,
+    cancel: CancellationToken,
+) -> Result<ConfinedOutput, ConfinedError> {
+    platform
+        .spawn_confined_process(spec, confinement, cancel)
+        .await
 }

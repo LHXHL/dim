@@ -1,11 +1,3 @@
-//! The terminal layer of the scrollback interface (design §6.6, §6.10).
-//!
-//! Owns what must be handed back: raw mode, the negotiated keyboard protocol,
-//! bracketed paste, cursor visibility, progress, the program status record.
-//! It decodes input into key and paste events and guarantees the restore
-//! sequence runs on every way out — normal return, panic, fatal signal, and a
-//! vanished terminal.
-
 pub mod input;
 pub mod keyboard;
 pub mod modes;
@@ -28,28 +20,21 @@ use std::time::{Duration, Instant};
 pub use input::{InputEvent, KeyCode, KeyEvent, Modifiers, MouseEvent, MouseKind};
 pub use keyboard::KeyboardProtocol;
 
-/// Hands the terminal back if this process still holds it: the exit path of
-/// whoever outlives a [`Terminal`] that was never left. Nothing is written
-/// when no mode is live, so a terminal that was never entered stays as it is.
 pub fn restore_if_held() {
     if modes::live_bits() != 0 {
         sys::restore_terminal_once();
     }
 }
 
-/// Columns and rows of the terminal on stdout, when it is one.
 pub fn window_size() -> Option<(u16, u16)> {
     sys::window_size()
 }
 use modes::Mode;
 
-/// Running inside tmux, which needs passthrough for some sequences.
 pub fn in_tmux() -> bool {
     std::env::var_os("TMUX").is_some_and(|v| !v.is_empty())
 }
 
-/// Running inside tmux or GNU screen: they answer the kitty keyboard query
-/// on the outer terminal's behalf yet keep sending legacy keys.
 fn in_multiplexer() -> bool {
     let term = std::env::var("TERM").unwrap_or_default();
     in_tmux()
@@ -58,8 +43,6 @@ fn in_multiplexer() -> bool {
         || term.starts_with("tmux")
 }
 
-/// Names the window after the product (`ui::title`). Apple Terminal keeps
-/// no title stack; elsewhere the shell's title is pushed first.
 fn set_title() -> io::Result<()> {
     let apple = crate::ui::title::apple_terminal();
     let mut bytes = if apple {
@@ -73,31 +56,18 @@ fn set_title() -> io::Result<()> {
     Ok(())
 }
 
-/// Exit status when the terminal disappears under the process (SIGHUP shape).
 pub const EXIT_TERMINAL_LOST: i32 = 129;
 
-/// The bound on leaving the terminal: how long the exit may spend flushing
-/// queued output and writing the restore sequence. A terminal that stopped
-/// reading (a suspended application, a stalled remote session, a multiplexer
-/// client not draining its pane) delays an exit by this much, never holds it.
-/// Short enough that a person does not wait on a dead terminal, long enough
-/// for the frames of a live one.
 pub(crate) const EXIT_BUDGET: Duration = Duration::from_millis(1000);
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 const FENCE_TIMEOUT: Duration = Duration::from_millis(300);
-/// How long a cursor position report may take.
 const CURSOR_REPORT_TIMEOUT: Duration = Duration::from_millis(250);
-/// How long a lone ESC waits for the rest of a sequence.
 const ESCAPE_TIMEOUT: Duration = Duration::from_millis(30);
-/// How long a clipboard reply may stall mid-sequence before it is dropped and
-/// keys are read again.
 const REPLY_STALL: Duration = Duration::from_secs(5);
 
-/// Why the terminal layer cannot run.
 #[derive(Debug)]
 pub enum TerminalError {
-    /// stdin or stdout is not a terminal.
     NotATerminal,
     Io(io::Error),
 }
@@ -117,23 +87,17 @@ impl From<io::Error> for TerminalError {
     }
 }
 
-/// What came back from waiting for input.
 #[derive(Debug)]
 pub enum Wait {
     Event(InputEvent),
     Timeout,
-    /// The terminal closed (EOF/EIO on input).
     Lost,
 }
 
-/// Terminal output goes through one writer thread so a slow terminal (ssh,
-/// a busy multiplexer) never blocks the event loop; frames are queued whole
-/// and written in order. Exit drains the queue before restoring modes.
 struct WriteThread {
     sender: Option<mpsc::Sender<Vec<u8>>>,
     handle: Option<std::thread::JoinHandle<()>>,
     lost: Arc<AtomicBool>,
-    /// Writes queued and not yet through to the terminal.
     pending: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -178,11 +142,6 @@ impl WriteThread {
         })
     }
 
-    /// Closes the queue and waits until everything queued was written. With a
-    /// deadline, gives up there and leaves the writer behind, which only an
-    /// exit may do: a writer still blocked on a terminal that stopped reading
-    /// ends with the process. An external command waits for its writer instead,
-    /// so the command starts on an empty queue.
     fn drain(&mut self, deadline: Option<Instant>) {
         self.sender = None;
         let Some(handle) = self.handle.take() else {
@@ -205,27 +164,19 @@ impl WriteThread {
 pub struct Terminal {
     writer: WriteThread,
     decoder: input::Decoder,
-    /// Merge key runs of at least this many keys in one read into a paste
-    /// (terminals without bracketed paste); `None` keeps every key.
     coalesce_min_run: Option<usize>,
     queue: std::collections::VecDeque<InputEvent>,
     keyboard: KeyboardProtocol,
     mouse_requested: bool,
     background_report: Option<String>,
     clipboard: bool,
-    /// The terminal answered the program status query (`OSC 7501`): it keeps
-    /// a record of the run, so the title and the bar give up the job.
     program_status: bool,
     last_input: Instant,
     left: bool,
-    /// The last size the terminal reported: a zero-sized window (a pane
-    /// being re-laid out) keeps it.
     last_size: std::cell::Cell<(u16, u16)>,
 }
 
 impl Terminal {
-    /// Enters raw mode, negotiates the keyboard, arms bracketed paste and
-    /// installs the exit guards. Nothing is pushed unless this succeeds.
     pub fn enter() -> Result<Self, TerminalError> {
         if !sys::is_tty(sys::STDIN) || !sys::is_tty(sys::STDOUT) {
             return Err(TerminalError::NotATerminal);
@@ -267,12 +218,6 @@ impl Terminal {
         Ok(terminal)
     }
 
-    /// Switches to the fullscreen interface's alternate screen with mouse
-    /// reporting, or back to the shell's screen. Queued behind the frames
-    /// already written, so they land on the screen they were drawn for.
-    /// With Kitty, queues the source pop, screen switch and destination push
-    /// together. Success acknowledges queueing, not an atomic terminal write.
-    /// An unavailable writer returns an error; callers must end the interface.
     pub fn set_fullscreen(&mut self, on: bool) -> io::Result<()> {
         if on == modes::is_live(Mode::AltScreen) {
             return Ok(());
@@ -298,26 +243,16 @@ impl Terminal {
         self.writer.send(bytes)
     }
 
-    /// Writes a program status report (`ui::status`). From then on every
-    /// way out, the restore of a panic or a signal included, clears the
-    /// record. The mode is marked before the write, so a signal that lands
-    /// during the write still clears it.
     pub fn report_status(&mut self, report: Vec<u8>) -> io::Result<()> {
         modes::mark(Mode::Status);
         self.writer.send(report)
     }
 
-    /// Draws or removes the progress bar (`ui::progress`). From then on
-    /// every way out, the restore of a panic or a signal included, removes
-    /// it. The mode is marked before the write, so a signal that lands during
-    /// the write still removes it.
     pub fn report_progress(&mut self, bar: &[u8]) -> io::Result<()> {
         modes::mark(Mode::Progress);
         self.writer.send(bar.to_vec())
     }
 
-    /// Turns mouse reporting on or off; off hands
-    /// selection and the wheel back to the terminal.
     pub fn set_mouse(&mut self, on: bool) -> io::Result<()> {
         if on == self.mouse_requested {
             return Ok(());
@@ -331,21 +266,14 @@ impl Terminal {
         }
     }
 
-    /// The terminal's background colour report (`rgb:RRRR/GGGG/BBBB`) from the
-    /// startup probe, when it answered one.
     pub fn background_report(&self) -> Option<&str> {
         self.background_report.as_deref()
     }
 
-    /// The terminal reported the kitty clipboard protocol (OSC 5522) at the
-    /// startup probe: it reads its own clipboard for this process.
     pub fn clipboard_protocol(&self) -> bool {
         self.clipboard
     }
 
-    /// The terminal answered the startup probe's program status query: it
-    /// keeps a record of the run (`ui::status`), so the title writes plain
-    /// text and no progress bar (`ui::progress`) is drawn.
     pub fn program_status(&self) -> bool {
         self.program_status
     }
@@ -399,9 +327,6 @@ impl Terminal {
         Ok(())
     }
 
-    /// Writes terminal output. A write failure with a terminal-loss errno is
-    /// the terminal telling us it is gone; the caller should treat `Err` from
-    /// here as fatal and call [`Terminal::lost`].
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -409,21 +334,14 @@ impl Terminal {
         self.writer.send(bytes.to_vec())
     }
 
-    /// Earlier output is still on its way to the terminal: a slow terminal
-    /// (ssh, a busy multiplexer) is behind, and the next frame waits rather
-    /// than queue behind it.
     pub fn writing(&self) -> bool {
         self.writer.pending.load(Ordering::SeqCst) > 0
     }
 
-    /// True once a background write failed (terminal gone).
     pub fn write_failed(&self) -> bool {
         self.writer.lost.load(Ordering::SeqCst)
     }
 
-    /// Restores everything it can and returns the exit status for a vanished
-    /// terminal. Never returns control of a usable screen; the status is the
-    /// conventional SIGHUP one.
     pub fn lost(&mut self) -> i32 {
         self.left = true;
         let deadline = Instant::now() + EXIT_BUDGET;
@@ -433,7 +351,6 @@ impl Terminal {
         EXIT_TERMINAL_LOST
     }
 
-    /// Waits for the next key or paste event.
     pub fn next_event(&mut self, timeout: Duration) -> Wait {
         if let Some(event) = self.queue.pop_front() {
             return Wait::Event(event);
@@ -487,10 +404,6 @@ impl Terminal {
         self.queue.extend(events);
     }
 
-    /// Asks the terminal where its cursor is (`CSI 6n`): `(row, column)`,
-    /// 0-based. The request goes through the writer queue, so every frame
-    /// already sent has been drawn when the answer comes. Other input that
-    /// arrives meanwhile is kept for the event loop.
     pub fn cursor_position(&mut self) -> Option<(u16, u16)> {
         if self.writer.send(b"\x1b[6n".to_vec()).is_err() {
             return None;
@@ -528,13 +441,6 @@ impl Terminal {
         }
     }
 
-    /// Runs `command` on the terminal itself, as the external editor does:
-    /// what this process turned on is released first and comes back, in both
-    /// interfaces, when the command exits. The command inherits stdin,
-    /// stdout and stderr, so its screen is the terminal's.
-    /// The command's own result is the inner one: a command that could not
-    /// start is the caller's to report, while a terminal that could not be
-    /// taken back leaves this interface unable to draw.
     pub fn run_external(
         &mut self,
         command: &mut std::process::Command,
@@ -552,8 +458,6 @@ impl Terminal {
         Ok(status)
     }
 
-    /// Takes the terminal again after it was released: raw mode, the
-    /// keyboard protocol, paste, the title and the interface's screen.
     fn retake(&mut self, fullscreen: bool) -> Result<(), TerminalError> {
         sys::rearm_restore_guard();
         sys::enable_raw_mode()?;
@@ -569,9 +473,6 @@ impl Terminal {
         Ok(())
     }
 
-    /// Leaves normally: pops the keyboard protocol behind the DA1 fence, then
-    /// writes the rest of the restore sequence and drops raw mode. The whole
-    /// handing back shares one [`EXIT_BUDGET`] deadline.
     pub fn leave(mut self) {
         self.left = true;
         let deadline = Instant::now() + EXIT_BUDGET;
@@ -579,9 +480,6 @@ impl Terminal {
         self.release_modes(deadline);
     }
 
-    /// Undoes the modes this process turned on, keyboard first. Kitty is
-    /// popped before draining to the DA1 fence, so no new reports start; the
-    /// answer proves the pop applied.
     fn release_modes(&mut self, deadline: Instant) {
         if modes::is_live(Mode::KittyKeyboard) {
             let mut out = Vec::new();
@@ -641,8 +539,6 @@ fn install_panic_hook() {
     }));
 }
 
-/// Removes the first complete cursor position report (`ESC [ row ; col R`)
-/// from `bytes` and returns it as 0-based `(row, column)`.
 pub(crate) fn take_cursor_report(bytes: &mut Vec<u8>) -> Option<(u16, u16)> {
     let mut index = 0;
     while index + 5 < bytes.len() + 1 {
@@ -680,7 +576,6 @@ pub(crate) fn take_cursor_report(bytes: &mut Vec<u8>) -> Option<(u16, u16)> {
     None
 }
 
-/// The key as the composer's editor (crossterm events) reads it.
 pub fn to_crossterm(key: KeyEvent) -> Option<crossterm::event::KeyEvent> {
     let code = match key.code {
         KeyCode::Char(c) => crossterm::event::KeyCode::Char(c),

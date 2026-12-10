@@ -1,14 +1,9 @@
-//! The EventHub flows that need to observe or control input writes: delivery
-//! concurrency, a failed subscription-file write, a refused partial creation,
-//! the publish's one `lastFailure` transaction, the subscription limits, a
-//! source's row lifetime, an EventHub reload, a producer that applied first,
-//! the subscribe/unsubscribe race, the lock order of an omitted branch, and a
-//! host without `sessionFiles` (design Appendix D items 3–5, 7–8, 12).
 use crate::support;
 
 use dim_agent_types::InputMode;
 use dim_event_hub::{
-    DeclareRequest, EventSubscriptions, PublishRequest, SubscriptionCall, ToTarget, TypeDeclaration,
+    DeclareRequest, EventHub, PublishRequest, SubscribeRequest, SubscribeTarget, ToTarget,
+    TypeDeclaration,
 };
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -52,12 +47,8 @@ fn event_to(id: &str, sessions: &[&str]) -> PublishRequest {
     request
 }
 
-fn app_code(error: &dim_agent_capabilities::methods::RpcError) -> String {
-    error
-        .data
-        .as_ref()
-        .map(|data| data.app_error.clone())
-        .unwrap_or_default()
+fn app_code(error: &dim_event_hub::EventHubError) -> String {
+    error.code().to_owned()
 }
 
 fn ci_declaration() -> DeclareRequest {
@@ -79,8 +70,6 @@ async fn mounted() -> (tempfile::TempDir, Fixture) {
     (directory, fixture)
 }
 
-/// A publish to ten branches holds at most eight `sessions.input` calls in
-/// flight (design §2.5, Appendix D item 3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ten_targets_never_run_more_than_eight_inputs() {
     let (_directory, fixture) = mounted().await;
@@ -111,8 +100,6 @@ async fn ten_targets_never_run_more_than_eight_inputs() {
     assert_eq!(fixture.sessions.calls().len(), 10);
 }
 
-/// A subscribe whose subscription-file write fails retires the guide it wrote
-/// and answers `storage` (design §3.3, Appendix D item 6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_subscription_file_write_retires_the_guide() {
     let (_directory, fixture) = mounted().await;
@@ -123,7 +110,7 @@ async fn a_failed_subscription_file_write_retires_the_guide() {
         .unwrap_err();
     assert_eq!(app_code(&error), "storage", "{error:?}");
     drop(blocked);
-    assert!(fixture.subscriptions(None).await.is_empty());
+    assert!(fixture.subscriptions(None).is_empty());
 
     let calls = fixture.sessions.calls();
     assert_eq!(calls.len(), 2, "{calls:?}");
@@ -157,9 +144,6 @@ async fn a_failed_subscription_file_write_retires_the_guide() {
     assert!(!fixture.file().exists());
 }
 
-/// A publish whose `sessions.input` call fails at the transport level answers
-/// `transport`, keeps the subscription and records it (design §2.3, Appendix
-/// C): the call says nothing about whether the write happened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_transport_failure_answers_transport_and_keeps_the_subscription() {
     let (_directory, fixture) = mounted().await;
@@ -168,7 +152,7 @@ async fn a_transport_failure_answers_transport_and_keeps_the_subscription() {
     let receipt = fixture.producer.publish(event("unknown")).await.unwrap();
     assert_eq!(receipt["deliveries"][0]["status"], json!("failed"));
     assert_eq!(receipt["deliveries"][0]["code"], json!("transport"));
-    let stored = fixture.subscriptions(None).await;
+    let stored = fixture.subscriptions(None);
     assert_eq!(stored.len(), 1, "{stored:?}");
     assert_eq!(stored[0]["id"], json!(subscription));
     assert_eq!(
@@ -178,9 +162,6 @@ async fn a_transport_failure_answers_transport_and_keeps_the_subscription() {
     );
 }
 
-/// A subscribe whose guide write fails at the transport level answers
-/// `transport`, stores nothing, and retires the guide in doubt after the ones
-/// it wrote (design §3.3, Appendix C).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscribe_whose_guide_write_fails_in_transport_stores_nothing() {
     let (_directory, fixture) = mounted().await;
@@ -190,7 +171,7 @@ async fn a_subscribe_whose_guide_write_fails_in_transport_stores_nothing() {
         .await
         .unwrap_err();
     assert_eq!(app_code(&error), "transport", "{error:?}");
-    assert!(fixture.subscriptions(None).await.is_empty());
+    assert!(fixture.subscriptions(None).is_empty());
     assert!(!fixture.file().exists());
 
     let calls = fixture.sessions.calls();
@@ -210,9 +191,6 @@ async fn a_subscribe_whose_guide_write_fails_in_transport_stores_nothing() {
     );
 }
 
-/// One publish's `lastFailure` changes land in one transaction, after its
-/// deliveries settle; a failed write leaves the whole set as it was, and the
-/// next publish writes again (design §2.3, Appendix B).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_publish_last_failure_changes_are_one_transaction() {
     let (_directory, fixture) = mounted().await;
@@ -228,7 +206,7 @@ async fn a_publish_last_failure_changes_are_one_transaction() {
             .iter()
             .all(|entry| entry["status"] == json!("failed"))
     );
-    let stored = fixture.subscriptions(None).await;
+    let stored = fixture.subscriptions(None);
     let stamps: Vec<&str> = stored
         .iter()
         .map(|subscription| subscription["lastFailure"]["at"].as_str().unwrap())
@@ -244,8 +222,6 @@ async fn a_publish_last_failure_changes_are_one_transaction() {
             .all(|subscription| subscription["lastFailure"]["code"] == json!("session_closed"))
     );
 
-    // The change batch fails as a whole: nothing is written, and the
-    // in-memory set keeps the old value.
     fixture.sessions.fail("a", "reloading");
     fixture.sessions.fail("b", "reloading");
     fixture.sessions.accept("c");
@@ -254,7 +230,7 @@ async fn a_publish_last_failure_changes_are_one_transaction() {
     let receipt = fixture.producer.publish(event("second")).await.unwrap();
     assert_eq!(receipt["deliveries"][0]["status"], json!("failed"));
     assert_eq!(receipt["deliveries"][2]["status"], json!("delivered"));
-    let stored = fixture.subscriptions(None).await;
+    let stored = fixture.subscriptions(None);
     assert!(
         stored
             .iter()
@@ -264,10 +240,9 @@ async fn a_publish_last_failure_changes_are_one_transaction() {
     drop(blocked);
     assert_eq!(std::fs::read(fixture.file()).unwrap(), before);
 
-    // The next publish whose outcome changes the value writes it.
     let receipt = fixture.producer.publish(event("third")).await.unwrap();
     assert_eq!(receipt["deliveries"][2]["status"], json!("delivered"));
-    let stored = fixture.subscriptions(None).await;
+    let stored = fixture.subscriptions(None);
     let codes: Vec<Value> = stored
         .iter()
         .map(|subscription| subscription["lastFailure"]["code"].clone())
@@ -279,8 +254,6 @@ async fn a_publish_last_failure_changes_are_one_transaction() {
     );
 }
 
-/// The per-Session and total limits answer `limit_reached` (design §2.2),
-/// decided under the store's lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_subscription_limits_answer_limit_reached() {
     let per_session = directory();
@@ -289,9 +262,8 @@ async fn the_subscription_limits_answer_limit_reached() {
     full.producer.declare(im_declaration()).await.unwrap();
     let error = full.subscribe("full", &["im.*"], None).await.unwrap_err();
     assert_eq!(app_code(&error), "limit_reached");
-    // Another Session still has room.
     full.subscribe("room", &["im.*"], None).await.unwrap();
-    assert_eq!(full.subscriptions(Some("full")).await.len(), 32);
+    assert_eq!(full.subscriptions(Some("full")).len(), 32);
 
     let total = directory();
     seed(total.path(), 1024, "many");
@@ -301,8 +273,6 @@ async fn the_subscription_limits_answer_limit_reached() {
     assert_eq!(app_code(&error), "limit_reached");
 }
 
-/// `count` subscriptions for `session`, split over as few Sessions as the
-/// 32-per-Session limit allows, written before the host starts.
 fn seed(directory: &Path, count: usize, session: &str) {
     let subscriptions: Vec<Value> = (0..count)
         .map(|index| {
@@ -329,9 +299,6 @@ fn seed(directory: &Path, count: usize, session: &str) {
     .unwrap();
 }
 
-/// Another row's source is `duplicate_source`, and a source whose row
-/// unloads loses its types while stored subscriptions remain (design §2.1,
-/// Appendix D item 8).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_rows_source_is_duplicate_and_an_unloaded_source_loses_its_types() {
     let (_directory, fixture) = mounted().await;
@@ -346,19 +313,24 @@ async fn another_rows_source_is_duplicate_and_an_unloaded_source_loses_its_types
         }],
     };
     second.declare(ci.clone()).await.unwrap();
-    // The same row declaring again replaces its own declaration.
     second.declare(ci.clone()).await.unwrap();
-    // Another row's source is refused.
     let error = fixture.producer.declare(ci).await.unwrap_err();
-    assert_eq!(error.code, "duplicate_source");
+    assert_eq!(error.code(), "duplicate_source");
 
     let subscription = fixture
         .subscribe("subscriber", &["ci.*"], None)
         .await
         .unwrap();
-    assert_eq!(fixture.subscriptions(None).await.len(), 1);
+    assert_eq!(fixture.subscriptions(None).len(), 1);
     view.shutdown().await.unwrap();
-    let sources = fixture.call("eventhub.sources", json!({})).await.unwrap();
+    let sources = serde_json::to_value(
+        fixture
+            .root
+            .get::<EventHub>()
+            .expect("EventHub provides its face")
+            .sources(),
+    )
+    .unwrap();
     let sources = sources["sources"].as_array().unwrap();
     assert!(
         sources.iter().all(|source| source["source"] != json!("ci")),
@@ -368,16 +340,11 @@ async fn another_rows_source_is_duplicate_and_an_unloaded_source_loses_its_types
         sources.iter().any(|source| source["source"] == json!("im")),
         "{sources:?}"
     );
-    // The stored subscription outlives its producer.
-    let stored = fixture.subscriptions(None).await;
+    let stored = fixture.subscriptions(None);
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0]["id"], json!(subscription));
 }
 
-/// Every guide a subscribe names is read before the first guide is written:
-/// a source whose producer unloads while the first write is held does not
-/// refuse the subscribe, because its guide was already in hand
-/// (design §3.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscribe_reads_every_guide_before_it_writes_one() {
     let (_directory, fixture) = mounted().await;
@@ -403,7 +370,6 @@ async fn a_subscribe_reads_every_guide_before_it_writes_one() {
         })
     };
     wait_for("the first guide write held", || gate.max() >= 1).await;
-    // The second source's producer unloads while the first write is held.
     view.shutdown().await.unwrap();
     gate.release();
     let subscription = subscribing.await.unwrap().unwrap();
@@ -420,28 +386,28 @@ async fn a_subscribe_reads_every_guide_before_it_writes_one() {
         "{calls:?}"
     );
     assert_eq!(
-        fixture.subscriptions(None).await.len(),
+        fixture.subscriptions(None).len(),
         1,
         "the subscription is stored"
     );
-    assert_eq!(
-        fixture.subscriptions(None).await[0]["id"],
-        json!(subscription)
-    );
+    assert_eq!(fixture.subscriptions(None)[0]["id"], json!(subscription));
 }
 
-/// A producer that applied before EventHub declares on `eventhub/ready`, and
-/// its events arrive (design §2.1, Appendix D item 12).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_producer_that_applied_first_declares_on_the_notice() {
     let directory = directory();
     let fixture = Fixture::mount_producer_first(directory.path()).await;
-    // Its own apply found no service; the notice gave it one and it declared
-    // then.
     wait_for("the ready notice", || fixture.producer.hub().is_some()).await;
     let im = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let sources = fixture.call("eventhub.sources", json!({})).await.unwrap();
+            let sources = serde_json::to_value(
+                fixture
+                    .root
+                    .get::<EventHub>()
+                    .expect("EventHub provides its face")
+                    .sources(),
+            )
+            .unwrap();
             if let Some(im) = sources["sources"]
                 .as_array()
                 .unwrap()
@@ -465,19 +431,12 @@ async fn a_producer_that_applied_first_declares_on_the_notice() {
     );
 }
 
-/// The subscribe and the unsubscribe of one branch serialize under the
-/// creation lock: the unsubscribe never retires the guide of a subscription
-/// being created (design §3.3, Appendix B). The assertion is the order of the
-/// recorded inputs, not the timing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_concurrent_unsubscribe_does_not_retire_a_guide_being_written() {
     let (_directory, fixture) = mounted().await;
     let fixture = Arc::new(fixture);
-    // The only other subscription naming `im` on the branch.
     let other = fixture.subscribe("branch", &["im.*"], None).await.unwrap();
     fixture.sessions.clear();
-    // The new subscription's guide write is held in flight; a retire passes
-    // the gate, so an unguarded removal would write it.
     let gate = fixture.sessions.gate_live();
     let subscribing = {
         let fixture = fixture.clone();
@@ -488,9 +447,6 @@ async fn a_concurrent_unsubscribe_does_not_retire_a_guide_being_written() {
         let fixture = fixture.clone();
         tokio::spawn(async move { fixture.unsubscribe(&other).await })
     };
-    // Without the lock the removal runs through and retires the key; with it
-    // the removal waits for the creation to store. The 500 ms window is the
-    // assertion: a removal waiting on the lock has no signal of its own.
     let finished = tokio::select! {
         result = &mut unsubscribing => Some(result),
         _ = tokio::time::sleep(Duration::from_millis(500)) => None,
@@ -517,29 +473,20 @@ async fn a_concurrent_unsubscribe_does_not_retire_a_guide_being_written() {
             .all(|call| call.key_use() != Some("retire")),
         "no retire of the key follows the live guide: {calls:?}"
     );
-    let stored = fixture.subscriptions(Some("branch")).await;
+    let stored = fixture.subscriptions(Some("branch"));
     assert_eq!(stored.len(), 1, "{stored:?}");
     assert_eq!(stored[0]["id"], json!(created));
 }
 
-/// A subscribe that omits its branch resolves it before it takes the
-/// Session's lock. A delivery whose guide is stale holds a delivery permit
-/// while it waits for that lock (design §2.5, §3.3), so a subscribe that held
-/// the lock first and then waited for a permit would deadlock the two and keep
-/// all eight permits, stalling every publish of the install.
 #[tokio::test]
 async fn an_omitted_branch_is_resolved_before_the_session_lock() {
     let (_directory, fixture) = mounted().await;
-    // A stored subscription with a stale guide record: every delivery to the
-    // branch refreshes the guide first, and so waits for the Session lock
-    // while it holds a permit.
     fixture.subscribe("session", &["im.*"], None).await.unwrap();
     let mut redeclared = im_declaration();
     redeclared.guide = "The IM guide, second.".into();
     fixture.producer.declare(redeclared).await.unwrap();
     let fixture = Arc::new(fixture);
 
-    // One subscribe holds the Session lock across its guide write.
     let gate = fixture.sessions.gate_live();
     let holding = {
         let fixture = fixture.clone();
@@ -554,26 +501,25 @@ async fn an_omitted_branch_is_resolved_before_the_session_lock() {
     .await
     .expect("the first subscribe holds the Session lock across its guide write");
 
-    // A subscribe that omits its branch queues behind it. The handshake is
-    // sent before the call, so the test resumes only once the call has run up
-    // to the Session lock.
-    let service = fixture.root.get::<EventSubscriptions>().unwrap();
+    let service = fixture.root.get::<EventHub>().unwrap();
     let (called, queued) = tokio::sync::oneshot::channel();
     let subscribing = tokio::spawn(async move {
         let _ = called.send(());
         service
-            .subscribe(SubscriptionCall {
-                session_id: "session".into(),
+            .subscribe(SubscribeRequest {
+                origin: dim_event_hub::Origin::Client,
                 types: vec!["im.*".into()],
                 matches: None,
+                target: SubscribeTarget {
+                    session_id: "session".into(),
+                    branch_id: None,
+                },
                 mode: None,
-                branch_id: None,
             })
             .await
     });
     queued.await.unwrap();
 
-    // Eight deliveries of the install's eight permits wait for the same lock.
     let mut publishing = Vec::new();
     for index in 0..8 {
         let producer = fixture.producer.clone();
@@ -610,10 +556,10 @@ async fn an_omitted_branch_is_resolved_before_the_session_lock() {
         );
     }
 
-    let stored = fixture.subscriptions(Some("session")).await;
+    let stored = fixture.subscriptions(Some("session"));
     let created = stored
         .iter()
-        .find(|subscription| subscription["id"] == subscribed["subscriptionId"])
+        .find(|subscription| subscription["id"] == json!(subscribed.subscription_id))
         .expect("the subscribe stored its subscription");
     assert_eq!(
         created["target"]["branchId"],
@@ -622,21 +568,18 @@ async fn an_omitted_branch_is_resolved_before_the_session_lock() {
     );
 }
 
-/// A creation refused after it wrote one of its guides retires that guide by
-/// the `storage` rule, stores nothing, and answers the refusal (design §3.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_partial_creation_retires_the_guides_it_wrote() {
     let (_directory, fixture) = mounted().await;
     fixture.producer.declare(ci_declaration()).await.unwrap();
     fixture.sessions.clear();
-    // Sources are written in name order: `ci` first, then `im`.
     fixture.sessions.refuse(":im", "rejected");
     let error = fixture
         .subscribe("branch", &["ci.*", "im.*"], None)
         .await
         .unwrap_err();
     assert_eq!(app_code(&error), "rejected", "{error:?}");
-    assert!(fixture.subscriptions(None).await.is_empty());
+    assert!(fixture.subscriptions(None).is_empty());
 
     let calls = fixture.sessions.calls();
     assert_eq!(calls.len(), 3, "{calls:?}");
@@ -652,9 +595,6 @@ async fn a_refused_partial_creation_retires_the_guides_it_wrote() {
     );
 }
 
-/// Without `sessionFiles`, an overflowed body is `truncated="true"` with the
-/// preview only, and the delivery reports it (design §3.2, Appendix D
-/// item 5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_host_without_session_files_truncates() {
     let (_directory, fixture) = mounted().await;
@@ -673,55 +613,72 @@ async fn a_host_without_session_files_truncates() {
 }
 
 #[tokio::test]
-async fn the_subscription_service_answers_the_same_through_the_binding_and_the_face() {
-    use dim_event_hub::{EventSubscriptions, ListCall, SubscriptionCall, UnsubscribeCall};
-    use rutis_bridge::session::call_service;
+async fn the_face_answers_the_same_in_process_and_across_the_wire() {
+    use dim_event_hub::{
+        EventHub, ListSubscriptionsRequest, Origin, SubscribeRequest, SubscribeTarget,
+        UnsubscribeRequest,
+    };
+    use rutis::host::CtxHost;
+    use rutis_bridge::session::{HostDispatch, call_service, host_key};
 
     let directory = directory();
     let fixture = Fixture::mount(directory.path()).await;
     fixture.producer.declare(im_declaration()).await.unwrap();
-    let binding = fixture.root.get::<EventSubscriptions>().unwrap();
+    assert!(
+        fixture
+            .root
+            .get_at::<dyn HostDispatch>(&host_key("eventSubscriptions"))
+            .is_none(),
+        "the retired eventSubscriptions face is absent"
+    );
+    let face = fixture.root.get::<EventHub>().unwrap();
 
-    let sources: Value = call_service(&fixture.root, "eventSubscriptions", "sources", ())
+    let sources: Value = call_service(&fixture.root, "eventHub", "sources", ())
         .await
         .unwrap();
-    assert_eq!(binding.sources(), sources);
+    assert_eq!(serde_json::to_value(face.sources()).unwrap(), sources);
 
-    let call = SubscriptionCall {
-        session_id: "session".into(),
+    let call = SubscribeRequest {
+        origin: Origin::Client,
         types: vec!["im.*".into()],
         matches: Some(std::collections::BTreeMap::from([(
             "channel".into(),
             "review".into(),
         )])),
+        target: SubscribeTarget {
+            session_id: "session".into(),
+            branch_id: Some("main".into()),
+        },
         mode: Some(InputMode::Queue),
-        branch_id: Some("main".into()),
     };
-    let subscribed: Value = call_service(&fixture.root, "eventSubscriptions", "subscribe", (call,))
+    let subscribed: Value = call_service(&fixture.root, "eventHub", "subscribe", (call,))
         .await
         .unwrap();
     let id = subscribed["subscriptionId"].as_str().unwrap().to_owned();
 
     let other: Value = call_service(
         &fixture.root,
-        "eventSubscriptions",
+        "eventHub",
         "subscribe",
-        (SubscriptionCall {
-            session_id: "other-session".into(),
+        (SubscribeRequest {
+            origin: Origin::Tool,
             types: vec!["im.*".into()],
             matches: None,
+            target: SubscribeTarget {
+                session_id: "other-session".into(),
+                branch_id: Some("main".into()),
+            },
             mode: Some(InputMode::Queue),
-            branch_id: Some("main".into()),
         },),
     )
     .await
     .unwrap();
     let other_list: Value = call_service(
         &fixture.root,
-        "eventSubscriptions",
+        "eventHub",
         "list",
-        (ListCall {
-            session_id: "other-session".into(),
+        (ListSubscriptionsRequest {
+            session_id: Some("other-session".into()),
         },),
     )
     .await
@@ -740,21 +697,20 @@ async fn the_subscription_service_answers_the_same_through_the_binding_and_the_f
             .iter()
             .any(|call| call.session_id == "other-session")
     );
-    let removed: Value = call_service(
+    call_service::<Value>(
         &fixture.root,
-        "eventSubscriptions",
+        "eventHub",
         "unsubscribe",
-        (UnsubscribeCall {
+        (UnsubscribeRequest {
             session_id: "other-session".into(),
             subscription_id: other["subscriptionId"].as_str().unwrap().into(),
         },),
     )
     .await
     .unwrap();
-    assert_eq!(removed, json!({}));
 
-    let typed = binding
-        .unsubscribe(UnsubscribeCall {
+    let typed = face
+        .unsubscribe(UnsubscribeRequest {
             session_id: "other".into(),
             subscription_id: id.clone(),
         })
@@ -762,9 +718,9 @@ async fn the_subscription_service_answers_the_same_through_the_binding_and_the_f
         .unwrap_err();
     let through_face = call_service::<Value>(
         &fixture.root,
-        "eventSubscriptions",
+        "eventHub",
         "unsubscribe",
-        (UnsubscribeCall {
+        (UnsubscribeRequest {
             session_id: "other".into(),
             subscription_id: id.clone(),
         },),
@@ -772,16 +728,50 @@ async fn the_subscription_service_answers_the_same_through_the_binding_and_the_f
     .await
     .expect_err("another Session's subscription is unknown");
     assert_eq!(through_face.code(), Some("subscription_unknown"));
-    assert!(through_face.to_string().contains(&typed.message));
+    assert_eq!(
+        through_face.data(),
+        Some(json!({"code": typed.code(), "message": typed.message()})),
+        "{through_face:?}"
+    );
 
-    let list = ListCall {
-        session_id: "session".into(),
+    let unknown_type = call_service::<Value>(
+        &fixture.root,
+        "eventHub",
+        "subscribe",
+        (SubscribeRequest {
+            origin: Origin::Client,
+            types: vec!["im.missing".into()],
+            matches: None,
+            target: SubscribeTarget {
+                session_id: "session".into(),
+                branch_id: Some("main".into()),
+            },
+            mode: None,
+        },),
+    )
+    .await
+    .expect_err("undeclared type is refused");
+    assert_eq!(unknown_type.code(), Some("unknown_type"));
+    assert_eq!(
+        unknown_type
+            .data()
+            .and_then(|data| data["code"].as_str().map(str::to_owned)),
+        Some("unknown_type".into()),
+        "{unknown_type:?}"
+    );
+
+    let extra_arg = call_service::<Value>(&fixture.root, "eventHub", "sources", (json!(1),))
+        .await
+        .expect_err("extra arguments are refused");
+    assert_eq!(extra_arg.code(), Some("bad-argument"), "{extra_arg:?}");
+
+    let list = ListSubscriptionsRequest {
+        session_id: Some("session".into()),
     };
-    let through_face: Value =
-        call_service(&fixture.root, "eventSubscriptions", "list", (list.clone(),))
-            .await
-            .unwrap();
-    assert_eq!(binding.list(list), through_face);
+    let through_face: Value = call_service(&fixture.root, "eventHub", "list", (list.clone(),))
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(face.list(list)).unwrap(), through_face);
     assert_eq!(
         through_face["subscriptions"][0]["match"],
         json!({"channel": "review"})
@@ -793,26 +783,23 @@ async fn the_subscription_service_answers_the_same_through_the_binding_and_the_f
         "the subscription is listed: {through_face}"
     );
 
-    binding
-        .unsubscribe(UnsubscribeCall {
-            session_id: "session".into(),
-            subscription_id: id.clone(),
-        })
-        .await
-        .unwrap();
+    face.unsubscribe(UnsubscribeRequest {
+        session_id: "session".into(),
+        subscription_id: id.clone(),
+    })
+    .await
+    .unwrap();
     assert_eq!(
-        binding.list(ListCall {
-            session_id: "session".into()
-        })["subscriptions"]
+        serde_json::to_value(face.list(ListSubscriptionsRequest {
+            session_id: Some("session".into())
+        }))
+        .unwrap()["subscriptions"]
             .as_array()
             .map(Vec::len),
         Some(0)
     );
 }
 
-/// A publish refused before it is admitted resolves no target branch: the
-/// source's row and the type answer first, so a cold target is never restored
-/// and its `defaultBranchId` is never read (timeline branches §20.22).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_publish_reads_no_target_default() {
     let (_directory, fixture) = mounted().await;
@@ -824,7 +811,7 @@ async fn a_refused_publish_reads_no_target_default() {
         .publish(unknown_source)
         .await
         .expect_err("the source is refused");
-    assert_eq!(error.code, "unknown_source", "{error:?}");
+    assert_eq!(error.code(), "unknown_source", "{error:?}");
     assert_eq!(
         fixture.sessions.default_reads(),
         0,
@@ -838,14 +825,13 @@ async fn a_refused_publish_reads_no_target_default() {
         .publish(unknown_type)
         .await
         .expect_err("the type is refused");
-    assert_eq!(error.code, "unknown_type", "{error:?}");
+    assert_eq!(error.code(), "unknown_type", "{error:?}");
     assert_eq!(
         fixture.sessions.default_reads(),
         0,
         "no target branch was resolved"
     );
 
-    // An admitted publish resolves one omitted branch per Session, once.
     let receipt = fixture
         .producer
         .publish(event_to("admitted", &["cold-c", "cold-c"]))
@@ -863,7 +849,6 @@ async fn a_refused_publish_reads_no_target_default() {
     );
 }
 
-/// The delivery a receipt names for `session`.
 fn delivery_for<'a>(receipt: &'a Value, session: &str) -> &'a Value {
     receipt["deliveries"]
         .as_array()
@@ -873,10 +858,6 @@ fn delivery_for<'a>(receipt: &'a Value, session: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("a delivery for {session}: {receipt}"))
 }
 
-/// One target whose omitted branch cannot be resolved answers in its own
-/// receipt entry: every other target and every matching subscription is
-/// planned and delivered as usual (design §2.3, §3.1, §3.2; timeline
-/// branches §20.22).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_unresolvable_target_keeps_the_rest_of_the_publish() {
     let (_directory, fixture) = mounted().await;
@@ -935,9 +916,6 @@ async fn one_unresolvable_target_keeps_the_rest_of_the_publish() {
     );
 }
 
-/// A Session named by two omitted targets is read once even when the first
-/// read fails: the failure is that Session's receipt entry, and a second
-/// read cannot turn the duplicate into a delivery (timeline branches §20.22).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplicate_omitted_targets_read_the_default_once_after_a_failure() {
     let (_directory, fixture) = mounted().await;
@@ -967,21 +945,27 @@ async fn duplicate_omitted_targets_read_the_default_once_after_a_failure() {
     );
 }
 
-/// The declared types answer before an omitted branch is resolved, so a
-/// refused subscribe never reads the target's default and never restores a
-/// cold Session for it (design §3.3; timeline branches §20.22).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscribe_checks_the_type_before_it_resolves_the_branch() {
     let (_directory, fixture) = mounted().await;
     let before = fixture.sessions.default_reads();
     let error = fixture
-        .call(
-            "eventhub.subscribe",
-            json!({"types": ["im.unknown"], "target": {"sessionId": "cold"}}),
-        )
+        .root
+        .get::<EventHub>()
+        .expect("EventHub provides its face")
+        .subscribe(SubscribeRequest {
+            origin: dim_event_hub::Origin::Client,
+            types: vec!["im.unknown".into()],
+            matches: None,
+            target: SubscribeTarget {
+                session_id: "cold".into(),
+                branch_id: None,
+            },
+            mode: None,
+        })
         .await
         .unwrap_err();
-    assert_eq!(app_code(&error), "unknown_type");
+    assert_eq!(error.code(), "unknown_type");
     assert_eq!(
         fixture.sessions.default_reads(),
         before,

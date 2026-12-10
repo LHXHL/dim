@@ -1,9 +1,5 @@
-//! `--server` names a standalone App Server binary, not this executable.
 use super::*;
 
-/// The product executable is not that binary, under its own path or a link
-/// to it: the CLI names the mistake instead of reporting the child's exit
-/// status.
 #[test]
 fn the_product_executable_is_not_a_server_binary() {
     let home = Home::new();
@@ -31,8 +27,6 @@ fn the_product_executable_is_not_a_server_binary() {
     fs::remove_dir_all(&directory).unwrap();
 }
 
-/// A `--server` path that does not exist names the flag, not a bare OS
-/// error.
 #[test]
 fn a_missing_server_names_the_flag() {
     let home = Home::new();

@@ -334,8 +334,10 @@ async fn a_v32_store_upgrades_without_inventing_worktree_usage() {
         .map(|table| rows(&connection, table))
         .collect();
     drop(connection);
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 32);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(32));
     let sessions = SessionStore::new(db.clone(), rutis::Ctx::root().unwrap(), 0);
     assert!(sessions.worktree_directories().await.unwrap().is_empty());
     let store = SqliteTimelineStore::new(db.clone());
@@ -354,7 +356,6 @@ async fn a_v32_store_upgrades_without_inventing_worktree_usage() {
     assert!(rows(&connection, "session_worktrees").is_empty());
     drop(connection);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), None);
     db.close().await.unwrap();
     let incompatible = Database::new();
     let connection = Connection::open(&incompatible.0).unwrap();
@@ -375,12 +376,10 @@ async fn a_v32_store_upgrades_without_inventing_worktree_usage() {
     let before = std::fs::read(&incompatible.0).unwrap();
     assert!(SqliteStorage::open_read_only(incompatible.0.clone()).is_err());
     assert!(SqliteStorage::open(incompatible.0.clone()).is_err());
+    assert!(dim_app_server::storage::migrate_store(incompatible.0.clone()).is_err());
     assert_eq!(std::fs::read(&incompatible.0).unwrap(), before);
 }
 
-/// A store main's v54 wrote (the worktree table without the recorded source)
-/// opens on this revision: the v55 step adds the column, keeps the config and
-/// the association facts, and leaves the historical origin unknown.
 #[tokio::test]
 async fn a_v54_store_upgrades_without_inventing_a_worktree_origin() {
     let database = Database::new();
@@ -458,8 +457,10 @@ async fn a_v54_store_upgrades_without_inventing_a_worktree_origin() {
         )
         .unwrap();
     drop(connection);
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 54);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(54));
     let sessions = SessionStore::new(db.clone(), rutis::Ctx::root().unwrap(), 0);
     assert_eq!(
         sessions
@@ -497,10 +498,6 @@ async fn a_v54_store_upgrades_without_inventing_a_worktree_origin() {
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
 }
 
-/// A managed creation writes the directory, its association and the
-/// last-used time in the Session's own transaction; a removal refuses while
-/// the association remains and deletes the record only after the caller's
-/// Git removal succeeded.
 #[tokio::test]
 async fn managed_creation_records_use_and_removal_refuses_an_association() {
     let database = Database::new();
@@ -586,7 +583,6 @@ async fn managed_creation_records_use_and_removal_refuses_an_association() {
         "the origins read walks only the rows that recorded a source: {plan:?}"
     );
 
-    // A discovery association records no source, so the Session has no origin.
     sessions
         .create_owned_session(
             "discovered",
@@ -634,8 +630,6 @@ async fn managed_creation_records_use_and_removal_refuses_an_association() {
         "the delete records the moment the directory became a candidate"
     );
 
-    // A stored Session whose cwd is under the root is as much a refusal as an
-    // association: a fork copies the configuration without the association.
     let store = SqliteTimelineStore::new(db.clone());
     let manual = SessionConfig {
         cwd: worktree.root.join("manual").to_string_lossy().into_owned(),

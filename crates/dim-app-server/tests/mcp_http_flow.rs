@@ -12,11 +12,11 @@ use dim_agent_runtime::wait_active;
 use dim_agent_types::{ToolContent, ToolContentBlock};
 use dim_app_server::{
     mcp::{
-        McpChange, McpError, McpPlugin, McpService,
+        McpChange, McpError, McpOperations, McpPlugin,
         config::McpServerSettings,
         server::{McpServerError, McpServerState},
     },
-    settings::{SettingsPlugin, SettingsScope, SettingsService},
+    settings::{Settings, SettingsPlugin, SettingsScope},
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -36,11 +36,8 @@ use std::{
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
-/// Bounds a flow step that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 const FLOW_GUARD: Duration = Duration::from_secs(60);
 
-/// Waits for `fact` and fails the flow with `what` when it never holds.
 async fn settled<T>(what: &str, fact: impl Future<Output = T>) -> T {
     tokio::time::timeout(FLOW_GUARD, fact)
         .await
@@ -48,8 +45,8 @@ async fn settled<T>(what: &str, fact: impl Future<Output = T>) -> T {
 }
 
 struct Capture {
-    service: Arc<OnceLock<Arc<McpService>>>,
-    mcp: Key<McpService>,
+    service: Arc<OnceLock<Arc<McpOperations>>>,
+    mcp: Key<McpOperations>,
 }
 impl DynPlugin for Capture {
     fn name(&self) -> &str {
@@ -127,7 +124,7 @@ impl Fixture {
             root.plugin(McpPlugin::new(&names, 0).unwrap()),
             root.plugin(Capture {
                 service: capture.clone(),
-                mcp: dim_app_server::mcp::owner_key(),
+                mcp: dim_app_server::mcp::management_key(),
             }),
         ];
         wait_active(&root, &views, FLOW_GUARD, &CancellationToken::new())
@@ -155,10 +152,8 @@ impl Drop for Fixture {
 struct Remote {
     initializes: AtomicUsize,
     calls: AtomicUsize,
-    /// The request id of every `tools/call` the server saw.
     call_ids: Mutex<Vec<Value>>,
     cancelled: AtomicUsize,
-    /// The request id and reason of every `notifications/cancelled`.
     cancelled_ids: Mutex<Vec<Value>>,
     deletes: AtomicUsize,
     slow: Notify,
@@ -167,7 +162,6 @@ struct Remote {
     release_delete: Notify,
     repeating: AtomicBool,
     nullable: AtomicBool,
-    /// Makes the handshake take longer than a short entry `timeout`.
     slow_initialize: AtomicBool,
     session: AtomicUsize,
     session_check: AtomicBool,
@@ -688,8 +682,6 @@ async fn http_plugin_discovers_calls_cancels_and_drains_the_remote_session() {
     server.await.unwrap().unwrap();
 }
 
-/// #953: an entry `timeout` bounds its `tools/call` requests, names itself in
-/// the error, and cancels the request server-side.
 #[tokio::test]
 async fn a_tool_call_waits_its_entry_timeout_and_tells_the_server() {
     let remote = Remote::new();
@@ -753,10 +745,6 @@ async fn a_tool_call_waits_its_entry_timeout_and_tells_the_server() {
     server.await.unwrap().unwrap();
 }
 
-/// #953 D20: connecting counts against the call's limit. A call whose limit
-/// passed while the connection was starting fails with the entry's timeout
-/// and the request never leaves, so the server sees no call and no
-/// cancellation.
 #[tokio::test]
 async fn a_call_whose_deadline_passed_while_connecting_sends_nothing() {
     let remote = Remote::new();
@@ -779,8 +767,6 @@ async fn a_call_whose_deadline_passed_while_connecting_sends_nothing() {
     }))
     .await;
     let cancel = CancellationToken::new();
-    // Acquiring the entry opens nothing; the call starts the connection, and
-    // this fixture's handshake outlasts the entry's one-second limit.
     let connection = fixture
         .mcp
         .server(None, "docs".into(), &cancel)
@@ -795,8 +781,6 @@ async fn a_call_whose_deadline_passed_while_connecting_sends_nothing() {
     let message = error.to_string();
     assert!(message.contains("1000 ms"), "{message}");
     assert!(message.contains("the entry's timeout"), "{message}");
-    // A request sent after the deadline would still reach the fixture; give
-    // one time to arrive before asserting that none did.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(remote.initializes.load(Ordering::SeqCst), 1);
     assert_eq!(remote.calls.load(Ordering::SeqCst), 0);
@@ -806,8 +790,6 @@ async fn a_call_whose_deadline_passed_while_connecting_sends_nothing() {
     server.await.unwrap().unwrap();
 }
 
-/// #953: without an entry `timeout` the same call waits for the ten-minute
-/// default, so a two-second answer arrives.
 #[tokio::test]
 async fn a_tool_call_without_a_timeout_waits_for_the_default() {
     let remote = Remote::new();
@@ -850,8 +832,6 @@ async fn a_tool_call_without_a_timeout_waits_for_the_default() {
     server.await.unwrap().unwrap();
 }
 
-/// #953 design 4: an interrupt cancels the call and sends the same
-/// cancellation notice a timeout does.
 #[tokio::test]
 async fn an_interrupt_sends_the_cancellation_notice() {
     let remote = Remote::new();
@@ -1745,9 +1725,14 @@ async fn node_stdio_sdk_discovery_call_cancel_and_process_cleanup() {
             Some(
                 fixture
                     .root
-                    .get::<SettingsService>()
+                    .get::<Settings>()
                     .unwrap()
-                    .authorize_project(workspace, &cancel)
+                    .authorize_project(
+                        dim_app_server::settings::AuthorizeProject {
+                            cwd: workspace.to_string_lossy().into_owned(),
+                        },
+                        dim_agent_capabilities::host::cancelled_on(&cancel),
+                    )
                     .await
                     .unwrap(),
             )
@@ -2350,8 +2335,6 @@ async fn node_legacy_sse_sdk_discovery_call_notifications_cancel_close_and_no_re
     );
 }
 
-/// The same fixture with the widget tools, app-only tool, model-only tool and
-/// the `ui://` document the specification describes.
 async fn stdio_widget_fixture() -> Fixture {
     let fixture = Fixture::configured(json!({"command":"node"})).await;
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp-stdio.cjs");

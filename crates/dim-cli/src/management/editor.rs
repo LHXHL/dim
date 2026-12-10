@@ -1,11 +1,3 @@
-//! The external editor behind the edit action (cli-commands.md "Management
-//! surfaces").
-//!
-//! The document's text goes to a file only the user can read, under the
-//! product home; the environment's editor opens it; the caller reads it back
-//! and writes it with the revision it read with the text. Nothing here talks
-//! to the daemon, and nothing here runs an editor that needs no terminal.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,29 +5,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::model::session::Area;
 
-/// The drafts' directory under the product home: not the native store, not
-/// the Web workspace, and nothing exported.
 const DIRECTORY: &str = "edit";
 
-/// Keeps two drafts taken in the same nanosecond apart.
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// A document's text in a file only the user can read. Every edit gets its
-/// own file, so a kept draft is never overwritten by the next edit, and two
-/// clients editing one area never share one. Removing the draft is the
-/// owner's decision: a write that keeps it names it in its message.
 pub struct Draft {
     path: PathBuf,
 }
 
 impl Draft {
-    /// Writes `text` to a new draft file of `area` under `home`.
     pub fn open(home: &Path, area: Area, text: &str) -> Result<Self, String> {
         Self::open_text(home, area.name(), "json", text)
     }
 
-    /// As [`Draft::open`] for a name and extension that are not a management
-    /// area's, such as one prompt field's Markdown.
     pub fn open_text(home: &Path, name: &str, extension: &str, text: &str) -> Result<Self, String> {
         let directory = home.join(DIRECTORY);
         create_private(&directory)?;
@@ -57,10 +39,6 @@ impl Draft {
     }
 }
 
-/// The editor the environment names: `$VISUAL`, then `$EDITOR`, then `vi`
-/// (`notepad` on Windows). On Unix it runs through `sh -c '<editor> "$@"'
-/// <editor> <file>`, as git does, so a value with quotes or a path with a
-/// space works; Windows splits the value on whitespace.
 pub fn command(path: &Path) -> Command {
     let name = ["VISUAL", "EDITOR"]
         .iter()
@@ -93,7 +71,6 @@ pub fn command(path: &Path) -> Command {
     command
 }
 
-/// Why an editor run wrote nothing.
 pub fn exited(status: std::process::ExitStatus) -> String {
     match status.code() {
         Some(code) => format!("The editor exited with status {code}."),
@@ -101,9 +78,6 @@ pub fn exited(status: std::process::ExitStatus) -> String {
     }
 }
 
-/// A file that did not exist before, readable only by the user. It never
-/// follows a file or link that is already there: `create_new` refuses one,
-/// and a name that collides is simply not used.
 fn create_private_file(
     directory: &Path,
     area: &str,

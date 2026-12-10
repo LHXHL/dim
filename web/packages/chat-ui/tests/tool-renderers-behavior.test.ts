@@ -72,7 +72,7 @@ describe('command renderer', () => {
       toolParams: { command: 'pnpm build --filter app', title: 'Build the app' },
       toolResult: { output: 'building\nbuilt' },
     })
-    expect(commandRenderer.getPrimaryParameter(titled)).toEqual({ kind: 'text', text: 'Build the app', title: 'Build the app' })
+    expect(commandRenderer.getPrimaryParameter(titled)).toEqual({ kind: 'text', text: 'Build the app', displayTitle: 'Build the app' })
     expect(commandRenderer.getDetailSections(titled).map(section => [section.id, section.lines])).toEqual([
       ['command', ['pnpm build --filter app']],
       ['preview', ['building', 'built']],
@@ -83,14 +83,14 @@ describe('command renderer', () => {
     expect(commandRenderer.getPrimaryParameter(block({
       toolName: 'exec',
       toolParams: { command: 'pnpm build', title: 'Build the app\nwith every filter' },
-    }))).toEqual({ kind: 'text', text: 'Build the app', title: 'Build the app' })
+    }))).toEqual({ kind: 'text', text: 'Build the app', displayTitle: 'Build the app' })
   })
 
   it('keeps the original title case', () => {
     expect(commandRenderer.getPrimaryParameter(block({
       toolName: 'exec',
       toolParams: { command: 'cargo check', title: 'check CLI' },
-    }))).toEqual({ kind: 'text', text: 'check CLI', title: 'check CLI' })
+    }))).toEqual({ kind: 'text', text: 'check CLI', displayTitle: 'check CLI' })
   })
 
   it('keeps the first command token when the title is blank', () => {
@@ -272,23 +272,33 @@ describe('ask-user renderer', () => {
 })
 
 describe('agent / wait renderers', () => {
-  it('shows the task title for create and the prompt as a preview section', () => {
-    const create = block({
+  it('names a delegation after the Agent and then the task title', () => {
+    const request = block({
       toolName: 'agent',
-      toolParams: { action: 'create', taskTitle: 'Review parser', prompt: 'Review the parser' },
+      toolParams: {
+        action: 'request',
+        title: 'Fix the login bug',
+        profile: { name: 'Reviewer', description: 'Reviews changes' },
+        prompt: 'Review the diff',
+      },
     })
-    expect(agentRenderer.getPrimaryParameter(create)).toEqual({ kind: 'text', text: 'Review parser' })
-    expect(agentRenderer.getDetailSections(create)).toEqual([{
+    expect(agentRenderer.getLabelText!(request)).toBe('Reviewer')
+    expect(agentRenderer.getPrimaryParameter(request)).toEqual({ kind: 'text', text: 'Fix the login bug' })
+    expect(agentRenderer.getDetailSections(request)).toEqual([{
       id: 'agent-prompt',
       kind: 'preview',
-      lines: ['Review the parser'],
+      lines: ['Review the diff'],
       truncated: false,
     }])
+  })
 
-    expect(agentRenderer.getPrimaryParameter(block({
+  it('leaves an Agent with no profile and no task title unnamed', () => {
+    const cancel = block({
       toolName: 'agent',
-      toolParams: { action: 'cancel', agentName: 'Planner' },
-    }))).toEqual({ kind: 'text', text: 'Planner' })
+      toolParams: { action: 'cancel', agentId: 'reviewer', sessionId: 'member-b' },
+    })
+    expect(agentRenderer.getLabelText!(cancel)).toBeNull()
+    expect(agentRenderer.getPrimaryParameter(cancel)).toBeNull()
   })
 
   it('renders wait outcomes from the result and the joined task name while running', () => {
@@ -368,6 +378,22 @@ describe('mcp / generic renderers', () => {
     expect(genericRenderer.getPrimaryParameter(generic)).toEqual({ kind: 'text', text: 'third_party_tool' })
     expect(genericRenderer.getDetailSections(generic).map(section => section.id))
       .toEqual(['params', 'generic-summary'])
+  })
+
+  it('leads a titled tool that has no renderer with its title', () => {
+    const program = block({
+      toolName: 'codemode',
+      toolParams: { code: 'return 1', title: 'Read the manifest' },
+    })
+    expect(genericRenderer.getPrimaryParameter(program)).toEqual({
+      kind: 'text',
+      text: 'Read the manifest',
+      displayTitle: 'Read the manifest',
+    })
+    expect(genericRenderer.getPrimaryParameter(block({
+      toolName: 'codemode',
+      toolParams: { code: 'return 1', title: '  \n ' },
+    }))).toBeNull()
   })
 })
 

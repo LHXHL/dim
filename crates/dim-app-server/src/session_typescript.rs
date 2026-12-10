@@ -1,8 +1,3 @@
-//! Rows of other languages (Node, Python). Each is a process row: its plugin
-//! registers its Session and branch parts with `partRegistry` as plugin
-//! definitions, and the row lists the names those parts provide in their
-//! instances (`instanceNames`), which the catalog needs before the runtime
-//! starts (rutis usage §2).
 use crate::{Result, ServerError, methods::ManagementMethods};
 use dim_agent_capabilities::{
     methods::SessionMethods, prompt_guide::GuideEntries, tool_registry::ToolRegistry,
@@ -28,9 +23,7 @@ use std::{
 };
 use tokio::sync::watch;
 
-/// The Session and branch services marked `#[rutis::service]`: provided in
-/// their instance, each is served by name there.
-fn crossing_instance_names() -> [(String, &'static str); 15] {
+fn crossing_instance_names() -> [(String, &'static str); 18] {
     [
         (
             name_of::<crate::ui_extensions::UiResources>(),
@@ -57,6 +50,14 @@ fn crossing_instance_names() -> [(String, &'static str); 15] {
             BRANCH_GROUP,
         ),
         (
+            name_of::<dim_agent_capabilities::agent_loop::AgentLoop>(),
+            BRANCH_GROUP,
+        ),
+        (
+            name_of::<dim_agent_capabilities::model_provider::ModelProvider>(),
+            BRANCH_GROUP,
+        ),
+        (
             name_of::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>(),
             BRANCH_GROUP,
         ),
@@ -73,6 +74,10 @@ fn crossing_instance_names() -> [(String, &'static str); 15] {
             BRANCH_GROUP,
         ),
         (
+            name_of::<dim_agent_capabilities::permission::PermissionRules>(),
+            SESSION_GROUP,
+        ),
+        (
             name_of::<dim_agent_capabilities::input_queue::InputQueue>(),
             BRANCH_GROUP,
         ),
@@ -83,13 +88,6 @@ fn crossing_instance_names() -> [(String, &'static str); 15] {
     ]
 }
 
-/// The names a host of foreign parts shares across languages beyond those
-/// the catalog already shares: the marked Session and branch services, the
-/// tool, method and guide-entry registries, with which a part of any
-/// language registers its contributions, the part registry, with which a
-/// plugin registers its parts, and the Session scope, which names a line and
-/// the Session's own faces by id ([`SessionScope`](dim_agent_runtime::SessionScope)).
-/// The generated catalog (`xtask graph`) shares them the same way.
 pub fn share_names(catalog: &mut ServiceCatalog) {
     for (name, group) in crossing_instance_names() {
         catalog.register_shared_instance(name, group);
@@ -104,28 +102,17 @@ pub fn share_names(catalog: &mut ServiceCatalog) {
         .register_shared(name_of::<PartRegistry>());
 }
 
-/// The runtimes of other languages and their loader rows, each with a
-/// `RowSchema.provides` snapshot for names needed before its runtime starts.
 #[derive(Clone, Debug)]
 pub struct SessionTypeScriptConfig {
     pub node: PathBuf,
     pub js_runtime: PathBuf,
     pub anchor: PathBuf,
-    /// The Python runtime of rows named `py:<module>`, if any.
     pub python: Option<PythonConfig>,
-    /// Set when RuntimeManager acquires the runtimes at these paths: the
-    /// runtime processes start only once it has installed them.
     pub acquire: Option<Arc<crate::runtime_manager::Runtimes>>,
-    /// Loader rows, each a process row. A row may list `instanceNames`, the
-    /// names its plugin's parts provide in each Session or branch, as
-    /// `{"name": "session" | "branch"}`.
     pub rows: Vec<Value>,
 }
 
 impl SessionTypeScriptConfig {
-    /// The runtimes RuntimeManager acquires into `home` (RuntimeManager
-    /// §2.3), with `rows`. The Python runtime imports plugins from
-    /// `<home>/plugins/.python/` (§4).
     pub fn acquired(
         home: &std::path::Path,
         runtimes: Arc<crate::runtime_manager::Runtimes>,
@@ -148,26 +135,16 @@ impl SessionTypeScriptConfig {
     }
 }
 
-/// Python 3.12 or later with the `rutis` package, running the modules of
-/// `project`.
 #[derive(Clone, Debug)]
 pub struct PythonConfig {
     pub interpreter: PathBuf,
     pub project: PathBuf,
-    /// A directory put ahead on the runtime's `PYTHONPATH`: the installed
-    /// `rutis` package.
     pub packages: Option<PathBuf>,
 }
 
-/// How a local runtime's process starts: its command, given its channel,
-/// `--id <row>` and `anchor` as its last arguments. Its connection row
-/// injects it, so the row starts once it is provided and starts again when
-/// it is provided again.
 pub struct LaunchCommand {
     launcher: Launcher,
     anchor: PathBuf,
-    /// Its connection row's status, one cell for every generation of the row
-    /// this command starts: the row writes it, RuntimeManager subscribes.
     status: Arc<RuntimeStatus>,
 }
 
@@ -177,14 +154,9 @@ impl LaunchCommand {
     }
 }
 
-/// A local runtime: its connection row and the launch command that row
-/// injects.
 #[derive(Clone)]
 pub(crate) struct ForeignRuntime {
-    /// The connection row, which its plugin rows run on (`session-node`,
-    /// `py`).
     pub row: &'static str,
-    /// The Rust-only process key of its launch command.
     pub command: Key<LaunchCommand>,
     pub launch: Arc<LaunchCommand>,
 }
@@ -193,7 +165,6 @@ pub(crate) struct Parts {
     pub node: ForeignRuntime,
     pub python: Option<ForeignRuntime>,
     snapshots: HashMap<String, Map<String, Value>>,
-    /// The rows, without the host's fields.
     pub rows: Vec<Value>,
 }
 
@@ -236,8 +207,6 @@ impl Parts {
             if !matches!(row.get("disabled"), None | Some(Value::Bool(_))) {
                 return Err(invalid("row disabled must be boolean"));
             }
-            // A plugin registers its parts (rutis usage R5): no row is placed
-            // in a Session or branch.
             if row.get("group").is_some() {
                 return Err(invalid(
                     "a plugin row is a process row and has no group: its plugin registers \
@@ -285,9 +254,6 @@ impl Parts {
                 ));
             }
             for service in provides.keys() {
-                // R6 registers contributions through their owner, not through
-                // a host-side name. A row still naming an old family would
-                // load with its contributions silently missing.
                 if let Some((family, owner)) = [
                     ("toolContribution:", "toolRegistry"),
                     ("sessionMethods:", "sessionMethods"),
@@ -313,7 +279,6 @@ impl Parts {
             }
             rows.push(row);
         }
-        // The commands rutis-host's launchers use for these packages.
         let node = ForeignRuntime::node(&config.node, &config.js_runtime, config.anchor.clone());
         let python = config.python.as_ref().map(|python| {
             ForeignRuntime::python(
@@ -329,12 +294,9 @@ impl Parts {
             rows,
         })
     }
-    /// The runtimes the rows run in: Node, then Python if configured.
     pub fn runtimes(&self) -> impl Iterator<Item = &ForeignRuntime> {
         std::iter::once(&self.node).chain(&self.python)
     }
-    /// The resolver of the rows of both runtimes, for a loader with
-    /// `catalog`, last in its chain, and Dim's wrapper around it.
     pub fn resolver(&self, catalog: &ServiceCatalog) -> (SessionResolver, Arc<SnapshotResolver>) {
         let sessions = SessionResolver::npm(catalog, NODE_ROW);
         let snapshots = Arc::new(SnapshotResolver {
@@ -345,19 +307,13 @@ impl Parts {
     }
 }
 
-/// The Node runtime's connection row; rows not named `<row>:<plugin>` run
-/// on its session.
 const NODE_ROW: &str = "session-node";
-/// The Python runtime's connection row; rows `py:<module>` run on its
-/// session.
 const PYTHON_ROW: &str = "py";
 
-/// How long a runtime's process may take to greet once started.
-const GREETING: Duration = Duration::from_secs(30);
+const GREETING_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl ForeignRuntime {
     fn new(row: &'static str, command: &'static str, launcher: Launcher, anchor: PathBuf) -> Self {
-        // Its standard error reaches the process log, line by line (ADR 005).
         let launcher = launcher
             .inherit_fd()
             .stdin(Stdio::Null)
@@ -373,7 +329,6 @@ impl ForeignRuntime {
             }),
         }
     }
-    /// Its connection row's plugin.
     pub fn connection(&self) -> RuntimeConnection {
         RuntimeConnection {
             row: self.row,
@@ -381,8 +336,6 @@ impl ForeignRuntime {
         }
     }
 
-    /// The Node runtime's launch command: `node --import tsx <packages>/src/runner.mjs`,
-    /// resolving packages from `anchor`.
     pub(crate) fn node(interpreter: &Path, js_runtime: &Path, anchor: PathBuf) -> Self {
         Self::new(
             NODE_ROW,
@@ -396,8 +349,6 @@ impl ForeignRuntime {
         )
     }
 
-    /// The Python runtime's launch command: `python -m rutis`, with the
-    /// installed packages and the project on its `PYTHONPATH`.
     pub(crate) fn python(interpreter: &Path, packages: Option<&Path>, project: PathBuf) -> Self {
         let inherited = std::env::var_os("PYTHONPATH").filter(|path| !path.is_empty());
         let entries: Vec<PathBuf> = packages
@@ -423,7 +374,6 @@ impl ForeignRuntime {
     }
 }
 
-/// A process output that `tracing` receives line by line.
 fn log_lines(runtime: &'static str) -> Stdio {
     Stdio::Pipe(Arc::new(move || {
         let (reader, writer) = std::io::pipe()?;
@@ -442,22 +392,15 @@ fn log_lines(runtime: &'static str) -> Stdio {
     }))
 }
 
-/// A local runtime's state, as its connection row keeps it, at
-/// [`RuntimeStatus::key`] of the row while the row runs. The same cell
-/// outlives the row's generations, so a subscriber follows a restart.
 pub struct RuntimeStatus {
     state: Mutex<RuntimeState>,
     changed: watch::Sender<RuntimeState>,
 }
 
-/// What a [`RuntimeStatus`] says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeState {
-    /// Its process is starting, or greeting.
     Starting,
-    /// Its session is there: its rows run.
     Ready,
-    /// It did not start, or its process ended, and why: its rows wait.
     Down(String),
 }
 
@@ -469,14 +412,12 @@ impl RuntimeStatus {
             changed,
         }
     }
-    /// Where the connection row `row` keeps its runtime's status.
     pub fn key(row: &str) -> Key<RuntimeStatus> {
         Key::dynamic(row.to_owned())
     }
     pub fn state(&self) -> RuntimeState {
         self.state.lock().unwrap().clone()
     }
-    /// Every state this cell takes, from the one it holds now.
     pub fn subscribe(&self) -> watch::Receiver<RuntimeState> {
         self.changed.subscribe()
     }
@@ -486,10 +427,6 @@ impl RuntimeStatus {
     }
 }
 
-/// A local runtime as a connection row: starts the runtime's process with
-/// its launch command, mounts the session on the process's channel, and
-/// keeps the runtime's [`RuntimeStatus`]. The row stays Active when the
-/// runtime does not start or its process ends.
 pub(crate) struct RuntimeConnection {
     row: &'static str,
     command: Key<LaunchCommand>,
@@ -535,7 +472,7 @@ impl DynPlugin for RuntimeConnection {
                 Err(error) => return down(error.to_string()),
             };
             let greeted = tokio::select! {
-                greeted = rutis_bridge::pipe::greeted(channel, GREETING) => greeted,
+                greeted = rutis_bridge::pipe::greeted(channel, GREETING_TIMEOUT) => greeted,
                 () = ctx.cancelled() => return Ok(Effect::Done),
             };
             let channel = match greeted {
@@ -587,8 +524,6 @@ impl DynPlugin for RuntimeConnection {
     }
 }
 
-/// Dim's wrapper around the rows' resolver: it checks each row's
-/// `provides` snapshot against its structural declaration.
 pub(crate) struct SnapshotResolver {
     sessions: SessionResolver,
     snapshots: HashMap<String, Map<String, Value>>,
@@ -604,7 +539,6 @@ impl Resolver for SnapshotResolver {
             match (snapshot, original.meta.get("provides")) {
                 (None, _) => {}
                 (Some(snapshot), Some(Value::Object(actual))) if actual == snapshot => {}
-                // Resolved while its runtime is not running.
                 (Some(_), None)
                     if original.schema.is_none()
                         && original.meta.get("schema").is_some_and(Value::is_string) => {}
@@ -639,10 +573,6 @@ mod tests {
     use rutis_loader::resolve::Build;
     use rutis_loader::{LoaderError, ServiceCatalog};
 
-    /// A Rust part depends on a service that crosses languages by its
-    /// type's name: each marked Session or branch service is shared in the
-    /// group the Rust binding registers it in, and the marked process
-    /// services are shared under their types' names.
     #[test]
     fn crossing_services_are_named_and_grouped_as_the_rust_binding_names_them() {
         let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -660,13 +590,15 @@ mod tests {
             assert_eq!(grouped(builder.catalog()).as_deref(), Some(group), "{name}");
             assert!(builder.catalog().is_shared(&name), "{name}");
         }
-        let name = name_of::<crate::agents::SessionPermissions>();
-        assert!(builder.catalog().is_shared(&name), "{name}");
-        assert!(builder.catalog().key(&name).is_some(), "{name}");
+        for name in [
+            name_of::<crate::agents::Sessions>(),
+            name_of::<crate::agents::SessionPermissions>(),
+        ] {
+            assert!(builder.catalog().is_shared(&name), "{name}");
+            assert!(builder.catalog().key(&name).is_some(), "{name}");
+        }
     }
 
-    /// A runtime whose launch command cannot start is down with the launch
-    /// error, and its connection row stays Active (M4).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_launch_command_that_cannot_start_is_down_with_its_error() {
         use super::{ForeignRuntime, RuntimeState, RuntimeStatus};
@@ -692,9 +624,6 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// R6 replaced the host-side contribution names. A row that still
-    /// provides one must fail at configuration instead of losing the
-    /// contribution silently.
     #[test]
     fn a_row_providing_a_removed_contribution_family_is_refused() {
         let mut builder = AgentBuilder::new(AgentConfig::default());

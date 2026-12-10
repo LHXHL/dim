@@ -1,6 +1,5 @@
 use dim_agent_types::MemberApprovalDescriptorView;
 
-/// The line that names the member's action: the tool the approval covers.
 pub fn tool_line(descriptor: &MemberApprovalDescriptorView) -> String {
     format!("Tool: {}", descriptor.call.name)
 }

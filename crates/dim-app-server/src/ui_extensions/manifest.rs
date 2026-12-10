@@ -2,12 +2,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Title {
+pub struct PanelTitle {
     pub default: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub translations: BTreeMap<String, String>,
@@ -31,7 +31,7 @@ pub struct Method {
 #[serde(deny_unknown_fields)]
 pub struct Panel {
     pub id: String,
-    pub title: Title,
+    pub title: PanelTitle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     pub entry: String,
@@ -40,9 +40,10 @@ pub struct Panel {
     pub methods: Vec<Method>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
 pub enum Package {
-    Supported { root: PathBuf, panels: Vec<Panel> },
+    Supported { root: String, panels: Vec<Panel> },
     Unsupported { version: u64 },
     Rejected { message: String },
 }
@@ -71,6 +72,55 @@ pub(super) fn relative(value: &str) -> Result<&Path, String> {
     Ok(path)
 }
 
+pub(super) fn validate_panels(panels: &[Panel]) -> Result<(), String> {
+    if panels.is_empty() {
+        return Err("UI panels must not be empty".into());
+    }
+    let mut ids = BTreeSet::new();
+    for panel in panels {
+        if panel.id.is_empty()
+            || panel.id.len() > 64
+            || !panel.id.bytes().enumerate().all(|(index, byte)| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || index > 0 && matches!(byte, b'-' | b'_')
+            })
+            || !ids.insert(&panel.id)
+        {
+            return Err("UI panel ids must be unique lowercase identifiers".into());
+        }
+        if panel.title.default.trim().is_empty()
+            || panel
+                .title
+                .translations
+                .values()
+                .any(|value| value.trim().is_empty())
+        {
+            return Err("UI titles must not be empty".into());
+        }
+        relative(&panel.entry)?;
+        if let Some(icon) = &panel.icon {
+            relative(icon)?;
+        }
+        let mut required = BTreeSet::new();
+        if panel
+            .requires
+            .iter()
+            .any(|name| name.is_empty() || !required.insert(name))
+        {
+            return Err("UI capability names must be nonempty and unique".into());
+        }
+        let mut methods = BTreeSet::new();
+        if panel.methods.iter().any(|method| {
+            !dim_agent_capabilities::methods::valid_name(&method.name)
+                || !methods.insert(&method.name)
+        }) {
+            return Err("UI method names must be valid and unique".into());
+        }
+    }
+    Ok(())
+}
+
 impl Package {
     pub fn read(dir: &Path, value: Value) -> Result<Self, String> {
         let version = value
@@ -91,31 +141,12 @@ impl Package {
         if !root.starts_with(dir) || !root.is_dir() {
             return Err("UI root leaves the plugin directory or is not a directory".into());
         }
-        if manifest.panels.is_empty() {
-            return Err("UI panels must not be empty".into());
-        }
-        let mut ids = BTreeSet::new();
+        let root_utf8 = root
+            .to_str()
+            .ok_or("UI root path must be valid UTF-8")?
+            .to_owned();
+        validate_panels(&manifest.panels)?;
         for panel in &manifest.panels {
-            if panel.id.is_empty()
-                || panel.id.len() > 64
-                || !panel.id.bytes().enumerate().all(|(index, byte)| {
-                    byte.is_ascii_lowercase()
-                        || byte.is_ascii_digit()
-                        || index > 0 && matches!(byte, b'-' | b'_')
-                })
-                || !ids.insert(&panel.id)
-            {
-                return Err("UI panel ids must be unique lowercase identifiers".into());
-            }
-            if panel.title.default.trim().is_empty()
-                || panel
-                    .title
-                    .translations
-                    .values()
-                    .any(|value| value.trim().is_empty())
-            {
-                return Err("UI titles must not be empty".into());
-            }
             let resolved = root
                 .join(relative(&panel.entry)?)
                 .canonicalize()
@@ -131,24 +162,9 @@ impl Package {
                     return Err("UI icon leaves its resource root".into());
                 }
             }
-            let mut required = BTreeSet::new();
-            if panel
-                .requires
-                .iter()
-                .any(|name| name.is_empty() || !required.insert(name))
-            {
-                return Err("UI capability names must be nonempty and unique".into());
-            }
-            let mut methods = BTreeSet::new();
-            if panel.methods.iter().any(|method| {
-                !dim_agent_capabilities::methods::valid_name(&method.name)
-                    || !methods.insert(&method.name)
-            }) {
-                return Err("UI method names must be valid and unique".into());
-            }
         }
         Ok(Self::Supported {
-            root,
+            root: root_utf8,
             panels: manifest.panels,
         })
     }

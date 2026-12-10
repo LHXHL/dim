@@ -14,10 +14,8 @@ use rutis::host::CtxHost;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// The Session file limit on one image, in decoded bytes.
-const IMAGE_LIMIT: u64 = 16 * 1024 * 1024;
+const IMAGE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Materializes a durable image at an external protocol boundary.
 pub async fn image(
     files: &SessionFiles,
     session: &str,
@@ -49,7 +47,7 @@ pub async fn image(
             break;
         }
         bytes.extend(chunk);
-        if bytes.len() as u64 > IMAGE_LIMIT {
+        if bytes.len() as u64 > IMAGE_MAX_BYTES {
             return Err(HostError::classified(
                 HostErrorKind::InvalidRequest,
                 "Image file exceeds its storage limit",
@@ -66,7 +64,6 @@ pub async fn image(
     })
 }
 
-/// Resolves only the images selected for this model request; the stored request stays immutable.
 pub async fn materialize(
     request: &Arc<ModelRequest>,
     files: Option<&SessionFiles>,
@@ -184,7 +181,6 @@ pub(crate) async fn resolve(
     image(files, session, source, cancel).await
 }
 
-/// Stores image bytes received at a tool boundary before publishing its result.
 pub async fn store_result(
     files: &SessionFiles,
     session: &str,
@@ -202,9 +198,9 @@ pub async fn store_result(
             let data = source.data.as_deref().ok_or_else(|| {
                 HostError::classified(HostErrorKind::InvalidRequest, "Image data is missing")
             })?;
-            if data.len() as u64 >= crate::images::base64_len(IMAGE_LIMIT) {
+            if data.len() as u64 >= crate::images::base64_len(IMAGE_MAX_BYTES) {
                 let decoded = decoded_len(data)?;
-                if decoded > IMAGE_LIMIT {
+                if decoded > IMAGE_MAX_BYTES {
                     *block = ToolContentBlock::Text {
                         text: format!(
                             "[Image omitted: the tool image is {decoded} bytes, above the 16 MiB limit.]"
@@ -249,12 +245,9 @@ pub async fn store_result(
     Ok(())
 }
 
-/// The bytes base64 `data` decodes to, validated in fixed-size chunks so an
-/// image of unknown size is never decoded into one buffer. The validation is
-/// [`STANDARD`]'s: `=` only as the final one or two characters, and a final
-/// quad whose trailing bits are clear.
 fn decoded_len(data: &str) -> Result<u64, HostError> {
-    const CHUNK: usize = 64 * 1024;
+    const ENCODED_CHUNK_BYTES: usize = 64 * 1024;
+    const _: () = assert!(ENCODED_CHUNK_BYTES.is_multiple_of(4));
     let encoded = data.as_bytes();
     let padding = encoded
         .iter()
@@ -268,9 +261,9 @@ fn decoded_len(data: &str) -> Result<u64, HostError> {
             "Invalid base64 padding",
         ));
     }
-    let mut buffer = vec![0u8; CHUNK / 4 * 3];
+    let mut buffer = vec![0u8; ENCODED_CHUNK_BYTES / 4 * 3];
     let mut decoded = 0u64;
-    for chunk in encoded.chunks(CHUNK) {
+    for chunk in encoded.chunks(ENCODED_CHUNK_BYTES) {
         let written = STANDARD
             .decode_slice(chunk, &mut buffer[..chunk.len() / 4 * 3])
             .map_err(|error| {
@@ -283,7 +276,6 @@ fn decoded_len(data: &str) -> Result<u64, HostError> {
 
 #[rutis::service(name = "sessionFiles")]
 impl SessionFiles {
-    /// Stores bytes under a new file id owned by the Session.
     pub async fn put(
         &self,
         caller: &Ctx,
@@ -306,7 +298,6 @@ impl SessionFiles {
             .map_err(SessionFileFailure::from)
     }
 
-    /// Copies a host file into the Session namespace.
     pub async fn import(
         &self,
         caller: &Ctx,
@@ -323,7 +314,6 @@ impl SessionFiles {
             .map_err(SessionFileFailure::from)
     }
 
-    /// The byte length of one owned file.
     pub async fn size(
         &self,
         caller: &Ctx,
@@ -339,7 +329,6 @@ impl SessionFiles {
             .map_err(SessionFileFailure::from)
     }
 
-    /// One page of one owned file.
     pub async fn read(
         &self,
         caller: &Ctx,
@@ -361,7 +350,6 @@ impl SessionFiles {
         })
     }
 
-    /// Records a caller-resolved output path for the Session.
     pub async fn register(
         &self,
         request: SessionFilePath,
@@ -373,7 +361,6 @@ impl SessionFiles {
         Ok(SessionFileRegistered {})
     }
 
-    /// Whether the Session owns a path or file id.
     pub async fn owns(
         &self,
         request: SessionFilePath,
@@ -387,7 +374,6 @@ impl SessionFiles {
         })
     }
 
-    /// Every path the Session owns.
     pub async fn owned_paths(
         &self,
         request: SessionFileSession,

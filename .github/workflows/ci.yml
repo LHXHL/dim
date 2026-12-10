@@ -26,7 +26,7 @@ jobs:
   changes:
     # Pull requests run only the groups their paths need; scripts/ci-changes.mjs holds the rules.
     # Self-hosted runners keep state between jobs, so they run only code from branches of this
-    # repository; fork pull requests skip every job and fail ci-ok. See docs/release/README.md.
+    # repository; fork pull requests skip every job and fail ci-ok. See docs/rules/build-and-verification.md.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
@@ -68,11 +68,6 @@ jobs:
         env:
           DIM_CI_PUSH_BEFORE: ${{ github.event.before }}
         run: node scripts/ci-changes.mjs
-      - name: Check accepted ADRs
-        if: github.event_name == 'pull_request'
-        env:
-          DIM_DOCS_ADR_ERRATUM: ${{ contains(github.event.pull_request.labels.*.name, 'adr-erratum') && '1' || '0' }}
-        run: node scripts/adr-check.mjs --base HEAD^1
   dependencies:
     needs: changes
     if: needs.changes.outputs.dependencies == 'true'
@@ -302,7 +297,7 @@ jobs:
           fi
           cargo clippy --workspace --all-targets --locked ${features[@]+"${features[@]}"} -- -D warnings
           cargo build --workspace --all-targets --locked ${features[@]+"${features[@]}"} --message-format=json > target/test-artifacts.jsonl
-      - name: Check crate boundaries and plugin pages
+      - name: Check crate boundaries and service faces
         if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.xtask == 'true'
         shell: bash
         run: |
@@ -323,6 +318,16 @@ jobs:
           DIM_TEST_TIMEOUT_MS: "900000"
         run: |
           set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # Multiple runner installations can share one physical Mac. Serialize
+            # this timing-sensitive suite without cancelling any main-branch run.
+            lock=/tmp/dim-ci-workspace-tests.lock
+            if ! shlock -f "$lock" -p $$; then
+              echo "Waiting for the other macOS runner to finish workspace tests"
+              until shlock -f "$lock" -p $$; do sleep 2; done
+            fi
+            trap 'rm -f "$lock"' EXIT
+          fi
           echo "Workspace tests: DIM_TEST_JOBS=${{ steps.concurrency.outputs.jobs }} --test-threads=${{ steps.concurrency.outputs.threads }}"
           DIM_TEST_JOBS='${{ steps.concurrency.outputs.jobs }}' node scripts/run-rust-test.mjs target/test-artifacts.jsonl --workspace "--test-threads=${{ steps.concurrency.outputs.threads }}"
           cargo test --workspace --doc --locked ${{ needs.changes.outputs.eval == 'true' && '--features xtask/eval-tests' || '' }}
@@ -351,7 +356,7 @@ jobs:
           export DIM_TEST_APP_SERVER="$PWD/target/debug/dim-app-server"
           # The TUI cases a tmux scenario replaces are ignored in the test
           # target and run only in the local tmux suite
-          # (docs/architecture/tui-e2e.md); the remaining TUI cases still run
+          # (docs/rules/build-and-verification.md); the remaining TUI cases still run
           # under the ordinary selection, so this step names the production
           # and line-mode flows it keeps.
           cli_threads=2

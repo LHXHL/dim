@@ -17,8 +17,6 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 
 const ZIP_LIMIT: usize = 64 * 1024;
 
-/// The RFC 3339 form reports carry: UTC with `+00:00` and 0, 3, 6 or 9
-/// fractional digits, never a bare trimmed fraction.
 fn rfc3339(instant: Timestamp) -> String {
     let nanos = instant.subsec_nanosecond();
     let format = if nanos == 0 {
@@ -59,8 +57,6 @@ struct ProcessDiagnostics {
     product_version: String,
     protocol_version: u32,
     platform: &'static str,
-    /// The client's own label, when it differs from the daemon's: a report
-    /// that hides it cannot show a client running another build.
     #[serde(skip_serializing_if = "Option::is_none")]
     client_version: Option<String>,
 }

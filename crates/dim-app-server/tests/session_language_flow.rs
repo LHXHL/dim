@@ -1,15 +1,7 @@
-//! The reply-language carrier ([PromptSources §3]): `session.language.get` and
-//! `.update` over public RPC on an App Server with native storage and
-//! PromptSources, and the `dim/language` state it feeds.
-//!
-//! [PromptSources §3]: ../../../docs/design/plugins/PromptSources.md
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
-    adapters::MockTools,
-    defaults,
-    model_provider::ModelProviderPlugin,
-    permission::{CommandRules, NoCommandRules},
-    prompt_sources,
+    adapters::MockTools, defaults, model_provider::ModelProviderPlugin,
+    permission::PermissionRules, prompt_sources,
 };
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Session};
@@ -27,8 +19,6 @@ use tokio::{
 
 const BLOCK: &str = "The operator set this session's reply language to ";
 
-/// A disposable home: the database directory, a working directory and the
-/// socket. Never the product home.
 struct Home(PathBuf);
 impl Home {
     fn new() -> Self {
@@ -64,15 +54,13 @@ fn builder(with_sources: bool) -> AgentBuilder {
         defaults::install(&mut builder);
     }
     if with_sources {
-        builder.session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))));
+        builder.session_value(Arc::new(PermissionRules::empty()));
     }
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     builder
 }
 
-/// Serves from `home`; `prompt_sources` selects an assembly with the
-/// `dim/language` source or one without it.
 async fn launch(home: &Home, with_sources: bool) -> RunningServer {
     let models = AimuxModels::from_config(
         serde_json::from_value::<ModelConfigFile>(json!({
@@ -96,8 +84,6 @@ struct Client {
     stream: BufReader<UnixStream>,
     id: u64,
     hello: Value,
-    /// Replies that arrived before the call that waits for them: two
-    /// concurrent calls may answer in either order.
     early: std::collections::BTreeMap<u64, Value>,
 }
 impl Client {
@@ -121,12 +107,10 @@ impl Client {
         client.hello = hello;
         client
     }
-    /// The response to one request; notifications in between are skipped.
     async fn rpc(&mut self, method: &str, params: Value) -> Value {
         let id = self.send(method, params).await;
         self.reply(id).await
     }
-    /// Writes one request without waiting for its reply.
     async fn send(&mut self, method: &str, params: Value) -> u64 {
         self.id += 1;
         let request = json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params});
@@ -184,7 +168,6 @@ impl Client {
         assert!(submitted.get("error").is_none(), "{submitted}");
         self.idle(session, branch).await;
     }
-    /// Waits until `branch` has no turn running.
     async fn idle(&mut self, session: &str, branch: &str) {
         let idle = self
             .rpc(
@@ -207,7 +190,6 @@ impl Client {
     }
 }
 
-/// `(JSON-RPC code, appError)` of a failed reply.
 fn failure(reply: &Value) -> (i64, &str) {
     (
         reply["error"]["code"]
@@ -232,8 +214,6 @@ async fn events_on(session: &Session, branch: &str) -> Vec<Arc<dim_agent_types::
     chain_events(session, branch, ..).await.unwrap()
 }
 
-/// Every reply-language block of `main`, oldest first: its text and whether
-/// it retires the state.
 async fn language_blocks(session: &Session) -> Vec<(String, bool)> {
     language_blocks_on(session, "main").await
 }
@@ -258,7 +238,6 @@ async fn language_blocks_on(session: &Session, branch: &str) -> Vec<(String, boo
         .collect()
 }
 
-/// The mode each reply-language input was written with.
 async fn language_modes(session: &Session) -> Vec<Option<dim_agent_types::InputMode>> {
     events(session)
         .await
@@ -327,7 +306,6 @@ fn turn_starts(events: &[Arc<dim_agent_types::AgentEvent>]) -> usize {
         .count()
 }
 
-/// The stored `language` member of the Session record, read around the daemon.
 fn stored_language(home: &Home, session: &str) -> Option<String> {
     let config: String = Connection::open(home.database())
         .unwrap()
@@ -537,7 +515,6 @@ async fn restore_reads_the_record() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // The first restore path: the record the update wrote.
     let server = launch(&home, true).await;
     let mut client = Client::connect(&server).await;
     let read = client.get(&sid).await;
@@ -555,7 +532,6 @@ async fn restore_reads_the_record() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // The second: a write made around the daemon.
     set_stored_language(&home, &sid, "de");
     let server = launch(&home, true).await;
     let mut client = Client::connect(&server).await;
@@ -581,7 +557,6 @@ async fn a_client_that_never_selects_keeps_the_base_rule() {
     let home = Home::new();
     let server = launch(&home, true).await;
     let mut client = Client::connect(&server).await;
-    // An older client sends neither the create member nor the methods.
     let sid = client.create(&home, json!({})).await;
     client.submit(&sid, "hello").await;
     let session = live_session(&server, &sid);
@@ -592,8 +567,6 @@ async fn a_client_that_never_selects_keeps_the_base_rule() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // An assembly without PromptSources answers explicitly: no default, no
-    // block, and the record keeps whatever the client declared.
     let server = launch(&home, false).await;
     let mut client = Client::connect(&server).await;
     let sid = client.create(&home, json!({"language": "fr"})).await;
@@ -619,7 +592,6 @@ async fn through(client: &mut Client, session: &str, branch: &str) -> u64 {
     page["result"]["through"].as_u64().unwrap()
 }
 
-/// Opens a child of `parent` at its last rest point.
 async fn open_line(client: &mut Client, session: &str, parent: &str, prompt: &str) -> String {
     let at = through(client, session, parent).await;
     let created = client
@@ -650,9 +622,6 @@ async fn a_loaded_side_branch_adopts_an_update_without_a_wake() {
     let sent = requests_on(&session, &side).await.len();
     let changed = client.update(&sid, json!("fr")).await;
     assert_eq!(changed["result"]["outcome"], "adopted", "{changed}");
-    // The reply waits for the branch's adoption: the update itself starts no
-    // turn, so the single request that follows belongs to the submission and
-    // must already carry the value.
     assert_eq!(
         turn_starts(&events_on(&session, &side).await),
         turns,
@@ -678,13 +647,39 @@ async fn a_loaded_side_branch_adopts_an_update_without_a_wake() {
         "only the submission's turn runs"
     );
 
+    let main_turns = turn_starts(&events_on(&session, "main").await);
+    let side_turns = turn_starts(&events_on(&session, &side).await);
+    let cleared = client.update(&sid, json!({"action": "clear"})).await;
+    assert_eq!(cleared["result"]["outcome"], "adopted", "{cleared}");
+    assert_eq!(
+        turn_starts(&events_on(&session, "main").await),
+        main_turns,
+        "clearing language starts no turn on main"
+    );
+    assert_eq!(
+        turn_starts(&events_on(&session, &side).await),
+        side_turns,
+        "clearing language starts no turn on the loaded side branch"
+    );
+    for branch in ["main", side.as_str()] {
+        let blocks = language_blocks_on(&session, branch).await;
+        assert_eq!(
+            blocks
+                .last()
+                .map(|(text, retired)| (text.as_str(), *retired)),
+            Some((
+                "<dim-state source=\"dim/language\" cleared=\"true\"></dim-state>",
+                true
+            )),
+            "clearing language withdraws the old entry on {branch}: {blocks:?}"
+        );
+    }
+
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
 }
 
-/// Waits twenty checks (the fixture's 10 ms period) and then asserts the
-/// branch stayed asleep and its next request carries exactly one block.
 async fn a_branch_keeps_one_block(
     client: &mut Client,
     session: &Session,
@@ -709,9 +704,6 @@ async fn a_branch_keeps_one_block(
     );
 }
 
-/// A branch whose history already carries the value holds exactly one
-/// block: its check compares the loaded entry with the one its snapshot
-/// replayed under the same key and starts no turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_branch_opened_after_the_value_was_applied_holds_one_block() {
     let home = Home::new();
@@ -723,12 +715,9 @@ async fn a_branch_opened_after_the_value_was_applied_holds_one_block() {
     client.submit(&sid, "first").await;
     let session = live_session(&server, &sid);
 
-    // (a) Chosen at creation: the branch replays main's opening block.
     let first = open_line(&mut client, &sid, "main", "side work").await;
     a_branch_keeps_one_block(&mut client, &session, &sid, &first, "Japanese").await;
 
-    // (b) Changed, applied by a main turn, then the branch opens: it
-    // replays the update's block from main's history.
     let changed = client.update(&sid, json!("ko")).await;
     assert_eq!(changed["result"]["outcome"], "adopted", "{changed}");
     client.submit(&sid, "after the update").await;
@@ -766,13 +755,11 @@ async fn a_fork_inherits_the_value_it_was_created_with() {
         1
     );
 
-    // A change on main does not rewrite the fork it was cut from.
     let changed = client.update(&sid, json!("de")).await;
     assert_eq!(changed["result"]["outcome"], "adopted", "{changed}");
     assert_eq!(language_of(&client.get(&sid).await), Some("de".into()));
     assert_eq!(language_of(&client.get(&fork).await), Some("zh-CN".into()));
 
-    // A fork cut after the update carries the updated value.
     let later = client
         .rpc("session.fork", json!({"sessionId": sid, "at": 0}))
         .await;
@@ -909,6 +896,223 @@ async fn concurrent_updates_agree_on_one_value() {
     client.submit(&sid, "second").await;
     let text = last_request_text(&live).await;
     assert!(text.contains(&format!("{BLOCK}{name}.")), "{text}");
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_open_concurrent_with_language_update_converges_to_new_language() {
+    let home = Home::new();
+    let server = launch(&home, true).await;
+    let mut client = Client::connect(&server).await;
+    let sid = client
+        .create(&home, json!({"tools": ["branch"], "language": "en"}))
+        .await;
+    client.submit(&sid, "first").await;
+    let at = through(&mut client, &sid, "main").await;
+
+    let open = client
+        .send(
+            "session.branch_create",
+            json!({"sessionId": sid, "parentBranchId": "main", "at": at, "prompt": "concurrent side"}),
+        )
+        .await;
+    let update = client
+        .send(
+            "session.language.update",
+            json!({"sessionId": sid, "language": "ja"}),
+        )
+        .await;
+    let opened = client.reply(open).await;
+    let updated = client.reply(update).await;
+    assert!(opened.get("error").is_none(), "{opened}");
+    assert!(updated.get("error").is_none(), "{updated}");
+    let side = opened["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client.idle(&sid, &side).await;
+
+    let session = live_session(&server, &sid);
+    let side_prompt = session
+        .line(&side)
+        .unwrap()
+        .service::<dim_agent_capabilities::prompt::Prompt>()
+        .unwrap();
+    let target = prompt_sources::language_update().reload.pop().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if side_prompt.adopted_version(target.clone()) == Some(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("the newly opened side branch converges to language version 1");
+
+    let blocks = language_blocks_on(&session, &side).await;
+    let (last, retire) = blocks.last().expect("a language block on side branch");
+    assert!(!retire, "{blocks:?}");
+    assert!(last.contains(&format!("{BLOCK}Japanese.")), "{blocks:?}");
+
+    client.submit_on(&sid, &side, "check language").await;
+    let text = last_request_text_on(&session, &side).await;
+    assert!(text.contains(&format!("{BLOCK}Japanese.")), "{text}");
+    assert!(
+        text.rfind(&format!("{BLOCK}Japanese.")) > text.rfind(&format!("{BLOCK}English.")),
+        "{text}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_version_adoption_never_overwrites_newer_language_update() {
+    let home = Home::new();
+    let server = launch(&home, true).await;
+    let mut client = Client::connect(&server).await;
+    let sid = client.create(&home, json!({})).await;
+    client.submit(&sid, "first").await;
+
+    let first = client.update(&sid, json!("ja")).await;
+    assert_eq!(first["result"]["outcome"], "adopted", "{first}");
+    let second = client.update(&sid, json!("fr")).await;
+    assert_eq!(second["result"]["outcome"], "adopted", "{second}");
+
+    let session = live_session(&server, &sid);
+    let blocks_before = language_blocks(&session).await;
+    assert_eq!(blocks_before.len(), 2, "{blocks_before:?}");
+    let main_prompt = session
+        .line("main")
+        .unwrap()
+        .service::<dim_agent_capabilities::prompt::Prompt>()
+        .unwrap();
+    let target = prompt_sources::language_update().reload.pop().unwrap();
+    let stale_request = dim_agent_capabilities::prompt::PromptConfigure {
+        model: None,
+        sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+            target: target.clone(),
+            entry: prompt_sources::language_entry(
+                Some(dim_agent_runtime::ReplyLanguage::Japanese),
+                target.scope.clone(),
+            ),
+            version: Some(1),
+        }],
+        reload: Vec::new(),
+    };
+    let outcome = main_prompt.configure(stale_request).await.unwrap();
+    assert_eq!(outcome, dim_agent_runtime::ConfigureOutcome::Superseded);
+    assert_eq!(main_prompt.adopted_version(target), Some(2));
+    assert_eq!(language_blocks(&session).await, blocks_before);
+
+    client.submit(&sid, "second").await;
+    let text = last_request_text(&session).await;
+    assert_eq!(
+        text.matches(&format!("{BLOCK}Japanese.")).count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches(&format!("{BLOCK}French.")).count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.rfind(&format!("{BLOCK}French.")) > text.rfind(&format!("{BLOCK}Japanese.")),
+        "{text}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_language_adoption_is_retried_by_branch_fallback() {
+    let home = Home::new();
+    let server = launch(&home, true).await;
+    let mut client = Client::connect(&server).await;
+    let sid = client.create(&home, json!({"language": "en"})).await;
+    client.submit(&sid, "first").await;
+
+    let session = live_session(&server, &sid);
+    let language = session
+        .session_service::<prompt_sources::SessionLanguage>()
+        .unwrap();
+    let main_prompt = session
+        .line("main")
+        .unwrap()
+        .service::<dim_agent_capabilities::prompt::Prompt>()
+        .unwrap();
+    let target = prompt_sources::language_update().reload.pop().unwrap();
+
+    let bad_entry = dim_agent_types::PromptEntry {
+        source: "mismatched/source".into(),
+        version: "bad".into(),
+        body: "bad".into(),
+        scope: target.scope.clone(),
+        delivery: dim_agent_types::PromptDelivery::State,
+        order: 220,
+    };
+    let bad_request = dim_agent_capabilities::prompt::PromptConfigure {
+        model: None,
+        sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+            target: target.clone(),
+            entry: Some(bad_entry),
+            version: Some(1),
+        }],
+        reload: Vec::new(),
+    };
+    let failed = main_prompt.configure(bad_request).await;
+    assert!(failed.is_err(), "mismatched source adoption must fail");
+    assert_eq!(
+        main_prompt.adopted_version(target.clone()),
+        None,
+        "failed adoption must not advance adoptedVersion"
+    );
+
+    let change = language.set(Some(dim_agent_runtime::ReplyLanguage::German));
+    assert_eq!(
+        change.previous,
+        Some(dim_agent_runtime::ReplyLanguage::English)
+    );
+    assert_eq!(change.version, 1);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if main_prompt.adopted_version(target.clone()) == Some(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("branch fallback retries and converges to language version 1");
+
+    let blocks = language_blocks(&session).await;
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert!(!blocks[1].1, "{blocks:?}");
+    assert!(
+        blocks[1].0.contains(&format!("{BLOCK}German.")),
+        "{blocks:?}"
+    );
+
+    client.submit(&sid, "after retry").await;
+    let text = last_request_text(&session).await;
+    assert_eq!(
+        text.matches(&format!("{BLOCK}German.")).count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.rfind(&format!("{BLOCK}German.")) > text.rfind(&format!("{BLOCK}English.")),
+        "{text}"
+    );
 
     drop(client);
     server.shutdown();

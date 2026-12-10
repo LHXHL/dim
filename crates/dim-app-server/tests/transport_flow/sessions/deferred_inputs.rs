@@ -1,8 +1,6 @@
 use dim_agent_types::EventKind;
 use std::sync::Arc;
 
-/// A real TimelineStore port whose I/O worker can pause an accepted input batch.
-/// All callbacks stay ordered; the test controls I/O rather than runtime hooks.
 pub(super) struct DeferredInputs {
     inner: Arc<dim_agent_runtime::MemoryTimelineStore>,
     writes: tokio::sync::mpsc::UnboundedSender<(

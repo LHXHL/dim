@@ -1,11 +1,3 @@
-//! The models area: one Provider's models (`provider.*`).
-//!
-//! The Provider is the area's scope, so its id travels with every request.
-//! A model is the entry: the owner reports its source, state and actions,
-//! and the Provider record version the read reports is the revision every
-//! write of the area takes. Every write replies with the Provider catalog,
-//! so the adapter reads the area again after one.
-
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -18,7 +10,6 @@ use crate::model::session::{
 use crate::ui::i18n::{t, tf};
 use crate::ui::oauth_view::count;
 
-/// The fields `provider.models.edit` takes, in the template's order.
 const EDITABLE: &[&str] = &[
     "displayName",
     "contextWindow",
@@ -31,8 +22,6 @@ const EDITABLE: &[&str] = &[
     "alias",
 ];
 
-/// `provider.management`'s reply: the Providers it could read, and the ones
-/// it could not, each with the owner's message.
 #[derive(Debug, Deserialize)]
 pub struct Reply {
     pub providers: Vec<Provider>,
@@ -40,7 +29,6 @@ pub struct Reply {
     pub errors: Vec<RecordError>,
 }
 
-/// A Provider record the owner could not read.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordError {
@@ -48,7 +36,6 @@ pub struct RecordError {
     pub message: String,
 }
 
-/// One Provider as `provider.management` reports it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
@@ -56,18 +43,15 @@ pub struct Provider {
     pub display_name: String,
     #[serde(default)]
     pub version: Option<u32>,
-    /// The operations the owner offers for this Provider.
     #[serde(default)]
     pub actions: Vec<String>,
     #[serde(default)]
     connection: Option<Connection>,
-    /// `None` for an account the owner has no stored catalog for.
     #[serde(default)]
     pub models: Option<Vec<Model>>,
 }
 
 impl Provider {
-    /// The model with this id, as the read reports it.
     pub fn model(&self, id: &str) -> Option<&Model> {
         self.models
             .as_deref()?
@@ -82,30 +66,25 @@ struct Connection {
     driver_kind: String,
 }
 
-/// One model of the Provider's catalog.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Model {
     #[serde(rename = "model")]
     pub entry: Entry,
-    /// `default`, `override` or `user`, as the owner reports it.
     pub source: String,
     pub enabled: bool,
     #[serde(default)]
     pub endpoint: Option<String>,
     #[serde(default)]
     pub unavailable_reason: Option<String>,
-    /// The operations the owner offers for this model.
     #[serde(default)]
     pub actions: Vec<String>,
     #[serde(default)]
     pub endpoint_override: Option<String>,
-    /// The model this entry's id stands for, when the Provider says so.
     #[serde(default)]
     pub alias: Option<String>,
 }
 
-/// A `ModelEntry`, as the owner reports it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
@@ -165,18 +144,15 @@ pub struct RateLimit {
     pub tokens_per_minute: Option<u64>,
 }
 
-/// Why a models action did not happen.
 pub enum Failure {
-    /// The Provider changed since it was read: nothing was written, and this
-    /// is the area as it now is, or why the read that classifies it failed.
     Conflict {
         message: String,
         provider: Result<Box<Provider>, String>,
     },
-    /// The action was applied and the read that reports the area failed: the
-    /// change was made, and this is why the area is not shown.
-    ReadFailed { note: Option<String>, error: String },
-    /// The daemon or the owner refused it: nothing was written.
+    ReadFailed {
+        note: Option<String>,
+        error: String,
+    },
     Refused(String),
 }
 
@@ -190,21 +166,14 @@ impl std::fmt::Display for Failure {
     }
 }
 
-/// What a models action came to.
 pub enum Answer {
-    /// The Provider after the action, and what the owner answered when that
-    /// is more than the catalog.
     Provider {
         provider: Provider,
-        /// The owner's answer when it says more than the view, such as the
-        /// name an add made or what a reset did.
         note: Option<String>,
     },
-    /// An inspect: one model's descriptor, not a view.
     Detail(ManagementDetail),
 }
 
-/// The Provider as `provider.management` reports it.
 pub async fn read(client: &mut Client, provider_id: &str) -> Result<Provider, Failure> {
     let reply: Reply = client
         .typed("provider.management", json!({"providerId": provider_id}))
@@ -217,8 +186,6 @@ pub async fn read(client: &mut Client, provider_id: &str) -> Result<Provider, Fa
     {
         return Ok(provider);
     }
-    // The owner named a record it could not read: its own message says why,
-    // and stands before the not-found fallback.
     match reply
         .errors
         .into_iter()
@@ -229,7 +196,6 @@ pub async fn read(client: &mut Client, provider_id: &str) -> Result<Provider, Fa
     }
 }
 
-/// Performs `action`, then reads the area back as its owner reports it.
 pub async fn apply(
     client: &mut Client,
     provider_id: &str,
@@ -262,9 +228,6 @@ pub async fn apply(
     }
 }
 
-/// Reload reads the area, and rescans it through `provider.refresh` when the
-/// Provider offers that. A refused listing writes nothing, so the stored
-/// list stays with the owner's reason as the note.
 async fn reload(client: &mut Client, provider_id: &str) -> Result<Answer, Failure> {
     let before = read(client, provider_id).await?;
     let account_changed = before.models.as_deref().is_some_and(|models| {
@@ -286,8 +249,6 @@ async fn reload(client: &mut Client, provider_id: &str) -> Result<Answer, Failur
         .await
     {
         Ok(_) => {
-            // The owner wrote: a read that fails afterwards reports the
-            // refresh as applied, with the reason the area is not shown.
             let applied = if account_changed {
                 t("The signed-in account changed; the refresh cleared preferences, overrides and disables.").to_owned()
             } else {
@@ -319,7 +280,6 @@ async fn reload(client: &mut Client, provider_id: &str) -> Result<Answer, Failur
     })
 }
 
-/// The listing's own answer: how many models it holds.
 fn listing_note(provider: &Provider) -> String {
     match provider.models.as_deref().map_or(0, |models| models.len()) {
         0 => t("The provider listed no models.").to_owned(),
@@ -327,8 +287,6 @@ fn listing_note(provider: &Provider) -> String {
     }
 }
 
-/// Enables or disables one model: the set is the prepared one with this
-/// model flipped, because the owner takes a complete set.
 async fn toggle(
     client: &mut Client,
     provider_id: &str,
@@ -341,9 +299,6 @@ async fn toggle(
     let Some(model) = models.iter().find(|model| model.entry.model_id == id) else {
         return Err(Failure::Refused(t("No model has that id.").to_owned()));
     };
-    // The set governs the entries the account can use: the owner keeps an
-    // unavailable entry's enablement whatever the set says, so the write is
-    // refused before it is sent rather than reported as done.
     if let Some(reason) = &model.unavailable_reason {
         return Err(Failure::Refused(tf(
             "{name} is unavailable ({reason}); its enablement is kept as it is.",
@@ -373,8 +328,6 @@ async fn toggle(
     reread(client, provider_id, None).await
 }
 
-/// Removes one model: a user model is deleted and an override is reset to
-/// its catalog entry, as the owner's own actions say.
 async fn remove(client: &mut Client, provider_id: &str, id: &str) -> Result<Answer, Failure> {
     let provider = read(client, provider_id).await?;
     let version = version(&provider)?;
@@ -400,9 +353,6 @@ async fn remove(client: &mut Client, provider_id: &str, id: &str) -> Result<Answ
     if let Err(error) = written {
         return Err(conflict(client, provider_id, &error, version, ConflictKind::Remove).await);
     }
-    // A reset puts the catalog entry back rather than removing anything, so
-    // its line says that, naming the entry from the read the write was made
-    // at.
     let note = matches!(verb, RemoveVerb::Reset).then(|| {
         tf(
             "Reset {name} to its catalog entry.",
@@ -412,8 +362,6 @@ async fn remove(client: &mut Client, provider_id: &str, id: &str) -> Result<Answ
     reread(client, provider_id, note).await
 }
 
-/// Writes the fields a draft changed, diffed against the template built from
-/// the entry the fresh read reports.
 async fn edit(
     client: &mut Client,
     provider_id: &str,
@@ -471,7 +419,6 @@ async fn edit(
     reread(client, provider_id, None).await
 }
 
-/// Creates one model at the version read immediately before the write.
 async fn add(client: &mut Client, provider_id: &str, document: &Value) -> Result<Answer, Failure> {
     let provider = read(client, provider_id).await?;
     let version = version(&provider)?;
@@ -494,7 +441,6 @@ async fn add(client: &mut Client, provider_id: &str, document: &Value) -> Result
     reread(client, provider_id, Some(note)).await
 }
 
-/// One model's descriptor, in place of the list.
 async fn detail(client: &mut Client, provider_id: &str, id: &str) -> Result<Answer, Failure> {
     let provider = read(client, provider_id).await?;
     let Some(model) = provider.model(id) else {
@@ -503,8 +449,6 @@ async fn detail(client: &mut Client, provider_id: &str, id: &str) -> Result<Answ
     Ok(Answer::Detail(descriptor(model)))
 }
 
-/// Reads the area after an action the owner accepted: a failed read reports
-/// the action as applied with the action's note, not as a refusal.
 async fn read_after(
     client: &mut Client,
     provider_id: &str,
@@ -512,14 +456,11 @@ async fn read_after(
 ) -> Result<Provider, Failure> {
     match read(client, provider_id).await {
         Ok(provider) => Ok(provider),
-        // The action was applied: only the read that reports the area
-        // failed, so the change stands and the owner's answer is kept.
         Err(Failure::Refused(error)) => Err(Failure::ReadFailed { note, error }),
         Err(error) => Err(error),
     }
 }
 
-/// The area after a write, with the note the action left.
 async fn reread(
     client: &mut Client,
     provider_id: &str,
@@ -535,7 +476,6 @@ fn version(provider: &Provider) -> Result<u32, Failure> {
     })
 }
 
-/// Whether a conflict concerns an edit, an add, a remove or a toggle.
 #[derive(Clone, Copy)]
 enum ConflictKind {
     Edit,
@@ -544,9 +484,6 @@ enum ConflictKind {
     Toggle,
 }
 
-/// The area after a refusal, when the owner refused because the Provider
-/// changed. A conflict whose fresh read reports the same version was the
-/// owner's own refusal, such as a duplicate model id.
 async fn conflict(
     client: &mut Client,
     provider_id: &str,
@@ -564,8 +501,6 @@ async fn conflict(
             message,
             provider: Ok(Box::new(provider)),
         },
-        // The conflict stands: the owner kept the stored document because it
-        // changed, and the read that would report it now failed.
         Err(Failure::Refused(read_error)) => Failure::Conflict {
             message,
             provider: Err(read_error),
@@ -584,8 +519,6 @@ fn conflict_message(kind: ConflictKind) -> String {
     .to_owned()
 }
 
-/// The Provider as entries: `default` models under `catalog`, overrides
-/// under `overrides` and user models under `added`.
 pub fn view(provider: &Provider, available: &[ActionKind]) -> ManagementView {
     let mut actions = super::area_kinds(available);
     if !provider
@@ -628,7 +561,6 @@ pub fn view(provider: &Provider, available: &[ActionKind]) -> ManagementView {
     }
 }
 
-/// One model as an entry.
 fn entry(
     provider: &Provider,
     model: &Model,
@@ -664,8 +596,6 @@ fn entry(
         source: None,
         label: model.entry.display_name.clone(),
         detail: detail_lines(model),
-        // Every model has an on/off state, including an unavailable static
-        // model, whose enablement the owner's set keeps.
         enabled: Some(model.enabled),
         states,
         actions: kinds,
@@ -678,8 +608,6 @@ fn entry(
     }
 }
 
-/// What a row's detail says: the id, the limits, the endpoint, and the
-/// owner's reason when the model cannot be used.
 fn detail_lines(model: &Model) -> Vec<String> {
     let mut lines = vec![model.entry.model_id.clone()];
     lines.push(limits_line(&model.entry));
@@ -717,7 +645,6 @@ fn endpoint_line(model: &Model) -> Option<String> {
     })
 }
 
-/// How identification read this entry's id, in a word.
 fn identification_line(identification: &crate::wire::Identification) -> String {
     if identification.rule == "ambiguous" {
         let candidates: Vec<String> = identification
@@ -749,7 +676,6 @@ fn identification_line(identification: &crate::wire::Identification) -> String {
     tf("Identified {rule}", &[("rule", rule)])
 }
 
-/// A model the owner reports unusable says why, in the owner's vocabulary.
 fn reason_line(reason: &str) -> String {
     match reason {
         "provider_unavailable" => t("The provider reports it unavailable.").to_owned(),
@@ -762,7 +688,6 @@ fn reason_line(reason: &str) -> String {
     }
 }
 
-/// The whole descriptor of one model, as an inspect reports it.
 fn descriptor(model: &Model) -> ManagementDetail {
     let entry = &model.entry;
     let mut lines = vec![
@@ -879,7 +804,6 @@ fn descriptor(model: &Model) -> ManagementDetail {
     }
 }
 
-/// The heading word an entry's source group uses.
 fn source_word(source: &str) -> String {
     match source {
         "default" => t("catalog").to_owned(),
@@ -889,8 +813,6 @@ fn source_word(source: &str) -> String {
     }
 }
 
-/// The document an edit starts from: the entry's effective values, in the
-/// shape `provider.models.edit` takes.
 pub fn edit_template(provider: &Provider, model: &Model) -> Value {
     let entry = &model.entry;
     let mut document = Map::new();
@@ -941,8 +863,6 @@ pub fn edit_template(provider: &Provider, model: &Model) -> Value {
     Value::Object(document)
 }
 
-/// The document a new model starts from. Both limits are left undeclared:
-/// the editor is where they are declared.
 fn add_template() -> Value {
     json!({
         "modelId": "example-model",

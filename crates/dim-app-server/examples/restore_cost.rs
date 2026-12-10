@@ -1,58 +1,3 @@
-//! Session restore cost by history size, over a disposable SQLite store.
-//!
-//! ```text
-//! cargo run --release --locked -p dim-app-server --example restore_cost -- \
-//!     [plain|tools|product] [1001,3001,10001] [7]
-//! cargo run --release --locked -p dim-app-server --example restore_cost -- \
-//!     [single-append|single-partial] [2000,20000] [7] [chain|last]
-//! ```
-//!
-//! One Session per size is grown on `main` through real mock-model turns:
-//! `plain` turns submit text (one model call, 10 events), `tools` turns
-//! submit `tool:echo` (a tool call and a second model call, 18 events).
-//! `product` assembles the product context window (`ProductContextModel`, a
-//! 32,000-token window and 2,000 output tokens, `ProductSummaryStrategyPlugin`)
-//! over an echo model whose summarizer answers a short summary; its turns
-//! alternate text and `tool:echo`, each carrying 1,000 bytes, so the window
-//! compacts about every 20 turns. Each Session is then unloaded with
-//! `Session::unload_if_idle` and restored with `Agent::restore_session` plus
-//! the first `idle("main")`, once per repetition, with sizes interleaved; a
-//! Session create is timed in the same rounds. A forwarding `TimelineStore`
-//! times every store call made while a restore runs, splitting it into
-//! directory validation (`branches`), event reads, the `branch/resume` append
-//! until it is published, and the time no store call was running; reads
-//! overlap, so the time per read is the wall time they cover over their
-//! count. Each size prints one JSON line of medians and the stored bytes per
-//! event (event bodies plus `kind`, `hash` and `body` of content rows); the
-//! event count includes the `branch/resume` events earlier restores wrote.
-//! A counting allocator reports the live heap over its level before each
-//! restore: the peak until the first idle, at the first idle and after the
-//! unload. The first restore of each Session in the process validates the
-//! stored Timeline; later ones reuse it while the stored directory is
-//! unchanged, so the line reports `firstRestoreMs`/`firstBranchesMs` and the
-//! medians of the re-acquisitions separately
-//! ([restore validation reuse](../../../docs/design/appserver/restore-validation.md)).
-//!
-//! `RESTORE_COST_CHILD` also grows a child cut at `main`'s head with one turn
-//! of its own, so a restore opens a branch with ancestry.
-//! `RESTORE_COST_SPANS` prints every store call of the first round's
-//! restores and each create's time. `RESTORE_COST_CREATE_PAUSE_MS` waits that
-//! long between a round's restores and its create.
-//!
-//! `single-append` and `single-partial` time a cold read of one request with
-//! as many messages as each size. The request chain is written through the
-//! store: each turn a `context/prepare` adds two 100-byte messages (and in
-//! `single-partial` rewrites the last four) and a `model/call` repeats it;
-//! `last` writes only the final turn. After the store reopens, the last
-//! `model/call` is read alone per repetition, and the first request written
-//! after the reopen is timed until it is published.
-//!
-//! The store is `restore-cost.sqlite` in a fresh directory under
-//! `RESTORE_COST_ROOT` (default `target/restore-cost`), removed at the end.
-//! Growing 10k events takes minutes, so `RESTORE_COST_DB=DIR` keeps the store
-//! in `DIR` instead: the first run grows the Sessions and lists them in
-//! `DIR/sessions.txt`, later runs with the same mix and sizes reuse them. A
-//! non-empty `DIR` without that list is refused.
 mod allocation {
     include!("../../../xtask/src/allocation.rs");
     pub fn reset_peak() {
@@ -100,7 +45,6 @@ struct Span {
     end: Instant,
     detail: String,
 }
-/// Forwards to the SQLite store and times the calls made while recording.
 struct Probe {
     inner: Arc<SqliteTimelineStore>,
     recording: AtomicBool,
@@ -238,7 +182,6 @@ impl TimelineStore for Probe {
         )
     }
 }
-/// Wall time covered by at least one of `spans`, in ms.
 fn covered<'a>(spans: impl Iterator<Item = &'a Span>) -> f64 {
     let mut intervals: Vec<_> = spans.map(|span| (span.start, span.end)).collect();
     intervals.sort();
@@ -266,7 +209,6 @@ fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
     values[values.len() / 2]
 }
-/// One restore, in ms unless named otherwise.
 struct Restore {
     total: f64,
     call: f64,
@@ -278,14 +220,11 @@ struct Restore {
     read_covered: f64,
     append: f64,
     outside_store: f64,
-    /// Live heap bytes over those before the restore, in MB: the peak until
-    /// the first idle, at the first idle, and after the unload.
     peak_live: f64,
     idle_live: f64,
     unloaded_live: f64,
 }
 
-/// Grows one Session per size on `main` and unloads it.
 async fn grow(
     agent: &Agent,
     mix: &str,
@@ -352,8 +291,6 @@ async fn grow(
     Ok(sessions)
 }
 
-/// Bytes `session` stores: its event bodies plus `kind`, `hash` and `body`
-/// of its content rows.
 fn stored_bytes(path: &Path, session: &str) -> std::result::Result<i64, Error> {
     let connection = rusqlite::Connection::open(path)?;
     let events: i64 = connection.query_row(
@@ -421,9 +358,6 @@ async fn committed(
         .await
         .map_err(|error| AgentError::Storage(error.to_string()))?
 }
-/// The request of turn `turn` of a single-request chain: `2 * (turn + 1)`
-/// messages of about 100 bytes; with `partial`, the four before the last two
-/// carry revision `turn`.
 fn chain_request(turn: usize, partial: bool) -> Arc<ModelRequest> {
     let length = 2 * (turn + 1);
     let messages = (0..length)
@@ -450,8 +384,6 @@ fn chain_request(turn: usize, partial: bool) -> Arc<ModelRequest> {
     )));
     Arc::new(request)
 }
-/// Cold reads of one request with `size` messages, and the first request
-/// written after the store reopens.
 async fn single(
     directory: &Path,
     partial: bool,
@@ -736,8 +668,6 @@ async fn main() -> std::result::Result<(), Error> {
         .collect::<std::result::Result<_, Error>>()?;
     for (target, restores) in &runs {
         let of = |value: fn(&Restore) -> f64| median(restores.iter().map(value).collect());
-        // The first restore of a Session in a process runs the validation pass;
-        // later ones reuse it while the stored directory is unchanged.
         let reacquire = |value: fn(&Restore) -> f64| {
             restores
                 .get(1..)

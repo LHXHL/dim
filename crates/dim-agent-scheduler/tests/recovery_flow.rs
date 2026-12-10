@@ -1,6 +1,3 @@
-//! Restart recovery through a real App Server: a record written before this
-//! change in a non-terminal state is left as written, and a launch record's
-//! stop timer resumes from `deadline_at` without launching or writing again.
 use dim_agent_capabilities::{defaults, history::HistoryRenderer, host::*};
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_agent_types::*;
@@ -15,7 +12,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Answers every request with text and counts the requests it received.
 #[derive(Default)]
 struct Script {
     requests: Mutex<usize>,
@@ -138,9 +134,6 @@ async fn select_model(client: &mut Client) {
         .unwrap();
 }
 
-/// Rewrites the run store as an earlier build would have left it: the edit
-/// receives the inner run list and the file keeps its `{version, text}`
-/// envelope. A missing store starts empty.
 fn edit_runs(home: &Path, change: impl FnOnce(&mut Vec<Value>)) {
     let path = home.join("scheduler/runs.json");
     let mut inner: Value = match std::fs::read(&path) {
@@ -155,7 +148,6 @@ fn edit_runs(home: &Path, change: impl FnOnce(&mut Vec<Value>)) {
     std::fs::write(&path, envelope.to_string()).unwrap();
 }
 
-/// The stored run list, as the file holds it.
 fn stored_runs(home: &Path) -> Vec<Value> {
     let envelope: Value =
         serde_json::from_slice(&std::fs::read(home.join("scheduler/runs.json")).unwrap()).unwrap();
@@ -163,7 +155,6 @@ fn stored_runs(home: &Path) -> Vec<Value> {
     inner["runs"].as_array().unwrap().clone()
 }
 
-/// The states an earlier build wrote for a launch window (A.7).
 const LEGACY_LAUNCH_STATES: [&str; 7] = [
     "launching",
     "submitted",
@@ -174,12 +165,6 @@ const LEGACY_LAUNCH_STATES: [&str; 7] = [
     "skipped",
 ];
 
-/// One launch record in the shape an earlier build wrote, field for field
-/// (`engine.rs`'s `record()` and its later `update_run`s before this change):
-/// every record carried `job_revision`, a launch fixed `deadline_at` when it
-/// was accepted, the launch reply added the Session, its origin and its
-/// policy together, and a terminal state carried `ended_at`. A `skipped`
-/// window wrote neither a stop time nor a Session.
 fn legacy_launch_record(run_id: &str, job_id: &str, state: &str) -> Value {
     let at = "2026-01-01T00:00:00.000Z";
     let launched = matches!(
@@ -212,10 +197,6 @@ fn legacy_launch_record(run_id: &str, job_id: &str, state: &str) -> Value {
     record
 }
 
-/// The states an earlier build wrote for a `session` target (A.7), and the
-/// `detail` each carried. Its `delivering`/`delivered`/`failed`/`missed` are
-/// the states both vocabularies name, so these are the records that reach
-/// `validate_own` rather than `validate_legacy`.
 const LEGACY_SESSION_RECORDS: [(&str, &str); 4] = [
     ("delivering", ""),
     ("delivered", ""),
@@ -223,12 +204,6 @@ const LEGACY_SESSION_RECORDS: [(&str, &str); 4] = [
     ("missed", "missed"),
 ];
 
-/// A `session` record in the shape an earlier build wrote, field for field
-/// (`engine.rs`'s `record()`, `settle_delivered()` and `finish()` before this
-/// change): the write named the Session and its branch with no stop time,
-/// origin or policy, `settle_delivered()` added the receipt and `ended_at`,
-/// and `finish()` added `ended_at` and `detail`. A `missed` window wrote
-/// neither a Session nor a branch. Every record carried `job_revision`.
 fn legacy_session_record(run_id: &str, job_id: &str, state: &str, detail: &str) -> Value {
     let at = "2026-01-01T00:00:00.000Z";
     let named = state != "missed";
@@ -254,9 +229,6 @@ fn legacy_session_record(run_id: &str, job_id: &str, state: &str, detail: &str) 
     }
     record
 }
-/// A restart leaves an earlier build's records exactly as written, active and
-/// terminal alike: nothing settles them, nothing is written again, and the
-/// store still loads (A.7).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_leaves_earlier_build_records_as_written() {
     let home = tempfile::tempdir().unwrap();
@@ -321,13 +293,6 @@ async fn a_restart_leaves_earlier_build_records_as_written() {
     );
 }
 
-/// A restart keeps an earlier build's settled `session` records as written.
-/// These are the records whose states both vocabularies name, so they reach
-/// the current invariants rather than the legacy ones; an answer of `accepted`
-/// or no lookup at all leaves every byte alone.
-///
-/// `delivering` is covered separately: it is the one state a restart does act
-/// on, and it acts the same way an earlier build did (A.6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_leaves_earlier_build_session_records_as_written() {
     let home = tempfile::tempdir().unwrap();
@@ -395,11 +360,6 @@ async fn a_restart_leaves_earlier_build_session_records_as_written() {
     );
 }
 
-/// An earlier build's `session` record still in `delivering` is settled by
-/// lookup, exactly as that build settled it (A.6): a target that is gone
-/// answers `session_closed`, the record turns `failed` with that `detail`,
-/// and the restart writes once. This is not history being rewritten — it is
-/// the lookup the record was left waiting for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_settles_an_earlier_build_delivering_session_record() {
     let home = tempfile::tempdir().unwrap();
@@ -471,11 +431,6 @@ async fn a_restart_settles_an_earlier_build_delivering_session_record() {
     server.join().await.unwrap();
 }
 
-/// A launch this design wrote keeps its stop timer across a restart whatever
-/// state its delivery settled in: a record that settled `lost` or `failed`
-/// after its launch still names the Session its stop time ends (A.7). The
-/// timer runs from `deadline_at`, so the launched Session is stopped at that
-/// time and its record keeps the state it settled in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_resumes_the_stop_timer_of_a_terminal_launch() {
     for state in ["lost", "failed"] {
@@ -509,9 +464,6 @@ async fn a_restart_resumes_the_stop_timer_of_a_terminal_launch() {
         server.shutdown();
         server.join().await.unwrap();
 
-        // The delivery settled `lost`/`failed` after the launch persisted its
-        // Session, and the stop time is an hour out, as a restart that comes
-        // back long before it would find it. Only an advance reaches it.
         let soon = (dim_agent_scheduler::testing::clock(home.path()).now()
             + jiff::SignedDuration::from_secs(3600))
         .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -534,8 +486,6 @@ async fn a_restart_resumes_the_stop_timer_of_a_terminal_launch() {
         let parks = dim_agent_scheduler::testing::stop_parks(home.path());
         let server = start(home.path(), Arc::new(Script::default())).await;
         let mut client = connect(&server).await;
-        // The timer parks on the hour and only the advance crosses it: no real
-        // wait inside the row's bound can reach the stop time.
         dim_agent_scheduler::testing::stop_time(home.path(), parks).await;
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
@@ -564,10 +514,6 @@ async fn a_restart_resumes_the_stop_timer_of_a_terminal_launch() {
     }
 }
 
-/// A restart's stop timer ends with its record: a launch record removed from
-/// the store before its stop time is not stopped, because the timer runs only
-/// "for as long as the record exists" (A.7). The same check precedes every
-/// retry, so a stop that keeps failing cannot outlive its record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarts_stop_timer_ends_when_its_record_is_gone() {
     let home = tempfile::tempdir().unwrap();
@@ -600,7 +546,6 @@ async fn a_restarts_stop_timer_ends_when_its_record_is_gone() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // An hour out, so only the advance after the record leaves reaches it.
     let soon = (dim_agent_scheduler::testing::clock(home.path()).now()
         + jiff::SignedDuration::from_secs(3600))
     .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -617,8 +562,6 @@ async fn a_restarts_stop_timer_ends_when_its_record_is_gone() {
     let ended = dim_agent_scheduler::testing::stop_timers(home.path());
     let server = start(home.path(), Arc::new(Script::default())).await;
     let mut client = connect(&server).await;
-    // The record leaves the store before its stop time, as a store a later
-    // generation pruned at its own stop time would leave it.
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             edit_runs(home.path(), |runs| {
@@ -635,10 +578,6 @@ async fn a_restarts_stop_timer_ends_when_its_record_is_gone() {
     })
     .await
     .expect("the record leaves the store");
-    // Only the advance crosses the hour; the timer then ends on its record
-    // check, and the signal it publishes there is what this row waits on. The
-    // check, not a bound, is what makes the negative claim fail when the check
-    // is removed.
     dim_agent_scheduler::testing::stop_time(home.path(), parks).await;
     dim_agent_scheduler::testing::stop_ended(home.path(), ended).await;
     let history = branch_events(&mut client, &session_id).await;
@@ -652,10 +591,6 @@ async fn a_restarts_stop_timer_ends_when_its_record_is_gone() {
     server.join().await.unwrap();
 }
 
-/// A restored overdue stop acts after publication: the timer waits for the
-/// host's initial publication before its first `sessions.stop`, so an
-/// already-passed deadline does not meet a `reloading` owner and spend the
-/// 60 s retry. The record and deadline are not rewritten.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_overdue_restored_stop_waits_for_publication_then_stops_once() {
     let home = tempfile::tempdir().unwrap();
@@ -713,8 +648,6 @@ async fn an_overdue_restored_stop_waits_for_publication_then_stops_once() {
     tokio::time::timeout(Duration::from_secs(30), hold.waiting.notified())
         .await
         .expect("the host reaches publication");
-    // The startup recovery task and the restored stop timer both stop at the
-    // publication wait.
     dim_agent_scheduler::testing::startup_waiting(home.path(), waits + 1).await;
     assert_eq!(
         dim_agent_scheduler::testing::stop_timers(home.path()),
@@ -742,8 +675,6 @@ async fn an_overdue_restored_stop_waits_for_publication_then_stops_once() {
     server.join().await.unwrap();
 }
 
-/// Whether the stop timer's own interrupt is on the branch: the reason
-/// `stop_at` sends, distinct from the one a closing branch writes.
 fn stopped_at_its_stop_time(history: &[Value]) -> bool {
     history.iter().any(|event| {
         event["type"] == "stop"
@@ -752,7 +683,6 @@ fn stopped_at_its_stop_time(history: &[Value]) -> bool {
     })
 }
 
-/// Every event of a Session's `main` branch, in order.
 async fn branch_events(client: &mut Client, session_id: &str) -> Vec<Value> {
     let mut events = Vec::new();
     let mut after = 0;
@@ -774,7 +704,6 @@ async fn branch_events(client: &mut Client, session_id: &str) -> Vec<Value> {
     }
 }
 
-/// The job's run with `run_id`, once it reaches `state`.
 async fn await_state(client: &mut Client, job_id: &str, run_id: &str, state: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
@@ -798,9 +727,6 @@ async fn await_state(client: &mut Client, job_id: &str, run_id: &str, state: &st
     .expect("the delivery reaches its state")
 }
 
-/// A launch delivery whose input was never confirmed is settled by lookup at
-/// the next start, and its stop timer is not started for a Session no record
-/// names (A.6, Appendix F).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_settles_an_unconfirmed_launch_by_lookup() {
     let home = tempfile::tempdir().unwrap();
@@ -826,8 +752,6 @@ async fn a_restart_settles_an_unconfirmed_launch_by_lookup() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // A launch whose reply never arrived: no Session, so no lookup can reach
-    // it and its stop timer has nothing to stop.
     let at = "2026-01-01T00:00:00.000Z";
     edit_runs(home.path(), |runs| {
         runs.push(json!({

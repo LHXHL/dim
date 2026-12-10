@@ -1,35 +1,15 @@
-//! Terminal modes the process turns on and must hand back.
-//!
-//! Everything pushed into the terminal outlives the process: nothing resets it
-//! when we die. The set of live modes is therefore tracked in one atomic word
-//! so the exit path, the panic hook and the signal handler can all write the
-//! same restore sequence without locks or allocation.
-
 use std::sync::atomic::{AtomicU16, Ordering};
 
-/// One terminal-owned mode this process may have enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Kitty keyboard protocol flags pushed with `CSI > flags u`.
     KittyKeyboard,
-    /// xterm modifyOtherKeys level 2.
     ModifyOtherKeys,
-    /// Bracketed paste (`?2004`).
     BracketedPaste,
-    /// Hardware cursor hidden (`?25l`).
     CursorHidden,
-    /// The terminal draws an OSC 9;4 progress bar of ours (see
-    /// `ui::progress`).
     Progress,
-    /// The alternate screen of the fullscreen interface (`?1049`).
     AltScreen,
-    /// Button, drag, motion and wheel reports in SGR encoding.
     Mouse,
-    /// The window title is ours; the shell's was pushed (`CSI 22;0t`) where
-    /// the terminal keeps a title stack.
     Title,
-    /// The terminal holds a program status record of ours (OSC 7501, see
-    /// `ui::status`).
     Status,
 }
 
@@ -48,7 +28,6 @@ impl Mode {
         }
     }
 
-    /// The sequence that turns the mode on.
     pub const fn enable_sequence(self) -> &'static [u8] {
         match self {
             Self::KittyKeyboard => b"\x1b[>5u",
@@ -63,7 +42,6 @@ impl Mode {
         }
     }
 
-    /// The sequence that undoes the mode.
     pub const fn restore_sequence(self) -> &'static [u8] {
         match self {
             Self::KittyKeyboard => b"\x1b[<u",
@@ -79,7 +57,6 @@ impl Mode {
     }
 }
 
-/// Modes that may still need restoring, including those with a queued reset.
 static LIVE: AtomicU16 = AtomicU16::new(0);
 
 pub fn mark(mode: Mode) {
@@ -90,7 +67,6 @@ pub fn clear(mode: Mode) {
     LIVE.fetch_and(!mode.bit(), Ordering::SeqCst);
 }
 
-/// Forgets every live mode: the terminal has been handed back.
 pub fn clear_all() {
     LIVE.store(0, Ordering::SeqCst);
 }
@@ -99,16 +75,8 @@ pub fn is_live(mode: Mode) -> bool {
     LIVE.load(Ordering::SeqCst) & mode.bit() != 0
 }
 
-/// Longest restore sequence: every mode plus the trailing CRLF.
 pub const MAX_RESTORE_LEN: usize = 128;
 
-/// Writes the sequence that undoes every live mode into `out` and returns its
-/// length. Order matters: the keyboard protocols and mouse reports go first so
-/// a report emitted while we tear down is not read by the shell as text; the
-/// alternate screen is left before the cursor and CRLF reach the shell's
-/// screen. Always ends
-/// with showing the cursor and bracketed paste off (cheap and idempotent), then
-/// a CRLF so the shell prompt starts on a fresh line.
 pub fn restore_into(live: u16, out: &mut [u8; MAX_RESTORE_LEN]) -> usize {
     let mut len = 0;
     const PREAMBLE: &[u8] = b"\x1b[?2026l\x1b[0m";
@@ -136,7 +104,6 @@ pub fn restore_into(live: u16, out: &mut [u8; MAX_RESTORE_LEN]) -> usize {
     len
 }
 
-/// Snapshot of the live set for `restore_into`.
 pub fn live_bits() -> u16 {
     LIVE.load(Ordering::SeqCst)
 }
@@ -182,9 +149,6 @@ mod tests {
         );
     }
 
-    /// A terminal with a title stack gets the shell's title back only when
-    /// the program's title is cleared before the stack is popped; popping
-    /// first would erase the restored title.
     #[test]
     fn a_title_restore_clears_before_it_pops() {
         assert_eq!(

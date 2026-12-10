@@ -18,9 +18,6 @@ struct Params {
     include_block_presence: bool,
 }
 
-/// Resolves an explicit request to Steer the original operator input, with the
-/// switch that input declared. A two-row read also covers an input in the middle
-/// of an atomic submission batch.
 pub(super) async fn original_input(
     tree: &TimelineTree,
     branch: &str,

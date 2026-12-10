@@ -1,5 +1,3 @@
-//! The default branch through the public RPC interface (design §9, §14, §15,
-//! §20.10, §20.17, §20.21, §20.22, §20.23, §20.27).
 use super::deletion::Store;
 use super::*;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
@@ -10,7 +8,6 @@ fn error_name(value: &Value) -> &str {
     value["error"]["data"]["appError"].as_str().unwrap()
 }
 
-/// A Session that can open lines and run a command.
 fn with_branch() -> Value {
     json!({
         "cwd": std::env::temp_dir(),
@@ -19,8 +16,6 @@ fn with_branch() -> Value {
     })
 }
 
-/// A Session whose `confirm` call needs the user's approval: only `branch` is
-/// allowed, and the workspace-write preset asks for an unlisted execute.
 fn with_branch_and_approvals() -> Value {
     json!({
         "cwd": std::env::temp_dir(),
@@ -29,7 +24,6 @@ fn with_branch_and_approvals() -> Value {
     })
 }
 
-/// `MockTools` plus one tool whose risk needs an approval.
 struct ApprovalTools;
 impl ToolDriver for ApprovalTools {
     fn definitions(&self) -> Vec<ToolDefinition> {
@@ -57,7 +51,6 @@ impl ToolDriver for ApprovalTools {
     }
 }
 
-/// The last rest point of `branch`, as a client reads it.
 async fn through(client: &mut Client, session: &str, branch: &str) -> u64 {
     let page = client
         .rpc(
@@ -69,7 +62,6 @@ async fn through(client: &mut Client, session: &str, branch: &str) -> u64 {
     page["result"]["through"].as_u64().unwrap()
 }
 
-/// Opens a line the user owns, cut from `parent` at its last rest point.
 async fn open_line(client: &mut Client, session: &str, parent: &str, prompt: &str) -> String {
     let at = through(client, session, parent).await;
     let created = client
@@ -85,7 +77,6 @@ async fn open_line(client: &mut Client, session: &str, parent: &str, prompt: &st
         .to_owned()
 }
 
-/// `session.branches`, as a client reads it.
 async fn directory(client: &mut Client, session: &str) -> Value {
     let reply = client
         .rpc("session.branches", json!({"sessionId":session}))
@@ -103,8 +94,6 @@ async fn switch(client: &mut Client, session: &str, branch: &str) -> Value {
         .await
 }
 
-/// The status notes a line holds: one `branch:line` block per move that named
-/// it, and the value it states (design §12.1, §20.21).
 async fn notes(client: &mut Client, session: &str, branch: &str) -> Vec<String> {
     let page = client
         .rpc(
@@ -128,7 +117,6 @@ async fn notes(client: &mut Client, session: &str, branch: &str) -> Vec<String> 
         .collect()
 }
 
-/// Waits until `branch` reports a running turn.
 async fn wait_running(session: &dim_agent_runtime::Session, branch: &str) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !session.state(branch).is_ok_and(|state| state.running) {
@@ -139,7 +127,6 @@ async fn wait_running(session: &dim_agent_runtime::Session, branch: &str) {
     .expect("the line starts its turn");
 }
 
-/// Waits until `branch` holds `count` notes.
 pub(super) async fn wait_notes(client: &mut Client, session: &str, branch: &str, count: usize) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while notes(client, session, branch).await.len() < count {
@@ -150,7 +137,6 @@ pub(super) async fn wait_notes(client: &mut Client, session: &str, branch: &str,
     .unwrap_or_else(|_| panic!("{branch} reaches {count} notes"));
 }
 
-/// Waits until `branch`'s history holds the input with `submission`.
 async fn wait_submission(client: &mut Client, session: &str, branch: &str, submission: &str) {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -191,8 +177,6 @@ async fn holds_input(client: &mut Client, session: &str, branch: &str, submissio
         .any(|event| event["data"]["submission_id"] == json!(submission))
 }
 
-/// §20.21: the move writes `branch/default` on the root and one note to every
-/// participant that is not the root, and a refusal writes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_branch_default_reports_the_new_line_and_writes_the_notes() {
     let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
@@ -269,7 +253,6 @@ async fn session_branch_default_reports_the_new_line_and_writes_the_notes() {
     );
 }
 
-/// §20.21's refusals: each answers its code and writes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_switch_writes_nothing() {
     let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
@@ -326,11 +309,6 @@ async fn a_refused_switch_writes_nothing() {
     );
 }
 
-/// §14's compatibility rule: a v1 connection's event projection carries the
-/// root alone, so a call that omits `branchId` on it stays on the root after a
-/// newer connection moves the default branch (design §14, §15, §20.22). The
-/// v1 stream then shows the turn's output, and the line the default names
-/// holds none of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_v1_submit_stays_on_the_root_after_a_switch() {
     let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
@@ -395,10 +373,6 @@ async fn a_v1_submit_stays_on_the_root_after_a_switch() {
     );
 }
 
-/// §14: `session.attach` keeps `sequence` as the root's, the cutoff every
-/// client built before the branch-qualified cursor reads its root transcript
-/// from, and reports the line the conversation is on beside it. The two lines
-/// have unequal heads in both directions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attach_keeps_the_root_sequence_beside_the_default_cursor() {
     let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
@@ -410,7 +384,6 @@ async fn attach_keeps_the_root_sequence_beside_the_default_cursor() {
     let b = open_line(&mut client, &id, "main", "b").await;
     session.idle(&b).await.unwrap();
 
-    // The root reaches further than the idle line.
     assert_ok(
         &client
             .rpc(
@@ -421,8 +394,6 @@ async fn attach_keeps_the_root_sequence_beside_the_default_cursor() {
     );
     session.idle("main").await.unwrap();
     assert_ok(&switch(&mut client, &id, &b).await);
-    // The attach's own client-state input lands on the root after the reply's
-    // cutoff: the reply reports the branch heads as the attach found them.
     let root_before = through(&mut client, &id, "main").await;
     let line_before = through(&mut client, &id, &b).await;
     let attached = client.rpc("session.attach", json!({"sessionId":id})).await;
@@ -439,7 +410,6 @@ async fn attach_keeps_the_root_sequence_beside_the_default_cursor() {
         "the cursor names the line the conversation is on"
     );
 
-    // The line reaches further than the root.
     for text in ["line turn one", "line turn two"] {
         assert_ok(
             &client
@@ -467,9 +437,6 @@ async fn attach_keeps_the_root_sequence_beside_the_default_cursor() {
     );
 }
 
-/// An attach's `expectedConfig` belongs to the line the Session's conversation
-/// is on: a client that follows the default line reconnects against that
-/// line's model and effort, not the root's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attach_checks_the_default_lines_model_and_effort() {
     let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
@@ -505,8 +472,6 @@ async fn attach_checks_the_default_lines_model_and_effort() {
     .await;
     assert_eq!(mismatch_field(&root_effort), "reasoningEffort");
 
-    // With the root as the default line, the root's own values are the ones
-    // the same expectation checks.
     assert_ok(&switch(&mut client, &id, "main").await);
     assert_ok(
         &attach_expecting(
@@ -523,9 +488,6 @@ async fn attach_checks_the_default_lines_model_and_effort() {
     server.join().await.unwrap();
 }
 
-/// A line's permission policy is the last `permission/changed` on its chain: an
-/// attach that follows the default line checks that policy, whether the line
-/// wrote it or inherited the root's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attach_checks_the_default_lines_permission_preset_through_its_chain() {
     let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
@@ -536,16 +498,12 @@ async fn attach_checks_the_default_lines_permission_preset_through_its_chain() {
     let session = agent.get_session(&id).unwrap();
     session.idle("main").await.unwrap();
 
-    // The root's change is inside the line's inherited cut, and the line
-    // writes no change of its own.
     set_preset(&session, "main", "read-only").await;
     let line = open_line(&mut client, &id, "main", "worker work").await;
     session.idle(&line).await.unwrap();
     assert_ok(&switch(&mut client, &id, &line).await);
     assert_ok(&attach_expecting(&mut client, &id, json!({"permissionPreset":"read-only"})).await);
 
-    // The line's own change is the policy it answers with, and the root keeps
-    // its own.
     set_preset(&session, &line, "full-access").await;
     assert_ok(&attach_expecting(&mut client, &id, json!({"permissionPreset":"full-access"})).await);
     let root_preset =
@@ -561,9 +519,6 @@ async fn attach_checks_the_default_lines_permission_preset_through_its_chain() {
     server.join().await.unwrap();
 }
 
-/// An attach checks its permission preset at the cursor its record captured, in
-/// the tree's published history: the former default moves and ends after that
-/// record, and the pinned policy still answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attach_checks_a_permission_preset_after_its_line_ends() {
     let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
@@ -592,8 +547,6 @@ async fn attach_checks_a_permission_preset_after_its_line_ends() {
         )
         .await;
     hold.entered.notified().await;
-    // The captured cursor's line stops being the default and ends while the
-    // attach checks the expectation.
     assert_ok(&switch(&mut client, &id, "main").await);
     assert_ok(
         &client
@@ -646,13 +599,13 @@ async fn adopt_model(
     effort: Option<&str>,
 ) {
     session
-        .configure(
-            dim_agent_runtime::ConfigureUpdate {
-                model: Some(selection(model, effort)),
-                ..Default::default()
-            },
-            branch,
-        )
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selection(model, effort)),
+            ..Default::default()
+        })
         .await
         .unwrap();
 }
@@ -666,7 +619,6 @@ async fn attach_expecting(client: &mut Client, session: &str, expected: Value) -
         .await
 }
 
-/// The field a refused `expectedConfig` names.
 fn mismatch_field(reply: &Value) -> &str {
     assert_eq!(
         reply["error"]["data"]["appError"], "session_config_mismatch",
@@ -679,13 +631,12 @@ fn mismatch_field(reply: &Value) -> &str {
         .unwrap_or_else(|| panic!("a field name: {reply}"))
 }
 
-/// Writes `permission/changed` on `branch` through the owner's own operation:
-/// the RPC that serves it is advertised only to a protected local profile.
 async fn set_preset(session: &dim_agent_runtime::Session, branch: &str, preset: &str) {
     use dim_agent_capabilities::permission::{Permission, PermissionState};
 
     let expected = session
-        .get::<PermissionState>(branch)
+        .line(branch)
+        .map(|owner| owner.get::<PermissionState>())
         .unwrap()
         .expect("the line publishes its permission state")
         .version;
@@ -694,17 +645,14 @@ async fn set_preset(session: &dim_agent_runtime::Session, branch: &str, preset: 
     }))
     .unwrap();
     session
-        .service::<Permission>(branch)
+        .line(branch)
+        .and_then(|owner| owner.service::<Permission>())
         .unwrap()
         .update(expected, policy)
         .await
         .unwrap();
 }
 
-/// §14: `session.branches` takes the default and the rows from one tree
-/// snapshot. The move away and the end of the former default complete while
-/// the read waits before its snapshot, so the advertised default is open in
-/// the directory the same answer carries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_branches_read_advertises_an_open_default() {
     let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
@@ -724,7 +672,6 @@ async fn a_branches_read_advertises_an_open_default() {
         .send("session.branches", json!({"sessionId":id}))
         .await;
     hold.entered.notified().await;
-    // The competing calls land while the read waits before its snapshot.
     assert_ok(&switch(&mut client, &id, "main").await);
     assert_ok(
         &client
@@ -751,8 +698,6 @@ async fn a_branches_read_advertises_an_open_default() {
     );
 }
 
-/// §20.22: a call that names no line reaches the line the fact names, and
-/// `session.submit`, `session.stop` and `session.idle` are among them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_without_a_branch_targets_the_default_branch() {
     let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
@@ -804,12 +749,6 @@ async fn a_call_without_a_branch_targets_the_default_branch() {
     );
 }
 
-/// §20.23: a configuration method acts on the line it names, and on the
-/// default branch when it names none, instead of refusing every line but the
-/// root. `session.agent.update` is the one of the three this assembly serves:
-/// `session.model.update` and `session.prompt.refresh` are execution Session
-/// methods, advertised only with a protected profile, and their resolution is
-/// the same one this test reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_model_change_acts_on_the_line_it_names() {
     let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
@@ -862,7 +801,6 @@ async fn a_model_change_acts_on_the_line_it_names() {
     );
 }
 
-/// The profile `session.agent.get` answers for `branch`.
 async fn adopted(client: &mut Client, session: &str, branch: &str) -> Option<String> {
     let reply = client
         .rpc(
@@ -874,8 +812,6 @@ async fn adopted(client: &mut Client, session: &str, branch: &str) -> Option<Str
     reply["result"]["agentId"].as_str().map(str::to_owned)
 }
 
-/// E1: the catalog's running state and recent activity follow the default
-/// branch (design §14, §15; session-catalog §3.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_catalog_reads_running_and_activity_from_the_default_branch() {
     let store = Store::new();
@@ -889,7 +825,6 @@ async fn the_catalog_reads_running_and_activity_from_the_default_branch() {
     session.idle(&b).await.unwrap();
     assert_ok(&switch(&mut client, &id, &b).await);
 
-    // A wait keeps the line working while the root is idle.
     assert_ok(
         &client
             .rpc(
@@ -960,9 +895,6 @@ async fn the_catalog_reads_running_and_activity_from_the_default_branch() {
     assert_eq!(summary["updatedAt"], json!(line_activity));
 }
 
-/// The newest Session activity timestamp on `branch`, by the kinds the
-/// catalog counts (issue #1099): a user message, a finished turn, or a
-/// `branch/create`.
 async fn newest_activity(client: &mut Client, session: &str, branch: &str) -> u64 {
     let page = client
         .rpc(
@@ -989,7 +921,6 @@ async fn newest_activity(client: &mut Client, session: &str, branch: &str) -> u6
         .unwrap_or(0)
 }
 
-/// One catalog row, as a client reads it.
 async fn catalog_row(client: &mut Client, session: &str) -> Value {
     let listed = client.rpc("session.catalog", json!({})).await;
     assert_ok(&listed);
@@ -1002,9 +933,6 @@ async fn catalog_row(client: &mut Client, session: &str) -> Value {
         .clone()
 }
 
-/// §14: the writer republishes the new default's own activity in the switch's
-/// transaction, and the switch itself is not activity, so two idle lines never
-/// leave the catalog recent by the line the Session left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_switch_republishes_the_new_defaults_activity() {
     let store = Store::new();
@@ -1016,8 +944,6 @@ async fn a_switch_republishes_the_new_defaults_activity() {
     let session = agent.get_session(&id).unwrap();
     let b = open_line(&mut client, &id, "main", "b").await;
     session.idle(&b).await.unwrap();
-    // The line's turn runs while the root is the default, so the catalog
-    // still reports the root's activity.
     assert_ok(
         &client
             .rpc(
@@ -1046,7 +972,6 @@ async fn a_switch_republishes_the_new_defaults_activity() {
         "the switch publishes the line's own activity, not the switch's time"
     );
 
-    // A root turn makes the root the newer line while the line is default.
     tokio::time::sleep(Duration::from_millis(5)).await;
     assert_ok(
         &client
@@ -1075,8 +1000,6 @@ async fn a_switch_republishes_the_new_defaults_activity() {
     );
 }
 
-/// §20.10: v3 clients are offered the method and read the new kind; v1 and v2
-/// clients see neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_v3_client_is_offered_the_switch_and_older_clients_are_not() {
     let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
@@ -1099,9 +1022,6 @@ async fn a_v3_client_is_offered_the_switch_and_older_clients_are_not() {
     let b = open_line(&mut client, &id, "main", "b").await;
     session.idle(&b).await.unwrap();
 
-    // The v2 client attaches, then the move happens: its stream carries no new
-    // kind, and its own write's barrier puts the move's notification ahead of
-    // the reply the assertion below reads.
     assert_ok(&older.rpc("session.attach", json!({"sessionId":id})).await);
     let refused = older
         .rpc(
@@ -1149,8 +1069,6 @@ async fn a_v3_client_is_offered_the_switch_and_older_clients_are_not() {
     );
 }
 
-/// §20.22's approval half: a notice raised on a line is answered on that line,
-/// before and after a move of the default branch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_approval_answers_on_the_line_that_asked() {
     let (server, agent) = launch_with_agent(Arc::new(ApprovalTools), ServerConfig::default()).await;
@@ -1224,9 +1142,6 @@ async fn a_pending_approval_answers_on_the_line_that_asked() {
     );
 }
 
-/// §20.27, end to end: the user opens a line, works on it, continues on it,
-/// restarts the daemon, and the same request still reaches it until the user
-/// moves back to the root.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continuing_on_a_line_after_a_switch_survives_a_restart() {
     let store = Store::new();
@@ -1240,7 +1155,6 @@ async fn continuing_on_a_line_after_a_switch_survives_a_restart() {
     let b = open_line(&mut client, &id, "main", "work on the parser").await;
     session.idle(&b).await.unwrap();
 
-    // The line uses a tool whose result it needs later.
     assert_ok(
         &client
             .rpc(

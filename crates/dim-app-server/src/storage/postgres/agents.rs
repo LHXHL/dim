@@ -1,4 +1,3 @@
-//! The Agent directory, Session ownership and durable `sessions.launch` mappings.
 use super::{PostgresStorage, db_error};
 use crate::{
     agent_records::{AgentRecord, SessionOwner, UnfinishedOwned},
@@ -232,7 +231,6 @@ impl SessionStore {
             SessionBackend::Sqlite(store) => return store.db.owners().await,
             SessionBackend::Postgres(store) => &store.db,
         };
-        // Ownership has foreign keys to both tables. A Timeline-only Session can lack an owner.
         let rows = db
             .client()
             .await?
@@ -451,8 +449,6 @@ async fn reserve(
 ) -> Result<Option<LaunchKeyRecord>> {
     let mut client = db.client().await?;
     let tx = client.transaction().await.map_err(db_error)?;
-    // The key can be released between the insert and the conflict read under READ COMMITTED.
-    // Retry that insert so a missing row always means this transaction owns the reservation.
     let existing = loop {
         let inserted = tx
             .execute(
@@ -490,8 +486,6 @@ async fn reserve(
     Ok(existing)
 }
 
-/// Completes only this launch's reservation inside the Session creation transaction.
-/// Losing the reservation rolls back the Session and all its ownership rows together.
 pub(crate) async fn record_launch_key(
     tx: &Transaction<'_>,
     session_id: &str,

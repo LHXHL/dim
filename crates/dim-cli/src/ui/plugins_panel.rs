@@ -1,22 +1,3 @@
-//! The `/plugins` panel: every plugin name PluginManager lists
-//! (`plugin.list`), with the candidate in use, its state and why; the
-//! selected one is turned on or off (off after a confirmation) or reloaded.
-//! A plugin Dim ships but did not install says so, and `i` installs it:
-//! its toggle never turns it on, since turning on installs nothing.
-//! `/plugins install PATH` opens it with the install's outcome.
-//!
-//! ```text
-//! ╭─ Plugins ─────────────────────────────────────╮
-//! │                                               │
-//! │ › web            running  default             │
-//! │   PluginManager  running  builtin  locked     │
-//! │   light-ocr      not installed                │
-//! │                                               │
-//! │   Uses default · candidates: builtin, default │
-//! │   Turned off web.                             │
-//! ╰─────── Enter on/off · r reload · Esc close ─╯
-//! ```
-
 use std::cell::Cell;
 
 use crate::model::session::{PluginAction, PluginItem, PluginReply};
@@ -36,19 +17,41 @@ const OPTIONAL_HINT: &str = "i install · Ctrl+R refresh · Esc close";
 const CONFIRM_HINT: &str = "Tab switch  Enter confirm  Esc cancel";
 const LOCKED: &str = "Locked: Dim needs it, so it cannot be turned off.";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisableChoice {
+    TurnOff,
+    Cancel,
+}
+
+impl DisableChoice {
+    fn toggle(self) -> Self {
+        match self {
+            Self::TurnOff => Self::Cancel,
+            Self::Cancel => Self::TurnOff,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::TurnOff => 0,
+            Self::Cancel => 1,
+        }
+    }
+}
+
+struct DisableConfirm {
+    plugin_name: String,
+    choice: DisableChoice,
+}
+
 pub struct PluginsPanel {
     items: Vec<PluginItem>,
     selected: usize,
     loading: bool,
     error: Option<String>,
-    /// A change is in flight: keys other than moving and closing wait.
     busy: bool,
-    /// The last change's outcome: a notice, or an error in the danger colour.
     message: Option<Result<String, String>>,
-    /// The name whose turning off awaits confirmation, with the focused
-    /// button: 0 = Turn off, 1 = Cancel.
-    confirming: Option<(String, usize)>,
-    /// First row of the visible window, kept between frames.
+    confirming: Option<DisableConfirm>,
     window: Cell<usize>,
 }
 
@@ -66,7 +69,6 @@ impl PluginsPanel {
         }
     }
 
-    /// A panel waiting for the outcome of `/plugins install PATH`.
     pub fn installing(path: &std::path::Path) -> Self {
         let mut panel = Self::new();
         panel.busy = true;
@@ -89,8 +91,6 @@ impl PluginsPanel {
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
     }
 
-    /// The outcome of a change, then the plugins listed after it; an
-    /// install selects the installed plugin.
     pub fn set_result(
         &mut self,
         action: &PluginAction,
@@ -115,14 +115,14 @@ impl PluginsPanel {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Effect {
-        if let Some((_, focus)) = &mut self.confirming {
+        if let Some(confirm) = &mut self.confirming {
             return match key.code {
                 KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
-                    *focus = 1 - *focus;
+                    confirm.choice = confirm.choice.toggle();
                     Effect::None
                 }
                 KeyCode::Char('y') => self.turn_off(),
-                KeyCode::Enter if *focus == 0 => self.turn_off(),
+                KeyCode::Enter if confirm.choice == DisableChoice::TurnOff => self.turn_off(),
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Enter => {
                     self.confirming = None;
                     Effect::None
@@ -173,9 +173,6 @@ impl PluginsPanel {
         }
     }
 
-    /// Turns the selected name on, or off after a confirmation; a locked one
-    /// only says why it stays, and one Dim did not install points at `i`:
-    /// turning it on would install nothing.
     fn toggle(&mut self) -> Effect {
         match self.items.get(self.selected) {
             Some(item) if installable(item) => {
@@ -191,7 +188,10 @@ impl PluginsPanel {
                 Effect::None
             }
             Some(item) => {
-                self.confirming = Some((item.name.clone(), 1));
+                self.confirming = Some(DisableConfirm {
+                    plugin_name: item.name.clone(),
+                    choice: DisableChoice::Cancel,
+                });
                 Effect::None
             }
             None => Effect::None,
@@ -200,7 +200,7 @@ impl PluginsPanel {
 
     fn turn_off(&mut self) -> Effect {
         match self.confirming.take() {
-            Some((name, _)) => self.change(PluginAction::Disable(name)),
+            Some(confirm) => self.change(PluginAction::Disable(confirm.plugin_name)),
             None => Effect::None,
         }
     }
@@ -211,8 +211,6 @@ impl PluginsPanel {
         Effect::Plugin(action)
     }
 
-    /// The keys for the selected row: one that waits for a runtime opens it,
-    /// one Dim did not install is installed.
     fn hint(&self) -> &'static str {
         match self.items.get(self.selected) {
             Some(item) if installable(item) => t(OPTIONAL_HINT),
@@ -221,17 +219,16 @@ impl PluginsPanel {
         }
     }
 
-    /// `width` columns including borders; `rows` is the panel's row budget.
     pub fn render(&self, width: usize, rows: usize, p: &Palette) -> Vec<String> {
-        if let Some((name, focus)) = &self.confirming {
+        if let Some(confirm) = &self.confirming {
             return confirm_panel(
-                &tf("Turn off {name}?", &[("name", name)]),
+                &tf("Turn off {name}?", &[("name", &confirm.plugin_name)]),
                 &[
                     t("Its tools and content stop in new turns until you turn it on again.")
                         .to_owned(),
                 ],
                 &[t("Turn off").to_owned(), t("Cancel").to_owned()],
-                *focus,
+                confirm.choice.index(),
                 t(CONFIRM_HINT),
                 width,
                 p,
@@ -314,13 +311,10 @@ impl PluginsPanel {
     }
 }
 
-/// A plugin Dim ships but did not install: nothing runs under the name yet,
-/// so it has no candidate.
 fn installable(item: &PluginItem) -> bool {
     item.optional && item.candidates.is_empty()
 }
 
-/// A name's row: its state, the candidate in use and whether it is locked.
 fn row(item: &PluginItem) -> Row {
     let state = match item.status.as_deref() {
         _ if installable(item) => t("not installed"),
@@ -358,7 +352,6 @@ fn row(item: &PluginItem) -> Row {
     }
 }
 
-/// What the selected name says about itself: `(line, is a problem)`.
 fn about(item: &PluginItem) -> Vec<(String, bool)> {
     let mut lines = Vec::new();
     if !item.candidates.is_empty() {
@@ -400,8 +393,6 @@ fn about(item: &PluginItem) -> Vec<(String, bool)> {
     lines
 }
 
-/// The notice a successful change leaves. A failed row or refused content
-/// shows on the selected plugin, which the change selects.
 fn outcome(action: &PluginAction, reply: &PluginReply) -> String {
     let mut parts = vec![match action {
         PluginAction::Enable(name) => tf("Turned on {name}.", &[("name", name)]),
@@ -460,7 +451,6 @@ mod tests {
         }
     }
 
-    /// Dim ships it but did not install it: no candidate, no status.
     fn optional(name: &str) -> PluginItem {
         PluginItem {
             name: name.into(),
@@ -502,8 +492,6 @@ mod tests {
         KeyEvent::new(code, Modifiers::NONE)
     }
 
-    /// Each row names the plugin, its state and the candidate in use; the
-    /// selected one says why below, at any width the panel is given.
     #[test]
     fn rows_show_state_and_the_selected_reason_at_any_width() {
         let mut panel = PluginsPanel::new();
@@ -560,9 +548,6 @@ mod tests {
         );
     }
 
-    /// Enter turns an off plugin on, asks before turning one off, and only
-    /// explains a locked one; `r` reloads; nothing else is sent while a
-    /// change runs.
     #[test]
     fn keys_ask_for_the_change_of_the_selected_plugin() {
         let mut panel = PluginsPanel::new();
@@ -613,8 +598,6 @@ mod tests {
         }
     }
 
-    /// A Pending row that waits for a runtime names it and opens `/runtime`
-    /// on it; `o` still turns the name on or off there.
     #[test]
     fn a_waiting_row_names_its_runtime_and_opens_it() {
         let mut pending = item("goal", "default", "pending");
@@ -647,8 +630,6 @@ mod tests {
         assert!(text.contains("waits for the python runtime"), "{text}");
     }
 
-    /// A plugin Dim ships but did not install offers Install and its toggle
-    /// never turns it on: it shows the hint that names the action.
     #[test]
     fn an_uninstalled_optional_row_installs_and_its_toggle_only_hints() {
         let mut panel = PluginsPanel::new();
@@ -692,8 +673,6 @@ mod tests {
         );
     }
 
-    /// Once an optional plugin is installed, its row turns on and off like
-    /// any other.
     #[test]
     fn an_installed_optional_row_toggles_like_any_other() {
         let mut installed = item("light-ocr", "light-ocr", "off");
@@ -710,8 +689,6 @@ mod tests {
         }
     }
 
-    /// A failed change shows the method's message; an install names what
-    /// it installed, says when a restart is needed and selects it.
     #[test]
     fn outcomes_show_errors_installs_and_restarts() {
         let mut panel = PluginsPanel::new();

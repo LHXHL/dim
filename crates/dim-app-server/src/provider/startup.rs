@@ -1,116 +1,11 @@
 use super::*;
 use crate::session_tree::lines;
+use dim_agent_capabilities::provider_service::{
+    AutoCompactWindow, AutoCompactWindowElevation, StartupConnectionInput, StartupInput,
+};
 use dim_agent_runtime::Session;
+use dim_agent_types::compaction_settings::compact_window_floor;
 use dim_agent_types::{ModelConfiguration, StartupAuth, StartupConnectionSource};
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StartupInput {
-    #[serde(default, deserialize_with = "optional_non_null")]
-    pub connection: Option<StartupConnectionInput>,
-    #[serde(default, deserialize_with = "optional_non_null")]
-    pub context_window: Option<u64>,
-    #[serde(default, deserialize_with = "optional_non_null")]
-    pub max_output_tokens: Option<u64>,
-    #[serde(default, deserialize_with = "optional_non_null")]
-    pub auto_compact_window: Option<AutoCompactWindow>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StartupConnectionInput {
-    pub api_format: ModelProtocol,
-    pub base_url: String,
-    #[serde(default, deserialize_with = "optional_non_null")]
-    pub api_key: Option<String>,
-    #[serde(default, deserialize_with = "optional_non_null")]
-    pub auth_token: Option<String>,
-    #[serde(default)]
-    pub headers: HashMap<String, String>,
-}
-
-impl std::fmt::Debug for StartupConnectionInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("StartupConnectionInput([redacted])")
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
-pub enum AutoCompactWindow {
-    Auto(AutoWindow),
-    Percent(CompactPercent),
-    Tokens(u64),
-}
-
-/// The shaping floor's effect on a startup's auto-compaction window, on the
-/// replies of the operations that adopted it (#2235): the startup parameter
-/// as it was requested — `auto`, a percentage or the resolved token count —
-/// and the tokens in force after the floor.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AutoCompactWindowElevation {
-    pub requested: AutoCompactWindow,
-    pub effective_tokens: u64,
-}
-
-impl Serialize for AutoCompactWindow {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Auto(auto) => auto.serialize(serializer),
-            Self::Percent(percent) => percent.serialize(serializer),
-            Self::Tokens(tokens) => tokens.serialize(serializer),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AutoWindow {
-    Auto,
-}
-
-/// A compaction window given as a percentage of the model's adopted context
-/// capacity, such as `"40%"` (#2235). Zero and values above 100 are invalid.
-#[derive(Clone, Copy, Debug)]
-pub struct CompactPercent(f64);
-
-impl Serialize for CompactPercent {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let percent = self.0;
-        let text = if percent == percent.trunc() {
-            format!("{}%", percent as u64)
-        } else {
-            format!("{}%", percent)
-        };
-        serializer.serialize_str(&text)
-    }
-}
-
-impl<'de> Deserialize<'de> for CompactPercent {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let text = String::deserialize(deserializer)?;
-        let percent = text
-            .strip_suffix('%')
-            .and_then(|number| number.parse::<f64>().ok())
-            .filter(|percent| *percent > 0.0 && *percent <= 100.0);
-        percent.map(Self).ok_or_else(|| {
-            serde::de::Error::custom(
-                "Auto-compaction percentage must be a positive number ending in %, at most 100",
-            )
-        })
-    }
-}
-
-use dim_agent_types::compaction_settings::{compact_window_floor, compact_window_percent_tokens};
-
-/// The tokens a compaction window of `percent` of the capacity is.
-fn compact_window_tokens(percent: CompactPercent, context_window: u64) -> u64 {
-    compact_window_percent_tokens(percent.0, context_window)
-}
 
 pub(super) struct Binding {
     pub(super) source: StartupConnectionSource,
@@ -133,14 +28,10 @@ pub(super) struct StartupBindings {
     watched: HashMap<String, uuid::Uuid>,
 }
 
-/// Holds an unclaimed binding until Session creation or adoption succeeds.
 pub struct StartupSelection {
     pub model: ModelSelection,
     pub(super) owner: Arc<ProviderService>,
     pub(super) pending: Option<String>,
-    /// The shaping floor's raise of the startup's auto-compaction window,
-    /// when it applied; absent when the window was at or above the floor or
-    /// the startup carried none (#2235).
     pub auto_compact_window_elevation: Option<AutoCompactWindowElevation>,
 }
 
@@ -173,84 +64,78 @@ pub(super) fn normalize_base_url(base_url: &str) -> Result<String, HostError> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
-impl StartupConnectionInput {
-    pub(super) fn admit(self) -> Result<(StartupConnectionSource, HttpModelConnection), HostError> {
-        if self.api_format == ModelProtocol::Bedrock {
-            return Err(failure(
-                "Direct startup does not support signed Bedrock; use a configured Provider",
-            ));
-        }
-        let base_url = normalize_base_url(&self.base_url)?;
-        if self.api_key.is_some() && self.auth_token.is_some() {
-            return Err(failure(
-                "Supply either DIM_API_KEY or DIM_AUTH_TOKEN, not both",
-            ));
-        }
-        let auth = if self.api_key.is_some() {
-            StartupAuth::ApiKey
-        } else if self.auth_token.is_some() {
-            StartupAuth::Bearer
-        } else {
-            StartupAuth::Anonymous
-        };
-        for credential in [&self.api_key, &self.auth_token].into_iter().flatten() {
-            if credential.is_empty() || reqwest::header::HeaderValue::from_str(credential).is_err()
-            {
-                return Err(failure("Invalid startup credential"));
-            }
-        }
-        let mut headers = HashMap::new();
-        for (name, value) in self.headers {
-            let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| failure("Invalid startup header name"))?
-                .as_str()
-                .to_owned();
-            let value = value.trim_matches([' ', '\t']);
-            reqwest::header::HeaderValue::from_str(value)
-                .map_err(|_| failure("Invalid startup header value"))?;
-            if headers.insert(name, value.to_owned()).is_some() {
-                return Err(failure("Duplicate startup header name"));
-            }
-        }
-        let generated_auth = match (auth, self.api_format) {
-            (StartupAuth::Anonymous, _) => None,
-            (StartupAuth::ApiKey, ModelProtocol::Anthropic) => Some("x-api-key"),
-            (StartupAuth::ApiKey, ModelProtocol::Gemini) => Some("x-goog-api-key"),
-            _ => Some("authorization"),
-        };
-        if generated_auth.is_some_and(|name| headers.contains_key(name)) {
-            return Err(failure(
-                "Custom header conflicts with generated startup authentication",
-            ));
-        }
-        let mut header_names: Vec<_> = headers.keys().cloned().collect();
-        header_names.sort();
-        let source = StartupConnectionSource {
-            id: uuid::Uuid::new_v4().to_string(),
-            api_format: self.api_format,
-            base_url,
-            auth,
-            header_names,
-        };
-        let connection = HttpModelConnection {
-            protocol: source.api_format,
-            base_url: source.base_url.clone(),
-            network: ModelNetwork::default(),
-            headers,
-            bearer: self.auth_token,
-            api_key: self.api_key,
-            preset: None,
-        };
-        Ok((source, connection))
+pub(super) fn admit(
+    input: StartupConnectionInput,
+) -> Result<(StartupConnectionSource, HttpModelConnection), HostError> {
+    if input.api_format == ModelProtocol::Bedrock {
+        return Err(failure(
+            "Direct startup does not support signed Bedrock; use a configured Provider",
+        ));
     }
+    let base_url = normalize_base_url(&input.base_url)?;
+    if input.api_key.is_some() && input.auth_token.is_some() {
+        return Err(failure(
+            "Supply either DIM_API_KEY or DIM_AUTH_TOKEN, not both",
+        ));
+    }
+    let auth = if input.api_key.is_some() {
+        StartupAuth::ApiKey
+    } else if input.auth_token.is_some() {
+        StartupAuth::Bearer
+    } else {
+        StartupAuth::Anonymous
+    };
+    for credential in [&input.api_key, &input.auth_token].into_iter().flatten() {
+        if credential.is_empty() || reqwest::header::HeaderValue::from_str(credential).is_err() {
+            return Err(failure("Invalid startup credential"));
+        }
+    }
+    let mut headers = HashMap::new();
+    for (name, value) in input.headers {
+        let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| failure("Invalid startup header name"))?
+            .as_str()
+            .to_owned();
+        let value = value.trim_matches([' ', '\t']);
+        reqwest::header::HeaderValue::from_str(value)
+            .map_err(|_| failure("Invalid startup header value"))?;
+        if headers.insert(name, value.to_owned()).is_some() {
+            return Err(failure("Duplicate startup header name"));
+        }
+    }
+    let generated_auth = match (auth, input.api_format) {
+        (StartupAuth::Anonymous, _) => None,
+        (StartupAuth::ApiKey, ModelProtocol::Anthropic) => Some("x-api-key"),
+        (StartupAuth::ApiKey, ModelProtocol::Gemini) => Some("x-goog-api-key"),
+        _ => Some("authorization"),
+    };
+    if generated_auth.is_some_and(|name| headers.contains_key(name)) {
+        return Err(failure(
+            "Custom header conflicts with generated startup authentication",
+        ));
+    }
+    let mut header_names: Vec<_> = headers.keys().cloned().collect();
+    header_names.sort();
+    let source = StartupConnectionSource {
+        id: uuid::Uuid::new_v4().to_string(),
+        api_format: input.api_format,
+        base_url,
+        auth,
+        header_names,
+    };
+    let connection = HttpModelConnection {
+        protocol: source.api_format,
+        base_url: source.base_url.clone(),
+        network: ModelNetwork::default(),
+        headers,
+        bearer: input.auth_token,
+        api_key: input.api_key,
+        preset: None,
+    };
+    Ok((source, connection))
 }
 
 impl ProviderService {
-    /// Resolves a startup model and validates its Session-only declarations.
-    /// No Provider, preference or credential record is written. A startup
-    /// without a direct connection binds the connection's configured temporary
-    /// route, so the first request uses the route the selection was admitted
-    /// on.
     #[expect(
         clippy::too_many_arguments,
         reason = "a startup call carries its target, limits, current configuration and route together"
@@ -295,7 +180,7 @@ impl ProviderService {
             ));
         }
         let admitted = match input.connection {
-            Some(connection) => Some(connection.admit()?),
+            Some(connection) => Some(admit(connection)?),
             None if target.provider.is_none() => current
                 .and_then(|model| model.metadata.as_ref())
                 .and_then(|metadata| metadata.startup.as_ref())
@@ -355,8 +240,6 @@ impl ProviderService {
                 Some(model) => model.capability_snapshot.clone().ok_or_else(|| failure("Model capabilities are not adopted"))?,
                 None => ModelCapabilitySnapshot {
                 target: ModelId { provider_id: source.id.clone(), model_id: model_id.clone() },
-                // A temporary connection has no Provider record to edit, so the
-                // declare path is the one this admission itself reads.
                 capabilities: entry.capabilities.declared()
                     .ok_or_else(|| failure(format!("Model {model_id} declares no {}; supply DIM_MAX_CONTEXT_TOKENS and DIM_MAX_OUTPUT_TOKENS or configure the model descriptor", entry.capabilities.missing_limits().join(" or "))))?,
                 reasoning: entry.metadata.as_ref().and_then(|metadata| metadata.reasoning.clone()),
@@ -472,12 +355,6 @@ impl ProviderService {
         let metadata = model.metadata.get_or_insert_default();
         let startup = metadata.startup.get_or_insert_default();
         let capacity = snapshot.capabilities.context_window;
-        // A resume or a model-only startup adoption names no window: the
-        // adopted configuration's own choice carries over (#2235 PR 1b), so
-        // `--resume <id> --model B` without `--autocompact` keeps the
-        // explicit value or explicit auto the session already ran with. A
-        // startup without either gains no fields here, and the window input
-        // below overwrites whatever carried over.
         if input.auto_compact_window.is_none()
             && let Some(adopted) = current
                 .and_then(|model| model.metadata.as_ref())
@@ -489,9 +366,6 @@ impl ProviderService {
         }
         match input.auto_compact_window {
             Some(AutoCompactWindow::Auto(_)) => {
-                // An explicit `auto` holds no window, yet it is a choice: the
-                // explicit fact keeps persisted compaction settings off this
-                // session (#2235 PR 1b).
                 startup.auto_compact_window = None;
                 startup.auto_compact_window_explicit = true;
             }
@@ -505,7 +379,7 @@ impl ProviderService {
                 startup.auto_compact_window_explicit = false;
             }
             Some(AutoCompactWindow::Percent(percent)) => {
-                startup.auto_compact_window = Some(compact_window_tokens(percent, capacity));
+                startup.auto_compact_window = Some(percent.tokens(capacity));
                 startup.auto_compact_window_explicit = false;
             }
             None => {}
@@ -518,9 +392,6 @@ impl ProviderService {
                 "Auto-compaction window exceeds the adopted context capacity",
             ));
         }
-        // The shaping floor keeps a narrow window off the resident parts
-        // (#2235): a window below min(32k, 10% of the capacity) rises to it,
-        // and the reply carries the raise (#2235).
         let mut elevation = None;
         if let Some(window) = startup.auto_compact_window {
             let floor = compact_window_floor(capacity);
@@ -702,7 +573,7 @@ impl ProviderService {
             .ok_or_else(|| failure("Temporary model connection is not bound; resume with the matching DIM_BASE_URL, DIM_API_FORMAT and credentials"))
     }
 
-    pub(crate) fn retain_startup(
+    pub(super) fn retain_startup(
         self: &Arc<Self>,
         session: &Session,
         model: &ModelSelection,
@@ -715,64 +586,79 @@ impl ProviderService {
         else {
             return Ok(());
         };
+        let _admit = self.admission.lock().unwrap();
+        if self.stop.is_cancelled() {
+            return Err(HostError::classified(
+                HostErrorKind::OwnerClosed,
+                "Provider is closed",
+            ));
+        }
+        if session.is_closing() {
+            return Err(failure(
+                "Session is closed; cannot retain startup connection",
+            ));
+        }
+        let mut bindings = self.startup.lock().unwrap();
+        let binding = bindings
+            .connections
+            .get(&source.id)
+            .filter(|binding| binding.source == *source)
+            .ok_or_else(|| failure("Temporary model connection is not bound"))?;
+        let scoped = binding.scope.is_some();
+        let connection = binding.connection.clone();
+        bindings
+            .owners
+            .entry(source.id.clone())
+            .or_default()
+            .insert(session.id().to_owned());
+        for branch in lines(session)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|_| !scoped)
         {
-            let mut bindings = self.startup.lock().unwrap();
-            let binding = bindings
-                .connections
-                .get(&source.id)
-                .filter(|binding| binding.source == *source)
-                .ok_or_else(|| failure("Temporary model connection is not bound"))?;
-            let scoped = binding.scope.is_some();
-            let connection = binding.connection.clone();
-            bindings
-                .owners
-                .entry(source.id.clone())
-                .or_default()
-                .insert(session.id().to_owned());
-            for branch in lines(session)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|_| !scoped)
+            if let Ok(Some(state)) = session
+                .line(&branch.id)
+                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+                && let Some(previous) = state
+                    .configuration
+                    .as_ref()
+                    .filter(|model| {
+                        super::scoped_routes::logical_provider(model.metadata.as_ref()).is_none()
+                    })
+                    .and_then(|model| model.metadata.as_ref())
+                    .and_then(|metadata| metadata.startup.as_ref())
+                    .and_then(|startup| startup.connection.as_ref())
+                && same_destination(previous, source)
             {
-                if let Ok(Some(state)) =
-                    session.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch.id)
-                    && let Some(previous) = state
-                        .configuration
-                        .as_ref()
-                        .filter(|model| {
-                            super::scoped_routes::logical_provider(model.metadata.as_ref())
-                                .is_none()
-                        })
-                        .and_then(|model| model.metadata.as_ref())
-                        .and_then(|metadata| metadata.startup.as_ref())
-                        .and_then(|startup| startup.connection.as_ref())
-                    && same_destination(previous, source)
-                {
-                    bindings
-                        .connections
-                        .entry(previous.id.clone())
-                        .or_insert_with(|| Binding {
-                            source: previous.clone(),
-                            connection: connection.clone(),
-                            scope: None,
-                        });
-                    bindings
-                        .owners
-                        .entry(previous.id.clone())
-                        .or_default()
-                        .insert(session.id().to_owned());
-                }
+                bindings
+                    .connections
+                    .entry(previous.id.clone())
+                    .or_insert_with(|| Binding {
+                        source: previous.clone(),
+                        connection: connection.clone(),
+                        scope: None,
+                    });
+                bindings
+                    .owners
+                    .entry(previous.id.clone())
+                    .or_default()
+                    .insert(session.id().to_owned());
             }
         }
-        self.watch_startup(session.clone());
+        self.watch_startup_locked(session.clone(), &mut bindings);
         Ok(())
     }
 
     pub(super) fn restore_startup(self: &Arc<Self>, session: Session) {
+        let _admit = self.admission.lock().unwrap();
+        if self.stop.is_cancelled() || session.is_closing() {
+            return;
+        }
         let mut bindings = self.startup.lock().unwrap();
         for branch in lines(&session).unwrap_or_default() {
-            if let Ok(Some(state)) =
-                session.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch.id)
+            if let Ok(Some(state)) = session
+                .line(&branch.id)
+                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
                 && let Some(source) = state
                     .configuration
                     .as_ref()
@@ -787,20 +673,16 @@ impl ProviderService {
                     .insert(session.id().to_owned());
             }
         }
-        drop(bindings);
-        self.watch_startup(session);
+        self.watch_startup_locked(session, &mut bindings);
     }
 
-    pub(super) fn watch_startup(self: &Arc<Self>, session: Session) {
+    fn watch_startup_locked(self: &Arc<Self>, session: Session, bindings: &mut StartupBindings) {
         let id = session.id().to_owned();
-        let generation = uuid::Uuid::new_v4();
-        {
-            let mut bindings = self.startup.lock().unwrap();
-            if !bindings.owners.values().any(|owners| owners.contains(&id)) {
-                return;
-            }
-            bindings.watched.insert(id.clone(), generation);
+        if !bindings.owners.values().any(|owners| owners.contains(&id)) {
+            return;
         }
+        let generation = uuid::Uuid::new_v4();
+        bindings.watched.insert(id.clone(), generation);
         let owner = self.clone();
         self.tasks.spawn(async move {
             tokio::select! {
@@ -824,6 +706,11 @@ impl ProviderService {
 }
 
 impl StartupBindings {
+    #[cfg(feature = "testing")]
+    pub(super) fn owner_count(&self) -> usize {
+        self.owners.len()
+    }
+
     fn forget(&mut self, session_id: &str) {
         self.owners.retain(|id, owners| {
             owners.remove(session_id);

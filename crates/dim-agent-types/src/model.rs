@@ -3,12 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// Whether the model id names `word` as a whole word: case-insensitively, on
-/// the `.`, `/`, `_` and `-` boundaries the Provider layer recognizes. The
-/// operation recognizer and the adapter router read the same word families
-/// through this one predicate, so an id the recognizer serves and an id the
-/// router refuses cannot disagree about what a family is: `seedancechat`
-/// names no family, and `doubao-seedance` names `seedance`.
 pub fn in_word_family(model_id: &str, word: &str) -> bool {
     model_id
         .to_ascii_lowercase()
@@ -36,20 +30,9 @@ pub enum ModelProtocol {
     Bedrock,
 }
 
-/// The URL the official DeepSeek Responses route requests.
 pub const DEEPSEEK_RESPONSES_ENDPOINT: &str = "https://api.deepseek.com/responses";
-/// The one model id the official DeepSeek Responses route serves.
 pub const DEEPSEEK_RESPONSES_MODEL: &str = "deepseek-flash";
 
-/// The base URL to hand to the Open Responses model, when this connection is
-/// the official DeepSeek Responses route; `None` for every other route.
-///
-/// The route is `OpenaiResponses`, the normalized endpoint is exactly
-/// [`DEEPSEEK_RESPONSES_ENDPOINT`], the model is [`DEEPSEEK_RESPONSES_MODEL`],
-/// and the resolved connection carries no `Host` override. Normalization trims
-/// trailing slashes, drops the query, and removes one trailing `/responses`,
-/// so a base URL written either with or without the endpoint path matches.
-/// The result is the base the provider appends `/responses` to.
 pub fn deepseek_responses_base_url(
     protocol: ModelProtocol,
     base_url: &str,
@@ -68,8 +51,6 @@ pub fn deepseek_responses_base_url(
     (base == "https://api.deepseek.com").then(|| base.to_owned())
 }
 
-/// Non-secret connection declaration. Credentials are rebound in Provider
-/// memory; this identity remains valid across Session unload and restore.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartupConnectionSource {
@@ -88,8 +69,6 @@ pub enum StartupAuth {
     Bearer,
 }
 
-/// Adopted startup policy, copied with the model at a branch cut and into
-/// newly created native members and summary requests. Contains no secrets.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelStartup {
@@ -97,16 +76,10 @@ pub struct ModelStartup {
     pub connection: Option<StartupConnectionSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_window: Option<u64>,
-    /// The startup window was adopted from an explicit `--autocompact auto`:
-    /// it holds no value, yet it is a deliberate choice a persisted
-    /// compaction setting may not override (#2235 PR 1b). False for explicit
-    /// token and percentage values, which `auto_compact_window` already
-    /// carries, so their serialization stays unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_compact_window_explicit: bool,
 }
 
-/// Declared limits of one model request on the selected provider.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelInputLimits {
@@ -116,10 +89,6 @@ pub struct ModelInputLimits {
     pub max_request_bytes: Option<std::num::NonZeroU32>,
 }
 
-/// The adopted capabilities of a model: an exact value a Session carries and
-/// ContextCompaction reads. Both limits are required and positive; absence is
-/// a property of the catalog, which carries [`CatalogCapabilities`] and
-/// converts through [`CatalogCapabilities::declared`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCapabilities {
@@ -132,8 +101,6 @@ pub struct ModelCapabilities {
     pub vision: bool,
     pub audio: bool,
     pub reasoning: bool,
-    /// The route executes provider-side web search and accepts a per-turn
-    /// search switch. Derived from the route, never a user capability.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provider_web_search: bool,
     pub context_window: u64,
@@ -143,8 +110,6 @@ pub struct ModelCapabilities {
 }
 
 impl ModelCapabilities {
-    /// A capability value that states both limits; there is no default one,
-    /// because a model's window is a declared fact.
     pub fn with_limits(context_window: u64, max_output_tokens: u64) -> Self {
         Self {
             input_limits: None,
@@ -163,9 +128,6 @@ impl ModelCapabilities {
     }
 }
 
-/// The capabilities of a catalog entry. It has the same fields as
-/// [`ModelCapabilities`], but either limit is absent until a source declares
-/// it (the provider descriptor, a bundled-catalog match, or a user override).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogCapabilities {
@@ -178,8 +140,6 @@ pub struct CatalogCapabilities {
     pub vision: bool,
     pub audio: bool,
     pub reasoning: bool,
-    /// The route executes provider-side web search and accepts a per-turn
-    /// search switch. Derived from the route at the Provider boundary.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provider_web_search: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,7 +170,6 @@ impl Default for CatalogCapabilities {
 }
 
 impl CatalogCapabilities {
-    /// A catalog value with both limits declared.
     pub fn with_limits(context_window: u64, max_output_tokens: u64) -> Self {
         Self {
             context_window: Some(context_window),
@@ -219,7 +178,6 @@ impl CatalogCapabilities {
         }
     }
 
-    /// The wire names of the limits no source declares, in a stable order.
     pub fn missing_limits(&self) -> Vec<String> {
         let mut missing = Vec::new();
         if self.context_window.is_none() {
@@ -231,9 +189,6 @@ impl CatalogCapabilities {
         missing
     }
 
-    /// The adopted value, or `None` while a limit is undeclared. This is the
-    /// only conversion into [`ModelCapabilities`], so it is where adoption
-    /// refuses a model with no declared window.
     pub fn declared(&self) -> Option<ModelCapabilities> {
         Some(ModelCapabilities {
             input_limits: self.input_limits,
@@ -289,10 +244,6 @@ pub struct ModelReasoning {
 }
 
 impl ModelReasoning {
-    /// The efforts this declaration offers: its `effortOptions`, plus `none`
-    /// when it carries a reasoning-off mapping and does not already list that
-    /// value. A caller that also requires reasoning to be supported reads
-    /// [`Self::supported`] beside it.
     pub fn offered_efforts(&self) -> Vec<String> {
         let mut efforts = self.effort_options.clone().unwrap_or_default();
         if self.off.is_some() && !efforts.iter().any(|effort| effort == "none") {
@@ -330,7 +281,6 @@ pub struct ModelServiceTier {
 }
 
 impl ModelServiceTier {
-    /// A declaration that offers nothing: no tiers, and no default.
     pub fn unavailable() -> Self {
         Self {
             supported: false,
@@ -339,12 +289,6 @@ impl ModelServiceTier {
         }
     }
 
-    /// The capability this declaration states: `supported` means a usable set.
-    /// An option is a tier name, so surrounding space is dropped and an empty
-    /// one is no tier; a declaration left with none is unavailable. A default
-    /// the options do not offer is dropped, because it names no tier the model
-    /// offers and another value would be a choice nobody declared, and a
-    /// declaration that names no default keeps none.
     pub fn usable(self) -> Self {
         let Self {
             supported,
@@ -411,16 +355,10 @@ impl ModelCapabilitySnapshot {
     }
 }
 
-/// One model Provider would select for a non-conversational use, with the
-/// `<category>.<operation>` ids its catalog entry declares (Modality §9.2).
-/// It carries no limits: such a use does not run a chat request. `protocol`
-/// is the model's route: the adapter row a provider resolves to is read from
-/// it when its catalog id names no row (Modality A.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModalityModelSnapshot {
     pub target: ModelId,
-    /// The declared operation ids, in the catalog's order.
     pub operations: Vec<String>,
     pub protocol: ModelProtocol,
 }
@@ -543,10 +481,6 @@ pub struct Usage {
     )]
     #[serde(serialize_with = "crate::finite_number::serialize_optional")]
     pub cache_write_tokens: Option<f64>,
-    /// The part of `completion_tokens` spent thinking, already inside the
-    /// completion and the total. It is the count the protocol adapter gives:
-    /// absent when the adapter gives none, and zero when Gemini or a Responses
-    /// adapter reads a missing field as zero, as it does for the cached count.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -800,10 +734,6 @@ pub struct ProviderOptions {
     pub aihubmix: Option<EffortProviderOptions>,
 }
 
-/// The preferences an adoption applies on top of a model's base configuration,
-/// in the spelling a client requests them. Derived from an adopted
-/// configuration and its protocol when a client reads them back; absent when
-/// there are none.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelPreferences {
@@ -821,8 +751,6 @@ pub struct ModelPreferences {
     pub service_tier: Option<String>,
 }
 
-/// One field of a Session preference update: a value sets it and
-/// `{action:"clear"}` removes the Session's value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PreferenceUpdate {
@@ -842,7 +770,6 @@ enum ClearAction {
     Clear,
 }
 
-/// A per-field request to set a preference or use its model-declared value.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelPreferenceUpdate {
@@ -865,7 +792,6 @@ impl ModelPreferenceUpdate {
         self.reasoning_effort.is_none() && self.service_tier.is_none()
     }
 
-    /// The values to apply; a cleared field contributes none.
     pub fn values(&self) -> ModelPreferences {
         ModelPreferences {
             reasoning_effort: self
@@ -920,7 +846,6 @@ impl From<ModelPreferences> for ModelPreferenceUpdate {
     }
 }
 
-/// An assertion on the configuration inherited at a native Session cut.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionConfigExpectation {
@@ -986,7 +911,6 @@ pub struct ProviderReasoningConfig {
     pub interleaved_thinking: Option<bool>,
 }
 
-/// The TypeScript contract permits `true` or omission, but never `false`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnabledReasoning;
 impl Serialize for EnabledReasoning {
@@ -1086,7 +1010,6 @@ pub enum SystemPrompt {
     Parts(Vec<SystemPromptPart>),
 }
 
-/// The active turn's adopted operator input in the projected model request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TurnInput {
@@ -1103,10 +1026,8 @@ impl From<Option<usize>> for TurnInput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestMetadata {
-    /// Operator message position for this turn, or background when it has no operator input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_input: Option<TurnInput>,
-    /// The turn's provider web-search switch; absent means search is off.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1139,10 +1060,6 @@ pub struct RequestMetadata {
     pub turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup: Option<ModelStartup>,
-    /// The Agent profile whose prompt the branch runs: the profile it last
-    /// adopted. An adoption from a profile records it; a model selection and a
-    /// preference update carry it into the new configuration, and only
-    /// another adoption replaces it.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1192,7 +1109,6 @@ pub struct ModelRequest {
 }
 
 impl ModelRequest {
-    /// The active operator message. Requests predating turn provenance use their last user role.
     pub fn operator_message(&self) -> Option<usize> {
         match self
             .metadata
@@ -1245,33 +1161,25 @@ pub struct CompactionUsage {
     pub output_tokens: Option<f64>,
 }
 
-/// Strategy-neutral diagnostics of a compaction: ContextPolicy fills the
-/// common part, the strategy owns `strategy`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompactionDiagnosticsRecord {
     pub reason: CompactionReason,
     pub trigger: CompactionTrigger,
-    /// Timeline event id of the first event kept verbatim; absent when the
-    /// strategy found no cut.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::optional_non_null"
     )]
     pub retain_from: Option<String>,
-    /// Timeline event id the cut must not pass, unless under recovery.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::optional_non_null"
     )]
     pub retain_limit: Option<String>,
-    /// The request before compaction, from `count_tokens`.
     #[serde(with = "crate::finite_number")]
     pub estimated_input_tokens: f64,
-    /// The projected candidate request, from `count_tokens`, including one
-    /// rejected by validation; absent when no candidate could be projected.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1285,16 +1193,12 @@ pub struct CompactionDiagnosticsRecord {
     pub model_call_count: u64,
     #[serde(with = "crate::safe_integer")]
     pub duration_ms: u64,
-    /// The usage the strategy's replies reported, summed; absent when it sent
-    /// no request.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::optional_non_null"
     )]
     pub model_usage: Option<Usage>,
-    /// Present on a completed compaction whose parts it cannot shrink exceed
-    /// `0.5 × B` on their own; descriptive, and no decision reads it.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1304,8 +1208,6 @@ pub struct CompactionDiagnosticsRecord {
     pub strategy: CompactionStrategyRecord,
 }
 
-/// The parts that keep a completed compaction above `0.5 × B`: the largest
-/// first, until their sizes cover the excess.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InsufficientSpace {
@@ -1333,7 +1235,6 @@ pub enum InsufficientSpacePartName {
 }
 
 impl InsufficientSpacePartName {
-    /// The part's name as the record spells it.
     pub fn name(self) -> &'static str {
         match self {
             Self::SystemPrompt => "systemPrompt",
@@ -1347,8 +1248,6 @@ impl InsufficientSpacePartName {
     }
 }
 
-/// The strategy's own diagnostics: `kind` names the strategy, the other
-/// fields are its own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompactionStrategyRecord {
     pub kind: String,
@@ -1356,7 +1255,6 @@ pub struct CompactionStrategyRecord {
     pub details: JsonObject,
 }
 
-/// The completed compaction's folded display; its body is read separately.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompactionSummary {
@@ -1375,7 +1273,6 @@ pub struct CompactionSummary {
     pub insufficient_space: Option<InsufficientSpace>,
 }
 
-/// One completed compaction's complete detail response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompactionDetail {

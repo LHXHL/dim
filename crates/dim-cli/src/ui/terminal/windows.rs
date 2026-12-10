@@ -1,13 +1,3 @@
-//! Windows console plumbing. The console input and output modes outlive the
-//! process (SetConsoleMode state is not reset on exit), so both are saved and
-//! put back on every exit path, including Ctrl+C/Ctrl+Break and window close.
-//!
-//! Console text crosses as UTF-16 through the W console functions
-//! (`WriteConsoleW` and `ReadConsoleW`), so the console code pages, which
-//! belong to the console and are shared with every process attached to it,
-//! are never read or changed. The Windows job runs the console flow
-//! (`windows_flow::a_legacy_code_page_console_exchanges_frames_and_keys_as_utf8`).
-
 use std::io;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -30,19 +20,12 @@ pub type RawFd = i32;
 pub const STDIN: RawFd = 0;
 pub const STDOUT: RawFd = 1;
 
-/// Most UTF-16 units one `WriteConsoleW` call receives.
 const CONSOLE_WRITE_UNITS: usize = 8192;
-/// Most UTF-16 units one `ReadConsoleW` call asks for.
 const CONSOLE_READ_UNITS: usize = 1024;
 
 static ORIGINAL: OnceLock<(u32, u32)> = OnceLock::new();
 static RAW_ON: AtomicBool = AtomicBool::new(false);
 static RESTORED: AtomicBool = AtomicBool::new(false);
-/// A high surrogate that ended a console read, waiting for its low half. A
-/// read can end between the halves of a pair, so the half waits here for the
-/// next read. `read_timeout` runs only on the TUI's event-loop thread, so one
-/// slot is enough; the atomic keeps it sound without `static mut`. Zero when
-/// no half is pending.
 static SURROGATE: AtomicU32 = AtomicU32::new(0);
 
 fn handle(fd: RawFd) -> HANDLE {
@@ -56,7 +39,6 @@ fn handle(fd: RawFd) -> HANDLE {
     }
 }
 
-/// The handle is a console's, so the wide-character console functions apply.
 fn is_console(handle: HANDLE) -> bool {
     let mut mode = 0u32;
     // SAFETY: valid out pointer.
@@ -136,13 +118,6 @@ pub fn write_all(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Writes console text as UTF-16.
-///
-/// A console decodes bytes written with `WriteFile` with its output code page.
-/// That page belongs to the console and is shared with every process attached
-/// to it, so `WriteConsoleW`, which takes UTF-16, leaves it alone. Bytes that
-/// are not UTF-8 become U+FFFD: a frame that fails to write reads as a lost
-/// terminal, and a frame is sanitized text, not a byte stream a reader parses.
 fn write_console(handle: HANDLE, bytes: &[u8]) -> io::Result<()> {
     let text = String::from_utf8_lossy(bytes);
     let mut chunk = [0u16; CONSOLE_WRITE_UNITS];
@@ -163,10 +138,6 @@ fn write_console(handle: HANDLE, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Writes `units`, continuing after a short write. A chunk leaves room for the
-/// two units of a surrogate pair, so a write never starts between its halves;
-/// a console that stops between them anyway gets the low half alone, and this
-/// returns its error.
 fn write_units(handle: HANDLE, units: &[u16]) -> io::Result<()> {
     let mut start = 0;
     while start < units.len() {
@@ -192,12 +163,6 @@ fn write_units(handle: HANDLE, units: &[u16]) -> io::Result<()> {
     Ok(())
 }
 
-/// Writes all of `bytes` to the console, giving up at `deadline`.
-///
-/// A console write cannot be interrupted from the writing thread, so the
-/// write runs on a helper thread and this returns at the deadline; a write
-/// still blocked there ends with the process, as the writer thread's does on
-/// Unix.
 pub fn write_until(fd: RawFd, bytes: &[u8], deadline: Instant) {
     let bytes = bytes.to_vec();
     let (done, finished) = std::sync::mpsc::channel();
@@ -244,12 +209,6 @@ pub fn read_timeout(fd: RawFd, buf: &mut [u8], timeout: Duration) -> ReadOutcome
     }
 }
 
-/// Reads console input as UTF-16 and returns it as UTF-8.
-///
-/// Each unit converts to at most three bytes, so `(buf.len() - 1) / 3` units
-/// leave room for every one of them and for the one carried surrogate. A read
-/// that yields only a high surrogate carries it and reads again within the
-/// remaining timeout, so the caller never sees `Data(0)`.
 fn read_console(input: HANDLE, buf: &mut [u8], deadline: Instant) -> ReadOutcome {
     debug_assert!(
         buf.len() >= 4,
@@ -285,13 +244,6 @@ fn read_console(input: HANDLE, buf: &mut [u8], deadline: Instant) -> ReadOutcome
     }
 }
 
-/// Writes the UTF-8 of `units` into `buf` and returns its length.
-///
-/// A high surrogate at the end of the read waits in [`SURROGATE`] for the next
-/// read, because a read can end between the halves of a pair; an unpaired
-/// surrogate becomes U+FFFD. The unit bound in [`read_console`] leaves room
-/// for every character, and a character that would not fit is dropped rather
-/// than written past the buffer.
 fn console_text(units: &[u16], buf: &mut [u8]) -> usize {
     let carried = SURROGATE.swap(0, Ordering::SeqCst) as u16;
     let mut end = units.len();
@@ -328,18 +280,14 @@ pub fn window_size() -> Option<(u16, u16)> {
     (columns > 0 && rows > 0).then_some((columns, rows))
 }
 
-/// Lets the next exit path write the restore sequence again (see unix.rs).
 pub fn rearm_restore_guard() {
     RESTORED.store(false, Ordering::SeqCst);
 }
 
-/// Writes the mode restore sequence once and drops raw mode, giving the write
-/// the exit bound (see unix.rs).
 pub fn restore_terminal_once() {
     restore_terminal_once_until(Instant::now() + super::EXIT_BUDGET);
 }
 
-/// [`restore_terminal_once`] sharing the exit's deadline.
 pub fn restore_terminal_once_until(deadline: Instant) {
     if RESTORED.swap(true, Ordering::SeqCst) {
         return;
@@ -378,23 +326,12 @@ mod windows_flow {
         GetConsoleCP, GetConsoleOutputCP, SetConsoleCP, SetConsoleOutputCP,
     };
 
-    /// The OEM code page a US Windows console runs.
     const LEGACY_CODE_PAGE: u32 = 437;
-    /// A frame line: box drawing, the separator the interface paints, CJK and
-    /// an emoji outside the basic plane.
     const FRAME: &str = "╭─ provider · effort ─╮ 中文 👩‍💻";
-    /// The frame's single-width runs. The parent matches these and not the
-    /// emoji: ConPTY renders a zero-width joiner cluster for its own screen
-    /// buffer and can lay it out differently across Windows builds, while the
-    /// conversion treats every character alike.
     const FRAME_LABEL: &str = "╭─ provider · effort ─╮";
     const FRAME_CJK: &str = "中文";
-    /// A second line, written through the bounded writer.
     const MARKER: &str = "· marker 中文 👩‍💻";
-    /// The marker line's single-width run, matched for the same reason.
     const MARKER_LABEL: &str = "· marker";
-    /// What the parent types twice: one non-BMP code point with no joiner, so
-    /// its surrogate pair crosses the child's one-unit reads.
     const TYPED: &str = "é中🦀";
     const READY: &str = "CONSOLE_READY";
     const PART_ONE: &str = "CONSOLE_PART_ONE";
@@ -440,10 +377,6 @@ mod windows_flow {
         }
     }
 
-    /// A frame and typed keys cross a console that runs a legacy OEM code page
-    /// unchanged, and the console keeps that page throughout. The parent
-    /// matches the frame's single-width runs; the emoji is written but not
-    /// asserted, because ConPTY lays a joiner cluster out for itself.
     #[test]
     fn a_legacy_code_page_console_exchanges_frames_and_keys_as_utf8() {
         if std::env::var_os(CHILD).is_some() {
@@ -486,7 +419,6 @@ mod windows_flow {
         write_all(STDOUT, format!("\r\n{marker}\r\n").as_bytes()).expect("marker");
     }
 
-    /// The keys typed since the last read, read in a buffer of `size` bytes.
     fn read_text(size: usize) -> String {
         let mut buf = vec![0u8; size];
         let mut seen = Vec::new();
@@ -539,9 +471,6 @@ mod windows_flow {
             }
         });
         let (mut output, mut consumed) = (Vec::new(), 0);
-        // portable-pty creates the pseudoconsole with
-        // PSUEDOCONSOLE_INHERIT_CURSOR, so conhost first asks this terminal for
-        // the cursor position and renders nothing until the report arrives.
         until(&receive, &mut output, &mut consumed, "\x1b[6n");
         writer.write_all(b"\x1b[1;1R").unwrap();
         writer.flush().unwrap();

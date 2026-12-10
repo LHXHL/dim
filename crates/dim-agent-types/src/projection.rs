@@ -1,26 +1,12 @@
-//! Outward App Server projections that carry structured MCP identity.
-//!
-//! Persisted Timeline events keep their own types. These views replace them
-//! only where the App Server answers a `v3+` client, and `mcp` is derived at
-//! that boundary.
-
 use crate::{JsonObject, PermissionRisk, ToolMetadata};
 use serde::{Deserialize, Serialize};
 
-/// The hello feature a connection declares before any projection carries
-/// structured MCP identities.
 pub const MCP_IDENTITY_FEATURE: &str = "session.mcp.identity";
 
-/// The hello feature a connection declares before an approval projection
-/// carries `tool`.
 pub const APPROVAL_TOOL_FEATURE: &str = "session.approval.tool";
 
-/// The hello feature that negotiates the per-turn provider web-search switch:
-/// the daemon advertises it in `HelloResult.features`, and a connection that
-/// names it in `Hello.features` receives `web_search` on `input/message`.
 pub const WEB_SEARCH_FEATURE: &str = "session.submit.webSearch";
 
-/// Where an MCP tool's entry came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum McpToolSource {
@@ -30,31 +16,21 @@ pub enum McpToolSource {
     Plugin,
 }
 
-/// Which connection supplied a temporary MCP tool, relative to the connection
-/// reading the approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum McpToolOwner {
-    /// The reading connection supplied the binding.
     #[serde(rename = "self")]
     Own,
-    /// Another live connection supplied the binding.
     Other,
-    /// No connection is recorded, or the recorded one has closed.
     Unknown,
 }
 
-/// The authoritative entry and server-side tool name an MCP handler was
-/// published from. The host injects it when it mints the handler; nothing
-/// derives it from a tool name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpToolOrigin {
     pub source: McpToolSource,
     pub server: String,
     pub tool: String,
-    /// Present only for [`McpToolSource::Temporary`]: who supplied the binding,
-    /// relative to the connection reading the approval.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -63,9 +39,6 @@ pub struct McpToolOrigin {
     pub owner: Option<McpToolOwner>,
 }
 
-/// An approval's structured tool identity. `risk` may be absent only for an
-/// approval read from a daemon that predates the identity; an MCP origin is
-/// present only for an MCP tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovalToolMeta {
@@ -84,7 +57,6 @@ pub struct ApprovalToolMeta {
     pub mcp: Option<McpToolOrigin>,
 }
 
-/// The entry and server-side tool name a published MCP tool was minted from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpToolIdentity {
@@ -92,8 +64,6 @@ pub struct McpToolIdentity {
     pub tool_name: String,
 }
 
-/// An approval's outward call: the persisted `ApprovalCallData` fields plus the
-/// optional identity the App Server resolves for an opted-in reader.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovalCallView {
@@ -108,8 +78,6 @@ pub struct ApprovalCallView {
 }
 
 impl McpToolIdentity {
-    /// The identity a declaration records, when both metadata fields are
-    /// present and non-empty.
     pub fn new(server_id: impl Into<String>, tool_name: impl Into<String>) -> Option<Self> {
         let (server_id, tool_name) = (server_id.into(), tool_name.into());
         (!server_id.is_empty() && !tool_name.is_empty()).then_some(Self {
@@ -118,7 +86,6 @@ impl McpToolIdentity {
         })
     }
 
-    /// The identity of a tool declaration's metadata, under the same rule.
     pub fn from_metadata(metadata: Option<&ToolMetadata>) -> Option<Self> {
         let metadata = metadata?;
         Self::new(
@@ -128,7 +95,40 @@ impl McpToolIdentity {
     }
 }
 
-/// A complete tool call in an outward tool-event projection.
+pub fn temporary_mcp_server(server_id: &str) -> Option<(&str, &str)> {
+    let rest = server_id.strip_prefix("temporary:")?;
+    let (binding, name) = rest.split_once(':')?;
+    is_uuid_segment(binding).then_some((binding, name))
+}
+
+fn is_uuid_segment(segment: &str) -> bool {
+    let hex = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if segment.len() == 32 && hex(segment) {
+        return true;
+    }
+    let hyphenated = segment
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or(segment);
+    let mut parts = hyphenated.split('-');
+    match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some(a), Some(b), Some(c), Some(d), Some(e), None) => {
+            [a.len(), b.len(), c.len(), d.len(), e.len()] == [8, 4, 4, 4, 12]
+                && [a, b, c, d, e]
+                    .into_iter()
+                    .all(|part| part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolCallView {
@@ -154,7 +154,6 @@ impl From<&crate::ToolCall> for ToolCallView {
     }
 }
 
-/// `step/tool-use-start`'s data in an outward projection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolUseStartView {
@@ -170,7 +169,6 @@ pub struct ToolUseStartView {
     pub mcp: Option<McpToolIdentity>,
 }
 
-/// `step/tool-use`'s data in an outward projection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolUseView {
@@ -179,11 +177,38 @@ pub struct ToolUseView {
     pub call: ToolCallView,
 }
 
-/// `step/tool-call`'s data in an outward projection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolCallBatchView {
     pub turn_id: String,
     pub request_id: String,
     pub calls: Vec<ToolCallView>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::temporary_mcp_server;
+
+    #[test]
+    fn a_temporary_server_name_keeps_its_colons() {
+        let (binding, name) =
+            temporary_mcp_server("temporary:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:my:server")
+                .expect("a temporary MCP id");
+        assert_eq!(binding, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        assert_eq!(name, "my:server");
+    }
+
+    #[test]
+    fn a_non_temporary_server_named_with_a_temporary_prefix_stays_whole() {
+        assert!(temporary_mcp_server("temporary:a:b").is_none());
+        assert!(temporary_mcp_server("temporary:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").is_none());
+    }
+
+    #[test]
+    fn the_binding_accepts_simple_and_braced_spellings() {
+        assert!(temporary_mcp_server("temporary:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:x").is_some());
+        assert!(
+            temporary_mcp_server("temporary:{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}:x").is_some()
+        );
+    }
 }

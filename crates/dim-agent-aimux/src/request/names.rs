@@ -1,7 +1,6 @@
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-/// Per-call tool names use the same encoding and hash recovery as the Node driver.
 #[derive(Default)]
 pub(crate) struct ToolNames {
     wire: HashMap<String, String>,

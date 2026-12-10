@@ -1,6 +1,3 @@
-//! The context a capability appends to an operator input does not title the
-//! Session: Hooks A.6.2 and Skills §9 add their blocks after the operator's
-//! own, and the title is generated from the operator's words alone (#1378).
 use crate::support;
 
 use axum::{Router, routing::post};
@@ -16,24 +13,20 @@ use tokio::sync::mpsc;
 const PROVIDER: &str = "018ec73f-0000-7000-8000-00000000000b";
 const HOOK: &str = "<dim-hooks kind=\"prompt-submit\">The parser's entry points are in src/parser.rs; read it before answering, and keep the answer short.</dim-hooks>";
 const SKILL: &str = "<dim-skill name=\"check\">\nSkill: check\nDescription: D\nFile: /tmp/check/SKILL.md\n\nInstructions:\nBODY\n</dim-skill>";
-/// What the real `UserPromptSubmit` hook used by the empty-content flow
-/// answers as its additional context.
 const HOOK_CONTEXT: &str = "Read src/parser.rs before answering.";
 
-fn builder(home: &std::path::Path) -> AgentBuilder {
+fn builder(_home: &std::path::Path) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     dim_session_title::install(&mut builder);
     defaults::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_app_server::collaboration::install(&mut builder);
-    dim_app_server::hooks_settings::install(&mut builder, Some(home.to_owned()));
+    dim_app_server::hooks_settings::install(&mut builder);
     dim_agent_capabilities::hooks::install(&mut builder);
     builder
 }
 
-/// A served product profile whose title requests answer through the returned
-/// channel, as the local fixture stands in for the provider.
 async fn start() -> (
     Box<Store>,
     RunningServer,
@@ -43,10 +36,6 @@ async fn start() -> (
     start_with(false).await
 }
 
-/// The `UserPromptSubmit` command the user's hooks run, if the Session gets
-/// one: a script that records each run and answers with `HOOK_CONTEXT` as its
-/// additional context. A script keeps the command's own shell quoting out of
-/// the fixture.
 fn hook(home: &std::path::Path) -> String {
     use std::os::unix::fs::PermissionsExt;
     let script = home.join("prompt-context.sh");
@@ -63,7 +52,6 @@ fn hook(home: &std::path::Path) -> String {
     script.to_string_lossy().into_owned()
 }
 
-/// How many times the `UserPromptSubmit` hook command ran.
 fn hook_runs(store: &Store) -> usize {
     std::fs::read_to_string(store.0.join("hook-runs"))
         .unwrap_or_default()
@@ -71,8 +59,6 @@ fn hook_runs(store: &Store) -> usize {
         .count()
 }
 
-/// [`start`] with the user's hooks document running the `UserPromptSubmit`
-/// script `use_hook` writes, so the served Session runs a real hook.
 async fn start_with(
     use_hook: bool,
 ) -> (
@@ -147,8 +133,6 @@ async fn summary(client: &mut Client, id: &str) -> Value {
         .clone()
 }
 
-/// An interactive Session whose SessionTitle part has activated: `apply`
-/// registers `session.rename` after it registers the observation.
 async fn session(client: &mut Client, home: &std::path::Path) -> String {
     let created = client
         .rpc(
@@ -195,8 +179,6 @@ async fn submit(client: &mut Client, id: &str, content: Vec<&str>) {
         .unwrap();
 }
 
-/// Submits user content as given, which may be empty: an empty content list is
-/// the input shape whose first block has no operator text before it (#1386).
 async fn submit_content(
     client: &mut Client,
     id: &str,
@@ -210,8 +192,6 @@ async fn submit_content(
         .await
 }
 
-/// The text the title request carried and its release, once the request that
-/// follows `submitted` reaches the provider.
 async fn title_request(
     requests: &mut mpsc::UnboundedReceiver<Request>,
 ) -> (String, tokio::sync::oneshot::Sender<String>) {
@@ -285,11 +265,6 @@ async fn an_input_without_appended_context_titles_unchanged() {
     server.join().await.unwrap();
 }
 
-/// The operator-input entries refuse a content with no operator content before
-/// any submit check runs (#1386). Each refused shape is the same input the
-/// entry would refuse with no hook installed; the difference is that no check
-/// may run first, because a check's context would be the only content and would
-/// make the invalid input valid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_empty_input_shape_is_refused_before_any_check_runs() {
     for content in [
@@ -322,10 +297,6 @@ async fn an_empty_input_shape_is_refused_before_any_check_runs() {
     }
 }
 
-/// The same refusal through `session.input.withdraw` with `steer`: neither the
-/// withdrawal nor the replacement is written, and no check runs. An input the
-/// queue does not hold would otherwise answer `notHeld` and still write both,
-/// so the refusal has to come first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_empty_steer_is_refused_before_any_check_runs_and_withdraws_nothing() {
     for content in [
@@ -374,8 +345,6 @@ async fn an_empty_steer_is_refused_before_any_check_runs_and_withdraws_nothing()
     }
 }
 
-/// The refused input changed nothing observable: no title request, no preview,
-/// no operator input in history.
 async fn refused_wrote_nothing(
     client: &mut Client,
     id: &str,
@@ -412,8 +381,6 @@ async fn history(client: &mut Client, id: &str) -> Vec<Value> {
         .clone()
 }
 
-/// An image-only input has operator content, so the entry accepts it and the
-/// hook's context goes after the image, where both readers skip it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_image_only_input_takes_the_context_and_neither_reader_uses_it() {
     let (store, server, mut client, mut requests) = start_with(true).await;

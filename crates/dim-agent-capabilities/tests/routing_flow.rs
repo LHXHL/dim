@@ -1,8 +1,3 @@
-//! Flow: a Session's parts and their runtimes reach its own lines and faces by
-//! id, and answer `SessionClosing`, `NoLine`, `NoService` or a reach refusal
-//! otherwise
-//! ([#2127](https://github.com/arcships/dim/issues/2127)).
-
 use dim_agent_capabilities::defaults;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::testing::{MinimalHost, hold_close};
@@ -17,8 +12,6 @@ use rutis_bridge::session::{
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// A Session part that hands its context to the test, where a language's
-/// Session runtime would run.
 struct HandsSession(Arc<Mutex<Option<Ctx>>>);
 
 impl DynPlugin for HandsSession {
@@ -38,7 +31,6 @@ impl DynPlugin for HandsSession {
 
 struct Rig {
     host: MinimalHost,
-    /// The context of the last Session's probe part, once that Session opened.
     session_ctx: Arc<Mutex<Option<Ctx>>>,
 }
 
@@ -52,17 +44,14 @@ impl Rig {
         )));
         defaults::mock_hosts(&mut builder);
         defaults::install(&mut builder);
-        // The product marks the same names (its `register_faces`); a route
-        // resolves data faces only.
-        builder.internal_name("loopState", "hot-path");
-        // The product shares the faces a route resolves (`share_names`); the
-        // rig shares the ones its cases use and leaves a native-only name
-        // unshared.
+        builder.internal_name("contextUsage", "hot-path");
         for (name, group) in [
+            ("agentLoop", "branch"),
             ("approval", "branch"),
             ("branchLine", "branch"),
             ("dispatcher", "branch"),
             ("inputQueue", "branch"),
+            ("modelProvider", "branch"),
             ("permission", "branch"),
             ("timeline", "branch"),
             ("timelineContext", "branch"),
@@ -70,17 +59,12 @@ impl Rig {
             ("timelineTree", "session"),
             ("uiResources", "session"),
             ("sessionLoader", "session"),
-            // The mechanism names the product also shares: a route refuses them
-            // for being registration points or lifecycle services, not for
-            // being unshared.
             ("guideEntries", "session"),
             ("sessionLifecycle", "session"),
             ("sessionMethods", "session"),
             ("sessionScope", "session"),
             ("toolRegistry", "session"),
             ("branchLifecycle", "branch"),
-            // A face the catalog shares but this rig's profile does not
-            // install.
             ("notInstalled", "branch"),
             ("notInstalledHere", "session"),
         ] {
@@ -111,8 +95,6 @@ impl Rig {
     }
 
     fn scope(&self, session: &Session) -> Arc<SessionScope> {
-        // The facade offers no read for the router; its owner hands out a
-        // handle only the runtime can build.
         self.host
             .routed_session(session.id())
             .expect("the owning instance serves its scope")
@@ -121,8 +103,6 @@ impl Rig {
     }
 }
 
-/// A language runtime's side of a rutis session: it names a service in the
-/// instance the runtime lives in, then at the process.
 struct Names {
     ctx: Ctx,
     instance: InstanceId,
@@ -217,9 +197,6 @@ async fn a_session_part_reaches_its_own_line_and_its_own_faces() {
     rig.host.close().await.unwrap();
 }
 
-/// A wait admitted for a sequence the line never dispatches ends with the
-/// line instead of holding its close open ([#2227](https://github.com/arcships/dim/issues/2227),
-/// design rule 8).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dispatched_wait_settles_when_the_line_ends() {
     let rig = Rig::start().await;
@@ -499,7 +476,8 @@ async fn an_owner_failure_keeps_its_code_through_the_route() {
         steer: Some(InputMessageData::text("x", None)),
     };
     let direct = session
-        .service::<InputQueue>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
         .expect("the line serves its input queue")
         .withdraw(command.clone())
         .await
@@ -544,7 +522,6 @@ async fn a_void_reply_stays_undefined_and_a_value_stays_a_value() {
         "a method that answers nothing crosses as undefined"
     );
 
-    // A value the owner replied stays a value.
     let value = scope
         .line_call(LineCall::new("main", "timeline", "sequence", vec![]))
         .await
@@ -560,7 +537,7 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
     let session = rig.open().await;
     let scope = rig.scope(&session);
 
-    for service in ["sessionMethods", "toolRegistry", "guideEntries"] {
+    for service in ["sessionMethods", "submitChecks"] {
         assert_eq!(
             scope
                 .call(SessionCall::new(service, "register", vec![]))
@@ -572,6 +549,69 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
             "{service} is a registration point"
         );
     }
+    for (service, method) in [
+        ("guideEntries", "register"),
+        ("guideEntries", "observe"),
+        ("toolSourcesView", "observe"),
+        ("toolRegistry", "register"),
+        ("toolRegistry", "adopt"),
+        ("toolRegistry", "claim"),
+        ("toolRegistry", "resolveWrite"),
+        ("toolRegistry", "run"),
+    ] {
+        assert_eq!(
+            scope
+                .call(SessionCall::new(service, method, vec![]))
+                .await
+                .unwrap_err(),
+            RouteError::MethodNotRoutable {
+                service: service.into(),
+                method: method.into(),
+            },
+            "{service}.{method} is lifecycle-bound and not routed"
+        );
+    }
+    let composed = scope
+        .call(SessionCall::new(
+            "guideEntries",
+            "compose",
+            vec![serde_json::json!({"branch": "main"})],
+        ))
+        .await
+        .expect("guideEntries.compose is routable")
+        .expect("compose returns the system prompt");
+    assert!(
+        composed
+            .as_str()
+            .is_some_and(|text| text.contains("dim-state"))
+    );
+    assert!(
+        scope
+            .call(SessionCall::new("toolSourcesView", "get", vec![]))
+            .await
+            .expect("toolSourcesView.get is routable")
+            .is_some()
+    );
+    let declarations = scope
+        .call(SessionCall::new("toolRegistry", "declarations", vec![]))
+        .await
+        .expect("toolRegistry.declarations is routable")
+        .expect("declarations reply");
+    assert!(declarations.get("tools").is_some());
+    assert_eq!(
+        scope
+            .call(SessionCall::new("toolRegistry", "mode", vec![]))
+            .await
+            .expect("toolRegistry.mode is routable"),
+        Some(serde_json::json!("normal"))
+    );
+    assert_eq!(
+        scope
+            .call(SessionCall::new("toolRegistry", "effectiveMode", vec![]))
+            .await
+            .expect("toolRegistry.effectiveMode is routable"),
+        Some(serde_json::json!("normal"))
+    );
     for service in ["sessionLifecycle", "branchLifecycle"] {
         assert_eq!(
             scope
@@ -584,16 +624,67 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
             "{service} is a lifecycle service"
         );
     }
+    for (service, method) in [
+        ("approval", "admit"),
+        ("permission", "admitDecision"),
+        ("permission", "advise"),
+        ("permission", "decide"),
+    ] {
+        assert_eq!(
+            scope
+                .line_call(LineCall::new("main", service, method, vec![]))
+                .await
+                .unwrap_err(),
+            RouteError::MethodNotRoutable {
+                service: service.into(),
+                method: method.into(),
+            },
+            "{service}.{method} is a lifecycle-bound branch operation and not routed"
+        );
+    }
+    for method in ["execute", "resolveWrite"] {
+        assert_eq!(
+            scope
+                .call(SessionCall::new("toolHost", method, vec![]))
+                .await
+                .unwrap_err(),
+            RouteError::MethodNotRoutable {
+                service: "toolHost".into(),
+                method: method.into()
+            },
+            "toolHost.{method} carries a cancellation callback and is not routed"
+        );
+    }
+    for method in ["load", "register"] {
+        assert_eq!(
+            scope
+                .call(SessionCall::new("promptSources", method, vec![]))
+                .await
+                .unwrap_err(),
+            RouteError::MethodNotRoutable {
+                service: "promptSources".into(),
+                method: method.into()
+            },
+            "promptSources.{method} is lifecycle-bound and not routed"
+        );
+    }
     assert_eq!(
         scope
-            .line_call(LineCall::new("main", "wait", "wait", vec![]))
+            .call(SessionCall::new(
+                "promptSources",
+                "cancelled",
+                vec![serde_json::json!("unknown-load")]
+            ))
             .await
-            .unwrap_err(),
-        RouteError::MethodNotRoutable {
-            service: "wait".into(),
-            method: "wait".into()
-        },
-        "an operation that needs a caller-side cancellation is not routed"
+            .expect("promptSources.cancelled is routable"),
+        Some(serde_json::Value::Bool(false))
+    );
+    assert_eq!(
+        scope
+            .call(SessionCall::new("promptSources", "initial", vec![]))
+            .await
+            .expect("promptSources.initial is routable"),
+        Some(serde_json::Value::Null)
     );
     assert_eq!(
         scope
@@ -605,11 +696,7 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
         },
         "the Session's own scope is not one of the faces it resolves"
     );
-    for (service, group) in [
-        ("sessionMethods", "session"),
-        ("toolRegistry", "session"),
-        ("guideEntries", "session"),
-    ] {
+    for (service, group) in [("sessionMethods", "session"), ("submitChecks", "session")] {
         assert_eq!(
             scope
                 .call(SessionCall::new(service, "register", vec![]))
@@ -678,11 +765,47 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
     );
     assert_eq!(
         scope
-            .line_call(LineCall::new("main", "loopState", "state", vec![]))
+            .line_call(LineCall::new("main", "agentLoop", "observe", vec![]))
+            .await
+            .unwrap_err(),
+        RouteError::MethodNotRoutable {
+            service: "agentLoop".into(),
+            method: "observe".into()
+        },
+        "agentLoop.observe carries callbacks and is direct-only"
+    );
+    assert_eq!(
+        scope
+            .line_call(LineCall::new("main", "modelProvider", "observe", vec![]))
+            .await
+            .unwrap_err(),
+        RouteError::MethodNotRoutable {
+            service: "modelProvider".into(),
+            method: "observe".into()
+        },
+        "modelProvider.observe carries callbacks and is direct-only"
+    );
+    assert_eq!(
+        scope
+            .line_call(LineCall::new("main", "agentLoop", "state", vec![]))
+            .await
+            .unwrap(),
+        Some(serde_json::json!({"phase": "idle"})),
+        "agentLoop.state answers the branch loop snapshot as data"
+    );
+    let progress = scope
+        .line_call(LineCall::new("main", "modelProvider", "progress", vec![]))
+        .await
+        .unwrap()
+        .expect("modelProvider.progress returns data");
+    assert_eq!(progress["text"], serde_json::json!(""));
+    assert_eq!(
+        scope
+            .line_call(LineCall::new("main", "contextUsage", "read", vec![]))
             .await
             .unwrap_err(),
         RouteError::NotDataFace {
-            service: "loopState".into()
+            service: "contextUsage".into()
         },
         "an internal face is not a data face"
     );
@@ -740,9 +863,6 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
     rig.host.close().await.unwrap();
 }
 
-/// A submission id is optional, but one that is present must not be empty:
-/// the face refuses an empty id on every input operation and on lookup,
-/// and still writes an input that carries none ([#2227](https://github.com/arcships/dim/pull/2227)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_submission_id_is_refused_and_an_absent_one_writes() {
     let rig = Rig::start().await;
@@ -788,9 +908,6 @@ async fn an_empty_submission_id_is_refused_and_an_absent_one_writes() {
     rig.host.close().await.unwrap();
 }
 
-/// `inputIfHead` writes only while the line's last sequence is still the head
-/// the caller read, and answers `null` without writing once a fact committed
-/// behind it ([#2227](https://github.com/arcships/dim/pull/2227)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn input_if_head_writes_only_at_the_head_it_read() {
     let rig = Rig::start().await;
@@ -840,9 +957,6 @@ async fn input_if_head_writes_only_at_the_head_it_read() {
     rig.host.close().await.unwrap();
 }
 
-/// `inputs` commits a batch at once and answers a resubmission of the whole
-/// batch with the first inputs; a batch that only partly repeats writes
-/// nothing ([#2227](https://github.com/arcships/dim/pull/2227)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inputs_commit_a_batch_once_and_refuse_a_partial_repeat() {
     let rig = Rig::start().await;
@@ -894,8 +1008,6 @@ async fn inputs_commit_a_batch_once_and_refuse_a_partial_repeat() {
     rig.host.close().await.unwrap();
 }
 
-/// `interrupt` commits a turn interrupt and answers its sequence without
-/// waiting for a turn to settle ([#2227](https://github.com/arcships/dim/pull/2227)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupt_answers_the_sequence_it_committed() {
     let rig = Rig::start().await;
@@ -925,10 +1037,6 @@ async fn interrupt_answers_the_sequence_it_committed() {
     rig.host.close().await.unwrap();
 }
 
-/// An input that reaches a line after its close started is refused `Closed`
-/// by the line itself and writes nothing, while the holder can still select
-/// the closing line; the route answers `no_line` for it
-/// ([#2227](https://github.com/arcships/dim/pull/2227)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_input_racing_a_close_is_refused_by_the_line() {
     let rig = Rig::start().await;
@@ -985,11 +1093,6 @@ async fn an_input_racing_a_close_is_refused_by_the_line() {
     rig.host.close().await.unwrap();
 }
 
-/// A wait whose target the close drain reaches is answered by where dispatch
-/// finally got, also when the close finishes between the wait's read of the
-/// dispatch position and its look at the close: it succeeds, and never
-/// answers `Closed` for a target the drain dispatched
-/// ([#2227](https://github.com/arcships/dim/pull/2227)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_wait_reached_by_the_close_drain_succeeds_when_the_close_finishes_first() {
     let rig = Rig::start().await;
@@ -1016,8 +1119,6 @@ async fn a_wait_reached_by_the_close_drain_succeeds_when_the_close_finishes_firs
         .expect("the owning instance serves its scope")
         .line(&line_id)
         .unwrap();
-    // The line's first turn settles first; then the close's own interrupt is
-    // the next fact, and only the close drain dispatches it.
     line.context().idle().await.unwrap();
     let through = line.sequence() + 1;
     let mut held = dim_agent_runtime::testing::hold_dispatch_wait(&id, &line_id);
@@ -1041,11 +1142,6 @@ async fn a_wait_reached_by_the_close_drain_succeeds_when_the_close_finishes_firs
     rig.host.close().await.unwrap();
 }
 
-/// A wait admitted for an input that the line committed before its close is
-/// answered by where dispatch finally got: the close drain dispatches through
-/// its interrupt, past the input, so the wait succeeds however the drain and
-/// the close's completion interleave with it, and never answers `Closed` for
-/// a consumed input ([#2227](https://github.com/arcships/dim/pull/2227)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_wait_for_a_committed_input_succeeds_across_the_close() {
     let rig = Rig::start().await;

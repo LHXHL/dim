@@ -1,39 +1,20 @@
-//! Terminal UI: screen, input, panels and rendering.
-//!
-//! Depends on the view model in `model` and the session port in
-//! `model::session`; it never reads wire types, CLI options or the
-//! App Server implementation.
-
 use std::path::PathBuf;
 
-/// The first message the invocation supplied (`-p`), with the images it
-/// attached: text and images are already validated and loaded at the CLI
-/// boundary, so the interface only submits them.
 #[derive(Clone)]
 pub struct Initial {
     pub text: String,
     pub images: Vec<crate::images::Attached>,
 }
 
-/// What the composition root tells the UI about its surroundings.
 #[derive(Clone)]
 pub struct Env {
-    /// Product home for saved settings and input history.
     pub home: PathBuf,
-    /// The workspace the session works in, as every request names it.
     pub workspace: String,
-    /// Start in the fullscreen interface instead of scrollback.
     pub fullscreen: bool,
-    /// The Session the invocation asked to resume: only its first message
-    /// (`-p`) names it while its first attachment has not loaded, and a key
-    /// pressed on the Home screen before that reply is Home's.
     pub resume: Option<String>,
-    /// The first message to submit once the first frame is drawn.
     pub initial: Option<Initial>,
 }
 
-/// A path label with the user's home directory written `~` and Windows
-/// extended-length drive and UNC paths shown in their usual form.
 pub(crate) fn tilde(path: &str) -> String {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
     if let Some(home) = home.as_deref().filter(|home| !home.is_empty())

@@ -25,7 +25,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Model list refreshed" => "모델 목록을 새로 고쳤습니다",
         "Model list refresh failed: {reason}" => "모델 목록을 새로 고치지 못했습니다: {reason}",
         "Refreshing model list… · esc close" => "모델 목록을 새로 고치는 중… · Esc 닫기",
-        // providers_panel.rs
         "Providers" => "프로바이더",
         "Enter open · Esc clear/close" => "Enter 열기 · Esc 지우기/닫기",
         "↑↓/Tab move · Enter activate · Ctrl+R reread · Esc back" => {
@@ -54,7 +53,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "error" => "오류",
         "not connected" => "연결 안 됨",
         "Add custom provider" => "사용자 지정 프로바이더 추가",
-        // oauth_view.rs
         "Checking account…" => "계정 확인 중…",
         "Not signed in" => "로그인 안 됨",
         "Signed in as {account}" => "{account}(으)로 로그인됨",

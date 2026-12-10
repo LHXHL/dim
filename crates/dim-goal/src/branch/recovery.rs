@@ -43,10 +43,9 @@ impl BusinessState {
                 value.operation.as_str(),
                 "set" | "edit" | "pause" | "resume" | "clear" | "completed" | "blocked"
             )
-            || value
-                .objective
-                .as_ref()
-                .is_some_and(|objective| objective.is_empty() || objective.chars().count() > 4000)
+            || value.objective.as_ref().is_some_and(|objective| {
+                objective.is_empty() || objective.chars().count() > crate::text::OBJECTIVE_MAX_CHARS
+            })
             || value.input_id.as_ref().is_some_and(String::is_empty)
         {
             return Err(AgentError::fault("Goal", "invalid business state"));

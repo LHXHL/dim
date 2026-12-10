@@ -1,5 +1,3 @@
-//! Source-derived module graph. This is a conservative syntax analysis, not a
-//! replacement for rustc name resolution or macro expansion.
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,9 +10,6 @@ use syn::{Item, UseTree, visit::Visit};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub(crate) const TYPES_VALUE_DEPENDENCIES: &[&str] = &["serde", "serde_json"];
-/// Crates below the app-server composition layer. Cargo itself rejects normal
-/// cyclic package dependencies; this check mainly guards dev-dependencies,
-/// which cargo allows in cycles.
 pub(crate) const APP_SERVER_COMPOSITION_BELOW: &[&str] = &[
     "dim-agent-runtime",
     "dim-agent-capabilities",
@@ -43,7 +38,6 @@ struct Module {
     imports: Vec<Import>,
     paths: BTreeSet<Vec<String>>,
     macros: BTreeSet<String>,
-    /// Implements BusinessDocument: the module owns a business source.
     business_document: bool,
 }
 #[derive(Default)]
@@ -55,8 +49,6 @@ struct SourceGraph {
     symbols: BTreeMap<String, BTreeMap<String, BTreeSet<Symbol>>>,
 }
 
-/// Analyze production crate source and reject architectural violations without
-/// serializing the module graph. All edges come from source declarations/references.
 pub fn check(workspace: &Path) -> Result<()> {
     let graph = analyze(workspace)?;
     println!(
@@ -67,9 +59,6 @@ pub fn check(workspace: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Analyze production crate source, emit deterministic JSON/Mermaid and reject
-/// architectural violations. All edges come from source declarations/references.
-/// Returns the rendered `modules.json` and `modules.mmd` for on-demand inspection.
 pub fn generate(workspace: &Path) -> Result<Vec<(&'static str, String)>> {
     let graph = analyze(workspace)?;
     let nodes: Vec<_> = graph
@@ -599,10 +588,6 @@ impl SourceGraph {
         Ok(())
     }
 }
-/// The layers of dim-cli: shared modules sit below both clients, the
-/// terminal UI does not reach into the line client, text measurement is a
-/// leaf, rendering does not know the transcript, and the parts of the UI
-/// do not reach up into the App that owns them. A violation names its rule.
 fn cli_layer_violation(from: &str, to: &str) -> Option<&'static str> {
     let within =
         |module: &str, root: &str| module == root || module.starts_with(&format!("{root}::"));

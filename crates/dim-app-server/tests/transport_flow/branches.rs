@@ -11,7 +11,6 @@ fn create_with_branch() -> Value {
     })
 }
 
-/// The last rest point of `branch`, as a client reads it.
 async fn through(client: &mut Client, session: &str, branch: &str) -> u64 {
     let page = client
         .rpc(
@@ -23,7 +22,6 @@ async fn through(client: &mut Client, session: &str, branch: &str) -> u64 {
     page["result"]["through"].as_u64().unwrap()
 }
 
-/// Opens a child of `parent` at its last rest point.
 async fn open_line(client: &mut Client, session: &str, parent: &str, prompt: &str) -> String {
     let at = through(client, session, parent).await;
     let created = client
@@ -53,7 +51,6 @@ fn row<'a>(rows: &'a [Value], id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("{id} is missing: {rows:?}"))
 }
 
-/// How many failed-creation facts on `main` name `line`.
 fn create_failed_facts(store: &Store, session: &str, line: &str) -> i64 {
     store
         .connection()
@@ -65,7 +62,6 @@ fn create_failed_facts(store: &Store, session: &str, line: &str) -> i64 {
         .unwrap()
 }
 
-/// The sequence of the line's own `branch/end`, read through its history.
 async fn own_end(client: &mut Client, session: &str, branch: &str) -> u64 {
     let line = client
         .rpc(
@@ -85,7 +81,6 @@ async fn own_end(client: &mut Client, session: &str, branch: &str) -> u64 {
         .unwrap()
 }
 
-/// Waits until the branch's published head reaches `at_least`.
 async fn published_head(session: &dim_agent_runtime::Session, branch: &str, at_least: u64) {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while session.sequence(branch).unwrap() < at_least {
@@ -96,9 +91,6 @@ async fn published_head(session: &dim_agent_runtime::Session, branch: &str, at_l
     .expect("the parent publishes what the tree recorded");
 }
 
-/// #1165: the directory lists main, its child and grandchild; a cascade end
-/// records each ended line with the sequence of its own `branch/end`, and
-/// `session.history` reads an ended line up to the head the directory gives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn branches_list_main_and_its_lines_and_read_an_ended_line_through_its_head() {
     let store = Store::new();
@@ -203,9 +195,6 @@ async fn branches_list_main_and_its_lines_and_read_an_ended_line_through_its_hea
     server.join().await.unwrap();
 }
 
-/// #1165: after a restart the directory keeps ids, parents, branch points,
-/// create events and states; ended lines keep their fixed head and
-/// `endEvent`, and open lines' heads are at or above their old value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn branches_answer_the_same_directory_after_a_restart() {
     let store = Store::new();
@@ -287,9 +276,6 @@ async fn branches_answer_the_same_directory_after_a_restart() {
     server.join().await.unwrap();
 }
 
-/// #1165: a fork's directory lists the lines that ended before the fork,
-/// with the end their source recorded, and those lines have no events in
-/// the fork.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fork_lists_the_lines_that_ended_before_the_fork() {
     let store = Store::new();
@@ -311,8 +297,6 @@ async fn a_fork_lists_the_lines_that_ended_before_the_fork() {
             )
             .await,
     );
-    // The end is recorded on main when the tree closes the line; a fork cut
-    // taken after it copies that record, one taken before does not.
     published_head(&session, "main", main_head + 1).await;
     let ended = row(&directory(&mut client, &id).await, &child).clone();
     let at = through(&mut client, &id, "main").await;
@@ -345,8 +329,6 @@ async fn a_fork_lists_the_lines_that_ended_before_the_fork() {
     server.join().await.unwrap();
 }
 
-/// #1165: a v1/v2 client has no `session.branches`, and a closed Session
-/// answers the existing closed error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn branches_require_v3_and_the_session() {
     let store = Store::new();
@@ -379,9 +361,6 @@ async fn branches_require_v3_and_the_session() {
     server.join().await.unwrap();
 }
 
-/// #1165: a line's own end commits while the turn that wrote it still runs.
-/// This model issues the `branch` tool's `end` and then holds the turn on
-/// `wait`, so the window the directory reports as `ending` stays open.
 struct HoldModel;
 impl HoldModel {
     fn text(message: &dim_agent_types::Message) -> String {
@@ -531,7 +510,6 @@ async fn open_tool_line(
     child
 }
 
-/// Waits until the line's directory row reads `state`, and returns it.
 async fn row_in_state(client: &mut Client, id: &str, line: &str, state: &str) -> Value {
     let waited = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
@@ -547,9 +525,6 @@ async fn row_in_state(client: &mut Client, id: &str, line: &str, state: &str) ->
     waited.unwrap_or_else(|_| panic!("{line} never read {state}"))
 }
 
-/// #1165: the wire reports a line whose end is pending as `ending` with its
-/// committed `branch/end`, and as `ended`, with the same event, once its turn
-/// ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_line_whose_end_is_pending_reads_ending_on_the_wire() {
     let (server, agent) = launch_holding().await;
@@ -604,8 +579,6 @@ async fn a_line_whose_end_is_pending_reads_ending_on_the_wire() {
     server.join().await.unwrap();
 }
 
-/// The product's prompt sources with a replaceable clock and a 10 ms check:
-/// a flow moves the date while the Session is idle and waits for the append.
 async fn launch_prompt_sources(
     store: &Store,
     today: Arc<std::sync::Mutex<String>>,
@@ -629,9 +602,9 @@ async fn launch_prompt_sources(
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
-    builder.session_data_value(Arc::new(dim_agent_capabilities::permission::CommandRules(
-        Arc::new(dim_agent_capabilities::permission::NoCommandRules),
-    )));
+    builder.session_value(Arc::new(
+        dim_agent_capabilities::permission::PermissionRules::empty(),
+    ));
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_app_server::collaboration::install(&mut builder);
@@ -683,7 +656,6 @@ impl rutis::host::DynPlugin for PromptPlatform {
     }
 }
 
-/// Whether a v3 history event delivers the raw block `text`.
 fn delivers(event: &Value, text: &str) -> bool {
     event["type"] == "input"
         && event["name"] == "message"
@@ -694,8 +666,6 @@ fn delivers(event: &Value, text: &str) -> bool {
         })
 }
 
-/// Waits until `main`'s history delivers the raw block `text`, and returns
-/// the published head that holds it.
 async fn until_delivered(client: &mut Client, session: &str, text: &str) -> u64 {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -719,7 +689,6 @@ async fn until_delivered(client: &mut Client, session: &str, text: &str) -> u64 
     .expect("the periodic check appends the value")
 }
 
-/// The text of every message of `request`, as the model reads it.
 fn sent_text(request: &dim_agent_types::ModelRequest) -> String {
     request
         .messages
@@ -739,7 +708,6 @@ fn sent_text(request: &dim_agent_types::ModelRequest) -> String {
         .join("\n")
 }
 
-/// The last `model/call` request of `branch`'s own facts.
 async fn last_request(
     session: &dim_agent_runtime::Session,
     branch: &str,
@@ -759,11 +727,6 @@ async fn last_request(
 const NEW_DAY: &str = "<dim-state source=\"dim/environment/date\">2026-10-01</dim-state>";
 const OLD_DAY: &str = "<dim-state source=\"dim/environment/date\">2026-09-30</dim-state>";
 
-/// #1361: main adopts a State source while idle, appending the change and its
-/// input. A line cut after that append but before main's next request
-/// consumes the input inherits the new value in its prompt state but not the
-/// block in the history it continues, and its own check finds the values
-/// equal. Its first request must still carry the new value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_line_cut_before_main_consumes_an_adopted_state_change_carries_the_new_value() {
     let store = Store::new();
@@ -835,8 +798,6 @@ async fn a_line_cut_before_main_consumes_an_adopted_state_change_carries_the_new
         "the inherited prefix still carries the value it started with:\n{text}"
     );
 
-    // A fork is a new Session whose next request consumes the pending input
-    // it copied, so the same cut does not lose the value there.
     let forked = client
         .rpc("session.fork", json!({"sessionId":id,"at":at}))
         .await;
@@ -869,14 +830,8 @@ async fn a_line_cut_before_main_consumes_an_adopted_state_change_carries_the_new
     server.join().await.unwrap();
 }
 
-/// The revoke block `dim/instructions/project` renders when its AGENTS.md
-/// leaves the rule in force.
 const RULE_REVOKE: &str = "<dim-rule source=\"dim/instructions/project\" scope=\"branch\" op=\"revoke\">\nThis rule no longer applies to branch. Other scopes are unaffected.\n</dim-rule>";
 
-/// #1361, the retire direction: main drops a rule while idle, appending the
-/// revoke and its input. A line cut before main consumes that input inherits
-/// the set block but not the revoke, so its own check would find nothing to
-/// do. Its first request must show the rule as no longer applying.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_line_cut_before_main_consumes_a_removed_rule_does_not_keep_it_live() {
     let store = Store::new();
@@ -957,9 +912,6 @@ async fn a_line_cut_before_main_consumes_a_removed_rule_does_not_keep_it_live() 
     server.join().await.unwrap();
 }
 
-/// #1361: after a line re-adopts the value it inherited undelivered, a
-/// reload rebuilds the same state and its next request carries the value
-/// once — the line's own consumed block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reloaded_line_does_not_deliver_an_undelivered_ancestor_change_again() {
     let store = Store::new();
@@ -1058,7 +1010,6 @@ async fn a_reloaded_line_does_not_deliver_an_undelivered_ancestor_change_again()
     server.join().await.unwrap();
 }
 
-/// The inputs `branch` wrote that carry the raw block `text`.
 async fn deliveries(session: &dim_agent_runtime::Session, branch: &str, text: &str) -> usize {
     use dim_agent_runtime::testing::chain_events;
     let events = chain_events(session, branch, ..).await.unwrap();
@@ -1073,8 +1024,6 @@ async fn deliveries(session: &dim_agent_runtime::Session, branch: &str, text: &s
         .count()
 }
 
-/// #1361: a value the line adopted itself stays delivered once across idle
-/// check periods — the delivered view still holds the line's own change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_main_does_not_deliver_one_adopted_value_again() {
     let store = Store::new();
@@ -1102,7 +1051,6 @@ async fn an_idle_main_does_not_deliver_one_adopted_value_again() {
     let session = agent.get_session(&id).unwrap();
     *today.lock().unwrap() = "2026-10-01".to_owned();
     until_delivered(&mut client, &id, NEW_DAY).await;
-    // Several 10 ms check periods pass with the line idle.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         deliveries(&session, "main", NEW_DAY).await,
@@ -1110,8 +1058,6 @@ async fn an_idle_main_does_not_deliver_one_adopted_value_again() {
         "one adopted value is one delivery input"
     );
 
-    // A reload rebuilds the line's own change as delivered, so its open
-    // adopts nothing and the value keeps one delivery.
     drop(client);
     drop(agent);
     server.shutdown();
@@ -1151,7 +1097,6 @@ async fn an_idle_main_does_not_deliver_one_adopted_value_again() {
     server.join().await.unwrap();
 }
 
-/// Opens a child of `parent` at its last rest point under `title`.
 async fn open_line_with_title(
     client: &mut Client,
     session: &str,
@@ -1174,9 +1119,6 @@ async fn open_line_with_title(
         .to_owned()
 }
 
-/// The event envelope and `branch/create` data that protocol v3 and v4 clients
-/// decoded before the line's title: the data type refuses unknown fields, so a
-/// title in `data` is what those clients reject.
 #[derive(Debug, serde::Deserialize)]
 struct LegacyEvent {
     #[serde(default)]
@@ -1199,8 +1141,6 @@ struct LegacyBranchCreate {
     prompt: String,
 }
 
-/// Decodes one event the way an existing v3 or v4 client does: the envelope
-/// ignores unknown members and the `branch/create` data refuses them.
 fn legacy_branch_create(event: &Value) -> LegacyBranchCreate {
     let event: LegacyEvent = serde_json::from_value(event.clone()).unwrap();
     assert_eq!(
@@ -1214,9 +1154,6 @@ fn legacy_branch_create(event: &Value) -> LegacyBranchCreate {
     serde_json::from_value(event.data).unwrap()
 }
 
-/// #2000: `session.branch_create` takes an optional `title`, its reply and the
-/// directory carry it, the root carries none, and the line's first input and
-/// its `purpose` stay the prompt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn branch_create_and_the_directory_carry_a_lines_title() {
     let store = Store::new();
@@ -1290,9 +1227,6 @@ async fn branch_create_and_the_directory_carry_a_lines_title() {
     server.join().await.unwrap();
 }
 
-/// #2000: a line created without a title is named by the prompt's first line in
-/// the directory and the detail read, and its stored `branch/create` omits the
-/// key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_line_without_a_title_is_named_by_its_prompts_first_line() {
     let store = Store::new();
@@ -1353,8 +1287,6 @@ async fn a_line_without_a_title_is_named_by_its_prompts_first_line() {
     server.join().await.unwrap();
 }
 
-/// #2000: `session.branch_create` is served from v2 on and its v2 reply is
-/// frozen, so a v2 connection gets no `title` key even when it sent one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_v2_branch_create_reply_carries_no_title() {
     let store = Store::new();
@@ -1398,9 +1330,6 @@ async fn a_v2_branch_create_reply_carries_no_title() {
     server.join().await.unwrap();
 }
 
-/// #2550: a titled line's live `branch/create` keeps the event `data` shape
-/// that existing v3 and v4 clients decode, and carries the title in the
-/// envelope they ignore.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_legacy_v3_client_decodes_a_titled_creation_live() {
     let store = Store::new();
@@ -1459,8 +1388,6 @@ async fn a_legacy_v3_client_decodes_a_titled_creation_live() {
     server.join().await.unwrap();
 }
 
-/// #2550: the same titled `branch/create` keeps the decodable data shape after
-/// a reconnect reads it from history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_legacy_v3_client_decodes_a_titled_creation_in_history() {
     let store = Store::new();
@@ -1522,7 +1449,6 @@ async fn a_legacy_v3_client_decodes_a_titled_creation_in_history() {
     server.join().await.unwrap();
 }
 
-/// #2000: every malformed title is refused before any fact is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_branch_title_rpc_must_name_one_line_before_any_fact() {
     let store = Store::new();
@@ -1578,8 +1504,6 @@ async fn a_branch_title_rpc_must_name_one_line_before_any_fact() {
     server.join().await.unwrap();
 }
 
-/// A title of exactly `characters` Unicode scalar values, mixing multibyte
-/// characters with ASCII.
 fn bounded_title(characters: usize) -> String {
     ["中", "🙂", "a"]
         .into_iter()
@@ -1588,8 +1512,6 @@ fn bounded_title(characters: usize) -> String {
         .collect()
 }
 
-/// #2550: the daemon advertises the `title` member beside
-/// `session.branch_create`, so a client sends it only when it is offered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn branch_create_title_is_advertised_beside_the_method() {
     let store = Store::new();
@@ -1610,8 +1532,6 @@ async fn branch_create_title_is_advertised_beside_the_method() {
     server.join().await.unwrap();
 }
 
-/// #2550: `session.branch_create` takes a title at the 120-character bound and
-/// refuses one character more before any fact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_branch_title_at_the_rpc_limit_passes_and_one_more_is_refused() {
     let store = Store::new();
@@ -1668,10 +1588,6 @@ async fn a_branch_title_at_the_rpc_limit_passes_and_one_more_is_refused() {
     server.join().await.unwrap();
 }
 
-/// #2000: after a restart the directory and the detail read keep a line's
-/// title; a line whose stored `branch/create` has none is named by the prompt's
-/// first line, and an ended line keeps its name while its directory `source`
-/// stays null.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restarted_session_keeps_titles_and_names_untitled_lines_by_their_prompts() {
     let store = Store::new();
@@ -1734,9 +1650,6 @@ async fn a_restarted_session_keeps_titles_and_names_untitled_lines_by_their_prom
     server.join().await.unwrap();
 }
 
-/// #2550: an ended line's name is its stored directory row, so a cold restore
-/// publishes the Session even when neither ended line's creation body can be
-/// decoded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cold_restore_names_ended_lines_without_reading_their_creations() {
     let store = Store::new();
@@ -1801,9 +1714,6 @@ async fn a_cold_restore_names_ended_lines_without_reading_their_creations() {
     server.join().await.unwrap();
 }
 
-/// #2550: a row written before the directory carried names keeps no name, and
-/// the marker-only upgrade rewrites no row; a cold restore names the ended line
-/// by the first line of its prompt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_format_57_ended_line_is_named_by_its_prompt_after_upgrade() {
     let store = Store::new();
@@ -1831,13 +1741,6 @@ async fn a_format_57_ended_line_is_named_by_its_prompt_after_upgrade() {
     server.join().await.unwrap();
 
     let connection = store.connection();
-    connection
-        .execute_batch(
-            "DROP TABLE agent_store_format;
-             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57));
-             INSERT INTO agent_store_format VALUES (57);",
-        )
-        .unwrap();
     assert_eq!(
         connection
             .execute(
@@ -1870,9 +1773,6 @@ async fn a_format_57_ended_line_is_named_by_its_prompt_after_upgrade() {
     server.join().await.unwrap();
 }
 
-/// #2550: a v57 directory carries no names, and a restart still names every
-/// line it keeps: an open line, an ended line, and lines a fork copied from
-/// ones open at its cut.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_format_57_directory_keeps_names_for_open_ended_and_copied_lines() {
     let store = Store::new();
@@ -1914,13 +1814,6 @@ async fn a_format_57_directory_keeps_names_for_open_ended_and_copied_lines() {
 
     let connection = store.connection();
     connection
-        .execute_batch(
-            "DROP TABLE agent_store_format;
-             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57));
-             INSERT INTO agent_store_format VALUES (57);",
-        )
-        .unwrap();
-    connection
         .execute(
             "UPDATE timeline_branches SET info=json_remove(info,'$.title')",
             [],
@@ -1960,12 +1853,6 @@ async fn a_format_57_directory_keeps_names_for_open_ended_and_copied_lines() {
     server.join().await.unwrap();
 }
 
-/// #2550: a directory row written before it carried names is read only for a
-/// line that enters the directory. A creation the parent recorded as failed, a
-/// child of an inactive line that never opened, and an interrupted creation
-/// whose parent is still open keep their rows yet are dropped without their
-/// creation bodies being read; the interrupted creation is settled by one fact
-/// on its parent, before the first restart and after the second.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cold_restore_drops_legacy_rows_without_reading_their_creations() {
     let store = Store::new();
@@ -2002,17 +1889,7 @@ async fn a_cold_restore_drops_legacy_rows_without_reading_their_creations() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // A store written before the directory carried names: no row has one, the
-    // two creations below lose their opening, and both bodies are unreadable
-    // before the first restart that settles them.
     let connection = store.connection();
-    connection
-        .execute_batch(
-            "DROP TABLE agent_store_format;
-             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57));
-             INSERT INTO agent_store_format VALUES (57);",
-        )
-        .unwrap();
     connection
         .execute(
             "UPDATE timeline_branches SET info=json_remove(info,'$.title') WHERE session_id=?1",

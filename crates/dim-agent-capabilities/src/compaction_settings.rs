@@ -1,16 +1,3 @@
-//! The model stacks' consumption of the persisted `compaction` settings
-//! source (#2235 PR 1b): a host port resolvers read on every preparation,
-//! the late-binding cell that connects it to the resolvers the host process
-//! wires before the settings source exists, and the overlay that injects the
-//! shaped window into a request the same way an adopted startup window
-//! carries it.
-//!
-//! The port is a closed Rust port (#2235 has no cross-language reader of
-//! this document; clients use `settings.read`/`settings.update`). The
-//! shapes, selection order, soft cap and shaping floor live in
-//! [`dim_agent_types::compaction_settings`], which both sides of the wire
-//! share.
-
 use crate::host::{ContextModel, HostFuture, ResolveContextModel};
 use dim_agent_types::ModelRequest;
 use dim_agent_types::compaction_settings::{
@@ -20,9 +7,6 @@ use futures_util::future::BoxFuture;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
-/// A failure of the compaction settings port: `cancelled` when the caller's
-/// preparation stopped, `storage` for everything the backing settings
-/// service reports.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CompactionSettingsError {
     #[error("cancelled")]
@@ -31,9 +15,6 @@ pub enum CompactionSettingsError {
     Storage,
 }
 
-/// The process's reader of the persisted compaction document. The resolver
-/// calls it on every preparation, so a write takes effect on the next
-/// request without a restart (#2235 PR 1b).
 #[derive(Clone)]
 pub struct CompactionSettingsHost(
     pub  Arc<
@@ -46,10 +27,6 @@ pub struct CompactionSettingsHost(
     >,
 );
 
-/// The late binding between the resolvers, wired while the host process
-/// assembles its model stacks, and the host the `compaction` settings row
-/// publishes once its source exists. A process without the row keeps an
-/// empty cell and its model stacks behave as before.
 #[derive(Clone, Default)]
 pub struct CompactionSettingsCell {
     host: Arc<Mutex<Option<CompactionSettingsHost>>>,
@@ -60,8 +37,6 @@ impl CompactionSettingsCell {
         *self.host.lock().unwrap() = Some(host);
     }
 
-    /// One cell serves one row; unloading the row takes the port back with
-    /// it.
     pub fn clear(&self) {
         *self.host.lock().unwrap() = None;
     }
@@ -77,12 +52,6 @@ impl std::fmt::Debug for CompactionSettingsCell {
     }
 }
 
-/// The persisted window the resolver applies to `request`, or `None` to let
-/// the request resolve as before. An adopted startup window — a value, or
-/// the explicit `auto` fact — always wins over the persisted setting (#2235
-/// PR 1b): it is the one layer a user names per session. A read failure of
-/// the backing store degrades to no overlay, since a corrupt persisted
-/// configuration must not take every session down.
 pub async fn overlay_window(
     host: &CompactionSettingsHost,
     request: &ModelRequest,
@@ -121,9 +90,6 @@ pub async fn overlay_window(
     }
 }
 
-/// The request the persisted overlay resolves through: a copy whose startup
-/// metadata carries `tokens` as the compaction window, so the model's own
-/// window facts apply the same shaping an adopted startup window gets.
 pub fn inject_window(request: &ModelRequest, tokens: u64) -> ModelRequest {
     let mut injected = request.clone();
     injected
@@ -135,10 +101,6 @@ pub fn inject_window(request: &ModelRequest, tokens: u64) -> ModelRequest {
     injected
 }
 
-/// The product model stack's compaction overlay (#2235 PR 1b): the persisted
-/// setting shapes the window unless the session adopted an explicit startup
-/// window. Anything else — no host, no hit, `auto`, a soft-capped token
-/// value — resolves untouched.
 pub struct CompactionContextModel {
     inner: Arc<dyn ResolveContextModel>,
     cell: CompactionSettingsCell,

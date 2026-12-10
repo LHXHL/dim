@@ -1,6 +1,3 @@
-//! `dimcode realtime`: one session through the product — the built binary,
-//! the daemon it attaches to, the built-in adapter and a WebSocket stub —
-//! and the exit codes only the binary can show.
 use super::*;
 use futures_util::{SinkExt, StreamExt};
 use std::io::{BufRead, BufReader};
@@ -14,12 +11,8 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 const CREDENTIAL: &str = "realtime-test-credential";
 const MODEL: &str = "stepaudio-2.5-realtime";
 
-/// tungstenite's `Callback` hands back an `ErrorResponse` of its own size,
-/// which is not ours to box.
 type Handshake = std::result::Result<WsResponse, http::Response<Option<String>>>;
 
-/// A WebSocket stub that checks the relay's handshake and its one text frame,
-/// answers with one event, and then waits for the relay's close.
 fn stub(listener: std::net::TcpListener) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -65,8 +58,6 @@ fn stub(listener: std::net::TcpListener) -> thread::JoinHandle<()> {
     })
 }
 
-/// A raw client on the daemon's socket, for the setup the CLI has no command
-/// for: the provider record that points the bundled model at the stub.
 struct Attach {
     stream: BufReader<UnixStream>,
     id: u64,
@@ -117,8 +108,6 @@ impl Attach {
     }
 }
 
-/// Waits for a client that has to exit, so a hung one fails instead of
-/// blocking the run.
 fn waited(child: &mut Child) -> ExitStatus {
     let deadline = Instant::now() + PATIENCE;
     loop {
@@ -136,7 +125,6 @@ fn a_realtime_session_relays_frames_and_events_through_the_product() {
     let address = listener.local_addr().unwrap();
     let stub = stub(listener);
 
-    // The product daemon, started as the CLI starts it.
     let home = Home::new();
     let socket = home.0.join("rust/daemon.sock");
     daemon_cleanup::mark_test_server(&home.0);
@@ -166,7 +154,6 @@ fn a_realtime_session_relays_frames_and_events_through_the_product() {
         thread::sleep(Duration::from_millis(20));
     }
 
-    // Point the bundled realtime model at the stub, as a user does.
     let mut client = Attach::open(&socket);
     let hello = client.request(
         "hello",
@@ -195,8 +182,6 @@ fn a_realtime_session_relays_frames_and_events_through_the_product() {
     );
     assert!(update.get("error").is_none(), "{update}");
 
-    // The real CLI attaches to that daemon. Stdin stays open until the stub's
-    // answer is on stdout, so the event and the EOF close cannot race.
     let mut child = home
         .command()
         .args(["realtime", "--model", "step-plan/stepaudio-2.5-realtime"])
@@ -222,8 +207,6 @@ fn a_realtime_session_relays_frames_and_events_through_the_product() {
     let first = match printed.recv_timeout(PATIENCE) {
         Ok(line) => line,
         Err(error) => {
-            // A CLI that failed instead of printing exits here, and its
-            // stderr is what explains it.
             let status = waited(&mut child);
             let mut stderr = String::new();
             let _ = child.stderr.take().unwrap().read_to_string(&mut stderr);
@@ -301,7 +284,6 @@ fn an_interrupt_before_the_open_reply_exits_130() {
         let open = wire.read("modality.realtime.open");
         assert_eq!(open["params"]["operation"], "voice");
         opened.send(()).unwrap();
-        // Holding the reply leaves the interrupt as the only end.
         assert!(
             wire.trailing_request().is_none(),
             "the CLI sent after the interrupt"

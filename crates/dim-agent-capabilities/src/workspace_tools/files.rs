@@ -1,9 +1,3 @@
-//! The file tools `read`, `write`, `edit`, `glob` and `grep`.
-//!
-//! Behavior, texts, error codes and limits follow the TS tools
-//! (`packages/agent/src/tool/builtin/` and `packages/plugin/src/builtin/grep-glob/`).
-//! Workspace I/O runs on blocking threads with `std::fs`.
-
 #![expect(
     clippy::result_large_err,
     reason = "the `Err` variant is `ToolResult`, the model-facing failure reply; boxing it would change the tools' contract"
@@ -31,17 +25,9 @@ use tokio_util::sync::CancellationToken;
 const TOOL_NAMES: [&str; 5] = ["read", "write", "edit", "glob", "grep"];
 const CANCELLED: &str = "Tool execution cancelled.";
 
-/// The process umask as the last [`install_process_umask`] read it.
 #[cfg(target_os = "macos")]
 static PROCESS_UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
-/// Records the process umask for the new files `write` creates.
-///
-/// macOS has no `getumask` on the supported baseline, so each product entry
-/// calls this once from `main`, before its runtime starts any thread: the
-/// read-modify-write below touches one process-wide value. A test or library
-/// caller that does not call it keeps the 0600 staging mode for new files. The
-/// first call wins; Linux reads `/proc/self/status` instead.
 #[cfg(target_os = "macos")]
 pub fn install_process_umask() {
     // SAFETY: `umask` has no preconditions; the value is restored immediately.
@@ -53,9 +39,6 @@ pub fn install_process_umask() {
     let _ = PROCESS_UMASK.set(umask.into());
 }
 
-/// The umask a direct creation would apply. Linux reads it from the process
-/// status; macOS reports the value captured at startup. `None` means no value
-/// is available, and a new file keeps its 0600 staging mode.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn creation_umask() -> Option<u32> {
     #[cfg(target_os = "linux")]
@@ -72,36 +55,19 @@ fn creation_umask() -> Option<u32> {
     }
 }
 
-/// Session-level executor of the file tools. Bindings belong to the calling
-/// branch and are passed per call. Product Sessions share a process-owned
-/// coordinator; standalone callers may use an isolated coordinator.
 pub struct FileTools {
     cwd: PathBuf,
     home: PathBuf,
-    /// Session output directory; large `read` results are written here.
     output_dir: PathBuf,
-    /// The root boundary a host configured for this session's file tools;
-    /// `None` keeps the unbounded behaviour.
     boundary: Option<FileToolBoundary>,
     locks: Arc<FileWriteCoordinator>,
     #[cfg(test)]
-    /// Runs after a mutation's target resolved and before the per-path
-    /// coordinator is awaited; no sleeps, production hooks or global test
-    /// locks. A test holds the coordinator and swaps the path here.
     before_lock: Option<ResolveHook>,
     #[cfg(test)]
-    /// Runs after a complete sibling is synced and before commit verification;
-    /// no sleeps, production hooks or global test locks.
     before_commit: Option<CommitHook>,
     #[cfg(all(test, unix))]
-    /// Runs at a new file's directory-sync boundary, after publication and
-    /// before the parent is synced; no sleeps, production hooks or global test
-    /// locks. A test moves or restricts the parent here.
     before_sync: Option<CommitHook>,
     #[cfg(test)]
-    /// Runs inside a bounded `grep` walk for each walked entry, before the
-    /// entry is read; no sleeps, production hooks or global test locks. A
-    /// test swaps a directory here.
     before_search: Option<SearchHook>,
 }
 
@@ -109,8 +75,6 @@ pub struct FileTools {
 type CommitHook = Arc<dyn Fn(&Path) + Send + Sync>;
 #[cfg(test)]
 #[derive(Clone)]
-/// The test-only hooks a mutation carries: the tool's `before_commit` and, on
-/// Unix, the new-file `before_sync`.
 pub(crate) struct MutationHooks {
     pub(crate) before_commit: Option<CommitHook>,
     #[cfg(unix)]
@@ -126,8 +90,6 @@ impl FileTools {
         Self::with_coordinator(cwd, home, output_dir, Arc::default(), None)
     }
 
-    /// [`new`](Self::new) with the root boundary resolved file paths must
-    /// stay inside. The boundary's home is the home `~` resolves against.
     pub fn with_boundary(cwd: PathBuf, output_dir: PathBuf, boundary: FileToolBoundary) -> Self {
         Self::with_coordinator(
             cwd,
@@ -179,8 +141,6 @@ impl FileTools {
         TOOL_NAMES.contains(&name)
     }
 
-    /// The home `~` resolves against: the boundary's when one is configured,
-    /// the platform's otherwise.
     pub(crate) fn home(&self) -> &Path {
         &self.home
     }
@@ -210,7 +170,6 @@ pub(crate) fn cancelled() -> HostError {
     HostError::Cancelled(CANCELLED.into())
 }
 
-/// Cancellation observed on a blocking thread before any write began.
 struct Cancelled;
 impl Cancelled {
     fn check(cancel: &CancellationToken) -> Result<(), Cancelled> {
@@ -222,22 +181,12 @@ impl Cancelled {
     }
 }
 
-/// Whether a resolved path is admitted for reading or writing: reads may
-/// enter the workspace, the configured home and the read-only roots; writes
-/// only the workspace.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Access {
     Read,
     Write,
 }
 
-/// The one tilde rule of the file tools: `~`, `~/…` and `~\…` expand
-/// against `home`; `None` when the input does not start with a tilde.
-///
-/// `resolve_path` always applies it. `glob` and `grep` apply it only when a
-/// boundary is configured: without one the product has always taken `~` as
-/// a literal component under the cwd (`<cwd>/~`, `resolve_scope` in
-/// `files/search.rs` on main), and that behaviour is kept (ADR 014).
 fn expand_tilde(input: &str, home: &Path) -> Option<PathBuf> {
     if input == "~" {
         return Some(home.to_owned());
@@ -248,13 +197,6 @@ fn expand_tilde(input: &str, home: &Path) -> Option<PathBuf> {
         .map(|rest| home.join(rest))
 }
 
-/// Resolves a model-supplied file path (TS `path.ts`, design §7.2): `~`
-/// expansion, Windows corrections, join onto cwd, lexical `.`/`..`
-/// removal, then realpath of the longest existing prefix. With `boundary`
-/// configured, a resolved path outside the roots is refused for `Access::Write`
-/// (workspace only) or for `Access::Read` (workspace, home and the read-only
-/// roots); the check compares the canonical path, so a symlink out of the
-/// roots is refused as well.
 pub(crate) fn resolve_path(
     cwd: &Path,
     home: &Path,
@@ -275,9 +217,7 @@ pub(crate) fn resolve_path(
     }
 }
 
-/// Why a resolved file path failed.
 pub(crate) enum PathError {
-    /// The canonical path lies outside the configured roots.
     Refused(PathBuf),
     Message(String),
 }
@@ -304,40 +244,14 @@ impl From<PathError> for String {
     }
 }
 
-/// The roots a host configures for a session's file tools: they bound the
-/// model's file-tool calls — `read`, `write`, `edit`, `glob` and `grep` —
-/// when a host configures them. Content reads and mutations are
-/// handle-verified: `read`, each file `grep` matches, and `write`/`edit`
-/// act on the target's parent opened through a symlink-free walk, so a path
-/// swapped after admission fails closed. `glob` returns names only; each
-/// result's canonical path is re-checked against the roots before it is
-/// returned and a failed one is dropped. The roots make no sandbox claim:
-/// `exec` is bounded by the sandbox (ADR 010 owns it). Client-initiated
-/// file paths — `@` mention expansion and the App Server's
-/// `session.files.*` methods — are outside the roots, because the model
-/// cannot make those calls: in a run it has only its tools, and the run's
-/// App Server socket is outside every root and unreachable from a sandboxed
-/// command. The paths are absolute and canonical: the evaluation harness
-/// resolves them from directories it created, and a root reached through a
-/// symlink would answer `starts_with` with its lexical path. The product
-/// passes `None`, so its behaviour does not change (ADR 014 keeps deciding
-/// file access for it).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileToolBoundary {
-    /// The session's workspace: reads and writes. A model's cwd is inside
-    /// it.
     pub workspace: PathBuf,
-    /// The home `~` resolves against and reads are allowed in; writes are
-    /// not. An evaluation run points it at the run's disposable home.
     pub home: PathBuf,
-    /// The read-only system roots a toolchain needs (the platform's fixed
-    /// roots, ADR 014): reads only.
     pub read_only_roots: Vec<PathBuf>,
 }
 
 impl FileToolBoundary {
-    /// The absolute canonical form of each root: a boundary built from
-    /// directories the caller created, as the evaluation harness does.
     pub fn canonicalize(&self) -> std::io::Result<Self> {
         Ok(Self {
             workspace: std::fs::canonicalize(&self.workspace)?,
@@ -351,9 +265,6 @@ impl FileToolBoundary {
     }
 }
 
-/// Whether a canonicalized path lies inside the roots for the access: reads
-/// in the workspace, the home and the read-only roots; writes only in the
-/// workspace.
 fn inside(boundary: &FileToolBoundary, path: &Path, access: Access) -> bool {
     if path.starts_with(&boundary.workspace) {
         true
@@ -368,7 +279,6 @@ fn inside(boundary: &FileToolBoundary, path: &Path, access: Access) -> bool {
     }
 }
 
-/// The refusal for a resolved path outside the configured roots.
 pub(crate) fn refused(path: &Path) -> ToolResult {
     failed(
         format!(
@@ -382,12 +292,10 @@ pub(crate) fn refused(path: &Path) -> ToolResult {
     )
 }
 
-/// SHA-256 of raw file bytes.
 fn revision(bytes: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(bytes).into()
 }
 
-/// Runs blocking file-system work off the async runtime.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, HostError> {
@@ -396,8 +304,6 @@ async fn blocking<T: Send + 'static>(
         .map_err(|error| HostError::failed(format!("file tool task failed: {error}")))
 }
 
-/// TS `failedResult`: the message is the model-visible content, the code is
-/// structured.
 fn failed(message: impl Into<String>, structured: Value) -> ToolResult {
     ToolResult {
         is_error: Some(true),
@@ -417,8 +323,6 @@ fn succeeded(content: impl Into<String>, structured: Value) -> ToolResult {
     }
 }
 
-/// A successful `write` or `edit` result: the published file is the call's
-/// `fileWritten` effect (session boundary A.6).
 fn wrote(content: impl Into<String>, structured: Value, path: &str) -> ToolResult {
     ToolResult {
         structured_content: Some(object(structured)),
@@ -436,12 +340,10 @@ fn object(value: Value) -> JsonObject {
     }
 }
 
-/// A present, non-null input field.
 fn field<'a>(input: &'a JsonObject, key: &str) -> Option<&'a Value> {
     input.get(key).filter(|value| !value.is_null())
 }
 
-/// Length in UTF-16 code units, the unit of every TS character limit.
 fn js_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
@@ -450,8 +352,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// TS `correctWindowsPath`, plus the ADR agent-020 rejection of
-/// drive-relative paths.
 #[cfg(windows)]
 fn windows_path(input: &str) -> Result<PathBuf, String> {
     let corrected = if let Some(rest) = input.strip_prefix("/cygdrive/")
@@ -486,7 +386,6 @@ fn windows_path(input: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(input))
 }
 
-/// Node `path.resolve` normalization: drops `.` and folds `..`.
 fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -503,7 +402,6 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Realpath of the longest existing prefix with the missing rest appended.
 pub(crate) fn canonical_prefix(path: PathBuf) -> Result<PathBuf, String> {
     let mut existing = path.as_path();
     let mut missing = Vec::new();
@@ -529,7 +427,6 @@ pub(crate) fn canonical_prefix(path: PathBuf) -> Result<PathBuf, String> {
     }
 }
 
-/// Opens an existing target without following a final symlink.
 #[cfg_attr(
     windows,
     expect(unused_mut, reason = "only the unix branch sets the open flags")
@@ -541,12 +438,8 @@ fn open_options() -> std::fs::OpenOptions {
     options
 }
 
-/// The target exists but is not a regular file (a FIFO, device or socket).
 pub(crate) struct NotRegular;
 
-/// Opens an existing regular file for reading. The open never blocks (a FIFO
-/// without a writer would block it, uncancellably), and the type is checked
-/// on the opened handle, so a swap after a path check cannot slip through.
 fn open_regular(path: &Path) -> std::io::Result<Result<std::fs::File, NotRegular>> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -563,6 +456,51 @@ fn open_regular(path: &Path) -> std::io::Result<Result<std::fs::File, NotRegular
     })
 }
 
+/// Reads a bounded raster image without following symlinks below the workspace.
+/// Relative paths start at the workspace; absolute paths must name its descendants.
+pub fn read_workspace_image(
+    workspace: &Path,
+    path: &Path,
+    limit: usize,
+) -> Option<(crate::images::ImageKind, Vec<u8>)> {
+    use crate::images::{Sniffed, sniff};
+    use std::io::{BufRead, BufReader, Read};
+
+    let root = workspace.canonicalize().ok()?;
+    let relative = if path.is_absolute() {
+        path.strip_prefix(workspace)
+            .or_else(|_| path.strip_prefix(&root))
+            .ok()?
+    } else {
+        path
+    };
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    let file = Target::for_read(&root.join(relative), true)
+        .ok()?
+        .open_regular()
+        .ok()?
+        .ok()?;
+    if file.metadata().ok()?.len() > limit as u64 {
+        return None;
+    }
+    let mut reader = BufReader::new(file);
+    let Sniffed::Image(kind) = sniff(reader.fill_buf().ok()?)? else {
+        return None;
+    };
+    let mut bytes = Vec::new();
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= limit).then_some((kind, bytes))
+}
+
 fn not_regular(display: &str) -> ToolResult {
     failed(
         format!("Not a regular file: {display}"),
@@ -570,8 +508,6 @@ fn not_regular(display: &str) -> ToolResult {
     )
 }
 
-/// Whether the file at `path` is the opened file (the staged sibling has not
-/// been swapped).
 fn owned_temporary(path: &Path, owned: &std::fs::File) -> bool {
     #[cfg(unix)]
     {
@@ -590,20 +526,13 @@ fn owned_temporary(path: &Path, owned: &std::fs::File) -> bool {
     }
 }
 
-/// The size class of a target entry, read without following a final symlink.
 pub(crate) struct Stat {
-    /// A directory sits at the path.
     pub(crate) directory: bool,
-    /// The entry's size in bytes.
-    pub(crate) len: u64,
+    pub(crate) size_bytes: u64,
 }
 
-/// Why an operation on an admitted target failed.
 pub(crate) enum TargetError {
-    /// A component met at I/O time is a symlink or not a directory: the path
-    /// changed after admission, so the call fails closed.
     Refused,
-    /// Any other I/O failure.
     Io(std::io::Error),
 }
 impl From<std::io::Error> for TargetError {
@@ -612,19 +541,6 @@ impl From<std::io::Error> for TargetError {
     }
 }
 
-/// Where a file tool's I/O acts for one admitted path.
-///
-/// `Path` is the unbounded behaviour (no boundary configured): the
-/// path-based calls the tools always made. `Handle` is the bounded
-/// behaviour: the target's parent directory, opened at I/O time through a
-/// symlink-free walk — after the per-path coordinator is held for a
-/// mutation — with every operation of the call running relative to that
-/// handle (the stat, the opens, the staged sibling, the install and the
-/// parent fsync). A parent component swapped for a symlink after admission
-/// therefore fails closed with the boundary refusal instead of redirecting
-/// the I/O outside the roots. The admitted canonical path has no symlinks by
-/// construction, so a symlink the walk meets means the path changed after
-/// admission.
 pub(crate) enum Target {
     Path(PathBuf),
     #[cfg(unix)]
@@ -634,9 +550,7 @@ pub(crate) enum Target {
 #[cfg(unix)]
 pub(crate) struct Parent {
     path: PathBuf,
-    /// The parent directory, opened one component at a time.
     dir: std::fs::File,
-    /// The target's name inside `dir`.
     name: std::ffi::OsString,
 }
 
@@ -651,7 +565,6 @@ fn c_name(name: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
     })
 }
 
-/// Opens `name` below `parent` without following a symlink.
 #[cfg(unix)]
 fn open_relative(
     parent: &std::fs::File,
@@ -681,8 +594,6 @@ fn open_relative(
     }
 }
 
-/// A walk that met a symlink (`ELOOP`) or a non-directory (`ENOTDIR`) is the
-/// path-changed-after-admission refusal; every other error is I/O.
 #[cfg(unix)]
 fn classify(error: std::io::Error) -> TargetError {
     match error.raw_os_error() {
@@ -691,7 +602,6 @@ fn classify(error: std::io::Error) -> TargetError {
     }
 }
 
-/// Creates the named 0600 staging sibling below `dir`.
 #[cfg(unix)]
 fn create_staged_at(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<std::fs::File> {
     open_relative(
@@ -702,7 +612,6 @@ fn create_staged_at(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Res
     )
 }
 
-/// Whether the entry `name` below `dir` still is the open regular file `file`.
 #[cfg(unix)]
 fn staged_owned_at(dir: &std::fs::File, name: &std::ffi::OsStr, file: &std::fs::File) -> bool {
     use std::os::fd::AsRawFd;
@@ -736,7 +645,6 @@ fn staged_owned_at(dir: &std::fs::File, name: &std::ffi::OsStr, file: &std::fs::
         && (device, inode) == (metadata.dev(), metadata.ino())
 }
 
-/// Removes the entry `name` below `dir`, ignoring a failure.
 #[cfg(unix)]
 fn remove_staged_at(dir: &std::fs::File, name: &std::ffi::OsStr) {
     use std::os::fd::AsRawFd;
@@ -747,7 +655,6 @@ fn remove_staged_at(dir: &std::fs::File, name: &std::ffi::OsStr) {
     }
 }
 
-/// Links `staged` as `name` below `dir`, without replacing an entry.
 #[cfg(unix)]
 fn link_new_at(
     dir: &std::fs::File,
@@ -777,10 +684,6 @@ fn link_new_at(
 
 #[cfg(unix)]
 impl Parent {
-    /// Walks the parent components from `/`, each opened `O_DIRECTORY |
-    /// O_NOFOLLOW` relative to the previous handle. With `create`, a missing
-    /// component is made relative to the held handle (the admitted path's
-    /// tail may not exist yet for a write).
     fn open(path: &Path, create: bool) -> Result<Self, TargetError> {
         use std::os::fd::AsRawFd;
         let invalid = |message| {
@@ -856,7 +759,7 @@ impl Parent {
         }
         Ok(Some(Stat {
             directory: stat.st_mode & libc::S_IFMT == libc::S_IFDIR,
-            len: stat.st_size as u64,
+            size_bytes: stat.st_size as u64,
         }))
     }
 
@@ -939,7 +842,6 @@ impl Target {
         }
     }
 
-    /// The target's final name inside its parent.
     #[cfg(target_os = "linux")]
     fn name(&self) -> Result<&std::ffi::OsStr, TargetError> {
         match self {
@@ -950,8 +852,6 @@ impl Target {
         }
     }
 
-    /// The target of a read: with a boundary, the parent walk must already
-    /// exist; a missing component reads as "not found".
     pub(crate) fn for_read(path: &Path, bounded: bool) -> Result<Self, TargetError> {
         if !bounded {
             return Ok(Self::Path(path.to_owned()));
@@ -967,8 +867,6 @@ impl Target {
         }
     }
 
-    /// The target of a mutation: with a boundary, missing parent components
-    /// are created relative to the walked handle when `create`.
     pub(crate) fn for_mutation(
         path: &Path,
         bounded: bool,
@@ -993,7 +891,7 @@ impl Target {
             Self::Path(path) => match std::fs::metadata(path) {
                 Ok(metadata) => Ok(Some(Stat {
                     directory: metadata.is_dir(),
-                    len: metadata.len(),
+                    size_bytes: metadata.len(),
                 })),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(TargetError::Io(error)),
@@ -1011,8 +909,6 @@ impl Target {
         }
     }
 
-    /// Opens the existing target for writing, without following a final
-    /// symlink.
     pub(crate) fn open_writable(&self) -> Result<std::fs::File, TargetError> {
         match self {
             Self::Path(path) => {
@@ -1090,8 +986,6 @@ impl Target {
         }
     }
 
-    /// Installs the staged sibling as the target: a rename over an existing
-    /// file, a link for a new one.
     pub(crate) fn install(
         &self,
         staged: &std::ffi::OsStr,
@@ -1134,7 +1028,6 @@ impl Target {
         }
     }
 
-    /// Flushes the installed directory entry to disk.
     pub(crate) fn sync_parent(&self) -> Result<(), TargetError> {
         match self {
             Self::Path(path) => {
@@ -1147,8 +1040,6 @@ impl Target {
         }
     }
 
-    /// Re-checks under the preparation that the target is still a regular
-    /// file, not a symlink.
     pub(crate) fn final_regular(&self) -> bool {
         match self {
             Self::Path(path) => std::fs::symlink_metadata(path)
@@ -1159,15 +1050,6 @@ impl Target {
     }
 }
 
-/// A new file's preparation and publication, bound to one parent directory.
-///
-/// On Linux the parent is opened once, before anything is created, and every
-/// step runs relative to that handle: the anonymous `O_TMPFILE` inode, the
-/// default-ACL probe, the named sibling, the publication and the directory
-/// sync. A rename of the target's parent after that cannot publish the file
-/// into a directory other than the one whose mode, ACL and group it inherited.
-/// The other Unix platforms have no anonymous inode and no ACL probe to keep
-/// together, and keep acting on the target's path.
 #[cfg(unix)]
 pub(crate) struct NewFile<'a> {
     target: &'a Target,
@@ -1177,11 +1059,6 @@ pub(crate) struct NewFile<'a> {
 
 #[cfg(unix)]
 impl<'a> NewFile<'a> {
-    /// Opens the parent once: `O_PATH` for a path target, or a duplicate of
-    /// the bounded target's held handle. Creating and publishing an entry
-    /// needs write and search permission, not read, so a directory that
-    /// cannot be read still opens; if it cannot be opened at all the write
-    /// fails before anything is staged rather than publishing by path.
     pub(crate) fn new(target: &'a Target) -> Result<Self, TargetError> {
         #[cfg(target_os = "linux")]
         let parent = match target {
@@ -1210,20 +1087,10 @@ impl<'a> NewFile<'a> {
         self.target.path()
     }
 
-    /// Whether the requested path currently names `file`, the entry just
-    /// published. The held parent can stop being the directory at that path
-    /// while the operation runs, so a publication that succeeded below it is
-    /// not a success for the requested path and must not be recorded there.
     pub(crate) fn published_at_target(&self, file: &std::fs::File) -> bool {
         owned_temporary(self.path(), file)
     }
 
-    /// Creates an anonymous `O_TMPFILE` inode in the held parent for a new
-    /// file, or `None` when the filesystem or the process cannot publish one
-    /// through `/proc/self/fd`: the caller then stages a named sibling. `0o666`
-    /// lets the kernel settle the mode, the parent's POSIX default ACL and the
-    /// `setgid` group exactly as a direct creation, with no directory entry
-    /// until publication.
     #[cfg(target_os = "linux")]
     pub(crate) fn create_anonymous(&self) -> Result<Option<std::fs::File>, TargetError> {
         use std::os::fd::{AsRawFd, FromRawFd};
@@ -1257,8 +1124,6 @@ impl<'a> NewFile<'a> {
         let file = unsafe { std::fs::File::from_raw_fd(fd) };
         #[cfg(any(test, feature = "testing"))]
         if testing::tmpfile_umask_leak(self.path()) {
-            // The inode a kernel before 4.19 left at `0o666` in `vfs_tmpfile`
-            // because `ac6800e279a2` was not backported.
             // SAFETY: `file` owns an open descriptor for the call.
             if unsafe { libc::fchmod(fd, 0o666) } != 0 {
                 return Err(TargetError::Io(std::io::Error::last_os_error()));
@@ -1266,8 +1131,6 @@ impl<'a> NewFile<'a> {
         }
         #[cfg(any(test, feature = "testing"))]
         if testing::narrow_tmpfile_mode(self.path()) {
-            // An inode the kernel already left narrower than 0600 while the
-            // policy probes report nothing: the clamp must not add owner bits.
             // SAFETY: `file` owns an open descriptor for the call.
             if unsafe { libc::fchmod(fd, 0o400) } != 0 {
                 return Err(TargetError::Io(std::io::Error::last_os_error()));
@@ -1276,13 +1139,6 @@ impl<'a> NewFile<'a> {
         Ok(Some(file))
     }
 
-    /// Gives an anonymous `O_TMPFILE` inode the mode a direct creation would
-    /// have. The kernel settles that mode unless it is older than 4.19, where
-    /// `vfs_tmpfile` omitted the umask strip on a filesystem without POSIX ACL
-    /// support (`ac6800e279a2`). A parent with a default ACL already merged
-    /// it. A policy the probes cannot establish clamps the inode's observed
-    /// mode to 0600 instead of setting one: an unknown umask or ACL may not
-    /// add owner bits the inode does not already have.
     #[cfg(target_os = "linux")]
     pub(crate) fn strip_tmpfile_umask(&self, file: &std::fs::File) -> Result<(), TargetError> {
         let mode = match self.parent_default_acl()? {
@@ -1301,11 +1157,6 @@ impl<'a> NewFile<'a> {
         Ok(())
     }
 
-    /// Publishes an anonymous staged inode under the target's name without
-    /// replacing an existing entry, through the standard unprivileged
-    /// `linkat("/proc/self/fd/<fd>", AT_SYMLINK_FOLLOW)` form relative to the
-    /// held parent. `EEXIST` leaves the concurrent entry in place for the
-    /// caller's usual refusal.
     #[cfg(target_os = "linux")]
     pub(crate) fn publish_anonymous(&self, file: &std::fs::File) -> Result<(), TargetError> {
         use std::os::fd::AsRawFd;
@@ -1337,8 +1188,6 @@ impl<'a> NewFile<'a> {
         }
     }
 
-    /// Creates the named 0600 staging sibling below the held parent on
-    /// Linux; the other Unix platforms keep staging by the target's path.
     pub(crate) fn create_staged(
         &self,
         name: &std::ffi::OsStr,
@@ -1369,12 +1218,6 @@ impl<'a> NewFile<'a> {
         remove_staged_at(&self.parent, name)
     }
 
-    /// Gives a named staged new file the mode a direct creation would have,
-    /// immediately before publication, and reports the staging mode it
-    /// replaced. `None` means the staging mode already was the creation mode,
-    /// including when the policy is unknown: on Linux when the parent's ACL
-    /// cannot be ruled out or the umask cannot be read, and on macOS when no
-    /// process umask was recorded.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn prepare(&self, file: &std::fs::File) -> Result<Option<u32>, TargetError> {
         #[cfg(target_os = "linux")]
@@ -1397,9 +1240,6 @@ impl<'a> NewFile<'a> {
         Ok(Some(staging))
     }
 
-    /// Puts the staging mode back that a failed publication's preparation
-    /// replaced, so an entry the parent refuses to remove keeps no wider
-    /// access than it started with.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn restore_staging_mode(
         &self,
@@ -1414,8 +1254,6 @@ impl<'a> NewFile<'a> {
         Ok(())
     }
 
-    /// Links the staged sibling under the target's name without replacing an
-    /// entry, below the held parent on Linux.
     pub(crate) fn install(
         &self,
         staged: &std::ffi::OsStr,
@@ -1433,8 +1271,6 @@ impl<'a> NewFile<'a> {
         }
     }
 
-    /// Flushes the published entry through the held parent on Linux; the
-    /// other Unix platforms sync the parent by the target's path.
     pub(crate) fn sync(&self) -> Result<(), TargetError> {
         #[cfg(target_os = "linux")]
         {
@@ -1454,9 +1290,6 @@ impl<'a> NewFile<'a> {
         }
     }
 
-    /// The umask for a new file: Linux reads the process status, macOS
-    /// reports the value captured at startup. `None` means no value is
-    /// available, and a new file keeps its 0600 staging mode.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn new_file_umask(&self) -> Option<u32> {
         #[cfg(all(target_os = "linux", any(test, feature = "testing")))]
@@ -1466,10 +1299,6 @@ impl<'a> NewFile<'a> {
         creation_umask()
     }
 
-    /// Whether the held parent carries a POSIX default ACL: `Some(true)` when
-    /// it does, `Some(false)` when there is none or the filesystem has no ACL
-    /// support, and `None` when the probe has no read permission for it.
-    /// Callers treat `None` as a default ACL and keep the staged file at 0600.
     #[cfg(target_os = "linux")]
     fn parent_default_acl(&self) -> Result<Option<bool>, TargetError> {
         #[cfg(any(test, feature = "testing"))]
@@ -1511,15 +1340,11 @@ impl<'a> NewFile<'a> {
     }
 }
 
-/// The mode an inode with an unknown creation policy may publish: the owner
-/// bits it already has, never a `0o666` an older kernel may have left on an
-/// `O_TMPFILE` inode and never an owner bit it lacks.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn owner_bits(observed: u32) -> u32 {
     observed & 0o600
 }
 
-/// The permission bits an open staged inode has now.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn staged_mode(file: &std::fs::File) -> Result<u32, TargetError> {
     use std::os::unix::fs::PermissionsExt;
@@ -1531,13 +1356,11 @@ fn staged_mode(file: &std::fs::File) -> Result<u32, TargetError> {
         & 0o7777)
 }
 
-/// The private staging mode for an inode whose creation policy is unknown.
 #[cfg(target_os = "linux")]
 fn private_mode(file: &std::fs::File) -> Result<u32, TargetError> {
     Ok(owner_bits(staged_mode(file)?))
 }
 
-/// Test-only controls over how a new file is staged.
 #[cfg(all(target_os = "linux", any(test, feature = "testing")))]
 pub mod testing {
     use std::{
@@ -1547,25 +1370,17 @@ pub mod testing {
 
     static NAMED_STAGING: LazyLock<Mutex<Vec<PathBuf>>> = LazyLock::new(Mutex::default);
 
-    /// The parents whose new files simulate the pre-4.19 `O_TMPFILE` leak.
     static TMPFILE_UMASK_LEAK: LazyLock<Mutex<Vec<PathBuf>>> = LazyLock::new(Mutex::default);
 
-    /// The parents whose new files simulate an anonymous inode left narrower
-    /// than 0600 under an unknown creation policy.
     static NARROW_TMPFILE_MODE: LazyLock<Mutex<Vec<PathBuf>>> = LazyLock::new(Mutex::default);
 
-    /// The parents whose anonymous publication is refused as unsupported.
     static ANONYMOUS_PUBLICATION_UNSUPPORTED: LazyLock<Mutex<Vec<PathBuf>>> =
         LazyLock::new(Mutex::default);
 
-    /// Stages new files under `parent` as named siblings, the fallback a
-    /// filesystem without `O_TMPFILE` takes. [`allow_anonymous_staging`]
-    /// releases the override.
     pub fn force_named_staging(parent: &Path) {
         NAMED_STAGING.lock().unwrap().push(parent.to_owned());
     }
 
-    /// Releases [`force_named_staging`] for `parent`.
     pub fn allow_anonymous_staging(parent: &Path) {
         NAMED_STAGING
             .lock()
@@ -1579,15 +1394,10 @@ pub mod testing {
             .is_some_and(|parent| forced.iter().any(|entry| entry == parent))
     }
 
-    /// Simulates the `O_TMPFILE` mode leak a kernel before 4.19 left on a
-    /// filesystem without POSIX ACL support: the new inode starts at `0o666`,
-    /// the directory reports no ACL, and the umask cannot be read.
-    /// [`release_tmpfile_umask_leak`] releases the override.
     pub fn force_tmpfile_umask_leak(parent: &Path) {
         TMPFILE_UMASK_LEAK.lock().unwrap().push(parent.to_owned());
     }
 
-    /// Releases [`force_tmpfile_umask_leak`] for `parent`.
     pub fn release_tmpfile_umask_leak(parent: &Path) {
         TMPFILE_UMASK_LEAK
             .lock()
@@ -1599,14 +1409,10 @@ pub mod testing {
         forced(&TMPFILE_UMASK_LEAK, path)
     }
 
-    /// Simulates an inode the kernel already left narrower than 0600 while the
-    /// default-ACL probe and the umask cannot answer. [`release_narrow_tmpfile_mode`]
-    /// releases the override.
     pub fn force_narrow_tmpfile_mode(parent: &Path) {
         NARROW_TMPFILE_MODE.lock().unwrap().push(parent.to_owned());
     }
 
-    /// Releases [`force_narrow_tmpfile_mode`] for `parent`.
     pub fn release_narrow_tmpfile_mode(parent: &Path) {
         NARROW_TMPFILE_MODE
             .lock()
@@ -1618,10 +1424,6 @@ pub mod testing {
         forced(&NARROW_TMPFILE_MODE, path)
     }
 
-    /// Simulates a filesystem or process that cannot link an anonymous inode
-    /// through `/proc/self/fd`: publication fails with `EOPNOTSUPP`, the way a
-    /// filesystem without support for the link does. [`allow_anonymous_publication`]
-    /// releases the override.
     pub fn force_anonymous_publication_unsupported(parent: &Path) {
         ANONYMOUS_PUBLICATION_UNSUPPORTED
             .lock()
@@ -1629,7 +1431,6 @@ pub mod testing {
             .push(parent.to_owned());
     }
 
-    /// Releases [`force_anonymous_publication_unsupported`] for `parent`.
     pub fn allow_anonymous_publication(parent: &Path) {
         ANONYMOUS_PUBLICATION_UNSUPPORTED
             .lock()
@@ -1648,7 +1449,6 @@ pub mod testing {
     }
 }
 
-/// Per-path FIFO mutation locks shared by `write` and `edit` (TS `locks.ts`).
 #[derive(Default)]
 pub struct FileWriteCoordinator {
     entries: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
@@ -1660,7 +1460,6 @@ struct PathLock {
     guard: Option<OwnedMutexGuard<()>>,
 }
 impl FileWriteCoordinator {
-    /// Waits in FIFO order; a cancelled waiter returns at once.
     async fn lock(
         self: &Arc<Self>,
         path: &Path,
@@ -1711,7 +1510,6 @@ mod mutation_tests {
     use dim_agent_runtime::{MemoryTimelineStore, Timeline, TimelineKey};
     use rutis::host::CtxHost;
 
-    /// One branch with its own empty Timeline.
     fn branch() -> FileReads {
         FileReads::new(Arc::new(Timeline::new(
             rutis::Ctx::root().unwrap(),
@@ -1885,7 +1683,6 @@ mod mutation_tests {
         }
     }
 
-    /// Restores anonymous staging when it drops, a panic included.
     #[cfg(target_os = "linux")]
     struct ForcedNamedStaging(PathBuf);
     #[cfg(target_os = "linux")]
@@ -1902,7 +1699,6 @@ mod mutation_tests {
         }
     }
 
-    /// Restores the umask-leak override when it drops, a panic included.
     #[cfg(target_os = "linux")]
     struct ForcedTmpfileUmaskLeak(PathBuf);
     #[cfg(target_os = "linux")]
@@ -1919,7 +1715,6 @@ mod mutation_tests {
         }
     }
 
-    /// Restores the narrow-mode override when it drops, a panic included.
     #[cfg(target_os = "linux")]
     struct ForcedNarrowTmpfileMode(PathBuf);
     #[cfg(target_os = "linux")]
@@ -1936,8 +1731,6 @@ mod mutation_tests {
         }
     }
 
-    /// Restores the anonymous-publication override when it drops, a panic
-    /// included.
     #[cfg(target_os = "linux")]
     struct ForcedAnonymousPublicationUnsupported(PathBuf);
     #[cfg(target_os = "linux")]
@@ -1954,9 +1747,6 @@ mod mutation_tests {
         }
     }
 
-    /// Fails with the reason when `parent` cannot hold an `O_TMPFILE` inode,
-    /// so a test that needs the anonymous path never passes on the named
-    /// fallback.
     #[cfg(target_os = "linux")]
     fn require_anonymous_staging(parent: &Path) {
         use std::os::fd::{AsRawFd, FromRawFd};
@@ -1992,9 +1782,6 @@ mod mutation_tests {
         drop(unsafe { std::fs::File::from_raw_fd(fd) });
     }
 
-    /// A new file staged in a named sibling (the fallback a filesystem without
-    /// `O_TMPFILE` takes) stays 0600 while it is prepared and takes the
-    /// creation mode when it is published.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_named_staging_new_file_is_private_until_publication() {
@@ -2062,8 +1849,6 @@ mod mutation_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A cancelled new file staged in a named sibling leaves no target and no
-    /// staging entry.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_cancelled_named_staging_new_file_leaves_no_entry() {
@@ -2093,9 +1878,6 @@ mod mutation_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A new file whose umask cannot be read keeps the 0600 staging mode
-    /// instead of publishing the `0o666` an `O_TMPFILE` inode kept in a
-    /// `vfs_tmpfile` that omitted the umask strip (`ac6800e279a2`).
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn an_unread_umask_keeps_an_anonymous_new_file_private() {
@@ -2134,8 +1916,6 @@ mod mutation_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// An `O_TMPFILE` new file has no directory entry while it is prepared, and
-    /// its publication does not replace a name created in that window.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn an_anonymous_new_file_has_no_entry_and_does_not_overwrite() {
@@ -2172,11 +1952,6 @@ mod mutation_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A new file stays on the parent it opened for preparation: renaming
-    /// that directory before publication leaves the file in the renamed
-    /// directory, and the directory put at the old path receives nothing.
-    /// The call reports, and binds, only a path that names the file written,
-    /// so the renamed parent's old path is a failure instead of a success.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_new_file_stays_on_its_opened_parent_through_publication() {
@@ -2224,10 +1999,6 @@ mod mutation_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A bounded new file is published below the parent handle its boundary
-    /// opened. Renaming that directory and putting another at the admitted
-    /// path before publication leaves the file in the renamed directory, so
-    /// the call must not report or bind the admitted path as written.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_bounded_new_file_records_no_success_after_a_parent_rename() {
@@ -2280,11 +2051,6 @@ mod mutation_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// Moves a new file's parent at the directory-sync boundary: publication
-    /// has already happened below `parent`, and the requested path stops
-    /// naming it. A successful directory sync leaves an empty directory at the
-    /// old path; a failing one makes the directory the file was published into
-    /// unreadable.
     #[cfg(unix)]
     struct ParentMovedAtSync {
         parent: PathBuf,
@@ -2340,10 +2106,6 @@ mod mutation_tests {
         }
     }
 
-    /// A named new file syncs the directory it published into before the call
-    /// decides which path was written. A parent moved during that sync, with
-    /// the sync succeeding or failing, leaves no `fileWritten` effect and no
-    /// text binding at the old path.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_named_new_file_records_no_success_after_a_parent_moves_during_sync() {
@@ -2369,9 +2131,6 @@ mod mutation_tests {
         }
     }
 
-    /// The anonymous publication path syncs the held parent before validating
-    /// the requested path: a parent moved during the sync, with the sync
-    /// succeeding or failing, records nothing at the old path.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn an_anonymous_new_file_records_no_success_after_a_parent_moves_during_sync() {
@@ -2398,9 +2157,6 @@ mod mutation_tests {
         }
     }
 
-    /// The named fallback on Linux syncs before validating the requested path
-    /// too: a parent moved during the sync, with the sync succeeding or
-    /// failing, records nothing at the old path.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_fallback_new_file_records_no_success_after_a_parent_moves_during_sync() {
@@ -2427,9 +2183,6 @@ mod mutation_tests {
         }
     }
 
-    /// A filesystem or process that cannot publish an anonymous inode falls
-    /// back to the named sibling: the new file still takes the creation mode
-    /// and leaves no staging entry.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn an_unsupported_anonymous_publication_falls_back_to_named_staging() {
@@ -2469,7 +2222,6 @@ mod mutation_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// The named fallback keeps the no-replace guarantee at publication.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_fallback_publication_does_not_replace_an_existing_entry() {
@@ -2502,8 +2254,6 @@ mod mutation_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// The unknown-policy clamp keeps an inode's observed owner bits and drops
-    /// every group and other bit, so a narrower inode never gains access.
     #[test]
     fn an_unknown_policy_keeps_only_the_observed_owner_bits() {
         assert_eq!(owner_bits(0o644), 0o600);
@@ -2512,9 +2262,6 @@ mod mutation_tests {
         assert_eq!(owner_bits(0o600), 0o600);
     }
 
-    /// An unknown creation policy clamps an anonymous inode's observed mode: an
-    /// inode the kernel already left at owner read only gets no owner write
-    /// bit, so the published file stays as narrow as a direct creation.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn an_unknown_policy_clamps_an_anonymous_new_file_to_its_owner_bits() {
@@ -2549,11 +2296,6 @@ mod mutation_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A failed publication restores the staged sibling's private mode. A
-    /// parent whose inherited ACL denies delete keeps that unpublished entry,
-    /// so the entry must not keep the widened creation mode. The child process
-    /// fixes the umask and records it through the product entry point, because
-    /// the value is read once per process.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_failed_publication_does_not_leave_a_widened_staging_entry() {
@@ -2642,12 +2384,6 @@ mod mutation_tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// A failed publication restores the staging mode the entry started with,
-    /// never a fixed 0600: a umask that masks an owner bit starts the sibling
-    /// narrower, so putting 0600 back would widen it. A parent whose inherited
-    /// ACL denies delete keeps that unpublished entry. The child process fixes
-    /// the umask and records it through the product entry point, because the
-    /// value is read once per process.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_failed_publication_restores_the_staging_entrys_starting_mode() {
@@ -2834,12 +2570,6 @@ mod mutation_tests {
     }
 }
 
-/// The queued-mutation regressions: a bounded write and edit admit one
-/// canonical path, then a parent component is swapped for a symlink to an
-/// outside sibling while the call waits on the per-path coordinator. The I/O
-/// must act on what was admitted — the walk fails closed — and the outside
-/// file must stay untouched. They need the internal coordinator and its
-/// before-lock hook, so they stay in-crate.
 #[cfg(all(test, unix))]
 mod queued_boundary_tests {
     use super::*;
@@ -2847,8 +2577,6 @@ mod queued_boundary_tests {
     use dim_agent_runtime::{MemoryTimelineStore, Timeline, TimelineKey};
     use rutis::host::CtxHost;
 
-    /// One branch with its own empty Timeline; one per test, so read
-    /// bindings survive between the calls of a test.
     fn reads() -> FileReads {
         FileReads::new(Arc::new(Timeline::new(
             rutis::Ctx::root().unwrap(),
@@ -2950,8 +2678,6 @@ mod queued_boundary_tests {
             .await
         });
         release.await.unwrap();
-        // The caller resolved its target and now waits on the held
-        // coordinator: swap the parent for a symlink to the outside sibling.
         std::fs::rename(workspace.join("sub"), workspace.join("sub-moved")).unwrap();
         std::os::unix::fs::symlink(&outside, workspace.join("sub")).unwrap();
         drop(held);
@@ -3011,11 +2737,6 @@ mod queued_boundary_tests {
     }
 }
 
-/// The bounded-search regression: `grep` reads each file it matches through
-/// the admitted walk, so a subdirectory swapped for a symlink to an outside
-/// sibling after the walk listed it yields no content from outside. The
-/// hook runs inside the walk on each entry, before the entry is read; no
-/// sleeps. In-crate because the hook is a private test field.
 #[cfg(all(test, unix))]
 mod bounded_search_tests {
     use super::*;
@@ -3068,7 +2789,6 @@ mod bounded_search_tests {
         };
         let mut tools =
             FileTools::with_boundary(workspace.clone(), workspace.join("out"), boundary);
-        // Control: the file inside the workspace is read.
         let found = call(&tools, json!({"pattern": "NEEDLE", "path": "sub"})).await;
         let matches = found.structured_content.as_ref().unwrap()["matches"]
             .as_array()
@@ -3076,8 +2796,6 @@ mod bounded_search_tests {
             .clone();
         assert_eq!(matches.len(), 1, "{found:?}");
         assert_eq!(matches[0]["content"], "NEEDLE inside");
-        // The walk lists `sub`, then the hook swaps it for a symlink to the
-        // outside sibling before its contents are read.
         let link = workspace.join("sub");
         tools.before_search = Some(Arc::new(move |path| {
             if path == link.as_path() && !link.is_symlink() {

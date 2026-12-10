@@ -57,8 +57,6 @@ fn successor(
     }
 }
 
-/// Reads only the last complete output and subsequent fragments of this
-/// settlement. A legacy tool result flushes an output only while it is open.
 pub(crate) async fn settled_request_output(
     timeline: &Timeline,
     request_id: &str,

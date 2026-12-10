@@ -80,9 +80,6 @@ fn parse_proxy(value: &str) -> Result<Url, WebError> {
     Ok(url)
 }
 
-/// The proxy the running desktop session already uses, when the host is
-/// configured to route through one. The process environment wins; a desktop
-/// setting is the fallback. `DIM_WEB_SYSTEM_PROXY=off` disables both.
 fn system_proxy() -> Option<String> {
     if let Ok(value) = std::env::var("DIM_WEB_SYSTEM_PROXY")
         && matches!(value.as_str(), "off" | "none" | "0")
@@ -376,9 +373,9 @@ impl Policy {
                     return Err(WebError::new(
                         "blocked_address",
                         if hostname {
-                            "Reserved benchmark addresses are blocked. A Fake-IP resolver needs a session or configured proxy so the proxy resolves hostnames, an allowPrivateHosts exception, or blockPrivateAddresses off. See docs/design/plugins/Web.md (Address policy)."
+                            "Reserved benchmark addresses are blocked. A Fake-IP resolver needs a session or configured proxy so the proxy resolves hostnames, an allowPrivateHosts exception, or blockPrivateAddresses off."
                         } else {
-                            "Reserved benchmark addresses are blocked. Proxy DNS applies only to hostname targets. See docs/design/plugins/Web.md (Address policy)."
+                            "Reserved benchmark addresses are blocked. Proxy DNS applies only to hostname targets."
                         },
                     ));
                 }
@@ -392,8 +389,6 @@ impl Policy {
     }
 }
 
-/// Names the library tests resolve without the system resolver. A hostname
-/// absent from the map uses the system resolver.
 #[cfg(test)]
 mod test_dns {
     use std::net::IpAddr;
@@ -652,8 +647,6 @@ pub async fn get(
         diagnostics,
     )?;
     let domain = matches!(url.host(), Some(url::Host::Domain(_)));
-    // A proxy resolves the target itself, so the local answer is not what the
-    // connection uses; with `proxyDns` the check is skipped entirely.
     let proxied = config.proxy.is_some();
     let delegated = proxied && matches!(&config.proxy, Some((_, true))) && domain;
     let mut pinned = None;
@@ -692,8 +685,6 @@ fn client_for(
                 WebError::new("connect_failed", "The configured proxy is unusable.")
             })?)
         }
-        // `reqwest` reads the environment on its own unless told not to, which
-        // would bypass the documented fallback order and the off switch.
         None => builder.no_proxy(),
     };
     if let Some(pinned) = pinned {
@@ -784,7 +775,6 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use url::Url;
 
-    /// The library tests never fall back to the host's own proxy.
     fn no_system_proxy() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| unsafe { std::env::set_var("DIM_WEB_SYSTEM_PROXY", "off") });
@@ -890,8 +880,6 @@ mod tests {
                                     upstream.write_all(&rest).await.unwrap();
                                 }
                             } else {
-                                // The request arrives in absolute form; the origin
-                                // wants origin form.
                                 let origin = target
                                     .split_once("://")
                                     .map(|(_, authority)| authority);

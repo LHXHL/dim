@@ -1,28 +1,13 @@
-//! A shell-mode run (`!command` / `!!command`) as the transcript and the
-//! model see it.
-//!
-//! The App Server runs the command (`shell.run`) and writes a recorded `!`
-//! run as an append input holding a `<dim-shell-input>` marker; the
-//! projection recognises that marker with [`ShellRun::parse`] and draws it
-//! as a shell block instead of a user message, so a resumed session shows it
-//! the same way. [`ShellRun::context_text`] is the older client-written form,
-//! still read back from sessions that hold it.
-
-/// Opening tag of a recorded run.
 const OPEN: &str = "<dim-shell-input ";
 const CLOSE: &str = "</dim-shell-input>";
-/// What the model reads ahead of the record.
 const NOTE: &str = "The user ran this command in shell mode, directly rather than through your tools. Use its output as context; do not run it again unless asked.";
 const NO_OUTPUT: &str = "(no output)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Exited(i32),
-    /// Ended by a signal the user did not send (its name).
     Signaled(String),
-    /// Interrupted by the user.
     Stopped,
-    /// Could not be started (the reason).
     Failed(String),
 }
 
@@ -36,16 +21,11 @@ impl Outcome {
 pub struct ShellRun {
     pub command: String,
     pub outcome: Outcome,
-    /// The newest output lines kept, without terminal escapes.
     pub output: Vec<String>,
-    /// Output lines produced in all; more than `output` when the start was
-    /// dropped.
     pub total_lines: usize,
-    /// `!!`: shown here only, never sent to the model.
     pub private: bool,
 }
 
-/// What `shell.run` replied.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellResult {
@@ -53,10 +33,8 @@ pub struct ShellResult {
     pub exit_code: Option<i32>,
     pub signal: Option<String>,
     pub reason: Option<String>,
-    /// The newest output, stdout and stderr interleaved.
     pub output: String,
     pub truncated: bool,
-    /// Where a recorded run was written, or why it was not.
     #[serde(default)]
     pub recorded: Option<Recorded>,
 }
@@ -88,8 +66,6 @@ impl ShellResult {
         }
     }
 
-    /// The run as a transcript block; `seen` counts the output lines the
-    /// progress showed, which exceeds the reply's when its start was cut.
     pub fn run(&self, command: String, private: bool, seen: usize) -> ShellRun {
         let output = lines(&self.output);
         let total_lines = seen.max(output.len() + usize::from(self.truncated));
@@ -103,7 +79,6 @@ impl ShellResult {
     }
 }
 
-/// Output text as rows, without the final newline's empty row.
 fn lines(text: &str) -> Vec<String> {
     let text = text.trim_suffix('\n');
     if text.is_empty() {
@@ -114,7 +89,6 @@ fn lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Reverses the App Server's escaping of text inside a runtime tag.
 fn unescape(text: &str) -> String {
     text.replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -123,10 +97,6 @@ fn unescape(text: &str) -> String {
 }
 
 impl ShellRun {
-    /// A run the App Server recorded: `<dim-shell-input kind="command"
-    /// status=".." exit=".." truncated="..">`, `$ command`, then the output.
-    /// A multi-line command cannot be told from its output, so its first
-    /// line is taken as the command.
     fn parse_recorded(text: &str) -> Option<Self> {
         let rest = text.strip_prefix(OPEN)?.strip_suffix(CLOSE)?;
         let (attributes, body) = rest.split_once(">\n")?;
@@ -164,8 +134,6 @@ impl ShellRun {
         })
     }
 
-    /// The older client-written form of a recorded run, which
-    /// [`ShellRun::parse`] still reads.
     #[cfg(test)]
     pub fn context_text(&self) -> String {
         let (status, exit) = match &self.outcome {
@@ -195,8 +163,6 @@ impl ShellRun {
         text
     }
 
-    /// A recorded run read back from an input's text; `None` for anything
-    /// else, which stays an ordinary user message.
     pub fn parse(text: &str) -> Option<Self> {
         if text.starts_with(OPEN) {
             return Self::parse_recorded(text);

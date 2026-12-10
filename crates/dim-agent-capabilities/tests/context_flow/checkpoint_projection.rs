@@ -137,8 +137,6 @@ pub(crate) fn diagnostics() -> Box<CompactionDiagnosticsRecord> {
     )
 }
 
-/// A completed compaction fact replacing everything before `retain_from`
-/// with one summary message.
 pub(crate) fn completed(
     retain_from: &str,
     summary: &str,
@@ -164,9 +162,6 @@ pub(crate) fn completed(
     })
 }
 
-/// A record written before `replacement_parts` existed still deserializes
-/// and replays: with the field absent, the whole replacement is the
-/// strategy part (ContextCompaction §4.3).
 #[test]
 fn a_record_without_replacement_parts_deserializes_and_replays() {
     use dim_agent_capabilities::history::{context_messages, summary_message};
@@ -506,10 +501,6 @@ async fn incompatible_snapshot_is_rejected_before_custom_renderer_decoding() {
             "{field}"
         );
     }
-    // Anchor validity belongs to the owner (#130): the store keeps a snapshot
-    // anchored at any existing event, and the owner's decode ignores one whose
-    // anchor is not its completed compaction, or whose cut differs from the
-    // fact; the context then falls back to fact replay with the same result.
     let at = fact.sequence;
     let fallback = |snapshot: RecoverySnapshot| {
         let (timeline, renderer, replay) = (&timeline, &renderer, &replay);
@@ -544,8 +535,6 @@ async fn incompatible_snapshot_is_rejected_before_custom_renderer_decoding() {
         .unwrap();
 }
 
-/// A checkpoint whose render fails is a cache miss: the read falls back to the
-/// full replay and returns that with its rendering.
 #[tokio::test]
 async fn a_checkpoint_whose_render_fails_falls_back_to_full_replay() {
     fn fail_on_checkpoint(
@@ -643,8 +632,6 @@ async fn a_checkpoint_whose_render_fails_falls_back_to_full_replay() {
         .unwrap();
 }
 
-/// Builds a recovery snapshot from the preparation prefix, before its
-/// Completed fact, never from later input or compaction events.
 fn resume(context: &ContextHistory, cut: &str) -> ContextHistory {
     let mut source = context.clone();
     if let Some(index) = context.events.iter().position(|event| {
@@ -691,9 +678,6 @@ fn resume(context: &ContextHistory, cut: &str) -> ContextHistory {
     resumed
 }
 
-/// Neither a missing snapshot nor an older usable one may roll the model view
-/// back to A; expectations are literal, not derived by replaying the function
-/// under test.
 #[test]
 fn completed_compaction_survives_missing_or_older_recovery_checkpoint() {
     use dim_agent_capabilities::history::{context_messages, summary_message};
@@ -1000,8 +984,6 @@ fn checkpoint_replay_preserves_prompt_configuration_pending_input_and_internal_t
     }
 }
 
-/// Output facts of one request in turn `turn`, built as ModelProvider and Loop
-/// commit them (ADR agent-029).
 mod output {
     use super::*;
 
@@ -1047,7 +1029,6 @@ mod output {
             },
         })
     }
-    /// Closes calls that were never dispatched.
     pub fn closure(request: &str, results: &[(&str, &str)]) -> EventKind {
         EventKind::ToolResult(ToolResultData {
             turn_id: "turn".into(),
@@ -1144,9 +1125,6 @@ fn result_of(entry: &HistoryEntry) -> (&str, &str) {
     }
 }
 
-/// Replaying from a checkpoint at every event boundary yields the rest of
-/// the full replay, including cuts inside an open output and between its
-/// calls.
 fn assert_checkpoints_match(context: &ContextHistory) {
     let whole = project_context_history(context).unwrap();
     for (kept, entry) in whole.iter().enumerate().skip(1) {

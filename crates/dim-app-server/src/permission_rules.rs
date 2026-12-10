@@ -1,14 +1,12 @@
-//! The user's command rules: the `permission` Settings source, its management
-//! methods, and the Session binding of Permission's `CommandRules`.
 use crate::{
     methods::ManagementMethods,
     protocol::Empty,
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService},
+    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
 };
 use dim_agent_capabilities::{
     host::{HostError, HostFuture},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
-    permission::{CommandRules, ReadCommandRules},
+    permission::{PermissionRules, ReadCommandRules},
 };
 use dim_agent_runtime::{AgentBuilder, Names};
 use dim_agent_types::{COMMAND_SEPARATORS, CommandRule};
@@ -18,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// User scope only: no project file can grant itself a rule.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PermissionSettings {
@@ -43,26 +40,26 @@ impl BusinessDocument for PermissionSettings {
     }
 }
 
-/// Registers the Session part; the host registers `PermissionRulesPlugin`
-/// with its Settings.
 pub fn install(builder: &mut AgentBuilder) {
     crate::register_names(builder.catalog_mut());
     builder.require_feature(
-        dim_agent_runtime::Feature::new("CommandRules").session("CommandRules", |names| {
-            Ok(Box::new(CommandRulesPlugin::new(names)?))
-        }),
+        dim_agent_runtime::Feature::new("PermissionRulesSession")
+            .session("PermissionRulesSession", |names| {
+                Ok(Box::new(PermissionRulesSession::new(names)?))
+            }),
     );
 }
 
-/// Reads the user source on each call; nothing is cached.
-struct SettingsRules(Arc<SettingsService>);
+struct SettingsRules(Arc<Settings>);
 impl ReadCommandRules for SettingsRules {
     fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
         Box::pin(async move {
-            match self
-                .0
-                .read::<PermissionSettings>(SettingsScope::User, &cancel)
-                .await
+            match crate::settings::read_typed::<PermissionSettings>(
+                &self.0,
+                SettingsScope::User,
+                &cancel,
+            )
+            .await
             {
                 Ok(snapshot) => Ok(snapshot.document.command_rules),
                 Err(SettingsError::Cancelled) => {
@@ -74,23 +71,21 @@ impl ReadCommandRules for SettingsRules {
     }
 }
 
-struct CommandRulesPlugin {
-    host: Key<CommandRules>,
-    face: Key<dyn rutis_bridge::session::HostDispatch>,
-    settings: Key<SettingsService>,
+struct PermissionRulesSession {
+    settings: Key<Settings>,
+    rules: Key<PermissionRules>,
 }
-impl CommandRulesPlugin {
+impl PermissionRulesSession {
     fn new(names: &Names<'_>) -> Result<Self, Error> {
         Ok(Self {
-            host: names.key()?,
-            face: names.named("commandRules")?,
             settings: names.key()?,
+            rules: names.key()?,
         })
     }
 }
-impl DynPlugin for CommandRulesPlugin {
+impl DynPlugin for PermissionRulesSession {
     fn name(&self) -> &str {
-        "CommandRules"
+        "PermissionRulesSession"
     }
     fn injects(&self) -> Vec<TypeKey> {
         vec![self.settings.erase()]
@@ -98,12 +93,8 @@ impl DynPlugin for CommandRulesPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
-            let rules = Arc::new(CommandRules(Arc::new(SettingsRules(settings))));
-            ctx.provide_at(self.host.clone(), rules.clone())?;
-            ctx.provide_at(
-                self.face.clone(),
-                rules as Arc<dyn rutis_bridge::session::HostDispatch>,
-            )?;
+            let rules = Arc::new(PermissionRules::new(Arc::new(SettingsRules(settings))));
+            ctx.provide_at(self.rules.clone(), rules)?;
             Ok(Effect::Done)
         })
     }
@@ -136,9 +127,8 @@ fn error(error: SettingsError) -> RpcError {
     RpcError::app(-32000, kind, error.to_string())
 }
 
-/// Process owner of the `permission` source and its management methods.
 pub struct PermissionRulesPlugin {
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     methods: Key<ManagementMethods>,
 }
 impl PermissionRulesPlugin {
@@ -160,8 +150,9 @@ impl DynPlugin for PermissionRulesPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
-            settings.register::<PermissionSettings>(ctx)?;
-            methods.register(
+            crate::settings::register_typed::<PermissionSettings>(&settings, ctx)?;
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "permission",
                 ["permission.rules", "permission.set_rules"]
@@ -181,10 +172,13 @@ impl DynPlugin for PermissionRulesPlugin {
                         match method.as_str() {
                             "permission.rules" => {
                                 let _: Empty = params(value)?;
-                                let snapshot = settings
-                                    .read::<PermissionSettings>(SettingsScope::User, &stopping)
-                                    .await
-                                    .map_err(error)?;
+                                let snapshot = crate::settings::read_typed::<PermissionSettings>(
+                                    &settings,
+                                    SettingsScope::User,
+                                    &stopping,
+                                )
+                                .await
+                                .map_err(error)?;
                                 reply(RulesView {
                                     revision: snapshot.revision,
                                     command_rules: snapshot.document.command_rules,
@@ -198,15 +192,15 @@ impl DynPlugin for PermissionRulesPlugin {
                                 if let Err(SettingsError::Invalid(reason)) = document.validate() {
                                     return Err(RpcError::invalid(reason));
                                 }
-                                let snapshot = settings
-                                    .update(
-                                        SettingsScope::User,
-                                        &p.expected_revision,
-                                        document,
-                                        &stopping,
-                                    )
-                                    .await
-                                    .map_err(error)?;
+                                let snapshot = crate::settings::replace_typed(
+                                    &settings,
+                                    SettingsScope::User,
+                                    &p.expected_revision,
+                                    document,
+                                    &stopping,
+                                )
+                                .await
+                                .map_err(error)?;
                                 reply(Revision {
                                     revision: snapshot.revision,
                                 })

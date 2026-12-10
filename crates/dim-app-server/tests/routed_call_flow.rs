@@ -1,11 +1,4 @@
 #![cfg(unix)]
-//! A routed call by id against a minimal host that has only the offline model
-//! catalog: Agents admits the Session, so the load-and-hold path of ADR 027 D5
-//! is the production one (#2127).
-//!
-//! Unix only: the host listens on a Unix socket. `scripts/test-windows-native.mjs`
-//! compiles `dim-cli --lib` and the two flow targets it names, so Windows never
-//! builds this file.
 
 use dim_agent_capabilities::defaults;
 use dim_agent_runtime::SessionLines;
@@ -19,8 +12,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-/// A process row that hands its context to the test, so the test speaks to the
-/// assembly as a plugin of another language would.
 struct Probe(Arc<OnceLock<Ctx>>);
 
 impl DynPlugin for Probe {
@@ -72,7 +63,6 @@ impl Rig {
         let mut builder = AgentBuilder::new(AgentConfig::default());
         defaults::mock_hosts(&mut builder);
         defaults::install(&mut builder);
-        // A face the catalog shares but this profile does not install.
         builder
             .catalog_mut()
             .register_shared_instance("notInstalled", "branch");
@@ -198,6 +188,34 @@ async fn an_uninstalled_service_answers_no_service_after_the_line() {
         no_line["error"]["code"], "no_line",
         "the line is selected before the service: {no_line}"
     );
+    let head = rig
+        .call(
+            "call",
+            json!({
+                "sessionId": id,
+                "service": "timelineStore",
+                "method": "head",
+                "args": [{"sessionId": id, "branchId": "main"}],
+            }),
+        )
+        .await;
+    assert_eq!(head["ok"], true, "timelineStore.head routes: {head}");
+    let commits = rig
+        .call(
+            "call",
+            json!({
+                "sessionId": id,
+                "service": "timelineStore",
+                "method": "commits",
+                "args": [{"sessionId": id}],
+            }),
+        )
+        .await;
+    assert_eq!(commits["ok"], false, "{commits}");
+    assert_eq!(
+        commits["error"]["code"], "method_not_routable",
+        "timelineStore.commits takes a listener and is not routable: {commits}"
+    );
     rig.server.shutdown();
     rig.server.join().await.unwrap();
 }
@@ -235,9 +253,6 @@ async fn a_call_during_an_agents_restart_is_retryable() {
     });
     restarted.expect("Agents restarts");
     println!("transient={transient} answered={answered}");
-    // After the identity/session-scope refactor the index answers throughout
-    // the restart, so no transient is observed here; the mapping itself is
-    // pinned by `agents::sessions::tests::a_routed_call_during_an_index_replacement_is_transient`.
     let _ = transient;
     let retried = rig.call("call", call.clone()).await;
     assert_eq!(

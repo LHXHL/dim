@@ -1,5 +1,3 @@
-//! Client-owned ACP transport and protocol projection over the public App Server.
-
 pub mod auth;
 mod commands;
 mod config;
@@ -31,7 +29,6 @@ use tokio_util::{
 
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 
-/// Exclusive transport halves supplied by the native host.
 pub struct Io {
     pub reader: Box<dyn AsyncRead + Unpin + Send>,
     pub writer: Box<dyn AsyncWrite + Unpin + Send>,
@@ -46,12 +43,9 @@ struct Inputs {
     login: Option<auth::Login>,
 }
 
-/// One ACP connection, its independent native connection and owned work.
 pub struct AcpGateway(Mutex<Option<Inputs>>);
 
 impl AcpGateway {
-    /// `version` is the identity `initialize` advertises for this build, the
-    /// label the native CLI reports.
     pub fn new(
         client: Client,
         io: Io,
@@ -231,7 +225,6 @@ async fn serve(
     stop.cancel();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), mcp.close()).await;
     tasks.close();
-    // Login waiters can cancel their owned pending attempts while RPC is live.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), tasks.wait()).await;
     native_stop.cancel();
     native_tasks.close();

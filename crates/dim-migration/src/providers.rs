@@ -37,7 +37,6 @@ fn digest(value: &impl serde::Serialize) -> Result<String, String> {
     ))
 }
 
-/// The target record for `provider_id`, parsed and validated by Provider.
 fn read_target(
     connection: &Connection,
     provider_id: &str,
@@ -46,8 +45,6 @@ fn read_target(
         .map_err(|_| Error::Object("Unreadable native provider is preserved".into()))
 }
 
-/// Keep a provider record a previous run imported for the selections that
-/// name it; an unreadable record keeps its read error for that row.
 fn remember_target(
     connection: &Connection,
     provider_id: &str,

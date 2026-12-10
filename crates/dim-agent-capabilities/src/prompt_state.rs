@@ -4,7 +4,6 @@ use std::{
     sync::Arc,
 };
 
-/// Scope origins survive revocation; only the fixed branch ancestry establishes visibility.
 pub(crate) fn scope_is_visible(scope: &PromptScope, branch: &str, ancestors: &[String]) -> bool {
     let (PromptScope::Branch { timeline }
     | PromptScope::Turn { timeline, .. }
@@ -12,7 +11,6 @@ pub(crate) fn scope_is_visible(scope: &PromptScope, branch: &str, ancestors: &[S
     timeline == branch || ancestors.contains(timeline)
 }
 
-/// Rebuildable prompt state. Loading and publication belong to capabilities.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PromptSnapshot {
     pub configuration: Option<ModelConfiguration>,

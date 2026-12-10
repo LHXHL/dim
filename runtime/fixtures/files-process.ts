@@ -25,19 +25,20 @@ export default definePlugin({
   provides: {},
   async apply(ctx, config: { gate?: { host: string; port: number } }) {
     const files = ctx.use<PluginFiles>('pluginFiles')
-    await ctx.use<ManagementMethods>('managementMethods').register(
+    const methods = ctx.use<ManagementMethods>('managementMethods')
+    await methods.register(
       'files',
       ['read', 'write', 'hold', 'missing', 'invalid', 'bytes', 'envelope', 'large_text', 'list', 'remove', 'invalid_names', 'directory', 'pinned', 'absent', 'stream', 'failed_stream', 'cancel_stream'].map(name => ({
         name: `files.${name}`,
         mutating: ['write', 'hold', 'bytes', 'large_text', 'remove', 'directory', 'stream', 'failed_stream', 'cancel_stream'].includes(name),
         interruption: 'drain', progress: ['hold', 'cancel_stream'].includes(name),
       })),
-      async (call, cancelled, progress) => {
+      async (call) => {
         if (call.method === 'files.cancel_stream') {
-          progress({ phase: 'started' })
+          await methods.progress(call.callId, { phase: 'started' })
           const stop = Promise.withResolvers<Uint8Array | null>()
           const abort = () => stop.reject(new Error('cancelled'))
-          void cancelled.then(abort, abort)
+          void methods.cancelled(call.callId).then(c => { if (c) abort() }, abort)
           return { kind: 'value', value: await files.write({ name: 'media/work/input.bin' }, async () => stop.promise) }
         }
         if (call.method === 'files.stream' || call.method === 'files.failed_stream') {
@@ -112,7 +113,7 @@ export default definePlugin({
             const socket = createConnection(gate)
             try {
               await once(socket, 'connect')
-              progress({ phase: 'started' })
+              await methods.progress(call.callId, { phase: 'started' })
               await once(socket, 'data')
               return { text: 'settled public process text', value: { ok: true, value: null } }
             } finally { socket.destroy() }

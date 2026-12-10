@@ -13,9 +13,6 @@ use std::{num::NonZeroU64, sync::Arc};
 #[serde(deny_unknown_fields)]
 pub(super) struct Summary {
     pub ordinary: Contribution,
-    /// Serialized bytes of provider response records this history hands back on
-    /// the official route, beyond the plain content counted in `ordinary`.
-    /// Absent in statistics written before split accounting.
     #[serde(default, skip_serializing_if = "zero")]
     pub replay_bytes: u64,
     #[serde(default)]

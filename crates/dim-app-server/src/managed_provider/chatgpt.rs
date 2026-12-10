@@ -61,7 +61,6 @@ pub(super) struct ChatGpt {
     leases: Arc<Leases>,
     stop: CancellationToken,
     admission: Mutex<()>,
-    /// Serializes this provider's account reads, token requests and writes.
     queue: Arc<tokio::sync::Mutex<()>>,
     tasks: TaskTracker,
 }
@@ -151,7 +150,6 @@ struct RemoteModel {
     input_modalities: Option<serde_json::Value>,
 }
 
-/// The effort values `POST /v1/responses` accepts for this route (#2189).
 const ACCEPTED_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 fn declared_efforts(levels: Option<&serde_json::Value>) -> Vec<String> {
@@ -193,12 +191,6 @@ fn declared_modalities(value: Option<&serde_json::Value>) -> Vec<String> {
 
 fn project_remote_model(model: &RemoteModel) -> (CatalogCapabilities, Option<ModelMetadata>) {
     let mut efforts = declared_efforts(model.supported_reasoning_levels.as_ref());
-    // The picker's choices and the implicit default must stay inside what the
-    // model's actual request path accepts (#2189): the aimux Responses model
-    // drops an effort outside its per-slug table with a warning that fails
-    // the turn, so a level the route would reject is never offered, whatever
-    // the account catalog declares. A slug the table does not constrain is
-    // not filtered. The declared order is kept either way.
     if let Some(accepted) = model
         .slug
         .as_deref()
@@ -333,7 +325,6 @@ impl ChatGpt {
             .into_owned())
     }
 
-    /// Writes `state` only while the file still holds `expected`'s revision.
     async fn commit(&self, expected: Option<(Uuid, u64)>, state: &Store) -> Result<()> {
         let path = self.path().await?;
         let bytes = serde_json::to_vec(state).map_err(|_| ManagedError::InvalidStore)?;

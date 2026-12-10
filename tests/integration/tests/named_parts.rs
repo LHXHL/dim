@@ -1,5 +1,3 @@
-//! Rust parts that depend on names only (plugin contract P2): no layer type,
-//! no scope, no group in the part. Where the row is placed decides.
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::{
@@ -15,7 +13,6 @@ use std::time::Duration;
 
 type Log = Arc<Mutex<Vec<String>>>;
 
-/// Records the Session it runs in.
 struct SessionPart {
     log: Log,
     identity: Key<SessionScope>,
@@ -47,7 +44,6 @@ impl DynPlugin for SessionPart {
     }
 }
 
-/// Records the branch it runs in, reading a Session and a branch name.
 struct BranchPart {
     log: Log,
     session: Key<SessionScope>,
@@ -80,11 +76,11 @@ impl DynPlugin for BranchPart {
             let session = ctx.require_at(&self.session)?;
             let branch = ctx.require_at(&self.branch)?;
             let timeline = ctx.require_at(&self.timeline)?;
-            assert_eq!(session.session_id(), branch.session_id());
+            assert_eq!(session.session_id(), branch.identity().session_id);
             self.log.lock().unwrap().push(format!(
                 "branch {}/{} at {}",
-                branch.session_id(),
-                branch.branch_id(),
+                branch.identity().session_id,
+                branch.identity().branch_id,
                 timeline.sequence()
             ));
             Ok(Effect::Done)
@@ -92,8 +88,6 @@ impl DynPlugin for BranchPart {
     }
 }
 
-/// A Session service a Session part provides by name and a branch part
-/// injects by name: each Session's branches see their own Session's copy.
 struct Greeting(String);
 struct GreetingPart {
     greeting: Key<Greeting>,
@@ -150,18 +144,16 @@ impl DynPlugin for GreetedPart {
         Box::pin(async move {
             let greeting = ctx.require_at(&self.greeting)?;
             let branch = ctx.require_at(&self.branch)?;
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("{} in {}", greeting.0, branch.session_id()));
+            self.log.lock().unwrap().push(format!(
+                "{} in {}",
+                greeting.0,
+                branch.identity().session_id
+            ));
             Ok(Effect::Done)
         })
     }
 }
 
-/// A service that crosses languages: provided in each Session at its
-/// dispatcher's key, as a row of another language provides it, and read
-/// there by a branch part through the catalog.
 struct Greeter(String);
 impl rutis_bridge::session::HostDispatch for Greeter {
     fn invoke(&self, _: &str, _: rutis_bridge::session::Value) -> rutis_bridge::session::Reply {
@@ -229,14 +221,13 @@ impl DynPlugin for GreeterReader {
             self.log.lock().unwrap().push(format!(
                 "{} for {}",
                 greeter.provider().unwrap(),
-                branch.session_id()
+                branch.identity().session_id
             ));
             Ok(Effect::Done)
         })
     }
 }
 
-/// A process service and its provider and consumer parts.
 struct Clock(u64);
 struct ClockPart;
 impl Plugin for ClockPart {
@@ -437,10 +428,6 @@ async fn a_rust_part_reads_a_crossing_name_at_its_catalog_key() {
     agent.close().await.unwrap();
 }
 
-/// A registered part's names are checked where an instance mounts it: a
-/// Session part reading a branch name fails that Session's creation as a
-/// build failure, and a process row reading a Session name fails its
-/// registration.
 #[tokio::test]
 async fn a_misplaced_part_fails_where_it_is_mounted_naming_the_group() {
     let log = Log::default();
@@ -482,8 +469,6 @@ async fn a_misplaced_part_fails_where_it_is_mounted_naming_the_group() {
     );
 }
 
-/// Waits in `apply` for work that never comes, until its generation is
-/// cancelled: rutis waits for `apply` to return and never aborts it.
 struct Stuck {
     identity: Key<SessionScope>,
 }

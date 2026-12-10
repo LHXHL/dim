@@ -1,4 +1,3 @@
-//! Provider configuration wire boundary; accepted operations drain on unload.
 use super::ProviderService;
 use crate::{
     methods::{ManagementMethods, SelectionScope},
@@ -122,7 +121,8 @@ pub(super) fn provide(
     methods: &ManagementMethods,
     provider: Arc<ProviderService>,
 ) -> Result<(), Error> {
-    methods.register(
+    ManagementMethods::register_handler(
+        methods,
         ctx,
         "provider",
         [

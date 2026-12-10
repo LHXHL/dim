@@ -1,8 +1,3 @@
-//! `provider.selection` reads one scope's row, and the selection CAS is per
-//! scope: the contract a client relies on when it writes the default a folder's
-//! next Session reads. A `cwd` reads only that scope's row and answers `null`
-//! when the folder has none; the workspace-over-global precedence is
-//! `configuration`'s, which a new Session resolves through `session.create`.
 use super::*;
 
 const PROVIDER: &str = "018ec73f-0000-7000-8000-0000000000aa";
@@ -81,7 +76,6 @@ async fn provider_selection_reads_only_the_scope_it_names() {
         "a request without a folder reads the global row"
     );
 
-    // A new Session resolves the folder's row first, then the global one.
     let in_folder = client
         .rpc("session.create", json!({"cwd":folder,"tools":[]}))
         .await;
@@ -93,8 +87,6 @@ async fn provider_selection_reads_only_the_scope_it_names() {
     assert_ok(&in_other);
     assert_eq!(in_other["result"]["model"]["modelId"], "beta");
 
-    // The CAS is per scope: the folder's third write is at its own version,
-    // and the global row's version cannot replace the folder's row.
     let advanced = client
         .rpc(
             "provider.select",

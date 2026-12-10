@@ -27,7 +27,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Modellliste konnte nicht aktualisiert werden: {reason}"
         }
         "Refreshing model list… · esc close" => "Modellliste wird aktualisiert… · Esc schließt",
-        // providers_panel.rs
         "Providers" => "Provider",
         "Enter open · Esc clear/close" => "Enter öffnen · Esc leeren/schließen",
         "↑↓/Tab move · Enter activate · Ctrl+R reread · Esc back" => {
@@ -58,7 +57,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "error" => "Fehler",
         "not connected" => "nicht verbunden",
         "Add custom provider" => "Eigenen Provider hinzufügen",
-        // oauth_view.rs
         "Checking account…" => "Prüfe Konto…",
         "Not signed in" => "Nicht angemeldet",
         "Signed in as {account}" => "Angemeldet als {account}",

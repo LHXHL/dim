@@ -49,7 +49,35 @@ export async function readByCalls(
     method: 'remove',
     args: [{ instanceId: 0 }],
   })
-  void [status, committed, loaderInstance, removed]
+  const waited = await scope.lineCall({
+    lineId: 'main',
+    service: 'wait',
+    method: 'wait',
+    args: [{ timeoutMs: 1000 }],
+  })
+  const waitReason: string = waited.reason
+  const ran = await scope.lineCall({
+    lineId: 'main',
+    service: 'codeModeLine',
+    method: 'run',
+    args: [{
+      outerCallId: 'call-1',
+      code: 'return 1;',
+      context: { turnId: 'turn-1', requestId: 'req-1', branchId: 'main' },
+    }],
+  })
+  const ranContent = ran.content
+  const hostDeclarations = await scope.call({
+    service: 'toolHost',
+    method: 'declarations',
+    args: [],
+  })
+  const hostOrder: 'concurrent' | 'exclusive' = await scope.call({
+    service: 'toolHost',
+    method: 'ordering',
+    args: [{ id: 'c1', name: 'read', input: {} }],
+  })
+  void [status, committed, loaderInstance, removed, waitReason, ranContent, hostDeclarations, hostOrder]
 
   // @ts-expect-error a service the route does not resolve is refused.
   void scope.lineCall({ lineId: 'main', service: 'inputQueueX', method: 'withdraw', args: [] })
@@ -66,13 +94,19 @@ export async function readByCalls(
   // @ts-expect-error a subscription an operation hands the caller is not routed.
   void scope.lineCall({ lineId: 'main', service: 'dispatcher', method: 'listen', args: ['n', [], (_e: unknown) => {}] })
   // @ts-expect-error an operation that needs a caller-side cancellation is not routed.
-  void scope.lineCall({ lineId: 'main', service: 'wait', method: 'wait', args: [] })
+  void scope.call({ service: 'toolHost', method: 'resolveWrite', args: [{ id: 'c1', name: 'write', input: {} }] })
+  // @ts-expect-error an operation that needs a caller-side cancellation is not routed.
+  void scope.lineCall({ lineId: 'main', service: 'permission', method: 'check', args: [] })
   // @ts-expect-error a Session service takes no lineId.
   void sessions.call({ sessionId, lineId: 'main', service: 'sessionLoader', method: 'remove', args: [{ instanceId: 0 }] })
   // @ts-expect-error a line call takes no Session id.
   void sessions.call({ lineId: 'main', service: 'timeline', method: 'sequence', args: [] })
   // @ts-expect-error `lineCall` takes no `sessionId`: it reaches its own Session only.
   void scope.lineCall({ sessionId, lineId: 'main', service: 'timeline', method: 'sequence', args: [] })
+  // @ts-expect-error codeModeLine.run requires outerCallId, code, and context.
+  void scope.lineCall({ lineId: 'main', service: 'codeModeLine', method: 'run', args: [{ code: 'return 1;' }] })
+  // @ts-expect-error codeModeLine is a line face, not a Session face.
+  void scope.call({ service: 'codeModeLine', method: 'run', args: [] })
   // @ts-expect-error `SessionScope.call` takes neither `lineId` nor `sessionId`.
   void scope.call({ sessionId, lineId: 'main', service: 'sessionLoader', method: 'remove', args: [{ instanceId: 0 }] })
 

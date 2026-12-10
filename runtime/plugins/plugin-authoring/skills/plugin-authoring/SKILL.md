@@ -61,7 +61,7 @@ const settings = {
   },
 }
 
-const tools = definePlugin({
+const tools = (source: any) => definePlugin({
   name: 'EchoTools',
   inject: ['toolRegistry', 'settings'],
   async apply(ctx: any) {
@@ -79,12 +79,12 @@ const tools = definePlugin({
           additionalProperties: false,
         },
       },
-      async (call: any) => {
+      async (call: any, cancelled: Promise<void>) => {
         if (typeof call.arguments.text !== 'string') {
           return { content: 'text must be a string', isError: true }
         }
-        const read = await store.read({ source: 'echo-plugin', scope: 'user' })
-        const prefix = read.ok ? read.value.document.prefix : ''
+        const doc = await store.read({ source, scope: 'user' }, () => cancelled)
+        const prefix = typeof doc?.prefix === 'string' ? doc.prefix : ''
         return { content: prefix + call.arguments.text }
       },
     )
@@ -95,8 +95,8 @@ export default definePlugin({
   name: 'EchoPlugin',
   inject: ['partRegistry', 'settings'],
   async apply(ctx: any) {
-    await ctx.use('settings').register(settings)
-    await ctx.use('partRegistry').registerDefinition('session', 'EchoTools', tools)
+    const source = await ctx.use('settings').register(settings)
+    await ctx.use('partRegistry').registerDefinition('session', 'EchoTools', tools(source))
   },
 })
 ```
@@ -115,7 +115,8 @@ Rules:
   may change). Give a secret such as an API key `"writeOnly": true` in its schema and list it in
   `userOnly`: `plugin config` then never shows or writes its value. Source names and files are unique on the host. Read the
   document when you need it, as the tool above does, so a changed value applies at once.
-  `read` returns `{ ok: true, value: { revision, document } }` or `{ ok: false, error }`.
+  `register` returns a `SourceId` (`{ instance, source }`); `read({ source, scope }, cancelled)`
+  returns the stored document directly and rejects on error.
 - **Lifetime.** Do no work at module top level besides imports and constants. Register in
   `apply`; registrations end when the plugin is reloaded, turned off or removed. Write
   diagnostics with `console.warn` / `console.error` (they go to Dim's log).

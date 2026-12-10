@@ -1,10 +1,5 @@
-//! The `compaction` settings source (#2235 PR 1b): the declared schema's
-//! write boundary, the defaults a reader sees, and the port the model
-//! stacks read through.
-
 use dim_agent_capabilities::compaction_settings::CompactionSettingsCell;
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
-use dim_agent_capabilities::methods::Owner as MethodOwner;
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
 use dim_agent_types::compaction_settings::{
@@ -16,9 +11,7 @@ use dim_app_server::grok_oauth::GrokOAuthPlugin;
 use dim_app_server::managed_provider::ManagedProvidersPlugin;
 use dim_app_server::methods::{ManagementMethods, ManagementMethodsPlugin};
 use dim_app_server::provider::{ModelPreferences, ProviderPlugin, ProviderService};
-use dim_app_server::settings::{
-    SettingsError, SettingsPlugin, SettingsScope, SettingsService, Writer,
-};
+use dim_app_server::settings::{Settings, SettingsPlugin, SettingsScope};
 use dim_app_server::settings_methods::SettingsMethodsPlugin;
 use dim_app_server::storage::SqliteStoragePlugin;
 use rutis::Ctx;
@@ -57,11 +50,16 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
         wait_active(&root, &views, Duration::from_secs(5), &cancel)
             .await
             .unwrap();
-        let settings = root.get::<SettingsService>().unwrap();
+        let settings = root.get::<Settings>().unwrap();
 
-        // defaults before any write: auto, no per-model entries
         let initial = settings
-            .read_declared(COMPACTION_SOURCE, SettingsScope::User, &cancel)
+            .read_user(
+                dim_app_server::settings::ReadUser {
+                    source: COMPACTION_SOURCE.into(),
+                    scope: SettingsScope::User,
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -70,22 +68,21 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
             "the schema fills the default document"
         );
 
-        // the write boundary accepts every valid shape
         let document = json!({"default": "40%", "models": {"p/m": 400000, "m": "128k", "bare/auto": "auto", "wide/m": "100%", "tiny/m": "0.05%", "exact/m": "100.0%", "cap/k": "900719925474k", "cap/plain": "999999999999999", "cap/m": "999999999m"}});
         let saved = settings
-            .update_declared(
-                COMPACTION_SOURCE,
-                SettingsScope::User,
-                &initial.revision,
-                document.clone(),
-                Writer::Client,
-                &cancel,
+            .replace_user(
+                dim_app_server::settings::ReplaceUser {
+                    source: COMPACTION_SOURCE.into(),
+                    scope: SettingsScope::User,
+                    expected_revision: initial.revision.clone(),
+                    document: document.clone(),
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
             )
             .await
             .unwrap();
         assert_eq!(saved.document, document, "valid values round-trip unchanged");
 
-        // the port serves the typed document with the fill applied
         let host = cell.host().expect("the row publishes the port");
         let typed = (host.0)(cancel.clone()).await.unwrap();
         assert_eq!(typed.default, CompactionWindowSpec::Percent(40.0));
@@ -96,14 +93,12 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
         assert_eq!(typed.spec_for("p", "m"), CompactionWindowSpec::Tokens(400_000));
         assert_eq!(typed.spec_for("other", "m"), CompactionWindowSpec::Tokens(128_000));
         assert_eq!(typed.spec_for("other", "missing"), CompactionWindowSpec::Percent(40.0));
-        // an explicit "auto" entry is a hit and overrides the non-auto default
         assert_eq!(typed.spec_for("bare", "auto"), CompactionWindowSpec::Auto);
         assert_eq!(
             shape_compaction_window(typed.spec_for("wide", "m"), 64_000),
             ShapedWindow::Shaped { tokens: 64_000, raised_from: None }
         );
 
-        // the write boundary rejects zero, over-100 percentages and malformed values
         for invalid in [
             json!({"default": 0}),
             json!({"default": "0"}),
@@ -134,51 +129,56 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
             json!({"unexpected": "auto"}),
         ] {
             let attempt = settings
-                .update_declared(
-                    COMPACTION_SOURCE,
-                    SettingsScope::User,
-                    &saved.revision,
-                    invalid.clone(),
-                    Writer::Client,
-                    &cancel,
+                .replace_user(
+                    dim_app_server::settings::ReplaceUser {
+                        source: COMPACTION_SOURCE.into(),
+                        scope: SettingsScope::User,
+                        expected_revision: saved.revision.clone(),
+                        document: invalid.clone(),
+                    },
+                    dim_agent_capabilities::host::cancelled_on(&cancel),
                 )
                 .await;
             assert!(
-                matches!(attempt, Err(SettingsError::Document(_))),
+                matches!(
+                    attempt,
+                    Err(dim_app_server::settings::SettingsFaceError::InvalidDocument { .. })
+                ),
                 "{invalid} must fail as a document violation: {:?}",
                 attempt.map(|read| read.document)
             );
         }
-        // The float cases fail the owner's check: the typed reader's strict
-        // integer decode rejects 400000.0, so no write the model stacks
-        // cannot read can be accepted (E2's choice: reject).
-        // nothing of the invalid writes landed
         let current = settings
-            .read_declared(COMPACTION_SOURCE, SettingsScope::User, &cancel)
+            .read_user(
+                dim_app_server::settings::ReadUser {
+                    source: COMPACTION_SOURCE.into(),
+                    scope: SettingsScope::User,
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
+            )
             .await
             .unwrap();
         assert_eq!(current.document, document);
         assert_eq!(current.revision, saved.revision);
 
-        // a CAS conflict is reported, not retried
         assert!(
             matches!(
                 settings
-                    .update_declared(
-                        COMPACTION_SOURCE,
-                        SettingsScope::User,
-                        &initial.revision,
-                        json!({"default": "auto"}),
-                        Writer::Client,
-                        &cancel,
+                    .replace_user(
+                        dim_app_server::settings::ReplaceUser {
+                            source: COMPACTION_SOURCE.into(),
+                            scope: SettingsScope::User,
+                            expected_revision: initial.revision.clone(),
+                            document: json!({"default": "auto"}),
+                        },
+                        dim_agent_capabilities::host::cancelled_on(&cancel),
                     )
                     .await,
-                Err(SettingsError::Conflict)
+                Err(dim_app_server::settings::SettingsFaceError::Conflict)
             ),
             "a stale revision conflicts"
         );
 
-        // the document lives in the native store by its source key
         let db = rusqlite::Connection::open(&database).unwrap();
         assert_eq!(
             db.query_row(
@@ -196,8 +196,6 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
     .unwrap();
 }
 
-/// `settings.sources` lists the compaction source with its user scope, the
-/// catalog entry clients discover it through (#2235 PR 1b).
 #[tokio::test]
 async fn the_compaction_source_is_listed_in_settings_sources() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -223,23 +221,19 @@ async fn the_compaction_source_is_listed_in_settings_sources() {
             .unwrap();
 
         let table = root.get::<ManagementMethods>().unwrap();
-        let provider = match table.owner("settings.sources") {
-            MethodOwner::Active(provider) => provider,
-            _ => panic!("settings.sources has no active provider"),
-        };
-        let listed = provider
-            .accept(
-                "settings.sources".to_owned(),
-                json!({}),
-                None,
-                CancellationToken::new(),
-                |_| {},
-            )
-            .unwrap()
-            .reply
-            .await
-            .unwrap()
-            .unwrap();
+        let listed = ManagementMethods::call(
+            &table,
+            "settings.sources".to_owned(),
+            json!({}),
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap()
+        .reply
+        .await
+        .unwrap()
+        .unwrap();
         let compaction = listed["sources"]
             .as_array()
             .unwrap()
@@ -252,12 +246,6 @@ async fn the_compaction_source_is_listed_in_settings_sources() {
     .await
     .unwrap();
 }
-/// A token or percentage window adopted after an explicit `auto` resets the
-/// auto-only explicit fact (`startup.rs`'s Tokens/Percent branches): the
-/// adopted metadata carries the window and no `autoCompactWindowExplicit`,
-/// so the startup shape of a token adoption matches one that never named
-/// `auto` (#2235 PR 1b). In-process because the wire projection of a
-/// `context/configured` event omits startup metadata.
 #[tokio::test]
 async fn a_token_window_after_an_explicit_auto_resets_the_explicit_fact() {
     let home = home();
@@ -322,8 +310,6 @@ async fn a_token_window_after_an_explicit_auto_resets_the_explicit_fact() {
         adopted.auto_compact_window_explicit,
         "explicit auto records the explicit fact"
     );
-    // A resume's shape: the CLI still carries the startup connection, and
-    // the adoption names the window this time.
     for window in [json!(128_000u64), json!("40%")] {
         let configuration = dim_agent_types::ModelConfiguration {
             provider_id: launch.model.provider_id.clone(),
@@ -366,11 +352,6 @@ async fn a_token_window_after_an_explicit_auto_resets_the_explicit_fact() {
     fs::remove_dir_all(home).unwrap();
 }
 
-/// `--resume <id> --model B` without `--autocompact` keeps the startup
-/// compaction choice the session already adopted (#2235 PR 1b E6): the
-/// explicit `auto` of the original launch survives the resume, and so does
-/// an explicit token window; a startup that names its own window still
-/// replaces the carried one.
 #[tokio::test]
 async fn a_resume_without_a_window_keeps_the_adopted_startup_compaction_choice() {
     let home = home();
@@ -398,15 +379,10 @@ async fn a_resume_without_a_window_keeps_the_adopted_startup_compaction_choice()
         provider: None,
         model_id: Some("startup-fixture".into()),
     };
-    // `--resume <id> --model B` without `--autocompact`: the target moves off
-    // the adopted model, so the startup record cannot come from the adopted
-    // model's own line and only the prefill carries it (#2235 PR 1b r4).
     let switched = || dim_app_server::protocol::ModelSelection {
         provider: None,
         model_id: Some("startup-other".into()),
     };
-    // The resume input a `--resume` launch carries: every startup field but
-    // the compaction window, which the user never passed.
     let resume_input = || {
         serde_json::from_value(json!({
             "connection": {"baseUrl": "http://127.0.0.1:1/v1", "apiFormat": "openai-compatible", "apiKey": "fixture"},
@@ -477,8 +453,6 @@ async fn a_resume_without_a_window_keeps_the_adopted_startup_compaction_choice()
             "{window}: a resume without a replacement window keeps the adopted choice"
         );
 
-        // A resume that does name a window replaces the carried choice, so
-        // the prefill must not survive the window input.
         let replaced = provider
             .startup_configuration(
                 switched(),

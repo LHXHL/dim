@@ -1,7 +1,7 @@
-use crate::{config::CodeModeConfig, host::NestedToolHost};
+use crate::{branch::CodeModeError, config::CodeModeConfig};
 use dim_agent_capabilities::{
-    host::{HostError, ToolExecutionContext},
-    tool_executor::NestedGate,
+    host::ToolExecutionContext,
+    tool_executor::{NestedGate, ToolExecutor},
 };
 use dim_agent_types::{JsonObject, ToolCall, ToolEffect, ToolResult};
 use rquickjs::{AsyncContext, AsyncRuntime, Function, Object, Promise, prelude::*};
@@ -57,23 +57,14 @@ const TOOLS_FACTORY: &str = r#"
 })
 "#;
 
-/// Runs one program in a fresh context. The context receives only the
-/// `tools` object; every child call goes through the branch's `ToolExecutor`
-/// with its pinned binding and Approval.
 pub(crate) async fn run_program(
-    executor: Arc<dyn NestedToolHost>,
+    executor: Arc<ToolExecutor>,
     config: Arc<CodeModeConfig>,
     outer_call_id: String,
     code: String,
     context: ToolExecutionContext,
     cancel: CancellationToken,
-) -> Result<ToolResult, HostError> {
-    if code.len() > config.max_code_bytes {
-        return Ok(ToolResult::error(format!(
-            "Code Mode program exceeds the {} byte code limit",
-            config.max_code_bytes
-        )));
-    }
+) -> Result<ToolResult, CodeModeError> {
     let timeout = Duration::from_millis(config.max_runtime_ms);
     let max_calls = config.max_calls;
     let deadline = Instant::now() + timeout;
@@ -95,13 +86,19 @@ pub(crate) async fn run_program(
     let calls = Arc::new(AtomicU64::new(0));
     let parallel = Arc::new(Semaphore::new(config.max_parallel_calls.max(1)));
     let child_cancel = cancel.child_token();
-    let gate = match executor.open(outer_call_id, context.clone(), child_cancel.clone()) {
+    let gate = match ToolExecutor::open(
+        &executor,
+        outer_call_id,
+        context.clone(),
+        child_cancel.clone(),
+    ) {
         Ok(gate) => gate,
         Err(error) => return Ok(ToolResult::error(error.to_string())),
     };
 
-    let runtime =
-        AsyncRuntime::new().map_err(|error| HostError::failed(format!("runtime: {error}")))?;
+    let runtime = AsyncRuntime::new().map_err(|error| CodeModeError::Runtime {
+        message: format!("runtime: {error}"),
+    })?;
     runtime.set_memory_limit(config.max_memory_bytes).await;
     let interrupted = child_cancel.clone();
     runtime
@@ -110,9 +107,12 @@ pub(crate) async fn run_program(
         })))
         .await;
 
-    let context_handle = AsyncContext::full(&runtime)
-        .await
-        .map_err(|error| HostError::failed(format!("context: {error}")))?;
+    let context_handle =
+        AsyncContext::full(&runtime)
+            .await
+            .map_err(|error| CodeModeError::Runtime {
+                message: format!("context: {error}"),
+            })?;
     let output_limit = config.max_output_bytes;
     let cancel_after = cancel.clone();
     let calls_after = calls.clone();

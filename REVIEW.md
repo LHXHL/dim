@@ -16,14 +16,14 @@ Match review depth to **what changes**, not diff size:
 
 ## 2. Separate Findings by Layer
 
-Classify every finding by **review layer** and **disposition** (`Blocking` or `Optional`, distinct from issue `P` labels and ADR 026 verification tiers):
+Classify every finding by **review layer** and **disposition** (`Blocking` or `Optional`, distinct from issue `P` labels and verification tiers in [build and verification rules](docs/rules/build-and-verification.md)):
 
 | Review layer | Scope | Required action | Forbidden |
 | --- | --- | --- | --- |
-| **Design** | Public promises, ownership, compatibility, permission/lifecycle rules, conflicts with accepted ADRs/designs | Settle contract or defer to owner first | Local workarounds; rewriting docs to ratify a patch |
+| **Design** | Public promises, ownership, compatibility, permission/lifecycle rules, conflicts with active rules, decisions, or requirements | Settle contract or defer to owner first | Local workarounds; rewriting docs to ratify a patch |
 | **Structure** | State/write ownership, active vs archive split, idempotency keys, cancel/recovery model, ablation | Challenge the premise generating complexity | Masking a broken invariant with flags, locks or special branches |
 | **Implementation** | Concrete bugs, races, wire/error mismatches, leaks, edge cases, missing or downgraded tests | State location, failure path and acceptance | Local patches when root cause sits in Design or Structure |
-| **Expression** | Wording, translation mirrors, naming, non-blocking cleanups | Mark `Optional` | Blocking merge unless a public contract is misstated |
+| **Expression** | Wording, naming, non-blocking cleanups | Mark `Optional` | Blocking merge unless a public contract is misstated |
 
 **Top-down gate:** while a blocking **Design** or **Structure** issue is open in an area, stop polishing Implementation or Expression there until upper layers converge.
 
@@ -42,7 +42,7 @@ Classify every finding by **review layer** and **disposition** (`Blocking` or `O
 Before posting a blocking **Implementation** finding, check:
 
 1. **Root layer:** isolated bug (Implementation), broken shared invariant (Structure), or missing contract rule (Design)?
-2. **Same-source sweep:** scan sibling paths, error tables and doc mirrors in the PR; report the whole class in one round.
+2. **Same-source sweep:** scan sibling paths and error tables in the PR; report the whole class in one round.
 3. **Fix layer:** would a local patch add state, locks, gates or branches to protect an earlier premise? Ask whether changing Design or Structure eliminates the class.
 
 **Escalation triggers — stop local fixes and escalate to Structure or Design when any fires:**

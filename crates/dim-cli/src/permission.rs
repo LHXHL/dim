@@ -1,20 +1,3 @@
-//! The permission operations of the CLI's clients, over existing App Server
-//! methods: the preset of the line the Session's conversation is on
-//! (`session.permission.get/update`), the user's command rules
-//! (`permission.rules/set_rules`) and "always allow" (F2 §5.4). Nothing here reads the terminal or prints: each operation
-//! returns what happened and the caller shows it. The App Server decides and
-//! enforces every call; a client only selects and writes.
-//!
-//! "Always allow" for a simple command:
-//!
-//! ```text
-//! always_command(call)            the simple exec/execute command; None: once only
-//!  └► proposed(command, typed)    the exact command, or a prefix of its words
-//!      └► AddRule / add_rule      permission.rules → permission.set_rules;
-//!          │                      a revision conflict reads again and retries
-//!          ├ Ok(Added | Present) ► allow(..), if the approval is still open
-//!          └ Err ► no answer: the approval stays open for once or deny
-//! ```
 use crate::{
     Result,
     client::{self, Client},
@@ -88,7 +71,6 @@ pub async fn select_preset(
     }
     Err("The Session's permissions kept changing; try again".into())
 }
-/// Maximum attempts for a write that can be retried against fresh state.
 const ATTEMPTS: usize = 3;
 
 pub fn parse_preset(value: &str) -> Result<PermissionPreset> {
@@ -108,7 +90,6 @@ pub fn name(preset: PermissionPreset) -> &'static str {
     }
 }
 
-/// The dispatched policy of `branch_id` and the version a change must expect.
 #[derive(Deserialize)]
 pub struct State {
     pub version: u64,
@@ -124,7 +105,6 @@ pub async fn read(client: &mut Client, session_id: &str, branch_id: &str) -> Res
         .await
 }
 
-/// Replaces only the preset; the tool lists that were read are kept.
 async fn update(
     client: &mut Client,
     session_id: &str,
@@ -149,19 +129,12 @@ async fn update(
     Ok(updated.version)
 }
 
-/// What [`switch`] did.
 pub enum Switch {
-    /// The line already had the preset; nothing was written.
     Unchanged,
-    /// The line has the preset from this version on.
     Switched(u64),
-    /// The line changed after the state the user saw; nothing was written.
-    /// Its state now.
     Conflict(State),
 }
 
-/// Switches `branch_id` from `seen`, the state the user decided on, so a
-/// version conflict is reported with the state read after it, never retried.
 pub async fn switch(
     client: &mut Client,
     session_id: &str,
@@ -181,9 +154,6 @@ pub async fn switch(
     }
 }
 
-/// Selects `preset` for `branch_id` whatever it was before, as a startup
-/// choice does: the preset does not depend on the read, so a version conflict
-/// reads again and retries.
 pub async fn select(
     client: &mut Client,
     session_id: &str,
@@ -203,8 +173,6 @@ pub async fn select(
     Err("The Session's permission preset kept changing; try again".into())
 }
 
-/// The policy a `permission/changed` event in its wire form gives, with the
-/// event's sequence.
 pub fn changed(event: &Value) -> Option<(u64, PermissionPolicy)> {
     if event["type"] != "permission" || event["name"] != "changed" {
         return None;
@@ -213,7 +181,6 @@ pub fn changed(event: &Value) -> Option<(u64, PermissionPolicy)> {
     Some((event["sequence"].as_u64()?, data.policy))
 }
 
-/// The user's command rules and the Settings revision a write must expect.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rules {
@@ -225,7 +192,6 @@ pub async fn rules(client: &mut Client) -> Result<Rules> {
     client.typed("permission.rules", json!({})).await
 }
 
-/// A request for the caller to send on its App Server connection.
 pub struct Request {
     pub method: &'static str,
     pub params: Value,
@@ -280,8 +246,6 @@ pub fn describe(rule: &CommandRule) -> String {
     )
 }
 
-/// A rule for `command`, which must be a simple command, as Permission
-/// matches only those.
 pub fn rule(
     command: &str,
     matching: CommandMatch,
@@ -298,8 +262,6 @@ pub fn rule(
     })
 }
 
-/// Whether two rules are the same rule. Commands compare word by word, as
-/// Permission matches them, so stored spacing is not an identity.
 pub fn same_rule(one: &CommandRule, other: &CommandRule) -> bool {
     one.decision == other.decision
         && one.matching == other.matching
@@ -309,12 +271,6 @@ pub fn same_rule(one: &CommandRule, other: &CommandRule) -> bool {
             .eq(other.command.split_whitespace())
 }
 
-/// The decision, the match and the command of a rule written as
-/// `DECISION MATCH COMMAND`, or `None` when the words do not spell one.
-///
-/// [`decision_name`] and [`match_name`] write the words this reads, so a
-/// match kind or a decision is named once and parses here. The command is
-/// only spelled back: [`rule`] is what accepts or refuses it.
 pub fn parse_rule_words(words: &[&str]) -> Option<(CommandRuleDecision, CommandMatch, String)> {
     let (decision, rest) = words.split_first()?;
     let (matching, command) = rest.split_first()?;
@@ -334,7 +290,6 @@ pub fn parse_rule_words(words: &[&str]) -> Option<(CommandRuleDecision, CommandM
     Some((decision, matching, command.join(" ")))
 }
 
-/// The list with `rule` appended, or `None` when an equal rule exists.
 fn with_rule(rules: &[CommandRule], rule: &CommandRule) -> Option<Vec<CommandRule>> {
     let present = rules.iter().any(|existing| same_rule(existing, rule));
     (!present).then(|| {
@@ -344,33 +299,23 @@ fn with_rule(rules: &[CommandRule], rule: &CommandRule) -> Option<Vec<CommandRul
     })
 }
 
-/// What adding a rule did.
 pub enum Added {
-    /// Written; the list stored now.
     Added(Rules),
-    /// An equal rule was already in the list; nothing was written.
     Present,
 }
 
-/// Where [`AddRule`] stands after a reply.
 pub enum Step {
-    /// Send this request and pass its reply to [`AddRule::reply`].
     Send(Request),
     Done(Result<Added>),
 }
 
-/// Adding a rule as requests and replies, for a caller that multiplexes its
-/// connection; [`add_rule`] runs it call by call. The rule does not depend
-/// on the others, so a revision conflict reads again and retries.
 pub struct AddRule {
     rule: CommandRule,
     attempts: usize,
-    /// The list sent with `permission.set_rules`, while that is outstanding.
     writing: Option<Vec<CommandRule>>,
 }
 
 impl AddRule {
-    /// The rule to add and the first request: `permission.rules`.
     pub fn start(rule: CommandRule) -> (Self, Request) {
         let add = Self {
             rule,
@@ -384,7 +329,6 @@ impl AddRule {
         &self.rule
     }
 
-    /// The next step, given the reply to the request sent last.
     pub fn reply(&mut self, reply: Result<Value>) -> Step {
         let Some(sent) = self.writing.take() else {
             let current = match reply.and_then(|value| decode::<Rules>(value, "permission.rules")) {
@@ -417,8 +361,6 @@ impl AddRule {
     }
 }
 
-/// Adds `rule` to the user's command rules, for a caller that waits for each
-/// reply.
 pub async fn add_rule(client: &mut Client, rule: CommandRule) -> Result<Added> {
     let (mut add, mut request) = AddRule::start(rule);
     loop {
@@ -430,17 +372,11 @@ pub async fn add_rule(client: &mut Client, rule: CommandRule) -> Result<Added> {
     }
 }
 
-/// What removing a rule did.
 pub enum Removed {
-    /// `rule` is gone; `rules` is the list stored now.
     Removed { rule: CommandRule, rules: Rules },
-    /// The rules changed after the list the user saw; nothing was written.
-    /// The list now.
     Conflict(Rules),
 }
 
-/// Removes the rule at `index` of `seen`, the list the user chose from, so a
-/// revision conflict is reported with the list read after it, never retried.
 pub async fn remove_rule(client: &mut Client, seen: &Rules, index: usize) -> Result<Removed> {
     if index >= seen.command_rules.len() {
         return Err("No such rule in the list".into());
@@ -463,9 +399,6 @@ pub async fn remove_rule(client: &mut Client, seen: &Rules, index: usize) -> Res
     }
 }
 
-/// The command an "always" answer may turn into an allow rule: a simple
-/// command of `exec` or `execute`, the tools F2 names. The request carries no
-/// risk category; a rule for another tool would never match.
 pub fn always_command(call: &ApprovalCallView) -> Option<&str> {
     if !matches!(call.name.as_str(), "exec" | "execute") {
         return None;
@@ -477,9 +410,6 @@ pub fn always_command(call: &ApprovalCallView) -> Option<&str> {
         .then_some(command.as_str())
 }
 
-/// The allow rule an "always" answer proposes for `command`: `typed` empty
-/// keeps the exact command, its leading words make a prefix rule, anything
-/// else proposes none.
 pub fn proposed(command: &str, typed: &str) -> Option<CommandRule> {
     let words: Vec<_> = command.split_whitespace().collect();
     let chosen: Vec<_> = typed.split_whitespace().collect();
@@ -497,8 +427,6 @@ pub fn proposed(command: &str, typed: &str) -> Option<CommandRule> {
     })
 }
 
-/// The answer that allows an approval once its rule is in place; a failed
-/// rule write leaves the approval open for a once or deny answer.
 pub fn allow(session_id: &str, branch_id: &str, request_id: &str) -> Request {
     Request {
         method: "approval.respond",

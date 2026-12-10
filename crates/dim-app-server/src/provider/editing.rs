@@ -1,4 +1,3 @@
-//! Connection admission preserves omitted secrets and commits one partial update.
 use super::*;
 use crate::model_catalog::FieldUpdate;
 
@@ -48,8 +47,6 @@ pub struct CreateProvider {
     pub connection: ConnectionInput,
     pub models: Vec<ModelEntry>,
     pub enabled: bool,
-    /// The prefix this Provider's listed ids carry, to the same rule as the
-    /// patch: trimmed, and an empty one is the same statement as none.
     #[serde(default)]
     pub glued_prefix: Option<String>,
 }
@@ -83,25 +80,16 @@ pub struct ProviderPatch {
     pub base_url: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub enabled: Option<bool>,
-    /// `{"action": "keep"}` is the boundary's "no change", the same as an
-    /// omitted credential, so `is_empty`, `changes_endpoint` and `apply` never
-    /// read a kept credential as a change.
     #[serde(default, deserialize_with = "credential_change")]
     pub credential: Option<CredentialUpdate>,
     #[serde(default, deserialize_with = "header_updates")]
     pub headers: Option<Vec<HeaderUpdate>>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub network: Option<NetworkPatch>,
-    /// The prefix this Provider's listed ids carry: `null` clears it and an
-    /// omitted field leaves the stored statement alone.
     #[serde(default, deserialize_with = "optional_non_null")]
     pub glued_prefix: Option<Option<String>>,
 }
 
-/// A prefix as a record stores it. It is stated so that it is stripped, so a
-/// blank statement and a cleared one say the same thing; creation and the
-/// partial update read the field the same way, since both state what a
-/// provider's ids carry.
 fn stated_prefix(glued_prefix: Option<String>) -> Option<String> {
     glued_prefix
         .map(|prefix| prefix.trim().to_owned())
@@ -148,8 +136,6 @@ pub struct NetworkPatch {
     pub timeout_ms: Option<FieldUpdate<std::num::NonZeroU64>>,
 }
 
-/// Reads a patch's credential, where a kept one is no change: the field is
-/// `None` for `{"action": "keep"}` and for an omitted credential alike.
 fn credential_change<'de, D>(deserializer: D) -> Result<Option<CredentialUpdate>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -241,11 +227,6 @@ impl ProviderPatch {
             && self.glued_prefix.is_none()
     }
 
-    /// Whether the patch changes the endpoint or the account the record
-    /// reaches: `baseUrl`, `credential` or non-empty `headers`, which can carry
-    /// the credential or an organisation route. A `network`-only change (a
-    /// proxy or a timeout) changes how the endpoint is reached, not what it
-    /// serves, so it saves alone and never needs a listing.
     fn changes_endpoint(&self) -> bool {
         self.base_url.is_some()
             || self.credential.is_some()
@@ -396,11 +377,6 @@ impl ProviderService {
             return Err(ProviderError::Conflict("Provider ID already exists".into()));
         }
         let mut models = input.models;
-        // A created Provider's models are the user's own descriptors, so the
-        // limits they state are declarations, not inherited defaults. The
-        // normalization mark belongs to the server's own override writes
-        // (#2189): no client descriptor is an override, so the input cannot
-        // carry it into the record.
         for model in &mut models {
             model.normalized_override = false;
             model.restore_service_tier();
@@ -646,8 +622,6 @@ impl ProviderService {
         }
     }
 
-    /// Applies a connection update and any required listing in the same
-    /// compare-and-set write. A failed listing leaves the connection unchanged.
     async fn update_connection(
         self: &Arc<Self>,
         provider_id: String,
@@ -688,8 +662,6 @@ impl ProviderService {
                 let (models, models_listed) = if !admitted.enabled {
                     (own_models.then(Vec::new), ModelsListed::Disabled)
                 } else if bundled_models {
-                    // The bundled catalog defines these models; a later
-                    // bundled update must still reach the record.
                     (None, ModelsListed::Bundled)
                 } else if !own_models {
                     (None, ModelsListed::Unsupported)

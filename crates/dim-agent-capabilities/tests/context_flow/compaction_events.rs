@@ -57,9 +57,6 @@ async fn snapshot_codecs_preserve_completed_compaction_even_when_saving_fails() 
                 _ => None,
             })
             .collect();
-        // One compaction replaces everything: the summary, then the running
-        // turn's pinned input (ContextCompaction §5.3, §5.9). A later
-        // preparation does not compact again on the regrowth rule (§5.6).
         assert!(matches!(compactions.as_slice(), [
                 ContextCompactionResult::Completed {
                     replacement,
@@ -188,12 +185,18 @@ impl DynPlugin for RewriteCompaction {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let source = Arc::new(Mutex::new(Vec::<Arc<AgentEvent>>::new()));
             let observed = source.clone();
-            dispatcher.subscribe_all(ctx, "test.compaction-history", move |event| {
-                observed.lock().unwrap().push(event);
-                Box::pin(async { Ok(()) })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.compaction-history".to_owned(),
+                vec!["*".to_owned()],
+                Arc::new(move |event| {
+                    observed.lock().unwrap().push(event);
+                    Box::pin(async { Ok(()) })
+                }),
+            )?;
             let current = self.edit.clone();
-            timeline.before(
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
                 ctx,
                 self.name(),
                 &["context/compaction"],

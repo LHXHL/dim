@@ -1,14 +1,3 @@
-//! Workspace tools, see `docs/architecture/rust-agent/plugins/WorkspaceTools.md`.
-//!
-//! `WorkspaceToolsOwner` (process) registers the Session part `WorkspaceTools`,
-//! which provides `S:ToolHost` executing `read` `write` `edit` `glob` `grep`
-//! `exec` `exec_stop`, and the branch parts `FileReads` and `BackgroundExec`.
-//! It holds the file-write coordinator: one lock domain for every Session it
-//! serves. Branch parts are looked up per call on the calling branch: `FileReads`
-//! for file tools and `BackgroundExec` for a command that moves to the
-//! background. Admission happened before a call reaches execution;
-//! `resolve_write` only prepares its target before admission. Nothing here
-//! decides permissions, approvals or sandboxes.
 pub mod background;
 pub mod exec;
 pub mod file_reads;
@@ -38,37 +27,22 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use std::{path::PathBuf, sync::Arc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-/// Host tools this capability provides.
 pub const TOOL_NAMES: [&str; 7] = ["read", "write", "edit", "glob", "grep", "exec", "exec_stop"];
 const OUTPUT_METHOD: &str = "session.exec.output";
-/// `session.exec.output.page`: the tail's sibling, reading the task's
-/// registered output file by byte cursor.
 const PAGE_OUTPUT_METHOD: &str = "session.exec.output.page";
-/// Default page `session.exec.output.page` serves; the owner clamps a
-/// caller's `limit` to its largest page.
 const OUTPUT_PAGE_BYTES: u64 = background::OUTPUT_PAGE_BYTES;
-/// The `session.files` namespace: the files an `@` mention offers.
 const FILES_NAMESPACE: &str = "session.files";
 const SEARCH_METHOD: &str = "session.files.search";
+const CHANGES_METHOD: &str = "session.files.changes";
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceToolsConfig {
-    /// Absolute root of command output files, `<output_root>/<session_id>/`.
     pub output_root: PathBuf,
-    /// The root boundary of a session's file tools, when a host configures
-    /// one. The product passes `None`: the tools keep their unbounded
-    /// resolution, and ADR 014's facts keep deciding file access.
     pub boundary: Option<files::FileToolBoundary>,
 }
 
-/// Re-exported for hosts that configure a boundary: the scenario evaluation
-/// harness.
 pub use files::FileToolBoundary;
 
-/// Installs WorkspaceTools: the process owner, which registers its Session and
-/// branch parts, and the parts themselves. The owner holds the file-write
-/// coordinator, one lock domain for every Session it serves, across their
-/// generations and its own, and hands it to each Session's part.
 pub fn install(builder: &mut AgentBuilder, config: WorkspaceToolsConfig) {
     let coordinator = Arc::<FileWriteCoordinator>::default();
     builder.plugin(move |names| {
@@ -83,10 +57,6 @@ pub fn install(builder: &mut AgentBuilder, config: WorkspaceToolsConfig) {
     builder.require_part("BackgroundExec");
 }
 
-/// The process plugin: it registers the Session part and both branch parts
-/// with the part registry, holds the file-write coordinator, and provides the
-/// one `MentionIndex` its Session parts read, so `session.files.search` and
-/// `workspace.files.search` share one walked index (WorkspaceTools §1).
 struct WorkspaceToolsOwner {
     parts: Key<PartRegistry>,
     config: WorkspaceToolsConfig,
@@ -115,8 +85,6 @@ impl DynPlugin for WorkspaceToolsOwner {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let parts = ctx.require_at(&self.parts)?;
-            // One index per process, read by every Session part this owner
-            // serves and by the App Server's sessionless search.
             ctx.provide_as::<mentions::MentionIndex>(Arc::new(mentions::MentionIndex::default()))?;
             let config = self.config.clone();
             let coordinator = self.coordinator.clone();
@@ -149,26 +117,16 @@ pub(crate) struct WorkspaceTools {
     host: HostInfo,
     cwd: PathBuf,
     output_dir: PathBuf,
-    /// SessionStore's output ownership (ADR 013); absent in hosts without
-    /// native storage, where no output has an owner.
     owner: Option<Arc<SessionFiles>>,
     session_id: String,
-    /// Collaboration members keep commands in the foreground: the leader
-    /// treats member idle as the end of a request, so a backgrounded command
-    /// would finish after its result. Member asynchronous execution is a
-    /// separate design.
     member: bool,
     tree: Arc<TimelineTree>,
     scope: Arc<SessionScope>,
     files: FileTools,
-    /// Cancelled on unload: new calls settle as reloading, running ones stop.
     lifecycle: CancellationToken,
-    /// Calls in flight, including a command being handed to BackgroundExec.
     calls: TaskTracker,
 }
 
-/// The ordering class of each workspace tool. Every name outside the three
-/// reads orders, including the ones this product does not mount today.
 fn tool_concurrency(name: &str) -> ToolConcurrency {
     match name {
         "read" | "glob" | "grep" => ToolConcurrency::Concurrent,
@@ -230,9 +188,6 @@ impl WorkspaceTools {
         Ok(result)
     }
 
-    /// ADR 013 D2: an output path the result hands to the model is registered
-    /// before that result leaves this part. The model's path is the file's
-    /// path; a registration failure fails the call.
     async fn register_output(&self, result: &ToolResult) -> Result<(), HostError> {
         let Some(owner) = &self.owner else {
             return Ok(());
@@ -268,9 +223,6 @@ impl ToolDriver for WorkspaceTools {
         definitions.push(exec::stop_definition());
         definitions
     }
-    /// The reads share a step; everything else here orders. `read`, `glob` and
-    /// `grep` change nothing another call of the batch can observe, while
-    /// `write`, `edit`, `exec` and `exec_stop` change files or processes.
     fn concurrency(&self, call: &ToolCall) -> ToolConcurrency {
         tool_concurrency(&call.name)
     }
@@ -287,10 +239,6 @@ impl ToolDriver for WorkspaceTools {
                 && let Some(path) = call.input.get("path").and_then(|value| value.as_str())
                 && !path.is_empty()
             {
-                // One effective home: the boundary's when configured, the
-                // platform's otherwise — the same home the executed tool
-                // resolves `~` against, so pre-admission resolution cannot
-                // disagree with execution.
                 let (cwd, home, path) = (
                     self.cwd.clone(),
                     self.files.home().to_owned(),
@@ -332,7 +280,6 @@ struct WorkspaceToolsPlugin {
     identity: Key<SessionScope>,
     tree: Key<TimelineTree>,
     methods: Key<SessionMethods>,
-    /// The owner's one walked index, shared with `workspace.files.search`.
     mentions: Key<mentions::MentionIndex>,
     config: WorkspaceToolsConfig,
     coordinator: Arc<FileWriteCoordinator>,
@@ -357,16 +304,11 @@ impl WorkspaceToolsPlugin {
         })
     }
 }
-/// A task read's line selection as the RPC answers it, by what the tree says
-/// about the line: a line that ended answers `branch_ended`, a branch id that
-/// names no line of this Session is an invalid request.
 fn line_face_error<'a>(
     scope: &'a dim_agent_runtime::SessionScope,
     line: &'a str,
 ) -> impl Fn(dim_agent_runtime::RouteError) -> RpcError + 'a {
     move |error| match dim_agent_runtime::line_selection(scope, line) {
-        // A line that ended answers ended; an id this Session does not hold is
-        // an invalid request.
         dim_agent_runtime::LineSelection::Ended => {
             RpcError::from(dim_agent_runtime::AgentError::BranchEnded(line.to_owned()))
         }
@@ -375,7 +317,6 @@ fn line_face_error<'a>(
             "session_invalid_input",
             "branchId names no line of this Session",
         ),
-        // A closing Session closes its lines: that failure keeps its own code.
         dim_agent_runtime::LineSelection::Live | dim_agent_runtime::LineSelection::Closing => {
             RpcError::from(error)
         }
@@ -398,9 +339,6 @@ impl DynPlugin for WorkspaceToolsPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            // Fail closed where the handle-based path operations do not
-            // exist: a configured boundary would silently degrade to the
-            // unbounded path, so the Session part refuses to construct.
             #[cfg(not(unix))]
             if self.config.boundary.is_some() {
                 return Err(rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
@@ -425,8 +363,6 @@ impl DynPlugin for WorkspaceToolsPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let cwd = PathBuf::from(&config.cwd);
             let output_dir = self.config.output_root.join(identity.session_id());
-            // A configured boundary is the file tools' home too: `~`
-            // resolves against it, never against the platform home.
             let home = self.config.boundary.as_ref().map_or_else(
                 || PathBuf::from(&host.home),
                 |boundary| boundary.home.clone(),
@@ -460,18 +396,36 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 owner.calls.wait().await;
                 Ok(())
             })?;
-            // The owner's one searched index, shared with
-            // `workspace.files.search`.
             let mentions = ctx.require_at(&self.mentions)?;
             let search_root = tools.cwd.clone();
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 FILES_NAMESPACE,
-                vec![MethodDecl::new(SEARCH_METHOD, false, Interruption::Report)],
-                Arc::new(move |call, _, _| {
-                    let MethodCall { params: value, .. } = call;
+                vec![
+                    MethodDecl::new(SEARCH_METHOD, false, Interruption::Report),
+                    MethodDecl::new(CHANGES_METHOD, false, Interruption::Report),
+                ],
+                Arc::new(move |call, cancel, _| {
+                    let MethodCall {
+                        method,
+                        params: value,
+                        ..
+                    } = call;
                     let (mentions, root) = (mentions.clone(), search_root.clone());
                     Box::pin(async move {
+                        if method == CHANGES_METHOD {
+                            #[derive(serde::Deserialize)]
+                            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                            struct ChangesParams {
+                                session_id: String,
+                            }
+                            let ChangesParams { session_id } = params(value)?;
+                            if session_id.is_empty() {
+                                return Err(RpcError::invalid("sessionId must not be empty"));
+                            }
+                            return reply(repository::workspace_changes(&root, &cancel).await?);
+                        }
                         #[derive(serde::Deserialize)]
                         #[serde(rename_all = "camelCase", deny_unknown_fields)]
                         struct Params {
@@ -500,7 +454,8 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 }),
             )?;
             let pending_tree = tools.tree.clone();
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 "session.exec.pending",
                 vec![MethodDecl::new(
@@ -514,7 +469,8 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 }),
             )?;
             let finished_tree = tools.tree.clone();
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 "session.exec.finished",
                 vec![MethodDecl::new(
@@ -528,7 +484,8 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 }),
             )?;
             let scope = tools.scope.clone();
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 OUTPUT_METHOD,
                 vec![
@@ -536,7 +493,11 @@ impl DynPlugin for WorkspaceToolsPlugin {
                     MethodDecl::new(PAGE_OUTPUT_METHOD, false, Interruption::Report),
                 ],
                 Arc::new(move |call, _, _| {
-                    let MethodCall { method, params: value, .. } = call;
+                    let MethodCall {
+                        method,
+                        params: value,
+                        ..
+                    } = call;
                     let identity = scope.clone();
                     Box::pin(async move {
                         if method == PAGE_OUTPUT_METHOD {
@@ -627,7 +588,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                     })
                 }),
             )?;
-            ctx.provide_at(self.host.clone(), Arc::new(ToolHost(tools)))?;
+            ctx.provide_at(self.host.clone(), Arc::new(ToolHost::new(tools)))?;
             Ok(Effect::Done)
         })
     }

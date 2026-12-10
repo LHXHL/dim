@@ -1,5 +1,3 @@
-//! Permission controls: the startup preset, `/approvals` and "always allow",
-//! against a scripted daemon and against the built App Server.
 use super::*;
 
 const PRESET_METHODS: [&str; 2] = ["session.permission.get", "session.permission.update"];
@@ -17,11 +15,6 @@ fn branch() -> Value {
     json!({"sessionId":"session","branchId":"main"})
 }
 
-/// A resumed launch writes the explicit preset on the line its attach reply
-/// names, never on a line read from the directory before the attach: the
-/// directory and the reply are one round trip apart (design §14). A refused
-/// write ends the launch before the startup `--model` is adopted on any line
-/// and before any turn runs.
 #[test]
 fn tui_resume_writes_the_explicit_permission_on_the_attached_line() {
     for fullscreen in [false, true] {
@@ -55,8 +48,6 @@ fn tui_resume_writes_the_explicit_permission_on_the_attached_line() {
                     let mut record = attach_record(&attach);
                     record["defaultBranch"] = json!({"branchId":"line-1","sequence":5});
                     wire.reply(&attach, record);
-                    // The attach's own read of the line comes first; the write
-                    // the launch asked for reads it again.
                     let mut reads = 0;
                     loop {
                         let request = wire.read_any();
@@ -104,8 +95,6 @@ fn tui_resume_writes_the_explicit_permission_on_the_attached_line() {
                             other => panic!("unexpected {other}: {request}"),
                         }
                     }
-                    // The refused write ends the launch: no model is adopted
-                    // and no turn runs.
                     while let Some(line) = wire.trailing_request() {
                         let request: Value = serde_json::from_str(&line).unwrap();
                         assert_ne!(
@@ -140,10 +129,6 @@ fn tui_resume_writes_the_explicit_permission_on_the_attached_line() {
     }
 }
 
-/// A resumed launch registers its leaf only once the launch preset is in
-/// force: another client cannot see the interface online, or address it for
-/// approvals, while the resumed line still carries its old policy
-/// (design §14).
 #[test]
 fn tui_resume_registers_its_leaf_after_the_launch_preset_is_applied() {
     let home = Home::new();
@@ -201,7 +186,6 @@ fn tui_resume_registers_its_leaf_after_the_launch_preset_is_applied() {
     daemon.join().unwrap();
 }
 
-/// One submitted turn that completes without tool calls.
 fn quiet_turn(wire: &mut Wire) {
     let submit = wire.read("session.submit");
     wire.reply(&submit, json!({"event":{}}));
@@ -528,8 +512,6 @@ fn permission_flag_selects_the_new_and_resumed_preset_with_version_checks() {
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("permission: full-access"));
 
-    // The resumed preset lands on the line the attach reply names, not on the
-    // line a directory read reported before it (design §14).
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         wire.hello(&[
@@ -925,10 +907,6 @@ fn interactive_approvals_list_switch_and_edit_rules_with_version_checks() {
     );
 }
 
-/// An OpenAI-compatible model for the built App Server: a user message
-/// `exec: COMMAND` asks for that `exec` call, and a tool result is answered
-/// with `tool said: CONTENT`. Replies depend only on the request, so a turn
-/// stopped after a denial may or may not ask again.
 struct Model {
     address: std::net::SocketAddr,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1038,7 +1016,6 @@ impl Drop for Model {
     }
 }
 
-/// The built App Server with a fixture model, in its own home and workspace.
 struct RealDaemon {
     home: Home,
     binary: String,
@@ -1289,12 +1266,10 @@ fn member_approval_in_line_mode_allows_rejection_during_loading_and_rechecks_an_
     }
 }
 
-/// A `permission.rules` reply.
 fn rules_reply(revision: &str, command_rules: Value) -> Value {
     json!({"revision": revision, "commandRules": command_rules})
 }
 
-/// One `CommandRule` as the owner reports it.
 fn command_rule(decision: &str, matching: &str, command: &str) -> Value {
     json!({"command": command, "match": matching, "decision": decision})
 }
@@ -1338,7 +1313,6 @@ fn permissions_list_prints_each_rule_and_the_notes_that_read_them() {
     );
     assert!(stderr.contains("deny wins over allow"), "{stderr}");
 
-    // An owner with no rule says so instead of printing nothing.
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         wire.hello(&RULE_METHODS);
@@ -1359,8 +1333,6 @@ fn permissions_list_prints_each_rule_and_the_notes_that_read_them() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // The command is one column: an owner's text that carries a newline or a
-    // tab cannot break the row into pieces.
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         wire.hello(&RULE_METHODS);
@@ -1450,8 +1422,6 @@ fn permissions_add_reports_a_rule_that_is_already_present() {
     .unwrap();
     let daemon = home.daemon(|wire| {
         wire.hello(&RULE_METHODS);
-        // The stored rule compares equal word by word, so nothing is
-        // written; the list is read again so the answer carries it.
         for _ in 0..2 {
             let read = wire.read("permission.rules");
             wire.reply(
@@ -1519,8 +1489,6 @@ fn permissions_remove_takes_the_whole_rule_as_one_argument() {
     );
 }
 
-/// A rule document the line prompt would refuse is refused here too, before
-/// anything is read or written.
 #[test]
 fn permissions_add_refuses_an_invalid_rule_document() {
     for (name, document) in [
@@ -1566,8 +1534,6 @@ fn permissions_add_refuses_an_invalid_rule_document() {
     }
 }
 
-/// A remove finds its rule by its words, so the owner's stored spacing is
-/// not an identity: the rule typed with different spacing is still removed.
 #[test]
 fn permissions_remove_matches_a_stored_rule_by_its_words() {
     let home = Home::new();
@@ -1614,8 +1580,6 @@ fn permissions_remove_refuses_a_rule_that_is_no_longer_listed() {
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         wire.hello(&RULE_METHODS);
-        // Another client removed the rule after this user saw it; a remove
-        // acts on the rule it names, and writes nothing when it is gone.
         let read = wire.read("permission.rules");
         wire.reply(
             &read,
@@ -1646,8 +1610,6 @@ fn permissions_remove_keeps_a_rule_another_client_added() {
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         wire.hello(&RULE_METHODS);
-        // The list the user saw changed, but the rule the remove names is
-        // still there: a change to another rule is not a conflict.
         let read = wire.read("permission.rules");
         wire.reply(
             &read,
@@ -1696,7 +1658,6 @@ fn permissions_remove_reports_a_write_another_client_raced() {
         );
         let write = wire.read("permission.set_rules");
         fail(wire, &write, "permission_rules_conflict");
-        // The list as it is now, which the answer carries.
         let read = wire.read("permission.rules");
         wire.reply(&read, rules_reply("r2", json!([])));
     });
@@ -1738,8 +1699,6 @@ fn permissions_needs_the_rule_methods() {
     );
 }
 
-/// A daemon that serves the rules but not the write method: the two writes
-/// name the kind they lack before reading input, and the list still works.
 #[test]
 fn permissions_refuse_a_read_only_daemon_but_still_list() {
     let home = Home::new();
@@ -1765,7 +1724,6 @@ fn permissions_refuse_a_read_only_daemon_but_still_list() {
         "{stderr}"
     );
 
-    // A path that does not exist: reading it first would be the error.
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         wire.hello(&["permission.rules"]);
@@ -1792,7 +1750,6 @@ fn permissions_refuse_a_read_only_daemon_but_still_list() {
     );
     assert!(!stderr.contains("missing-rule.json"), "{stderr}");
 
-    // The catalog read is served, so the list still prints.
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         wire.hello(&["permission.rules"]);
@@ -1819,8 +1776,6 @@ fn permissions_refuse_a_read_only_daemon_but_still_list() {
     );
 }
 
-/// The requests a terminal UI makes before its management panel opens: the
-/// Session attach, then the readings the interface asks for when it enters.
 fn rules_start(wire: &mut Wire) {
     wire.hello(&RULE_METHODS);
     let attach = wire.read("session.attach");
@@ -1849,7 +1804,6 @@ fn rules_drain(wire: &mut Wire) {
     }
 }
 
-/// Opens the Permissions panel and walks to its Command rules row.
 fn open_command_rules(terminal: &mut Terminal) {
     terminal.write(b"/permissions\r");
     terminal.until("Workspace write");
@@ -1860,7 +1814,6 @@ fn open_command_rules(terminal: &mut Terminal) {
     terminal.raw(b"\r");
 }
 
-/// An editor that turns the one-rule document into `git status`.
 fn rules_editor(home: &Home) -> PathBuf {
     let path = home.0.join("rules-editor.sh");
     fs::write(
@@ -1872,9 +1825,6 @@ fn rules_editor(home: &Home) -> PathBuf {
     path
 }
 
-/// `/permissions` reaches the Command rules area, which lists the rules with
-/// their states and detail, and Esc returns to the Permissions panel. A
-/// command wider than the panel is readable in full in the entry's detail.
 #[test]
 fn tui_permissions_panel_lists_command_rules_and_returns() {
     for fullscreen in [false, true] {
@@ -1916,16 +1866,12 @@ fn tui_permissions_panel_lists_command_rules_and_returns() {
         terminal.until("Matches only this command.");
         terminal.until("Allows a simple command that would otherwise ask.");
         terminal.until("Applies in every Session, in every workspace.");
-        // The hint paints each key and its label as separate spans.
         terminal.until("Ctrl+N");
         terminal.until("Ctrl+X");
-        // The row is one line and cuts the tail; the detail wraps the whole
-        // command, so the end of it is on screen once the entry is selected.
         for _ in 0..2 {
             terminal.raw(b"\x1b[B");
         }
         terminal.until("wide-tail");
-        // Esc returns to the Permissions panel the row was opened from.
         terminal.raw(b"\x1b");
         terminal.until("Workspace write");
         terminal.leave_command_bar();
@@ -1936,8 +1882,6 @@ fn tui_permissions_panel_lists_command_rules_and_returns() {
     }
 }
 
-/// Ctrl+N opens one rule in the editor and appends it; Ctrl+X asks, then
-/// removes the selected rule.
 #[test]
 fn tui_permissions_panel_adds_and_removes_command_rules() {
     for fullscreen in [false, true] {
@@ -1958,7 +1902,6 @@ fn tui_permissions_panel_adds_and_removes_command_rules() {
                     ]),
                 ),
             );
-            // The create reads the list immediately before the append.
             let request = wire.read("permission.rules");
             wire.reply(
                 &request,
@@ -1981,7 +1924,6 @@ fn tui_permissions_panel_adds_and_removes_command_rules() {
                 ])
             );
             wire.reply(&request, json!({"revision": "r2"}));
-            // The remove reads the list it names the rule from.
             let request = wire.read("permission.rules");
             wire.reply(
                 &request,
@@ -2018,10 +1960,8 @@ fn tui_permissions_panel_adds_and_removes_command_rules() {
         open_command_rules(&mut terminal);
         terminal.until("allow exact cargo test -p dim-cli");
         terminal.raw(b"\x0e");
-        // The list is drawn before the footer that names the addition.
         terminal.until("deny exact git status");
         terminal.until("Rule added: deny exact `git status`.");
-        // Ctrl+X asks about the selected rule first.
         terminal.raw(b"\x18");
         terminal.until("allow exact cargo test -p dim-cli? Enter confirm");
         terminal.raw(b"\r");
@@ -2036,8 +1976,6 @@ fn tui_permissions_panel_adds_and_removes_command_rules() {
     }
 }
 
-/// An editor that leaves the document as it found it, and keeps the copy it
-/// was given.
 fn inplace_editor(home: &Home, seen: &std::path::Path) -> PathBuf {
     let path = home.0.join("inplace-editor.sh");
     fs::write(
@@ -2049,8 +1987,6 @@ fn inplace_editor(home: &Home, seen: &std::path::Path) -> PathBuf {
     path
 }
 
-/// Ctrl+N opens a template nobody would keep, so saving it unchanged is
-/// plainly the example: the panel says `No change.` and nothing is written.
 #[test]
 fn tui_permissions_panel_opens_a_placeholder_template() {
     for fullscreen in [false, true] {
@@ -2092,7 +2028,6 @@ fn tui_permissions_panel_opens_a_placeholder_template() {
         assert_eq!(template["command"], "replace-with-a-command", "{template}");
         assert_eq!(template["match"], "prefix", "{template}");
         assert_eq!(template["decision"], "deny", "{template}");
-        // Esc leaves the rule panel for the one the row was opened from.
         terminal.raw(b"\x1b");
         thread::sleep(Duration::from_millis(200));
         terminal.leave_command_bar();
@@ -2103,8 +2038,6 @@ fn tui_permissions_panel_opens_a_placeholder_template() {
     }
 }
 
-/// A raced write writes nothing: the panel reports the conflict and shows
-/// the list read when it was found.
 #[test]
 fn tui_permissions_panel_reports_a_raced_remove() {
     let home = Home::new();
@@ -2136,7 +2069,6 @@ fn tui_permissions_panel_reports_a_raced_remove() {
     terminal.raw(b"\x18");
     terminal.until("deny prefix git push? Enter confirm");
     terminal.raw(b"\r");
-    // The list is drawn before the footer that reports the conflict.
     terminal.until("No entries.");
     terminal.until("Command rules changed since they were read; nothing was removed.");
     terminal.raw(b"\x1b");
@@ -2148,7 +2080,6 @@ fn tui_permissions_panel_reports_a_raced_remove() {
     daemon.join().unwrap();
 }
 
-/// A rule another surface writes appears on the next read, not before it.
 #[test]
 fn tui_permissions_panel_shows_a_rule_written_elsewhere_on_the_next_read() {
     let home = Home::new();
@@ -2164,7 +2095,6 @@ fn tui_permissions_panel_shows_a_rule_written_elsewhere_on_the_next_read() {
                 json!([command_rule("allow", "exact", "cargo test -p dim-cli")]),
             ),
         );
-        // Allow always, the line prompt or Web wrote a second rule.
         let request = wire.read("permission.rules");
         wire.reply(
             &request,
@@ -2201,10 +2131,6 @@ fn tui_permissions_panel_shows_a_rule_written_elsewhere_on_the_next_read() {
     daemon.join().unwrap();
 }
 
-/// `/permissions` with arguments opens the rule panel, which holds the line
-/// that says where arguments work until the user's first key there. A read
-/// slower than any notice keeps the line: the panel owns it, and it is drawn
-/// again with the list.
 #[test]
 fn tui_permissions_arguments_open_the_panel_and_are_not_ignored() {
     for fullscreen in [false, true] {
@@ -2214,7 +2140,6 @@ fn tui_permissions_arguments_open_the_panel_and_are_not_ignored() {
             rules_start(wire);
             wait_shown.recv_timeout(PATIENCE).unwrap();
             let request = wire.read("permission.rules");
-            // Well past the notice the terminal UI used to expire.
             thread::sleep(Duration::from_secs(3));
             wire.reply(
                 &request,
@@ -2232,8 +2157,6 @@ fn tui_permissions_arguments_open_the_panel_and_are_not_ignored() {
         terminal.write(b"/permissions allow prefix npm test\r");
         terminal.until("Use the line prompt or dimcode permissions.");
         terminal.until("deny prefix git push");
-        // The line is drawn after the list it arrived with, so this proves
-        // it survived the slow read rather than lingering from before it.
         terminal.until("Use the line prompt or dimcode permissions.");
         terminal.leave_command_bar();
         terminal.write(b"/exit\r");

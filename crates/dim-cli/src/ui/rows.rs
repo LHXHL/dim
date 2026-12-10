@@ -1,7 +1,3 @@
-//! The rows of the palette and the list panels: label, detail and key in
-//! columns shared by every row, under a panel title. Panels and the palette
-//! draw through these.
-
 use crate::ui::commands::Command;
 use crate::ui::i18n::t;
 use crate::ui::line_input::window;
@@ -18,26 +14,18 @@ const ESC_CLOSE: &str = "esc close";
 #[derive(Debug, Clone)]
 pub enum Kind {
     Heading,
-    /// A row of a plain list panel (sessions).
     Item,
     Command(&'static Command),
-    Skill {
-        reference: String,
-    },
+    Skill { reference: String },
 }
 
-/// One palette row: label (bold), detail, and the key that runs it at the
-/// right edge.
 #[derive(Debug, Clone)]
 pub struct Row {
     pub kind: Kind,
     pub label: String,
     pub detail: String,
     pub key: Option<String>,
-    /// Shown unbolded and faint with `(unavailable)` beside the label; still
-    /// runs, and the app says why it cannot.
     pub unavailable: bool,
-    /// An open Session: the device picker draws a status dot for it.
     pub active: bool,
 }
 
@@ -47,8 +35,6 @@ impl Row {
     }
 }
 
-/// A panel title without the `esc close` hint (forms say how to go back in
-/// their own hint row).
 pub fn title_plain(text: &str, inner: usize, p: &Palette) -> String {
     paint(
         &truncate_cells(text, inner),
@@ -78,20 +64,13 @@ pub fn title(text: &str, inner: usize, p: &Palette) -> String {
     format!("{styled}{}{}", " ".repeat(gap), fg(close, &p.faint))
 }
 
-/// The cells a title has for its text: the row minus the `esc close` hint
-/// and the gap before it. A caller that cuts its own text — a path keeps
-/// its tail — measures the same budget with this.
 pub fn title_room(inner: usize) -> usize {
     inner.saturating_sub(display_width(t(ESC_CLOSE)) + 2).max(1)
 }
 
-/// Column widths shared by every row, not just the visible window, so
-/// nothing shifts while scrolling.
 #[derive(Debug, Clone, Copy)]
 pub struct Columns {
-    /// Where details start, counted from the label.
     label: usize,
-    /// Whether rows reserve the two-cell active-status column.
     status: bool,
 }
 
@@ -129,7 +108,6 @@ impl Columns {
         }
     }
 
-    /// Where a row's detail starts, counted from the panel's first column.
     pub fn detail(&self) -> usize {
         ROW_INDENT + if self.status { STATUS_WIDTH } else { 0 } + self.label
     }
@@ -137,12 +115,8 @@ impl Columns {
 
 const UNAVAILABLE: &str = " (unavailable)";
 
-/// A row's inline editor state while it owns the detail column: the draft
-/// text replaces the detail and the cursor's byte offset in it places the
-/// caret (#2235 PR 1b).
 pub struct RowEdit {
     pub draft: String,
-    /// Byte offset of the cursor in `draft`.
     pub cursor: usize,
 }
 
@@ -155,17 +129,10 @@ impl RowEdit {
     }
 }
 
-/// One row in the shared columns: label (bold), detail (muted), key (keybind
-/// colour, at the right edge). An unavailable row carries its marker beside
-/// the label and is drawn unbolded and faint throughout, including on the
-/// selection highlight.
 pub fn panel_row(row: &Row, selected: bool, inner: usize, columns: Columns, p: &Palette) -> String {
     panel_row_caret(row, None, selected, inner, columns, p).0
 }
 
-/// [`panel_row`], and the caret's column inside the row when the row is
-/// inline-edited: the editor keeps one cell for a cursor at the end of the
-/// draft and scrolls sideways so the cursor always shows (#2235 PR 1b).
 pub fn panel_row_caret(
     row: &Row,
     edit: Option<&RowEdit>,
@@ -239,8 +206,6 @@ pub fn panel_row_caret(
     let available = room.saturating_sub(display_width(&label));
     let (detail, caret) = match edit {
         Some(edit) if available > gap => {
-            // The cursor window fills the detail column: the draft's own
-            // text scrolls, never the row around it.
             let (shown, column) = window(&edit.draft, edit.cursor, available - gap);
             (
                 format!("{}{}", " ".repeat(gap), shown),
@@ -260,7 +225,6 @@ pub fn panel_row_caret(
     (painted, caret)
 }
 
-/// The paint half of a row, shared by the plain and the edited path.
 #[expect(
     clippy::too_many_arguments,
     reason = "each painted part keeps its own style; the caller assembles them"

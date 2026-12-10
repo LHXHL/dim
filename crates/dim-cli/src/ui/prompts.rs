@@ -1,10 +1,3 @@
-//! Runtime prompts of the scrollback interface: the exit confirmation, tool
-//! permission requests and AskUser questions (ports of `prompts/model.ts`,
-//! `prompts/view.ts` and the overlay state machines they sit on).
-//!
-//! Each prompt is a small state value with a key handler returning an
-//! [`Effect`]; the app owns the side effects (RPCs, notices, exit).
-
 use std::{cell::Cell, collections::BTreeMap};
 
 use crate::model::session::PromptField;
@@ -22,31 +15,24 @@ use crate::ui::text::{display_width, truncate_cells, wrap_cells};
 use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::{Paint, fg, paint};
 
-/// What the external editor's draft is written as.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WriteTarget {
-    /// A new entry of the area.
     Create,
-    /// The area's own document, at the revision it was read at.
-    Area { revision: String },
-    /// One entry's document, at the revision it was read at, in the source
-    /// its row reports.
+    Area {
+        revision: String,
+    },
     Entry {
         id: String,
         source: Option<String>,
         revision: String,
     },
-    /// The input document of one entry's operation. A run always sends it,
-    /// so it has no revision and is never unchanged.
-    Run { id: String, source: Option<String> },
+    Run {
+        id: String,
+        source: Option<String>,
+    },
 }
 
 impl WriteTarget {
-    /// Whether this target and `other` are the same write target. The
-    /// revision a draft was read at is not part of what it is for: a kept
-    /// draft reopens at its own revision, whatever the area reports now.
-    /// The source is: two sources may list one id, and their drafts are not
-    /// each other's.
     pub fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Create, Self::Create) | (Self::Area { .. }, Self::Area { .. }) => true,
@@ -69,7 +55,6 @@ impl WriteTarget {
         }
     }
 
-    /// Whether `action`, sent for this target, reports its reply.
     pub fn is_written_by(&self, action: &crate::model::session::ManagementAction) -> bool {
         use crate::model::session::ManagementAction;
         match (self, action) {
@@ -96,21 +81,15 @@ impl WriteTarget {
     }
 }
 
-/// What a key did to a prompt.
 #[derive(Debug, PartialEq)]
 pub enum Effect {
-    /// Nothing for the app to do (the state may have changed).
     None,
-    /// The prompt wants to leave without answering anything.
     Close,
     UseSkill(String),
     Fork,
     Exit,
-    /// `Update now`: leave the interface and update.
     UpgradeNow,
-    /// Never offer this version again.
     UpgradeSkip(String),
-    /// Answer an approval request.
     Approval {
         request_id: String,
         branch_id: String,
@@ -126,18 +105,14 @@ pub enum Effect {
         call: Call,
     },
     Notice(String),
-    /// Switch to the stored session with this id.
     Resume(String),
-    /// Reload the session list.
     Refresh,
     RetryApproval {
         request_id: String,
         branch_id: String,
     },
     OpenPermissions,
-    /// Show this line's conversation and submit to it.
     FocusLine(String),
-    /// A `/timeline` key on the user message `row_id` of the shown line.
     Timeline {
         row_id: String,
         action: crate::ui::timeline_panel::TimelineAction,
@@ -147,30 +122,25 @@ pub enum Effect {
         action: &'static str,
     },
     Export(crate::export::Format),
-    /// Delete the stored Session `session_id`, which the picker labels `name`.
     DeleteSession {
         session_id: String,
         name: String,
     },
-    /// End this line, once the user confirmed it.
     EndLine {
         session_id: String,
         projection_id: u64,
         branch_id: String,
     },
-    /// Continue on this line: make it the Session's default branch and show it.
     SetDefaultLine {
         session_id: String,
         projection_id: u64,
         branch_id: String,
     },
-    /// Stop the background command on its originating branch.
     StopTask {
         session_id: String,
         projection_id: u64,
         target: crate::model::view::TaskTarget,
     },
-    /// Interrupt this member Session's current turn.
     StopMember {
         session_id: String,
         projection_id: u64,
@@ -180,7 +150,6 @@ pub enum Effect {
         session_id: String,
         projection_id: u64,
     },
-    /// Pause, resume or stop one Workflow run.
     WorkflowControl {
         session_id: String,
         projection_id: u64,
@@ -188,74 +157,43 @@ pub enum Effect {
         action: crate::model::view::WorkflowAction,
     },
     SetPermission(dim_agent_types::PermissionPreset),
-    /// Paint with this theme without saving it.
     ThemePreview(String),
-    /// Keep this theme and save it.
     ThemeApply(String),
-    /// Leave the picker and paint with this theme again.
     ThemeRestore(String),
-    /// Show the interface in this language (`None`: the system's) unsaved.
     LanguagePreview(Option<crate::ui::i18n::Locale>),
-    /// Keep this language and save it.
     LanguageApply(Option<crate::ui::i18n::Locale>),
-    /// Leave the picker and go back to this language.
     LanguageRestore(Option<crate::ui::i18n::Locale>),
-    /// Flip or open a `/settings` row.
     Setting(crate::ui::settings_panel::Setting),
-    /// Open a management area's panel and read it, holding `note` until the
-    /// user's first key there.
     OpenArea {
         area: crate::model::session::Area,
         note: Option<String>,
     },
-    /// Change a plugin (`/plugins`).
     Plugin(crate::model::session::PluginAction),
-    /// Change a plugin runtime (`/runtime`).
     Runtime(crate::model::session::RuntimeAction),
-    /// Open `/runtime` on the runtime the plugin row waits for.
     OpenRuntime(String),
-    /// One request to a management area (`/skills`, `/hooks`).
     Management(crate::model::session::ManagementRequest),
-    /// Open a management document in the external editor: the area's, one
-    /// entry's at the revision the panel read, or a new entry's.
     EditManagement {
         area: crate::model::session::Area,
         target: WriteTarget,
         text: String,
-        /// The document the editor opens with, when the panel has one to
-        /// measure the user's edits against: a run's parameters.
         seed: Option<serde_json::Value>,
     },
-    /// Open one prompt override in the external editor.
     EditPrompt(PromptField),
-    /// Submit the compaction row's inline editor text (#2235 PR 1b).
     SaveCompaction(String),
-    /// Remove the exact `<provider>/<model>` key from the compaction
-    /// document, leaving the outer layers to govern.
     ResetCompaction,
-    /// Remove one prompt override.
     ResetPrompt(PromptField),
-    /// Change a provider (`/connect`).
     Provider(crate::model::session::ProviderAction),
-    /// Begin a sign-in on the worker.
     OauthStart(crate::model::session::OauthStart),
-    /// Abandon the sign-in in progress.
     OauthCancel,
-    /// Leave the OAuth step for the provider list (panel-internal).
     OauthBack,
-    /// A callback URL the user pasted.
     OauthPaste(String),
     RefreshAccountModels {
         provider_id: String,
         attempt: u64,
     },
-    /// A signed-in provider: close the panel and offer its models.
     Connected(String),
-    /// Open the `/models` picker in place of this panel.
     OpenModels,
-    /// Sign this described account out; the host reports its state again.
     Logout(crate::model::session::AccountTarget),
-    /// Read this account's state; the host reports it back.
     RemoteAccessLogin,
     LoginStatus(String),
     ChatGptProfiles,
@@ -263,9 +201,7 @@ pub enum Effect {
         profile_id: String,
         attempt: u64,
     },
-    /// Report this account provider's usage again.
     LoginUsage(String),
-    /// Open this page in the browser.
     OpenUrl(String),
     QueryModels {
         query: String,
@@ -278,20 +214,16 @@ pub enum Effect {
         model_id: String,
         expected_version: u32,
     },
-    /// Make this model the default and the session's model.
     SelectModel {
         provider_id: String,
         model_id: String,
-        /// Set when ←/→ cycled this model's reasoning effort.
         reasoning_effort: Option<String>,
-        /// The row's own text, which the default's confirmation names back.
         label: String,
     },
     SetEffort {
         model: String,
         value: String,
     },
-    /// Reread the subagent model policy before another save.
     ReadModelPolicy,
     ReadIsolation,
     SaveIsolation {
@@ -310,13 +242,8 @@ fn plain(key: KeyEvent) -> bool {
     key.mods.0 & !Modifiers::SHIFT.0 == 0
 }
 
-/// Cells one replacement's `oldText` or `newText` may take on its prompt line
-/// before it is cut; a short pair is shown whole.
 const REPLACEMENT_TEXT_CELLS: usize = 48;
 
-/// An `edit` preview states how many replacements the call carries and the
-/// file, instead of dumping every replacement into one line. A recorded call
-/// holding the older top-level `oldText`/`newText` form counts as one.
 fn replacements(tool: &str, input: &Value) -> Option<String> {
     if tool != "edit" {
         return None;
@@ -338,12 +265,6 @@ fn replacements(tool: &str, input: &Value) -> Option<String> {
     ))
 }
 
-/// Every replacement the call carries, one line each under the count line: its
-/// 1-based position, its `oldText` and its `newText`, and `replaceAll` when the
-/// entry replaces every match. No entry is left out, so two calls that write
-/// opposite values into one file read differently before the decision. A text
-/// is folded to one line and cut at [`REPLACEMENT_TEXT_CELLS`]; one that fits
-/// stays whole.
 fn replacement_details(tool: &str, input: &Value) -> Vec<String> {
     if tool != "edit" {
         return Vec::new();
@@ -420,16 +341,40 @@ impl ExitReason {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitChoice {
+    Exit,
+    Stay,
+}
+
+impl ExitChoice {
+    fn toggle(self) -> Self {
+        match self {
+            Self::Exit => Self::Stay,
+            Self::Stay => Self::Exit,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Exit => 0,
+            Self::Stay => 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExitConfirm {
     pub reason: ExitReason,
-    /// 0 = exit, 1 = stay (the default).
-    pub focused: usize,
+    focused: ExitChoice,
 }
 
 impl ExitConfirm {
     pub fn new(reason: ExitReason) -> Self {
-        Self { reason, focused: 1 }
+        Self {
+            reason,
+            focused: ExitChoice::Stay,
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Effect {
@@ -437,16 +382,13 @@ impl ExitConfirm {
             KeyCode::Char('y') | KeyCode::Char('Y') if plain(key) => Effect::Exit,
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc if plain(key) => Effect::Close,
             KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
-                self.focused = 1 - self.focused;
+                self.focused = self.focused.toggle();
                 Effect::None
             }
-            KeyCode::Enter => {
-                if self.focused == 0 {
-                    Effect::Exit
-                } else {
-                    Effect::Close
-                }
-            }
+            KeyCode::Enter => match self.focused {
+                ExitChoice::Exit => Effect::Exit,
+                ExitChoice::Stay => Effect::Close,
+            },
             _ => Effect::None,
         }
     }
@@ -461,7 +403,7 @@ impl ExitConfirm {
             title,
             &[self.reason.text().to_owned()],
             &[leave.to_owned(), t("Stay").to_owned()],
-            self.focused,
+            self.focused.index(),
             hint,
             width,
             p,
@@ -473,9 +415,7 @@ impl ExitConfirm {
 pub enum PermissionAction {
     AllowOnce,
     Retry,
-    /// Allow and save an allow rule for the command, so it never asks again.
     AllowAlways,
-    /// Allow this exact path for the rest of this Session.
     AllowSession,
     Reject,
     Permissions,
@@ -506,8 +446,6 @@ pub struct PermissionPrompt {
     pub tool_name: String,
     pub input: Value,
     pub selected: usize,
-    /// The decisions offered: "always" only for a simple command the
-    /// daemon can keep a rule for.
     actions: Vec<PermissionAction>,
 }
 
@@ -566,12 +504,6 @@ impl PermissionPrompt {
         self.selected = self.selected.min(self.actions.len() - 1);
     }
 
-    /// The panel drawn within `height` rows. The target lines, the choices and
-    /// the hint always show; only the replacement rows scroll through the room
-    /// left over, so a long batch answers to the same keys wherever it is
-    /// drawn. Below five rows no panel fits, and the decision is what must stay
-    /// on screen, so both approvals fall back to [`Self::compact`], which keeps
-    /// the line naming what is approved beside the choices.
     pub fn render_sized(&self, width: usize, height: usize, p: &Palette) -> Vec<String> {
         if self.tool_name == dim_agent_types::MEMBER_APPROVAL_ALLOW {
             return self.member_panel(width, height, p);
@@ -625,10 +557,6 @@ impl PermissionPrompt {
         let labels: Vec<String> = self.actions.iter().map(|a| a.label().to_owned()).collect();
         let decision = choices(&labels, self.selected, p);
         let available = height.saturating_sub(2);
-        // What frames the decision: a blank above the target, the branch line,
-        // a blank above the choices and one below them. Each gives way in this
-        // order, so that three replacement rows stay; the target, the choices
-        // and the hint never do.
         let fixed = target.len() + 1;
         let mut framing = [true, branch.is_some(), true, true];
         for drop in [3, 0, 2, 1] {
@@ -652,8 +580,6 @@ impl PermissionPrompt {
         content.extend(target);
         let scrolls = room > 0 && room < rows.len();
         if scrolls {
-            // A position line takes one of the spare rows and leaves the rest
-            // for the entries; with a single spare row that row is an entry.
             let budget = if room > 1 { room - 1 } else { 1 };
             let offset = window_offset(&self.offset, rows.len(), budget);
             if room > 1 {
@@ -701,10 +627,6 @@ impl PermissionPrompt {
         )
     }
 
-    /// The rows a panel of fewer than five rows carries, shared by both
-    /// approvals: the decision first, then as much frame as the height allows.
-    /// Row 2 of the four-row form is `approved`, the line that names what the
-    /// decision allows, painted as the full panel paints it.
     fn compact(
         &self,
         width: usize,
@@ -751,8 +673,6 @@ impl PermissionPrompt {
         }
     }
 
-    /// The bottom-border hint: the decision keys, and the scroll keys when the
-    /// replacement rows are cut.
     fn hint(&self, scrolls: bool, p: &Palette) -> String {
         let keys = if self.always() {
             t("y allow · a always · n reject · ←→/Tab move · Enter confirm")
@@ -777,8 +697,6 @@ impl PermissionPrompt {
         } else {
             "Up/Down scroll · n reject"
         };
-        // The line that names what is approved, built once so the full panel
-        // and the compact form show the same string.
         let mut lines = vec![
             format!("Leader branch: {}", self.branch_id),
             format!("Leader reason: {}", self.reason),
@@ -824,9 +742,6 @@ impl PermissionPrompt {
         bordered(&content, width, None, &p.border, Some(title), Some(hint))
     }
 
-    /// The grant a prompt may offer. `read`, `write` and `edit` all name a
-    /// file, so the kind does not depend on the client's filesystem: the
-    /// daemon resolves the path against the Session workspace.
     fn grant_for(tool: &str, input: &Value) -> Option<crate::model::session::GrantRequest> {
         if !matches!(tool, "read" | "write" | "edit") {
             return None;
@@ -872,20 +787,38 @@ impl PermissionPrompt {
         format!("{} {}", self.tool_name, self.input)
     }
 
-    /// The target of the call: what it runs and where, always on screen.
     fn target(&self) -> Vec<String> {
-        let description = if self.reason.trim().is_empty() {
-            tf("Run {tool}", &[("tool", &self.tool_name)])
-        } else {
-            collapse(&self.reason)
-        };
-        vec![
-            format!("# {description}"),
-            format!("$ {}", self.command_preview()),
-        ]
+        let title = self
+            .input
+            .get("title")
+            .and_then(Value::as_str)
+            .map(collapse)
+            .filter(|title| !title.trim().is_empty())
+            .map(|title| crate::sanitize::safe(&title).trim().to_owned());
+        let mut lines = Vec::new();
+        match &title {
+            Some(title) => {
+                lines.push(format!("# {title}"));
+                let reason = self.reason.trim();
+                if !reason.is_empty() && reason != title.as_str() {
+                    lines.push(format!(
+                        "# {}",
+                        crate::sanitize::safe(&collapse(reason)).trim()
+                    ));
+                }
+            }
+            None if self.reason.trim().is_empty() => {
+                lines.push(format!(
+                    "# {}",
+                    tf("Run {tool}", &[("tool", &self.tool_name)])
+                ));
+            }
+            None => lines.push(format!("# {}", collapse(&self.reason))),
+        }
+        lines.push(format!("$ {}", self.command_preview()));
+        lines
     }
 
-    /// The rows below the target, which scroll when the panel is short.
     fn details(&self) -> Vec<String> {
         replacement_details(&self.tool_name, &self.input)
     }
@@ -912,8 +845,6 @@ impl PermissionPrompt {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Effect {
-        // Up and Down scroll every approval; an ordinary one offers its
-        // actions on Left, Right and Tab, so they are free there.
         match key.code {
             KeyCode::Down => {
                 self.offset.set(self.offset.get().saturating_add(1));
@@ -1124,7 +1055,6 @@ pub struct AskUserPrompt {
     pub selections: BTreeMap<String, Vec<String>>,
     pub custom_answers: BTreeMap<String, String>,
     pub typing: bool,
-    /// The free-text answer being edited: the composer's line editor.
     pub draft: LineInput,
     pub missing_tab: Option<usize>,
 }
@@ -1433,7 +1363,6 @@ impl AskUserPrompt {
         Effect::None
     }
 
-    /// A paste goes into the free-text answer, opening it on its row.
     pub fn paste(&mut self, text: &str) {
         if self.sending {
             return;
@@ -1447,8 +1376,6 @@ impl AskUserPrompt {
         }
     }
 
-    /// The caret of the free-text answer being edited: its row and column
-    /// in the rows [`Self::render`] draws.
     pub fn cursor(&self, width: usize, max_rows: usize) -> Option<(usize, usize)> {
         let (inner, lines) = self.layout(width, max_rows);
         let (index, caret) = lines
@@ -1525,7 +1452,6 @@ impl AskUserPrompt {
         bordered(&content, width, None, &p.border, None, Some(&hint))
     }
 
-    /// The body lines drawn inside the border, roomy when they fit.
     fn layout(&self, width: usize, max_rows: usize) -> (usize, Vec<Line>) {
         const CHROME: usize = 4;
         let inner = width.saturating_sub(4).max(1);
@@ -1753,7 +1679,6 @@ enum Tone {
 struct Line {
     text: String,
     tone: Tone,
-    /// The cell column of the edit caret, on the line being typed into.
     caret: Option<usize>,
 }
 
@@ -1827,7 +1752,6 @@ fn mark(multi: bool, checked: bool) -> &'static str {
     }
 }
 
-/// Keeps the focused row visible and grows the window outwards from it.
 fn window(rows: &[Row], limit: usize) -> Vec<Line> {
     let anchor = rows.iter().position(|r| r.selected).unwrap_or(0);
     let Some(focused) = rows.get(anchor) else {
@@ -1861,10 +1785,6 @@ fn window(rows: &[Row], limit: usize) -> Vec<Line> {
         .collect()
 }
 
-/// The offset a scrolling panel draws from, kept inside the rows it has:
-/// `rows` lines shown `budget` at a time leave at most `rows - budget` of
-/// scroll. A redraw that finds the offset past the end pulls it back, so the
-/// next key that moves it starts from the last row on screen.
 fn window_offset(offset: &Cell<usize>, rows: usize, budget: usize) -> usize {
     let start = offset.get().min(rows.saturating_sub(budget));
     offset.set(start);
@@ -2218,9 +2138,6 @@ mod tests {
         assert!(rows[3].contains("2 · b → c"), "{rows:#?}");
     }
 
-    /// A thirty-entry batch drawn at every height the panel is offered: never
-    /// more rows than it is given, the choices at every height, the title and
-    /// the target from where they fit, and the compact form below five rows.
     #[test]
     fn a_sized_approval_keeps_the_target_and_the_choices_at_every_height() {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
@@ -2294,9 +2211,6 @@ mod tests {
         }
     }
 
-    /// A member approval, which has no target lines of its own, keeps the same
-    /// shape below five rows: the choices always, then the title, then the line
-    /// naming the member's action.
     #[test]
     fn a_member_approval_keeps_its_choices_below_five_rows() {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
@@ -2375,8 +2289,101 @@ mod tests {
         );
     }
 
-    /// At 80 columns the window shows where it is, moves with the keys, and
-    /// keeps the target and the choices on screen at both ends.
+    #[test]
+    fn an_approval_box_leads_with_a_sanitized_exec_title_and_falls_back_to_reason() {
+        let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
+        let render = |reason: &str, input: serde_json::Value| -> String {
+            PermissionPrompt::new(
+                "r1".into(),
+                "main".into(),
+                reason.into(),
+                "exec".into(),
+                input,
+                false,
+            )
+            .render_sized(80, 20, &theme.palette)
+            .iter()
+            .map(|row| strip(row))
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+
+        let titled = render(
+            "Run command?",
+            serde_json::json!({"command": "echo x", "title": "Deploy the site"}),
+        );
+        let title_at = titled.find("# Deploy the site").expect("the title leads");
+        let command_at = titled.find("$ echo x").expect("the command follows");
+        assert!(title_at < command_at, "{titled}");
+
+        let escaped = render(
+            "Run command?",
+            serde_json::json!({"command": "echo x", "title": "Deploy \u{1b}[31mnow\u{1b}[0m\nsecond line"}),
+        );
+        assert!(!escaped.contains('\u{1b}'), "{escaped}");
+        assert!(escaped.contains("# Deploy now second line"), "{escaped}");
+
+        let blank = render(
+            "Review this command",
+            serde_json::json!({"command": "echo x", "title": " \n\t "}),
+        );
+        assert!(blank.contains("# Review this command"), "{blank}");
+
+        let fallback = render("", serde_json::json!({"command": "echo x"}));
+        assert!(fallback.contains("# Run exec"), "{fallback}");
+    }
+
+    #[test]
+    fn an_approval_box_keeps_a_distinct_reason_below_the_title() {
+        let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
+        let render = |reason: &str, input: serde_json::Value| -> String {
+            PermissionPrompt::new(
+                "r1".into(),
+                "main".into(),
+                reason.into(),
+                "exec".into(),
+                input,
+                false,
+            )
+            .render_sized(80, 20, &theme.palette)
+            .iter()
+            .map(|row| strip(row))
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+
+        let kept = render(
+            "The vault requires a second signer",
+            serde_json::json!({"command": "echo x", "title": "Deploy the site"}),
+        );
+        assert!(kept.contains("# Deploy the site"), "{kept}");
+        assert!(
+            kept.find("# Deploy the site") < kept.find("The vault requires a second signer"),
+            "{kept}"
+        );
+        assert!(
+            kept.contains("# The vault requires a second signer"),
+            "a distinct safety reason survives under the title: {kept}"
+        );
+
+        let sanitized = render(
+            "Release \u{1b}[31mkey\u{1b}[0m",
+            serde_json::json!({"command": "echo x", "title": "Deploy the site"}),
+        );
+        assert!(!sanitized.contains('\u{1b}'), "{sanitized}");
+        assert!(sanitized.contains("Release key"), "{sanitized}");
+
+        let same = render(
+            "Deploy the site",
+            serde_json::json!({"command": "echo x", "title": "Deploy the site"}),
+        );
+        assert_eq!(
+            same.matches("# Deploy the site").count(),
+            1,
+            "a reason identical to the title is not duplicated: {same}"
+        );
+    }
+
     #[test]
     fn a_short_panel_windows_the_replacements_and_says_where() {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
@@ -2426,8 +2433,6 @@ mod tests {
         );
     }
 
-    /// One replacement is a panel that looks as it did: every row, no window
-    /// line, and a hint without the scroll keys.
     #[test]
     fn a_single_replacement_needs_no_window() {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);

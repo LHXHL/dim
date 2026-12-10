@@ -1,5 +1,3 @@
-//! Session broadcast notices from their owner to attached clients (C6,
-//! design/appserver/session-notices.md §9).
 use super::*;
 use dim_agent_capabilities::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, SessionNotice, notify, session_channel,
@@ -8,9 +6,6 @@ use dim_agent_runtime::SessionScope;
 use rutis::Ctx;
 use rutis::host::CtxHost;
 
-/// A Session-scoped stand-in for an owner of process-level state. Like
-/// SessionTitle's flow, it reacts to `input/applied` observed through the
-/// broadcast and announces its own committed change with `notify`.
 struct Owner {
     ctx: Ctx,
     session_id: String,
@@ -73,9 +68,6 @@ impl rutis::host::DynPlugin for OwnerPlugin {
     }
 }
 
-/// Every message the client received before an idle reply. The reply waits
-/// for this subscription's delivery fence, which follows the turn's events and
-/// any notice emitted while they were delivered.
 async fn delivered(client: &mut Client, sid: &str) -> Vec<Value> {
     let idle = client
         .rpc(
@@ -94,8 +86,6 @@ async fn delivered(client: &mut Client, sid: &str) -> Vec<Value> {
     seen
 }
 
-/// Creates a Session, attaches every client and submits one input through
-/// the first.
 async fn attached_submit(clients: &mut [&mut Client]) -> String {
     let created = clients[0].rpc("session.create", create(json!([]))).await;
     let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
@@ -179,8 +169,6 @@ fn notice(data: &str) -> SessionNotice {
     }
 }
 
-/// The client's next notice, which must be `data`: any notice emitted
-/// earlier on the channel would have arrived first.
 async fn next_notice(client: &mut Client, sid: &str, data: &str) {
     assert_eq!(
         client.notice("session.notice").await["params"],

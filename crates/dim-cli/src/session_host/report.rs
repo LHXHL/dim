@@ -290,9 +290,6 @@ mod tests {
                 }
                 assert_eq!(params, expected);
             }
-            // A classified refusal, the shape `session.attach` answers with
-            // for a branch that still needs the explicit prompt migration
-            // (recovery.rs): a producer's message under its own code.
             exchange("session.detach", json!({"result":{}})).await;
             let migration = "invalid input: Prompt references require explicit migration: \
                              stop the daemon, then run dimcode --migrate-prompt-references \
@@ -422,10 +419,6 @@ mod tests {
                 assert!(matches!(reply, Reply::Plan(plan) if plan.plan_id == "p2"));
             }
         }
-        // The classified refusal does not route into the report flow: the
-        // report's fallback is for an unclassified internal fault, and a
-        // message the user can act on is not that. It reaches the caller with
-        // its own code and text.
         worker.session_id = "shown".into();
         let refused = worker
             .attach("legacy".into(), SwitchKind::Resumed, true)

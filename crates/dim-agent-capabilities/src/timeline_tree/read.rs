@@ -1,9 +1,5 @@
 use super::*;
 
-/// The newest `context/configured` on a line's ancestor chain at `through`,
-/// each ancestor bounded by its inherited cut. `None` reads the line's head.
-/// Prompt's recovery read and the adopted-configuration read share this shape,
-/// so the two cannot disagree about what a line adopted.
 pub(crate) fn configuration_query(through: Option<u64>) -> TimelineQuery {
     TimelineQuery {
         scope: TimelineQueryScope::Chain,
@@ -31,19 +27,14 @@ pub(crate) fn configuration_query(through: Option<u64>) -> TimelineQuery {
     }
 }
 
-/// One line's directory record with the details of its creation and its end:
-/// what its parent recorded when it opened the line, and the `branch/end` the
-/// line committed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectoryDisplay {
     pub entry: BranchDirectoryEntry,
-    /// The first line of the creation prompt its parent recorded.
     pub purpose: Option<String>,
     pub end: Option<BranchEndData>,
 }
 
-/// The configuration a line adopted, and the cutoff it was read at.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdoptedConfiguration {
@@ -51,8 +42,6 @@ pub struct AdoptedConfiguration {
     pub through: u64,
 }
 
-/// Reads one line's directory record together with its creation purpose/source
-/// and its end detail. An unknown line and a failed history read are errors.
 pub(crate) async fn display(tree: &TimelineTree, id: String) -> Result<DirectoryDisplay> {
     let mut entry = tree.line(id)?;
     let mut purpose = None;
@@ -148,10 +137,6 @@ pub(crate) async fn display(tree: &TimelineTree, id: String) -> Result<Directory
     })
 }
 
-/// The configuration `id` adopted at `through`, or at its head when omitted,
-/// with that cutoff. The cutoff belongs to `id` alone: a value an ancestor
-/// adopted is reported at `id`'s own head, never at the ancestor's sequence. An
-/// ended line reads at its fixed head and is not reopened.
 pub(crate) async fn adopted_configuration(
     tree: &TimelineTree,
     id: String,

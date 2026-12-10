@@ -1,7 +1,3 @@
-//! MCP sign-in and the `mcp` and `/mcp` commands of the line client: they
-//! print to the terminal and read hidden input from it. The protocol parts
-//! both clients share are in [`crate::mcp`].
-
 use crate::{
     Result,
     client::Client,
@@ -25,7 +21,6 @@ pub async fn list(client: &mut Client, cwd: &str) -> Result<()> {
     Ok(())
 }
 
-/// Writes a report: its rows on stdout, its notes on stderr.
 pub fn print_report(rows: Vec<String>, notes: Vec<String>) {
     for row in rows {
         println!("{row}");
@@ -249,8 +244,6 @@ pub async fn sign_out(
     Ok(0)
 }
 
-/// Closes the entry's live connections. It writes no configuration, and the
-/// entry reconnects on next use.
 pub async fn disconnect(
     client: &mut Client,
     cwd: &str,

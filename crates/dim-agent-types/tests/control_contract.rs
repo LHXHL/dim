@@ -1,4 +1,3 @@
-//! Rust timeline controls are intentionally separate from the frozen TS v1 union.
 use dim_agent_types::*;
 use serde_json::{Value, json};
 

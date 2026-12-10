@@ -160,8 +160,6 @@ fn tui_resume_labels_origins_and_shows_acp_sessions_when_asked() {
     assert_eq!(config["showAcpSessions"], false);
 }
 
-/// Ctrl+S widens the picker like a new query: every workspace, with each row
-/// naming the one it lives in.
 #[test]
 fn tui_resume_ctrl_s_widens_to_every_workspace_and_names_the_workspace_of_a_row() {
     let home = Home::new();
@@ -251,8 +249,6 @@ fn tui_resume_says_when_the_workspace_has_no_saved_sessions() {
     daemon.join().unwrap();
 }
 
-/// A daemon before `session.catalog` is listed through `session.summaries`,
-/// and the client applies the workspace scope to the rows it receives.
 #[test]
 fn tui_resume_hides_other_workspaces_on_the_summaries_fallback() {
     let home = Home::new();
@@ -403,9 +399,9 @@ fn a_cold_ui_leaf_submits_its_first_message_with_a_large_native_catalog() {
             "INSERT INTO agent_sessions (session_id, config, created_at_ms, leader_session_id) SELECT ?1, config, created_at_ms, leader_session_id FROM agent_sessions WHERE session_id=?2",
             "INSERT INTO session_owners SELECT ?1,agent_id,protocol_version FROM session_owners WHERE session_id=?2",
             "INSERT INTO timeline_branches SELECT ?1,branch_id,info,sequence FROM timeline_branches WHERE session_id=?2",
-            "INSERT INTO timeline_content SELECT ?1,hash,kind,body FROM timeline_content WHERE session_id=?2",
-            "INSERT INTO timeline_events SELECT ?1,branch_id,sequence,last_sequence,kind,body,event_id,context_render,context_state FROM timeline_events WHERE session_id=?2",
-            "INSERT INTO timeline_snapshots SELECT ?1,branch_id,sequence,interpreter,event_id,state FROM timeline_snapshots WHERE session_id=?2",
+            "INSERT INTO timeline_content(session_id,hash,kind,body,refs,encoding) SELECT ?1,hash,kind,body,refs,encoding FROM timeline_content WHERE session_id=?2",
+            "INSERT INTO timeline_events (session_id,branch_id,sequence,last_sequence,batch_end,kind,body,uuid_id,event_id,context_render,context_state,request_id,turn_id,input_id,submission_id,scope_kind,scope_timeline,scope_id,scope_status,epoch,source_branch,source_sequence,branch_interrupt,has_user) SELECT ?1,branch_id,sequence,last_sequence,batch_end,kind,body,uuid_id,event_id,context_render,context_state,request_id,turn_id,input_id,submission_id,scope_kind,scope_timeline,scope_id,scope_status,epoch,source_branch,source_sequence,branch_interrupt,has_user FROM timeline_events WHERE session_id=?2",
+            "INSERT INTO timeline_snapshots SELECT ?1,branch_id,sequence,interpreter,uuid_id,event_id,state FROM timeline_snapshots WHERE session_id=?2",
             "INSERT INTO session_metadata SELECT ?1,revision,title,title_source FROM session_metadata WHERE session_id=?2",
             "INSERT INTO session_catalog SELECT ?1,updated_at_ms,preview,cwd FROM session_catalog WHERE session_id=?2",
         ] {
@@ -491,8 +487,6 @@ fn a_cold_ui_leaf_submits_its_first_message_with_a_large_native_catalog() {
     http.join().unwrap();
 }
 
-/// A scratch git repository under `parent`, holding `sub/`, and when
-/// `worktrees` is set a linked worktree of it that also holds `sub/`.
 fn scratch_repository(
     parent: &std::path::Path,
     worktrees: bool,
@@ -547,8 +541,6 @@ fn scratch_repository(
     (repo, Some(linked))
 }
 
-/// A short scratch directory for one flow, removed with everything the flow
-/// created under it when the test ends, as `Home` removes its own.
 struct Scratch(std::path::PathBuf);
 
 impl Scratch {
@@ -570,9 +562,6 @@ impl Drop for Scratch {
     }
 }
 
-/// A `git` that runs the real one, and after a `worktree` call writes
-/// `marker`, so the daemon replies to the first page only once the repository
-/// set has been read. Returns the PATH value that puts it first.
 fn gated_git(directory: &std::path::Path, marker: &std::path::Path) -> String {
     use std::os::unix::fs::PermissionsExt;
     let git = directory.join("git");
@@ -593,7 +582,6 @@ fn gated_git(directory: &std::path::Path, marker: &std::path::Path) -> String {
     )
 }
 
-/// Waits until `path` exists, with the harness's patience.
 fn wait_for(path: &std::path::Path, what: &str) {
     let deadline = std::time::Instant::now() + PATIENCE;
     while !path.exists() {
@@ -605,7 +593,6 @@ fn wait_for(path: &std::path::Path, what: &str) {
     }
 }
 
-/// The real git, for a script that only slows some invocations.
 #[cfg(unix)]
 fn real_git() -> String {
     if std::path::Path::new("/usr/bin/git").exists() {
@@ -621,9 +608,6 @@ fn real_git() -> String {
     "git".into()
 }
 
-/// Ctrl+S toggles between the local scope and all workspaces, two states; the
-/// local one is the repository git detected, naming the same relative
-/// directory in each worktree, and it returns as itself.
 #[test]
 fn tui_resume_toggles_between_the_repository_and_all_workspaces() {
     let home = Home::new();
@@ -662,10 +646,6 @@ fn tui_resume_toggles_between_the_repository_and_all_workspaces() {
         wire.reply(&providers, json!([]));
         let first = wire.read("session.catalog");
         assert_eq!(first["params"]["cwd"], json!(mine), "{first}");
-        // The set is read in a background task: answer only after the
-        // worktree read returns, so the set reaches the panel first. The
-        // panel adopts it and reads the first page again, dropping this
-        // page's reply.
         wait_for(&marker, "the repository read");
         let repository = wire.read("session.catalog");
         let mut want = vec![mine.clone(), linked.clone()];
@@ -721,9 +701,6 @@ fn tui_resume_toggles_between_the_repository_and_all_workspaces() {
     daemon.join().unwrap();
 }
 
-/// The summaries fallback applies the repository scope to the rows it
-/// receives: the launch workspace and the same directory in each linked
-/// worktree, not another workspace.
 #[test]
 fn tui_resume_keeps_the_repository_rows_on_the_summaries_fallback() {
     let home = Home::new();
@@ -754,10 +731,6 @@ fn tui_resume_keeps_the_repository_rows_on_the_summaries_fallback() {
             {"sessionId":"other","cwd":"/elsewhere/project","preview":"other preview","model":{"providerId":"test","modelId":"model"},"updatedAt":3}
         ]);
         let _ = wire.read("session.summaries");
-        // The set is read in a background task: answer only after the
-        // worktree read returns, so the set reaches the panel first. The
-        // panel adopts it and reads the first page again, dropping this
-        // one.
         wait_for(&marker, "the repository read");
         let repository = wire.read("session.summaries");
         wire.reply(&repository, rows);
@@ -784,8 +757,6 @@ fn tui_resume_keeps_the_repository_rows_on_the_summaries_fallback() {
     daemon.join().unwrap();
 }
 
-/// One worktree still names the local scope the repository; it changes only
-/// the title, and the cycle keeps its two states.
 #[test]
 fn tui_resume_names_a_one_worktree_repository() {
     let home = Home::new();
@@ -811,8 +782,6 @@ fn tui_resume_names_a_one_worktree_repository() {
         let all = wire.read("session.catalog");
         assert!(all["params"].get("cwd").is_none(), "{all}");
         wire.reply(&all, json!({"sessions":[]}));
-        // The local stop returns as the single-entry set; the catalog's
-        // canonical cwd treats it as the same filter.
         let back = wire.read("session.catalog");
         assert_eq!(back["params"]["cwd"], json!([mine]), "{back}");
         wire.reply(&back, json!({"sessions":[]}));
@@ -836,8 +805,6 @@ fn tui_resume_names_a_one_worktree_repository() {
     daemon.join().unwrap();
 }
 
-/// A git that hangs cannot hold the first page: the picker draws the
-/// workspace at once, and the scope key widens the list while the read runs.
 #[cfg(unix)]
 #[test]
 fn tui_resume_draws_the_workspace_while_a_slow_git_runs() {
@@ -970,7 +937,6 @@ fn resume_without_repository_scope(remote: bool) {
         "the keyboard computer read its worktree list"
     );
 }
-/// Two stored Sessions the picker lists, and the launch workspace.
 fn two_sessions() -> Value {
     json!({"sessions":[
         {"sessionId":"session","cwd":"/workspace","title":"Shown session","preview":"shown preview","model":{"providerId":"test","modelId":"model"},"updatedAt":9},
@@ -978,8 +944,6 @@ fn two_sessions() -> Value {
     ]})
 }
 
-/// Ctrl+X deletes the selected row: the row leaves on the reply, the picker
-/// stays open, and nothing is detached.
 #[test]
 fn tui_resume_ctrl_x_deletes_the_selected_row_and_keeps_the_shown_session() {
     let home = Home::new();
@@ -1002,7 +966,6 @@ fn tui_resume_ctrl_x_deletes_the_selected_row_and_keeps_the_shown_session() {
         let delete = wire.read("session.delete");
         assert_eq!(delete["params"], json!({"sessionId":"other"}));
         wire.reply(&delete, json!({"deleted": true}));
-        // The row leaves on the reply, not on a second catalog read.
         let mut line = String::new();
         while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
             assert!(
@@ -1018,13 +981,12 @@ fn tui_resume_ctrl_x_deletes_the_selected_row_and_keeps_the_shown_session() {
     terminal.until("test / model");
     terminal.write(b"/resume\r");
     terminal.until("Shown session");
-    terminal.write(b"\x1b[B"); // select the second row
+    terminal.write(b"\x1b[B");
     terminal.until("Other session");
-    terminal.write(b"\x18"); // Ctrl+X
+    terminal.write(b"\x18");
     terminal.until("\"Other session\"? Enter confirm");
     terminal.write(b"\r");
     terminal.until("Deleted Other session.");
-    // The picker stays open, the other row remains, and no detach was sent.
     terminal.until("Shown session");
     assert!(!terminal.transcript.contains("session.detach"));
     terminal.leave_command_bar();
@@ -1034,9 +996,6 @@ fn tui_resume_ctrl_x_deletes_the_selected_row_and_keeps_the_shown_session() {
     daemon.join().unwrap();
 }
 
-/// A delete can wait on a slow close, so Esc leaves the picker while the
-/// reply is outstanding and the outcome is still reported in the transcript
-/// afterwards.
 #[test]
 fn tui_resume_esc_leaves_the_picker_while_the_delete_is_in_flight() {
     let home = Home::new();
@@ -1077,11 +1036,9 @@ fn tui_resume_esc_leaves_the_picker_while_the_delete_is_in_flight() {
     terminal.until("\"Other session\"? Enter confirm");
     terminal.write(b"\r");
     delete_started.recv_timeout(PATIENCE).unwrap();
-    // Esc leaves while the delete is unanswered, even though no other key acts.
     terminal.raw(b"\x1b");
     thread::sleep(Duration::from_millis(200));
     release.send(()).unwrap();
-    // Closed before the reply: the outcome still reaches the transcript.
     terminal.until("Deleted Other session.");
     terminal.leave_command_bar();
     terminal.write(b"/exit\r");
@@ -1090,10 +1047,6 @@ fn tui_resume_esc_leaves_the_picker_while_the_delete_is_in_flight() {
     daemon.join().unwrap();
 }
 
-/// Deleting the shown Session leaves for Home on the reply: the daemon sends
-/// `session.state` and `session.closed` before `{deleted:true}` (the real
-/// order), and the queued notices then match no Session and are ignored. The
-/// draft typed before the delete is gone, as after `/new`.
 #[test]
 fn tui_resume_deletes_the_shown_session_and_returns_home() {
     for fullscreen in [false, true] {
@@ -1113,11 +1066,9 @@ fn tui_resume_deletes_the_shown_session_and_returns_home() {
             wire.reply(&first, two_sessions());
             let delete = wire.read("session.delete");
             assert_eq!(delete["params"], json!({"sessionId":"session"}));
-            // The real order: the close notices, then the reply.
             wire.notice("session.state", json!({"sessionId":"session","branchId":"main","running":false}));
             wire.notice("session.closed", json!({"sessionId":"session"}));
             wire.reply(&delete, json!({"deleted": true}));
-            // Home's first message creates a new Session.
             let create = wire.read("session.create");
             assert!(
                 create["params"]["sessionId"].is_null(),
@@ -1138,9 +1089,8 @@ fn tui_resume_deletes_the_shown_session_and_returns_home() {
         }
         let mut terminal = Terminal::resume_tui(command);
         terminal.until("test / model");
-        // A draft typed before the delete is gone afterwards, as after /new.
         terminal.write(b"draft before the delete");
-        terminal.write(b"\x0f"); // Ctrl+O stashes the draft and opens the palette
+        terminal.write(b"\x10");
         terminal.write(b"resume\r");
         terminal.until("Shown session");
         terminal.write(b"\x18");
@@ -1148,8 +1098,6 @@ fn tui_resume_deletes_the_shown_session_and_returns_home() {
         terminal.write(b"\r");
         terminal.until("─ new session ─");
         terminal.until("Deleted Shown session.");
-        // The draft typed before the delete is gone, as after /new: the
-        // frames drawn since Home do not carry it.
         let home_at = terminal.transcript.rfind("─ new session ─").unwrap();
         assert!(
             !terminal.transcript[home_at..].contains("draft before the delete"),
@@ -1173,7 +1121,6 @@ fn tui_resume_deletes_the_shown_session_and_returns_home() {
             "{}",
             terminal.transcript
         );
-        // The daemon asserts the next message creates a Session; send one.
         terminal.write(b"hello\r");
         home.kill(&terminal);
         terminal.wait();
@@ -1181,7 +1128,6 @@ fn tui_resume_deletes_the_shown_session_and_returns_home() {
     }
 }
 
-/// A daemon without `session.delete`: the picker says so and sends nothing.
 #[test]
 fn tui_resume_delete_keeps_the_row_when_the_daemon_cannot_delete() {
     let home = Home::new();
@@ -1221,8 +1167,6 @@ fn tui_resume_delete_keeps_the_row_when_the_daemon_cannot_delete() {
     daemon.join().unwrap();
 }
 
-/// A failed delete keeps the row; a `{deleted:false}` reply re-reads the
-/// first page and reports that nothing was removed.
 #[test]
 fn tui_resume_delete_keeps_the_row_on_a_failure_and_refreshes_when_nothing_removed() {
     let home = Home::new();
@@ -1243,7 +1187,6 @@ fn tui_resume_delete_keeps_the_row_on_a_failure_and_refreshes_when_nothing_remov
         wire.send(json!({"jsonrpc":"2.0","id":delete["id"],"error":{"code":-32000,"message":"fixture storage_failed"}}));
         let delete = wire.read("session.delete");
         wire.reply(&delete, json!({"deleted": false}));
-        // Nothing-removed re-reads the first page.
         let again = wire.read("session.catalog");
         wire.reply(&again, two_sessions());
         no_catalog(wire);
@@ -1270,8 +1213,6 @@ fn tui_resume_delete_keeps_the_row_on_a_failure_and_refreshes_when_nothing_remov
     daemon.join().unwrap();
 }
 
-/// A shown Session's delete answering `-32603` lands Home: the close already
-/// ran, and the queued `session.closed` must not produce a disconnect report.
 #[test]
 fn tui_resume_delete_after_the_close_lands_home() {
     let home = Home::new();
@@ -1323,7 +1264,6 @@ fn tui_resume_delete_after_the_close_lands_home() {
     daemon.join().unwrap();
 }
 
-/// The picker's hint is drawn translated in a non-English locale.
 #[test]
 fn the_resume_hint_is_drawn_translated() {
     let home = Home::new();

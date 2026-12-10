@@ -1261,8 +1261,6 @@ fn map_source_error(error: FileError) -> Error {
     }
 }
 
-/// The whole file, refusing one over `limit`. Files above FileStorage's 8 MiB
-/// whole-read limit are read page by page.
 async fn read_whole(files: &Arc<FileStorage>, path: &str, limit: usize) -> Result<Option<Vec<u8>>> {
     let stat = files
         .stat(PathRequest {

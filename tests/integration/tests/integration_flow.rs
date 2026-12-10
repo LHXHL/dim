@@ -7,6 +7,7 @@ mod process_support;
 #[path = "local_support/task_store.rs"]
 mod task_store;
 
+mod checkpoint_resume;
 mod context_input;
 mod context_projection;
 mod environment_clients;

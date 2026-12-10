@@ -145,8 +145,6 @@ pub(super) async fn read(
     )
 }
 
-/// One page of [`finished`]: its terminal facts at the fixed cutoff and the
-/// opaque continuation for older ones, `None` on the last page.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FinishedTasks {
@@ -156,8 +154,6 @@ struct FinishedTasks {
     next: Option<QueryCursor>,
 }
 
-/// The newest [`FINISHED_LIMIT`] `exec/ended` facts at the cutoff, each with
-/// the `exec/started` it ends, newest end first.
 pub(super) async fn finished(
     tree: &TimelineTree,
     value: Value,
@@ -202,7 +198,7 @@ pub(super) async fn finished(
             }],
         },
         page: Some(QueryPage {
-            limit: NonZeroU64::new(FINISHED_LIMIT).unwrap(),
+            limit: FINISHED_TASKS_LIMIT,
             after: p.after,
         }),
     };
@@ -234,8 +230,6 @@ pub(super) async fn finished(
     let mut tasks = Vec::new();
     if !ends.is_empty() {
         query.through = Some(through);
-        // The terminal cursor belongs only to the terminal-fact query. The
-        // associated start lookup has different bindings.
         query.page.as_mut().unwrap().after = None;
         query.query.filter = Some(QueryFilter::And {
             conditions: vec![
@@ -324,9 +318,6 @@ pub(super) async fn finished(
     .expect("finished exec reply contains JSON data"))
 }
 
-/// Each call's index in the `step/tool-call` of its model request, for the
-/// requests `requests` names whose response made several calls: the order of
-/// the tasks one parallel batch dispatched.
 pub async fn call_positions(
     tree: &TimelineTree,
     branch_id: &str,
@@ -408,5 +399,4 @@ pub async fn call_positions(
     }
 }
 
-/// The most finished tasks [`finished`] returns: the task list keeps this many.
-const FINISHED_LIMIT: u64 = 50;
+const FINISHED_TASKS_LIMIT: NonZeroU64 = NonZeroU64::new(50).unwrap();

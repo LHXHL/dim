@@ -1,8 +1,3 @@
-//! Image blocks in a request the model cannot take become content references
-//! per request (Attachments A.1). The rule covers user content and tool
-//! results alike. A vision-capable model receives a sendable image as it is
-//! when the destination takes its format. The adopted input and the history
-//! are never changed.
 use crate::host::{HostError, SessionFiles};
 use crate::images::{ImageDestination, RequestImageBudget};
 use crate::images::{
@@ -15,17 +10,12 @@ use tokio_util::sync::CancellationToken;
 
 const NO_IMAGE_INPUT: &str = "[Image omitted: the current model does not accept images.]";
 
-/// What one image becomes in the request copy.
 enum Routed {
-    /// The source is already the form this model takes.
     Keep,
-    /// The file-backed source resolved to the bytes this model takes.
     Resolved(ImageSource),
-    /// The reference or placeholder that replaces the image.
     Text(String),
 }
 
-/// Fits the newest user input first, followed by newer history, within the destination's limits.
 pub(super) async fn adapt(
     request: &Arc<ModelRequest>,
     files: Option<&SessionFiles>,
@@ -47,7 +37,6 @@ pub(super) async fn adapt(
     route.messages(Some(&mut budget)).await
 }
 
-/// Reduces only materialized historical pixels after a transport rejects the whole payload.
 pub(super) async fn without_history_pixels(
     request: &Arc<ModelRequest>,
     cancel: &CancellationToken,
@@ -172,11 +161,6 @@ impl ImageRoute<'_> {
         }))
     }
 
-    /// The form one image takes for this model: sent as it is when the model
-    /// takes images, the image is sendable and the destination takes its format;
-    /// else its reference or placeholder. A file-backed source is validated after
-    /// it is resolved too: an empty owned file is not an image even though it has
-    /// an id and a supported format.
     async fn route(
         &self,
         source: &ImageSource,
@@ -242,8 +226,6 @@ fn replace_selected<T: Clone>(values: &[T], replacements: Vec<(usize, T)>) -> Ve
         .collect()
 }
 
-/// A URL source, a file without an id, undecodable data or a format adapters
-/// do not accept (A10).
 fn sendable(source: &ImageSource) -> bool {
     REQUEST_IMAGE_FORMATS.contains(&source.media_type.as_str())
         && match source.source_type {

@@ -1,7 +1,3 @@
-//! Method declaration validation (methods contract A.1 and A.2): a declared
-//! notification follows the name grammar, lies inside its namespace, is
-//! unique across the declaration set and is never one of the provider's
-//! method names.
 use dim_agent_capabilities::methods::{Handler, Interruption, MethodDecl, MethodProvider};
 use rutis::Ctx;
 use rutis::host::CtxHost;

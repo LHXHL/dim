@@ -1,7 +1,3 @@
-//! #524: a full overwrite needs a read that is still in the context. The real
-//! file tools run against a real branch, and a manual compaction moves the cut
-//! either side of the read's result.
-
 use super::*;
 use dim_agent_capabilities::{
     agent_loop::AgentLoop,
@@ -14,8 +10,6 @@ use dim_agent_runtime::testing::chain_events;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-/// Counts the serialized messages and never triggers an automatic step, so
-/// only the manual compaction this module drives runs.
 #[derive(Clone, Copy)]
 struct Model;
 impl ResolveContextModel for Model {
@@ -42,16 +36,12 @@ impl ContextModel for Model {
     }
 }
 
-/// Where the compaction cuts relative to the entry holding a marker.
 #[derive(Clone, Copy)]
 enum Cut {
-    /// Right after the entry holding the marker: the entry is replaced.
     After(&'static str),
-    /// Right before the entry holding the marker: the entry is kept.
     Before(&'static str),
 }
 
-/// Cuts at `cut`, or skips when the cut it names is not legal.
 struct Cuts(Cut);
 impl CompactionStrategy for Cuts {
     fn name(&self) -> &str {
@@ -104,11 +94,8 @@ impl CompactionStrategy for Cuts {
     }
 }
 
-/// One scripted model step per request.
 enum Step {
-    /// Answers with these tool calls.
     Calls(Vec<(&'static str, Value)>),
-    /// Answers with text and ends the turn.
     Says(&'static str),
 }
 
@@ -243,7 +230,6 @@ impl Files {
             .await
             .unwrap()
     }
-    /// One user turn answered by `steps`.
     async fn turn(&self, session: &Session, prompt: &str, steps: Vec<Step>) {
         self.model.push(steps);
         session
@@ -252,12 +238,13 @@ impl Files {
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    /// A manual compaction, waited for, returning its `retain_from`.
     async fn compact(&self, session: &Session) -> String {
-        let command = dim_agent_capabilities::agent_loop::compact(
-            &session.service::<AgentLoop>("main").unwrap(),
-        )
-        .unwrap();
+        let command = session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap()
+            .compact()
+            .unwrap();
         let events = until(session, |events| {
             events.iter().any(|event| {
                 matches!(&event.kind,
@@ -300,7 +287,6 @@ async fn until(
     .expect("the expected facts are committed")
 }
 
-/// The last tool result the model was given.
 fn last_result(events: &[Arc<AgentEvent>]) -> ToolResult {
     events
         .iter()
@@ -323,13 +309,10 @@ fn code(result: &ToolResult) -> Option<&str> {
     result.structured_content.as_ref()?.get("code")?.as_str()
 }
 
-/// A turn large enough that replacing it shrinks the request.
 fn filler() -> String {
     "filler ".repeat(300)
 }
 
-/// A long turn, the turn that reads `name`, then another turn: a compaction
-/// can cut either side of the read.
 async fn read_then_turn(files: &Files, session: &Session, name: &str, body: &str) {
     files
         .turn(session, &filler(), vec![Step::Says("hello")])
@@ -352,8 +335,6 @@ fn write(name: &str, content: &str) -> Value {
     json!({ "path": name, "content": content })
 }
 
-/// Acceptance 1 and 2: a compaction that cut the read out refuses the write,
-/// and one partial read restores it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_after_a_compaction_that_cut_its_read_is_refused_until_the_file_is_read_again() {
     let files = Files::new(Cut::After("alpha")).await;
@@ -408,7 +389,6 @@ async fn a_write_after_a_compaction_that_cut_its_read_is_refused_until_the_file_
     files.shutdown().await;
 }
 
-/// Acceptance 3: a read in the kept tail stays bound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_compaction_that_keeps_the_read_leaves_the_write_admitted() {
     let files = Files::new(Cut::Before("alpha")).await;
@@ -447,7 +427,6 @@ async fn a_compaction_that_keeps_the_read_leaves_the_write_admitted() {
     files.shutdown().await;
 }
 
-/// Acceptance 4: `edit` keeps its binding, because `oldText` checks content.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_edit_after_a_compaction_that_cut_its_read_succeeds() {
     let files = Files::new(Cut::After("alpha")).await;
@@ -476,15 +455,11 @@ async fn an_edit_after_a_compaction_that_cut_its_read_succeeds() {
     files.shutdown().await;
 }
 
-/// Acceptance 5: a binding a `write` or `edit` established is treated like a
-/// read's; a compaction that cuts it refuses the next full overwrite.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_compaction_that_cuts_a_written_binding_refuses_the_next_write() {
     let files = Files::new(Cut::After("Wrote")).await;
     let session = files.session().await;
     std::fs::write(files.dir.join("new.txt"), "alpha\n").unwrap();
-    // The first turn is long enough that replacing it shrinks the request with
-    // the digest's planned share in the resident parts.
     files
         .turn(
             &session,

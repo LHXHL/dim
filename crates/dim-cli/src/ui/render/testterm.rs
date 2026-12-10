@@ -1,10 +1,3 @@
-//! A small VT model for tests: enough of xterm to check what the write path
-//! leaves on screen and in scrollback, and what it sends while doing so.
-//!
-//! Supported: printable text with wide characters, CR/LF/BS/HT, autowrap with
-//! the deferred-wrap state, CUP/CUU/CUD/CUF/CUB/CHA, EL, ED, SGR (ignored),
-//! DECSET/DECRST 25 and 2026, OSC (skipped). Anything else is ignored.
-
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Debug)]
@@ -19,18 +12,12 @@ pub struct Emu {
     pub cursor_visible: bool,
     pub sync_depth: i32,
     pub sync_blocks: usize,
-    /// Cursor visibility toggles seen.
     pub visibility_changes: usize,
     pub bytes: usize,
     scroll_top: usize,
     scroll_bottom: usize,
-    /// Rows that showed text when a write began, were blanked during it and
-    /// showed text again at its end: without synchronized output the
-    /// terminal can show them blank in between, which reads as a flicker.
     pub flickers: usize,
-    /// Per screen row, during a write: it showed text when the write began.
     had_text: Vec<bool>,
-    /// Per screen row, during a write: it was blanked after showing text.
     blanked: Vec<bool>,
 }
 
@@ -69,7 +56,6 @@ impl Emu {
         Vec::from_fn(self.rows, |y| self.row(y))
     }
 
-    /// Scrollback followed by the visible rows, trailing blanks trimmed.
     pub fn transcript(&self) -> Vec<String> {
         let mut all = self.scrollback.clone();
         all.extend(self.rows_text());
@@ -83,7 +69,6 @@ impl Emu {
         self.screen[y].iter().all(|&c| c == ' ')
     }
 
-    /// Notes rows that went blank after showing text at the write's start.
     fn note_blanked(&mut self, rows: impl IntoIterator<Item = usize>) {
         for y in rows {
             if self.had_text[y] && self.blank(y) {

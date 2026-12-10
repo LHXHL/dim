@@ -24,7 +24,9 @@ impl DynPlugin for ScheduleMethods {
     }
     fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.require_at(&self.0)?.register(
+            let methods = ctx.require_at(&self.0)?;
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "schedule",
                 SCHEDULE_METHODS
@@ -42,7 +44,6 @@ impl DynPlugin for ScheduleMethods {
     }
 }
 
-/// One HTTP/1.1 exchange on a fresh connection: status, head, body.
 pub(super) async fn http(address: &str, request: String) -> (u16, String, String) {
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -100,7 +101,6 @@ pub(super) async fn web_client(address: &str, cookie: &str) -> Client {
     client
 }
 
-/// A frontend directory as `scripts/stage-web.mjs` lays it out.
 pub(super) fn frontend_fixture() -> std::path::PathBuf {
     let assets = std::env::temp_dir().join(format!("dim-web-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(assets.join("assets")).unwrap();
@@ -153,9 +153,15 @@ async fn web_entry_serves_the_frontend_to_local_callers_only() {
     let (status, head, body) = http(&address, get(&address, "/assets/app-1.js")).await;
     assert_eq!(status, 200);
     assert!(head.to_ascii_lowercase().contains("immutable"), "{head}");
+    assert!(!head.contains("wasm-unsafe-eval"), "{head}");
     assert_eq!(body, "export {}");
     let (status, head, body) = http(&address, get(&address, "/chat/new")).await;
     assert_eq!(status, 200);
+    assert!(
+        head.contains("script-src 'self' 'wasm-unsafe-eval'"),
+        "{head}"
+    );
+    assert!(!head.contains("'unsafe-eval'"), "{head}");
     assert!(!head.to_ascii_lowercase().contains("content-encoding"));
     assert!(body.starts_with("<!doctype html>"), "{body}");
 
@@ -511,6 +517,56 @@ async fn web_entry_admits_token_holders_to_sessions_and_safe_management() {
     assert_ok(&created);
     let session_id = created["result"]["sessionId"].as_str().unwrap();
     let client = reqwest::Client::new();
+    let url = format!("http://{address}/api/sessions/{session_id}/workspace-image");
+    let image = |path: &str| client.get(&url).query(&[("path", path)]);
+    assert_eq!(
+        image("generated image.png").send().await.unwrap().status(),
+        401
+    );
+    let image = |path: &str| image(path).header("Cookie", &cookie);
+    assert_eq!(
+        image("generated image.png")
+            .header("Origin", "https://example.invalid")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    #[cfg(not(unix))]
+    {
+        let response = image("generated image.png").send().await.unwrap();
+        assert_eq!(response.status(), 501);
+        let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "workspace_image_unsupported");
+    }
+    #[cfg(unix)]
+    {
+        let png = include_bytes!("../../../dim-ocr/tests/fixtures/latin.png");
+        std::fs::write(home.join("generated image.png"), png).unwrap();
+        std::fs::write(home.join("disguised.png"), b"not an image").unwrap();
+        let outside = tempfile::tempdir_in(home.parent().unwrap()).unwrap();
+        let secret = outside.path().join("outside.png");
+        let traversal = format!(
+            "../{}/outside.png",
+            outside.path().file_name().unwrap().to_str().unwrap()
+        );
+        std::fs::write(&secret, png).unwrap();
+        std::os::unix::fs::symlink(&secret, home.join("linked.png")).unwrap();
+        for path in [
+            "disguised.png",
+            "linked.png",
+            &traversal,
+            secret.to_str().unwrap(),
+        ] {
+            assert_eq!(image(path).send().await.unwrap().status(), 404, "{path}");
+        }
+        let response = image("generated image.png").send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "image/png");
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+        assert_eq!(response.bytes().await.unwrap().as_ref(), png);
+    }
     let upload_url = format!("http://{address}/api/sessions/{session_id}/files");
     let content = "x".repeat(16 * 1024 * 1024);
     let upload = |content: &str| {

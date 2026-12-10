@@ -1,5 +1,3 @@
-//! Skill discovery and `SKILL.md` parsing, ported from TS
-//! `packages/plugin/src/builtin/skill.ts` and `frontmatter.ts`.
 use super::{SkillDefinition, SkillIssue};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -15,20 +13,16 @@ const MAX_DEPTH: usize = 10;
 pub(crate) enum RootKind {
     User,
     Project,
-    /// A plugin's skills root, registered under the plugin id.
     Plugin(String),
-    /// A source a preview or an installation reads; never catalogued.
     Preview,
 }
 
-/// One scanned root: parsed skills in traversal order and per-file issues.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct RootSnapshot {
     pub skills: Vec<Arc<SkillDefinition>>,
     pub issues: Vec<SkillIssue>,
 }
 
-/// Scans a whole root. A missing root is empty; an unreadable root fails.
 pub(crate) fn scan_root(root: &Path, kind: RootKind) -> Result<RootSnapshot, SkillIssue> {
     let unreadable = |error: std::io::Error| SkillIssue::RootUnreadable {
         root: root.to_owned(),
@@ -107,7 +101,6 @@ impl Scan<'_> {
     }
 }
 
-/// Mirrors TS `getSkillId`.
 fn skill_id(skill_dir: &Path, root: &Path, kind: &RootKind) -> String {
     let rel = skill_dir
         .trim_prefix(root)
@@ -173,12 +166,6 @@ fn parse_skill(
     })
 }
 
-/// A frontmatter flag as written, or `None` when it is absent or empty: `null`,
-/// `~`, a missing key and an empty value all mean the default. A number is not
-/// a flag, and neither is a string or a list: reading it as `false` would
-/// silently turn a mistyped restriction into its opposite, so the manifest is
-/// invalid, like one with no `name`. The frontmatter is the author's
-/// declaration and no default fills a misspelling.
 fn flag(
     data: &BTreeMap<String, Yaml>,
     key: &str,
@@ -194,7 +181,6 @@ fn flag(
     }
 }
 
-/// Mirrors TS `normalizeAllowedTools`; descriptive only.
 fn normalize_allowed_tools(raw: Option<&Yaml>) -> Vec<String> {
     let items: Vec<&str> = match raw {
         Some(Yaml::Str(item)) => vec![item],
@@ -231,16 +217,11 @@ fn normalize_allowed_tools(raw: Option<&Yaml>) -> Vec<String> {
 enum Yaml {
     Str(String),
     List(Vec<String>),
-    /// `true` or `false`, told apart from the other non-string scalars.
     Bool(bool),
-    /// `null` or `~`: no value, which every field reads as the default.
     Null,
-    /// A number, which no field reads as text or as a flag.
     Number,
 }
 
-/// Mirrors TS `parseSkillFile` over `parseFrontmatter`: a closed, non-empty
-/// frontmatter block is required.
 fn parse_frontmatter(input: &str) -> Option<(BTreeMap<String, Yaml>, String)> {
     let text = input.trim_start_matches('\u{feff}').trim_start();
     if !text.starts_with("---") {
@@ -254,7 +235,6 @@ fn parse_frontmatter(input: &str) -> Option<(BTreeMap<String, Yaml>, String)> {
     (!data.is_empty()).then_some((data, body))
 }
 
-/// Mirrors TS `parseSimpleYaml`; `None` where TS throws.
 fn parse_simple_yaml(block: &str) -> Option<BTreeMap<String, Yaml>> {
     let lines: Vec<&str> = block.split('\n').collect();
     let mut result = BTreeMap::new();

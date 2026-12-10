@@ -1,6 +1,3 @@
-//! The helper's entry point: one input, one artifact directory, one JSON line.
-//! Exit 0 is success, 2 a typed `{ok:false,error:{code,message}}`, 1 anything
-//! else.
 use crate::args::HelperArguments;
 use crate::contract::{Document, HelperError, HelperErrorCode, MAX_ARTIFACT_BYTES};
 #[cfg(target_os = "macos")]
@@ -10,7 +7,6 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
-/// What the helper prints on success.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SuccessPayload {
@@ -18,7 +14,6 @@ struct SuccessPayload {
     page_count: u32,
 }
 
-/// What the helper prints for a typed failure.
 #[derive(Serialize)]
 struct FailurePayload {
     ok: bool,
@@ -31,7 +26,6 @@ struct FailureError {
     message: String,
 }
 
-/// Runs one helper call and returns its exit code.
 pub fn helper_main<I, O, E>(arguments: I, stdout: &mut O, stderr: &mut E) -> i32
 where
     I: IntoIterator<Item = OsString>,
@@ -41,9 +35,6 @@ where
     helper_main_with_budget(arguments, stdout, stderr, MAX_ARTIFACT_BYTES)
 }
 
-/// Runs one helper call under a caller-supplied artifact bound and returns its
-/// exit code. The product passes [`MAX_ARTIFACT_BYTES`]; a test passes a small
-/// value to watch the bound stop the writing.
 pub fn helper_main_with_budget<I, O, E>(
     arguments: I,
     stdout: &mut O,
@@ -66,11 +57,11 @@ where
             match serde_json::to_writer(&mut *stdout, &payload) {
                 Ok(()) => {
                     let _ = stdout.write_all(b"\n");
-                    0
+                    crate::contract::EXIT_SUCCESS
                 }
                 Err(error) => {
                     let _ = writeln!(stderr, "ocr-helper could not write its reply: {error}");
-                    1
+                    crate::contract::EXIT_INTERNAL_ERROR
                 }
             }
         }
@@ -85,19 +76,17 @@ where
             match serde_json::to_writer(&mut *stdout, &payload) {
                 Ok(()) => {
                     let _ = stdout.write_all(b"\n");
-                    2
+                    crate::contract::EXIT_TYPED_ERROR
                 }
                 Err(write_error) => {
                     let _ = writeln!(stderr, "ocr-helper failed: {error}; {write_error}");
-                    1
+                    crate::contract::EXIT_INTERNAL_ERROR
                 }
             }
         }
     }
 }
 
-/// Writes the helper's artifacts, charging each one against the bound before
-/// the directory can hold more than it.
 #[cfg(target_os = "macos")]
 struct ArtifactWriter<'a> {
     directory: &'a Path,
@@ -115,8 +104,6 @@ impl<'a> ArtifactWriter<'a> {
         }
     }
 
-    /// Writes `bytes` as `name` when they fit; a write that would cross the
-    /// bound writes nothing.
     fn write(&mut self, name: &str, bytes: &[u8]) -> Result<(), HelperError> {
         let next = self.bytes.saturating_add(bytes.len() as u64);
         if next > self.limit {
@@ -133,8 +120,6 @@ impl<'a> ArtifactWriter<'a> {
         Ok(())
     }
 
-    /// Charges a file another writer produced; the file that crosses the bound
-    /// is removed, so the directory never holds more than the bound.
     fn charge_written(&mut self, name: &str) -> Result<(), HelperError> {
         let path = self.directory.join(name);
         let length = std::fs::metadata(&path)
@@ -154,13 +139,11 @@ impl<'a> ArtifactWriter<'a> {
     }
 }
 
-/// Validates the artifact directory, runs the engine under the artifact bound.
 fn execute(arguments: &HelperArguments, artifact_limit: u64) -> Result<Document, HelperError> {
     prepare_artifacts(&arguments.artifacts)?;
     engine(arguments, artifact_limit)
 }
 
-/// The artifact directory must exist, be a directory and hold nothing yet.
 fn prepare_artifacts(path: &Path) -> Result<(), HelperError> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|_| HelperError::invalid_input("Artifact directory is missing"))?;
@@ -179,11 +162,8 @@ fn prepare_artifacts(path: &Path) -> Result<(), HelperError> {
     Ok(())
 }
 
-/// The engine's input, sniffed from the bytes rather than the declared type.
 #[cfg(target_os = "macos")]
 enum Input {
-    /// An image the Vision handler loads itself; its pixel size gates the
-    /// pixel limit before recognition.
     Image {
         url: objc2::rc::Retained<objc2_foundation::NSURL>,
         width: u32,
@@ -192,7 +172,6 @@ enum Input {
     Pdf(crate::pdf::PdfDocument),
 }
 
-/// Runs the on-device engine over one input.
 #[cfg(target_os = "macos")]
 fn engine(arguments: &HelperArguments, artifact_limit: u64) -> Result<Document, HelperError> {
     let input = load_input(&arguments.input)?;
@@ -261,7 +240,6 @@ fn engine(arguments: &HelperArguments, artifact_limit: u64) -> Result<Document, 
     Ok(document)
 }
 
-/// The engine never runs on a host without Apple Vision.
 #[cfg(not(target_os = "macos"))]
 fn engine(_arguments: &HelperArguments, _artifact_limit: u64) -> Result<Document, HelperError> {
     Err(HelperError::unavailable(
@@ -269,7 +247,6 @@ fn engine(_arguments: &HelperArguments, _artifact_limit: u64) -> Result<Document
     ))
 }
 
-/// Writes `result.json` and `text.txt` against the same artifact budget.
 #[cfg(target_os = "macos")]
 fn write_artifacts(
     writer: &mut ArtifactWriter<'_>,
@@ -283,8 +260,6 @@ fn write_artifacts(
     Ok(())
 }
 
-/// The text of a page: its own native text layer when it has one, the
-/// recognized regions otherwise.
 #[cfg(target_os = "macos")]
 fn page_text(native: String, regions: &[crate::contract::Region]) -> String {
     if native.is_empty() {
@@ -294,9 +269,6 @@ fn page_text(native: String, regions: &[crate::contract::Region]) -> String {
     }
 }
 
-/// The layout mode's page image artifact: `write` puts the page image at the
-/// artifact path, and the writer charges the file against the bound. The name
-/// is the page's artifact name, or no artifact outside layout mode.
 #[cfg(target_os = "macos")]
 fn page_image_artifact(
     page: u32,
@@ -313,7 +285,6 @@ fn page_image_artifact(
     Ok(Some(name))
 }
 
-/// The text of a page: its regions' texts in reading order.
 #[cfg(target_os = "macos")]
 fn regions_text(regions: &[crate::contract::Region]) -> String {
     regions
@@ -323,7 +294,6 @@ fn regions_text(regions: &[crate::contract::Region]) -> String {
         .join("\n")
 }
 
-/// Sniffs the input and opens it.
 #[cfg(target_os = "macos")]
 fn load_input(path: &Path) -> Result<Input, HelperError> {
     use std::io::Read;
@@ -353,11 +323,6 @@ fn load_input(path: &Path) -> Result<Input, HelperError> {
     Ok(Input::Image { url, width, height })
 }
 
-/// The helper's own decisions, driven without the frameworks: the artifact
-/// bound, the page step that charges each page image, and the text a page
-/// keeps. They need the artifact writer, which exists only where the engine
-/// does; the end-to-end `tests/engine.rs` flows stay the recognition smoke
-/// check that asks Apple Vision and PDFium.
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
@@ -370,16 +335,12 @@ mod tests {
         path
     }
 
-    /// The page image writer of a page step, without PDFium: the bytes are all
-    /// that rendering would have produced.
     fn writes(bytes: &'static [u8]) -> impl FnOnce(&Path) -> Result<(), HelperError> {
         move |path| {
             std::fs::write(path, bytes).map_err(|error| HelperError::failed(format!("{error}")))
         }
     }
 
-    /// A file exactly at the bound stays; the file that would cross it is
-    /// removed, and the refusal is the limit one.
     #[test]
     fn the_budget_keeps_the_file_at_the_bound_and_removes_the_one_over_it() {
         let directory = scratch();
@@ -405,8 +366,6 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    /// The layout page step charges every page image it writes, so the page
-    /// that would cross the bound stops the run and leaves nothing behind.
     #[test]
     fn the_layout_page_step_charges_each_page_image_it_writes() {
         let directory = scratch();
@@ -438,7 +397,6 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    /// Outside layout mode no page image is written or charged.
     #[test]
     fn the_text_mode_page_step_writes_no_page_image() {
         let directory = scratch();
@@ -452,7 +410,6 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    /// A page's own text wins over what recognition read from its image.
     #[test]
     fn a_page_keeps_its_own_text_over_the_recognized_regions() {
         let regions = [

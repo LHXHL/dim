@@ -1,23 +1,3 @@
-//! Line-mode answers to `ask_user` (Questions design A.5): the turn loop of
-//! `session.rs` feeds this driver every notice and reply of the attached
-//! Session, and it prompts for one waiting call at a time, in arrival order,
-//! on any branch (A9).
-//!
-//! ```text
-//! [question] Database
-//! 1. Which database should the service use?
-//!    1. PostgreSQL  managed, relational
-//!    2. SQLite      single file
-//!    0. Other (type your answer)
-//! Choose 1-2, 0 for other, empty to decline: 1
-//! [question answered]
-//! ```
-//!
-//! An empty line on the first question declines the call; an empty or
-//! invalid line on a later one asks again. The prompt closes on the reply to
-//! `session.question.respond`, or on the call's `step/tool-result` when
-//! another client answered or the call was cancelled. `question_not_pending`
-//! before that result keeps the answers for a resend.
 use super::{Answer, Call, Pending, RESPOND, Reply, Settled};
 use crate::{
     Result,
@@ -31,17 +11,12 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use unicode_width::UnicodeWidthStr;
 
-/// The questions of one attached Session in a line-mode turn loop.
 pub struct Questions {
     pending: Pending,
-    /// Calls this client prompted for or gave up on, by branch, request and
-    /// call id; the rest are asked.
     handled: HashSet<(String, String, String)>,
     asking: Option<Asking>,
-    /// Branches seen, with the cutoff of each completed inventory.
     branches: HashMap<String, Option<u64>>,
     reads: Vec<Read>,
-    /// Replies this client waits for and then ignores.
     drained: HashSet<u64>,
 }
 
@@ -49,18 +24,13 @@ struct Asking {
     call: Call,
     index: usize,
     answers: Vec<Answer>,
-    /// Labels chosen with "Other", while its text is typed.
     other: Option<Vec<String>>,
-    /// The params sent last, kept for a resend.
     params: Option<Value>,
     sent: Option<u64>,
-    /// Waiting for Enter to send `params` again.
     resend: bool,
-    /// The batch settled while a reply was outstanding: answered?
     settled: Option<bool>,
 }
 
-/// One pending-question inventory at a fixed published cutoff.
 struct Read {
     branch_id: String,
     request: u64,
@@ -91,7 +61,6 @@ fn key(call: &Call) -> (String, String, String) {
 }
 
 impl Questions {
-    /// Starts the conversation's inventory independently of its transcript window.
     pub async fn start(
         &mut self,
         client: &mut Client,
@@ -101,13 +70,10 @@ impl Questions {
         self.read(client, session_id, branch_id).await
     }
 
-    /// Whether a question prompt owns the terminal input.
     pub fn asking(&self) -> bool {
         self.asking.is_some()
     }
 
-    /// Nothing is asked, read or awaited; with `waiting`, no call is left
-    /// for this client to ask or give up on either.
     pub fn idle(&self, waiting: bool) -> bool {
         self.asking.is_none()
             && self.reads.is_empty()
@@ -135,8 +101,6 @@ impl Questions {
             .find(|call| !self.handled.contains(&key(call)))
     }
 
-    /// Gives up the waiting calls nobody here can answer and returns their
-    /// branches, each once.
     pub fn unanswerable(&mut self) -> Vec<String> {
         let mut branches = Vec::new();
         for call in self.pending.calls() {
@@ -154,8 +118,6 @@ impl Questions {
         branches
     }
 
-    /// Stops `branch_id` for a question this client gave up on; the root is
-    /// stopped by the turn loop.
     pub async fn stop(
         &mut self,
         client: &mut Client,
@@ -175,9 +137,6 @@ impl Questions {
         Ok(())
     }
 
-    /// Ctrl+C or EOF: closes the prompt and stops its branch, which ends
-    /// every call waiting there; a reply in flight is drained. Returns
-    /// whether a prompt was open.
     pub async fn interrupt(&mut self, client: &mut Client, session_id: &str) -> Result<bool> {
         let Some(asking) = self.asking.take() else {
             return Ok(false);
@@ -200,7 +159,6 @@ impl Questions {
         Ok(true)
     }
 
-    /// Opens a prompt for the first waiting call nobody answered here yet.
     pub fn open(&mut self, display: &mut Display, input: &mut Input) -> Result<()> {
         if self.asking.is_some() {
             return Ok(());
@@ -224,7 +182,6 @@ impl Questions {
         Ok(())
     }
 
-    /// One typed line while a prompt is open.
     pub async fn line(
         &mut self,
         client: &mut Client,
@@ -255,7 +212,6 @@ impl Questions {
         Ok(())
     }
 
-    /// A reply this driver owns.
     pub async fn response(
         &mut self,
         client: &mut Client,
@@ -312,8 +268,6 @@ impl Questions {
         Ok(())
     }
 
-    /// A notice of the attached Session: events update the waiting calls;
-    /// a branch seen for the first time has its pending questions read.
     pub async fn notice(
         &mut self,
         client: &mut Client,
@@ -483,9 +437,7 @@ fn closed(answered: bool) -> &'static str {
 }
 
 enum Step {
-    /// Ask the same question again.
     Again,
-    /// Show the next question.
     Next,
     Decline,
     Answered,
@@ -518,7 +470,6 @@ impl Asking {
         }
     }
 
-    /// Prints the current question and prompts for it.
     fn show(&self, display: &mut Display, input: &mut Input) -> Result<()> {
         let question = self.question();
         if self.index == 0 || question.header.is_some() {
@@ -553,7 +504,6 @@ impl Asking {
         input.prompt(&self.prompt())
     }
 
-    /// Applies one typed line to the current question.
     fn answer(&mut self, text: &str) -> Step {
         let question = self.question().clone();
         let (selected, custom) = if let Some(selected) = self.other.take() {

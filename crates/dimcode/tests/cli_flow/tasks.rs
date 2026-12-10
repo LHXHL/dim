@@ -557,7 +557,6 @@ fn fact(id: &str, sequence: u64, at: u64, kind: &str, name: &str, data: Value) -
     json!({"id":id,"sequence":sequence,"create_at":at,"type":kind,"name":name,"data":data})
 }
 
-/// A `branch/create` event for `branch`, cut from the line that carries it.
 fn child_created(branch: &str, sequence: u64, prompt: &str) -> Value {
     fact(
         branch,
@@ -646,7 +645,6 @@ fn delivery(id: &str, sequence: u64, request: &str) -> Value {
     )
 }
 
-/// The delegation's terminal fact: its card no longer keeps the member observed.
 fn ended(id: &str, sequence: u64, request: &str) -> Value {
     fact(
         id,
@@ -1006,10 +1004,10 @@ fn tui_fullscreen_resize_cancels_a_chip_release_before_reflow() {
     launch.args(["--resume", "session", "--fullscreen"]);
     let mut terminal = Terminal::launch_tui(launch);
     terminal.until("test / model");
-    terminal.until_visible("◐ 1 task");
+    terminal.until_visible(" 1 task");
     terminal.write(b"kept draft");
     terminal.until_visible("kept draft");
-    let chip = fullscreen_chip(&terminal, "◐ 1 task");
+    let chip = fullscreen_chip(&terminal, "1 task");
     terminal.write(format!("{chip}M").as_bytes());
     terminal.signal(libc::SIGSTOP);
     let mut status = 0;
@@ -1176,7 +1174,6 @@ fn tui_task_inventory_discards_old_pages_and_queued_retries_after_resuming_the_s
         assert_eq!(held["params"]["branchId"], "nested");
         ready.send(()).unwrap();
 
-        // `/new` only goes home: no Session until a message.
         wire.quiet(Duration::from_millis(150));
         ready.send(()).unwrap();
         let summaries = json!([
@@ -1459,7 +1456,6 @@ fn tui_task_controls_queued_before_a_replacement_never_retarget_it() {
         ready.send(()).unwrap();
         control.recv_timeout(Duration::from_secs(10)).unwrap();
         wire.reply(&catalog, json!({"models":[],"next":null,"empty":[]}));
-        // `/new` goes home without a Session; the queued stop reaches nothing.
         let mut line = String::new();
         assert_eq!(
             wire.0.read_line(&mut line).unwrap(),
@@ -1546,15 +1542,9 @@ fn tui_task_stop_all_keeps_admitted_targets_after_a_session_switch() {
     daemon.join().unwrap();
 }
 
-/// An end the task history read restores is history, not news (zerob13's
-/// report on #1400). The worker publishes an empty snapshot first, the
-/// delayed reply replays a saved `exec/started` and `exec/ended`, and no
-/// notification follows; the end the live stream carries after attach raises
-/// exactly one, and a stop reports as stopped.
 #[test]
 fn tui_task_end_restored_by_history_is_not_notified_but_a_live_one_is() {
     let home = Home::new();
-    // The test releases the delayed history reply and then the live end.
     let (go_history, history_gate) = std::sync::mpsc::channel();
     let (go_live, live_gate) = std::sync::mpsc::channel();
     let notification = "\x1b]9;DIM: Background task";
@@ -1566,7 +1556,6 @@ fn tui_task_end_restored_by_history_is_not_notified_but_a_live_one_is() {
         wire.no_context();
         let providers = wire.read("account.providers");
         wire.reply(&providers, json!([]));
-        // The reply lands after the worker published its empty snapshot.
         history_gate.recv_timeout(PATIENCE).unwrap();
         let ended_at = now_ms();
         wire.reply(
@@ -1579,8 +1568,6 @@ fn tui_task_end_restored_by_history_is_not_notified_but_a_live_one_is() {
             ],"through":8,"nextAfter":8,"done":true}),
         );
         live_gate.recv_timeout(PATIENCE).unwrap();
-        // The live stream's own end, in the shape the command owner writes
-        // for a user stop: `Cancelled` with `isError` set.
         let started_at = now_ms();
         event(
             wire,
@@ -1609,7 +1596,6 @@ fn tui_task_end_restored_by_history_is_not_notified_but_a_live_one_is() {
     let mut terminal = Terminal::resume_tui(command);
     terminal.until("test / model");
     go_history.send(()).unwrap();
-    // The projection applied the restored end, so the row is there to see.
     terminal.write(b"/tasks\r");
     terminal.until("replayed build");
     terminal.until("Completed");
@@ -1773,10 +1759,10 @@ wire.reply(&second, json!({"events":[fact("member-input",1,1000,"input","message
     terminal.until("Ask anything...");
     terminal.write(b"start leader\r");
     terminal.until("test / model");
-    terminal.until_visible("◉ 1 subagent");
+    terminal.until_visible(" 1 subagent");
     terminal.write(b"kept leader draft");
     terminal.until_visible("kept leader draft");
-    let chip = fullscreen_chip(&terminal, "◉ 1 subagent");
+    let chip = fullscreen_chip(&terminal, "1 subagent");
     terminal.write(format!("{chip}M{chip}m").as_bytes());
     terminal.until("Inspect member code");
     terminal.write(b"\r");
@@ -2178,7 +2164,6 @@ fn workflow_run(id: &str, name: &str, state: &str, sequence: u64) -> Value {
     })
 }
 
-/// A run's status reply: its summary and one page of stage calls.
 fn workflow_status(id: &str, name: &str, state: &str, sequence: u64) -> Value {
     let ended = !matches!(state, "running" | "paused" | "stopping");
     json!({
@@ -2210,9 +2195,6 @@ fn workflow_status(id: &str, name: &str, state: &str, sequence: u64) -> Value {
     })
 }
 
-/// Answers the task panel's status reads for `window` and fails on anything
-/// else: a stopped run's row still refreshes, which a quiet window calls
-/// unexpected.
 fn answer_status_quietly(wire: &mut Wire, record: &dyn Fn(&str) -> Value, window: Duration) {
     let deadline = Instant::now() + window;
     while Instant::now() < deadline {
@@ -2242,8 +2224,6 @@ fn answer_status_quietly(wire: &mut Wire, record: &dyn Fn(&str) -> Value, window
     wire.0.get_ref().set_read_timeout(None).unwrap();
 }
 
-/// Answers the status reads of the runs the facts named and returns the first
-/// request that is not one.
 fn answer_status(wire: &mut Wire, record: &dyn Fn(&str) -> Value) -> Value {
     loop {
         let mut line = String::new();
@@ -2408,7 +2388,7 @@ fn tui_workflow_runs_are_discovered_from_facts_and_controlled_through_their_owne
         answer_status_quietly(wire, &status, Duration::from_millis(1500));
     });
     let mut terminal = Terminal::resume_tui(home.command());
-    terminal.until("◐ 1 task");
+    terminal.until(" 1 task");
     terminal.write(b"/tasks\r");
     terminal.until("nightly-check");
     terminal.until("workflow");
@@ -2430,9 +2410,6 @@ fn tui_workflow_runs_are_discovered_from_facts_and_controlled_through_their_owne
     terminal.wait();
 }
 
-/// A panel reopened on a Session that never saw a notice or a tool result for
-/// a management-started run reads the Session's recent runs on open, then the
-/// run's details, so the run can be stopped.
 #[test]
 fn tui_reattached_panel_discovers_a_management_started_workflow_run() {
     let home = Home::new();
@@ -2580,7 +2557,7 @@ fn tui_workflow_read_failures_block_stop_all_until_reopen_and_stops_follow_other
     });
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.resize(160, 32);
-    terminal.until("◐ 1 task");
+    terminal.until(" 1 task");
     terminal.until_anywhere("DIM | store retry wake");
     terminal.write(b"/tasks\r");
     terminal.until("Workflow runs unavailable; reopen to retry");
@@ -2600,7 +2577,6 @@ fn tui_workflow_read_failures_block_stop_all_until_reopen_and_stops_follow_other
     terminal.wait();
 }
 
-/// The leader's `agent` request call and the delegation it made.
 fn agent_request(
     sequence: u64,
     request: &str,
@@ -2647,12 +2623,8 @@ fn delivered(sequence: u64, request: &str, agent: &str, session: &str) -> Value 
     )
 }
 
-/// The refusal an unaddressable Agent gets from the server.
 const AGENT_NOT_FOUND: &str = "agent_not_found: no visible Agent has this agentId; call list and use an exact agents[].agentId, or give a profile to create a temporary Agent";
 
-/// A request the server refused before a member Session existed: the call,
-/// its request fact, the refusal the model read and the failed delivery the
-/// card is finished by.
 fn refused_request(
     sequence: u64,
     request: &str,
@@ -2951,8 +2923,6 @@ fn tui_member_cards_read_agent_names_once_for_ids_the_list_does_not_return() {
     terminal.wait();
 }
 
-/// `agent.list` is a built-in method, so no `hello` advertises it: the card
-/// still asks for the Agent's name.
 #[test]
 fn tui_member_cards_name_a_native_agent_the_hello_does_not_announce() {
     let home = Home::new();
@@ -3116,8 +3086,6 @@ fn tui_earlier_member_cards_use_cached_and_newly_discovered_agent_names() {
     }
 }
 
-/// A failed shared read keeps the id on the card it covered, a later card for
-/// the same Agent asks nothing again, and the transcript keeps drawing.
 #[test]
 fn tui_member_cards_keep_the_id_when_the_shared_agent_list_read_fails() {
     let home = Home::new();
@@ -3188,10 +3156,6 @@ fn tui_member_cards_keep_the_id_when_the_shared_agent_list_read_fails() {
     terminal.wait();
 }
 
-/// A delegation the server refused before a member existed is a rejected
-/// attempt: the group counts it apart from the Agents the leader worked with,
-/// and its card names the target and the refusal instead of a failure and a
-/// model.
 #[test]
 fn tui_rejected_delegations_are_not_agents_the_leader_worked_with() {
     let home = Home::new();
@@ -3318,8 +3282,6 @@ fn tui_rejected_delegations_are_not_agents_the_leader_worked_with() {
     terminal.wait();
 }
 
-/// `/new` goes home without a Session; the first message creates one on the
-/// model shown, leaves the old Session and only then submits.
 #[test]
 fn tui_new_creates_the_session_on_the_first_message() {
     let home = Home::new();
@@ -3385,7 +3347,6 @@ fn tui_new_creates_the_session_on_the_first_message() {
     home.kill(&terminal);
     terminal.wait();
 }
-/// Reads whatever the CLI painted until it has been quiet for `quiet`.
 fn probe_1476_drain(terminal: &mut Terminal, quiet: Duration) {
     let mut idle = Duration::ZERO;
     loop {
@@ -3412,9 +3373,6 @@ fn probe_1476_drain(terminal: &mut Terminal, quiet: Duration) {
     }
 }
 
-/// The topmost `paged-message-NNN` in the last painted frame: fullscreen
-/// repaints its viewport row by row, so the smallest number in the tail is the
-/// first drawn row.
 fn top_paged_message(text: &str) -> String {
     let plain = strip_ansi(text);
     let tail: String = plain
@@ -3444,7 +3402,6 @@ fn top_paged_message(text: &str) -> String {
     )
 }
 
-/// #1476.
 #[test]
 fn tui_page_up_at_the_top_draws_the_branch_from_its_first_message() {
     let home = Home::new();
@@ -3482,17 +3439,12 @@ fn tui_page_up_at_the_top_draws_the_branch_from_its_first_message() {
         };
         wire.reply(&first, json!({"events":page(151, 21),"through":515,"nextAfter":515,
             "nextBefore":453,"done":false}));
-        // Every earlier read the interface asks for, counted, in the order the
-        // branch holds them. A read past the start is still answered so the
-        // count can show it happened.
         let mut served = 0;
         loop {
             let request = wire.read_any();
             assert_eq!(request["method"], "session.history", "{request}");
             assert_eq!(request["params"]["through"], 515);
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // A page covers every event of its messages: message `i` holds
-            // sequences `3i..3i+2`, so page(76, 75) ends at 452 and page(1, 75) at 227.
             let reply = match served {
                 0 => json!({"events":page(76, 75),"through":515,"nextAfter":452,
                     "nextBefore":228,"done":false}),
@@ -3513,8 +3465,6 @@ fn tui_page_up_at_the_top_draws_the_branch_from_its_first_message() {
     proceed.send(()).unwrap();
     terminal.until("resumed paged · 21 messages");
     probe_1476_drain(&mut terminal, Duration::from_millis(600));
-    // Home puts the view at the drawn top; PageUp there shows what is before
-    // it, revealing loaded rows first and reading only when none are loaded.
     let mut steps: Vec<String> = Vec::new();
     let mut drawn = false;
     for step in 1..=10 {
@@ -3555,7 +3505,6 @@ fn tui_page_up_at_the_top_draws_the_branch_from_its_first_message() {
     }
     let settled = reads.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(settled, 2, "the branch start needed two earlier pages");
-    // One more press at the top: the whole branch is loaded, so nothing is read.
     terminal.write(b"\x1b[H");
     probe_1476_drain(&mut terminal, Duration::from_millis(300));
     terminal.write(b"\x1b[5~");
@@ -3670,10 +3619,6 @@ fn earlier_on_an_ended_line_keeps_the_oldest_loaded_message() {
     );
 }
 
-/// A parallel batch whose requests committed out of call order, resumed with
-/// a window that holds only one request: the owner's finished read restores
-/// the settled delegations the window left out, and `/tasks` lists the batch
-/// in the model's call order however the results arrived.
 #[test]
 fn tui_resume_restores_settled_delegations_outside_the_window_in_dispatch_order() {
     for include_starts in [false, true] {
@@ -3803,11 +3748,6 @@ fn tui_resume_restores_settled_delegations_outside_the_window_in_dispatch_order(
     }
 }
 
-/// The shown line's first window can fail on its own. Reopening `/tasks`
-/// retries that window on the same line, and the retry is a first window
-/// again: the page that lands draws the newest messages and leaves the rest
-/// behind the load-more row `/earlier` reads. A retry that fails too leaves
-/// the line failed; opening it again in `/lines` reads its window again.
 #[test]
 fn tui_reopening_tasks_rearms_a_failed_line_window() {
     let home = Home::new();
@@ -3870,7 +3810,6 @@ fn tui_reopening_tasks_rearms_a_failed_line_window() {
     let mut command = home.command();
     command.arg("--fullscreen");
     let mut terminal = Terminal::resume_tui(command);
-    // The retried window and its load-more row have to fit on screen.
     terminal.resize(120, 260);
     terminal.until("test / model");
     terminal.write(b"/lines\r");
@@ -3890,10 +3829,6 @@ fn tui_reopening_tasks_rearms_a_failed_line_window() {
     daemon.join().unwrap();
 }
 
-/// A branch whose creation fails while its first transcript read is in
-/// flight is terminal for the transcript: the shown line returns to the line
-/// it was cut from, the read that was in flight cannot bring the line back,
-/// and `/lines` refuses to open it again.
 #[test]
 fn tui_a_branch_creation_failure_settles_the_line_before_its_first_read() {
     for fullscreen in [false, true] {
@@ -4082,12 +4017,6 @@ fn branch_creation_failure_settles_the_line(fullscreen: bool) {
     daemon.join().unwrap();
 }
 
-/// A creation failure that is already known when the parent's first page is
-/// published leaves the child terminal in that page's snapshot: while the
-/// parent's inventory is still pending, `/lines` already shows the failed row,
-/// opening it is refused, and no read is issued for the child. Both orders are
-/// covered: the failure recorded inside the parent's page, and a failure
-/// buffered beyond the page's cutoff while that read is in flight.
 #[test]
 fn tui_creation_failure_reaches_the_directory_before_the_parent_inventory_settles() {
     for in_page in [true, false] {

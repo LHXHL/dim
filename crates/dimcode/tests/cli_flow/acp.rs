@@ -37,8 +37,6 @@ fn accept_native(listener: &UnixListener) -> Wire {
     Wire::new(stream)
 }
 
-/// A title request carries no tools, only the system text and the input
-/// (`docs/design/plugins/SessionTitle.md`); any other request is a prompt.
 fn title_request_input(request: &Value) -> Option<String> {
     if request["tools"].as_array().map_or(0, Vec::len) != 0 {
         return None;
@@ -66,8 +64,6 @@ fn recovery_hello(wire: &mut Wire, instance: &str) {
     wire.reply(&hello,json!({"instanceId":instance,"serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":3,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.input_lookup","session.methods","session.attach.expectedCwd","session.turn.get.inputId"]}));
 }
 
-/// #557: `session/new` records the editor as its creation origin, on a daemon
-/// that reports the marker, and creates as before on one that does not.
 #[test]
 fn acp_session_new_declares_its_creation_origin_when_the_daemon_reports_one() {
     for (declared, expected) in [(true, Some("acp")), (false, None)] {
@@ -714,8 +710,6 @@ fn acp_loop_commands_keep_native_ids_and_require_an_unambiguous_branch_target() 
     );
 }
 
-/// `/loop` lists each prompt on its line, one line and at most 120
-/// characters; a record without one still prints without a separator.
 #[test]
 fn acp_loop_list_shows_the_prompt_on_one_line() {
     let home = Home::new();
@@ -1328,7 +1322,6 @@ fn acp_stdio_does_not_repeat_creation_when_the_native_reply_is_lost() {
         "daemon_unavailable"
     );
     ready.recv_timeout(PATIENCE).unwrap();
-    // Wait for the native restoration fact to enter the same foreground actor.
     let deadline = Instant::now() + PATIENCE;
     loop {
         assert!(
@@ -1483,7 +1476,6 @@ fn acp_stdio_recovery_deadline_settles_cancel_without_claiming_native_stop() {
         recovery_hello(&mut wire, "first");
         wire.read("session.input_lookup");
         waiting.send(()).unwrap();
-        // Keep the connection live while its lookup never replies.
         detached_eof(&mut wire);
     });
     let mut peer = Peer::start(&home);
@@ -1705,7 +1697,6 @@ struct Peer {
     input: UnixStream,
     output: BufReader<std::process::ChildStdout>,
     updates: Vec<Value>,
-    /// The line `frame` last read, for assertions about how it is spelled.
     received: String,
 }
 
@@ -1714,15 +1705,6 @@ impl Peer {
         Self::spawn(home.command().arg("acp"))
     }
 
-    /// Starts an `acp` CLI whose stdin is one end of a socket pair, not a pipe.
-    ///
-    /// A pipe reaches EOF only once every descriptor for its write end is
-    /// closed. On macOS, std creates a pipe and then marks it close-on-exec,
-    /// so a child that another test thread spawns in that window can inherit
-    /// the write end. Such a child outlives this peer, the CLI never reads
-    /// EOF, and it neither detaches nor exits. Closing the write direction on
-    /// the socket itself ends the stream regardless of who else holds a
-    /// descriptor.
     fn spawn(command: &mut Command) -> Self {
         let (input, stdin) = UnixStream::pair().unwrap();
         let mut child = command
@@ -1896,10 +1878,8 @@ fn acp_stdio_cancels_a_held_input_after_a_late_submit_reply() {
     daemon.join().unwrap();
 }
 
-/// One question the flow asks: `(multi_select, allow_custom)`.
 type Shape = (bool, bool);
 
-/// The questions one `ask_user` call asks, `choice0`, `choice1` and so on.
 fn ask_user_input(shapes: &[Shape]) -> Value {
     let questions: Vec<Value> = shapes
         .iter()
@@ -1917,10 +1897,6 @@ fn ask_user_input(shapes: &[Shape]) -> Value {
     json!({"questions":questions})
 }
 
-/// The question shapes the flow's forms ask, by reply index. Reply 9 answers a
-/// form of two optional single-select questions that each allow a custom
-/// answer, so its form lists `q0, custom0, q1, custom1`; every other reply
-/// answers one question.
 fn flow_shapes(index: usize) -> Vec<Shape> {
     match index {
         9 => vec![(false, true), (false, true)],
@@ -1928,14 +1904,6 @@ fn flow_shapes(index: usize) -> Vec<Shape> {
     }
 }
 
-/// Asserts the order the received form lists its fields in, reading the line as
-/// it stands: each question, then the custom answer beside it, in question
-/// order.
-///
-/// A `Value` compares members without their order, and a client renders the
-/// fields in the schema's order, so the order has to be read from the line
-/// itself. No field name this form writes appears as a value in it, so the
-/// first `"q0":` in the line is the member.
 fn assert_property_order(line: &str, shapes: &[Shape]) {
     let expected: Vec<String> = shapes
         .iter()
@@ -1965,8 +1933,6 @@ fn assert_property_order(line: &str, shapes: &[Shape]) {
     );
 }
 
-/// The `elicitation/create` params a question form of these shapes is expected
-/// to carry, spelled out here rather than built from the gateway's own code.
 fn question_form(request: &str, shapes: &[Shape]) -> Value {
     let choices = json!([
         {"const":"A","title":"A","description":null},
@@ -2131,7 +2097,7 @@ fn acp_stdio_routes_modes_permissions_and_question_forms_through_native_owners()
                         "toolCall":{
                             "toolCallId":"[\"approval\",\"session\",\"child\",\"approval\",\"\"]",
                             "title":"Run command?",
-                            "kind":"other",
+                            "kind":"execute",
                             "status":"pending",
                             "rawInput":{"command":"echo test"},
                             "_meta":{"dim":{"tool":{"name":"exec"}}}
@@ -2412,7 +2378,6 @@ fn acp_terminal_auth_helper_rediscovers_the_method_and_uses_the_same_home() {
     }
 }
 
-/// The `effort` option of an ACP response.
 fn effort(value: &Value) -> &Value {
     value["result"]["configOptions"]
         .as_array()
@@ -2422,8 +2387,6 @@ fn effort(value: &Value) -> &Value {
         .unwrap_or_else(|| panic!("no effort option: {value}"))
 }
 
-/// A `context/configured` fact carrying this flow's model, declaration and
-/// adopted preferences, as the public view gives them.
 fn configured(id: &str, sequence: u64, preferences: Value) -> Value {
     let mut event = configured_event(sequence, "model", preferences);
     event["id"] = json!(id);
@@ -2432,8 +2395,6 @@ fn configured(id: &str, sequence: u64, preferences: Value) -> Value {
     event
 }
 
-/// An adopted capability snapshot whose reasoning declaration is `reasoning`,
-/// or none when it is null.
 fn declaration(reasoning: Value) -> Value {
     let mut capabilities = dim_agent_types::ModelCapabilities::with_limits(64_000, 2_048);
     capabilities.reasoning = !reasoning.is_null();
@@ -2447,24 +2408,17 @@ fn declaration(reasoning: Value) -> Value {
 
 #[test]
 fn acp_stdio_advertises_effort_from_the_adopted_configuration() {
-    // A model whose declaration names a default effort adopts it, a model with
-    // efforts but no adopted one says so, and a model without reasoning gets no
-    // option at all.
     for (reasoning, preferences, expected) in [
         (
             json!({"supported":true,"effort":"medium","effortOptions":["low","medium","high"]}),
             json!({"reasoningEffort":"medium"}),
             Some(("medium", 4)),
         ),
-        // A declaration that names an effort its own options do not list, as
-        // 325 bundled entries do, so the adopted configuration carries none.
         (
             json!({"supported":true,"effort":"xhigh","effortOptions":["low","medium","high"]}),
             json!({}),
             Some(("provider-default", 4)),
         ),
-        // The adopted configuration carries an effort its own declaration
-        // does not list, so the option shows it rather than denying it.
         (
             json!({"supported":true,"effortOptions":["low","medium","high"]}),
             json!({"reasoningEffort":"minimal"}),
@@ -2633,8 +2587,6 @@ fn acp_stdio_sets_effort_through_the_adopted_model_without_saving_a_preference()
             &catalog,
             json!({"models":[{"providerId":"test","model":{"id":"model","name":"Model"}}],"next":null}),
         );
-        // The App Server publishes the adopted fact before it replies, so the
-        // reply can only report a value the owner has already committed.
         let update = wire.read("session.model.update");
         assert_eq!(
             update["params"],
@@ -2728,8 +2680,6 @@ fn acp_stdio_keeps_the_adopted_effort_when_a_clear_changes_nothing() {
             &catalog,
             json!({"models":[{"providerId":"test","model":{"id":"model","name":"Model"}}],"next":null}),
         );
-        // The clear restores the declaration the Session already sends, so the
-        // owner reports `unchanged` and publishes no fact.
         let cleared = wire.read("session.model.update");
         assert_eq!(
             cleared["params"],
@@ -2753,7 +2703,6 @@ fn acp_stdio_keeps_the_adopted_effort_when_a_clear_changes_nothing() {
     );
     let cleared = peer.response(3);
     assert_eq!(effort(&cleared)["currentValue"], "medium", "{cleared}");
-    // The reply precedes the update this write publishes.
     let update = peer.frame();
     assert_eq!(update["method"], "session/update", "{update}");
     let option = update["params"]["update"]["configOptions"]
@@ -2800,8 +2749,6 @@ fn acp_stdio_reports_an_adopted_clear_from_the_fact_that_precedes_the_reply() {
             &catalog,
             json!({"models":[{"providerId":"test","model":{"id":"model","name":"Model"}}],"next":null}),
         );
-        // The clear changes the configuration, so the fact is published
-        // before the reply.
         let cleared = wire.read("session.model.update");
         wire.notice(
             "session.event",
@@ -2884,8 +2831,6 @@ fn acp_stdio_model_switch_replaces_effort_choices_and_refuses_a_missing_value() 
         json!({"sessionId":"session","configId":"model","value":"other"}),
     );
     peer.response(3);
-    // The new model's declaration arrives as its own configuration event, and
-    // that update is where a client learns the new choices.
     let update = peer
         .updates
         .iter()
@@ -3050,8 +2995,6 @@ fn lody_projection(version: u32) {
     daemon.join().unwrap();
 }
 
-/// A client that declares `session.compaction` gets the protocol's compaction
-/// entity; one that does not keeps the tool call Dim sent before.
 #[test]
 fn acp_stdio_sends_context_compaction_as_the_protocol_entity_only_when_declared() {
     for declared in [true, false] {
@@ -3216,8 +3159,6 @@ fn acp_stdio_sends_context_compaction_as_the_protocol_entity_only_when_declared(
                 "a client that asked for the entity gets no compaction tool call"
             );
 
-            // A loaded session replays the compaction it kept, and a terminal
-            // fact that arrives after the replay patches that same entity.
             peer.updates.clear();
             peer.send(
                 4,
@@ -3243,8 +3184,6 @@ fn acp_stdio_sends_context_compaction_as_the_protocol_entity_only_when_declared(
                 ],
                 "a loaded session replays the compaction it kept: {replayed:?}"
             );
-            // Every frame between the reply and the marker that ends the live
-            // window is checked, so a duplicate or extra terminal cannot pass.
             let mut after = Vec::new();
             loop {
                 let update = peer.frame()["params"]["update"].clone();
@@ -3354,10 +3293,6 @@ fn acp_stdio_initialize_names_every_capability_it_reports() {
             version.starts_with(env!("CARGO_PKG_VERSION")),
             "the build reports its own version: {version}"
         );
-        // Every field the protocol crate serializes into this result, including
-        // the ones the old literals omitted because they hold a default value:
-        // `promptCapabilities.audio`, `auth`, and the MCP pair when MCP is
-        // unavailable.
         assert_eq!(
             result,
             json!({
@@ -3791,9 +3726,6 @@ fn acp_provider_routes_are_isolated_between_processes_sharing_a_daemon() {
                 Instant::now() < deadline,
                 "missing model call after {seen:?}"
             );
-            // This loop also waits on handler observations, and no portable
-            // select joins a listener with a channel, so accept stays bounded
-            // by a short interval (#2216).
             let (stream, _) = match listener.accept() {
                 Ok(connection) => connection,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -4504,7 +4436,6 @@ fn acp_stdio_approvals_name_mcp_sources_and_builtin_tools() {
     let document =
         json!({"mcpServers":{"docs":{"type":"http","url":format!("http://{mcp_address}/docs")}}})
             .to_string();
-    // The daemon's target home holds the user MCP document.
     fs::write(home.0.join("rust/mcp.json"), &document).unwrap();
     let config = home.0.join("model.json");
     fs::write(&config, json!({"defaultModel":{"providerId":"local","modelId":"fixture-model"},"providers":[{"id":"local","kind":"openai-compatible","baseUrl":format!("http://{model_address}/v1"),"models":[{"id":"fixture-model","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":256}}]}]}).to_string()).unwrap();
@@ -4564,7 +4495,12 @@ fn acp_stdio_approvals_name_mcp_sources_and_builtin_tools() {
     }
     assert_eq!(approvals.len(), 3, "{approvals:?}");
     for frame in &approvals {
-        assert_eq!(frame["params"]["toolCall"]["kind"], "other");
+        let kind = if frame["params"]["toolCall"]["_meta"]["dim"]["tool"]["name"] == "exec" {
+            "execute"
+        } else {
+            "other"
+        };
+        assert_eq!(frame["params"]["toolCall"]["kind"], kind);
         assert_eq!(frame["params"]["toolCall"]["status"], "pending");
         assert_eq!(frame["params"]["options"].as_array().unwrap().len(), 2);
     }
@@ -4576,7 +4512,7 @@ fn acp_stdio_approvals_name_mcp_sources_and_builtin_tools() {
     assert!(
         tool(temporary)["name"]
             .as_str()
-            .is_some_and(|name| name.starts_with("mcp_temporary_")),
+            .is_some_and(|name| name.starts_with("mcp_ops_disk_usage_h")),
         "{temporary}"
     );
     assert_eq!(tool(temporary)["risk"], "unclassified", "{temporary}");
@@ -4688,7 +4624,7 @@ fn acp_stdio_temporary_mcp_calls_tools_and_settles_the_child_on_eof() {
                             let function = &tool["function"];
                             function["name"]
                                 .as_str()
-                                .is_some_and(|name| name.starts_with("mcp_temporary_"))
+                                .is_some_and(|name| name.starts_with("mcp_client_"))
                                 && function["parameters"]["properties"].get("a").is_some()
                                     == (index == 0)
                         })
@@ -5109,8 +5045,6 @@ fn acp_stdio_runs_against_the_production_daemon_and_a_local_model() {
         ])
         .output()
         .unwrap();
-    // An output-limit stop ends its turn Completed, so the run succeeded even
-    // though the failure line still reports the limit and what to do about it.
     assert_eq!(limited.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&limited.stderr);
     assert!(
@@ -5571,10 +5505,6 @@ fn acp_stdio_member_approval_shows_the_original_action_and_rechecks_before_allow
     }
 }
 
-/// Appendix D 7: a blocked prompt ends the ACP turn with `refusal`, and the check's
-/// message is the text the user sees. The refusal is a message of its own, named
-/// by the submission of the prompt it refused, never by a model request or an
-/// input.
 #[test]
 fn acp_stdio_reports_a_blocked_prompt_as_refusal_with_the_reason() {
     let home = Home::new();
@@ -5727,8 +5657,6 @@ fn acp_load_bounds_a_long_turn_and_marks_the_omitted_prefix() {
     daemon.join().unwrap();
 }
 
-/// #1792: every chunk of one message carries that message's id, and a message
-/// replayed from the store keeps the id it streamed with.
 #[test]
 fn acp_load_gives_a_message_the_same_id_on_replay_and_live_streaming() {
     let home = Home::new();
@@ -6007,8 +5935,6 @@ fn acp_stdio_names_each_tool_call_with_its_object_kind_and_location() {
         fact(wire, input);
         fact(wire, event(10, "start", "turn", "start", json!({"turn_id":"turn"})));
         fact(wire, event(11, "consumed", "input", "consumed", json!({"input_id":"input"})));
-        // Dim announces a call as the model starts writing it, so the first
-        // message names only the tool; the arguments arrive with the next one.
         fact(wire, event(12, "read-start", "step", "tool-use-start", json!({"turn_id":"turn","request_id":"model","call_id":"read","name":"read"})));
         fact(wire, event(13, "read-use", "step", "tool-use", json!({"turn_id":"turn","request_id":"model","call":{"id":"read","name":"read","input":{"path":"src/parser.rs","offset":42,"limit":20}}})));
         fact(wire, event(14, "edit", "step", "tool-use", json!({"turn_id":"turn","request_id":"model","call":{"id":"edit","name":"edit","input":{"path":"src/parser.rs","edits":[{"oldText":"let a = 1;","newText":"let a = 2;"},{"oldText":"let b = 3;","newText":"let b = 4;"}]}}})));
@@ -6045,7 +5971,6 @@ fn acp_stdio_names_each_tool_call_with_its_object_kind_and_location() {
         .filter(|update| update["toolCallId"].is_string())
         .collect();
     let id = |name: &str| json!(["main", "model", name]).to_string();
-    // The message that carries a call's input is the one that names it.
     let announced = |name: &str| {
         updates
             .iter()
@@ -6154,6 +6079,379 @@ fn acp_stdio_names_each_tool_call_with_its_object_kind_and_location() {
 }
 
 #[test]
+fn acp_stdio_keeps_a_diff_for_whitespace_only_writes() {
+    let home = Home::new();
+    let cwd = fs::canonicalize(&home.0).unwrap();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(METHODS);
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(&history, json!({"events":[],"through":8,"nextAfter":8,"done":true}));
+        let submit = wire.read("session.submit");
+        let input = event(9,"input","input","message",json!({"submission_id":submit["params"]["submissionId"],"user":submit["params"]["user"],"mode":"queue"}));
+        wire.reply(&submit, json!({"event":input}));
+        let fact = |wire: &mut Wire, value: Value| wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":value}));
+        fact(wire, event(10,"start","turn","start",json!({"turn_id":"turn"})));
+        fact(wire, event(11,"consumed","input","consumed",json!({"input_id":"input"})));
+        fact(wire, event(12,"newline","step","tool-use",json!({"turn_id":"turn","request_id":"model","call":{"id":"newline","name":"write","input":{"path":"newline.txt","content":"\n"}}})));
+        fact(wire, event(13,"newline-done","step","tool-result",json!({"turn_id":"turn","request_id":"model","call_event_id":"newline","results":[{"call_id":"newline","result":{"content":"Wrote newline.txt","structuredContent":{"path":"newline.txt","bytesWritten":1,"revision":"r1","diff":"--- /dev/null\n+++ newline.txt\n@@ -0,0 +1 @@\n+\n"}}}]})));
+        fact(wire, event(14,"spaces","step","tool-use",json!({"turn_id":"turn","request_id":"model","call":{"id":"spaces","name":"write","input":{"path":"spaces.txt","content":"   "}}})));
+        fact(wire, event(15,"spaces-done","step","tool-result",json!({"turn_id":"turn","request_id":"model","call_event_id":"spaces","results":[{"call_id":"spaces","result":{"content":"Wrote spaces.txt","structuredContent":{"path":"spaces.txt","bytesWritten":3,"revision":"r1","diff":"--- /dev/null\n+++ spaces.txt\n@@ -0,0 +1 @@\n+   \n"}}}]})));
+        fact(wire, event(16,"end","turn","end",json!({"turn_id":"turn","status":"completed","reason":"end_turn"})));
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    peer.response(2);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"write blank files"}]}),
+    );
+    let response = peer.response(3);
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let updates: Vec<_> = peer
+        .updates
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| update["toolCallId"].is_string())
+        .collect();
+    let id = |name: &str| json!(["main", "model", name]).to_string();
+    let result = |name: &str| {
+        updates
+            .iter()
+            .find(|update| {
+                update["toolCallId"] == json!(id(name)) && update["status"] == "completed"
+            })
+            .unwrap_or_else(|| panic!("no result for {name}: {updates:?}"))
+    };
+    assert_eq!(
+        result("newline")["content"],
+        json!([
+            {"type":"diff","path":cwd.join("newline.txt").to_str().unwrap(),"newText":"\n"},
+            {"type":"content","content":{"type":"text","text":"Wrote newline.txt"}}
+        ]),
+        "a newline-only write keeps its diff"
+    );
+    assert_eq!(
+        result("spaces")["content"],
+        json!([
+            {"type":"diff","path":cwd.join("spaces.txt").to_str().unwrap(),"newText":"   "},
+            {"type":"content","content":{"type":"text","text":"Wrote spaces.txt"}}
+        ]),
+        "a space-only write keeps its diff"
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
+    let home = Home::new();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(METHODS);
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(&history, json!({"events":[],"through":8,"nextAfter":8,"done":true}));
+        let submit = wire.read("session.submit");
+        let input = event(9,"input","input","message",json!({"submission_id":submit["params"]["submissionId"],"user":submit["params"]["user"],"mode":"queue"}));
+        wire.reply(&submit, json!({"event":input}));
+        let fact = |wire: &mut Wire, value: Value| wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":value}));
+        fact(wire, event(10,"start","turn","start",json!({"turn_id":"turn"})));
+        fact(wire, event(11,"consumed","input","consumed",json!({"input_id":"input"})));
+        let calls = [
+            ("agent", "agent", json!({"action":"request","title":"Review parser","prompt":"Review the parser","agentId":"reviewer"}), Value::Null),
+            ("skill", "skill", json!({"skill_name":"test-audit"}), Value::Null),
+            ("skill-multiline", "skill", json!({"skill_name":"test-audit\nreview"}), Value::Null),
+            ("codemode", "codemode", json!({"title":"Check the CLI","code":"return 1"}), Value::Null),
+            ("wait", "wait", json!({"taskId":"task-1"}), Value::Null),
+            ("exec_stop", "exec_stop", json!({"taskId":"task-2"}), Value::Null),
+            ("schedule", "schedule", json!({"action":"create","job":{"name":"nightly","schedule":{"every_minutes":30}}}), Value::Null),
+            ("goal_update", "goal_update", json!({"status":"completed","summary":"done"}), Value::Null),
+            ("recall", "recall", json!({"about":"parser"}), Value::Null),
+            ("recall-multiline", "recall", json!({"about":"parser\ntypes"}), Value::Null),
+            ("mcp_ops_disk_usage_h0123456789ab", "mcp_ops_disk_usage_h0123456789ab", json!({}), json!({"serverId":"ops","toolName":"disk_usage"})),
+            ("mcp_docs_lookup_item_hfedcba987654", "mcp_docs_lookup_item_hfedcba987654", json!({}), json!({"serverId":"docs","toolName":"lookup/item"})),
+            ("mcp_offline_tool_habcdef123456", "mcp_offline_tool_habcdef123456", json!({}), Value::Null),
+            ("mcp_colon_my_server_tool_h000000000001", "mcp_colon_my_server_tool_h000000000001", json!({}), json!({"serverId":"temporary:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:my:server","toolName":"disk_usage"})),
+            ("mcp_temporary_like_server_tool_h000000000002", "mcp_temporary_like_server_tool_h000000000002", json!({}), json!({"serverId":"temporary:a:b","toolName":"disk_usage"})),
+            ("exec", "exec", json!({"command":"echo blank","title":"   "}), Value::Null),
+            ("codemode-blank", "codemode", json!({"title":" \n ","code":"return 1"}), Value::Null),
+            ("agent-blank", "agent", json!({"action":"request","title":" \n ","prompt":"Review"}), Value::Null),
+            ("read-spaces", "read", json!({"path":" src/parser.rs "}), Value::Null),
+            ("read-blank-path", "read", json!({"path":"   "}), Value::Null),
+            ("web-fetch-spaces", "web_fetch", json!({"url":" https://example.com/page "}), Value::Null),
+            ("exec-spaces", "exec", json!({"command":"  echo spaced  ","title":"   "}), Value::Null),
+            ("exec-blank-command", "exec", json!({"command":"   "}), Value::Null),
+        ];
+        for (index, (id, name, input, mcp)) in calls.iter().enumerate() {
+            let sequence = 12 + index as u64;
+            let mut call = json!({"id":id,"name":name,"input":input});
+            if !mcp.is_null() {
+                call["mcp"] = mcp.clone();
+            }
+            fact(wire, event(sequence, id, "step", "tool-use", json!({"turn_id":"turn","request_id":"model","call":call})));
+        }
+        let end = 12 + calls.len() as u64;
+        fact(wire, event(end, "end", "turn", "end", json!({"turn_id":"turn","status":"completed","reason":"end_turn"})));
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    peer.response(2);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"title every tool"}]}),
+    );
+    let response = peer.response(3);
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let updates: Vec<_> = peer
+        .updates
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| update["toolCallId"].is_string())
+        .collect();
+    let id = |name: &str| json!(["main", "model", name]).to_string();
+    let announced = |name: &str| {
+        updates
+            .iter()
+            .find(|update| {
+                update["toolCallId"] == json!(id(name)) && update["rawInput"].is_object()
+            })
+            .unwrap_or_else(|| panic!("no announced call for {name}: {updates:?}"))
+    };
+    assert_eq!(announced("agent")["title"], "Review parser · reviewer");
+    assert_eq!(announced("skill")["title"], "Skill: test-audit");
+    assert_eq!(
+        announced("skill-multiline")["title"],
+        "Skill: test-audit review",
+        "a skill name with a newline stays on one line"
+    );
+    assert_eq!(announced("codemode")["title"], "Check the CLI");
+    assert_eq!(announced("codemode")["kind"], "execute");
+    assert_eq!(announced("wait")["title"], "Wait for task task-1");
+    assert_eq!(announced("exec_stop")["title"], "Stop task task-2");
+    assert_eq!(announced("schedule")["title"], "Create schedule nightly");
+    assert_eq!(
+        announced("goal_update")["title"],
+        "Update goal to completed"
+    );
+    assert_eq!(announced("recall")["title"], "Recall parser");
+    assert_eq!(
+        announced("recall-multiline")["title"],
+        "Recall parser types",
+        "a recall topic with a newline stays on one line"
+    );
+    assert_eq!(
+        announced("mcp_ops_disk_usage_h0123456789ab")["title"],
+        "ops/disk_usage"
+    );
+    assert_eq!(
+        announced("mcp_ops_disk_usage_h0123456789ab")["kind"],
+        "other"
+    );
+    assert_eq!(
+        announced("mcp_docs_lookup_item_hfedcba987654")["title"],
+        "docs/lookup/item"
+    );
+    assert_eq!(
+        announced("mcp_docs_lookup_item_hfedcba987654")["kind"],
+        "other"
+    );
+    assert_eq!(
+        announced("mcp_offline_tool_habcdef123456")["title"],
+        "mcp_offline_tool_habcdef123456",
+        "a call without MCP identity keeps the name it was announced with"
+    );
+    assert_eq!(
+        announced("mcp_colon_my_server_tool_h000000000001")["title"],
+        "my:server/disk_usage"
+    );
+    assert_eq!(
+        announced("mcp_temporary_like_server_tool_h000000000002")["title"],
+        "temporary:a:b/disk_usage"
+    );
+    assert_eq!(announced("exec")["title"], "echo blank");
+    assert_eq!(announced("exec")["kind"], "execute");
+    assert_eq!(announced("codemode-blank")["title"], "Run code");
+    assert_eq!(announced("agent-blank")["title"], "request");
+    assert_eq!(
+        announced("read-spaces")["title"],
+        "Read  src/parser.rs ",
+        "a read path keeps its surrounding spaces"
+    );
+    assert_eq!(
+        announced("read-blank-path")["title"],
+        "read",
+        "a blank read path is absent"
+    );
+    assert_eq!(
+        announced("web-fetch-spaces")["title"],
+        " https://example.com/page ",
+        "a fetch URL keeps its surrounding spaces"
+    );
+    assert_eq!(
+        announced("exec-spaces")["title"],
+        "echo spaced",
+        "a blank exec title falls back to the command"
+    );
+    assert_eq!(
+        announced("exec-blank-command")["title"],
+        "exec",
+        "a blank command is absent, so the exec title falls back to the name"
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_permission_requests_name_the_tool_title_kind_and_location() {
+    let home = Home::new();
+    let cwd = fs::canonicalize(&home.0).unwrap();
+    let daemon = home.daemon(move |wire| {
+        let mut methods = METHODS.to_vec();
+        methods.push("session.collaboration.approval.get");
+        wire.hello(&methods);
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(&history, json!({"events":[],"through":8,"nextAfter":8,"done":true}));
+        let submit = wire.read("session.submit");
+        let input = event(9,"input","input","message",json!({"submission_id":submit["params"]["submissionId"],"user":submit["params"]["user"],"mode":"queue"}));
+        wire.reply(&submit, json!({"event":input}));
+        let fact = |wire: &mut Wire, value: Value| wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":value}));
+        fact(wire, event(10,"start","turn","start",json!({"turn_id":"turn"})));
+        fact(wire, event(11,"consumed","input","consumed",json!({"input_id":"input"})));
+        let approval = |wire: &mut Wire, request: &str, call: Value, reason: &str| {
+            wire.notice("approval.request", json!({"sessionId":"session","branchId":"main","requestId":request,"call":call,"reason":reason}));
+            let response = wire.read("approval.respond");
+            assert_eq!(response["params"]["decision"], "deny");
+            wire.reply(&response, json!({}));
+            wire.notice("approval.resolved", json!({"sessionId":"session","branchId":"main","requestId":request,"decision":"deny"}));
+        };
+        approval(wire, "exec-title", json!({"name":"exec","input":{"command":"echo test","title":"Run tests"}}), "Run command?");
+        approval(wire, "read", json!({"name":"read","input":{"path":"src/parser.rs","offset":42,"limit":20}}), "Read file?");
+        approval(wire, "edit", json!({"name":"edit","input":{"path":"src/parser.rs"}}), "Edit file?");
+        approval(wire, "exec-reason", json!({"name":"exec","input":{"command":"echo test"}}), "Run command?");
+        wire.notice("approval.request", json!({"sessionId":"session","branchId":"review","requestId":"member","call":{"name":"member_approval_allow","input":{"approvalId":"route"}},"reason":"Leader admission"}));
+        let detail = wire.read("session.collaboration.approval.get");
+        assert_eq!(detail["params"], json!({"sessionId":"session","branchId":"review","requestId":"member"}));
+        wire.reply(&detail, json!({"state":"pending","approvalId":"route","descriptor":{"delegationId":"delegation","member":{"agentId":"reviewer","sessionId":"member","branchId":"main"},"requestId":"original","call":{"name":"exec","input":{"command":"cargo test original action"}},"reason":"Member process request"}}));
+        let response = wire.read("approval.respond");
+        assert_eq!(response["params"]["decision"], "deny");
+        wire.reply(&response, json!({}));
+        wire.notice("approval.resolved", json!({"sessionId":"session","branchId":"review","requestId":"member","decision":"deny"}));
+        wire.notice("approval.request", json!({"sessionId":"session","branchId":"review","requestId":"member-error","call":{"name":"member_approval_allow","input":{"approvalId":"route"}},"reason":"Leader admission"}));
+        let detail = wire.read("session.collaboration.approval.get");
+        wire.send(json!({"jsonrpc":"2.0","id":detail["id"],"error":{"code":-32000,"message":"Details unavailable","data":{"appError":"service_reloading"}}}));
+        let response = wire.read("approval.respond");
+        assert_eq!(response["params"]["decision"], "deny");
+        wire.reply(&response, json!({}));
+        wire.notice("approval.resolved", json!({"sessionId":"session","branchId":"review","requestId":"member-error","decision":"deny"}));
+        fact(wire, event(12,"end","turn","end",json!({"turn_id":"turn","status":"completed","reason":"end_turn"})));
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    peer.response(2);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"ask for approval"}]}),
+    );
+    let mut approvals = Vec::new();
+    loop {
+        let frame = peer.frame();
+        match frame["method"].as_str() {
+            Some("session/request_permission") => {
+                approvals.push(frame.clone());
+                peer.answer(
+                    &frame,
+                    json!({"outcome":{"outcome":"selected","optionId":"reject_once"}}),
+                );
+            }
+            Some("session/update") => peer.updates.push(frame),
+            Some("$/cancel_request") => {}
+            _ => {
+                assert_eq!(frame["id"], 3, "{frame}");
+                assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                break;
+            }
+        }
+    }
+    assert_eq!(approvals.len(), 6, "{approvals:?}");
+    let titled = approvals
+        .iter()
+        .find(|frame| frame["params"]["toolCall"]["title"] == "Run tests")
+        .expect("the titled exec approval");
+    assert_eq!(titled["params"]["toolCall"]["kind"], "execute");
+    assert!(
+        titled["params"]["toolCall"].get("locations").is_none()
+            || titled["params"]["toolCall"]["locations"] == json!([])
+    );
+    let path = cwd.join("src/parser.rs").to_str().unwrap().to_owned();
+    let read = approvals
+        .iter()
+        .find(|frame| frame["params"]["toolCall"]["title"] == "Read src/parser.rs:42-61")
+        .expect("the read approval");
+    assert_eq!(read["params"]["toolCall"]["kind"], "read");
+    assert_eq!(
+        read["params"]["toolCall"]["locations"],
+        json!([{"path":path,"line":42}])
+    );
+    let edit = approvals
+        .iter()
+        .find(|frame| frame["params"]["toolCall"]["title"] == "Edit src/parser.rs")
+        .expect("the edit approval");
+    assert_eq!(edit["params"]["toolCall"]["kind"], "edit");
+    assert_eq!(
+        edit["params"]["toolCall"]["locations"],
+        json!([{"path":path}])
+    );
+    let reason = approvals
+        .iter()
+        .find(|frame| frame["params"]["toolCall"]["title"] == "Run command?")
+        .expect("the untitled exec approval");
+    assert_eq!(reason["params"]["toolCall"]["kind"], "execute");
+    let member = approvals
+        .iter()
+        .find(|frame| {
+            frame["params"]["toolCall"]["rawInput"]
+                .get("member")
+                .is_some()
+        })
+        .expect("the member approval");
+    assert!(
+        member["params"]["toolCall"]["title"]
+            .as_str()
+            .unwrap()
+            .contains("review / reviewer / main: exec")
+    );
+    assert_eq!(member["params"]["toolCall"]["kind"], "execute");
+    let failed = approvals
+        .iter()
+        .find(|frame| {
+            frame["params"]["toolCall"]["title"]
+                .as_str()
+                .is_some_and(|title| title.contains("Cannot review"))
+        })
+        .expect("the failed member approval");
+    assert_eq!(failed["params"]["toolCall"]["kind"], "other");
+    assert_eq!(failed["params"]["options"].as_array().unwrap().len(), 1);
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
 fn acp_stdio_names_its_own_temporary_mcp_approval() {
     let home = Home::new();
     let _daemon = OwnedDaemon(home.0.join("rust/daemon.sock"));
@@ -6256,6 +6554,122 @@ fn acp_stdio_names_its_own_temporary_mcp_approval() {
     assert!(
         tool(user)["mcp"].get("owner").is_none(),
         "a configured entry carries no owner: {user}"
+    );
+    peer.close();
+}
+
+#[test]
+fn acp_stdio_titles_keep_the_real_mcp_server_and_tool_names() {
+    let home = Home::new();
+    let _daemon = OwnedDaemon(home.0.join("rust/daemon.sock"));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mcp = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let mcp_address = mcp.local_addr().unwrap();
+    let model = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let model_address = model.local_addr().unwrap();
+    let (listed, listed_rx) = mpsc::channel();
+    runtime.spawn(serve_mcp(mcp, listed));
+    runtime.spawn(serve_model(model));
+    let document =
+        json!({"mcpServers":{"docs":{"type":"http","url":format!("http://{mcp_address}/docs")}}})
+            .to_string();
+    fs::write(home.0.join("rust/mcp.json"), &document).unwrap();
+    let config = home.0.join("model.json");
+    fs::write(&config, json!({"defaultModel":{"providerId":"local","modelId":"fixture-model"},"providers":[{"id":"local","kind":"openai-compatible","baseUrl":format!("http://{model_address}/v1"),"models":[{"id":"fixture-model","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":256}}]}]}).to_string()).unwrap();
+    let mut command = home.command();
+    command
+        .args(["acp", "--model-config", config.to_str().unwrap()])
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .env_remove("RUST_LOG");
+    let mut peer = Peer::spawn(&mut command);
+    peer.initialize();
+    peer.send(2,"session/new",json!({"cwd":home.0,"mcpServers":[{"name":"ops","type":"http","url":format!("http://{mcp_address}/ops"),"headers":[]}]}));
+    let created = peer.response(2);
+    assert!(created.get("error").is_none(), "{created}");
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let mut listed = Vec::new();
+    while !(listed.iter().any(|path| path == "/ops") && listed.iter().any(|path| path == "/docs")) {
+        listed.push(listed_rx.recv_timeout(PATIENCE).unwrap());
+    }
+    peer.send(
+        3,
+        "session/set_mode",
+        json!({"sessionId":id,"modeId":"workspace-write"}),
+    );
+    let mode = peer.response(3);
+    assert!(mode.get("error").is_none(), "{mode}");
+    peer.send(
+        4,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Warm up"}]}),
+    );
+    assert_eq!(peer.response(4)["result"]["stopReason"], "end_turn");
+    peer.send(
+        5,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Run the tools"}]}),
+    );
+    let mut approvals = Vec::new();
+    loop {
+        let frame = peer.frame();
+        match frame["method"].as_str() {
+            Some("session/request_permission") => {
+                approvals.push(frame.clone());
+                peer.answer(
+                    &frame,
+                    json!({"outcome":{"outcome":"selected","optionId":"reject_once"}}),
+                );
+            }
+            Some("session/update") => peer.updates.push(frame),
+            Some("$/cancel_request") => {}
+            _ => {
+                assert_eq!(frame["id"], 5, "{frame}");
+                assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                break;
+            }
+        }
+    }
+    assert_eq!(approvals.len(), 3, "{approvals:?}");
+    let tool = |frame: &Value| frame["params"]["toolCall"]["_meta"]["dim"]["tool"].clone();
+    let temporary = approvals
+        .iter()
+        .find(|frame| tool(frame)["mcp"]["source"] == "temporary")
+        .expect("the temporary MCP tool asks");
+    assert_eq!(
+        temporary["params"]["toolCall"]["title"], "ops/disk_usage",
+        "{temporary}"
+    );
+    let user = approvals
+        .iter()
+        .find(|frame| tool(frame)["mcp"]["source"] == "user")
+        .expect("the configured MCP tool asks");
+    assert_eq!(
+        user["params"]["toolCall"]["title"], "docs/lookup/item",
+        "{user}"
+    );
+    let announced = |title: &str| {
+        peer.updates
+            .iter()
+            .any(|frame| frame["params"]["update"]["title"] == title)
+    };
+    assert!(
+        announced("ops/disk_usage"),
+        "the transcript names the temporary MCP tool: {:?}",
+        peer.updates
+    );
+    assert!(
+        announced("docs/lookup/item"),
+        "the transcript keeps the slash in the configured MCP tool name: {:?}",
+        peer.updates
     );
     peer.close();
 }

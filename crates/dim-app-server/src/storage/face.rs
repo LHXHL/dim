@@ -1,8 +1,3 @@
-//! Timeline reads of the `store` service. Its other operations are the
-//! `#[rutis::service(name = "store")]` blocks of `SessionStore` in
-//! `timeline.rs`, `catalog.rs` and `metadata.rs`: Rust callers and other
-//! languages call the same methods.
-
 use super::SessionStore;
 use dim_agent_runtime::SessionConfig;
 

@@ -1,6 +1,3 @@
-//! `session.delete` through the wire (S5c §3, acceptance 1, 2 and 9) on
-//! disposable native stores.
-
 use super::*;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::{Dispatcher, Names};
@@ -9,7 +6,6 @@ use rutis::host::{BoxFuture, DynPlugin, Effect, Key, TypeKey};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-/// Tables that hold rows of a Session, in the order a delete clears them.
 const SESSION_TABLES: [&str; 11] = [
     "session_file_owners",
     "timeline_snapshots",
@@ -24,7 +20,6 @@ const SESSION_TABLES: [&str; 11] = [
     "agent_sessions",
 ];
 
-/// A disposable database directory below the system temporary directory.
 pub(super) struct Store(pub PathBuf);
 impl Store {
     pub fn new() -> Self {
@@ -46,7 +41,6 @@ impl Store {
         connection.busy_timeout(Duration::from_secs(10)).unwrap();
         connection
     }
-    /// Rows per table that name `session`.
     pub fn rows(&self, session: &str) -> Vec<(&'static str, i64)> {
         let connection = self.connection();
         SESSION_TABLES
@@ -70,7 +64,6 @@ impl Store {
     pub fn file(&self, file_id: &str) -> PathBuf {
         self.0.join("dimcode.sqlite.session-files").join(file_id)
     }
-    /// A Session file `session` owns, as S5a's put leaves it.
     pub fn own_file(&self, session: &str) -> String {
         let file_id = uuid::Uuid::new_v4().to_string();
         std::fs::create_dir_all(self.file(&file_id)).unwrap();
@@ -149,8 +142,6 @@ fn exists(path: &Path) -> bool {
     path.try_exists().unwrap()
 }
 
-/// Acceptance 1: a delete closes a loaded Session with a running turn,
-/// notifies its attached client, and leaves no row, output or file of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delete_closes_a_running_session_and_removes_what_it_stored() {
     let store = Store::new();
@@ -260,7 +251,6 @@ async fn delete_closes_a_running_session_and_removes_what_it_stored() {
             "{id}"
         );
     }
-    // An empty id is invalid input at the boundary, before any path check.
     assert_eq!(
         other.rpc("session.delete", json!({"sessionId":""})).await["error"]["data"]["appError"],
         "invalid_params"
@@ -271,8 +261,6 @@ async fn delete_closes_a_running_session_and_removes_what_it_stored() {
         v2.rpc("session.delete", json!({"sessionId":kept})).await["error"]["data"]["appError"],
         "unknown_method"
     );
-    // A delete reads none of the Session's records, so any connection removes
-    // a Session of any recorded version.
     let v2_session = v2.rpc("session.create", create(json!([]))).await;
     let v2_session = v2_session["result"]["sessionId"].as_str().unwrap();
     let removed = other
@@ -286,9 +274,6 @@ async fn delete_closes_a_running_session_and_removes_what_it_stored() {
     server.join().await.unwrap();
 }
 
-/// The reply says whether this call removed the Session: `deleted: true`
-/// for a stored one, `false` on a repeat, and a Session an editor closed
-/// through `session.close` keeps its rows, which a delete then removes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delete_reports_whether_it_removed_a_stored_session() {
     let store = Store::new();
@@ -339,9 +324,6 @@ async fn delete_reports_whether_it_removed_a_stored_session() {
     server.join().await.unwrap();
 }
 
-/// §3.1: `requireInactive` refuses a Session an accepted subscription
-/// holds, says why, and removes nothing. Without the field the same Session
-/// is deleted as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn require_inactive_refuses_an_attached_session() {
     let store = Store::new();
@@ -383,9 +365,6 @@ async fn require_inactive_refuses_an_attached_session() {
     server.join().await.unwrap();
 }
 
-/// §3.1: `requireInactive` reads every line, not `main` alone. A turn on a
-/// child line refuses the delete while `main` is idle, and the same delete
-/// without the field goes through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn require_inactive_sees_a_turn_on_another_line() {
     let store = Store::new();
@@ -436,8 +415,6 @@ async fn require_inactive_sees_a_turn_on_another_line() {
     server.join().await.unwrap();
 }
 
-/// §3.1: an idle loaded Session and a stored Session this daemon did not
-/// load are both deleted with `deleted: true`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn require_inactive_deletes_an_idle_loaded_and_an_unloaded_session() {
     let store = Store::new();
@@ -457,8 +434,6 @@ async fn require_inactive_deletes_an_idle_loaded_and_an_unloaded_session() {
     let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
     let mut client = Client::new_version(&server, false, 3).await;
     assert!(agent.get_session(&loaded).is_none() && agent.get_session(&stored).is_none());
-    // An attach loads the Session; its detach releases the use and leaves it
-    // loaded, so this one is the idle loaded case.
     assert_ok(
         &client
             .rpc("session.attach", json!({"sessionId":loaded}))
@@ -488,11 +463,6 @@ async fn require_inactive_deletes_an_idle_loaded_and_an_unloaded_session() {
     server.join().await.unwrap();
 }
 
-/// Holds a line's Dispatcher so the test can fail it, as a capability fault
-/// does. The runtime tests fail a dispatcher with a subscriber that panics
-/// (`dim-agent-capabilities`' `dispatch_flow`); a transport test cannot
-/// subscribe into a loaded branch, so this probe records the Dispatcher of
-/// the branch it is applied to and the test calls [`Dispatcher::fail`].
 struct LineProbe {
     dispatcher: Arc<std::sync::Mutex<Option<Arc<Dispatcher>>>>,
     key: Key<Dispatcher>,
@@ -523,10 +493,6 @@ impl DynPlugin for LineProbe {
     }
 }
 
-/// §3.2 step 1 and §5.1: a line that failed is not in use. The summaries
-/// report the Session not running, so cleanup selects it, and the delete
-/// removes it instead of refusing it with "a turn is running". An idle
-/// unload still refuses it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn require_inactive_deletes_a_session_whose_line_failed() {
     let store = Store::new();
@@ -548,9 +514,8 @@ async fn require_inactive_deletes_a_session_whose_line_failed() {
         .unwrap()
         .as_ref()
         .unwrap()
-        .fail(dim_agent_runtime::AgentError::fault(
-            "deletion test",
-            "line failed",
+        .fail(dim_agent_runtime::SessionFault::from(
+            dim_agent_runtime::AgentError::fault("deletion test", "line failed"),
         ));
     let loaded = agent.get_session(&sid).unwrap();
     eventually("failed line", || {
@@ -670,9 +635,6 @@ async fn unloaded_and_damaged_sessions_are_deleted_by_id() {
     server.join().await.unwrap();
 }
 
-/// §4: every database in a directory shares `command-output/`. A delete
-/// sent to a daemon whose database has no rows of the id replies `{}` and
-/// leaves the directory to the database that has them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delete_leaves_another_databases_command_output() {
     let store = Store::new();
@@ -708,11 +670,6 @@ async fn a_delete_leaves_another_databases_command_output() {
     }
 }
 
-/// §3.5 and D5: a delete that fails after it closed a loaded leader replies
-/// -32603 and leaves the leader as `session.close` does: its rows stay, and
-/// it is neither listed nor loaded again in this process, so it never runs
-/// without the relations its close ended. Its member stays a Session.
-/// After a restart the leader loads, and a retry deletes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_delete_leaves_the_session_closed_until_a_retry() {
     use std::os::unix::fs::PermissionsExt;
@@ -813,8 +770,6 @@ async fn a_failed_delete_leaves_the_session_closed_until_a_retry() {
     server.join().await.unwrap();
 }
 
-/// Holds the next Session build in its apply once armed: the Session's rows
-/// are committed and listed while its runtime entry is still building.
 #[derive(Clone, Default)]
 struct HeldBuild {
     armed: Arc<AtomicBool>,
@@ -835,11 +790,6 @@ impl Plugin for HeldBuild {
     }
 }
 
-/// §7: a creation holds the new id's admission gate until the Session is
-/// published. A delete of a Session still building, its rows committed and
-/// listed, waits for the build and closes what it published, for a
-/// `session.create` and a `session.fork`; it never leaves a loaded Session
-/// without rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delete_waits_for_a_building_session() {
     let store = Store::new();
@@ -919,18 +869,13 @@ async fn a_delete_waits_for_a_building_session() {
     server.join().await.unwrap();
 }
 
-/// One `agent/session-deleted` notice: who it names and whether the
-/// Session's rows were already gone when it arrived.
 struct DeleteNotice {
     agent_id: String,
     session_id: String,
     rows_gone: bool,
-    /// The notice as a listener receives it on the bus.
     json: serde_json::Value,
 }
 
-/// Records every `agent/session-deleted` notice and reads SessionStore from
-/// inside the listener, so the test knows the rows went first.
 struct DeleteProbe {
     notices: Arc<std::sync::Mutex<Vec<DeleteNotice>>>,
     database: PathBuf,
@@ -971,7 +916,6 @@ impl DynPlugin for DeleteProbe {
     }
 }
 
-/// Unloads an idle Session through its instance, as the idle pass would.
 async fn release(agent: &dim_agent_runtime::Agent, session: &str) {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -987,17 +931,9 @@ async fn release(agent: &dim_agent_runtime::Agent, session: &str) {
     .unwrap_or_else(|_| panic!("{session} unloads"));
 }
 
-/// EventHub §9.1: every successful delete announces `agent/session-deleted`
-/// after SessionStore removed the Session's rows, loaded or unloaded. A
-/// close keeps the rows, so it announces nothing, and the delete that then
-/// removes them does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_successful_delete_announces_the_session_and_a_close_does_not() {
     let store = Store::new();
-    // Sessions stored by an earlier run of the daemon: this process loads
-    // them never. One keeps the ownership row the earlier run stored; the
-    // other has no owner recorded at all, so its notice must still arrive,
-    // with an empty `agentId` (EventHub §9.1).
     let (orphan, ownerless) = {
         let seeding = launch(Arc::new(MockTools), store.config()).await;
         let mut client = Client::new_version(&seeding, false, 3).await;
@@ -1040,7 +976,6 @@ async fn every_successful_delete_announces_the_session_and_a_close_does_not() {
             .collect::<Vec<_>>()
     };
 
-    // Loaded: the delete closes it, removes the rows, then announces.
     let loaded = session(&mut client).await;
     assert!(agent.get_session(&loaded).is_some(), "it is loaded");
     assert_ok(
@@ -1050,7 +985,6 @@ async fn every_successful_delete_announces_the_session_and_a_close_does_not() {
     );
     assert_eq!(seen(), vec![loaded.clone()]);
 
-    // Unloaded: no close of it announces the end, and the delete still does.
     let unloaded = session(&mut client).await;
     release(&agent, &unloaded).await;
     assert!(agent.get_session(&unloaded).is_none(), "it is unloaded");
@@ -1061,8 +995,6 @@ async fn every_successful_delete_announces_the_session_and_a_close_does_not() {
     );
     assert_eq!(seen(), vec![loaded.clone(), unloaded.clone()]);
 
-    // A close keeps the rows and announces nothing; the delete that removes
-    // them announces.
     let closed = session(&mut client).await;
     assert_ok(
         &client
@@ -1084,8 +1016,6 @@ async fn every_successful_delete_announces_the_session_and_a_close_does_not() {
         vec![loaded.clone(), unloaded.clone(), closed.clone()]
     );
 
-    // Stored, but never loaded here: the notice still arrives, and names the
-    // owner the store recorded for it.
     assert_ok(
         &other
             .rpc("session.delete", json!({"sessionId":orphan}))
@@ -1101,8 +1031,6 @@ async fn every_successful_delete_announces_the_session_and_a_close_does_not() {
         ]
     );
 
-    // Stored with no owner recorded anywhere: the notice still arrives, with
-    // an empty `agentId`.
     assert_ok(
         &other
             .rpc("session.delete", json!({"sessionId":ownerless}))
@@ -1119,9 +1047,6 @@ async fn every_successful_delete_announces_the_session_and_a_close_does_not() {
         ]
     );
 
-    // A Session whose Agent was closed: `agent.close` forgets that Agent's
-    // Session versions while the rows and the ownership row stay, so the
-    // notice's `agentId` can only come from the store (EventHub §9.1).
     let owner = client.rpc("agent.create", json!({})).await["result"]["agentId"]
         .as_str()
         .unwrap()

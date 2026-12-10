@@ -1,16 +1,5 @@
-//! The `wait` tool, see `docs/architecture/rust-agent/plugins/Wait.md`; definition, rules
-//! and content copy TS `packages/agent/src/tool/wait-plugin.ts`.
-//!
-//! `WaitPlugin` (Session) contributes the tool; `WaitBranchPlugin` provides
-//! `B:Wait`, which records the steers and background completion notices that
-//! were released on its branch during an open turn and that the model has not
-//! read yet: `input/message` stages the kind by input id, `input/applied`
-//! registers it, and `input/consumed` or `input/deleted` retires it, so an
-//! input the model has already read never ends a later wait. The input that
-//! opened the turn is released before `turn/start`, so it never ends a wait,
-//! as TS only commits inputs of a running turn.
 use crate::{
-    host::{CancelledFn, HostError, HostFuture, ToolExecutionContext, call_until_cancelled},
+    host::{HostError, HostFuture, ToolExecutionContext},
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
     workspace_tools::background::{WAKE_TASK_TAG, tagged},
 };
@@ -35,7 +24,6 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 const WAIT_TOOL: &str = "wait";
 const DEFAULT_TIMEOUT_MS: u64 = 300_000;
 
-/// The Wait plugin: the Session tool and the branch part.
 pub fn feature() -> dim_agent_runtime::Feature {
     dim_agent_runtime::Feature::new("Wait")
         .session("Wait", |names| Ok(Box::new(WaitPlugin::new(names)?)))
@@ -44,7 +32,6 @@ pub fn feature() -> dim_agent_runtime::Feature {
         })
 }
 
-/// Installs Wait in the profile.
 pub fn install(builder: &mut AgentBuilder) {
     builder.require_feature(feature());
 }
@@ -69,8 +56,6 @@ pub enum WaitResult {
     UserSteer {
         waited_ms: u64,
     },
-    /// The model already read this task's wake notice in this turn, so the
-    /// call returned at once instead of waiting for a second notice.
     AlreadyNotified {
         task_ids: Vec<String>,
         waited_ms: u64,
@@ -83,7 +68,6 @@ pub enum WaitResult {
     },
 }
 
-/// Why a wait call cannot complete on this service generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum WaitCallError {
     #[error("wait is already running in this session.")]
@@ -94,26 +78,15 @@ pub enum WaitCallError {
 
 #[derive(Default)]
 struct State {
-    /// The arrival a steer or tagged input would be, by input id, until its
-    /// release. The wake tag is on `input/message`, so the release reads it
-    /// from here.
     staged: HashMap<String, Arrival>,
-    /// The arrival of each input that can still end a wait, by input id, from
-    /// its release until the model reads it or it is deleted. A notice taken by
-    /// a wait stays here, so reading it afterwards still records the task.
     arrivals: HashMap<String, Arrival>,
-    /// The input ids released and not taken yet, in release order.
     pending: VecDeque<String>,
-    /// Tasks whose wake notice the model read in this turn.
     notified: HashSet<String>,
     waiting: bool,
-    /// Between a dispatched `turn/start` and its `turn/end`.
     open: bool,
 }
 
 impl State {
-    /// Retires an input the model read or that was deleted, returning the
-    /// arrival it carried.
     fn retire(&mut self, input_id: &str) -> Option<Arrival> {
         self.pending.retain(|pending| pending != input_id);
         self.arrivals
@@ -122,11 +95,9 @@ impl State {
     }
 }
 
-/// What one `wait` call asks: the task it waits for, and the longest it may
-/// wait.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WaitRequest {
+pub struct WaitCallRequest {
     #[serde(default)]
     pub task_id: Option<String>,
     pub timeout_ms: u64,
@@ -143,50 +114,14 @@ pub struct Wait {
 
 #[rutis::service]
 impl Wait {
-    /// Waits for the next matching arrival, the timeout or the caller's
-    /// cancellation, as the `wait` tool's call does.
-    ///
-    /// The caller cancels the call with `cancelled`; the wait then ends as
-    /// [`WaitResult::Interrupted`] and that answer stands. A caller that
-    /// drops the native Rust future releases the single-wait slot. A bridge
-    /// caller must signal `cancelled` before abandoning its reply. An ended
-    /// service generation refuses new calls and ends active calls with
-    /// [`WaitCallError::Reloading`].
-    /// [`Self::wait`] for a caller that reaches this line by id: the same wait,
-    /// cancelled when the caller drops the call rather than by a callback.
-    pub async fn wait_for(&self, request: WaitRequest) -> Result<WaitResult, WaitCallError> {
-        let cancel = CancellationToken::new();
-        let _dropped = cancel.clone().drop_guard();
+    pub async fn wait(&self, request: WaitCallRequest) -> Result<WaitResult, WaitCallError> {
         self.arrival(
             request.task_id.as_deref(),
             Duration::from_millis(request.timeout_ms),
-            cancel,
         )
         .await
     }
 
-    pub async fn wait(
-        &self,
-        task_id: Option<String>,
-        timeout_ms: u64,
-        cancelled: CancelledFn,
-    ) -> Result<WaitResult, WaitCallError> {
-        let cancel = CancellationToken::new();
-        let _dropped = cancel.clone().drop_guard();
-        call_until_cancelled(
-            cancelled,
-            cancel.clone(),
-            self.arrival(
-                task_id.as_deref(),
-                Duration::from_millis(timeout_ms),
-                cancel,
-            ),
-        )
-        .await
-    }
-
-    /// The last `turn/start` or `turn/end` of this branch decides whether a
-    /// turn is open.
     async fn rebuild(&self, timeline: &Timeline) -> dim_agent_runtime::Result<u64> {
         let reply = timeline
             .query(TimelineQuery {
@@ -265,7 +200,6 @@ impl Wait {
         }
     }
 
-    /// TS `takeMatchingInput`: any steer first, then a matching task.
     fn take(&self, task_id: Option<&str>) -> Result<Option<Arrival>, WaitCallError> {
         let mut state = self.state.lock().unwrap();
         if self.generation.is_cancelled() {
@@ -293,17 +227,14 @@ impl Wait {
         Ok(state.arrivals.get(&input_id).cloned())
     }
 
-    /// Whether the model already read a wake notice for `task_id` this turn.
     fn notified(&self, task_id: &str) -> bool {
         self.state.lock().unwrap().notified.contains(task_id)
     }
 
-    /// Waits for the next matching arrival, the timeout or `cancel`.
     async fn arrival(
         &self,
         task_id: Option<&str>,
         timeout: Duration,
-        cancel: CancellationToken,
     ) -> Result<WaitResult, WaitCallError> {
         let _call = {
             let mut state = self.state.lock().unwrap();
@@ -321,11 +252,6 @@ impl Wait {
         });
         let started = Instant::now();
         let waited = || started.elapsed().as_millis() as u64;
-        if cancel.is_cancelled() {
-            return Ok(WaitResult::Interrupted {
-                waited_ms: waited(),
-            });
-        }
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
         loop {
@@ -360,7 +286,6 @@ impl Wait {
                 _ = self.generation.cancelled() => return Err(WaitCallError::Reloading),
                 _ = &mut arrived => continue,
                 _ = &mut deadline => WaitResult::Timeout { waited_ms: waited() },
-                _ = cancel.cancelled() => WaitResult::Interrupted { waited_ms: waited() },
             };
             return if self.generation.is_cancelled() {
                 Err(WaitCallError::Reloading)
@@ -372,16 +297,10 @@ impl Wait {
 }
 
 #[cfg(feature = "testing")]
-impl Wait {
-    /// Arms the readiness signal of the next wait. A wait that ends on its
-    /// first take never signals; the next call arms again. A signal still
-    /// armed but unused is replaced by the next arm: its sender is dropped,
-    /// so `subscribed()` on it returns at once instead of waiting.
-    pub fn subscription(&self) -> testing::Subscription {
-        let (signal, subscribed) = tokio::sync::mpsc::unbounded_channel();
-        *self.subscribed.lock().unwrap() = Some(signal);
-        testing::Subscription { signal: subscribed }
-    }
+pub fn subscribe(wait: &Wait) -> testing::Subscription {
+    let (signal, subscribed) = tokio::sync::mpsc::unbounded_channel();
+    *wait.subscribed.lock().unwrap() = Some(signal);
+    testing::Subscription { signal: subscribed }
 }
 
 fn wait_definition() -> ToolDefinition {
@@ -443,37 +362,37 @@ impl WaitTool {
                 }
             },
         };
-        let request = WaitRequest {
+        let request = WaitCallRequest {
             task_id,
             timeout_ms,
         };
         let call = self.scope.line_call(LineCall::new(
             context.branch_id.clone(),
             "wait",
-            "waitFor",
+            "wait",
             vec![serde_json::to_value(&request).expect("a wait request is data")],
         ));
         let started = std::time::Instant::now();
-        let result = match tokio::select! {
+        let result = tokio::select! {
             reply = call => match reply {
                 Ok(reply) => serde_json::from_value::<WaitResult>(reply.unwrap_or_default())
-                    .map_err(|error| HostError::failed(error.to_string())),
-                Err(error) => Err(HostError::failed(error.to_string())),
+                    .map_err(|error| HostError::failed(error.to_string()))?,
+                Err(dim_agent_runtime::RouteError::Owner {
+                    code: Some(code),
+                    message,
+                    ..
+                }) if code == "AlreadyWaiting" => return Ok(ToolResult::error(message)),
+                Err(dim_agent_runtime::RouteError::Owner {
+                    code: Some(code),
+                    ..
+                }) if code == "Reloading" => {
+                    return Err(HostError::Cancelled(CAPABILITY_RELOADING.into()));
+                }
+                Err(error) => return Err(HostError::failed(error.to_string())),
             },
-            // A cancelled wait answers the same result a stopped one does, so a
-            // caller reads one shape however it ended.
-            _ = cancel.cancelled() => Ok(WaitResult::Interrupted {
+            _ = cancel.cancelled() => WaitResult::Interrupted {
                 waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            }),
-        } {
-            Ok(result) => result,
-            Err(error) if error.to_string() == WaitCallError::AlreadyWaiting.to_string() => {
-                return Ok(ToolResult::error(WaitCallError::AlreadyWaiting.to_string()));
-            }
-            Err(error) if error.to_string() == WaitCallError::Reloading.to_string() => {
-                return Err(HostError::Cancelled(CAPABILITY_RELOADING.into()));
-            }
-            Err(error) => return Err(error),
+            },
         };
         let content = match &result {
             WaitResult::Notification { task_ids, .. } => {
@@ -499,8 +418,6 @@ impl WaitTool {
     }
 }
 impl ToolHandler for WaitTool {
-    /// Waiting changes nothing another call of the batch can observe, and it
-    /// runs for as long as the timeout allows.
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
         ToolConcurrency::Concurrent
     }
@@ -537,7 +454,8 @@ impl DynPlugin for WaitPlugin {
         Box::pin(async move {
             let scope = ctx.require_at(&self.scope)?;
             let tools = ctx.require_at(&self.tools)?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: wait_definition(),
@@ -618,9 +536,6 @@ impl DynPlugin for WaitBranchPlugin {
                     }),
                 )
                 .await?;
-            // The same face in the instance this copy runs in: the exposer
-            // serves a service type there as its name, which a `lineCall`
-            // reaches.
             ctx.provide_at(
                 rutis::host::Key::<Wait>::of().instance(rutis::host::CtxHost::instance(ctx)),
                 wait.clone(),
@@ -631,18 +546,12 @@ impl DynPlugin for WaitBranchPlugin {
     }
 }
 
-/// Hooks that let a flow test release its notice only after a wait has
-/// subscribed, so the result depends on waking a waiter that is already
-/// waiting. Feature `testing` only: a production build has no hook.
 #[cfg(feature = "testing")]
 pub mod testing {
-    /// One armed wait's readiness signal.
     pub struct Subscription {
         pub(super) signal: tokio::sync::mpsc::UnboundedReceiver<()>,
     }
     impl Subscription {
-        /// Resolves once the wait has enabled the notification of a new
-        /// arrival and its first take found nothing pending.
         pub async fn subscribed(&mut self) {
             let _ = self.signal.recv().await;
         }

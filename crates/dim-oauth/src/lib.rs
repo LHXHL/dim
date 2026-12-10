@@ -1,8 +1,4 @@
-//! DimOAuth: the Dim account provider (`dimcode-api-oauth`). It owns account
-//! login (browser PKCE and device flow), the `auth.json` account record,
-//! token refresh, the relay model catalog and request credential leases, and
-//! publishes them as the process's `ManagedProvider`. The account build's
-//! `dimcode` executable installs it through [`row`].
+mod account;
 mod http;
 mod models;
 pub mod remote_host;
@@ -18,8 +14,8 @@ use dim_agent_runtime::{Names, register_part};
 use dim_app_server::{
     managed_provider::{
         AccountSnapshot, CredentialLease, LeaseOwner, ManagedCatalog, ManagedError, ManagedFuture,
-        ManagedModel, ManagedProvider, ManagedProviderRow, ProviderDescriptor,
-        SubscriptionExpiration, WebSearchHit, WebSearchRequest, WebSearchResponse,
+        ManagedProvider, ManagedProviderRow, ProviderDescriptor, SubscriptionExpiration,
+        WebSearchHit, WebSearchRequest, WebSearchResponse,
         management::{
             ApplyReset, BrowserLogin, BrowserLoginBegin, DeviceLogin, LoginBegin, LoginState,
             ManagedBrowserLoginComplete, ManagedLoginAttempt, Referral, ResetApplied, ResetBatches,
@@ -51,14 +47,8 @@ use uuid::Uuid;
 
 pub(crate) const PROVIDER_ID: &str = "dimcode-api-oauth";
 const ATTEMPT_MS: u64 = 300_000;
-// Leases outlive one model request; longer requests need a longer bound.
-const LEASE_MS: u64 = 30 * 60_000;
-const MAX_LEASES: usize = 1024;
 const USAGE_DIAGNOSTIC_COOLDOWN: Duration = Duration::from_secs(300);
-/// Retry after a transient background refresh failure.
 const RENEW_RETRY: Duration = Duration::from_secs(60);
-/// Floor between background resolutions, so a grant issued already inside
-/// the freshness window cannot spin the loop.
 const RENEW_MIN: Duration = Duration::from_secs(1);
 
 type Result<T> = std::result::Result<T, ManagedError>;
@@ -70,11 +60,9 @@ fn now() -> u64 {
         .as_millis() as u64
 }
 
-/// A persisted grant record. Unknown fields are preserved as written.
 #[derive(Clone)]
 struct Tokens(Map<String, Value>);
 impl Tokens {
-    /// A field already validated at the file or token-response boundary.
     fn str(&self, key: &str) -> &str {
         self.0.get(key).and_then(Value::as_str).unwrap_or_default()
     }
@@ -167,18 +155,13 @@ struct Browser {
     state: String,
     verifier: String,
 }
-/// Attempt secrets are memory-only and cleared on completion, cancellation
-/// or expiry. A terminal attempt stays queryable until its deadline.
 struct Attempt {
     status: LoginState,
     revision: Revision,
     config: Config,
     expires_at: u64,
-    /// Aborts the attempt's network and lock waits.
     cancel: CancellationToken,
-    /// Stops the expiry timer once the attempt settles.
     timer: CancellationToken,
-    /// The accepted completion or polling work, once started.
     work: Option<TaskTracker>,
     browser: Option<Browser>,
 }
@@ -197,10 +180,25 @@ impl Attempt {
     }
 }
 
-struct HeldLease {
+struct StatelessLease;
+impl LeaseOwner for StatelessLease {
+    fn release(&self, _: &str) {}
+}
+
+fn credential_lease(
     grant: Grant,
-    model: ManagedModel,
-    expires_at: u64,
+    protocol: dim_agent_capabilities::host::ModelProtocol,
+) -> CredentialLease {
+    let id = grant.reference().encode();
+    CredentialLease::new(
+        grant.account,
+        protocol,
+        grant.tokens.str("relayBaseUrl").to_owned(),
+        identity_headers(),
+        grant.tokens.str("access").to_owned(),
+        id,
+        Weak::<StatelessLease>::new(),
+    )
 }
 
 struct AccountFlight<T> {
@@ -227,7 +225,6 @@ struct UsageRead {
     cached: Option<(Instant, Usage)>,
 }
 
-/// Cancels the operation it guards when its caller drops the wait.
 struct CancelOnDrop(CancellationToken);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
@@ -240,29 +237,18 @@ struct Inner {
     client: Client,
     ids: ClientIds,
     bundled: OnceLock<BundledCatalog>,
-    /// Lease IDs carry the instance so a reload never resolves an old handle.
-    generation: Uuid,
     closed: Mutex<bool>,
     tasks: TaskTracker,
     attempts: Mutex<HashMap<String, Attempt>>,
-    leases: Mutex<HashMap<String, HeldLease>>,
     catalog_flight: Mutex<Option<Arc<AccountFlight<ManagedCatalog>>>>,
     usage_read: Mutex<Option<UsageRead>>,
-    /// Wakes the background refresher after this process signs an account in.
     signed_in: tokio::sync::Notify,
-    /// Ends the background refresher on quiesce.
     stop: CancellationToken,
 }
-impl LeaseOwner for Inner {
-    fn release(&self, lease_id: &str) {
-        self.leases.lock().unwrap().remove(lease_id);
-    }
-}
 
+#[derive(Clone)]
 pub struct DimOAuth(Arc<Inner>);
 impl DimOAuth {
-    /// Runs an accepted operation as owned work: a caller dropping the
-    /// returned future never abandons it, and disposal joins it.
     fn owned<T, F>(&self, operation: impl FnOnce(Arc<Inner>) -> F) -> ManagedFuture<T>
     where
         T: Send + 'static,
@@ -281,7 +267,6 @@ impl DimOAuth {
         self.quiesce().await;
         self.0.tasks.close();
         self.0.tasks.wait().await;
-        self.0.leases.lock().unwrap().clear();
         self.0.attempts.lock().unwrap().clear();
         self.0.forget_catalog();
     }
@@ -297,11 +282,6 @@ impl Inner {
             flight.cancel.cancel();
         }
     }
-    /// Renews the grant as it enters the freshness window, so an idle process
-    /// keeps its refresh token alive. Request-time resolution stays the
-    /// correctness boundary; this only renews ahead of it, and a record that
-    /// needs normalization keeps it until an explicit account operation. A
-    /// signed-out or unusable account waits for a login in this process.
     async fn keep_fresh(self: Arc<Self>) {
         loop {
             let wait = match self.store.renew().await {
@@ -323,11 +303,6 @@ impl Inner {
             }
         }
     }
-    /// Publishes the account file's current state as the watch's initialized
-    /// observation, so a binding installed over an existing account starts from
-    /// it instead of waiting for the next write. The read is read-only and
-    /// validated; a failed read leaves the watch uninitialized, and the next
-    /// write still moves it.
     async fn initialize_account(self: Arc<Self>) {
         let _ = self.store.observe_account(None).await;
     }
@@ -337,7 +312,6 @@ impl Inner {
         }
     }
 
-    /// Registers an attempt while admission is open and arms its expiry.
     fn register(self: &Arc<Self>, attempt: Attempt) -> Result<String> {
         let id = Uuid::new_v4().to_string();
         let (timer, cancel, deadline) = (
@@ -379,7 +353,6 @@ impl Inner {
         });
         Ok(id)
     }
-    /// Starts an attempt's single accepted work.
     fn start_work(&self, id: &str) -> Result<TaskTracker> {
         let mut attempts = self.attempts.lock().unwrap();
         let attempt = attempts.get_mut(id).ok_or(ManagedError::AttemptNotFound)?;
@@ -444,7 +417,6 @@ impl Inner {
         if let Some(email) = &login.email {
             params.push(("login_hint", email.trim().to_owned()));
         }
-        // Like URLSearchParams.set: ours replace any the endpoint carries.
         let kept: Vec<(String, String)> = authorization
             .query_pairs()
             .filter(|(key, _)| !params.iter().any(|(name, _)| name == key))
@@ -641,8 +613,8 @@ impl Inner {
             revision,
             device_code,
             verifier,
-            interval,
-            expires_at,
+            poll_interval: Duration::from_secs(interval),
+            expires_at_ms: expires_at,
             cancel,
             timer,
         });
@@ -663,19 +635,20 @@ impl Inner {
             revision,
             device_code,
             verifier,
-            mut interval,
-            expires_at,
+            mut poll_interval,
+            expires_at_ms,
             cancel,
             timer,
         } = poll;
         let result: Result<()> = async {
             loop {
-                let wait = (interval * 1000).min(expires_at.saturating_sub(now()).max(1));
+                let remaining = Duration::from_millis(expires_at_ms.saturating_sub(now()).max(1));
+                let wait = poll_interval.min(remaining);
                 tokio::select! {
                     _ = cancel.cancelled() => return Err(ManagedError::ServiceReloading),
-                    _ = tokio::time::sleep(Duration::from_millis(wait)) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
-                if now() >= expires_at {
+                if now() >= expires_at_ms {
                     self.update(&id, |a| a.status = LoginState::Expired);
                     return Ok(());
                 }
@@ -698,7 +671,7 @@ impl Inner {
                     let failed = match body.get("error").and_then(Value::as_str) {
                         Some("authorization_pending") => continue,
                         Some("slow_down") => {
-                            interval += 5;
+                            poll_interval += Duration::from_secs(5);
                             continue;
                         }
                         Some("expired_token") => LoginState::Expired,
@@ -740,7 +713,6 @@ impl Inner {
         timer.cancel();
     }
 
-    /// Cancels attempts, waits for their accepted work and settles them.
     async fn cancel_attempts(&self, ids: &[String]) {
         let works: Vec<TaskTracker> = {
             let attempts = self.attempts.lock().unwrap();
@@ -770,7 +742,6 @@ impl Inner {
         self.cancel_attempts(&ids).await;
         let (account, tokens) = self.store.logout().await?;
         self.forget_catalog();
-        self.leases.lock().unwrap().clear();
         if let Some(tokens) = tokens {
             let revoke = self
                 .client
@@ -786,7 +757,6 @@ impl Inner {
         Ok(account)
     }
 
-    /// One authenticated request with a single controlled refresh after 401.
     async fn authorized(
         &self,
         build: impl Fn(&Client, &Tokens) -> reqwest::RequestBuilder,
@@ -836,18 +806,18 @@ impl Inner {
                 return Ok((current, status, body));
             }
             if retried {
-                self.store.finish(&current).await?;
+                self.store.finish(&current.reference()).await?;
                 return Err(ManagedError::RefreshRejected);
             }
             retried = true;
             if !can_send() {
                 return Err(ManagedError::Cancelled);
             }
-            current = self.store.resolve(Some(&current)).await?;
+            current = self.store.resolve(Some(&current.reference())).await?;
         }
     }
 
-    async fn catalog(
+    pub(crate) async fn catalog(
         self: Arc<Self>,
         provider: String,
         cancel: CancellationToken,
@@ -1208,28 +1178,6 @@ impl Inner {
         project_search(&body)
     }
 
-    fn connection(self: &Arc<Self>, lease: HeldLease) -> Result<CredentialLease> {
-        let mut leases = self.leases.lock().unwrap();
-        let time = now();
-        leases.retain(|_, l| l.expires_at > time);
-        if leases.len() >= MAX_LEASES {
-            return Err(ManagedError::LeaseCapacity);
-        }
-        let id = format!("{}:{}", self.generation, Uuid::new_v4());
-        let owner: Weak<dyn LeaseOwner> = Arc::downgrade(self) as Weak<Inner>;
-        let credential = CredentialLease::new(
-            lease.grant.account.clone(),
-            lease.model.protocol,
-            lease.grant.tokens.str("relayBaseUrl").to_owned(),
-            identity_headers(),
-            lease.grant.tokens.str("access").to_owned(),
-            id.clone(),
-            owner,
-        );
-        leases.insert(id, lease);
-        Ok(credential)
-    }
-
     async fn credential(
         self: Arc<Self>,
         provider: String,
@@ -1254,24 +1202,7 @@ impl Inner {
         if !same_account(&catalog.account, &current.account) {
             return Err(ManagedError::AccountChanged);
         }
-        self.connection(HeldLease {
-            grant: current,
-            model,
-            expires_at: now() + LEASE_MS,
-        })
-    }
-
-    fn held(&self, id: &str) -> Result<(Grant, ManagedModel, u64)> {
-        let mut leases = self.leases.lock().unwrap();
-        match leases.get(id) {
-            Some(lease) if lease.expires_at > now() => {
-                Ok((lease.grant.clone(), lease.model.clone(), lease.expires_at))
-            }
-            _ => {
-                leases.remove(id);
-                Err(ManagedError::LeaseNotFound)
-            }
-        }
+        Ok(credential_lease(current, model.protocol))
     }
 }
 
@@ -1281,8 +1212,8 @@ struct DevicePoll {
     revision: Revision,
     device_code: String,
     verifier: String,
-    interval: u64,
-    expires_at: u64,
+    poll_interval: Duration,
+    expires_at_ms: u64,
     cancel: CancellationToken,
     timer: CancellationToken,
 }
@@ -1306,8 +1237,6 @@ impl ManagedProvider for DimOAuth {
     fn subscribe_account(&self) -> tokio::sync::watch::Receiver<Option<bool>> {
         self.0.store.account()
     }
-    /// The observation belongs to the caller: dropping the wait ends its lease
-    /// wait instead of leaving a retry behind.
     fn observe_account(&self, provider: &str) -> ManagedFuture<()> {
         let provider = provider.to_owned();
         let cancel = CancellationToken::new();
@@ -1437,26 +1366,23 @@ impl ManagedProvider for DimOAuth {
     }
     fn recover_rejected(&self, lease: &CredentialLease) -> ManagedFuture<CredentialLease> {
         let id = lease.id().to_owned();
+        let protocol = lease.protocol;
         self.owned(|inner| async move {
-            let (grant, model, expires_at) = inner.held(&id)?;
-            let current = inner.store.resolve(Some(&grant)).await?;
-            if !same_account(&grant.account, &current.account) {
+            let rejected = store::GrantRef::parse(&id).ok_or(ManagedError::LeaseNotFound)?;
+            let current = inner.store.resolve(Some(&rejected)).await?;
+            if current.account.credential_epoch != rejected.epoch
+                || current.account.generation != rejected.generation
+            {
                 return Err(ManagedError::AccountChanged);
             }
-            inner.connection(HeldLease {
-                grant: current,
-                model,
-                expires_at,
-            })
+            Ok(credential_lease(current, protocol))
         })
     }
     fn finish_rejected(&self, lease: &CredentialLease) -> ManagedFuture<()> {
         let id = lease.id().to_owned();
         self.owned(|inner| async move {
-            let (grant, _, _) = inner.held(&id)?;
-            inner.store.finish(&grant).await?;
-            inner.leases.lock().unwrap().remove(&id);
-            Ok(())
+            let rejected = store::GrantRef::parse(&id).ok_or(ManagedError::LeaseNotFound)?;
+            inner.store.finish(&rejected).await
         })
     }
     fn quiesce(&self) -> BoxFuture<'static, ()> {
@@ -1472,7 +1398,6 @@ impl ManagedProvider for DimOAuth {
     }
 }
 
-/// Provides the Dim account service under the product home's file root.
 pub struct DimOAuthPlugin {
     root: usize,
     ids: ClientIds,
@@ -1488,7 +1413,6 @@ impl DimOAuthPlugin {
     }
 }
 
-/// The App Server row that installs DimOAuth under the product root.
 pub fn row(ids: ClientIds) -> ManagedProviderRow {
     ManagedProviderRow(Arc::new(move |builtins, root| {
         let ids = ids.clone();
@@ -1518,11 +1442,9 @@ impl DynPlugin for DimOAuthPlugin {
                 client,
                 ids: self.ids.clone(),
                 bundled: OnceLock::new(),
-                generation: Uuid::new_v4(),
                 closed: Mutex::new(false),
                 tasks: TaskTracker::new(),
                 attempts: Mutex::new(HashMap::new()),
-                leases: Mutex::new(HashMap::new()),
                 catalog_flight: Mutex::new(None),
                 usage_read: Mutex::new(None),
                 signed_in: tokio::sync::Notify::new(),
@@ -1538,10 +1460,7 @@ impl DynPlugin for DimOAuthPlugin {
                 .0
                 .tasks
                 .spawn(service.0.clone().initialize_account());
-            ctx.provide_at(
-                rutis_bridge::session::host_key(dim_session_title::GENERATOR),
-                service.clone() as Arc<dyn rutis_bridge::session::HostDispatch>,
-            )?;
+            ctx.provide(service.face())?;
             ctx.provide_as::<dyn ManagedProvider>(service)?;
             Ok(Effect::Done)
         })

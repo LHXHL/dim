@@ -4,7 +4,7 @@
 # upstream, so the agent has nothing to judge. Running a deterministic rule
 # through a nondeterministic model buys nothing, so these paths bypass it.
 #
-# Source and semantics: docs/eval/trigger-policy.md (L1 trigger section).
+# Source and semantics: docs/requirements/eval-and-privacy.md §3 (L1 trigger policy).
 # A merge matched here is recorded in the ledger with l1_trigger = "path_rule".
 #
 # The control plane is not listed. The L1 prompt, this file, the runner and the
@@ -14,7 +14,7 @@
 # That exemption has no enforcement yet: there is no CODEOWNERS and no fixed
 # test covering the eval control plane, so it rests on whoever edits these
 # files knowing they are changing the ruler. A CODEOWNERS entry for
-# benchmarks/** and docs/eval/** would make it a mechanism. The task corpus and
+# benchmarks/** and docs/requirements/eval-and-privacy.md would make it a mechanism. The task corpus and
 # the baselines are the ruler too; changing them calls for a new baseline, not
 # a gate run.
 

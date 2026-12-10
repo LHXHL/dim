@@ -308,9 +308,6 @@ fn tui_compaction_reports_committed_failures_once_and_keeps_call_errors() {
     }
 }
 
-/// The hello omits `session.context.usage`, which a Session contributes, and
-/// the daemon answers it: the border shows `input / window` once the Session
-/// is entered and reads it again when a turn on `main` ends.
 #[test]
 fn tui_shows_context_usage_the_hello_does_not_list() {
     let home = Home::new();
@@ -376,8 +373,6 @@ fn tui_shows_context_usage_the_hello_does_not_list() {
     shown.send(()).unwrap();
     terminal.write(b"hello\r");
     terminal.until("answered");
-    // The border is redrawn as the turn ends, while the answer's text is
-    // still revealing.
     terminal.until_anywhere("64K / 256K");
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
@@ -385,9 +380,6 @@ fn tui_shows_context_usage_the_hello_does_not_list() {
     daemon.join().unwrap();
 }
 
-/// A daemon that answers `session.context.usage` with an error leaves the
-/// border without a reading and prints nothing into the transcript, and the
-/// next message still goes through.
 #[test]
 fn tui_shows_no_reading_and_keeps_working_when_context_usage_fails() {
     let home = Home::new();
@@ -460,8 +452,6 @@ fn tui_shows_no_reading_and_keeps_working_when_context_usage_fails() {
     }
 }
 
-/// A `model/usage` fact: the request's counters as the provider reported
-/// them, with the cache read count only when the request reported one.
 fn model_usage(wire: &mut Wire, branch: &str, sequence: u64, prompt: f64, cache_read: Option<f64>) {
     let mut usage =
         json!({"promptTokens":prompt,"completionTokens":1.0,"totalTokens":prompt + 1.0});
@@ -477,8 +467,6 @@ fn model_usage(wire: &mut Wire, branch: &str, sequence: u64, prompt: f64, cache_
     );
 }
 
-/// A `model/usage` event as a history page carries it: the same fact, in the
-/// page's own shape.
 fn history_usage(sequence: u64, cache_read: f64) -> Value {
     json!({
         "id":format!("event-{sequence}"),"sequence":sequence,"create_at":1,
@@ -488,9 +476,6 @@ fn history_usage(sequence: u64, cache_read: f64) -> Value {
             "totalTokens":10001.0,"cacheReadTokens":cache_read}}})
 }
 
-/// `/usage` reports the last request's cache read share beside the context
-/// reading, follows a newer request's usage, and drops the segment when the
-/// newest usage reports no cache field.
 #[test]
 fn tui_usage_shows_the_last_requests_cache_hit_rate() {
     for fullscreen in [false, true] {
@@ -577,9 +562,6 @@ fn tui_usage_shows_the_last_requests_cache_hit_rate() {
     }
 }
 
-/// Every rounding row reaches the report: `100%` for a full hit, one decimal
-/// below it, an integer down to `1%`, `<1%` for a positive share under one
-/// percent, and no segment when the counters cannot produce one.
 #[test]
 fn tui_usage_rounds_the_cache_hit_rate_down_and_hides_an_impossible_usage() {
     let home = Home::new();
@@ -660,8 +642,6 @@ fn tui_usage_rounds_the_cache_hit_rate_down_and_hides_an_impossible_usage() {
     );
 }
 
-/// A resumed Session shows the share of the last request it recorded before
-/// any new request: the attach history folds like the live events do.
 #[test]
 fn tui_usage_shows_the_cache_hit_rate_a_resumed_session_recorded() {
     let home = Home::new();
@@ -706,7 +686,6 @@ fn tui_usage_shows_the_cache_hit_rate_a_resumed_session_recorded() {
     daemon.join().unwrap();
 }
 
-/// A `model/usage` on another branch never touches the figure `main` shows.
 #[test]
 fn tui_usage_cache_hit_rate_ignores_events_off_main() {
     let home = Home::new();
@@ -785,9 +764,6 @@ fn tui_usage_cache_hit_rate_ignores_events_off_main() {
     daemon.join().unwrap();
 }
 
-/// `/usage` leaves the segment out while `main`'s history is still paging, so
-/// it never reports a page's older request; the second page's newer usage is
-/// what the next read shows.
 #[test]
 fn tui_usage_withholds_the_cache_hit_rate_until_main_history_loads() {
     let home = Home::new();
@@ -831,8 +807,6 @@ fn tui_usage_withholds_the_cache_hit_rate_until_main_history_loads() {
             second["params"],
             json!({"sessionId":"session","branchId":"main","before":7,"limit":64,"through":8})
         );
-        // The first `/usage` reads the context while the second page is
-        // outstanding, and only then does the page land.
         let pending = wire.read("session.context.usage");
         wire.reply(&pending, usage(64000.0));
         wait_read.recv_timeout(PATIENCE).unwrap();
@@ -880,10 +854,6 @@ fn tui_usage_withholds_the_cache_hit_rate_until_main_history_loads() {
     );
 }
 
-/// A finished model request on `main` reads the context again while the run
-/// continues, once per request; a line's request does not read it; the run's
-/// end still reads it; and a replayed history page that carries finished
-/// requests spends no read of its own (§4).
 #[test]
 fn tui_context_reading_follows_each_finished_model_request_on_main() {
     let home = Home::new();
@@ -943,9 +913,6 @@ fn tui_context_reading_follows_each_finished_model_request_on_main() {
             json!({"sessionId":"session","branchId":"main"})
         );
         wire.reply(&first, usage(40000.0));
-        // The next request end follows only once the border drew the first
-        // reading: the interface drains both updates into one frame
-        // otherwise.
         wait_first_rendered.recv_timeout(PATIENCE).unwrap();
         event_on(
             wire,
@@ -957,7 +924,6 @@ fn tui_context_reading_follows_each_finished_model_request_on_main() {
         );
         let second = wire.read("session.context.usage");
         wire.reply(&second, usage(120000.0));
-        // A line's finished request is the line's context, not main's.
         event_on(
             wire,
             "line",

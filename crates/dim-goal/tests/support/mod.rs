@@ -33,8 +33,6 @@ use std::{
     time::Duration,
 };
 
-/// The branch Timelines the Goal parts run against, by branch id: a flow
-/// writes the facts it would otherwise have to wait for a model to produce.
 pub struct Probe {
     timelines: Mutex<HashMap<String, Arc<Timeline>>>,
     mounted: tokio::sync::watch::Sender<u64>,
@@ -60,7 +58,6 @@ impl Probe {
     pub fn has(&self, branch: &str) -> bool {
         self.timelines.lock().unwrap().contains_key(branch)
     }
-    /// Waits until `branch` is mounted, waking on the probe's next insert.
     pub async fn mounted(&self, branch: &str) {
         let mut mounted = self.mounted.subscribe();
         while !self.has(branch) {
@@ -69,7 +66,6 @@ impl Probe {
             }
         }
     }
-    /// Commits one fact on `branch`, as the runtime would.
     pub fn emit(&self, branch: &str, kind: EventKind) -> Arc<dim_agent_types::AgentEvent> {
         self.timeline(branch)
             .append(kind.into())
@@ -108,22 +104,17 @@ impl DynPlugin for ProbePart {
                 .timelines
                 .lock()
                 .unwrap()
-                .insert(identity.branch_id().clone(), timeline);
+                .insert(identity.identity().branch_id.clone(), timeline);
             self.probe.mounted.send_modify(|mounted| *mounted += 1);
             Ok(Effect::Done)
         })
     }
 }
 
-/// One product home with Goal (unless a flow assembles without it) and the
-/// capabilities it depends on, one Session on it, and the probe over its
-/// branches.
 pub struct Fixture {
     pub server: RunningServer,
     pub agent: Agent,
     pub client: Client,
-    /// The Session `start` created; `None` after a restart, which serves the
-    /// same home without creating another one.
     pub session: Option<Session>,
     pub id: String,
     pub probe: Arc<Probe>,
@@ -136,12 +127,10 @@ impl Fixture {
         Self::start_with(Arc::new(EchoModel)).await
     }
 
-    /// [`Self::start`] with a model of the flow's own.
     pub async fn start_with(model: Arc<dyn ModelDriver>) -> Self {
         Self::serve_in(home(), model, true, true).await
     }
 
-    /// The product profile without Goal: its methods do not exist.
     pub async fn start_without_goal() -> Self {
         Self::serve_in(home(), Arc::new(EchoModel), false, true).await
     }
@@ -258,8 +247,6 @@ impl Fixture {
         }
     }
 
-    /// Serves the same home again, with `model` as its model host: the
-    /// Sessions' facts and the settings document survive.
     pub async fn restart(self, model: Arc<dyn ModelDriver>) -> Self {
         let Fixture {
             server,
@@ -277,14 +264,12 @@ impl Fixture {
         next
     }
 
-    /// The Session `start` created, which a restart leaves behind.
     pub fn default_session(&self) -> &Session {
         self.session
             .as_ref()
             .expect("the fixture's own Session; a restarted fixture has none")
     }
 
-    /// Creates one more Session, as a flow does.
     pub async fn new_session(&mut self, tools: &[&str]) -> String {
         let created = self
             .client
@@ -305,7 +290,6 @@ impl Fixture {
         id
     }
 
-    /// The goal limit the Settings document holds.
     pub async fn set_limit(&mut self, limit: u64) {
         let read = self
             .client
@@ -323,13 +307,11 @@ impl Fixture {
             .unwrap();
     }
 
-    /// One Goal change method, as its callers write one.
     pub async fn goal(&mut self, method: &str, params: Value) -> Result<u64, dim_client::Error> {
         let id = self.id.clone();
         self.goal_on(&id, method, params).await
     }
 
-    /// [`Self::goal`] for a Session of the flow's own.
     pub async fn goal_on(
         &mut self,
         session: &str,
@@ -345,7 +327,6 @@ impl Fixture {
         Ok(reply["sequence"].as_u64().expect("a sequence"))
     }
 
-    /// One operator input on a Session of the flow's own.
     pub async fn submit_on(&mut self, session: &str, branch: &str, text: &str) {
         self.client
             .rpc(
@@ -356,7 +337,6 @@ impl Fixture {
             .unwrap();
     }
 
-    /// Submits the worker's `goal_update` on the Session's main branch.
     pub async fn submit_report_on(&mut self, session: &str, status: &str, summary: &str) {
         self.submit_on(
             session,
@@ -369,7 +349,6 @@ impl Fixture {
         .await;
     }
 
-    /// Waits until the Session's `branch` execution is idle.
     pub async fn idle_on(&mut self, session: &str, branch: &str) {
         self.client
             .rpc(
@@ -380,7 +359,6 @@ impl Fixture {
             .unwrap();
     }
 
-    /// Forks `session` at `at`, returning the new Session's id.
     pub async fn fork_on(&mut self, session: &str, at: u64) -> String {
         let fork = self
             .client
@@ -390,29 +368,20 @@ impl Fixture {
         fork["sessionId"].as_str().unwrap().to_owned()
     }
 
-    /// The Goal blocks on the fixture's own `branch`, in order.
     pub async fn writes(&self, branch: &str) -> Vec<Block> {
         goal_writes(self.default_session(), branch).await
     }
 
-    /// Waits until a Goal write on the fixture's own `branch` names `needle`.
     pub async fn wait_for(&self, branch: &str, needle: &str) -> Block {
         wait_goal(self.default_session(), branch, needle).await
     }
 
-    /// The branch's committed facts after `after` on the fixture's own Session.
     pub async fn events(&self, branch: &str, after: u64) -> Vec<Arc<dim_agent_types::AgentEvent>> {
         branch_events(self.default_session(), branch, after + 1..)
             .await
             .unwrap()
     }
 
-    /// The Goal writes on `branch` once the branch is quiescent.
-    ///
-    /// A write method replies after its commit, but a read stops at the
-    /// published head, which follows that commit; a flow that has just
-    /// written can still read zero facts. Wait for the first write, then for
-    /// the count to stop changing.
     pub async fn settled_writes(&self, branch: &str) -> Vec<Block> {
         let mut last = Vec::new();
         let mut stable = 0;
@@ -441,7 +410,6 @@ impl Fixture {
     }
 }
 
-/// Polls `session.goal.pause` until the Goal method table answers.
 async fn wait_goal_ready(client: &mut Client, session: &str) {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -452,7 +420,6 @@ async fn wait_goal_ready(client: &mut Client, session: &str) {
                 )
                 .await;
             match reply {
-                // The method exists and accepts the change.
                 Ok(_) => break,
                 Err(error) if dim_client::app_error(&error) == Some("invalid_params") => break,
                 Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
@@ -463,14 +430,11 @@ async fn wait_goal_ready(client: &mut Client, session: &str) {
     .expect("the built-in Goal part activates");
 }
 
-/// One Goal input the branch holds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
     pub id: String,
     pub sequence: u64,
-    /// The input's submission id (`goal:<uuid>` for every Goal write).
     pub submission_id: Option<String>,
-    /// The `<dim-goal ...>` marker line.
     pub marker: String,
     pub text: String,
     pub blocks: usize,
@@ -478,7 +442,6 @@ pub struct Block {
 }
 
 impl Block {
-    /// The decoded value after `label`, up to the block's last blank line.
     pub fn value(&self, label: &str) -> String {
         block_value(&self.text, label)
     }
@@ -487,8 +450,6 @@ impl Block {
     }
 }
 
-/// The value a change block carries after its `label` line, decoded by the
-/// block encoding of Goal A.5.
 pub fn block_value(text: &str, label: &str) -> String {
     let start = text.find(&format!("\n{label}\n")).unwrap() + label.len() + 2;
     let end = text.rfind("\n\n").unwrap();
@@ -518,9 +479,6 @@ pub fn block_of(event: &dim_agent_types::AgentEvent) -> Option<Block> {
     })
 }
 
-/// The facts of `branch` in order. The Session facade reads open lines, so a
-/// line that ended before this read is read through the tree at its fixed head
-/// instead (timeline-read-ownership §2).
 async fn branch_facts(
     session: &Session,
     branch: &str,
@@ -538,8 +496,6 @@ async fn branch_facts(
     }
 }
 
-/// Goal's blocks on `branch`, in order: each input's first `<dim-goal>`
-/// marker line, then the input's whole text.
 pub async fn goal_writes(session: &Session, branch: &str) -> Vec<Block> {
     branch_facts(session, branch)
         .await
@@ -549,10 +505,6 @@ pub async fn goal_writes(session: &Session, branch: &str) -> Vec<Block> {
         .collect()
 }
 
-/// Waits until `ready` holds over the facts `branch` published, waking on the
-/// branch's next publication instead of polling. The subscription is taken
-/// before each read; a branch that is not published yet (still being built)
-/// has no watch, so that path keeps a 20 ms retry under the same bound.
 pub async fn wait_facts(
     session: &Session,
     branch: &str,
@@ -561,8 +513,6 @@ pub async fn wait_facts(
     wait_facts_within(session, branch, Duration::from_secs(15), ready).await
 }
 
-/// [`wait_facts`] under a caller's own bound, for a step whose waits already
-/// allowed longer than the fixture default.
 pub async fn wait_facts_within(
     session: &Session,
     branch: &str,
@@ -605,7 +555,6 @@ pub async fn wait_facts_within(
     })
 }
 
-/// Waits until a Goal write on `branch` contains `needle`; returns it.
 pub async fn wait_goal(session: &Session, branch: &str, needle: &str) -> Block {
     let events = wait_facts(session, branch, |events| {
         events
@@ -621,8 +570,6 @@ pub async fn wait_goal(session: &Session, branch: &str, needle: &str) -> Block {
         .unwrap_or_else(|| panic!("no Goal write with {needle} on {branch}"))
 }
 
-/// The full text of the last Goal block on `branch` whose marker contains
-/// `needle`.
 pub async fn goal_block(session: &Session, branch: &str, needle: &str) -> String {
     branch_facts(session, branch)
         .await
@@ -635,8 +582,6 @@ pub async fn goal_block(session: &Session, branch: &str, needle: &str) -> String
         .text
 }
 
-/// The raw blocks of the last Goal input on `branch` whose marker contains
-/// `needle`, in order.
 pub async fn goal_blocks(session: &Session, branch: &str, needle: &str) -> Vec<String> {
     let events = branch_facts(session, branch)
         .await
@@ -665,7 +610,6 @@ pub async fn goal_blocks(session: &Session, branch: &str, needle: &str) -> Vec<S
         .unwrap_or_else(|| panic!("no Goal input with {needle} on {branch}"))
 }
 
-/// Sequences of the `turn/end` events on `branch`.
 pub async fn turn_ends(session: &Session, branch: &str) -> Vec<u64> {
     branch_facts(session, branch)
         .await
@@ -676,7 +620,6 @@ pub async fn turn_ends(session: &Session, branch: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Waits until a local event on `branch` matches.
 pub async fn wait_event(session: &Session, branch: &str, matches: impl Fn(&EventKind) -> bool) {
     wait_facts(session, branch, |events| {
         events.iter().any(|event| matches(&event.kind))
@@ -684,7 +627,6 @@ pub async fn wait_event(session: &Session, branch: &str, matches: impl Fn(&Event
     .await;
 }
 
-/// The `branch/create` events on `branch` in order, with their sequences.
 pub async fn branch_creates(session: &Session, branch: &str) -> Vec<(u64, BranchCreateData)> {
     branch_events(session, branch, ..)
         .await
@@ -697,7 +639,6 @@ pub async fn branch_creates(session: &Session, branch: &str) -> Vec<(u64, Branch
         .collect()
 }
 
-/// The user text of the first input on `branch`.
 pub async fn first_user_text(session: &Session, branch: &str) -> String {
     fn user_text(event: &dim_agent_types::AgentEvent) -> Option<&str> {
         let EventKind::InputMessage(data) = &event.kind else {
@@ -720,7 +661,6 @@ pub async fn first_user_text(session: &Session, branch: &str) -> String {
         .to_owned()
 }
 
-/// Every tool result text on `branch`, with whether it was an error.
 pub async fn tool_texts(session: &Session, branch: &str) -> Vec<(String, bool)> {
     branch_events(session, branch, ..)
         .await
@@ -743,7 +683,6 @@ pub async fn tool_texts(session: &Session, branch: &str) -> Vec<(String, bool)> 
         .collect()
 }
 
-/// Waits until a tool result with exactly `text` is on `branch`.
 pub async fn wait_tool_text(session: &Session, branch: &str, text: &str) {
     fn result_text(result: &dim_agent_types::ToolResult) -> String {
         match &result.content {
@@ -763,7 +702,6 @@ pub async fn wait_tool_text(session: &Session, branch: &str, text: &str) {
     .await;
 }
 
-/// The last model request on `branch`, as the model received it.
 pub async fn last_request(session: &Session, branch: &str) -> Arc<ModelRequest> {
     chain_events(session, branch, ..)
         .await
@@ -777,7 +715,6 @@ pub async fn last_request(session: &Session, branch: &str) -> Arc<ModelRequest> 
         .expect("a model call")
 }
 
-/// The system text of the last model call on `branch`.
 pub async fn last_system(session: &Session, branch: &str) -> String {
     let request = last_request(session, branch).await;
     system_of(request.system.as_deref().expect("a system text"))
@@ -796,7 +733,6 @@ fn system_of(prompt: &SystemPrompt) -> String {
     }
 }
 
-/// The `goal_update` tool's declaration, as the model receives it.
 pub async fn assert_goal_tool(session: &Session, branch: &str) {
     let request = last_request(session, branch).await;
     let tools = request.tools.as_deref().expect("a request with tools");
@@ -822,7 +758,6 @@ pub async fn assert_goal_tool(session: &Session, branch: &str) {
     assert_eq!(tool.risk.as_deref(), Some("session"));
 }
 
-/// The evaluation a `branch/create` on `branch` names.
 pub async fn evaluation_of(session: &Session, branch: &str) -> String {
     let creates = branch_creates(session, branch).await;
     let creation = &creates.first().expect("the evaluator's creation").1;
@@ -863,7 +798,6 @@ pub fn assert_ok(value: &Value) {
     assert!(value.get("error").is_none(), "{value}");
 }
 
-/// A Session input as an event, the way a user writes one.
 pub fn user_input(text: &str, mode: dim_agent_types::InputMode) -> EventKind {
     EventKind::InputMessage(dim_agent_types::InputMessageData {
         user: Some(dim_agent_types::UserInput {

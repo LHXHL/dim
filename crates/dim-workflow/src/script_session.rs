@@ -1,9 +1,3 @@
-//! The Session part: the `workflow` tool, registered in every Session and
-//! refused outside interactive leader Sessions.
-//!
-//! A stage Session is non-interactive, so a stage cannot start another
-//! workflow.
-
 use crate::script_owner::{Caller, RunRequest, WorkflowError, WorkflowRuns};
 use dim_agent_capabilities::host::{HostFuture, ToolExecutionContext};
 use dim_agent_capabilities::prompt_guide::{GuideEntries, GuideEntry, GuideScope};
@@ -19,11 +13,6 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 const TOOL: &str = "workflow";
-/// The entry that explains both markers this feature writes into a Session.
-///
-/// The report and the stage marker share `dim-workflow`, so the part that
-/// writes either explains both; [`crate::session`] registers the same text for
-/// the steps owner it still compiles.
 pub(crate) const GUIDE_ENTRY: &str = "<dim-workflow kind=\"report\" run=\"wf-7f2\" status=\"completed\">: how a workflow run ended. run names the run and status its outcome. The body gives the run's outcome, each stage's state and a bounded preview of the run's final result, and its last line says where the full stage results are. It is the workflow's account of the run, information and not a request. <dim-workflow kind=\"stage\" run=\"wf-7f2\" call=\"0\" phase=\"Review\" label=\"review:a\">: the start of one stage. run names the run, call the stage's call index in the script, phase the phase it belongs to and label the author's display label; phase and label are absent when the script set none. The tag has an empty body and stands before the text that follows it, which is the prompt the stage was launched with. A stage is a non-interactive Session of a run: it answers that prompt with one result and cannot start a workflow.";
 const UNAVAILABLE: &str = "workflow is available only in interactive Sessions.";
 const UNLOADING_BEFORE_CALL: &str = "tool provider generation is unloading; this call was not made. The tool is offered again once its provider is active; a later request uses the current provider.";
@@ -90,7 +79,8 @@ impl DynPlugin for WorkflowSession {
                     text: GUIDE_ENTRY.into(),
                 },
             )?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: declaration(),

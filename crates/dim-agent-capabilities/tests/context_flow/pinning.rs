@@ -1,14 +1,7 @@
-//! Class 2(a) pinning: a cut inside the running turn carries that turn's
-//! consumed inputs (ContextCompaction §5.9, acceptance 13), and the record's
-//! `replacement_parts` locates them (ContextCompaction §4.3).
 use super::*;
 use dim_agent_capabilities::history::summary_message;
 use dim_agent_runtime::testing::chain_events;
 
-/// Emits a `wait` call carrying `text` when the last message asks for the
-/// tool, at most twice: the wait holds the turn long enough for a steer to
-/// arrive while the tool runs. Echoes otherwise, so a compaction that keeps
-/// the pin — the turn's own words — cannot ask for the tool for ever.
 #[derive(Default)]
 struct ToolWait {
     text: std::sync::Mutex<String>,
@@ -54,8 +47,6 @@ impl ModelDriver for ToolWait {
     }
 }
 
-/// Submits the input, waits for its `wait` call to start, then submits the
-/// steer while the tool still runs.
 async fn turn_with_steer(session: &dim_agent_runtime::Session, steer: &str) {
     session
         .submit("use the tool".into(), InputMode::Queue, "main")
@@ -81,8 +72,6 @@ async fn turn_with_steer(session: &dim_agent_runtime::Session, steer: &str) {
         .unwrap();
 }
 
-/// A session with the `wait` tool and full access, so a turn can continue
-/// after its tool result and hold while a steer arrives.
 async fn tool_session(
     model: Arc<ToolWait>,
     threshold: f64,
@@ -114,13 +103,11 @@ async fn tool_session(
     (agent, session)
 }
 
-/// The same hosts with a configured model selection, which the Loop's
-/// manual step needs to build its request.
 fn configured(model: Arc<dyn ModelDriver>, context: Context) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(context)))))
@@ -147,7 +134,6 @@ fn configured(model: Arc<dyn ModelDriver>, context: Context) -> AgentBuilder {
     builder
 }
 
-/// The one completed compaction, with its replacement, parts and start.
 fn completed(
     events: &[Arc<AgentEvent>],
 ) -> (
@@ -177,8 +163,6 @@ fn completed(
     (data, replacement.clone(), *replacement_parts)
 }
 
-/// A cut that replaces the running turn's input pins it verbatim, after the
-/// strategy's messages (ContextCompaction §5.9).
 #[tokio::test]
 async fn a_cut_inside_the_running_turn_pins_its_input_verbatim() {
     let model = Arc::new(ToolWait::default());
@@ -231,14 +215,9 @@ async fn a_cut_inside_the_running_turn_pins_its_input_verbatim() {
     agent.close().await.unwrap();
 }
 
-/// A steer that joined the turn is one of its consumed inputs, pinned in
-/// event order after the input it continued (ContextCompaction §5.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_that_joined_the_turn_is_pinned_in_order() {
     let model = Arc::new(ToolWait::default());
-    // Small enough that the first tool cycle's request fits the input
-    // budget, so the compaction runs on the second cycle's request, when
-    // both inputs are consumed (ContextCompaction §5.3, §5.9).
     *model.text.lock().unwrap() = "t".repeat(1_200);
     let (agent, session) = tool_session(model, 3_000.).await;
     turn_with_steer(&session, "use the tool").await;
@@ -267,10 +246,6 @@ async fn a_steer_that_joined_the_turn_is_pinned_in_order() {
     agent.close().await.unwrap();
 }
 
-/// Emits a `wait` call carrying its text the first time a request ends with an
-/// input asking to `run`, so each such turn runs one tool cycle and the request
-/// after it is large enough to compact. An input it already asked for echoes,
-/// so a compaction that pins it cannot ask again for ever.
 #[derive(Default)]
 struct WaitOnInput {
     text: String,
@@ -320,9 +295,6 @@ impl ModelDriver for WaitOnInput {
     }
 }
 
-/// A queued input is written while the previous turn runs and consumed at the
-/// next turn's start, so its `input/message` sits before that turn's
-/// `turn/start`; a cut inside the turn still pins it (ContextCompaction §5.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_input_consumed_at_the_next_turns_start_is_pinned() {
     let model = Arc::new(WaitOnInput {
@@ -402,7 +374,6 @@ async fn a_queued_input_consumed_at_the_next_turns_start_is_pinned() {
     agent.close().await.unwrap();
 }
 
-/// The event id of the `input/message` whose operator text is `text`.
 fn queued(events: &[Arc<AgentEvent>], text: &str) -> String {
     events
         .iter()
@@ -420,14 +391,10 @@ fn queued(events: &[Arc<AgentEvent>], text: &str) -> String {
         .expect("the queued input")
 }
 
-/// An input consumed at the cut stays in the kept tail and is not repeated
-/// in the replacement (ContextCompaction §5.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_input_consumed_at_the_cut_is_not_duplicated() {
     let model = Arc::new(ToolWait::default());
     *model.text.lock().unwrap() = "t".repeat(2_000);
-    // The first tool cycle's request already reaches the threshold; the cut
-    // is the boundary that consumes the steer, which stays in the tail.
     let (agent, session) = tool_session(model, 3_000.).await;
     turn_with_steer(&session, "STEER-MARKER").await;
     session.idle("main").await.unwrap();
@@ -475,8 +442,6 @@ async fn an_input_consumed_at_the_cut_is_not_duplicated() {
     agent.close().await.unwrap();
 }
 
-/// A manual step leaves no running turn, so it pins nothing
-/// (ContextCompaction §5.9): the replacement is the strategy's messages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_compaction_with_no_running_turn_pins_nothing() {
     let agent = MinimalHost::start(&configured(Arc::new(EchoModel), Context::default()))
@@ -493,12 +458,12 @@ async fn a_compaction_with_no_running_turn_pins_nothing() {
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    let command = dim_agent_capabilities::agent_loop::compact(
-        &session
-            .service::<dim_agent_capabilities::agent_loop::AgentLoop>("main")
-            .unwrap(),
-    )
-    .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(&session, "main", ..).await.unwrap();
@@ -521,13 +486,8 @@ async fn a_compaction_with_no_running_turn_pins_nothing() {
     agent.close().await.unwrap();
 }
 
-/// The marked input of a turn that compacts more than once.
 const MARKED: &str = "MARKED-INPUT-0001";
 
-/// Emits one `wait` call for each of its first `cycles` calls, then echoes:
-/// one turn long enough to compact more than once. The count is the model's
-/// own, so a compaction that drops a tool result from the context does not
-/// start the cycle again.
 struct WaitCycles {
     cycles: usize,
     calls: AtomicUsize,
@@ -571,8 +531,6 @@ impl ModelDriver for WaitCycles {
     }
 }
 
-/// A session with the `wait` tool and full access, whose turns run `cycles`
-/// wait cycles over `700`-character results.
 async fn cycles_session(
     cycles: usize,
     planned: Option<f64>,
@@ -611,7 +569,6 @@ async fn cycles_session(
     (agent, session)
 }
 
-/// Every completed compaction's replacement, in order.
 fn replacements(events: &[Arc<AgentEvent>]) -> Vec<Vec<Message>> {
     events
         .iter()
@@ -625,18 +582,14 @@ fn replacements(events: &[Arc<AgentEvent>]) -> Vec<Vec<Message>> {
         .collect()
 }
 
-/// The steer the turn consumes between two compactions.
 fn steer() -> String {
     format!("STEER-MARKER {}", "s".repeat(260))
 }
 
-/// The replacements as one string, for a containment check.
 fn text(messages: &[Message]) -> String {
     serde_json::to_string(messages).unwrap()
 }
 
-/// Waits until `done` holds for the branch's committed events, waking on the
-/// branch's next publication instead of polling.
 async fn until(
     session: &dim_agent_runtime::Session,
     done: impl Fn(&[Arc<AgentEvent>]) -> bool,
@@ -660,10 +613,6 @@ async fn until(
     .expect("the expected event")
 }
 
-/// The turn's input is pinned by the first compaction, and the next
-/// compaction carries that pin although the recovery snapshot resumes after
-/// the turn's `turn/start`: a snapshot is only a cache, so both runs produce
-/// the same replacements (ContextCompaction §5.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_running_turns_pins_do_not_depend_on_a_snapshot() {
     let run = |renderer| async move {
@@ -695,8 +644,6 @@ async fn a_running_turns_pins_do_not_depend_on_a_snapshot() {
     );
 }
 
-/// A steer the turn consumes between two compactions is pinned after the pin
-/// carried from the first (ContextCompaction §5.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_after_a_compaction_is_pinned_after_the_carried_pin() {
     let (agent, session) = cycles_session(8, Some(1_300.), HistoryRenderer::default()).await;
@@ -740,14 +687,8 @@ async fn a_steer_after_a_compaction_is_pinned_after_the_carried_pin() {
     agent.close().await.unwrap();
 }
 
-/// A merged pin list over `PINNED_SHARE × B` is truncated equally, and each
-/// input keeps the handle naming its own `input/message` id, the carried one
-/// included (ContextCompaction §5.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
-    // Each of the two inputs fits the share alone, so the first compaction
-    // pins the turn's input verbatim and without a handle; together they
-    // exceed it, and both keep their head and tail with their own id.
     let (agent, session) = cycles_session(8, Some(1_300.), HistoryRenderer::default()).await;
     session
         .submit(
@@ -804,9 +745,6 @@ async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
     agent.close().await.unwrap();
 }
 
-/// Under a narrowed compaction window an automatic compaction truncates the
-/// running turn's pin at the compaction budget's share, not the physical
-/// budget's (ContextCompaction §5.9, #2235).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_pinned_share_scales_with_the_compaction_budget() {
     let model = Arc::new(WaitCycles {
@@ -839,9 +777,6 @@ async fn the_pinned_share_scales_with_the_compaction_budget() {
         )
         .await
         .unwrap();
-    // The input fits the physical budget's share (403 bytes) but not the
-    // narrowed compaction budget's (250), so a physical share would pin it
-    // verbatim and the compaction budget's share truncates it with a handle.
     let input = format!("PINHEAD{}", "q".repeat(340));
     session
         .submit(input.clone(), InputMode::Queue, "main")

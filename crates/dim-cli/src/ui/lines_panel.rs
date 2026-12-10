@@ -10,15 +10,10 @@ use dim_agent_types::ROOT_BRANCH_ID;
 
 const HINT: &str = "Enter show · p continue from here · x end it · Esc close";
 
-/// The rows in tree order: the session itself, then each line under the line
-/// that opened it, children by where they were cut from it and then in the
-/// order the snapshot lists them (design §14, timeline UI §6).
-/// A line's id as the screen names it: its first eight characters.
 pub fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
-/// How a line stands, as the panels say it.
 pub fn state_label(state: &LineState) -> String {
     match state {
         LineState::Main => t("the session itself").to_owned(),
@@ -80,10 +75,7 @@ pub struct LinesPanel {
     default_branch_id: String,
     lines: Vec<LineView>,
     list: ListPanel,
-    /// The line the confirmation names, until the user answers.
     confirm: Option<String>,
-    /// Why an action was refused and the line it was raised on, until the
-    /// choice changes (design §14).
     refusal: Option<(String, String)>,
 }
 
@@ -110,13 +102,10 @@ impl LinesPanel {
         panel
     }
 
-    /// Whether the panel still describes this attachment.
     pub fn current(&self, snapshot: &ViewSnapshot) -> bool {
         self.session_id == snapshot.session_id && self.projection_id == snapshot.projection_id
     }
 
-    /// Shows why an action was refused, in the panel that raised it, on the
-    /// line that raised it, until the choice changes (design §14).
     pub fn refuse(&mut self, projection_id: u64, branch_id: &str, text: String) -> bool {
         if projection_id != self.projection_id {
             return false;
@@ -126,7 +115,6 @@ impl LinesPanel {
         true
     }
 
-    /// Refuses the action on the selected line, without a round trip.
     fn refuse_selected(&mut self, text: String) {
         let line = self.list.selected_id().unwrap_or_default();
         self.refuse(self.projection_id, &line, text);
@@ -290,8 +278,6 @@ impl LinesPanel {
         effect
     }
 
-    /// Whether `id` is the default branch or an ancestor of it: no end of it
-    /// is admitted, because an end takes every line below it (design §10).
     fn is_default_or_above(&self, id: &str) -> bool {
         let mut current = Some(self.default_branch_id.as_str());
         while let Some(line) = current {
@@ -307,9 +293,6 @@ impl LinesPanel {
         false
     }
 
-    /// The panel's own paragraphs: what a move leaves in place, and the line
-    /// the last refusal named. The root keeps its right to open a line in
-    /// either direction, so it never trades it with the role (design §14).
     fn refresh_note(&mut self) {
         let selected = self.list.selected_id().unwrap_or_default();
         let keeps_its_right =
@@ -332,8 +315,6 @@ impl LinesPanel {
         self.list.cursor(width)
     }
 
-    /// Asks for the end of `id` in the panel's hint, naming the line as the
-    /// rows name it, until the user answers.
     fn ask_to_end(&mut self, id: String) {
         let question = tf("End line {id}?", &[("id", &safe(short_id(&id)))]);
         self.list
@@ -341,10 +322,25 @@ impl LinesPanel {
         self.confirm = Some(id);
     }
 
-    /// Drops the question and gives the panel its key hint back.
     fn answer(&mut self) {
         self.confirm = None;
         self.list.set_hint(t(HINT).to_owned());
+    }
+
+    pub fn mouse_item(&self, row: usize) -> Option<(std::ops::Range<usize>, String)> {
+        if self.confirm.is_some() {
+            return None;
+        }
+        self.list.mouse_item(row).map(|(cells, id)| {
+            (
+                cells,
+                format!("{}/{}/{}", self.session_id, self.projection_id, id),
+            )
+        })
+    }
+
+    pub fn select_mouse_item(&mut self, row: usize) -> bool {
+        self.mouse_item(row).is_some() && self.list.select_mouse_item(row)
     }
 
     pub fn render(
@@ -443,8 +439,6 @@ mod tests {
             .collect()
     }
 
-    /// The drawn rows as one string, borders and padding dropped, so a phrase
-    /// a wrap split still reads.
     fn text(panel: &LinesPanel) -> String {
         rows(panel)
             .join(" ")

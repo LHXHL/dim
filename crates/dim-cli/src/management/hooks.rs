@@ -1,11 +1,3 @@
-//! The Hooks area: the user document and the sources that run hooks
-//! (`hooks.catalog`, `hooks.save`, `hooks.set_enabled`).
-//!
-//! The sources are the entries. The user source carries the one document the
-//! client may write, so it offers edit and no toggle; a project source is
-//! turned on or off for this workspace alone; a plugin's source belongs to
-//! its plugin.
-
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -16,15 +8,12 @@ use crate::model::session::{
 };
 use crate::ui::i18n::{t, tf};
 
-/// The project source, the one `hooks.set_enabled` writes.
 pub const PROJECT: &str = "project";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Catalog {
     pub user_revision: String,
-    /// The user's document as stored, which `hooks.save` replaces with
-    /// `userRevision`. A daemon that reports none offers no edit.
     #[serde(default)]
     pub user_document: Option<Value>,
     pub projects_revision: String,
@@ -56,18 +45,12 @@ pub struct Hook {
     pub state: String,
 }
 
-/// Why a Hooks action did not produce a catalog.
 pub enum Failure {
-    /// The stored document changed since it was read: nothing was written,
-    /// and this is the catalog as it now is, or why the read that reports it
-    /// failed.
     Conflict {
         message: String,
         catalog: Result<Box<Catalog>, String>,
     },
-    /// The action was applied and the read that follows failed.
     ReadFailed(String),
-    /// The daemon or the owner refused it: nothing was written.
     Refused(String),
 }
 
@@ -83,10 +66,6 @@ impl std::fmt::Display for Failure {
     }
 }
 
-/// What a write the owner refused over a newer document leaves: nothing was
-/// written, and the area is read again so the next write starts from what is
-/// stored now. A read that fails is still a conflict, and says why it cannot
-/// show the area.
 async fn conflict(client: &mut Client, cwd: &str, message: &'static str) -> Failure {
     Failure::Conflict {
         message: t(message).to_owned(),
@@ -94,7 +73,6 @@ async fn conflict(client: &mut Client, cwd: &str, message: &'static str) -> Fail
     }
 }
 
-/// Performs `action`, then reads the area back as its owner reports it.
 pub async fn apply(
     client: &mut Client,
     action: &ManagementAction,
@@ -121,8 +99,6 @@ pub async fn apply(
                 )
                 .await;
             if let Err(error) = toggled {
-                // A conflict is its own case, as for a save: nothing was
-                // written, and the area is read again.
                 if crate::client::app_error(&error) != Some("hooks_conflict") {
                     return Err(Failure::Refused(error.to_string()));
                 }
@@ -149,9 +125,6 @@ pub async fn apply(
                 )
                 .await;
             if let Err(error) = saved {
-                // A conflict is its own case: the client drops its link to
-                // the stale revision, and the area is read again so the next
-                // edit starts from the stored document.
                 if crate::client::app_error(&error) != Some("hooks_conflict") {
                     return Err(Failure::Refused(error.to_string()));
                 }
@@ -164,8 +137,6 @@ pub async fn apply(
             }
             applied = true;
         }
-        // A kind this area has no method for is refused by
-        // `management::supported` before the adapter runs.
         _ => {}
     }
     catalog(client, cwd).await.map_err(|error| {
@@ -177,7 +148,6 @@ pub async fn apply(
     })
 }
 
-/// The catalog as its owner reports it.
 pub async fn catalog(client: &mut Client, cwd: &str) -> Result<Catalog, String> {
     client
         .typed("hooks.catalog", json!({"cwd": cwd}))
@@ -185,7 +155,6 @@ pub async fn catalog(client: &mut Client, cwd: &str) -> Result<Catalog, String> 
         .map_err(|error| error.to_string())
 }
 
-/// The sources as entries, with the kinds the daemon can serve.
 pub(super) fn view(catalog: &Catalog, available: &[ActionKind]) -> ManagementView {
     let mut groups = Groups::default();
     for source in &catalog.sources {
@@ -195,8 +164,6 @@ pub(super) fn view(catalog: &Catalog, available: &[ActionKind]) -> ManagementVie
             _ => &[],
         };
         let mut states = Vec::new();
-        // A source its owner reports as missing has no document to use, which
-        // the detail says; only one it reports as invalid could not be used.
         if source.state == "invalid" {
             states.push(EntryState::Invalid);
         }
@@ -238,10 +205,6 @@ pub(super) fn view(catalog: &Catalog, available: &[ActionKind]) -> ManagementVie
     }
 }
 
-/// The line a source's state adds to what it says about itself, in the one
-/// wording the panel and `dimcode hooks list` show. A source with a path its
-/// owner reported as missing has no hooks file there; an invalid one names
-/// what its owner could not use. An `ok` source has no line.
 pub fn state_line(source: &Source) -> Option<String> {
     match (source.state.as_str(), source.path.as_deref()) {
         ("ok", _) => None,
@@ -253,7 +216,6 @@ pub fn state_line(source: &Source) -> Option<String> {
     }
 }
 
-/// What a source says about itself.
 fn detail(source: &Source) -> Vec<String> {
     let mut lines = Vec::new();
     match source.source.as_str() {

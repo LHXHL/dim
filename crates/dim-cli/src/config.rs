@@ -1,23 +1,15 @@
-//! The client's settings in `<home>/config.json`, one top-level key each; a
-//! write keeps the other keys, under the lock that makes it atomic. A file
-//! that exists but does not hold a JSON object is refused: `write` and
-//! `remove` return its parse error and leave it as it was, while `read`
-//! treats it as absent and the defaults apply.
-
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::atomic;
 
-/// The value saved under `key`, if any.
 pub(crate) fn read(home: &Path, key: &str) -> Option<Value> {
     let text = std::fs::read_to_string(path(home)).ok()?;
     let mut value: Value = serde_json::from_str(&text).ok()?;
     value.get_mut(key).map(Value::take)
 }
 
-/// Saves `value` under `key`; the error text on failure.
 pub(crate) fn write(home: &Path, key: &str, value: Value) -> Option<String> {
     let file = path(home);
     atomic::update(&file, None, |current| {
@@ -32,7 +24,6 @@ pub(crate) fn write(home: &Path, key: &str, value: Value) -> Option<String> {
     .map(|error| error.to_string())
 }
 
-/// Removes `key`; the error text on failure.
 pub(crate) fn remove(home: &Path, key: &str) -> Option<String> {
     let file = path(home);
     atomic::update(&file, None, |current| {
@@ -48,8 +39,6 @@ pub(crate) fn remove(home: &Path, key: &str) -> Option<String> {
     .map(|error| error.to_string())
 }
 
-/// The stored object, when the file holds one; a file that exists but does
-/// not hold a JSON object is an error naming the file and what is wrong.
 fn stored(current: Option<&[u8]>, file: &Path) -> std::io::Result<Option<Value>> {
     let Some(bytes) = current else {
         return Ok(None);
@@ -86,8 +75,6 @@ mod tests {
     const ROUNDS: usize = 8;
     const WRITERS: usize = 4;
 
-    /// Every writer keeps its own key across a write race, and the file
-    /// parses, so a reader finds every key after the race.
     #[test]
     fn concurrent_writers_keep_every_key() {
         if crate::atomic::test_in_child() {
@@ -116,8 +103,6 @@ mod tests {
         }
     }
 
-    /// A write whose temp file the directory rejects leaves the old file
-    /// and returns the error text.
     #[cfg(unix)]
     #[test]
     fn a_write_that_cannot_replace_the_file_keeps_the_old_one() {
@@ -136,9 +121,6 @@ mod tests {
         assert_eq!(read(home, "lost"), None);
     }
 
-    /// A file that exists but does not hold a JSON object is refused: both
-    /// `write` and `remove` return its parse error, and the bytes stay as
-    /// they were instead of being replaced by a file the change cannot keep.
     #[test]
     fn a_malformed_file_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -154,8 +136,6 @@ mod tests {
         }
     }
 
-    /// A `config.json` that is a symbolic link stays a link, its target
-    /// takes the write, and the lock stays in the home.
     #[cfg(unix)]
     #[test]
     fn a_symlinked_config_stays_a_link() {
@@ -176,7 +156,6 @@ mod tests {
         assert!(!linked.join("config.json.lock").exists());
     }
 
-    /// A write keeps an existing file's mode.
     #[cfg(unix)]
     #[test]
     fn a_write_keeps_the_files_mode() {
@@ -192,8 +171,6 @@ mod tests {
         );
     }
 
-    /// A file that cannot be read is not replaced by one holding a single
-    /// key; the error comes back and the path stays as it was.
     #[cfg(unix)]
     #[test]
     fn an_unreadable_file_is_left_alone() {

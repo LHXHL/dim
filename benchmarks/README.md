@@ -3,7 +3,7 @@
 dim-agent 的能力评测 pipeline。回答的问题是：**这次改动会不会让 agent 变差？**
 
 触发规则、验收标准与分层设计的单一事实来源是
-[docs/eval/trigger-policy.md](../docs/eval/trigger-policy.md)。本目录只放实现与数据。
+[docs/requirements/eval-and-privacy.md](../docs/requirements/eval-and-privacy.md#3-evaluation-trigger-policy-and-judgment-boundaries)。本目录只放实现与数据。
 
 ## 目录归属
 
@@ -42,7 +42,7 @@ API，见 [tasks/UPSTREAM.md](tasks/UPSTREAM.md#任务资源规格)。
 **当前实现没有宿主代理**：按 trial 放行模型主机（harbor 的 `extra_allowed_hosts`），
 key 经 agent env 注入容器。**key 会进 agent 容器**，这是当前接受的代价，不是设计目标。
 完整的边界与代价见
-[trigger-policy.md · 禁网与模型代理](../docs/eval/trigger-policy.md#禁网与模型代理)——
+[eval-and-privacy.md §3](../docs/requirements/eval-and-privacy.md#3-evaluation-trigger-policy-and-judgment-boundaries)——
 那里是这条规则的唯一事实来源。
 
 被测对象与评测工具必须分离：
@@ -95,7 +95,7 @@ python3 benchmarks/daily_run.py --remote-judge --tasks-dir <dim-eval-data>/offic
 | `baseline` | 3 | 不判、不推进（参照测量） | 是 |
 
 k 由 run type 决定，`--k` 可覆盖；但 `checkpoint` / `baseline` 低于 k=3 直接拒绝运行——
-[trigger-policy](../docs/eval/trigger-policy.md#experiment-parameters) 规定 k=1 不得作为
+[eval-and-privacy.md §3](../docs/requirements/eval-and-privacy.md#3-evaluation-trigger-policy-and-judgment-boundaries) 规定 k=1 不得作为
 判定依据，写出一份 k=1 的 baseline 之后没有任何比较能看出它撑不起结论。
 
 ### 定时运行
@@ -171,7 +171,7 @@ python3 benchmarks/daily_run.py --run-type baseline --head <commit> --tasks-dir 
 显式提交。跑不出完整分数的 run 拒绝冻结为基线。
 
 之后每次 run 自动与同 pin 的基线做**逐任务配对比较**，按
-[L2 门禁](../docs/eval/trigger-policy.md#l2-门禁)逐条给出判据。两点按文档实现：
+[eval-and-privacy.md §3](../docs/requirements/eval-and-privacy.md#3-evaluation-trigger-policy-and-judgment-boundaries) 逐条给出判据。两点按文档实现：
 
 - **「净退化 ≤ 1」标记为非阻断**。该阈值在本语料上实测误拦率 28%(k=1)–32%(k=3)，已被证伪。
 - **成本是 token，不是美元**。取 uncached input + output 的中位数；harbor 那个 `cost_usd`

@@ -1,13 +1,3 @@
-//! `@` file mentions: the trigger before the cursor, the file index it
-//! searches, the ranking and the picker panel (ports of
-//! `detectMentionTrigger`, `path-data.ts` and the inline path panel).
-//!
-//! The index never blocks the interface: a project directory is walked on
-//! a thread of its own, within a depth, entry and time budget, and the
-//! picker ranks whatever has been found so far. The home directory and the
-//! filesystem root are never walked; there, as for a typed `~/`, `/` or
-//! `../` prefix, the picker lists only the directory being typed.
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,20 +10,16 @@ use crate::ui::text::{display_width, truncate_cells, truncate_cells_start};
 use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::fg;
 
-/// Rows the picker shows at most.
 pub const PAGE_SIZE: usize = 8;
 const RESULTS: usize = 20;
 const MAX_DEPTH: usize = 8;
 const MAX_ENTRIES: usize = 50_000;
 const WALK_BUDGET: Duration = Duration::from_secs(2);
-/// A finished index is reused this long before it is walked again.
 const INDEX_TTL: Duration = Duration::from_secs(10);
-/// Entries one listed directory contributes at most.
 const MAX_LISTED: usize = 2_000;
 const LISTING_TTL: Duration = Duration::from_secs(2);
 const HINT: &str = "↑↓ select · enter/tab insert · esc close";
 
-/// Directories never walked, wherever they are.
 const SKIPPED: &[&str] = &[
     ".git",
     ".hg",
@@ -57,7 +43,6 @@ const SKIPPED: &[&str] = &[
     ".Trash",
 ];
 
-/// An `@` being typed: the byte where the `@` is and the query after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trigger {
     pub start: usize,
@@ -92,9 +77,6 @@ fn is_boundary(ch: char) -> bool {
         )
 }
 
-/// The `@` mention the cursor is in: an `@` at the start of the draft or
-/// after a space or punctuation, then path characters up to the cursor
-/// (`a@b` is not one).
 pub fn trigger(text: &str, cursor: usize) -> Option<Trigger> {
     let before = text.get(..cursor)?;
     for (at, ch) in before.char_indices().rev() {
@@ -207,11 +189,8 @@ impl Drop for Remote {
     }
 }
 
-/// One file or directory the picker offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
-    /// What the mention reads after its `@`, as the query would type it
-    /// (`src/main.rs`, `~/notes.txt`); a directory ends in `/`.
     pub text: String,
     pub path: PathBuf,
     pub dir: bool,
@@ -220,9 +199,7 @@ pub struct Candidate {
 
 #[derive(Debug, Clone)]
 struct Entry {
-    /// Relative to the root, `/`-separated.
     rel: String,
-    /// `rel` lowercased once, as every query compares it.
     lower: String,
     dir: bool,
     depth: usize,
@@ -234,14 +211,9 @@ struct Found {
     done: bool,
 }
 
-/// A walk's generation, entry count and whether it finished: what a frame
-/// ranked from it depends on.
 type IndexState = (u64, usize, bool);
 
-/// The walk of one project directory, filled from a thread of its own.
 struct Walk {
-    /// Which walk this is: a refresh can find exactly what the last one
-    /// did, and must still count as new.
     generation: u64,
     started: Instant,
     found: Arc<Mutex<Found>>,
@@ -285,8 +257,6 @@ impl Drop for Walk {
     }
 }
 
-/// Walks `root` breadth first, honouring `.gitignore` files, within the
-/// depth, entry and time budget; batches reach `found` as they are read.
 fn index(root: &Path, found: &Mutex<Found>, stop: &AtomicBool) {
     let started = Instant::now();
     let walker = ignore::WalkBuilder::new(root)
@@ -343,7 +313,6 @@ fn index(root: &Path, found: &Mutex<Found>, stop: &AtomicBool) {
     }
 }
 
-/// One directory read for a listing.
 struct Listing {
     dir: PathBuf,
     read: Instant,
@@ -365,26 +334,16 @@ fn list_dir(dir: &Path) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// The files `@` mentions are found among, for one working directory.
 pub struct Mentions {
     root: PathBuf,
-    /// The home directory and `/` are only listed, never walked.
     shallow: bool,
-    /// The index the picker ranks.
     walk: Option<Walk>,
-    /// Whether the last query owed a walk, answered before one exists.
     walk_owed: bool,
-    /// A refresh of a stale index; it replaces `walk` once finished, so
-    /// the picker keeps its results meanwhile.
     refresh: Option<Walk>,
     walks: u64,
-    /// How long a finished index is reused.
     ttl: Duration,
     listing: Option<Listing>,
-    /// The index state the last frame ranked, to redraw as it changes.
     seen: Option<IndexState>,
-    /// The last index ranking: its query, the index state it saw, and the
-    /// result, so a frame and a key with one query rank once.
     ranked: Option<(String, IndexState, Vec<Candidate>)>,
 }
 
@@ -418,15 +377,12 @@ impl Mentions {
         Walk::start(self.root.clone(), self.walks)
     }
 
-    /// A finished refresh takes the index's place.
     fn adopt_refresh(&mut self) {
         if self.refresh.as_ref().is_some_and(Walk::done) {
             self.walk = self.refresh.take();
         }
     }
 
-    /// Starts the walk when a project query first needs it, and a refresh
-    /// once the finished index is stale.
     fn walk(&mut self) {
         self.adopt_refresh();
         let stale = self
@@ -455,8 +411,6 @@ impl Mentions {
         &self.listing.as_ref().expect("listing").entries
     }
 
-    /// True once the index changed since the last time this was asked:
-    /// more entries arrived, the walk finished, or a refresh replaced it.
     pub fn changed(&mut self) -> bool {
         self.adopt_refresh();
         let Some(walk) = &self.walk else { return false };
@@ -468,17 +422,12 @@ impl Mentions {
         false
     }
 
-    /// Whether a walk still owes the picker its index: true before the query
-    /// that starts one, while it fills the index, and false once one has
-    /// finished. A root that is only listed, and a query naming a directory
-    /// outside it, start no walk and are never searching.
     pub fn searching(&self) -> bool {
         self.walk
             .as_ref()
             .map_or(self.walk_owed, |walk| !walk.done())
     }
 
-    /// The best candidates for a query, best first.
     pub fn candidates(&mut self, query: &str) -> Vec<Candidate> {
         let query = if query == "~" { "~/" } else { query };
         let (prefix, name) = match query.rfind('/') {
@@ -582,8 +531,6 @@ impl Mentions {
         result
     }
 
-    /// The directory a typed prefix names: `~` is the home directory, an
-    /// absolute prefix itself, anything else under the root.
     fn resolve(&self, prefix: &str) -> Option<PathBuf> {
         let dir = if let Some(rest) = prefix.strip_prefix("~/") {
             home()?.join(rest)
@@ -611,15 +558,10 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// How well `query` matches `candidate`, case-insensitively: an exact
-/// match, a prefix, a substring, then the letters in order with few gaps;
-/// `None` for no match. An empty query matches everything equally.
 fn fuzzy(query: &str, candidate: &str) -> Option<i64> {
     score(&query.to_lowercase(), &candidate.to_lowercase())
 }
 
-/// [`fuzzy`] over already lowercased text, without allocating: it runs
-/// for every indexed entry on every keystroke.
 fn score(query: &str, candidate: &str) -> Option<i64> {
     if query.is_empty() {
         return Some(0);
@@ -658,11 +600,9 @@ fn score(query: &str, candidate: &str) -> Option<i64> {
     Some(800 - gaps)
 }
 
-/// The selection over the candidates of one trigger.
 #[derive(Debug, Default)]
 pub struct Picker {
     pub selected: usize,
-    /// The trigger Esc closed; it stays closed until it changes.
     pub dismissed: Option<Trigger>,
     query: String,
 }
@@ -675,7 +615,6 @@ impl Picker {
         }
     }
 
-    /// Moves the selection, wrapping at either end.
     pub fn step(&mut self, delta: isize, len: usize) {
         if len == 0 {
             self.selected = 0;
@@ -685,14 +624,7 @@ impl Picker {
     }
 }
 
-/// The picker's title row: `Files`, or `Files · <dir>` when the screen
-/// shows no other directory the candidates come from. A path too long for
-/// the row keeps its tail behind a leading ellipsis, as the border's does;
-/// too narrow even for a tail, the title stays plain rather than show an
-/// ellipsis that names nothing.
 fn picker_title(root: Option<&str>, inner: usize) -> String {
-    /// Fewest path cells worth reading; the border uses the same idea for
-    /// the tail it keeps.
     const TAIL: usize = 4;
     let files = t("Files");
     let Some(root) = root else {
@@ -709,9 +641,6 @@ fn picker_title(root: Option<&str>, inner: usize) -> String {
     format!("{files}{separator}{}", truncate_cells_start(root, path))
 }
 
-/// The bordered picker panel, `width` columns wide including borders.
-/// `root` names the directory the candidates come from, for a screen whose
-/// border names another workspace; `None` titles the panel `Files`.
 pub fn render(
     picker: &Picker,
     candidates: &[Candidate],
@@ -892,8 +821,6 @@ mod tests {
         assert!(mentions.walk.is_some(), "the query started the walk");
         wait(&mut mentions);
         assert!(!mentions.searching(), "the walk finished");
-        // A query naming a directory outside the root lists it and starts no
-        // walk, so nothing about it is still being searched.
         let mut outside = Mentions::new(dir.path().to_owned());
         outside.candidates("~/");
         assert!(

@@ -1,5 +1,3 @@
-//! Serialized host authority for source selection and cross-Session retirement.
-//! Connection resources and disposal belong exclusively to loader instances.
 use super::config::{
     self, McpPluginServers, McpProjectEnablement, McpSecrets, McpServerSettings, McpSettings,
 };
@@ -8,11 +6,11 @@ use super::{
     server::{McpRuntime, McpServer, McpServerError, McpServerPlugin, McpServerState},
     source_revision, sources_in_precedence,
 };
-use crate::settings::{SettingsScope, SettingsService};
+use crate::settings::{Settings, SettingsScope};
 use dim_agent_capabilities::host::CredentialVariablesHost;
 use dim_agent_runtime::{
     Modules, Names, SessionInstance, SessionInstanceDefinition, SessionInstanceError,
-    SessionLifecycle, SessionLoader, SessionPhase, StateCell, names::ServiceCatalog, register_part,
+    SessionLoader, SessionPhase, SessionScope, StateCell, names::ServiceCatalog, register_part,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Plugin};
@@ -31,8 +29,6 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) const GROUP: &str = "McpConnections";
 
-/// Explicit connection owner. Session plugins construct this from their declared
-/// Session loader; standalone hosts must supply their own loader and context.
 #[derive(Clone)]
 pub struct McpOwner {
     id: String,
@@ -40,7 +36,7 @@ pub struct McpOwner {
     loader: Arc<SessionLoader>,
     scope: rutis::host::InstanceId,
     closed: CancellationToken,
-    session: Option<SessionLifecycle>,
+    session: Option<Arc<SessionScope>>,
 }
 impl McpOwner {
     pub fn new(ctx: Ctx, loader: Loader) -> Self {
@@ -59,13 +55,11 @@ impl McpOwner {
             session: None,
         }
     }
-    /// The owner of the Session `instance`, whose loader creates the
-    /// connection instances inside it.
     pub(super) fn in_session(
         ctx: Ctx,
         loader: Arc<SessionLoader>,
         instance: rutis::host::InstanceId,
-        session: SessionLifecycle,
+        session: Arc<SessionScope>,
     ) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -76,8 +70,6 @@ impl McpOwner {
             session: Some(session),
         }
     }
-    /// A closing Session keeps its generations until it unloads, but no
-    /// new instance is created in it.
     fn admits(&self) -> bool {
         !self.closed.is_cancelled()
             && self
@@ -148,8 +140,9 @@ enum Command {
         id: String,
         reply: oneshot::Sender<Result<Vec<McpRuntime>>>,
     },
-    /// Replies after a refresh, so a write's withdrawals are settled.
-    Settle { reply: oneshot::Sender<Result<()>> },
+    Settle {
+        reply: oneshot::Sender<Result<()>>,
+    },
 }
 pub struct Publication {
     definitions: std::sync::Mutex<HashMap<(rutis::host::InstanceId, String), Arc<McpServerPlugin>>>,
@@ -164,13 +157,9 @@ impl Publication {
     pub(super) fn refresh(&self) {
         self.released.send_replace(());
     }
-    /// Changes when a source's applied state changes, including entries that
-    /// the publisher observed in external edits; Sessions re-read then.
     pub(super) fn applied(&self) -> watch::Receiver<BTreeMap<McpSource, McpApplication>> {
         self.applications.subscribe()
     }
-    /// Waits until the worker has refreshed after this call, so generations
-    /// the latest write withdrew are retired in every Session.
     pub(super) async fn settle(&self, cancel: &CancellationToken) -> Result<()> {
         let (reply, received) = oneshot::channel();
         self.request(Command::Settle { reply }, received, cancel)
@@ -235,7 +224,7 @@ impl Publication {
 }
 
 pub struct McpPublication {
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     credentials: Key<CredentialVariablesHost>,
 }
 struct Worker {
@@ -252,15 +241,12 @@ impl McpPublication {
             credentials: names.key()?,
         })
     }
-    /// Registers the process row, keyed from `catalog`, and returns its name.
     pub fn register(
         builtins: &mut Modules,
         catalog: &ServiceCatalog,
     ) -> dim_agent_runtime::Result<String> {
         register_part(builtins, catalog, |names| Ok(Box::new(Self::new(names)?)))
     }
-    /// Explicit standalone hosts register and install this top-level template.
-    /// Agents instead register the template nested in their Session assembly.
     pub fn standalone_template(builtins: &mut Modules) -> serde_json::Value {
         builtins
             .builtins
@@ -271,7 +257,7 @@ impl McpPublication {
     }
 }
 impl Worker {
-    async fn run(mut self, settings: Arc<SettingsService>, stop: CancellationToken) -> Result<()> {
+    async fn run(mut self, settings: Arc<Settings>, stop: CancellationToken) -> Result<()> {
         let mut projection = Projection {
             port: self.port.clone(),
             credentials: self.credentials.clone(),
@@ -394,12 +380,8 @@ impl DynPlugin for McpPublication {
 struct Source {
     revision: String,
     configured: BTreeSet<String>,
-    /// Effective configurations, by server id.
     current: BTreeMap<String, McpServerSettings>,
-    /// The source could not be read: selection from it is unavailable.
     error: Option<&'static str>,
-    /// Read, but applied with every project entry disabled because the user's
-    /// enablement record could not be read. Selection stays available.
     degraded: Option<&'static str>,
 }
 struct Generation {
@@ -410,8 +392,6 @@ struct Generation {
     instance: SessionInstance,
     service: Arc<McpServer>,
     lease: Weak<McpConnection>,
-    /// Set before a withdrawal retires it, so its holders report the entry
-    /// as disabled rather than as a failed connection.
     withdrawn: Arc<AtomicBool>,
 }
 struct Projection {
@@ -424,19 +404,12 @@ struct Projection {
     application_failed: BTreeMap<(String, McpSource, String), (String, CancellationToken)>,
 }
 impl Projection {
-    /// The entry no longer exists enabled. A known entry that is disabled is
-    /// withdrawn even while its source is unreadable: the user's decision does
-    /// not depend on the project file or on the withheld records. A missing
-    /// entry is withdrawn only when its source was read.
     fn withdrawn(
         &self,
         generation: &Generation,
         projects: &[(usize, std::path::PathBuf)],
         enablement: &McpProjectEnablement,
     ) -> bool {
-        // A project entry runs only while the user's record names it, and that
-        // record is readable whenever the disable is: the source may be
-        // unreadable, so its last `current` state is not consulted here.
         if let McpSource::Project(root) = generation.source
             && !projects.iter().any(|(project, workspace)| {
                 *project == root
@@ -454,23 +427,29 @@ impl Projection {
             }
         })
     }
-    async fn refresh(&mut self, settings: &SettingsService, cancel: &CancellationToken) {
-        let projects = settings.project_sources();
+    async fn refresh(&mut self, settings: &Settings, cancel: &CancellationToken) {
+        let projects: Vec<(usize, std::path::PathBuf)> = settings
+            .authorized_projects()
+            .into_iter()
+            .map(|project| (project.root, std::path::PathBuf::from(project.cwd)))
+            .collect();
         let enablement = if projects.is_empty() {
             Ok(McpProjectEnablement::default())
         } else {
-            settings
-                .read::<McpProjectEnablement>(SettingsScope::User, cancel)
-                .await
-                .map(|snapshot| snapshot.document)
+            crate::settings::read_typed::<McpProjectEnablement>(
+                settings,
+                SettingsScope::User,
+                cancel,
+            )
+            .await
+            .map(|snapshot| snapshot.document)
         };
         let unreadable = enablement.is_err();
         let enablement = enablement.unwrap_or_default();
         let secrets = if projects.is_empty() {
             Ok(McpSecrets::default())
         } else {
-            settings
-                .read::<McpSecrets>(SettingsScope::User, cancel)
+            crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel)
                 .await
                 .map(|snapshot| snapshot.document)
         };
@@ -492,14 +471,16 @@ impl Projection {
                 continue;
             }
             let read = match source.scope() {
-                Some(scope) => settings
-                    .read::<McpSettings>(scope, cancel)
+                Some(scope) => crate::settings::read_typed::<McpSettings>(settings, scope, cancel)
                     .await
                     .map(|snapshot| (snapshot.revision, snapshot.document.into_parts().0)),
-                None => settings
-                    .read::<McpPluginServers>(SettingsScope::User, cancel)
-                    .await
-                    .map(|snapshot| (snapshot.revision, snapshot.document.entries())),
+                None => crate::settings::read_typed::<McpPluginServers>(
+                    settings,
+                    SettingsScope::User,
+                    cancel,
+                )
+                .await
+                .map(|snapshot| (snapshot.revision, snapshot.document.entries())),
             };
             let (revision, servers) = match read {
                 Ok(read) => read,
@@ -532,13 +513,6 @@ impl Projection {
                 Some(scope @ SettingsScope::Project(_)) => config::workspace(settings, scope).ok(),
                 _ => None,
             };
-            // A project source is served from `.mcp.json` and the workspace's
-            // withheld records, so its applied token names both (D5, D23). An
-            // `appliedRevision` over the document alone would never match the
-            // catalog's `projectRevision` once a record exists, and a client
-            // holding both would read the source as not applied. An unresolved
-            // workspace keeps the document revision, as `read_source_revision`
-            // does when the records cannot be read.
             let revision = match (source.scope(), &workspace) {
                 (Some(scope @ SettingsScope::Project(_)), Some(workspace)) => {
                     source_revision(scope, &revision, &secrets.overlays(workspace))
@@ -601,11 +575,6 @@ impl Projection {
                 },
             );
         }
-        // Bindings keep a superseded generation while its entry stays enabled,
-        // so a replacement never breaks a request in flight. Disabling the
-        // entry retires it in every Session, even with bindings and while its
-        // source is unreadable; removing it does so once the source is read.
-        // An unused generation closes even while current (ADR 004).
         let retired: Vec<_> = self
             .generations
             .iter()
@@ -689,7 +658,7 @@ impl Projection {
     }
     async fn acquire(
         &mut self,
-        settings: &SettingsService,
+        settings: &Settings,
         owner: McpOwner,
         project: Option<usize>,
         id: String,
@@ -847,9 +816,6 @@ fn enabled(config: &McpServerSettings) -> bool {
         }
     }
 }
-/// A remote URL that still names an unset reference cannot be judged before
-/// a connection expands it: the source stays applied and only the entry's
-/// connection reports the failure (D19).
 fn unresolved_url(settings: &McpServerSettings) -> bool {
     matches!(
         settings,
@@ -945,7 +911,6 @@ mod tests {
         async fn with_extra(extra: Option<&str>) -> Self {
             Self::with_entry(extra, json!({"command":"first"})).await
         }
-        /// A user entry whose document the caller chooses.
         async fn with_entry(extra: Option<&str>, entry: serde_json::Value) -> Self {
             let home = std::env::temp_dir().join(format!("mcp-instance-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&home).unwrap();
@@ -1024,7 +989,7 @@ mod tests {
             wait_active(&root, &views, Duration::from_secs(5), &stop)
                 .await
                 .unwrap();
-            let service = root.get_at(&crate::mcp::owner_key()).unwrap();
+            let service = root.get::<McpService>().unwrap();
             Self {
                 root,
                 loader,
@@ -1089,7 +1054,7 @@ mod tests {
         assert_eq!(old.state(), McpServerState::Closed);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(service) = fixture.root.get_at(&crate::mcp::owner_key())
+                if let Some(service) = fixture.root.get::<McpService>()
                     && !Arc::ptr_eq(&service, &fixture.service)
                 {
                     fixture.service = service;
@@ -1109,7 +1074,7 @@ mod tests {
         assert_eq!(replacement.state(), McpServerState::Closed);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(service) = fixture.root.get_at(&crate::mcp::owner_key())
+                if let Some(service) = fixture.root.get::<McpService>()
                     && !Arc::ptr_eq(&service, &fixture.service)
                 {
                     fixture.service = service;
@@ -1349,27 +1314,23 @@ mod tests {
         fixture.acquire().await;
         fixture.close().await;
     }
-    /// The cooldown a request refused during start backoff reports.
     async fn cooldown(connection: &Arc<McpConnection>) -> u64 {
         recorded_cooldown(connection)
             .await
             .expect("a request inside the cooldown is refused with its seconds")
     }
-    /// The cooldown a request refused during start backoff reports, if any.
     async fn recorded_cooldown(connection: &Arc<McpConnection>) -> Option<u64> {
         match connection.tools(&CancellationToken::new()).await {
             Err(McpServerError::StartCooldown(seconds)) => Some(seconds),
             _ => None,
         }
     }
-    /// A loopback address nothing listens on.
     fn refused_address() -> std::net::SocketAddr {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
         address
     }
-    /// The entry under test: a remote server at `address`.
     async fn remote_fixture(address: std::net::SocketAddr) -> Fixture {
         Fixture::with_entry(
             None,
@@ -1377,10 +1338,6 @@ mod tests {
         )
         .await
     }
-    /// A minimal MCP server over streamable HTTP on `listener`, answering
-    /// every page of `tools/list` with nothing. While `refused` is set, it
-    /// answers the connection's own `tools/list` with a 404 and every start
-    /// with a 503.
     async fn serve(
         listener: tokio::net::TcpListener,
         refused: bool,
@@ -1438,10 +1395,6 @@ mod tests {
         );
         (refused, server)
     }
-    /// A Session's rediscovery (`session.mcp.refresh` → reconcile → discover)
-    /// acquires the entry again for the same owner while its generation is
-    /// cooling after a failed start. That returns the generation and keeps its
-    /// backoff.
     #[tokio::test]
     async fn a_second_discovery_during_the_cooldown_keeps_the_backoff() {
         let fixture = remote_fixture(refused_address()).await;
@@ -1450,7 +1403,6 @@ mod tests {
         let mut delays: Vec<u64> = Vec::new();
         for _ in 0..3 {
             if let Some(delay) = delays.last() {
-                // The cooldown the failed start recorded; wait it out.
                 tokio::time::advance(Duration::from_secs(*delay)).await;
                 tokio::task::yield_now().await;
             }
@@ -1488,8 +1440,6 @@ mod tests {
         drop((first, second));
         fixture.close().await;
     }
-    /// A server that becomes reachable during a cooldown starts on the attempt
-    /// after it, through the generation that recorded the cooldown.
     #[tokio::test]
     async fn a_server_that_returns_during_the_cooldown_connects_on_the_attempt_after_it() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1513,8 +1463,6 @@ mod tests {
         let _ = server.await;
         fixture.close().await;
     }
-    /// An always-refusing server doubles to the five-minute cap and stays
-    /// there, with a rediscovery inside every cooldown.
     #[tokio::test]
     async fn an_unreachable_server_reaches_and_stays_at_the_backoff_cap() {
         let fixture = remote_fixture(refused_address()).await;
@@ -1547,9 +1495,6 @@ mod tests {
         assert_eq!(generations, 1, "one generation retried every attempt");
         fixture.close().await;
     }
-    /// A configuration change starts a new generation, whose count begins at
-    /// one second: the count of the generation it replaced does not carry
-    /// over, so a rediscovery cannot reuse the old backoff across it.
     #[tokio::test]
     async fn a_configuration_change_starts_a_new_generation_at_one_second() {
         let address = refused_address();
@@ -1598,15 +1543,11 @@ mod tests {
         );
         fixture.close().await;
     }
-    /// A successful connection clears the count; this passes before the fix
-    /// and pins what keeping the generation must not lose.
     #[tokio::test]
     async fn a_successful_connection_clears_the_backoff() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fixture = remote_fixture(listener.local_addr().unwrap()).await;
         let (refused, server) = serve(listener, false).await;
-        // The server refuses the first start, and the connection succeeds
-        // once it is switched back after the cooldown.
         refused.store(true, Ordering::SeqCst);
         let connection = fixture.acquire().await;
         assert!(connection.tools(&CancellationToken::new()).await.is_err());
@@ -1615,7 +1556,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert!(connection.tools(&CancellationToken::new()).await.is_ok());
         assert_eq!(connection.state(), McpServerState::Connected);
-        // The server refuses the session, and then the start the retry makes.
         refused.store(true, Ordering::SeqCst);
         assert!(connection.tools(&CancellationToken::new()).await.is_err());
         assert_eq!(

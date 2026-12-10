@@ -30,8 +30,6 @@ fn drawn(panel: &RemoteAccess, width: usize) -> String {
         .join("\n")
 }
 
-/// #2356: the hint under the list is not a place for the secret or the
-/// address list.
 #[test]
 fn the_settings_page_keeps_the_token_and_addresses_out_of_the_hint() {
     let drawn = drawn(&RemoteAccess::fixture(status()), 80);
@@ -142,7 +140,6 @@ fn a_narrow_panel_keeps_the_ipv6_address_readable() {
     );
 }
 impl RemoteAccess {
-    /// A panel showing `status` without asking the sharing helper.
     fn fixture(status: Status) -> Self {
         let mut panel = Self::empty(PathBuf::new(), Page::Home);
         panel.native = Some(status);

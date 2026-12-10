@@ -1,16 +1,13 @@
-//! The stream and conversion contracts the aimux crates keep, pinned from the
-//! adapter crate.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aimux_core::error::AiMuxError;
-use aimux_core::language_model::LanguageModel;
-use aimux_core::language_model_message::{FilePart, LanguageModelMessage, UserPart};
-use aimux_core::options::CallOptions;
-use aimux_core::shared::{FileBytes, FileData};
-use aimux_core::stream_part::StreamPart;
-use aimux_core::types::FinishReasonUnified;
+use aimux_provider::error::AiMuxError;
+use aimux_provider::language_model::LanguageModel;
+use aimux_provider::language_model_message::{FilePart, LanguageModelMessage, UserPart};
+use aimux_provider::options::CallOptions;
+use aimux_provider::shared::{FileBytes, FileData};
+use aimux_provider::stream_part::StreamPart;
+use aimux_provider::types::FinishReasonUnified;
 use aimux_provider_utils::Resolvable;
 use aimux_providers::bedrock::event_stream_decoder::encode_message;
 use aimux_providers::openai_compatible::{
@@ -68,7 +65,6 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
     bytes[header_end..header_end + length].to_vec()
 }
 
-/// One request served with `body`; the request's JSON body is kept.
 async fn serve(body: Vec<u8>, content_type: &'static str) -> (String, Arc<Mutex<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -105,7 +101,6 @@ async fn collect<M: LanguageModel + ?Sized>(model: &M, options: CallOptions) -> 
     parts
 }
 
-/// The text the reply streamed, concatenated.
 fn text_of(parts: &[Outcome]) -> String {
     parts
         .iter()
@@ -128,15 +123,13 @@ fn chat_model(base: &str, name: &str) -> impl LanguageModel {
     .chat("gpt-4o")
 }
 
-fn finish_usage(parts: &[Outcome]) -> Option<aimux_core::types::Usage> {
+fn finish_usage(parts: &[Outcome]) -> Option<aimux_provider::types::Usage> {
     parts.iter().rev().find_map(|part| match part {
         Ok(StreamPart::Finish { usage, .. }) => Some(usage.clone()),
         _ => None,
     })
 }
 
-/// Null `error` fields do not interrupt the stream; a non-null one reports an
-/// API failure and the finish reason becomes Error.
 #[tokio::test]
 async fn chat_null_errors_are_ignored_and_stream_errors_fail() {
     for name in ["openai", "xai"] {
@@ -187,7 +180,6 @@ async fn chat_null_errors_are_ignored_and_stream_errors_fail() {
     }
 }
 
-/// `response.completed` finishes the stream even when the HTTP body stays open.
 #[tokio::test]
 async fn xai_responses_finishes_before_the_http_body_closes() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -234,10 +226,6 @@ async fn xai_responses_finishes_before_the_http_body_closes() {
     );
 }
 
-/// A missing usage object keeps every count unknown; so does a present
-/// object whose count the provider did not report. A reported zero stays
-/// zero, on the compatible model and on the groq package (the tag's
-/// successor to the earlier integration's `x_groq` profile).
 #[tokio::test]
 async fn chat_usage_keeps_unreported_counts_unknown() {
     let no_usage = sse(&[json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})]);
@@ -251,7 +239,6 @@ async fn chat_usage_keeps_unreported_counts_unknown() {
     assert_eq!(usage.input_tokens.cache_read, None);
     assert_eq!(usage.output_tokens.reasoning, None);
 
-    // usage, input total, no-cache total, output total, text total
     let cases = [
         (json!({}), None, None, None, None),
         (json!({"prompt_tokens": 2}), Some(2), Some(2), None, None),
@@ -307,7 +294,6 @@ async fn chat_usage_keeps_unreported_counts_unknown() {
     }
 }
 
-/// Reasoning tokens are reported beside the completion total.
 #[tokio::test]
 async fn chat_reasoning_tokens_reach_the_usage() {
     let body = sse(&[
@@ -324,7 +310,6 @@ async fn chat_reasoning_tokens_reach_the_usage() {
     assert_eq!(usage.output_tokens.text, Some(4));
 }
 
-/// User file parts take each protocol's documented shape.
 #[tokio::test]
 async fn user_file_parts_take_their_protocol_shape() {
     let file = |data: FileData, media_type: &str, filename: Option<&str>| {
@@ -426,8 +411,6 @@ async fn user_file_parts_take_their_protocol_shape() {
     );
 }
 
-/// Corrupt, exceptional, truncated and non-JSON Converse frames are rejected
-/// without a successful finish or a tool call.
 #[tokio::test]
 async fn malformed_converse_frames_never_finish_successfully() {
     let mut corrupt = frame(
@@ -481,9 +464,6 @@ async fn malformed_converse_frames_never_finish_successfully() {
     }
 }
 
-/// A `refusal` that is not a text is no refusal: a compatible server that
-/// sends `false` or `{}` there no longer fails the chunk or the reply
-/// (arcships/aimux#461, #468).
 #[tokio::test]
 async fn chat_a_refusal_that_is_not_text_is_no_refusal() {
     for name in ["openai", "xai"] {
@@ -510,8 +490,6 @@ async fn chat_a_refusal_that_is_not_text_is_no_refusal() {
     }
 }
 
-/// A `contentBlockDelta` that names more than one known member takes the
-/// first one instead of failing the frame (arcships/aimux#476, #489).
 #[tokio::test]
 async fn converse_a_delta_with_two_known_members_takes_the_first() {
     let body = [

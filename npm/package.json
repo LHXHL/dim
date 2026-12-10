@@ -1,6 +1,6 @@
 {
   "name": "dimcode",
-  "version": "0.1.0-alpha.32",
+  "version": "0.1.0-alpha.34",
   "description": "Dim Rust coding agent CLI",
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/arcships/dim.git" },
@@ -12,12 +12,12 @@
   "peerDependencies": { "@arcships/rutis": "~0.25.0" },
   "peerDependenciesMeta": { "@arcships/rutis": { "optional": true } },
   "optionalDependencies": {
-    "dimcode-web": "0.1.0-alpha.32",
-    "dimcode-darwin-arm64": "0.1.0-alpha.32",
-    "dimcode-darwin-x64": "0.1.0-alpha.32",
-    "dimcode-linux-arm64": "0.1.0-alpha.32",
-    "dimcode-linux-x64": "0.1.0-alpha.32",
-    "dimcode-windows-arm64": "0.1.0-alpha.32",
-    "dimcode-windows-x64": "0.1.0-alpha.32"
+    "dimcode-web": "0.1.0-alpha.34",
+    "dimcode-darwin-arm64": "0.1.0-alpha.34",
+    "dimcode-darwin-x64": "0.1.0-alpha.34",
+    "dimcode-linux-arm64": "0.1.0-alpha.34",
+    "dimcode-linux-x64": "0.1.0-alpha.34",
+    "dimcode-windows-arm64": "0.1.0-alpha.34",
+    "dimcode-windows-x64": "0.1.0-alpha.34"
   }
 }

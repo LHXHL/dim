@@ -1,5 +1,3 @@
-//! `auth.json` account schema 1: the only persisted source of Dim credentials.
-//! Other root fields belong to their owners and are preserved as JSON values.
 use crate::{
     Identity, Tokens,
     http::{self, MAX_SAFE_INTEGER, http_url, safe_integer, text},
@@ -29,7 +27,6 @@ const FRESH_MS: u64 = 30_000;
 type Result<T> = std::result::Result<T, ManagedError>;
 type Doc = Map<String, Value>;
 
-/// The persisted account state, as validated at the file boundary.
 #[derive(Clone)]
 struct State {
     epoch: String,
@@ -42,15 +39,40 @@ struct Parsed {
     state: Option<State>,
 }
 
-/// What a login compares before committing: the durable account revision, or
-/// the token digest of a home without account state.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Revision {
     Managed { epoch: String, revision: u64 },
     Digest(String),
 }
 
-/// A persisted grant and the account it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GrantRef {
+    pub epoch: String,
+    pub generation: u64,
+    pub revision: u64,
+}
+
+impl GrantRef {
+    pub fn encode(&self) -> String {
+        format!("{}:{}:{}", self.epoch, self.generation, self.revision)
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut parts = value.rsplitn(3, ':');
+        let revision = parts.next()?.parse::<u64>().ok()?;
+        let generation = parts.next()?.parse::<u64>().ok()?;
+        let epoch = parts.next()?.to_owned();
+        if epoch.is_empty() {
+            return None;
+        }
+        Some(Self {
+            epoch,
+            generation,
+            revision,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Grant {
     pub tokens: Tokens,
@@ -58,8 +80,14 @@ pub(super) struct Grant {
     pub revision: u64,
 }
 impl Grant {
-    /// Time until the grant enters the freshness window, when [`Store::resolve`]
-    /// would rotate it.
+    pub fn reference(&self) -> GrantRef {
+        GrantRef {
+            epoch: self.account.credential_epoch.clone(),
+            generation: self.account.generation,
+            revision: self.revision,
+        }
+    }
+
     pub fn renews_in(&self) -> Duration {
         let expires = safe_integer(self.tokens.0.get("expires")).unwrap_or(0);
         Duration::from_millis(expires.saturating_sub(now() + FRESH_MS))
@@ -78,8 +106,6 @@ fn file_error(error: FileError) -> ManagedError {
     }
 }
 
-/// Canonical JSON (RFC 8785) digest, byte-equal to the TypeScript account
-/// files: UTF-16 key order and ECMAScript number encoding.
 pub(super) fn digest(value: &Value) -> Result<String> {
     let bytes = serde_jcs::to_vec(value).map_err(|_| ManagedError::InvalidStore)?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
@@ -242,9 +268,6 @@ fn authenticated(
     }))
 }
 
-/// Whether `doc` stores a signed-in account, from a validated read: a
-/// `tokenDigest` that does not match its grant is not signed in. `None` for a
-/// document this build cannot read, which leaves the published value alone.
 fn signed_in(doc: &Doc) -> Option<bool> {
     parse(doc, true)
         .ok()
@@ -281,8 +304,8 @@ fn revision(doc: &Doc) -> Result<Revision> {
         },
     })
 }
-fn same_grant(state: &State, grant: &Grant) -> bool {
-    state.epoch == grant.account.credential_epoch && state.revision == grant.revision
+fn same_grant(state: &State, grant: &GrantRef) -> bool {
+    state.epoch == grant.epoch && state.revision == grant.revision
 }
 fn recoverable(error: ManagedError) -> bool {
     matches!(
@@ -290,8 +313,6 @@ fn recoverable(error: ManagedError) -> bool {
         ManagedError::InvalidStore | ManagedError::AccountRecoveryRequired
     )
 }
-/// Reads a file that the TypeScript plugin may have written as a PluginFiles
-/// record (`{"version":1,"text":...}`); the next write stores plain JSON.
 fn unwrap_record(bytes: &[u8]) -> Option<Vec<u8>> {
     let Ok(Value::Object(mut record)) = serde_json::from_slice::<Value>(bytes) else {
         return None;
@@ -306,7 +327,6 @@ fn unwrap_record(bytes: &[u8]) -> Option<Vec<u8>> {
     if record.is_empty() {
         return Some(text.into_bytes());
     }
-    // Other owners wrote their fields beside the record; keep both.
     let Ok(Value::Object(mut inner)) = serde_json::from_str::<Value>(&text) else {
         return None;
     };
@@ -316,8 +336,6 @@ fn unwrap_record(bytes: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&inner).ok()
 }
 
-/// Decodes a stored account file, accepting the PluginFiles record the
-/// TypeScript plugin wrote.
 fn document(bytes: &[u8]) -> Result<Doc> {
     let text = unwrap_record(bytes).unwrap_or_else(|| bytes.to_vec());
     match serde_json::from_slice::<Value>(&text) {
@@ -326,13 +344,9 @@ fn document(bytes: &[u8]) -> Result<Doc> {
     }
 }
 
-/// One queued `auth.json` operation. Dropping it releases the process queue.
 struct AuthFile {
     files: Arc<FileStorage>,
     path: String,
-    /// The owner's read of whether the file stores a signed-in account, moved
-    /// by every observation made while this handle is open: a write, or a read
-    /// of the file. `None` until an observation initializes it.
     account: watch::Sender<Option<bool>>,
     _queue: tokio::sync::OwnedMutexGuard<()>,
 }
@@ -402,17 +416,11 @@ impl AuthFile {
         self.publish(doc);
         Ok(())
     }
-    /// Publishes the signed-in state of a document this lease read or wrote.
-    /// The publication and the read share the lease, so a write that waits
-    /// for it publishes after this observation and one that held it earlier
-    /// is what the read saw.
     fn publish(&self, doc: &Doc) {
         if let Some(signed_in) = signed_in(doc) {
             self.account.send_replace(Some(signed_in));
         }
     }
-    /// Drops a stored client secret and moves a legacy `dimcode.cn` grant to
-    /// `dimagent.cn`, advancing the revision when the grant changes.
     async fn normalize(&mut self, doc: &mut Doc) -> Result<()> {
         let Parsed { tokens, state } = parse(doc, true)?;
         let Some(Tokens(mut tokens)) = tokens else {
@@ -460,8 +468,6 @@ impl AuthFile {
         doc.insert(TOKENS.into(), tokens);
         self.write(doc).await
     }
-    /// Backs up the complete original file, then replaces only Dim fields with
-    /// a new signed-out state. An existing backup blocks another reset.
     async fn reset(&mut self, doc: &mut Doc) -> Result<()> {
         if let Some(state) = doc.get(STATE)
             && state
@@ -527,11 +533,7 @@ pub(super) struct Store {
     root: usize,
     client: Client,
     stopping: CancellationToken,
-    /// Whether the account file stores a signed-in account, moved after every
-    /// write of it: the provider publishes the App Server's availability from
-    /// the account's own transitions. `None` until the store reads the file.
     account: watch::Sender<Option<bool>>,
-    /// Serializes this store's reads, token requests and writes.
     queue: Arc<tokio::sync::Mutex<()>>,
 }
 impl Store {
@@ -545,22 +547,9 @@ impl Store {
             queue: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
-    /// The account file's signed-in state: the initialized observation, then
-    /// every write. A subscriber that sees `None` waits for the provider's
-    /// first read rather than treating it as signed out.
     pub fn account(&self) -> watch::Receiver<Option<bool>> {
         self.account.subscribe()
     }
-    /// Publishes the signed-in state the account file stores. An observation
-    /// whose validated state already equals the watch answers from the atomic
-    /// read without the lease; the first observation, or one whose state
-    /// differs, takes the lease, rereads the file and publishes what that read
-    /// holds. The observation is read-only: it never creates, normalizes or
-    /// rewrites `auth.json`, so a shared file another writer populated stays as
-    /// it is. A missing file is a home that never signed in and publishes
-    /// signed out; a record this build cannot validate leaves the watch as it
-    /// was. `cancel` ends a wait for the lease, so a caller that gives up does
-    /// not leave a retry behind.
     pub async fn observe_account(&self, cancel: Option<&CancellationToken>) -> Result<()> {
         if let Some(current) = self.observed_current().await
             && *self.account.borrow() == Some(current)
@@ -575,8 +564,6 @@ impl Store {
         file.publish(&doc);
         Ok(())
     }
-    /// Stops lock acquisition. A transaction that holds the lock still
-    /// persists its result.
     pub fn quiesce(&self) {
         self.stopping.cancel();
     }
@@ -611,10 +598,6 @@ impl Store {
         })
     }
 
-    /// The signed-in state the account file stores, read without its lease.
-    /// A missing file is a home that never signed in; an unreadable or invalid
-    /// record returns `None`, which sends the observation down the leased path;
-    /// that path publishes only a validated read.
     async fn observed_current(&self) -> Option<bool> {
         let path = self.path(AUTH_FILE).await.ok()?;
         let reply = self
@@ -634,9 +617,6 @@ impl Store {
         signed_in(&doc)
     }
 
-    /// Reads the account file without its lease. Writes are atomic replaces,
-    /// so a fresh grant needs neither the cross-process marker nor its fsync;
-    /// any error sends the caller down the leased path.
     async fn read_current(&self) -> Option<Doc> {
         let path = self.path(AUTH_FILE).await.ok()?;
         let reply = self
@@ -652,9 +632,6 @@ impl Store {
         document(&bytes).ok()
     }
 
-    /// The account snapshot when the record needs no rewrite, read without
-    /// the lease. An unknown account, a legacy grant or a dropped client
-    /// secret still takes the leased path that normalizes it.
     async fn current_status(&self) -> Option<Result<AccountSnapshot>> {
         let doc = self.read_current().await?;
         let Ok(Parsed { tokens, state }) = parse(&doc, true) else {
@@ -667,11 +644,7 @@ impl Store {
         Some(snapshot(&doc))
     }
 
-    /// The grant already stored when it is usable without a token request.
-    /// `None` takes the lease: the file is absent or unreadable, the grant is
-    /// inside the freshness window, the rejected grant is still current, or
-    /// normalization would rewrite the record first.
-    async fn current(&self, rejected: Option<&Grant>) -> Result<Option<Grant>> {
+    async fn current(&self, rejected: Option<&GrantRef>) -> Result<Option<Grant>> {
         let Some(doc) = self.read_current().await else {
             return Ok(None);
         };
@@ -700,10 +673,6 @@ impl Store {
         }))
     }
 
-    /// The `account.status` read. A read that changes the published
-    /// observation takes the account lease, so a newer write or logout
-    /// publishes after it and an uninitialized watch is recovered from the
-    /// store it reads.
     pub async fn status(&self) -> Result<AccountSnapshot> {
         if let Some(status) = self.current_status().await {
             let status = status?;
@@ -715,10 +684,6 @@ impl Store {
         self.status_in(&mut file).await
     }
 
-    /// The stored account for internal readers. A record that needs no rewrite
-    /// answers from the lease-free read, so a fresh credential lookup is not
-    /// held up by another process's account lease; a rewrite still takes the
-    /// lease and publishes that observation.
     pub(super) async fn read_status(&self) -> Result<AccountSnapshot> {
         if let Some(status) = self.current_status().await {
             return status;
@@ -727,14 +692,9 @@ impl Store {
         self.status_in(&mut file).await
     }
 
-    /// Reads the account under `file`'s lease, normalizing or writing a
-    /// signed-out record, and publishes the observation before the lease is
-    /// released.
     async fn status_in(&self, file: &mut AuthFile) -> Result<AccountSnapshot> {
         let (mut doc, _) = file.read().await?;
         file.normalize(&mut doc).await?;
-        // No Dim record at all, even beside other owners' records, is signed
-        // out; Dim tokens without their state still need recovery.
         if !doc.contains_key(STATE) && !doc.contains_key(TOKENS) {
             doc.insert(STATE.into(), signed_out(None, false)?);
             file.write(&doc).await?;
@@ -796,7 +756,6 @@ impl Store {
         )?;
         doc.insert(TOKENS.into(), Value::Object(tokens.0));
         doc.insert(STATE.into(), state);
-        // The admitted compare-and-swap owns persistence even when its caller cancels.
         file.write(&doc).await?;
         snapshot(&doc)
     }
@@ -838,21 +797,15 @@ impl Store {
         Ok(answer)
     }
 
-    /// The current grant, refreshed within the freshness window, or after a
-    /// rejection of `rejected` when no newer grant replaced it. A record that
-    /// needs normalization is rewritten first. A rotated grant is persisted
-    /// before the account lock is released.
-    pub async fn resolve(&self, rejected: Option<&Grant>) -> Result<Grant> {
+    pub async fn resolve(&self, rejected: Option<&GrantRef>) -> Result<Grant> {
         self.resolve_in(rejected, true).await
     }
 
-    /// Renewal for the background task: it persists a rotated grant and signs
-    /// out a rejected one, but never normalizes the record it reads.
     pub(super) async fn renew(&self) -> Result<Grant> {
         self.resolve_in(None, false).await
     }
 
-    async fn resolve_in(&self, rejected: Option<&Grant>, normalize: bool) -> Result<Grant> {
+    async fn resolve_in(&self, rejected: Option<&GrantRef>, normalize: bool) -> Result<Grant> {
         if let Some(grant) = self.current(rejected).await? {
             return Ok(grant);
         }
@@ -862,7 +815,6 @@ impl Store {
             file.normalize(&mut doc).await?;
         }
         let Parsed { tokens, state } = parse(&doc, true)?;
-        // A home that never signed in needs login, not recovery.
         if tokens.is_none() && state.is_none() {
             return Err(ManagedError::TokenMissing);
         }
@@ -917,8 +869,7 @@ impl Store {
         })
     }
 
-    /// Signs out only when `rejected` still owns the account.
-    pub async fn finish(&self, rejected: &Grant) -> Result<()> {
+    pub async fn finish(&self, rejected: &GrantRef) -> Result<()> {
         let mut file = self.open(None).await?;
         let (mut doc, _) = file.read().await?;
         let Parsed { tokens, state } = parse(&doc, true)?;
@@ -949,8 +900,6 @@ impl Store {
         Ok((snapshot(&doc)?, tokens))
     }
 
-    /// Explicit identity recovery for a legacy grant or a digest mismatch.
-    /// Never applies to unknown or corrupt schema.
     pub async fn recover(&self) -> Result<AccountSnapshot> {
         let (tokens, raw) = {
             let mut file = self.open(None).await?;
@@ -982,8 +931,6 @@ impl Store {
                     }
                     Err(error) => return Err(error),
                 };
-                // Persist the rotated grant and drop unverified identity
-                // before going online for userinfo.
                 doc.insert(TOKENS.into(), Value::Object(tokens.0.clone()));
                 doc.remove(STATE);
                 file.write(&doc).await?;
@@ -1045,9 +992,6 @@ mod tests {
         json!({"nextApiOauth": Value::Object(tokens.0), "dimAccountState": state})
     }
 
-    /// A store whose initializer never read the file still publishes its first
-    /// successful account read, so a failed assembly read does not hide a
-    /// signed-in account until the next write.
     #[tokio::test]
     async fn a_status_read_publishes_an_uninitialized_account_watch() {
         let home = std::env::temp_dir().join(format!("do-{}", Uuid::new_v4()));
@@ -1071,8 +1015,6 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
-    /// The publication decision validates the record: a `tokenDigest` that
-    /// does not match its grant is not a signed-in account.
     #[test]
     fn a_digest_mismatch_is_not_published_as_signed_in() {
         let mut doc = signed_in_document();

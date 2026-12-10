@@ -1,7 +1,3 @@
-//! Local images at the CLI's boundary: every entry that makes an image item
-//! scales it with the shared rule ([`dim_agent_capabilities::images`]) instead
-//! of refusing it, so the draft holds exactly the bytes that will be sent.
-
 use crate::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub use dim_agent_capabilities::images::is_image;
@@ -17,22 +13,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// An image made acceptable to a model: the block to send and the sizes its
-/// marker names.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Attached {
-    /// The image block: the bytes that will be sent.
     pub source: ImageSource,
-    /// The size the source reported before scaling.
     pub original: ImageSize,
-    /// The size of the pixels `source` carries.
     pub sent: ImageSize,
-    /// The media type of the source's own encoded form; `None` for a platform
-    /// bitmap, which has no encoded source.
     pub source_media_type: Option<&'static str>,
-    /// Whether the bytes were re-encoded — scaled to fit, or turned upright.
     pub scaled: bool,
-    /// Whether the source is an animation whose first frame was sent.
     pub animated: bool,
 }
 
@@ -57,14 +44,12 @@ impl Attached {
         }
     }
 
-    /// The content block this image is sent as.
     pub fn block(&self) -> ContentBlock {
         ContentBlock::Image {
             source: self.source.clone(),
         }
     }
 
-    /// Both sizes, as a marker gives them: `8064×6048 → 2048×1536`.
     pub fn sizes(&self) -> String {
         format!(
             "{}×{} → {}×{}",
@@ -72,51 +57,34 @@ impl Attached {
         )
     }
 
-    /// Both media types, as a marker gives them: `image/png → image/jpeg`.
-    /// `None` when the sent bytes keep the source's own type.
     pub fn media_types(&self) -> Option<String> {
         let source = self.source_media_type?;
         (source != self.source.media_type).then(|| format!("{source} → {}", self.source.media_type))
     }
 
-    /// Whether the sent pixels are a different size from the source's.
-    /// `scaled` says the bytes were re-encoded; this says the size changed.
     pub fn resized(&self) -> bool {
         self.original != self.sent
     }
 
-    /// Whether the sent form differs from the source's own form: the bytes
-    /// were re-encoded and there was an encoded source to compare with. A
-    /// platform bitmap has none — it has no file form to differ from.
     pub fn differs(&self) -> bool {
         self.scaled && self.source_media_type.is_some()
     }
 
-    /// Whether the re-encode is the only change: the source's size and media
-    /// type both stand, so no size, type or first-frame note names it.
     pub fn reencoded(&self) -> bool {
         self.differs() && !self.resized() && !self.animated && self.media_types().is_none()
     }
 }
 
-/// What a local file is to a draft: an image item, or the path sent as a
-/// link.
 pub enum Item {
-    /// The path names an image: the scaled block and its sizes.
     Image(Attached),
-    /// The path is submitted as its own text.
     Text(String),
 }
 
-/// The images one submission carries, in argument order, and the lines their
-/// scaling adds to the run's diagnostics.
 pub struct Loaded {
     pub images: Vec<Attached>,
     pub notes: Vec<String>,
 }
 
-/// The images given to a run or to the terminal interface's first message,
-/// in argument order.
 pub fn load(paths: &[PathBuf]) -> Result<Loaded> {
     let mut loaded = Loaded {
         images: Vec::new(),
@@ -143,7 +111,6 @@ pub fn load(paths: &[PathBuf]) -> Result<Loaded> {
     Ok(loaded)
 }
 
-/// The image a local path names, or its text when it is not meant as one.
 pub fn file(path: &Path) -> Result<Item> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -161,25 +128,19 @@ pub fn file(path: &Path) -> Result<Item> {
         ));
     }
     file.seek(SeekFrom::Start(0))?;
-    // The file itself is the source: the shared function reads the header,
-    // runs the pixel guard and only then decodes, so it is never all held.
     scale(BufReader::new(file)).map(Item::Image)
 }
 
-/// An image from bytes already in memory: the clipboard or a terminal paste.
 pub fn from_bytes(bytes: Vec<u8>) -> Result<Attached> {
     scale(std::io::Cursor::new(bytes))
 }
 
-/// An image from pixels a platform decoder produced: a clipboard bitmap.
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
 pub fn from_pixels(image: image::DynamicImage) -> Result<Attached> {
     let image = dim_agent_capabilities::images::scale_pixels(image).map_err(refusal)?;
     attach(image, None)
 }
 
-/// The shared pixel guard on a decoder's dimensions, run before the decoder
-/// is asked for any pixel.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn guard((width, height): (u32, u32)) -> Result<()> {
     let size = ImageSize { width, height };
@@ -189,7 +150,6 @@ pub fn guard((width, height): (u32, u32)) -> Result<()> {
     Ok(())
 }
 
-/// Why an image was refused, as the CLI shows it.
 pub fn refusal(error: ImageRefusal) -> crate::Error {
     match error {
         ImageRefusal::NotAnImage => "Expected PNG, JPEG, WebP or GIF image data".into(),
@@ -207,17 +167,10 @@ pub fn refusal(error: ImageRefusal) -> crate::Error {
     }
 }
 
-/// The marker an image shows in the draft and in the transcript: its
-/// position among the message's images, then what its sent form changed.
-/// The same fixed text in every interface language, so the two ends of one
-/// message read alike.
 pub fn marker(index: usize, details: &str) -> String {
     format!("[Image #{index}{details}]")
 }
 
-/// The line exec writes for an image whose sent form differs from its file:
-/// the source and sent sizes when the size changed, the first-frame note of an
-/// animation, and the sent encoding of a re-encode.
 fn scaled_note(path: &Path, image: &Attached) -> Option<String> {
     let name = path.file_name().unwrap_or(path.as_os_str());
     if image.resized() {
@@ -260,9 +213,6 @@ fn scale<R: BufRead + Seek>(source: R) -> Result<Attached> {
     attach(image, Some(source_media_type))
 }
 
-/// The CLI's item for a scaled image, refusing an image whose header claims
-/// a zero dimension: invalid data, not a limit. `source_media_type` is the
-/// source's own encoded form, absent for a platform bitmap.
 fn attach(
     image: dim_agent_capabilities::images::ScaledImage,
     source_media_type: Option<&'static str>,
@@ -276,7 +226,6 @@ fn attach(
     Ok(Attached::new(image, source_media_type))
 }
 
-/// Imports the accepted draft image bytes before submitting their references.
 pub async fn import(
     client: &mut crate::client::Client,
     session: &str,

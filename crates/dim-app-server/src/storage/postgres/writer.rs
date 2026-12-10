@@ -189,8 +189,6 @@ async fn commit(db: &PostgresStorage, batches: &mut [Batch], failures: &Failures
         }
     }
     if !active.is_empty() && write(db, &active).await.is_err() {
-        // A disconnect may hide a successful COMMIT. On a new transaction the
-        // writer locks each head and compares already-committed ranges before replay.
         let mut sessions = BTreeMap::<_, Vec<_>>::new();
         for batch in active {
             sessions.entry(&batch.0.session_id).or_default().push(batch);

@@ -5,7 +5,7 @@
 
 L2 任务集是 [frontier-harness-eval/eval](https://github.com/frontier-harness-eval/eval)
 选定的 30 个任务（21 Terminal-Bench 2.1 + 9 DeepSWE）。选择理由与治理规则见
-[trigger-policy.md](../../docs/eval/trigger-policy.md#subset-governance)。
+[eval-and-privacy.md §3](../../docs/requirements/eval-and-privacy.md#3-evaluation-trigger-policy-and-judgment-boundaries)。
 
 ## 任务不是一个上游，是三个
 
@@ -76,7 +76,7 @@ vendored 的 9 个任务里 6 个指向 `-v1.1`，3 个指向无后缀那一代�
 **另外两个无后缀任务不动。** 它们的 verifier 不依赖该 reporter，判分正常
 （`httpx` 0/3、`python-statemachine` 3/3）。为了 tag 整齐去换镜像，等于用一个已知可用的
 被测环境换一个未知的；`python-statemachine` 还是当前 10 个「3/3 稳定锚点」之一，而锚点集
-是[全翻转判据](../../docs/eval/trigger-policy.md#l2-门禁)的全部依托。
+是[全翻转判据](../../docs/requirements/eval-and-privacy.md#3-evaluation-trigger-policy-and-judgment-boundaries)的全部依托。
 
 ## 版本无法在 fetch 时锁定
 
@@ -113,4 +113,4 @@ tag 可被上游重推，判定以 digest 为准；digest 清单待镜像预热�
 ## 升级规则
 
 升级任一 pin 属独立 MR，必须同时重跑 baseline 并更新 `benchmarks/baselines/`，
-不得与功能改动同 MR。详见 [trigger-policy.md](../../docs/eval/trigger-policy.md#subset-governance)。
+不得与功能改动同 MR。详见 [eval-and-privacy.md §3](../../docs/requirements/eval-and-privacy.md#3-evaluation-trigger-policy-and-judgment-boundaries)。

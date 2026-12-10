@@ -20,7 +20,8 @@ pub(super) fn install(
 ) -> rutis::Result<()> {
     let tree = service.tree.clone();
     let finished_tree = tree.clone();
-    methods.register(
+    SessionMethods::register_handler(
+        methods,
         ctx,
         "session.collaboration.pending",
         vec![MethodDecl::new(
@@ -38,7 +39,8 @@ pub(super) fn install(
         ("session.collaboration.history", true),
     ] {
         let tree = finished_tree.clone();
-        methods.register(
+        SessionMethods::register_handler(
+            methods,
             ctx,
             name,
             vec![MethodDecl::new(name, false, Interruption::Report)],
@@ -226,13 +228,8 @@ async fn read(
     )
 }
 
-/// The most settled delegations [`finished`] returns: the task list keeps
-/// this many.
 const FINISHED_LIMIT: u64 = 50;
 
-/// The newest [`FINISHED_LIMIT`] terminal facts at the cutoff — a
-/// `collaboration/result` or a failed `collaboration/delivered` — each with
-/// its request and that request's latest delivery, newest end first.
 async fn finished(
     tree: &TimelineTree,
     value: Value,
@@ -338,8 +335,6 @@ async fn finished(
     if !ends.is_empty() {
         let ids: Vec<Value> = ends.iter().map(|(id, _, _)| json!(id)).collect();
         query.through = Some(through);
-        // The terminal cursor belongs only to the terminal-fact query. The
-        // associated request and delivery lookups have different bindings.
         query.page.as_mut().unwrap().after = None;
         query.query.filter = Some(QueryFilter::And {
             conditions: vec![

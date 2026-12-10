@@ -5,9 +5,9 @@ use std::{
     time::Duration,
 };
 
-use aimux_core::{
+use aimux_core::parse_tool_call::parse_json_input;
+use aimux_provider::{
     AbortSignal, AiMuxError, ApiCallErrorOrigin, ErrorCause,
-    parse_tool_call::parse_json_input,
     result::{Source, StreamResult},
     shared::SharedProviderMetadata,
     stream_part::StreamPart,
@@ -28,33 +28,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::request::ToolNames;
 
-/// How long a request waits for each step of the reply before the connection
-/// counts as lost.
-///
-/// Five minutes matches the allowance other harnesses give a slow model step.
-/// It bounds three waits: from sending the request until the response headers
-/// arrive (the request body and any redirects count against it), from the
-/// headers until the stream starts (a provider that peeks reads one stream
-/// event before it returns; the OpenAI Responses SDK reads response metadata
-/// first), and from one stream part to the next. The header wait ends, and the
-/// second wait begins, at the instant the transport produces the headers, not
-/// at the driver's next poll. Each wait gets the full allowance, so a slow
-/// reply is never cut, however long it takes, while a half-open connection
-/// fails as a network failure instead of holding the turn until an external
-/// deadline; that failure is retried in place while the attempt committed
-/// nothing. It also bounds reading the body of a non-2xx response, which is a
-/// short diagnostic: that read gets the allowance once in total, because an
-/// idle bound would let a trickle of bytes extend it.
 pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// The most one stored provider response record may occupy, in compact UTF-8
-/// JSON bytes. A record over it fails the request; it is never truncated.
 const RESPONSE_OUTPUT_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 
-/// The name and parsed action of a provider-executed call awaiting its result.
 type ProviderCall = (String, serde_json::Map<String, serde_json::Value>);
 
-/// The two cancellation handles one converted stream reads.
 pub(crate) struct StreamStops {
     pub cancel: CancellationToken,
     pub abort: AbortSignal,
@@ -81,7 +60,6 @@ pub(crate) fn convert(
     )
 }
 
-/// [`convert`] with the route fact that admits provider-executed search output.
 pub(crate) fn convert_on_route(
     result: StreamResult,
     tool_names: ToolNames,
@@ -113,13 +91,6 @@ pub(crate) fn convert_on_route(
         let mut answered = false;
         let mut unfinished_call = None;
         let terminal = loop {
-            // A chat-shaped stream queues a client tool call and the terminal
-            // that may explain it in one flush, so a terminal behind a failed
-            // call is already delivered; when none is, the parse failure is
-            // final rather than holding the request open for a part that may
-            // never arrive. Strict mode holds every client call until `Finish`
-            // and releases a held call directly before the terminal, so the
-            // failed call settles on the next read for every request.
             let next = if unfinished_call.is_some() {
                 let next = poll_immediate(stream.next());
                 tokio::select! {
@@ -162,8 +133,6 @@ pub(crate) fn convert_on_route(
                     }));
                 }
             };
-            // A call whose arguments could not be parsed is not yet a terminal:
-            // a content-filter finish reason that cut them short outranks it.
             if let Some(failure) = unfinished_call.take() {
                 match &part {
                     StreamPart::Finish { finish_reason, .. } => {
@@ -603,10 +572,6 @@ pub(crate) fn convert_on_route(
     })
 }
 
-/// The provider's complete assistant output from the terminal metadata. The
-/// value is opaque replay data owned by the provider; only its size is Dim's
-/// business. Over the cap the request fails with `RequestTooLarge` and the
-/// record is not truncated.
 fn provider_response(
     metadata: Option<&SharedProviderMetadata>,
 ) -> Result<Option<dim_agent_types::ProviderResponseOutput>, HostError> {
@@ -631,8 +596,6 @@ fn provider_response(
     Ok(Some(output))
 }
 
-/// One URL citation; other source kinds are not model-output citations this
-/// route publishes.
 fn source_reference(source: Source) -> Option<dim_agent_types::SourceReference> {
     match source {
         Source::Url {
@@ -655,10 +618,6 @@ fn source_reference(source: Source) -> Option<dim_agent_types::SourceReference> 
     }
 }
 
-/// The metadata of a reasoning block. A Bedrock reasoning block without a
-/// signature or redacted payload is still a Bedrock block, so it is stored as
-/// an unsigned one; the converter leaves such a block out of a replayed
-/// request, and the metadata only keeps its origin readable.
 fn reasoning_metadata(
     protocol: ModelProtocol,
     value: Option<&SharedProviderMetadata>,
@@ -681,20 +640,12 @@ fn usage_chunk(usage: NativeUsage) -> Option<Usage> {
         total_tokens: (u64::from(prompt_tokens) + u64::from(completion_tokens)) as f64,
         cache_read_tokens: usage.input_tokens.cache_read.map(f64::from),
         cache_write_tokens: usage.input_tokens.cache_write.map(f64::from),
-        // The Chat-shaped adapters and Anthropic leave this absent when the reply carries
-        // none; Gemini and the Responses adapters read a missing field as zero; Bedrock
-        // reports none.
         reasoning_tokens: usage.output_tokens.reasoning.map(f64::from),
         cost: None,
         currency: None,
     })
 }
 
-/// The failures the converter builds itself, from what the reply ended with
-/// rather than from a provider error: a reply that completed with neither text
-/// nor a tool call, and a reply a finish reason failed. The provider's
-/// structured error, which carries every other failure, has nothing to say
-/// about either, so the bridge names the defect here.
 fn reply_failure(kind: ModelFailureKind, reason: &str) -> HostError {
     HostError::Failed {
         message: kind.line(Some(reason)),
@@ -725,13 +676,6 @@ fn empty_reply() -> HostError {
     )
 }
 
-/// The failure of a request that waited [`STREAM_IDLE_TIMEOUT`] without the
-/// reply starting or continuing.
-///
-/// A connection that stays silent this long is treated as a lost transport, not
-/// as a malformed reply: the request was never answered, so the retry policy
-/// retries it like any other network failure while the attempt committed
-/// nothing, and nothing published is replayed.
 pub(crate) fn idle_failure(reason: String) -> HostError {
     HostError::Failed {
         message: ModelFailureKind::Network.line(Some(&reason)),
@@ -766,9 +710,6 @@ pub(crate) fn error(failure: AiMuxError, cancel: &CancellationToken) -> HostErro
     if matches!(failure, AiMuxError::Aborted(_)) && cancel.is_cancelled() {
         return HostError::Cancelled("Model request cancelled".into());
     }
-    // Classify and describe the same inner failure: a repair callback's
-    // failure, a retry wrapper's last attempt and anything wrapped in `Other`
-    // caused by another aimux error are unwrapped first.
     let failure = unwrap_failure(failure);
     let locally_refused = matches!(&failure, AiMuxError::ApiCall(detail)
         if detail.origin == ApiCallErrorOrigin::Transport
@@ -810,7 +751,6 @@ fn unwrap_failure(failure: AiMuxError) -> AiMuxError {
     }
 }
 
-/// The internal host kind and the durable facts of one provider failure.
 fn classify(failure: &AiMuxError, locally_refused: bool) -> (HostErrorKind, ModelFailureFacts) {
     match failure {
         AiMuxError::ApiCall(detail) => {
@@ -829,9 +769,6 @@ fn classify(failure: &AiMuxError, locally_refused: bool) -> (HostErrorKind, Mode
             };
             let origin = detail.origin;
             let raw_code = view.and_then(|value| value.get("code"));
-            // A stream event may report the failing status as a JSON integer
-            // or as an exactly three-digit decimal string. Only this value is
-            // a status: a numeric `type` or provider code is an opaque label.
             let code_status = (origin == ApiCallErrorOrigin::StreamEvent)
                 .then(|| raw_code.and_then(stream_event_status))
                 .flatten();
@@ -946,8 +883,6 @@ fn classify(failure: &AiMuxError, locally_refused: bool) -> (HostErrorKind, Mode
     }
 }
 
-/// The status a stream event reports as its own `code`: a JSON integer or an
-/// exactly three-digit decimal string, inside 400 to 599.
 fn stream_event_status(code: &Value) -> Option<u16> {
     let status = match code {
         Value::Number(_) => code.as_u64().and_then(|code| u16::try_from(code).ok()),
@@ -961,10 +896,6 @@ fn stream_event_status(code: &Value) -> Option<u16> {
     (400..=599).contains(&status).then_some(status)
 }
 
-/// The reason of a failure with no provider boundary. A JSON parse error
-/// carries the serde diagnosis as its cause; its message embeds the response
-/// text, so the cause is the only safe source and a missing cause means no
-/// reason.
 fn reason_of(failure: &AiMuxError) -> Option<String> {
     match failure {
         AiMuxError::JsonParse { cause, .. } => cause.as_ref().and_then(source_diagnosis),
@@ -976,9 +907,7 @@ fn reason_of(failure: &AiMuxError) -> Option<String> {
             &format!("the model called an unknown tool '{tool_name}'"),
             FAILURE_REASON_CHARS,
         ),
-        // Its message embeds the validated value.
         AiMuxError::TypeValidation { .. } => None,
-        // The inner text only; `Display` adds the variant prefix.
         AiMuxError::Timeout(message) => one_line(message, FAILURE_REASON_CHARS),
         AiMuxError::Other {
             cause: Some(ErrorCause::AiMux(error)),
@@ -997,13 +926,6 @@ fn source_diagnosis(cause: &ErrorCause) -> Option<String> {
     }
 }
 
-/// The user-facing kind, from the origin, status and normalized codes only.
-///
-/// A condition code decides at any status, a non-retried condition before a
-/// retried one; then a transport failure is `network`; then an error status on
-/// the response decides; then a class label decides, either the status a
-/// stream event wrote as its own code or a provider's named label; then the
-/// kind is unknown.
 fn classify_kind(
     origin: ApiCallErrorOrigin,
     status: Option<u16>,
@@ -1037,8 +959,6 @@ fn classify_kind(
     label.unwrap_or(ModelFailureKind::Unknown)
 }
 
-/// What a normalized provider string says: a condition the status alone cannot
-/// express, or a label that only restates an HTTP class.
 enum CodeRole {
     Condition(ModelFailureKind),
     ClassLabel(ModelFailureKind),
@@ -1084,10 +1004,6 @@ fn code_role(code: &str) -> Option<CodeRole> {
     })
 }
 
-/// The kind an error status decides, or `None` for a status that is not one: a
-/// 2xx response whose body failed to parse or carried a provider-declared
-/// error, and a redirect that could not be followed, say nothing about the
-/// failure's kind.
 fn status_kind(status: u16) -> Option<ModelFailureKind> {
     Some(match status {
         401 | 403 => ModelFailureKind::AuthRejected,
@@ -1103,15 +1019,12 @@ fn status_kind(status: u16) -> Option<ModelFailureKind> {
     })
 }
 
-/// The cause chain, outermost first: the failure's own message, then the
-/// error it was built from. Frames are bounded; `innermost` is the last
-/// non-empty frame of the whole chain, whether or not the frame list kept it.
 struct CauseChain {
     frames: Vec<String>,
     innermost: Option<String>,
 }
 
-fn cause_chain(detail: &aimux_core::ApiCallError) -> CauseChain {
+fn cause_chain(detail: &aimux_provider::ApiCallError) -> CauseChain {
     let mut chain = CauseChain {
         frames: Vec::new(),
         innermost: None,
@@ -1140,7 +1053,7 @@ impl CauseChain {
         }
     }
 
-    fn push_source(&mut self, source: &aimux_core::SourceError) {
+    fn push_source(&mut self, source: &aimux_provider::SourceError) {
         self.push(&source.message);
         if let Some(cause) = &source.cause {
             self.push_source(cause);

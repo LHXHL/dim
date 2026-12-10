@@ -1,4 +1,3 @@
-//! Product assembly and mock model shared by the App Server cost examples.
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     context_model::ProductContextModel,
@@ -17,8 +16,6 @@ use tokio_util::sync::CancellationToken;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// The product summarizer's model: echoes turns like `EchoModel` and answers
-/// the summarizer with a short summary that differs each time.
 #[derive(Default)]
 pub struct Summarizing(AtomicUsize);
 impl ModelDriver for Summarizing {
@@ -68,8 +65,6 @@ impl ResolveModelConnection for Local {
     }
 }
 
-/// The product context window over the echo model. The process model host is
-/// provided by [`product_hosts`] or [`product_process`].
 pub fn product(builder: &mut AgentBuilder) -> std::result::Result<(), Error> {
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
@@ -115,7 +110,6 @@ pub fn product(builder: &mut AgentBuilder) -> std::result::Result<(), Error> {
     Ok(())
 }
 
-/// The product mix's model hosts, which a `MinimalHost` root provides.
 pub fn product_hosts(root: &rutis::Ctx) -> dim_agent_runtime::Result<()> {
     let driver: Arc<dyn ModelDriver> = Arc::new(Summarizing::default());
     root.provide(ModelHost(driver))?;
@@ -123,8 +117,6 @@ pub fn product_hosts(root: &rutis::Ctx) -> dim_agent_runtime::Result<()> {
     Ok(())
 }
 
-/// The product mix's model hosts, which an `AgentBuilder` provides before
-/// `serve`.
 pub fn product_process(builder: &mut AgentBuilder) {
     let driver: Arc<dyn ModelDriver> = Arc::new(Summarizing::default());
     builder

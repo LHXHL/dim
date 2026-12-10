@@ -1,7 +1,3 @@
-//! The client method `storage.report` over the native store
-//! (native-storage-format.md). The store stays persistence infrastructure and
-//! provides its bytes as a service; this row owns the management namespace
-//! over it against the method table, as SettingsMethods does for Settings.
 use crate::{methods::ManagementMethods, protocol::Empty, storage::SqliteStorage};
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
@@ -38,7 +34,8 @@ impl DynPlugin for StorageMethodsPlugin {
         Box::pin(async move {
             let store = ctx.require_at(&self.store)?;
             let methods = ctx.require_at(&self.methods)?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "storage",
                 vec![MethodDecl::new(

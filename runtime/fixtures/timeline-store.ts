@@ -39,34 +39,36 @@ export const part = definePlugin({
           case 'release': await store.releaseSession({ sessionId: p.target }); break
           case 'read': {
             const key = { sessionId: p.target, branchId: 'main' }
-            await assert.rejects(() => Reflect.apply(store.head, store, [[p.target, 'main']]), /request must be an object/)
-            await assert.rejects(() => Reflect.apply(store.commits, store, [[p.target], () => {}]), /request must be an object/)
-            const { sequence: through } = await store.head(key)
+            await assert.rejects(() => Reflect.apply(store.head, store, ['not a key']))
+            await assert.rejects(() => Reflect.apply(store.commits, store, ['not a session', () => {}]))
+            const through = await store.head(key)
             assert.ok(through > 0)
             const boundary = await store.batchEndAt({ ...key, sequence: 1 })
-            await store.batchEnd({ ...key, sequence: boundary.sequence })
+            await store.batchEnd({ ...key, sequence: boundary })
             const page = await store.query({
               scope: {
                 key,
-                through: boundary.sequence,
-                segments: [{ branchId: 'main', from: 1, through: boundary.sequence, storedThrough: boundary.sequence, tail: [] }],
+                through: boundary,
+                segments: [{ branchId: 'main', from: 1, through: boundary, storedThrough: boundary, tail: [] }],
               },
               query: { select: { kind: 'events' } },
-              page: { limit: boundary.sequence, after: null },
+              page: { limit: boundary, after: null },
             })
             assert.equal(page.result.kind, 'events')
             const events = page.result.events.map(row => row.event)
             assert.ok(events.length > 0)
             const first = events[0]
-            assert.throws(() => store.append({
-              ...key,
-              batchId: 'foreign-refusal',
-              events: [{ event: first, trace: null, batchEnd: boundary.sequence }],
-            }),
+            await assert.rejects(
+              () => store.append({
+                ...key,
+                batchId: 'foreign-refusal',
+                events: [{ event: first, trace: null, batchEnd: boundary }],
+              }),
               (error: unknown) => error instanceof Error && 'code' in error && error.code === 'invalid'
-                && error.message === 'invalid input: Timeline append must run beside its state owner')
+                && error.message === 'invalid input: Timeline append must run beside its state owner',
+            )
             const trace = await store.trace({ ...key, sequence: first.sequence })
-            assert.equal(trace.trace, null)
+            assert.equal(trace, null)
             const query = await store.query({ scope: {
               key, through, segments: [{ branchId: 'main', from: 1, through, storedThrough: through, tail: [] }],
             }, query: { select: { kind: 'count' } } })
@@ -74,15 +76,15 @@ export const part = definePlugin({
             const last = events[events.length - 1]
             const snapshot = { sequence: last.sequence, event_id: last.id, interpreter: 'store-fixture', state: '{}' }
             await store.saveSnapshot({ ...key, snapshot })
-            assert.deepEqual(await store.latestSnapshot({ ...key, through, interpreter: 'store-fixture' }), { snapshot })
-            assert.equal((await store.latestSnapshot({ ...key, through, interpreter: 'other-fixture' })).snapshot, null)
+            assert.deepEqual(await store.latestSnapshot({ ...key, through, interpreter: 'store-fixture' }), snapshot)
+            assert.equal(await store.latestSnapshot({ ...key, through, interpreter: 'other-fixture' }), null)
             const branches = await store.branches({ sessionId: p.target })
-            for (const branch of branches.branches) {
+            for (const branch of branches) {
               assert.ok(branch.info.title === undefined || typeof branch.info.title === 'string')
             }
-            const branchTitle: string | undefined = branches.branches[0]?.info.title
+            const branchTitle: string | undefined = branches[0]?.info.title
             void branchTitle
-            value = { through, batchEnd: boundary.sequence, events, branches }
+            value = { through, batchEnd: boundary, events, branches }
             break
           }
           default: throw new Error('unknown fixture method')

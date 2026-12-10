@@ -1,0 +1,66 @@
+# Architecture and Product Decisions
+
+This directory holds Dim's active high-level architectural and product trade-off decisions, organized by topic. Implementation status lives in GitHub issues and code, never here.
+
+## Decision Lifecycle
+
+Governed by [Decision 028](documentation-and-governance.md#028-code-is-the-primary-context-orthogonal-documentation-and-living-decisions):
+
+- **Statuses:**
+  - `Proposed`: documented direction awaiting maintainer/owner confirmation; not binding on implementation.
+  - `Accepted`: confirmed by a repository maintainer or authorized product-direction owner; binding until revised or superseded.
+  - `Superseded`: replaced by a newer accepted decision; preserved in Git history and recorded in the ledger below.
+- **Authority:** Only a repository maintainer or authorized product-direction owner may transition a decision from `Proposed` to `Accepted`, revise an `Accepted` decision's normative clauses, or mark a decision `Superseded`. Consolidation or wording cleanup never approves a proposal on its own.
+- **Revisions and supersessions:** Never silently rewrite an `Accepted` decision. Update the active topic document in place, record the change in the **Revision and Supersession Log** below with date, issue/PR reference, accepting owner, and superseded clauses, and rely on Git history for historical snapshots.
+
+## Active Decision Documents
+
+| Document | Scope | Status |
+| --- | --- | --- |
+| [documentation-and-governance.md](documentation-and-governance.md) | Code-primary boundary, orthogonal `docs/`, living decision lifecycle (028) | Accepted |
+| [harness-and-events.md](harness-and-events.md) | Opaque extension events, compaction vs snapshots, standalone core, bounded Timeline reads | Accepted |
+| [plugin-model-and-routing.md](plugin-model-and-routing.md) | Language-neutral plugin model, PluginManager vs runtime ownership, Session MCP/settings, by-ID cross-scope access | Accepted |
+| [permission-sandbox-and-access.md](permission-sandbox-and-access.md) | Agent-only approval, single-preset permission, opt-in sandbox, file facts/grants/outputs, web-fetch address policy | Accepted |
+| [observability.md](observability.md) | Timeline export + structured process logs, opt-in user-only model request log | Accepted |
+| [context-usage.md](context-usage.md) | Dedicated branch capability for incremental effective context usage | Accepted |
+
+## Decision Ledger (001–028)
+
+One-time consolidation ledger mapping the 27 historical ADRs (`001`–`027`) and Decision `028`. Under `#2670` / `#2673` (2026-12-08), maintainer `@eric8810` explicitly confirmed and promoted all remaining active decisions from formerly `Proposed` ADRs to **Accepted** (retaining prior supersessions).
+
+| ID | Topic | Status before #2673 | Current status | Owner / Accepter | Current location & relationship |
+| --- | --- | --- | --- | --- | --- |
+| 001 | Extensible harness foundation | Partial (recovery/config Accepted; event/dependency-loss Proposed) | **Accepted** | `@eric8810` | [harness-and-events.md](harness-and-events.md) §§1–3 (project MCP approval superseded by 003; MCP ownership superseded by 004; #3 direction withdrawn by 007) |
+| 002 | Plugin scope assignment and configuration placement | Proposed | **Accepted** | `@eric8810` | [architecture rules](../rules/architecture.md) §1, [plugin-model-and-routing.md](plugin-model-and-routing.md) (D4 corrected by 007; D2 cross-Session reach superseded by 027) |
+| 003 | Approval covers agent decisions only | Proposed | **Accepted** | `@eric8810` | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) §1 (D5 preset clause superseded by 009) |
+| 004 | Session-owned MCP and business configuration | Accepted (owner) | **Accepted** | Repository owner | [plugin-model-and-routing.md](plugin-model-and-routing.md) §3 (MCP connection mechanism superseded by 015) |
+| 005 | Observe runs through the Timeline and process logs | Proposed | **Accepted** | `@eric8810` | [observability.md](observability.md) §1 (D1 no-third-channel narrowed by 016 for opt-in request log) |
+| 006 | Plugin contract is concepts and conventions, not types | Accepted (owner) | **Accepted** (D1/D9 doc-layer clauses **Superseded by 028**) | Repository owner / `@eric8810` | [plugin-model-and-routing.md](plugin-model-and-routing.md) §1 (D3 first point corrected by 007; D1/D9 doc-layer authority, Rule check, and PR template paperwork superseded by 028) |
+| 007 | PluginManager keeps configuration; runtime & content owners keep state | Accepted (owner) | **Accepted** | Repository owner | [plugin-model-and-routing.md](plugin-model-and-routing.md) §2 |
+| 008 | Documentation ownership and immutable ADRs | Proposed | **Superseded by 028** | `@eric8810` | Replaced by [documentation-and-governance.md](documentation-and-governance.md) |
+| 009 | Permission decides; HostPlatform enforces | Proposed | **Accepted** | `@eric8810` | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) §2 (D3 stored-grant sentence superseded by 012) |
+| 010 | The sandbox is opt-in | Proposed | **Accepted** | `@eric8810` | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) §3 |
+| 011 | Execution settings | Proposed | **Accepted** | `@eric8810` | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) §3 (visible Execution UI replaced by 017/018; settings contract retained) |
+| 012 | Session grants | Proposed | **Accepted** | `@eric8810` | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) §4 |
+| 013 | Command output ownership | Proposed | **Accepted** | `@eric8810` | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) §4 |
+| 014 | File access facts | Proposed | **Accepted** | `@eric8810` | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) §4 |
+| 015 | Sessions, branches and their content are plugins, not loader instances | Proposed | **Accepted** | `@eric8810` | [plugin-model-and-routing.md](plugin-model-and-routing.md) §1 |
+| 016 | Opt-in request record for model calls | Accepted (owner) | **Accepted** | Repository owner | [observability.md](observability.md) §2 |
+| 017 | Independent file access and tool approval | Accepted | **Accepted** (D1 overrides & D3 **Superseded by 018**) | Repository owner | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) §2 (narrowed by 018) |
+| 018 | Permission is the preset; file scope and isolation are sandbox settings | Accepted | **Accepted** | Repository owner | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) §2 |
+| 019 | One bounded event query is the Timeline read surface | Proposed | **Accepted** | `@eric8810` | [harness-and-events.md](harness-and-events.md) §4 (event-only/skip paging/start-only superseded by 022) |
+| 020 | Timeline reads converge on the event query and replay is removed | Proposed | **Accepted** | `@eric8810` | [harness-and-events.md](harness-and-events.md) §4 (unloaded-Session clause superseded by 021; single-predicate limit superseded by 022) |
+| 021 | A read follows the object that owns the state | Proposed | **Accepted** | `@eric8810` | [harness-and-events.md](harness-and-events.md) §4 |
+| 022 | Timeline property queries and body reconstruction | Proposed | **Accepted** | `@eric8810` | [harness-and-events.md](harness-and-events.md) §4 |
+| 023 | Context usage maintained by dedicated branch part | Accepted | **Accepted** | Repository owner | [context-usage.md](context-usage.md) |
+| 024 | Web fetch uses request library; address policy runs pre-request | Proposed | **Accepted** | `@eric8810` | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) §5 |
+| 025 | Single pinned plugin runtime release and direct adoption | Proposed | **Accepted** | `@eric8810` | [plugin-model-and-routing.md](plugin-model-and-routing.md) §1 |
+| 026 | Verification tiers, test coverage and CI governance | Proposed | **Accepted** (doc checkers **Superseded by 028**) | `@eric8810` | [build-and-verification.md](../rules/build-and-verification.md) §4 |
+| 027 | Cross-scope access reaches owner directly by ID | Proposed | **Accepted** | `@eric8810` | [plugin-model-and-routing.md](plugin-model-and-routing.md) §4 |
+| 028 | Code is the primary context; orthogonal documentation and living decisions | New | **Accepted** | `@eric8810` | [documentation-and-governance.md](documentation-and-governance.md) (supersedes 006 D1/D9 doc-layer clauses, 008, and 026 doc checkers) |
+
+## Revision and Supersession Log
+
+| Date | Issue / PR | Accepter | Summary |
+| --- | --- | --- | --- |
+| 2026-12-08 | `#2670`, `#2673` | `@eric8810` | Adopted Decision 028 (superseding ADR 006 D1/D9 documentation-layer authority/Rule check/PR template clauses, ADR 008 immutable ADR directory and `docs/zh/` mirrors, and ADR 026 doc checkers); consolidated active ADRs 001–027 into `docs/decisions/` and `docs/rules/` and promoted all remaining formerly `Proposed` active decisions to `Accepted`. |

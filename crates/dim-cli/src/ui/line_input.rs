@@ -1,9 +1,3 @@
-//! A one-line text field on the composer's editor: the same keys (cursor
-//! movement, word moves, Home/End, Delete, Ctrl shortcuts), pastes, and a
-//! view that scrolls sideways so the cursor stays visible. Forms use it for
-//! their inputs so a field edits like the composer, not like a buffer that
-//! only appends and pops.
-
 use crate::ui::terminal::{KeyCode, KeyEvent, to_crossterm};
 use crate::ui::text::display_width;
 use xai_ratatui_textarea::TextArea;
@@ -33,13 +27,10 @@ impl LineInput {
         self.area.set_cursor(0);
     }
 
-    /// Byte offset of the cursor in `text`.
     pub fn cursor(&self) -> usize {
         self.area.cursor().min(self.area.text().len())
     }
 
-    /// Edits with `key`; `false` leaves the key to the owner: the keys a
-    /// form navigates or submits with, which a line never takes.
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
         if matches!(
             key.code,
@@ -60,8 +51,6 @@ impl LineInput {
         true
     }
 
-    /// Inserts pasted text at the cursor, on one line: a line break becomes
-    /// a space, other controls go.
     pub fn paste(&mut self, text: &str) {
         let line: String = text
             .replace("\r\n", "\n")
@@ -72,16 +61,11 @@ impl LineInput {
         self.area.insert_str(&line);
     }
 
-    /// `width` cells of the text with the cursor inside them, and the
-    /// cursor's column within those cells. The window keeps one cell for a
-    /// cursor at the end of the text.
     pub fn view(&self, width: usize) -> (String, usize) {
         window(self.text(), self.cursor(), width)
     }
 }
 
-/// `width` cells of `text` with the cursor's column inside them (one cell
-/// is kept for a cursor at the end), and that column within the window.
 pub(crate) fn window(text: &str, cursor: usize, width: usize) -> (String, usize) {
     let width = width.max(1);
     let column = display_width(&text[..cursor]);

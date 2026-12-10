@@ -121,20 +121,25 @@ impl PartialEq for Scalar {
 }
 impl Eq for Scalar {}
 
-/// Normalizes and filters candidate search terms shared by the in-memory
-/// evaluator and storage candidate filters: lowercase ASCII terms of 3..=200
-/// bytes consisting of alphanumeric characters or `-`, `_`, `:`, `=`.
 pub fn text_candidate_terms(terms: &[String]) -> Vec<String> {
     terms
         .iter()
         .map(|term| term.to_lowercase())
         .filter(|term| {
-            (3..=200).contains(&term.len())
-                && term.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'=')
-                })
+            if term.is_ascii() {
+                (3..=200).contains(&term.len())
+                    && term.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'=')
+                    })
+            } else {
+                (3..=200).contains(&term.chars().count()) && term.chars().all(caseless_letter)
+            }
         })
         .collect()
+}
+
+fn caseless_letter(character: char) -> bool {
+    character.is_alphabetic() && character.to_lowercase().eq(character.to_uppercase())
 }
 
 struct Related<'a> {
@@ -631,9 +636,6 @@ fn order_keys(query: &QuerySpec, candidate: &Candidate<'_>) -> Result<Vec<SortKe
     Ok(keys)
 }
 
-/// Evaluates a validated logical query on ordered candidates per segment and its fixed tail.
-/// A storage adapter may prune candidates only if they cannot affect any result,
-/// including correlated filters and partitioned text matches.
 pub fn evaluate_timeline_query<'a>(
     stored: &'a [&'a [crate::StoredEvent]],
     scope: &'a TimelineReadScope,
@@ -643,10 +645,6 @@ pub fn evaluate_timeline_query<'a>(
     evaluate_timeline_query_with_filter(stored, scope, query, query.filter.as_ref(), page)
 }
 
-/// Evaluates `query` over `stored` and `scope.segments[*].tail`, checking
-/// `residual_filter` on each row while keeping cursor bindings tied to `query`.
-/// Storage backends use this when an exact SQL predicate already enforced part
-/// or all of `query.filter` over every visible row (`tail` empty).
 pub fn evaluate_timeline_query_with_filter<'a>(
     stored: &'a [&'a [crate::StoredEvent]],
     scope: &'a TimelineReadScope,

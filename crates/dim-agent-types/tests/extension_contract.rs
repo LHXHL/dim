@@ -1,6 +1,3 @@
-//! Extension events (ADR 001, issue #2): types the core does not define are
-//! carried unchanged in the common envelope; the core's domains stay reserved
-//! for its typed events.
 use dim_agent_types::*;
 use serde_json::json;
 
@@ -13,8 +10,6 @@ fn event(kind: serde_json::Value) -> serde_json::Value {
     event
 }
 
-/// `kind` as event text with `type` first, as events are written, and with
-/// `type` last, as a sorted map yields it.
 fn texts(kind: &serde_json::Value) -> [String; 2] {
     let field = |key: &str| format!("{key:?}:{}", kind[key]);
     let envelope = r#""id":"e1","sequence":7,"create_at":1"#;

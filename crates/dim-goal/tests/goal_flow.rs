@@ -1,7 +1,3 @@
-//! Goal's flows through its assembled parts: the Session part writes change
-//! triggers by branch id, the branch part folds the branch's committed facts,
-//! states the state in a `goal:state` record and decides continuation. The
-//! product profile's agent loop drives the turns these inputs queue.
 use crate::support;
 
 use dim_agent_runtime::SessionLines;

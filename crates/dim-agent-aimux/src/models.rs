@@ -22,7 +22,6 @@ pub(crate) struct Model {
     pub output_allowance: u64,
 }
 
-/// Validated development catalog; credentials are resolved for each request.
 pub struct AimuxModels {
     default_model: ModelId,
     providers: HashMap<String, HashMap<String, Model>>,
@@ -174,8 +173,6 @@ impl AimuxModels {
         &self.default_model
     }
 
-    /// The environment variable names this catalog reads provider credentials
-    /// from, sorted and deduplicated across every model.
     pub fn api_key_envs(&self) -> std::collections::BTreeSet<String> {
         self.providers
             .values()
@@ -184,10 +181,6 @@ impl AimuxModels {
             .collect()
     }
 
-    /// The models this configuration serves, by provider and then model id:
-    /// what the `selectableModels` read answers. The file declares the two
-    /// limits and no other capability, so every entry carries the text
-    /// defaults and those limits.
     pub(crate) fn selectable(&self) -> Vec<ModelCapabilitySnapshot> {
         let mut entries: Vec<(&str, &str, &Model)> = self
             .providers
@@ -216,7 +209,6 @@ impl AimuxModels {
             .collect()
     }
 
-    /// The image formats of a configured route are available before credentials are acquired.
     pub fn image_destination(
         &self,
         provider: &str,
@@ -239,10 +231,6 @@ impl AimuxModels {
     }
 }
 
-/// The development file states the same connection facts a product record
-/// does, with the same rules: an HTTP or HTTPS root proxy URL, and a positive
-/// safe-integer timeout. A value the transport would refuse fails here, next to
-/// the provider that states it.
 fn validate_network(network: &ModelNetwork, provider: &str) -> Result<(), HostError> {
     if let Some(proxy) = &network.proxy {
         let root = url::Url::parse(proxy).is_ok_and(|url| {
@@ -269,14 +257,7 @@ fn validate_network(network: &ModelNetwork, provider: &str) -> Result<(), HostEr
     Ok(())
 }
 
-/// The model-file profile's window facts: the entry the request names, by
-/// provider and model id (ContextCompaction §5.1).
 impl AimuxModels {
-    /// The cell the model-file profile reads persisted compaction windows
-    /// through (#2235 PR 1b): the host process wires it into the Server's
-    /// configuration, so the `compaction` settings row and this resolver
-    /// share one port. A development catalog without the row keeps an empty
-    /// cell and resolves as before.
     pub fn compaction_settings(
         &self,
     ) -> dim_agent_capabilities::compaction_settings::CompactionSettingsCell {
@@ -381,9 +362,6 @@ mod tests {
         );
     }
 
-    /// The development file's `compatible.preset` is the vendor package the
-    /// compatible protocol builds, so it reaches the image rule too: an xAI
-    /// model takes only PNG and JPEG, and a GIF becomes its reference.
     #[test]
     fn the_model_config_xai_preset_reaches_the_image_rule() {
         let config: ModelConfigFile = serde_json::from_value(json!({

@@ -1,12 +1,6 @@
-//! The v50 image conversion, which rewrites only the rows that hold an image
-//! and so derives text candidates and invalidates recovery snapshots only for
-//! those rows and their Sessions.
-
 use super::*;
 use sha2::{Digest, Sha256};
 
-/// The image every converting Session shares, so the conversion gives them one
-/// identity and an ownership row each.
 const SHARED_IMAGE: &[u8] = b"shared historical image bytes";
 
 fn insert_event(
@@ -40,19 +34,6 @@ fn insert_event(
         .unwrap();
 }
 
-/// A v49 store holding every shape the conversion rewrites and the ones it
-/// must leave alone.
-///
-/// - `affected` holds an inline image in `input/message` and in
-///   `step/tool-result`, a URL image, a request whose node content carries the
-///   same image bytes, two `step/text` deltas of one request, and the
-///   `step/tool-result` whose candidates the conversion must derive again.
-/// - `shared` holds the same image bytes, so the two Sessions share one file
-///   and get an ownership row each.
-/// - `untouched` holds no image, so the conversion never reaches it.
-///
-/// Every Session carries a snapshot: the conversion invalidates derived state
-/// exactly where it changed a fact.
 fn v49_store_with_images(database: &Database) -> Connection {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use serde_json::json;
@@ -110,9 +91,6 @@ fn v49_store_with_images(database: &Database) -> Connection {
         "input/message",
         json!({"user": {"content": [image.clone(), url]}}),
     );
-    // A request row whose node content carries the same image bytes. The row
-    // is outside the text index and its node is not a candidate, so neither
-    // has a candidate to re-derive; only the content is rewritten.
     let node = {
         let body = json!({"parent": null, "message": {"role": "user", "content": [image.clone()]}});
         let body = body.to_string();
@@ -152,8 +130,6 @@ fn v49_store_with_images(database: &Database) -> Connection {
         "step/text",
         json!({"turn_id": "turn", "request_id": "request", "delta": "an earlier delta about caching"}),
     );
-    // An indexed `data` row the conversion rewrites: its candidates must be
-    // derived again from the converted body.
     insert_event(
         &connection,
         "affected",
@@ -161,10 +137,6 @@ fn v49_store_with_images(database: &Database) -> Connection {
         "step/tool-result",
         json!({"turn_id": "turn", "request_id": "request", "results": [{"call_id": "call", "result": {"content": [image]}}]}),
     );
-    // A second delta of the same request, so the delta candidates carry a tail:
-    // the last 199 characters of the deltas before them. A term spanning the
-    // join reaches the later candidate only when that tail is there, which a
-    // rebuild from empty tables and an upgrade must agree on.
     insert_event(
         &connection,
         "affected",
@@ -172,7 +144,13 @@ fn v49_store_with_images(database: &Database) -> Connection {
         "step/text",
         json!({"turn_id": "turn", "request_id": "request", "delta": " eviction and later words"}),
     );
-    // A second Session holding the same accepted bytes.
+    insert_event(
+        &connection,
+        "affected",
+        6,
+        "step/model-output-end",
+        json!({"turn_id": "turn", "request_id": "request", "status": "completed", "finish_reason": "end_turn"}),
+    );
     insert_event(
         &connection,
         "shared",
@@ -180,7 +158,6 @@ fn v49_store_with_images(database: &Database) -> Connection {
         "input/message",
         json!({"user": {"content": [{"type": "image", "source": {"type": "base64", "mediaType": "image/png", "data": STANDARD.encode(SHARED_IMAGE)}}]}}),
     );
-    // A Session the conversion never reaches.
     insert_event(
         &connection,
         "untouched",
@@ -194,6 +171,13 @@ fn v49_store_with_images(database: &Database) -> Connection {
         2,
         "step/text",
         json!({"turn_id": "turn", "request_id": "request", "delta": "plain answer"}),
+    );
+    insert_event(
+        &connection,
+        "untouched",
+        3,
+        "step/model-output-end",
+        json!({"turn_id": "turn", "request_id": "request", "status": "completed", "finish_reason": "end_turn"}),
     );
     for session in ["affected", "shared", "untouched"] {
         let sequence: i64 = connection
@@ -216,21 +200,14 @@ fn v49_store_with_images(database: &Database) -> Connection {
             )
             .unwrap();
     }
-    // A v49 store carries the index v35 built, so the fixture derives it the
-    // way that upgrade did: the conversion must leave every candidate it does
-    // not rewrite as it found it.
-    dim_app_server::storage::rebuild_text_index(&connection).unwrap();
     connection
 }
 
-/// The `timeline_text` rows of `connection`, without their rowid: candidates
-/// a conversion derives per row must equal the ones a rebuild derives in
-/// order, and neither's rowid is comparable.
-fn candidates(connection: &Connection) -> Vec<(String, String, i64, i64, String, String)> {
+fn candidates(connection: &Connection) -> Vec<(String, String, i64, i64, i64, Vec<u8>)> {
     let mut statement = connection
         .prepare(
-            "SELECT session_id, branch_id, sequence, physical_sequence, property, partition_key \
-             FROM timeline_text ORDER BY session_id, branch_id, property, sequence",
+            "SELECT session_id, branch_id, first_sequence, last_sequence, property, partition_key \
+             FROM timeline_text ORDER BY session_id, branch_id, property, first_sequence",
         )
         .unwrap();
     statement
@@ -249,10 +226,6 @@ fn candidates(connection: &Connection) -> Vec<(String, String, i64, i64, String,
         .unwrap()
 }
 
-/// The Sessions whose candidates reach `text` through the index, as the search
-/// itself asks for it: the trigrams of the text, all present. The index keeps
-/// no positions, so a phrase cannot be queried. Sorted and deduplicated, so a
-/// Session that reaches the text through two candidates is named once.
 fn reaching(connection: &Connection, text: &str) -> Vec<String> {
     let grams = text
         .to_lowercase()
@@ -277,9 +250,6 @@ fn reaching(connection: &Connection, text: &str) -> Vec<String> {
         .unwrap()
 }
 
-/// [`reaching`] for a probe that must reach something: an empty result proves
-/// nothing about an index, so it fails here instead of matching another empty
-/// one.
 fn sessions_reaching(connection: &Connection, text: &str) -> Vec<String> {
     let sessions = reaching(connection, text);
     assert!(
@@ -289,36 +259,22 @@ fn sessions_reaching(connection: &Connection, text: &str) -> Vec<String> {
     sessions
 }
 
-/// #1589: the v50 conversion derives text candidates for the rows it rewrote
-/// and no others, so the index an upgrade leaves equals the one a full rebuild
-/// derives — the work differs, the result does not. Snapshots follow the same
-/// rule: only the Sessions whose facts changed lose theirs.
 #[tokio::test]
 async fn the_v50_conversion_rebuilds_only_the_rewritten_rows_and_keeps_other_snapshots() {
     let database = Database::new();
-    // A copy of the same v49 store, upgraded by a full rebuild instead, so the
-    // two indexes can be compared row for row.
     let reference = Database::new();
     drop(v49_store_with_images(&database));
     std::fs::copy(&database.0, &reference.0).unwrap();
 
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 49);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(49));
-    // The conversion derived candidates for the rows it rewrote that carry
-    // candidates — two `input/message` rows and one `step/tool-result` — and
-    // for no other row of the store, however many it holds.
-    assert_eq!(
-        db.converted_indexed(),
-        Some(3),
-        "the conversion derives candidates only for the rows it rewrote"
-    );
     db.close().await.unwrap();
 
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
 
-    // (a) the input and (b) the tool result carry a file reference, and (c)
-    // the request node content does too.
     let input: serde_json::Value = connection
         .query_row(
             "SELECT json_extract(body, '$.record.event.data.user.content') FROM timeline_events WHERE session_id='affected' AND sequence=1",
@@ -341,7 +297,7 @@ async fn the_v50_conversion_rebuilds_only_the_rewritten_rows_and_keeps_other_sna
     let node: serde_json::Value = connection
         .query_row(
             "SELECT c.body FROM timeline_content c JOIN timeline_events e \
-             ON e.session_id=c.session_id AND c.hash=json_extract(e.body, '$.record.refs.list') \
+             ON e.session_id=c.session_id AND c.hash=unhex(json_extract(e.body, '$.record.refs.list')) \
              WHERE e.session_id='affected' AND e.sequence=2 AND c.kind='node'",
             [],
             |row| row.get::<_, String>(0),
@@ -350,14 +306,12 @@ async fn the_v50_conversion_rebuilds_only_the_rewritten_rows_and_keeps_other_sna
         .unwrap();
     assert_eq!(node["message"]["content"][0]["source"]["type"], "file");
 
-    // (d) a URL image becomes the placeholder at its position.
     assert_eq!(
         input[1],
         serde_json::json!({"type": "text", "text": "[Image omitted: the image cannot be sent to this model.]"}),
         "{input}"
     );
 
-    // (e) the two Sessions share one identity and get an ownership row each.
     let file = input[0]["source"]["fileId"].as_str().unwrap();
     let shared: serde_json::Value = connection
         .query_row(
@@ -377,8 +331,6 @@ async fn the_v50_conversion_rebuilds_only_the_rewritten_rows_and_keeps_other_sna
         .unwrap();
     assert_eq!(owners, ["affected", "shared"]);
 
-    // (f) the Sessions the conversion rewrote lost their snapshots and (g)
-    // the one it never reached kept its own.
     let snapshots = connection
         .prepare("SELECT session_id FROM timeline_snapshots ORDER BY session_id")
         .unwrap()
@@ -394,22 +346,14 @@ async fn the_v50_conversion_rebuilds_only_the_rewritten_rows_and_keeps_other_sna
     let converted = candidates(&connection);
     drop(connection);
 
-    // The index the conversion left equals the one a full rebuild derives from
-    // the same facts. The oracle starts from empty derived tables, as a store
-    // that had never indexed anything would: the tails table is derived state
-    // too, and leaving it in place would let the oracle read tails only the
-    // upgrade could have built.
+    let migrated = dim_app_server::storage::migrate_store(reference.0.clone()).unwrap();
+    assert_eq!(migrated.from, 49);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(reference.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(49));
-    assert_eq!(
-        db.converted_indexed(),
-        Some(3),
-        "the reference store converts the same rows"
-    );
     db.close().await.unwrap();
     let connection = Connection::open(&reference.0).unwrap();
     connection
-        .execute_batch("DELETE FROM timeline_text; DELETE FROM timeline_text_tails")
+        .execute_batch("DELETE FROM timeline_text; DELETE FROM timeline_text_watermarks")
         .unwrap();
     dim_app_server::storage::rebuild_text_index(&connection).unwrap();
     assert_eq!(
@@ -418,25 +362,12 @@ async fn the_v50_conversion_rebuilds_only_the_rewritten_rows_and_keeps_other_sna
         "the row-by-row candidates are the ones a full rebuild derives"
     );
 
-    // Documents, not only candidates: each probe below names text a fact
-    // carries after the conversion and fails when it reaches nothing. The
-    // Session sets say where it must reach, so a stale candidate — a row whose
-    // body the conversion rewrote while its candidates were left replaced — is
-    // caught as a Session the probe must not name.
     let upgraded = Connection::open(&database.0).unwrap();
     for (probe, expected) in [
-        // A row the conversion rewrote: the placeholder a URL image became.
         ("omitted", vec!["affected".to_owned()]),
-        // A row the conversion rewrote: the file reference the bytes became.
         ("fileid", vec!["affected".to_owned(), "shared".to_owned()]),
-        // A delta candidate and the text before its tail, whose candidate
-        // carries 199 characters of that tail.
         ("an earlier delta", vec!["affected".to_owned()]),
-        // Text the later delta of the same request reaches only through the
-        // tail it carries: `caching eviction` spans the join of the two, so it
-        // exists only when the tail was rebuilt.
         ("caching eviction", vec!["affected".to_owned()]),
-        // A row the conversion never reached.
         ("plain question", vec!["untouched".to_owned()]),
         ("plain answer", vec!["untouched".to_owned()]),
     ] {
@@ -448,11 +379,6 @@ async fn the_v50_conversion_rebuilds_only_the_rewritten_rows_and_keeps_other_sna
             "the upgrade and a rebuild disagree on {probe:?}"
         );
     }
-    // The bytes the conversion moved into a file are no longer searchable. A
-    // Base64 payload has no spaces, so a 12-character slice of the encoded
-    // text is a real trigram probe rather than a phrase the tokenizer drops.
-    // Both indexes must reach nothing: the upgrade rewrote the body, and the
-    // rebuild derives from the same rewritten facts.
     let payload = {
         use base64::{Engine, engine::general_purpose::STANDARD};
         STANDARD.encode(SHARED_IMAGE)

@@ -13,7 +13,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Model changed; reopen /effort to choose its reasoning effort." => {
             "Model berubah; buka kembali /effort untuk memilih upaya penalarannya."
         }
-        // prompts.rs: exit confirmation
         "The agent is still running." => "Agen masih berjalan.",
         "AskUser is waiting for an answer." => "AskUser menunggu jawaban.",
         "A permission request is waiting." => "Permintaan izin menunggu.",
@@ -24,7 +23,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y exit · n stay · ←→ move · enter confirm" => {
             "y keluar · n tetap · ←→ pindah · enter konfirmasi"
         }
-        // upgrade_dialog.rs
         "Update available" => "Pembaruan tersedia",
         "Version {latest} is available (you have {current})." => {
             "Versi {latest} tersedia (terpasang {current})."
@@ -46,7 +44,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Skipped {version}." => "{version} dilewati.",
         "Close" => "Tutup",
         "←→ move · Enter confirm · Esc close" => "←→ pindah · Enter konfirmasi · Esc tutup",
-        // prompts.rs: permission request
         "Permission required" => "Perlu izin",
         "Allow once" => "Izinkan sekali",
         "Allow always" => "Selalu izinkan",
@@ -81,7 +78,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Question not ready; press Enter to send again" => {
             "Pertanyaan belum siap; Enter untuk kirim lagi"
         }
-        // prompts.rs: AskUser
         "Confirm" => "Konfirmasi",
         "Enter save · Esc back" => "Enter simpan · Esc kembali",
         "Enter submit · 1-9 edit · Tab/←→ back · / commands · Esc decline" => {
@@ -100,7 +96,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Tinjau jawaban lalu Enter untuk kirim."
         }
         "Not answered" => "Belum dijawab",
-        // approvals_panel.rs
         "Tool Approvals" => "Persetujuan Tool",
         "Approval" => "Persetujuan",
         "Ask" => "Tanya",
@@ -130,7 +125,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Full access reduces confirmation prompts and can run sensitive actions, file changes, or external commands directly. Use it only when you trust the current task." => {
             "Akses penuh mengurangi konfirmasi dan bisa langsung menjalankan aksi sensitif, ubah file, atau perintah eksternal. Pakai hanya jika Anda percaya tugas ini."
         }
-        // transcript/tool_group.rs: summary verbs
         "ran" => "menjalankan",
         "running" => "sedang menjalankan",
         "read" => "membaca",
@@ -151,7 +145,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Editing" => "Sedang mengedit",
         "Changed" => "Mengubah",
         "Changing" => "Sedang mengubah",
-        // transcript/tool_group.rs: counts
         "1 file" => "1 file",
         "{count} files" => "{count} file",
         "… {count} more" => "… {count} lagi",
@@ -173,7 +166,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         ", " => ", ",
         " · {count} failed" => " · {count} gagal",
         " · {count} rejected" => " · {count} ditolak",
-        // transcript/tool_group.rs: call rows
         "Read" => "Baca",
         "List" => "Daftar",
         "Grep" => "Grep",

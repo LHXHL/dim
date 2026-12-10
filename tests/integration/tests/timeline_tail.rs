@@ -1,9 +1,3 @@
-//! The opening handover of a rebuilding part ([ADR 020 D3](../../../docs/adr/020-timeline-read-convergence.md#d3-replay-is-removed)):
-//! subscribe and hold live events, read the branch's facts with the query plus
-//! its unpublished tail, then release only what lies above the cutoff, so
-//! every fact is folded exactly once both when the tail is empty and when a
-//! fact is written but not yet published.
-
 use dim_agent_runtime::testing::{MinimalHost, timeline_events};
 use dim_agent_runtime::*;
 use dim_agent_types::*;
@@ -18,11 +12,8 @@ use std::{
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-/// Publish callbacks a test holds back until it releases them.
 type HeldPublishes = Arc<Mutex<VecDeque<(PublishCallback, Result<()>)>>>;
 
-/// Memory storage whose publications wait for [`Self::release`], so a test can
-/// write a fact and keep it unpublished.
 struct Held {
     memory: MemoryTimelineStore,
     held: HeldPublishes,
@@ -38,12 +29,9 @@ impl Default for Held {
     }
 }
 impl Held {
-    /// Holds the publications of the batches appended from now on.
     fn hold(&self) {
         self.released.store(false, Ordering::SeqCst);
     }
-    /// Publishes the held batches in commit order; later batches publish at
-    /// once.
     fn release(&self) {
         let mut held = self.held.lock().unwrap();
         self.released.store(true, Ordering::SeqCst);
@@ -137,8 +125,6 @@ impl TimelineStore for Held {
     }
 }
 
-/// What the rebuilding part did: the facts it folded in order, and the read
-/// that started it.
 #[derive(Default)]
 struct Rebuild {
     processed: Vec<u64>,
@@ -246,10 +232,6 @@ impl DynPlugin for TailPart {
     }
 }
 
-/// Runs one handover against a live branch: `tail` writes a fact and holds its
-/// publication until after the rebuild read; otherwise everything is
-/// published before it. Returns the read's cutoff and the published head it
-/// saw, after folding the rest of the run's facts live.
 async fn handover(tail: bool) -> (u64, u64) {
     let store = Arc::new(Held::default());
     let shared = Arc::new(Mutex::new(Rebuild::default()));
@@ -758,17 +740,9 @@ async fn consume_owner(root: &Ctx) -> (rutis::host::FiberView, Ctx) {
 }
 
 async fn dispatched(dispatcher: &Dispatcher, through: u64) {
-    let mut state = dispatcher.watch();
-    bounded(async {
-        while state.borrow().sequence < through {
-            assert!(
-                state.borrow().failure.is_none(),
-                "dispatch failed before target"
-            );
-            state.changed().await.unwrap();
-        }
-    })
-    .await;
+    bounded(async { dispatcher.reached(through).await })
+        .await
+        .expect("dispatch reached the target");
 }
 
 fn consume_fact(timeline: &Timeline) -> u64 {
@@ -956,7 +930,7 @@ async fn consume_rebuild_and_drain_failures_stay_local_until_the_owner_is_remove
         }));
         let third = consume_fact(&timeline);
         dispatched(&dispatcher, third).await;
-        assert!(dispatcher.failure().is_none());
+        assert!(dispatcher.dispatch().failure.is_none());
         assert_eq!(
             *seen.lock().unwrap(),
             if fail_rebuild { vec![] } else { vec![first] }
@@ -1013,7 +987,7 @@ async fn consume_live_error_finishes_the_current_fact_and_stops_its_suffix() {
     .await
     .unwrap();
     let batch = timeline
-        .append_batch_registered(
+        .append_batch(
             (0..2)
                 .map(|_| {
                     EventKind::Extension(
@@ -1022,21 +996,24 @@ async fn consume_live_error_finishes_the_current_fact_and_stops_its_suffix() {
                     .into()
                 })
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     let first = batch[0].sequence;
     let second = batch[1].sequence;
-    let mut state = dispatcher.watch();
     bounded(async {
-        while state.borrow().failure.is_none() || state.borrow().sequence < first {
-            state.changed().await.unwrap();
+        loop {
+            let state = dispatcher.dispatch();
+            if state.failure.is_some() && state.sequence >= first {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await;
     assert!(
         dispatcher
-            .failure()
+            .dispatch()
+            .failure
             .unwrap()
             .to_string()
             .contains("live consumer failed")
@@ -1137,7 +1114,7 @@ async fn consume_shares_event_arc_attributes_drain_panics_and_drops_held_events_
         matches!(&error, AgentError::Fault { component, message } if component == "panicking-drain" && message.contains("drain boom")),
         "expected attributed drain panic fault, got {error:?}"
     );
-    assert!(dispatcher.failure().is_none());
+    assert!(dispatcher.dispatch().failure.is_none());
 
     let after_failure = timeline
         .append(

@@ -59,8 +59,6 @@ impl IsolationPanel {
         self.refresh();
     }
 
-    /// The host's sandbox-backend answer; the read happens with the switches.
-    /// A failed read adds no line and leaves the switches usable.
     pub fn set_backend(&mut self, result: Result<SandboxBackend, String>) {
         if let Ok(backend) = result {
             self.backend = Some(backend);
@@ -225,8 +223,6 @@ mod tests {
     use crate::ui::theme::palette::terminal_palette;
     use crate::ui::theme::{Appearance, ColorMode};
 
-    /// The panel's title, its rows and its notes follow the interface
-    /// language, not only the English defaults.
     #[test]
     fn the_panel_draws_its_title_and_rows_in_the_interface_language() {
         let previous = crate::ui::i18n::active();

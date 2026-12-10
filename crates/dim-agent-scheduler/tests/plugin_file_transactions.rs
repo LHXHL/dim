@@ -1,6 +1,3 @@
-//! A native process plugin runs typed transactions on its authorized files:
-//! the host envelope is written and read by the host, and an invalid envelope
-//! is refused without changing its bytes.
 use dim_agent_capabilities::defaults;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Names};
 use dim_app_server::{ServerConfig, serve};

@@ -57,7 +57,8 @@ impl DynPlugin for ExecShellSettingsPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "host.exec_shell",
                 vec![

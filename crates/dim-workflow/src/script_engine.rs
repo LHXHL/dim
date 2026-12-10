@@ -1,28 +1,3 @@
-//! The in-process rquickjs script runtime and the run engine built on
-//! [`crate::run_archive`].
-//!
-//! One run executes one immutable `script.js` snapshot with `args` and the
-//! `workflow.stage`, `workflow.log` and `workflow.phase` entries only. The
-//! engine owns `call_index` allocation, activity records, replay and control;
-//! a [`StageRunner`] turns one stage request into one stage outcome, so the
-//! real non-interactive Session launcher is plugged in without touching this
-//! module.
-//!
-//! Pause terminates the script runtime and lets in-flight stages settle. Resume
-//! starts a new runtime and replays from the snapshot: a completed activity
-//! with the same [`stage_input_hash`] returns its recorded output, a different
-//! hash re-runs that call and its suffix, and a non-terminal activity is
-//! reconciled through the runner instead of creating a second Session. Stop
-//! cancels in-flight stages and settles the run as `stopped`.
-//!
-//! rquickjs is not a security boundary. The runtime removes the clock, random,
-//! timer, network and process entries from the script global object; the script
-//! boundary is the absent host capability, not the removed names.
-//!
-//! Run state lives only in the run archive: this module keeps an in-memory
-//! replay index of the records it read and writes every state change back
-//! before it reports the outcome.
-
 use crate::run_archive::{
     ACTIVITY_FORMAT, ActivityKind, ActivityRecord, ActivityState, ArchiveError, Failure,
     MAX_CONCURRENT_STAGES, MAX_FAILURE_MESSAGE_BYTES, RESULT_FILE, ResultRecord, RunArchive,
@@ -47,21 +22,13 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-/// The label bound of one stage call.
 pub const MAX_STAGE_LABEL_CHARS: usize = 128;
-/// The phase title bound of one stage call.
 pub const MAX_STAGE_PHASE_CHARS: usize = 64;
-/// The bound of one `tools` or `skills` name.
 pub const MAX_STAGE_OPTION_CHARS: usize = 128;
-/// How many `tools` or `skills` names one stage may list.
 pub const MAX_STAGE_OPTIONS: usize = 256;
-/// How many progress log entries one run may write.
 pub const MAX_LOG_ENTRIES: usize = 1000;
-/// The bound of one progress log entry.
 pub const MAX_LOG_ENTRY_BYTES: usize = 512;
-/// The byte bound of all progress log entries of one run.
 pub const MAX_LOG_BYTES: usize = 256 * 1024;
-/// The nesting bound of the final script result.
 pub const MAX_RESULT_DEPTH: usize = 32;
 
 const ATTEMPT: u32 = 0;
@@ -69,10 +36,6 @@ const MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 const MAX_STACK_BYTES: usize = 1024 * 1024;
 const MAX_ENVELOPE_BYTES: usize = 128 * 1024;
 
-/// A failure that prevented a run from executing at all.
-///
-/// A run that starts always settles into a [`RunOutcome`]; this error only
-/// reports a run that could not be read or that is already terminal.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error("run {0} was not found")]
@@ -84,7 +47,6 @@ pub enum EngineError {
 }
 
 impl EngineError {
-    /// The stable error code of the contract's error table.
     pub fn code(&self) -> &'static str {
         match self {
             Self::RunNotFound(_) => "run_not_found",
@@ -94,10 +56,6 @@ impl EngineError {
     }
 }
 
-/// How one execution attempt of a run ended.
-///
-/// The run record already carries the same state when this value is returned;
-/// `Paused` is the only outcome that leaves the run resumable.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunOutcome {
     Completed { result: Value },
@@ -106,10 +64,6 @@ pub enum RunOutcome {
     Failed { code: String, message: String },
 }
 
-/// The pause and stop signals of one run.
-///
-/// `pause` interrupts the current attempt; [`RunControl::resume`] installs a
-/// fresh pause signal before the next attempt. `stop` is permanent.
 #[derive(Debug, Clone, Default)]
 pub struct RunControl {
     state: Arc<ControlState>,
@@ -126,17 +80,14 @@ impl RunControl {
         Self::default()
     }
 
-    /// Terminates the current script runtime; in-flight stages settle.
     pub fn pause(&self) {
         self.state.pause.lock().expect("run control").cancel();
     }
 
-    /// Replaces the pause signal so the next attempt can run.
     pub fn resume(&self) {
         *self.state.pause.lock().expect("run control") = CancellationToken::new();
     }
 
-    /// Cancels in-flight stages and settles the run as `stopped`.
     pub fn stop(&self) {
         self.state.stop.cancel();
     }
@@ -158,9 +109,6 @@ impl RunControl {
     }
 }
 
-/// One stage's prompt and options: the part of a request the input hash covers.
-///
-/// `label` and `phase` are display only and never invalidate a recorded stage.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StageInput {
     pub prompt: String,
@@ -170,10 +118,6 @@ pub struct StageInput {
     pub skills: Option<Vec<String>>,
 }
 
-/// The digest recorded on an activity and compared on replay.
-///
-/// It covers the prompt and the stage options; `tools` and `skills` are
-/// sorted first so their declared order does not change the digest.
 pub fn stage_input_hash(input: &StageInput) -> String {
     fn sorted(names: &Option<Vec<String>>) -> Option<Vec<&str>> {
         names.as_ref().map(|names| {
@@ -203,75 +147,50 @@ struct InputDigest<'a> {
     skills: Option<Vec<&'a str>>,
 }
 
-/// One stage the engine asks a [`StageRunner`] to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageRequest {
     pub run_id: String,
     pub call_index: u32,
     pub attempt: u32,
     pub submission_id: String,
-    /// Display only; not part of [`stage_input_hash`].
     pub label: Option<String>,
-    /// The resolved phase: the requested one or the current phase title.
     pub phase: Option<String>,
     pub input: StageInput,
 }
 
-/// The identity of one created stage Session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageSession {
     pub submission_id: String,
     pub session_id: String,
 }
 
-/// An earlier dispatch that a resumed call must reconcile instead of repeat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageReference {
     pub submission_id: String,
     pub session_id: Option<String>,
-    /// The earlier launch created its child without a policy, before the run
-    /// recorded one: a relaunch repeats that request shape so the Sessions
-    /// face answers the child it already created under this submission id.
     pub reserved: bool,
 }
 
-/// What a [`StageRunner`] answers when one stage is launched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageLaunch {
-    /// The stage Session exists, either created now or attached to, and its
-    /// input has not been delivered. `policy` is the effective policy of a
-    /// Session this call created.
     Session {
         session: StageSession,
         policy: Option<PermissionPolicy>,
     },
-    /// The recorded Session of the reference no longer exists; no second
-    /// Session may be created for it.
     Absent,
-    /// The stage settled without a usable Session. `session` is the child
-    /// this launch created or attached to, when one exists.
     Failed {
         error: StageError,
-        /// The child this launch created or attached to, when one exists, so
-        /// the engine keeps its identity through an interrupted handoff.
         session: Option<StageSession>,
     },
 }
 
-/// Why one stage did not return a result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageError {
-    Failed {
-        message: String,
-    },
+    Failed { message: String },
     Cancelled,
     Lost,
-    /// The tool-started run's starting branch is gone, so its stage was not
-    /// admitted and the run stops.
     StarterClosed,
-    LimitExceeded {
-        message: String,
-    },
+    LimitExceeded { message: String },
 }
 
 impl StageError {
@@ -287,7 +206,6 @@ impl StageError {
         }
     }
 
-    /// The stable error code the script sees.
     pub fn code(&self) -> &'static str {
         match self {
             Self::Failed { .. } => "stage_failed",
@@ -316,39 +234,16 @@ impl StageError {
     }
 }
 
-/// The future a [`StageRunner`] returns.
 pub type StageFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// What a [`StageRunner`] can say about a tool-started run's starting branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StarterStatus {
-    /// The branch is present and its Permission is readable.
     Present,
-    /// The Session or branch is gone.
     Gone,
-    /// The Session service could not be read; the next check tries again.
     Unknown,
 }
 
-/// Executes one stage of a run.
-///
-/// The engine owns dispatch, records, replay and cancellation. A runner creates
-/// or attaches to one stage Session, delivers its input, waits for it, and
-/// reports how it settled. The engine writes the launch identity and the run's
-/// effective policy between [`StageRunner::launch`] and
-/// [`StageRunner::deliver`], so neither call may deliver the input itself.
-/// `cancel` is cancelled when the run stops, when the stage deadline passes, or
-/// when the run's attempt is abandoned; a runner that observes it should cancel
-/// its Session and answer [`StageError::Cancelled`], or [`StageError::Lost`]
-/// when the owner cannot confirm the release.
 pub trait StageRunner: Send + Sync {
-    /// Creates or attaches to the stage Session, before its input is written.
-    ///
-    /// With a `prior` reference that recorded a Session the runner attaches to
-    /// it and answers [`StageLaunch::Absent`] when it no longer exists; it must
-    /// not create a second Session in that case. A prior without a Session is
-    /// launched again under the same submission id, so the Sessions face
-    /// answers the child it already created, if any.
     fn launch<'a>(
         &'a self,
         request: StageRequest,
@@ -356,12 +251,6 @@ pub trait StageRunner: Send + Sync {
         cancel: CancellationToken,
     ) -> StageFuture<'a, StageLaunch>;
 
-    /// Writes the stage input to a launched or attached child and waits for the
-    /// line to publish it.
-    ///
-    /// The engine calls this only after it recorded the child's identity and
-    /// the run's effective policy, so a delivery that cannot be confirmed keeps
-    /// the child for reconciliation instead of discarding it.
     fn deliver<'a>(
         &'a self,
         request: StageRequest,
@@ -369,11 +258,6 @@ pub trait StageRunner: Send + Sync {
         cancel: CancellationToken,
     ) -> StageFuture<'a, Result<(), StageError>>;
 
-    /// Releases a child this stage created or attached to, withdrawing its
-    /// input and stopping its line; answers whether the owner confirmed both.
-    ///
-    /// The engine calls this when it cannot hand the input to the child. The
-    /// default reports a runner that owns no child to release.
     fn release<'a>(&'a self, session: StageSession) -> StageFuture<'a, bool> {
         Box::pin(async move {
             let _ = session;
@@ -381,51 +265,33 @@ pub trait StageRunner: Send + Sync {
         })
     }
 
-    /// Waits for a launched or attached stage to settle.
     fn settle<'a>(
         &'a self,
         session: StageSession,
         cancel: CancellationToken,
     ) -> StageFuture<'a, Result<String, StageError>>;
 
-    /// Whether a tool-started run's starting branch is still present and
-    /// readable.
-    ///
-    /// The engine checks this before it admits a stage and before it writes a
-    /// terminal record. The default reports a runner that keeps no such
-    /// reference; the Session-backed runner reads the branch's Permission.
     fn starter<'a>(&'a self, _starter: &'a SessionRef) -> StageFuture<'a, StarterStatus> {
         Box::pin(async { StarterStatus::Present })
     }
 }
 
-/// A progress annotation: display only, never written to the run archive and
-/// never replayed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProgressEvent {
     Log(String),
     Phase(String),
 }
 
-/// Display-only notifications for one run.
-///
-/// The archive is written before any of these are called. Every method has an
-/// empty default so a run needs no observer.
 pub trait RunObserver: Send + Sync {
-    /// Amends the terminal run record before it is written.
     fn terminal(&self, _run: &mut RunRecord, _outcome: &RunOutcome) {}
 
-    /// Called after an activity record is written.
     fn activity(&self, _activity: &ActivityRecord) {}
 
-    /// Called for one progress annotation.
     fn progress(&self, _run_id: &str, _event: &ProgressEvent) {}
 
-    /// Called after a run record whose state changed was written.
     fn run_changed(&self, _run: &RunRecord) {}
 }
 
-/// Executes scripts of one product directory's run archive.
 pub struct RunEngine {
     archive: Arc<RunArchive>,
     runner: Arc<dyn StageRunner>,
@@ -437,8 +303,6 @@ impl RunEngine {
         Self::with_archive(Arc::new(RunArchive::new(product)), runner)
     }
 
-    /// Runs scripts of the archive the owner already holds, so run-record
-    /// writes and control requests share one set of locks.
     pub fn with_archive(archive: Arc<RunArchive>, runner: Arc<dyn StageRunner>) -> Self {
         Self {
             archive,
@@ -456,11 +320,6 @@ impl RunEngine {
         &self.archive
     }
 
-    /// Whether a tool-started run's starting branch is gone.
-    ///
-    /// A management-started run names no starter and is never stopped by a
-    /// branch close. An unreadable Sessions service answers unknown, so the
-    /// caller keeps its current state and the next check tries again.
     pub async fn starter_gone(&self, run: &RunRecord) -> bool {
         let Some(starter) = starter_of(run) else {
             return false;
@@ -468,11 +327,6 @@ impl RunEngine {
         self.runner.starter(&starter).await == StarterStatus::Gone
     }
 
-    /// Runs one attempt of `run_id` to settlement and returns how it ended.
-    ///
-    /// A `running` run is executed; a `paused` run is resumed by replaying its
-    /// snapshot; a `stopping` run is settled as `stopped`. Every other state
-    /// reports [`EngineError::RunNotActive`] without writing.
     pub async fn execute(
         &self,
         run_id: &str,
@@ -538,12 +392,6 @@ impl RunEngine {
         self.settle(run, outcome, control)
     }
 
-    /// Writes the attempt's outcome against the current record.
-    ///
-    /// The decision is taken under the run's own lock: a control accepted
-    /// while the attempt settled its stages must decide the final state, so a
-    /// pause cannot overwrite `stopping`, and one accepted stop settles once
-    /// as `stopped`.
     fn settle(
         &self,
         run: RunRecord,
@@ -558,7 +406,6 @@ impl RunEngine {
         })
     }
 
-    /// Writes the outcome `outcome` that the run's lock decided.
     fn settle_locked(
         &self,
         mut run: RunRecord,
@@ -612,11 +459,6 @@ impl RunEngine {
         })
     }
 
-    /// Fails a run that never started its attempt.
-    ///
-    /// A tool-started run whose starting branch is gone is stopped instead:
-    /// no stage may run, and a stopped run writes no result and reports
-    /// nothing.
     async fn fail_run(
         &self,
         run: RunRecord,
@@ -658,7 +500,6 @@ impl RunEngine {
         )
     }
 
-    /// Writes and announces one settled run while its lock is held.
     fn commit(&self, mut run: RunRecord, outcome: RunOutcome) -> Result<RunOutcome, EngineError> {
         for observer in &self.observers {
             observer.terminal(&mut run, &outcome);
@@ -668,8 +509,6 @@ impl RunEngine {
         Ok(outcome)
     }
 
-    /// Announces a written run record, so an observer never reads a state the
-    /// archive does not hold yet.
     fn publish(&self, run: &RunRecord) {
         for observer in &self.observers {
             observer.run_changed(run);
@@ -704,11 +543,6 @@ impl AttemptOutcome {
     }
 }
 
-/// The outcome a settlement records once accepted control and the current
-/// record have decided it.
-///
-/// An accepted stop is final, so it wins over a completion or pause that raced
-/// it; a pause never overwrites a `stopping` or `stopped` record.
 fn decide(outcome: AttemptOutcome, current: &RunRecord, control: &RunControl) -> AttemptOutcome {
     if control.is_stop_requested()
         || matches!(current.state, RunState::Stopping | RunState::Stopped)
@@ -723,7 +557,6 @@ fn decide(outcome: AttemptOutcome, current: &RunRecord, control: &RunControl) ->
 
 struct Replay {
     next_call: u32,
-    /// The first call index this attempt must execute instead of reuse.
     live_from: u32,
     records: BTreeMap<u32, ActivityRecord>,
 }
@@ -735,7 +568,6 @@ struct Progress {
     log_bytes: usize,
 }
 
-/// The branch a tool-started run belongs to.
 fn starter_of(run: &RunRecord) -> Option<SessionRef> {
     match run.started_by {
         StartedBy::Tool => Some(SessionRef {
@@ -761,19 +593,10 @@ struct Attempt {
     replay: Mutex<Replay>,
     progress: Mutex<Progress>,
     stages: Mutex<Vec<JoinHandle<()>>>,
-    /// Serializes activity writes with the notification of each write, so an
-    /// announced order is the stored order.
     writes: Mutex<()>,
-    /// Serializes the attempt's first stage launch until its effective policy
-    /// is in the run record; siblings wait on it and then launch under the
-    /// recorded policy.
     first_launch: tokio::sync::Mutex<()>,
-    /// The starting branch of a tool-started run; a management-started run has
-    /// none and outlives any branch.
     starter: Option<SessionRef>,
-    /// The run's control, so a closed starter can stop the run permanently.
     control: RunControl,
-    /// Set once the starting branch is gone; every later admission refuses.
     starter_closed: AtomicBool,
     fault: AtomicBool,
 }
@@ -898,8 +721,6 @@ impl Attempt {
             result = &mut evaluation => Some(result),
         };
         drop(evaluation);
-        // The interrupt handler aborts a spinning script, so a cancelled signal
-        // can arrive in the same poll that returned the evaluation error.
         let stopped = control.is_stop_requested();
         let paused = self.pause.is_cancelled();
         let expired = timer.is_elapsed() || Instant::now() >= self.deadline;
@@ -907,8 +728,6 @@ impl Attempt {
             self.cancel.cancel();
         }
         self.settle_stages().await;
-        // A control accepted while the stages drained decides this attempt; a
-        // closed starting branch is a permanent stop of a tool-started run.
         if self.starter_closed.load(Ordering::Acquire) || control.is_stop_requested() {
             return AttemptOutcome::Stopped;
         }
@@ -981,8 +800,6 @@ impl Attempt {
         self.store(activity, true)
     }
 
-    /// Stores an activity update that changes no observable state, such as the
-    /// reservation of a child before its running record.
     fn write_silent(&self, activity: &ActivityRecord) -> bool {
         self.store(activity, false)
     }
@@ -1005,16 +822,6 @@ impl Attempt {
         }
     }
 
-    /// Records the effective policy of the first stage launch this run made.
-    ///
-    /// Every later stage is capped by it, so a change of the starting branch's
-    /// policy cannot raise a stage. Answers whether the cap is durable: a run
-    /// whose record already carries one, and a launch that reported no policy,
-    /// both count as recorded; a failed archive write does not.
-    ///
-    /// A Pause or Stop accepted while the launch was in flight does not stop
-    /// the write: the run keeps the state the control set, and the stage is not
-    /// handed an input before its cap is durable.
     fn adopt_policy(&self, policy: Option<PermissionPolicy>) -> bool {
         if self.policy_recorded() {
             return true;
@@ -1035,8 +842,6 @@ impl Attempt {
         })
     }
 
-    /// Whether the run record already carries the cap, including one written
-    /// by an earlier attempt of this run.
     fn policy_recorded(&self) -> bool {
         self.archive
             .read_run(&self.run_id)
@@ -1321,9 +1126,6 @@ impl Attempt {
             })
         };
         if !self.admit_starter().await {
-            // A recorded child outlives the admission check: release it and
-            // keep its id instead of overwriting the `running` record with a
-            // fresh one that names no Session.
             if prior
                 .as_ref()
                 .is_some_and(|prior| prior.session_id.is_some())
@@ -1370,9 +1172,6 @@ impl Attempt {
             return self.finish(dispatch, error);
         }
         if self.cancel.is_cancelled() {
-            // Stop releases the child this attempt will not settle. Pause is
-            // different: the admitted stage is allowed to receive its input and
-            // drain, then the run settles paused with a reusable result.
             let error = self.abandon(&session).await;
             dispatch.base.session_id = Some(session.session_id);
             return self.finish(dispatch, error);
@@ -1399,8 +1198,6 @@ impl Attempt {
         }
     }
 
-    /// Releases a child the engine cannot hand its input to: a confirmed
-    /// release is a cancellation, an unconfirmed one stays uncertain.
     async fn abandon(&self, session: &StageSession) -> StageError {
         if self.runner.release(session.clone()).await {
             StageError::Cancelled
@@ -1409,8 +1206,6 @@ impl Attempt {
         }
     }
 
-    /// Finishes a stage that was cancelled before it launched or attached,
-    /// keeping the child a previous attempt recorded.
     async fn cancel_prior(
         &self,
         mut dispatch: StageDispatch,
@@ -1428,8 +1223,6 @@ impl Attempt {
         self.finish(dispatch, error)
     }
 
-    /// Records a recorded child the Sessions face confirmed absent: the stage
-    /// is lost and is never dispatched again.
     fn lost(&self, mut dispatch: StageDispatch, prior: Option<&StageReference>) -> String {
         dispatch.base.state = ActivityState::Lost;
         dispatch.base.session_id = prior.and_then(|prior| prior.session_id.clone());
@@ -1445,8 +1238,6 @@ impl Attempt {
         ))
     }
 
-    /// Whether the attempt may admit a stage: a tool-started run needs its
-    /// starting branch, and a gone branch stops the run for good.
     async fn admit_starter(&self) -> bool {
         let Some(starter) = &self.starter else {
             return true;
@@ -1461,16 +1252,11 @@ impl Attempt {
         true
     }
 
-    /// Stops the run because its starting branch is gone. The stop is
-    /// permanent, so a pause that raced it cannot make the run resumable.
     fn close_starter(&self) {
         self.starter_closed.store(true, Ordering::Release);
         self.control.stop();
     }
 
-    /// Applies the branch-owned lifetime rule at the terminal write: a
-    /// tool-started run whose starting branch is gone settles `stopped`
-    /// instead of completing, failing or pausing.
     async fn terminal_starter(self: &Arc<Self>, outcome: AttemptOutcome) -> AttemptOutcome {
         if matches!(outcome, AttemptOutcome::Stopped) {
             return outcome;

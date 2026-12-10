@@ -1,18 +1,12 @@
-//! The bound side of one media call: a job's validated parameters become an
-//! aimux call, and what aimux returns becomes files in the job's work
-//! directory.
-//!
-//! Every option here is the one aimux declares for that model type; a
-//! provider's own keys travel in `params.providerOptions`, which is the
-//! namespaced map aimux already reads. Nothing reads or writes a credential.
-
-use aimux_core::image_model::{
+use aimux_provider::image_model::{
     ImageCallOptions, ImageFile, ImageFileData, ImageOutputs, ImageResult,
 };
-use aimux_core::shared::{AspectRatio, SharedProviderOptions, Size};
-use aimux_core::speech_model::{AudioData, SpeechCallOptions, SpeechResult};
-use aimux_core::transcription_model::{AudioInput, TranscriptionCallOptions, TranscriptionResult};
-use aimux_core::video_model::{
+use aimux_provider::shared::{AspectRatio, SharedProviderOptions, Size};
+use aimux_provider::speech_model::{AudioData, SpeechCallOptions, SpeechResult};
+use aimux_provider::transcription_model::{
+    AudioInput, TranscriptionCallOptions, TranscriptionResult,
+};
+use aimux_provider::video_model::{
     VideoCallOptions, VideoData, VideoFile, VideoFileData, VideoFrameImage, VideoFrameType,
     VideoResult,
 };
@@ -22,8 +16,6 @@ use std::path::{Path, PathBuf};
 
 use crate::vendor::{Binding, Package};
 
-/// The `data` a transcription puts on its task result, and the file that
-/// carries the same text (A.1).
 pub fn transcription_data(result: &TranscriptionResult) -> Value {
     let segments: Vec<Value> = result
         .segments
@@ -45,23 +37,12 @@ pub fn transcription_data(result: &TranscriptionResult) -> Value {
     Value::Object(data)
 }
 
-/// Seconds as whole milliseconds, rounded: 1.2345 s is 1235 ms.
 fn milliseconds(seconds: f64) -> i64 {
     (seconds * 1000.0).round() as i64
 }
 
-/// The inline format the compatible image binding asks its gateway for by
-/// default, and the only `response_format` an image job may carry on it:
-/// the package reads `data[].b64_json` alone. On the routes that answer
-/// inline bytes without the field even this value is stripped before the
-/// wire (see `image_options`).
 pub(crate) const INLINE_FORMAT: &str = "b64_json";
 
-/// Whether an image job's caller-chosen response format is one the binding
-/// can consume. A caller's `response_format` on the compatible binding is
-/// refused unless it names the inline format itself: any other answer — `url`
-/// above all — is a shape the package cannot read, so the refusal happens
-/// before the request rather than after a billed generation.
 pub(crate) fn check_image_response_format(
     job: &Job,
     binding: &Binding,
@@ -84,7 +65,6 @@ pub(crate) fn check_image_response_format(
     )))
 }
 
-/// One image call's options.
 pub fn image_options(job: &Job, binding: &Binding) -> Result<ImageCallOptions, AdapterError> {
     check_image_response_format(job, binding)?;
     let params = &job.params;
@@ -113,22 +93,6 @@ pub fn image_options(job: &Job, binding: &Binding) -> Result<ImageCallOptions, A
             .or_default()
             .insert(key.into(), Value::String(format.into()));
     }
-    // The compatible fallback's package reads inline bytes alone, so the
-    // binding asks its gateway for them by default: the field travels in the
-    // provider options the package forwards, and a caller's own
-    // `response_format` — the inline format alone passes the check above —
-    // wins over the default on every other route. The inline-answering ids
-    // send nothing instead (the OpenAI package's rule, applied after the
-    // vendor namespace): they answer bytes without the field, and a strict
-    // GPT Image endpoint rejects its presence, so the caller's own copy of
-    // the redundant inline value is stripped with the default — the answer
-    // is the same bytes. The relay never reaches here because its image
-    // binding is the openai one, which asks on its own. The routes this
-    // omission reaches are only the verified ones: `vendor::binding`
-    // refuses the inline-answering ids on a created provider's UUID, whose
-    // unverified gateway may ignore the field and answer `data[].url`
-    // alone — a shape the package still cannot read, because the upstream
-    // package has no download for it.
     if binding.package == crate::vendor::Package::OpenaiCompatible {
         if crate::vendor::answers_inline_bytes_by_default(&job.model.model_id) {
             options
@@ -165,15 +129,10 @@ pub fn image_options(job: &Job, binding: &Binding) -> Result<ImageCallOptions, A
     Ok(options)
 }
 
-/// The requested `outputFormat`, for naming an output whose bytes name none.
 pub fn requested_format(job: &Job) -> Option<&str> {
     text(&job.params, "outputFormat")
 }
 
-/// Whether the binding is one of the two native video routes: their
-/// packages read tiered resolutions and an adaptive ratio through their own
-/// provider options rather than the pixel size and the parsed aspect ratio
-/// the compatible family takes.
 fn native_video_route(binding: &Binding) -> bool {
     matches!(
         binding.package,
@@ -187,7 +146,6 @@ fn native_video_route(binding: &Binding) -> bool {
     )
 }
 
-/// One video call's options.
 pub fn video_options(job: &Job, binding: &Binding) -> Result<VideoCallOptions, AdapterError> {
     let params = &job.params;
     let native = native_video_route(binding);
@@ -210,9 +168,6 @@ pub fn video_options(job: &Job, binding: &Binding) -> Result<VideoCallOptions, A
     options.seed = integer(params, "seed")?;
     options.generate_audio = boolean(params, "generateAudio")?;
     options.provider_options = provider_options(params, binding);
-    // The native routes carry no pixel parser: their resolution is the
-    // package's own tier string, so it travels in the provider options the
-    // package reads, under the caller's explicit copy of the same key.
     match (native, text(params, "resolution")) {
         (true, Some(resolution)) => {
             options
@@ -230,10 +185,6 @@ pub fn video_options(job: &Job, binding: &Binding) -> Result<VideoCallOptions, A
                 .map_err(invalid_input)?;
         }
     }
-    // `adaptive` is the packages' own wire value for a frame-driven ratio,
-    // so it bypasses the `{w}:{h}` parser the compatible family's spelling
-    // keeps; a numeric ratio travels the parsed `aspect_ratio` path both
-    // packages map onto the same wire key.
     match (
         native && text(params, "aspectRatio") == Some("adaptive"),
         text(params, "aspectRatio"),
@@ -253,11 +204,6 @@ pub fn video_options(job: &Job, binding: &Binding) -> Result<VideoCallOptions, A
                 .map_err(invalid_input)?;
         }
     }
-    // The last frame is named by value: the file of that name leaves the
-    // job's files, and any other string is the frame's own URL or data URI.
-    // What stays in the files is the frame candidates, first of them the
-    // first frame — a job whose last frame sorts first would otherwise send
-    // the same bytes in both roles.
     let mut remaining: Vec<&dim_modality::JobFile> = job.files.iter().collect();
     let mut last_frame = None;
     if let Some(named) = text(params, "lastFrame") {
@@ -295,7 +241,6 @@ pub fn video_options(job: &Job, binding: &Binding) -> Result<VideoCallOptions, A
     Ok(options)
 }
 
-/// One speech call's options.
 pub fn speech_options(job: &Job, binding: &Binding) -> Result<SpeechCallOptions, AdapterError> {
     let params = &job.params;
     let text_body =
@@ -319,7 +264,6 @@ pub fn speech_options(job: &Job, binding: &Binding) -> Result<SpeechCallOptions,
     Ok(options)
 }
 
-/// One transcription call's options.
 pub fn transcription_options(
     job: &Job,
     binding: &Binding,
@@ -353,11 +297,6 @@ pub fn transcription_options(
     Ok(options)
 }
 
-/// The caller's provider options, under the package's own namespace.
-///
-/// `params.providerOptions` is aimux's namespaced map when it carries the
-/// package's key, and otherwise the package's own options: a caller never has
-/// to know that Black Forest Labs calls its namespace `blackForestLabs`.
 fn provider_options(params: &Value, binding: &Binding) -> SharedProviderOptions {
     let mut options = SharedProviderOptions::new();
     let Some(object) = params.get("providerOptions").and_then(Value::as_object) else {
@@ -430,7 +369,6 @@ fn invalid_input(message: String) -> AdapterError {
     AdapterError::invalid_input(message)
 }
 
-/// The files one image call produced.
 pub fn image_output(
     result: ImageResult,
     work_dir: &Path,
@@ -471,7 +409,6 @@ pub fn image_output(
     Ok(files)
 }
 
-/// The file one speech call produced.
 pub fn speech_output(
     result: SpeechResult,
     work_dir: &Path,
@@ -500,7 +437,6 @@ pub fn speech_output(
     }])
 }
 
-/// The file one transcription produced: the text, as A.1's `transcript.txt`.
 pub fn transcription_output(
     result: &TranscriptionResult,
     work_dir: &Path,
@@ -514,15 +450,11 @@ pub fn transcription_output(
     }])
 }
 
-/// One video a provider returned as a URL: the adapter downloads it itself so
-/// a large video streams to disk.
 pub struct VideoLink {
     pub url: String,
     pub media_type: String,
 }
 
-/// The files one video call produced, and the URLs the caller must download
-/// itself.
 pub fn video_output(
     result: &VideoResult,
     work_dir: &Path,
@@ -572,13 +504,10 @@ fn video_file(
     })
 }
 
-/// The name one video is written under.
 pub fn video_name(index: usize, media_type: &str) -> String {
     format!("video-{index}.{}", video_extension(media_type))
 }
 
-/// A video's media type: aimux names `video/mp4` when a provider reports none
-/// or a generic type, and a record must not say `application/octet-stream`.
 fn video_media_type(media_type: &str) -> String {
     match media_type {
         "" | "application/octet-stream" => "video/mp4".to_owned(),
@@ -586,7 +515,6 @@ fn video_media_type(media_type: &str) -> String {
     }
 }
 
-/// Writes `bytes` as `name` inside `work_dir`.
 pub fn write(work_dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, AdapterError> {
     let path = work_dir.join(name);
     std::fs::write(&path, bytes).map_err(|error| {
@@ -595,8 +523,6 @@ pub fn write(work_dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, Adapt
     Ok(path)
 }
 
-/// The extension and media type of an image, from its bytes (A.2): a provider
-/// that ignores the requested format is named by what it returned.
 pub fn image_kind(bytes: &[u8], requested: Option<&str>) -> (&'static str, &'static str) {
     if let Ok(format) = image::guess_format(bytes) {
         let extension = format.extensions_str().first().copied().unwrap_or("bin");
@@ -613,10 +539,6 @@ fn requested_image_kind(requested: Option<&str>) -> (&'static str, &'static str)
     }
 }
 
-/// The extension and media type of audio, from its signature.
-///
-/// Only the formats the parameters allow are covered; pcm has no signature, so
-/// it is taken as requested.
 pub fn audio_kind(bytes: &[u8], requested: Option<&str>) -> (&'static str, &'static str) {
     if bytes.starts_with(b"OggS") {
         return ("ogg", "audio/ogg");
@@ -627,8 +549,6 @@ pub fn audio_kind(bytes: &[u8], requested: Option<&str>) -> (&'static str, &'sta
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         return ("wav", "audio/wav");
     }
-    // ADTS AAC: a sync word of `0xFFF` with the two bits that name the layer
-    // clear, before MPEG audio's own sync check.
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] & 0xF6 == 0xF0 {
         return ("aac", "audio/aac");
     }
@@ -647,8 +567,6 @@ pub fn audio_kind(bytes: &[u8], requested: Option<&str>) -> (&'static str, &'sta
     }
 }
 
-/// The extension and media type of a video, from the media type its provider
-/// reported.
 fn video_extension(media_type: &str) -> &'static str {
     match media_type {
         "video/webm" => "webm",
@@ -660,9 +578,8 @@ fn video_extension(media_type: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aimux_core::transcription_model::TranscriptionSegment;
+    use aimux_provider::transcription_model::TranscriptionSegment;
 
-    /// Seconds become whole milliseconds, rounded: A10's transcription shape.
     #[test]
     fn transcription_segments_round_to_milliseconds() {
         assert_eq!(milliseconds(1.2345), 1235);
@@ -683,7 +600,7 @@ mod tests {
             duration_in_seconds: Some(2.5),
             warnings: Vec::new(),
             request: None,
-            response: aimux_core::transcription_model::TranscriptionResponse::default(),
+            response: aimux_provider::transcription_model::TranscriptionResponse::default(),
             provider_metadata: None,
         };
         let data = transcription_data(&result);

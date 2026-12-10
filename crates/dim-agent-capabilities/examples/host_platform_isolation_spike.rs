@@ -1,5 +1,3 @@
-//! Exercise OS isolation through the existing process host, without product bindings.
-
 #[cfg(target_os = "macos")]
 mod macos {
     use dim_agent_capabilities::host_platform::{

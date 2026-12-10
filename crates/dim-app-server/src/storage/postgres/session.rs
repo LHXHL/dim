@@ -20,7 +20,6 @@ fn now_ms() -> Result<i64> {
         .map_err(|e| AgentError::Storage(e.to_string()))
 }
 
-/// Used by both the standalone Timeline face and the owned Session transaction.
 pub(super) async fn insert_session(
     db: &PostgresStorage,
     tx: &Transaction<'_>,
@@ -30,7 +29,6 @@ pub(super) async fn insert_session(
     origin: SessionOrigin,
 ) -> Result<()> {
     dim_agent_runtime::check_new_session_id(id)?;
-    // Serialize admissions of two spellings even when the row does not exist yet.
     tx.query_one(
         "SELECT pg_advisory_xact_lock(hashtextextended(lower($1 COLLATE \"C\"), 0))",
         &[&id],
@@ -93,8 +91,6 @@ pub(super) async fn insert_session(
     catalog::create(tx, id, &parsed).await
 }
 
-/// The user-facing delete preserves a published launch identity. A failed
-/// creation releases the pending launch claim in its rollback transaction.
 pub(super) async fn delete_session(
     tx: &Transaction<'_>,
     id: &str,
@@ -327,7 +323,6 @@ impl PostgresStorage {
         field: &str,
         value: Option<&str>,
     ) -> Result<()> {
-        // PostgreSQL jsonb cannot represent escaped NULs in valid Session prompts.
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(db_error)?;
         let row = tx
@@ -610,7 +605,6 @@ mod tests {
             system_prompt: "preserve\0prompt".into(),
             ..Default::default()
         };
-        // The missing launch reservation fails after the owner and worktree writes.
         let failure = store
             .create_owned_session_with_launch(
                 &id,

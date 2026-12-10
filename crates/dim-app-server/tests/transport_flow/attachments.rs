@@ -1,5 +1,3 @@
-//! A re-attach replaces the subscription without a delivery gap, and a detach
-//! settles the subscription it ends before its reply (#982, #1118).
 use super::*;
 use dim_agent_capabilities::session_broadcast::SessionNotice;
 use std::collections::HashSet;
@@ -12,7 +10,6 @@ fn notice(data: &str) -> SessionNotice {
     }
 }
 
-/// Creates a Session with one finished turn and leaves it idle.
 async fn historical(client: &mut Client) -> String {
     let created = client.rpc("session.create", create(json!([]))).await;
     assert_ok(&created);
@@ -36,10 +33,6 @@ async fn wait(signal: &tokio::sync::Notify, what: &str) {
         .unwrap_or_else(|_| panic!("deadline waiting for {what}"));
 }
 
-/// The reply says the teardown happened: the `follow` task is held open, so
-/// the detach cannot reply until the hold is released, and the Session's use
-/// is released with it. `DIM_TEST_ATTACH_CYCLES` repeats the round for the
-/// optional RSS measurement; the assertions hold for every round.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_detach_settles_its_subscription_before_the_reply() {
     let (server, _) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
@@ -76,8 +69,6 @@ async fn a_detach_settles_its_subscription_before_the_reply() {
     server.join().await.unwrap();
 }
 
-/// A re-attach that fails before it registers its listener keeps the previous
-/// subscription: its use stays, and it still delivers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_attach_failure_before_registration_keeps_the_previous_subscription() {
     let (server, _) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
@@ -104,10 +95,6 @@ async fn an_attach_failure_before_registration_keeps_the_previous_subscription()
     server.join().await.unwrap();
 }
 
-/// Re-attaching while a turn streams is continuous: the events committed
-/// between the new pin and the new listener reach this connection. The
-/// previous subscription is held open through its retirement, so the events
-/// the turn commits when it is stopped fall in that window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_re_attach_while_a_turn_streams_loses_no_event() {
     let (server, _) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;

@@ -1,16 +1,3 @@
-//! Services by name ([How Dim uses rutis §3](../../../docs/design/rutis-usage.md#3-services-by-name)).
-//!
-//! A service is a name in one group: the process, [`SESSION_GROUP`] or
-//! [`BRANCH_GROUP`]. The catalog holds each name once with its group. A Rust
-//! part is a rutis `host::DynPlugin` that keeps the keys of the services it
-//! depends on, declares them in `injects` and reads them with `require_at`
-//! in `apply`. [`Names`] gives those keys: the Rust binding takes a service's name from its type, as
-//! `#[rutis::service]` does (`TimelineTree` is `timelineTree`), its group from
-//! the catalog, and its key for each copy from the instances the copy runs in.
-//! A part therefore names no group: where its row is placed decides, and a
-//! row placed outside a group one of its names belongs to fails at
-//! composition, naming that group.
-
 use crate::*;
 use rutis::Error;
 use rutis::host::{ErrorKind, InstanceId, Key};
@@ -20,14 +7,10 @@ use rutis_loader::resolve::Build;
 use std::any::{TypeId, type_name};
 use std::result::Result;
 
-/// The service name of the Rust type `T`: its type name with the first word
-/// lowercased, as `#[rutis::service]` names a type (`Timeline` is
-/// `timeline`, `dyn LoopState` `loopState`, `HTTPClient` `httpClient`).
 pub fn name_of<T: ?Sized>() -> String {
     name_of_type(type_name::<T>())
 }
 
-/// [`name_of`] for a type known by its name ([`rutis::TypeKey::type_name`]).
 pub fn name_of_type(full: &str) -> String {
     let full = full.trim_prefix("dyn ");
     let path = full.split(['<', ' ']).next().unwrap_or(full);
@@ -52,14 +35,6 @@ pub fn name_of_type(full: &str) -> String {
         .collect()
 }
 
-/// Registers the name of `T` in `group`, or at the process for `None`.
-/// Registering it again in the same group does nothing, so each crate's
-/// list of names can be applied by every installer that needs it.
-///
-/// # Panics
-///
-/// When the name is already registered in another group: a name belongs to
-/// one group.
 pub fn register<T: ?Sized + Send + Sync + 'static>(
     catalog: &mut ServiceCatalog,
     group: Option<&str>,
@@ -88,8 +63,6 @@ pub fn register<T: ?Sized + Send + Sync + 'static>(
     };
 }
 
-/// A catalog for an assembly, holding the runtime's own names. Every name it
-/// does not register is shared across languages.
 pub fn catalog() -> ServiceCatalog {
     let mut catalog = ServiceCatalog::new();
     register::<crate::PartRegistry>(&mut catalog, None);
@@ -106,30 +79,22 @@ pub fn catalog() -> ServiceCatalog {
     catalog.register_shared_instance("timelineContext", BRANCH_GROUP);
     register::<Dispatcher>(&mut catalog, branch);
     register::<BranchLifecycle>(&mut catalog, branch);
-    register::<dyn LoopState>(&mut catalog, branch);
-    register::<dyn ConfigureControl>(&mut catalog, branch);
     catalog
 }
 
-/// Where one copy of a part runs, to find the keys of the names it depends
-/// on.
 pub struct Names<'a> {
     catalog: &'a ServiceCatalog,
     place: Place<'a>,
     faces: Option<&'a crate::Faces>,
 }
 enum Place<'a> {
-    /// A copy running in these instances.
     Copy(&'a Build),
-    /// The composition check of a part placed inside `groups`; keys use a
-    /// placeholder instance.
     Check {
         groups: &'a [&'a str],
         instance: Option<InstanceId>,
     },
 }
 impl<'a> Names<'a> {
-    /// The names of a copy running in `build`'s instances.
     pub fn copy(catalog: &'a ServiceCatalog, build: &'a Build) -> Self {
         Self {
             catalog,
@@ -137,8 +102,6 @@ impl<'a> Names<'a> {
             faces: None,
         }
     }
-    /// The names of a copy running in `build`'s instances, rejecting the
-    /// internal faces a leaf cannot borrow (#1289).
     pub fn copy_with_faces(
         catalog: &'a ServiceCatalog,
         build: &'a Build,
@@ -150,8 +113,6 @@ impl<'a> Names<'a> {
             faces: Some(faces),
         }
     }
-    /// The composition check of a part placed inside `groups`, innermost
-    /// first; `instance` stands in for each of them (none at the process).
     pub fn check(
         catalog: &'a ServiceCatalog,
         groups: &'a [&'a str],
@@ -163,7 +124,6 @@ impl<'a> Names<'a> {
             faces: None,
         }
     }
-    /// The instance of the enclosing `group` the copy runs in.
     pub fn instance(&self, group: &str) -> Result<InstanceId, Error> {
         match &self.place {
             Place::Copy(build) => build.instance(group),
@@ -173,7 +133,6 @@ impl<'a> Names<'a> {
             Place::Check { .. } => Err(outside(group)),
         }
     }
-    /// The key of `T`'s name for this copy.
     fn reject_internal(&self, name: &str) -> Result<(), Error> {
         if let Some(reason) = self.faces.and_then(|faces| faces.reason(name)) {
             return Err(rutis::Error::from(ErrorKind::PluginFailed(
@@ -215,17 +174,9 @@ impl<'a> Names<'a> {
         };
         Ok(Key::of().instance(instance))
     }
-    /// Whether the assembly names `T`: a part whose dependency on it is
-    /// optional includes it only then ([`Self::when`]). A name shared across
-    /// languages is named too: its face is what a part of another language
-    /// provides there.
     pub fn registered<T: ?Sized + 'static>(&self) -> bool {
         named(self.catalog, &name_of::<T>())
     }
-    /// The key of the service `name` as the catalog keys it for this copy.
-    /// A name that crosses languages is at its dispatcher's key, so `T` is
-    /// then `dyn HostDispatch`: there a provider of any language is found.
-    /// [`Self::key`] is the form for a name registered with a Rust type.
     pub fn named<T: ?Sized + 'static>(&self, name: &str) -> Result<Key<T>, Error> {
         self.reject_internal(name)?;
         let failed = |message: String| rutis::Error::from(ErrorKind::PluginFailed(message.into()));
@@ -271,9 +222,6 @@ impl<'a> Names<'a> {
         }
         Ok(typed)
     }
-    /// The key of this branch's state cell of type `S`, which the Session
-    /// and branch facades read (`Session::get`/`on`). State cells are keyed
-    /// by type in their branch, not named; only a branch part provides one.
     pub fn state_cell<S: Clone + Send + Sync + 'static>(&self) -> Result<Key<StateCell<S>>, Error> {
         let instance = self.instance(BRANCH_GROUP).map_err(|_| {
             rutis::Error::from(ErrorKind::PluginFailed(
@@ -286,8 +234,6 @@ impl<'a> Names<'a> {
         })?;
         Ok(Key::of().instance(instance))
     }
-    /// A name registered for a Rust service of another type is a programming
-    /// error; a shared name crosses languages and has no Rust type here.
     fn check_type<T: ?Sized + 'static>(
         &self,
         name: &str,
@@ -306,10 +252,6 @@ impl<'a> Names<'a> {
         )))
     }
 }
-/// Whether the catalog holds an entry for `name`. [`registered_key`] cannot
-/// answer it: every name the catalog does not register is still shared by
-/// name, at the key a registered shared name has. A name outside this copy's
-/// instances is named too.
 fn named(catalog: &ServiceCatalog, name: &str) -> bool {
     !matches!(
         rutis_loader::resolve::ExprScope::new(None, catalog).has(name),
@@ -317,10 +259,6 @@ fn named(catalog: &ServiceCatalog, name: &str) -> bool {
     )
 }
 
-/// The catalog's key for `name` outside any instance, or `UnknownService`
-/// when the host did not register the name: rutis shares every name it does
-/// not register, at `host_key(name)`, so that key alone says nothing was
-/// registered. A name Dim registers as shared is read with [`Names::named`].
 pub fn registered_key(
     catalog: &ServiceCatalog,
     name: &str,
@@ -343,15 +281,12 @@ fn misplaced(name: &str, group: &str) -> Error {
     ))
 }
 
-/// Fails unless the catalog registers `T`'s name in `group`: what a facade
-/// reads of a Session or branch is a service of that group.
 pub(crate) fn in_group<T: ?Sized + 'static>(
     catalog: &ServiceCatalog,
     group: &str,
 ) -> crate::Result<()> {
     named_in_group(catalog, &name_of::<T>(), group)
 }
-/// [`in_group`] for a name.
 pub(crate) fn named_in_group(
     catalog: &ServiceCatalog,
     name: &str,
@@ -372,7 +307,6 @@ mod tests {
     #[test]
     fn names_follow_the_service_macro() {
         assert_eq!(name_of::<Timeline>(), "timeline");
-        assert_eq!(name_of::<dyn LoopState>(), "loopState");
         assert_eq!(name_of::<dyn TimelineStore>(), "timelineStore");
         assert_eq!(name_of::<StateCell<u8>>(), "stateCell");
         struct HTTPClient;

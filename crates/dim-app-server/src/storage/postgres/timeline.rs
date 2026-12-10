@@ -60,7 +60,6 @@ pub(super) fn decode_id(uuid: bool, bytes: &[u8]) -> Result<String> {
         .map(str::to_owned)
         .map_err(|_| AgentError::Storage("invalid stored historical event id".into()))
 }
-// This projection is shared by ranges, ambiguous-commit reconciliation and logical queries.
 pub(super) const RECORDS: &str = "SELECT e.uuid_id,e.event_id,e.sequence,e.batch_end,e.created_at,e.tags,e.parent_call_id,e.trace,p.body,e.request_refs::text FROM timeline_events e JOIN timeline_payloads p USING(session_id,branch_id,sequence)";
 fn refs(row: &Row, index: usize) -> Result<request::Refs> {
     Ok(row
@@ -162,7 +161,6 @@ pub(crate) async fn insert_root(tx: &Transaction<'_>, id: &str) -> Result<()> {
     .map_err(db_error)?;
     Ok(())
 }
-// Appending, importing and forking all preserve the same event header, including query projections.
 const EVENT_COLUMNS: &str = "branch_id, sequence, batch_end, event_id, uuid_id, kind, created_at,
     tags, parent_call_id, trace, context_render, context_state, request_id, turn_id, call_id,
     nested_call_id, input_id, submission_id, task_id, op_event_id, call_event_id, approval_id,
@@ -204,9 +202,6 @@ static INSERT_EVENTS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| 
     )
 });
 
-// JSON numbers compare as integers or IEEE doubles in the query contract. For example, the
-// shortest decimal spelling of a large integral double may round to a *different* integer.
-// Preserve its exact integral value when comparing with an integer in a NUMERIC column.
 pub(super) fn numeric_literal(number: &serde_json::Number) -> String {
     if number.is_f64()
         && let Some(value) = number.as_f64()
@@ -611,7 +606,6 @@ pub(crate) async fn append_batch(
         return Ok(());
     };
     let last = events.last().unwrap().event.sequence;
-    // Importers can deliver multiple complete batches in one range. Never split a batch.
     let mut end = 0;
     for (expected, r) in (first..).zip(events) {
         if expected != r.event.sequence

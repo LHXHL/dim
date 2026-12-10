@@ -408,8 +408,6 @@ pub(crate) async fn import(
                         Ok(_) => {
                             valid.insert(id.clone(), value.clone());
                         }
-                        // The legacy home keeps this entry; the native store
-                        // receives only entries that decode.
                         Err(error) => {
                             record(
                                 owner,

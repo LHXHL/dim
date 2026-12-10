@@ -1,0 +1,152 @@
+{
+  "agent_store_format": [{"version": 48}],
+  "session_catalog": [{"session_id":"s1","updated_at_ms":1008,"preview":"Hi","cwd":"/work"}],
+  "settings_documents": [],
+  "providers": [],
+  "provider_selections": [],
+  "provider_imports": [],
+  "agents": [{"agent_id": "a1", "is_default": 1, "profile": {
+    "name": "Example", "description": "Example agent", "systemPrompt": "You are helpful.",
+    "tools": [], "model": {"providerId": "mock", "modelId": "deterministic"}
+  }}],
+  "agent_sessions": [{"session_id": "s1", "created_at_ms": 1000, "origin": "client", "config": {
+    "permissionPolicy": {"preset": "read-only", "allowedTools": [], "disallowedTools": []},
+    "cwd": "/work", "model": {"providerId": "mock", "modelId": "deterministic"},
+    "systemPrompt": "You are helpful.", "tools": [], "collaborationRole": "leader"
+  }}],
+  "session_owners": [{"session_id": "s1", "agent_id": "a1", "protocol_version": 3}],
+  "timeline_branches": [
+    {"session_id": "s1", "branch_id": "main", "info": {"id": "main"}, "sequence": 8},
+    {"session_id": "s1", "branch_id": "child", "info": {
+      "id": "child", "parent": "main", "branch_point": 7, "create_anchor": 8
+    }, "sequence": 3}
+  ],
+  "timeline_content": [
+    {"session_id": "s1", "hash": "59cdf8dcbefa00e8fa27452182332492a68dccb11804c2bd571c53f1750c4e69",
+     "kind": "message", "body": "{\"role\":\"user\",\"content\":\"Hi\"}"},
+    {"session_id": "s1", "hash": "eed2128b01236e0436f9b7ae565767c078e5e6f1d13dcacd51fa8399564c6288",
+     "kind": "system", "body": "\"You are helpful.\""},
+    {"session_id": "s1", "hash": "a081b4c298123f73baa9bc6dfd71782ef548fd8298a097b00eeea206f8d28ffe",
+     "kind": "node", "body": "{\"parent\":null,\"message\":{\"role\":\"user\",\"content\":\"Hi\"}}"},
+    {"session_id": "s1", "hash": "c5ef63e65386b0f98fd778a499f4c73964afe57473de5f71c8f727a9b1a166ea",
+     "kind": "node", "body": "{\"parent\":\"a081b4c298123f73baa9bc6dfd71782ef548fd8298a097b00eeea206f8d28ffe\",\"message\":{\"role\":\"assistant\",\"content\":\"Hello\"}}"},
+    {"session_id": "s1", "hash": "03e36a3f41a953b3d046e6ed7eb0b2c7da95c26a166402c5bce7970f55ec447d",
+     "kind": "node", "body": "{\"parent\":\"c5ef63e65386b0f98fd778a499f4c73964afe57473de5f71c8f727a9b1a166ea\",\"message\":{\"role\":\"user\",\"content\":\"Follow up\"}}"}
+  ],
+  "timeline_events": [
+    {"session_id": "s1", "branch_id": "main", "sequence": 1, "last_sequence": 1,
+     "event_id": "e1",
+     "kind": "input/message", "body": {"encoding": "event", "record": {
+       "event": {"id": "e1", "sequence": 1, "create_at": 1001, "type": "input", "name": "message", "data": {"user": {"content": [{"type": "text", "text": "Hi"}]}}},
+       "refs": null, "trace": null, "batch_end": 1
+     }}},
+    {"session_id": "s1", "branch_id": "main", "sequence": 2, "last_sequence": 2,
+     "event_id": "e2",
+     "kind": "input/consumed", "body": {"encoding": "event", "record": {
+       "event": {"id": "e2", "sequence": 2, "create_at": 1002, "type": "input", "name": "consumed",
+                 "data": {"input_id": "e1"}},
+       "refs": null, "trace": null, "batch_end": 2
+     }}},
+    {"session_id": "s1", "branch_id": "main", "sequence": 3, "last_sequence": 3,
+     "event_id": "e3",
+     "kind": "context/compaction", "body": {"encoding": "event", "record": {
+       "event": {"id": "e3", "sequence": 3, "create_at": 1003, "type": "context", "name": "compaction", "data": {
+         "turn_id": "t1", "request_id": "r1", "through": 2, "status": "completed",
+         "retain_from": "e2", "replacement": [{"role": "user", "content": "Earlier: greeting"}],
+         "strategy": "summary",
+         "diagnostics": {
+           "reason": "auto", "trigger": "threshold", "retainFrom": "e2",
+           "estimatedInputTokens": 1.0, "estimatedOutputTokens": 1.0,
+           "entriesReplaced": 0, "modelCallCount": 1, "durationMs": 1,
+           "strategy": {"kind": "summary", "summaryChars": 17, "estimatedSummaryTokens": 5,
+                        "chunkCount": 1, "compactedToolPayloadCount": 0, "droppedMessageCount": 0}
+         }
+       }},
+       "refs": null, "trace": null, "batch_end": 3
+     }}},
+    {"session_id": "s1", "branch_id": "main", "sequence": 4, "last_sequence": 4,
+     "event_id": "e4",
+     "kind": "model/call", "body": {"encoding": "event", "record": {
+       "event": {"id": "e4", "sequence": 4, "create_at": 1004, "type": "model", "name": "call", "data": {
+         "turn_id": "t1", "request_id": "r1", "request": {
+           "providerId": "mock", "modelId": "deterministic", "messages": []
+         }
+       }},
+       "refs": {"messages": ["59cdf8dcbefa00e8fa27452182332492a68dccb11804c2bd571c53f1750c4e69"],
+                "tools": null, "system": "eed2128b01236e0436f9b7ae565767c078e5e6f1d13dcacd51fa8399564c6288"},
+       "trace": null, "batch_end": 4
+     }}},
+    {"session_id": "s1", "branch_id": "main", "sequence": 5, "last_sequence": 6,
+     "kind": "step/text", "body": {
+       "encoding": "output", "turn_id": "t1", "request_id": "r1", "started_at": 1005,
+       "records": [
+         {"event": {"id": "e5", "sequence": 5, "create_at": 1005,
+           "type": "step", "name": "text", "data": {"delta": "He"}},
+          "refs": null, "trace": null, "batch_end": 6},
+         {"event": {"id": "e6", "sequence": 6, "create_at": 1006,
+           "type": "step", "name": "text", "data": {"delta": "llo"}},
+          "refs": null, "trace": null, "batch_end": 6}
+       ]
+     }},
+    {"session_id": "s1", "branch_id": "main", "sequence": 7, "last_sequence": 7,
+     "event_id": "e7",
+     "kind": "step/model-output-end", "body": {"encoding": "event", "record": {
+       "event": {"id": "e7", "sequence": 7, "create_at": 1007, "type": "step", "name": "model-output-end",
+                 "data": {"turn_id": "t1", "request_id": "r1", "status": "completed", "finish_reason": "end_turn"}},
+       "refs": null, "trace": null, "batch_end": 7
+     }}},
+    {"session_id": "s1", "branch_id": "main", "sequence": 8, "last_sequence": 8,
+     "event_id": "e8",
+     "kind": "branch/create", "body": {"encoding": "event", "record": {
+       "event": {"id": "e8", "sequence": 8, "create_at": 1008, "type": "branch", "name": "create", "data": {
+         "at": {"kind": "sequence", "sequence": 7},
+         "source": {"kind": "host", "operation_id": "op1"},
+         "branch": "child", "prompt": "Follow up"
+       }},
+       "refs": null, "trace": null, "batch_end": 8
+     }}},
+    {"session_id": "s1", "branch_id": "child", "sequence": 1, "last_sequence": 1,
+     "event_id": "child-e1",
+     "kind": "branch/start", "body": {"encoding": "event", "record": {
+       "event": {"id": "child-e1", "sequence": 1, "create_at": 1009, "type": "branch", "name": "start", "data": {
+         "parent": "main", "createEvent": 8
+       }},
+       "refs": null,
+       "trace": {"event_id": "child-e1", "original": {
+         "event": {"type": "branch", "name": "start", "data": {"parent": "main", "createEvent": 8}},
+         "refs": null
+       }, "steps": [{"handler": "example", "result": null}]},
+       "batch_end": 1
+     }}},
+    {"session_id": "s1", "branch_id": "child", "sequence": 2, "last_sequence": 2,
+     "event_id": "child-e2",
+     "kind": "input/message", "body": {"encoding": "event", "record": {
+       "event": {"id": "child-e2", "sequence": 2, "create_at": 1010, "type": "input", "name": "message",
+                 "data": {"user": {"content": [{"type": "text", "text": "Follow up"}]}}},
+       "refs": null, "trace": null, "batch_end": 2
+     }}},
+    {"session_id": "s1", "branch_id": "child", "sequence": 3, "last_sequence": 3,
+     "event_id": "child-e3",
+     "kind": "model/call", "body": {"encoding": "event", "record": {
+       "event": {"id": "child-e3", "sequence": 3, "create_at": 1011, "type": "model", "name": "call", "data": {
+         "turn_id": "t2", "request_id": "r2", "request": {
+           "providerId": "mock", "modelId": "deterministic", "messages": []
+         }
+       }},
+       "refs": {"list": "03e36a3f41a953b3d046e6ed7eb0b2c7da95c26a166402c5bce7970f55ec447d", "length": 3,
+                "tools": null, "system": "eed2128b01236e0436f9b7ae565767c078e5e6f1d13dcacd51fa8399564c6288"},
+       "trace": null, "batch_end": 3
+     }}}
+  ],
+  "timeline_snapshots": [{"session_id": "s1", "branch_id": "main", "sequence": 3,
+    "interpreter": "dim/context-projection/v1", "event_id": "e3",
+    "state": "{\"resume\":{\"branch_id\":\"main\",\"sequence\":2,\"event_id\":\"e2\"},\"state\":{\"retain_from\":\"e2\",\"prompts\":{\"entries\":[],\"revision\":null,\"system_revision\":null,\"system\":\"\",\"turns\":[],\"tasks\":[]},\"delivered\":[],\"inputs\":[[\"e1\",{\"user\":{\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}}]],\"configuration\":null,\"output\":[],\"open_tools\":[],\"output_open\":false}}"
+  }],
+  "session_files": [{"file_id": "0b4e7d2c-5a1f-4c3e-9f6a-2d8b1e7c4a90", "node": null, "writer": null}],
+  "session_file_owners": [{"session_id": "s1", "file_id": "0b4e7d2c-5a1f-4c3e-9f6a-2d8b1e7c4a90"}],
+  "session_grants": [{"session_id": "s1", "path": "/work/notes.md", "kind": "file", "mode": "write"}],
+  "session_output_owners": [{"session_id": "s1", "path": "/work/command-output/s1/exec.log"}],
+  "worktree_directories": [{"repository":"/repo/.git","root":"/repo-wt","last_used_at_ms": null}],
+  "session_worktrees": [{"session_id":"s1","repository":"/repo/.git","root":"/repo-wt","subtree":"/repo-wt"}],
+  "session_metadata": [{"session_id": "s1", "revision": 2, "title": "Example conversation", "title_source": "manual"}]
+}

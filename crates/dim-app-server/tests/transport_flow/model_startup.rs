@@ -86,16 +86,9 @@ async fn start(home: &Path) -> RunningServer {
         dim_agent_capabilities::model_provider::ModelProviderPlugin::process,
     );
     builder
-        .session_data_value(Arc::new(dim_agent_capabilities::permission::CommandRules(
-            Arc::new(dim_agent_capabilities::permission::NoCommandRules),
-        )))
-        .require_feature(
-            Feature::new("PromptRegistry").session("PromptRegistry", |names| {
-                Ok(Box::new(
-                    dim_agent_capabilities::prompt_registry::PromptRegistryPlugin::new(names)?,
-                ))
-            }),
-        )
+        .session_value(Arc::new(
+            dim_agent_capabilities::permission::PermissionRules::empty(),
+        ))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .require_feature(
@@ -103,6 +96,7 @@ async fn start(home: &Path) -> RunningServer {
                 Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
             }),
         );
+    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
     defaults::install_compaction(
         &mut builder,
         Arc::new(ProductContextModel),
@@ -333,13 +327,13 @@ async fn temporary_startup_connections_execute_all_formats_without_sharing_or_pe
                 .capabilities
                 .vision = true;
             session
-                .configure(
-                    dim_agent_runtime::ConfigureUpdate {
-                        model: Some(selection),
-                        ..Default::default()
-                    },
-                    "main",
-                )
+                .line("main")
+                .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+                .unwrap()
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    model: Some(selection),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
             let imported = client
@@ -433,7 +427,11 @@ async fn temporary_startup_connections_execute_all_formats_without_sharing_or_pe
                 );
             }
             let session = server.agent().unwrap().get_session(&sid).unwrap();
-            let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+            let state = session
+                .line("main")
+                .map(|owner| owner.get::<PromptSnapshot>())
+                .unwrap()
+                .unwrap();
             let encoded = serde_json::to_string(&state.configuration).unwrap();
             assert!(!encoded.contains(&credential), "{encoded}");
             assert!(encoded.contains("headerNames"), "{encoded}");
@@ -727,7 +725,8 @@ async fn startup_admission_rejects_unsafe_connections_and_ambiguous_models_witho
         .get_session(declared["result"]["sessionId"].as_str().unwrap())
         .unwrap();
     let snapshot = session
-        .get::<PromptSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.get::<PromptSnapshot>())
         .unwrap()
         .unwrap()
         .configuration
@@ -949,12 +948,6 @@ async fn temporary_startup_rebinds_after_restart_and_preserves_parent_cut_connec
         seen.lock().unwrap().last().unwrap().1["authorization"],
         "Bearer private-original"
     );
-    // The earlier `delegate-startup` request is detached work: Collaboration
-    // holds this Session from that request until its `collaboration/result`
-    // commits (idle unload R4, §5.1), and the result wakes a turn on `main`
-    // that runs after the hold is gone. `idle` excludes detached work, so no
-    // call above witnesses either the hold or that turn; the release below is
-    // due only once both are history, which is what this waits for.
     let mut changed = session.watch("main").unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -1034,7 +1027,11 @@ async fn temporary_startup_rebinds_after_restart_and_preserves_parent_cut_connec
         "Bearer private-original"
     );
     let session = server.agent().unwrap().get_session(&sid).unwrap();
-    let state = session.get::<PromptSnapshot>(&child_id).unwrap().unwrap();
+    let state = session
+        .line(&child_id)
+        .map(|owner| owner.get::<PromptSnapshot>())
+        .unwrap()
+        .unwrap();
     assert_eq!(state.configuration.unwrap().provider_id, original);
     submit(&mut client, &member, "main").await;
     session.close().await.unwrap();
@@ -1115,7 +1112,8 @@ async fn forks_and_new_sessions_retain_the_adopted_connection_after_the_source_c
             .await,
     );
     let adopted = source
-        .get::<PromptSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.get::<PromptSnapshot>())
         .unwrap()
         .unwrap()
         .configuration
@@ -1125,19 +1123,19 @@ async fn forks_and_new_sessions_retain_the_adopted_connection_after_the_source_c
         .extensions
         .insert("requestId".into(), json!("source-call"));
     source
-        .configure(
-            dim_agent_runtime::ConfigureUpdate {
-                model: Some(dim_agent_types::ModelSelection {
-                    provider_id: adopted.provider_id,
-                    model_id: adopted.model_id,
-                    capability_snapshot: adopted.capability_snapshot,
-                    config: adopted.config,
-                    metadata: Some(metadata),
-                }),
-                ..Default::default()
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(dim_agent_types::ModelSelection {
+                provider_id: adopted.provider_id,
+                model_id: adopted.model_id,
+                capability_snapshot: adopted.capability_snapshot,
+                config: adopted.config,
+                metadata: Some(metadata),
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
     for extra in [
@@ -1179,7 +1177,8 @@ async fn forks_and_new_sessions_retain_the_adopted_connection_after_the_source_c
         .unwrap()
         .to_owned();
     let adopted = source
-        .get::<PromptSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.get::<PromptSnapshot>())
         .unwrap()
         .unwrap()
         .configuration
@@ -1291,9 +1290,6 @@ async fn an_output_limit_above_the_window_is_adopted_with_the_derived_allowance(
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A compaction window below the floor of 32,000 or 10% of the capacity,
-/// when that is smaller, rises to the floor; a percentage resolves against
-/// the declared context window (ContextCompaction §5.1, #2235).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_compaction_window_resolves_percentages_and_floors() {
     let home = std::env::temp_dir().join(format!("dim-window-resolve-{}", uuid::Uuid::new_v4()));
@@ -1328,7 +1324,11 @@ async fn the_compaction_window_resolves_percentages_and_floors() {
         let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
         submit(&mut client, &sid, "main").await;
         let session = server.agent().unwrap().get_session(&sid).unwrap();
-        let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        let state = session
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             state
                 .configuration
@@ -1348,9 +1348,6 @@ async fn the_compaction_window_resolves_percentages_and_floors() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A large model window raises the floor to 32,000, and a window small enough
-/// that 10% of it is the floor resolves a small percentage against it
-/// (ContextCompaction §5.1, #2235).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_compaction_window_floor_scales_with_the_model_window() {
     let home = std::env::temp_dir().join(format!("dim-window-floor-{}", uuid::Uuid::new_v4()));
@@ -1386,7 +1383,11 @@ async fn the_compaction_window_floor_scales_with_the_model_window() {
         let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
         submit(&mut client, &sid, "main").await;
         let session = server.agent().unwrap().get_session(&sid).unwrap();
-        let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        let state = session
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             state
                 .configuration
@@ -1406,9 +1407,6 @@ async fn the_compaction_window_floor_scales_with_the_model_window() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A temporary route on the built-in `xai` provider is still an xAI
-/// destination: the route connection names the `xai` vendor package, so a GIF in
-/// the conversation becomes its reference while the PNG stays pixels.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_temporary_route_on_the_builtin_xai_takes_only_the_native_xai_image_formats() {
     use base64::Engine;
@@ -1533,9 +1531,6 @@ async fn a_temporary_route_on_the_builtin_xai_takes_only_the_native_xai_image_fo
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Asserts that both environment snapshots and the `input/applied` events the
-/// queue writes for them are published in `(after, through]`, once each, and
-/// returns the facts of that segment.
 async fn opening_snapshots(
     session: &dim_agent_runtime::Session,
     after: u64,
@@ -1578,7 +1573,6 @@ async fn opening_snapshots(
     events
 }
 
-/// The presence snapshots written on `main`.
 async fn presence_snapshots(session: &dim_agent_runtime::Session) -> usize {
     use dim_agent_capabilities::environment_clients::CLIENTS;
 
@@ -1597,9 +1591,6 @@ async fn presence_snapshots(session: &dim_agent_runtime::Session) -> usize {
         .count()
 }
 
-/// A child line's own history carries TimelineTree's identity input, and both
-/// environment snapshots follow it: they append once the line is published,
-/// after the input that opens it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_line_opens_with_its_identity_input_before_its_environment_snapshots() {
     use dim_agent_capabilities::environment_clients::CLIENTS;
@@ -1702,10 +1693,6 @@ async fn a_child_line_opens_with_its_identity_input_before_its_environment_snaps
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The environment snapshots are facts of the branch opening: `session.create`
-/// and a restore return only after both snapshots and the `input/applied`
-/// events the queue writes for them are committed and dispatched, so a
-/// temporary route is admitted without a `session.idle` in between (#2165).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_opened_branch_returns_its_environment_snapshots_and_admits_a_temporary_route() {
     let home = std::env::temp_dir().join(format!("dim-opening-{}", uuid::Uuid::new_v4()));
@@ -1826,9 +1813,6 @@ async fn an_opened_branch_returns_its_environment_snapshots_and_admits_a_tempora
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A restore returns with the opening snapshots dispatched, so a first attach
-/// adopts the connection's temporary route without a `session.idle` in between
-/// (#2165, `Connection::attach`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_attached_restored_branch_adopts_its_temporary_route_without_an_idle() {
     let home = std::env::temp_dir().join(format!("dim-attach-{}", uuid::Uuid::new_v4()));
@@ -1889,8 +1873,6 @@ async fn an_attached_restored_branch_adopts_its_temporary_route_without_an_idle(
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A fork also opens its line with both environment snapshots and their
-/// `input/applied` events, so `session.fork` returns with them published.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forked_line_opens_with_its_environment_snapshots() {
     let home = std::env::temp_dir().join(format!("dim-fork-{}", uuid::Uuid::new_v4()));
@@ -1926,9 +1908,6 @@ async fn a_forked_line_opens_with_its_environment_snapshots() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A branch whose opening sealed before the part mounted, here a `Connection`
-/// reload onto a live branch, writes its presence snapshot once from the first
-/// pass after activation and not again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reloaded_connection_writes_the_presence_snapshot_once() {
     let home = std::env::temp_dir().join(format!("dim-reload-{}", uuid::Uuid::new_v4()));
@@ -2001,10 +1980,6 @@ async fn a_reloaded_connection_writes_the_presence_snapshot_once() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The startup window's raise is one field with one spelling on every reply
-/// that carries it (#2235): the real admission and the real serialization of
-/// `session.model.preview`, `session.create` and `session.model.update` all
-/// answer `autoCompactWindowElevation`, the spelling the CLI's clients read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_startup_replies_share_one_elevation_spelling() {
     let home = std::env::temp_dir().join(format!("dim-elevation-wire-{}", uuid::Uuid::new_v4()));
@@ -2077,12 +2052,6 @@ async fn the_startup_replies_share_one_elevation_spelling() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A configured Fireworks route is admitted against the model ID the Session
-/// will use. The official URL with the bare Nemotron ID is still the bundled
-/// target and stays unavailable, while a deployment ID on that URL is a
-/// capable target. Ordinary create/model-change and startup use the same
-/// route, including a startup object that carries limits but no direct
-/// connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_availability_follows_the_configured_fireworks_route() {
     const MODEL: &str = "accounts/fireworks/models/nemotron-3-ultra-nvfp4";
@@ -2109,9 +2078,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
             .await,
     );
 
-    // The deployment target is a user model of the saved Provider, on the
-    // official URL; only its deployment ID distinguishes it from the
-    // serverless model.
     let management = client
         .rpc("provider.management", json!({"providerId":"fireworks"}))
         .await;
@@ -2129,7 +2095,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
             .await,
     );
 
-    // The supported default is selectable on the bundled route.
     let ordinary = client
         .rpc(
             "session.create",
@@ -2140,7 +2105,8 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
     let ordinary_id = ordinary["result"]["sessionId"].as_str().unwrap().to_owned();
     let ordinary_session = server.agent().unwrap().get_session(&ordinary_id).unwrap();
     let ordinary_state = ordinary_session
-        .get::<PromptSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.get::<PromptSnapshot>())
         .unwrap()
         .unwrap();
     assert!(
@@ -2155,7 +2121,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
         "an ordinary selection has no temporary route"
     );
 
-    // No route: the marked deployment id stays unavailable.
     let refused = client
         .rpc(
             "session.create",
@@ -2164,8 +2129,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
         .await;
     assert!(refused.get("error").is_some(), "{refused}");
 
-    // A route on the official URL still names the bundled target: the bare
-    // Nemotron ID stays unavailable.
     assert_ok(
         &client
             .rpc(
@@ -2183,7 +2146,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
         .await;
     assert!(bare_route.get("error").is_some(), "{bare_route}");
 
-    // The deployment ID on the same URL is the configured target.
     let created = client
         .rpc(
             "session.create",
@@ -2194,7 +2156,11 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
     let created_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let bound = |id: &str, expected: &str| {
         let session = server.agent().unwrap().get_session(id).unwrap();
-        let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        let state = session
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
+            .unwrap()
+            .unwrap();
         let model = &state.configuration.as_ref().unwrap();
         assert_eq!(model.model_id, expected);
         assert_ne!(model.provider_id, "fireworks");
@@ -2214,7 +2180,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
     };
     bound(&created_id, DEPLOYMENT);
 
-    // Model change on an ordinary Session uses the same route and target.
     assert_ok(
         &client
             .rpc(
@@ -2226,8 +2191,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
     );
     bound(&ordinary_id, DEPLOYMENT);
 
-    // Startup options without a direct connection are admitted on the same
-    // route and bind it for the first request.
     let startup = client
         .rpc(
             "session.create",
@@ -2239,7 +2202,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
     let startup_id = startup["result"]["sessionId"].as_str().unwrap().to_owned();
     bound(&startup_id, DEPLOYMENT);
 
-    // The same startup options do not turn the bare ID into a deployment.
     let bare_startup = client
         .rpc(
             "session.create",
@@ -2249,7 +2211,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
         .await;
     assert!(bare_startup.get("error").is_some(), "{bare_startup}");
 
-    // A standalone startup connection does not inherit the bundled marker.
     let direct = client
         .rpc(
             "session.create",
@@ -2260,7 +2221,11 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
     assert_ok(&direct);
     let direct_id = direct["result"]["sessionId"].as_str().unwrap().to_owned();
     let session = server.agent().unwrap().get_session(&direct_id).unwrap();
-    let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+    let state = session
+        .line("main")
+        .map(|owner| owner.get::<PromptSnapshot>())
+        .unwrap()
+        .unwrap();
     let model = state.configuration.as_ref().unwrap();
     assert_eq!(model.model_id, MODEL);
     assert!(
@@ -2283,6 +2248,445 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
             .base_url,
         OFFICIAL
     );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+fn init_git_repo(dir: &Path) {
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+    run(&["add", "README.md"]);
+    run(&["commit", "-m", "initial"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopt_startup_retains_releases_cleans_up_and_matches_binding_state() {
+    use dim_agent_capabilities::host::ModelPortError;
+    use dim_agent_capabilities::provider_service::{
+        AdoptStartupAdopted, AdoptStartupRequest, ProviderService as ProviderFace,
+        RetainStartupRequest, StartupConnectionInput, StartupInput, StartupTarget,
+    };
+    use dim_app_server::provider::{
+        ProviderService,
+        testing::{
+            cancel_provider_stop, hold_after_startup_retain, hold_before_startup_retain,
+            startup_binding_counts,
+        },
+    };
+
+    let home = std::env::temp_dir().join(format!("dim-adopt-startup-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let face = server.service::<ProviderFace>().unwrap();
+    let provider = server.service::<ProviderService>().unwrap();
+    let make_request = |model_id: &str| AdoptStartupRequest {
+        target: StartupTarget {
+            provider: None,
+            model_id: Some(model_id.into()),
+        },
+        cwd: home.to_string_lossy().into_owned(),
+        preferences: Default::default(),
+        input: StartupInput {
+            connection: Some(StartupConnectionInput {
+                api_format: dim_agent_types::ModelProtocol::OpenaiCompatible,
+                base_url: "http://127.0.0.1:1/v1".into(),
+                api_key: Some("secret-key".into()),
+                auth_token: None,
+                headers: Default::default(),
+            }),
+            context_window: Some(64_000),
+            max_output_tokens: Some(2048),
+            auto_compact_window: None,
+        },
+        current: None,
+        selection_scope: None,
+    };
+
+    let failed = face
+        .adopt_startup(make_request("fail-model"), |_| {
+            Box::pin(async {
+                Err(ModelPortError::InvalidRequest {
+                    message: "callback failed".into(),
+                })
+            })
+        })
+        .await
+        .expect_err("callback failure fails adoptStartup");
+    assert!(matches!(failed, ModelPortError::InvalidRequest { .. }));
+    assert_eq!(startup_binding_counts(&provider), (0, 0));
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let signal = entered.clone();
+    let abandoned = tokio::spawn({
+        let face = face.clone();
+        let request = make_request("abandon-model");
+        async move {
+            let _ = face
+                .adopt_startup(request, move |_| {
+                    let signal = signal.clone();
+                    Box::pin(async move {
+                        signal.notify_one();
+                        std::future::pending::<Result<AdoptStartupAdopted, ModelPortError>>().await
+                    })
+                })
+                .await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(startup_binding_counts(&provider), (1, 0));
+    abandoned.abort();
+    let _ = abandoned.await;
+    assert_eq!(startup_binding_counts(&provider), (0, 0));
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"modelId":"seed"},"startup":startup("http://127.0.0.1:1/v1", "openai-compatible", "seed-key")}),
+        )
+        .await;
+    assert_ok(&created);
+    let closed_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let closed_session = server.agent().unwrap().get_session(&closed_id).unwrap();
+    let closed_generation = closed_session.instance().unwrap().to_string();
+    let closed_err = face
+        .adopt_startup(make_request("closed-before-retain"), {
+            let session = closed_session.clone();
+            let id = closed_id.clone();
+            let generation = closed_generation.clone();
+            move |_| {
+                let session = session.clone();
+                let id = id.clone();
+                let generation = generation.clone();
+                Box::pin(async move {
+                    session.close().await.unwrap();
+                    Ok(AdoptStartupAdopted {
+                        session_id: id,
+                        generation: Some(generation),
+                    })
+                })
+            }
+        })
+        .await
+        .expect_err("closing the Session before retention must fail adoptStartup");
+    assert!(matches!(closed_err, ModelPortError::Failed { .. }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while startup_binding_counts(&provider) != (0, 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let live_create = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"modelId":"live-seed"},"startup":startup("http://127.0.0.1:1/v1", "openai-compatible", "live-key")}),
+        )
+        .await;
+    assert_ok(&live_create);
+    let live_id = live_create["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let live_session = server.agent().unwrap().get_session(&live_id).unwrap();
+    let live_model = live_session.config().model.clone();
+    let missing_retain = face
+        .retain_startup(RetainStartupRequest {
+            session_id: "missing-session".into(),
+            generation: None,
+            model: live_model,
+        })
+        .await
+        .expect_err("retainStartup must fail when the Session is absent");
+    assert!(matches!(missing_retain, ModelPortError::Failed { .. }));
+
+    let live_generation = live_session.instance().unwrap().to_string();
+    let adopted = face
+        .adopt_startup(make_request("adopted-live"), {
+            let id = live_id.clone();
+            let generation = live_generation.clone();
+            move |_| {
+                let id = id.clone();
+                let generation = generation.clone();
+                Box::pin(async move {
+                    Ok(AdoptStartupAdopted {
+                        session_id: id,
+                        generation: Some(generation),
+                    })
+                })
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(adopted.adopted.session_id, live_id);
+    assert_eq!(startup_binding_counts(&provider), (2, 2));
+    live_session.close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while startup_binding_counts(&provider) != (0, 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let pre_create = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"modelId":"pre-seed"},"startup":startup("http://127.0.0.1:1/v1", "openai-compatible", "pre-key")}),
+        )
+        .await;
+    assert_ok(&pre_create);
+    let pre_id = pre_create["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pre_session = server.agent().unwrap().get_session(&pre_id).unwrap();
+    let hold_before = hold_before_startup_retain(&provider);
+    let before_task = tokio::spawn({
+        let face = face.clone();
+        let request = make_request("cancel-before-retain");
+        let id = pre_id.clone();
+        async move {
+            face.adopt_startup(request, move |_| {
+                let id = id.clone();
+                Box::pin(async move {
+                    Ok(AdoptStartupAdopted {
+                        session_id: id,
+                        generation: None,
+                    })
+                })
+            })
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), hold_before.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(startup_binding_counts(&provider), (2, 1));
+    before_task.abort();
+    let _ = before_task.await;
+    assert_eq!(
+        startup_binding_counts(&provider),
+        (1, 1),
+        "dropping right before retain releases the unretained connection"
+    );
+
+    let hold_after = hold_after_startup_retain(&provider);
+    let after_task = tokio::spawn({
+        let face = face.clone();
+        let request = make_request("cancel-after-retain");
+        let id = pre_id.clone();
+        async move {
+            face.adopt_startup(request, move |_| {
+                let id = id.clone();
+                Box::pin(async move {
+                    Ok(AdoptStartupAdopted {
+                        session_id: id,
+                        generation: None,
+                    })
+                })
+            })
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), hold_after.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(startup_binding_counts(&provider), (2, 2));
+    cancel_provider_stop(&provider);
+    hold_after.release.notify_one();
+    let after_reply = after_task
+        .await
+        .unwrap()
+        .expect("cancelling after retention commits still returns Ok");
+    assert_eq!(after_reply.adopted.session_id, pre_id);
+    assert_eq!(startup_binding_counts(&provider), (2, 2));
+    drop(pre_session);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_startup_create_and_model_update_roll_back_on_retain_failure_and_caller_leave() {
+    use dim_app_server::provider::{
+        ProviderService,
+        testing::{cancel_provider_stop, hold_before_startup_retain, startup_binding_counts},
+    };
+
+    let home = std::env::temp_dir().join(format!("dim-startup-rollback-{}", uuid::Uuid::new_v4()));
+    let repo = home.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let provider_id = uuid::Uuid::new_v4().to_string();
+    assert_ok(&client.rpc("provider.create", json!({
+        "providerId":provider_id,"displayName":"Rollback fixture","enabled":true,
+        "connection":{"driverKind":"openai-compatible","baseUrl":"http://127.0.0.1:1/v1","auth":{"type":"anonymous"}},
+        "models":[{"modelId":"alpha","displayName":"alpha","status":"active",
+            "capabilities":dim_agent_types::CatalogCapabilities::with_limits(64000,2048)}]
+    })).await);
+    let provider = server.service::<ProviderService>().unwrap();
+
+    let hold = hold_before_startup_retain(&provider);
+    let create_req = client
+        .send(
+            "session.create",
+            json!({
+                "cwd": repo,
+                "worktree": {},
+                "model": {"modelId": "direct-create-fail"},
+                "startup": startup("http://127.0.0.1:1/v1", "openai-compatible", "create-fail-key")
+            }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), hold.entered.notified())
+        .await
+        .unwrap();
+    let created_sessions = server.agent().unwrap().sessions();
+    assert_eq!(created_sessions.len(), 1);
+    created_sessions[0].close().await.unwrap();
+    hold.release.notify_one();
+    let create_reply = client.response(create_req).await;
+    assert!(
+        create_reply.get("error").is_some(),
+        "session.create must fail when retention fails: {create_reply}"
+    );
+    assert!(server.agent().unwrap().sessions().is_empty());
+    let worktrees = client.rpc("worktree.list", json!({})).await;
+    assert_ok(&worktrees);
+    assert_eq!(worktrees["result"]["worktrees"], json!([]));
+    assert_eq!(startup_binding_counts(&provider), (0, 0));
+
+    let hold = hold_before_startup_retain(&provider);
+    let abandon_create = client
+        .send(
+            "session.create",
+            json!({
+                "cwd": repo,
+                "worktree": {},
+                "model": {"modelId": "direct-create-abandon"},
+                "startup": startup("http://127.0.0.1:1/v1", "openai-compatible", "create-abandon-key")
+            }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), hold.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(server.agent().unwrap().sessions().len(), 1);
+    server.restart("Rpc").await.unwrap();
+    hold.release.notify_one();
+    let abandon_reply = client.response(abandon_create).await;
+    assert!(abandon_reply.get("error").is_some(), "{abandon_reply}");
+    assert!(server.agent().unwrap().sessions().is_empty());
+    let mut client = Client::new_version(&server, false, 4).await;
+    let worktrees = client.rpc("worktree.list", json!({})).await;
+    assert_ok(&worktrees);
+    assert_eq!(worktrees["result"]["worktrees"], json!([]));
+    assert_eq!(startup_binding_counts(&provider), (0, 0));
+
+    let ordinary = client.rpc("session.create", json!({"cwd": home})).await;
+    assert_ok(&ordinary);
+    let sid = ordinary["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    let current_model = || {
+        session
+            .line("main")
+            .unwrap()
+            .get::<PromptSnapshot>()
+            .unwrap()
+            .configuration
+            .unwrap()
+            .model_id
+    };
+    assert_eq!(current_model(), "alpha");
+
+    let hold = hold_before_startup_retain(&provider);
+    let abandon_update = client
+        .send(
+            "session.model.update",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "modelId": "direct-update-abandon",
+                "startup": startup("http://127.0.0.1:1/v1", "openai-compatible", "update-abandon-key")
+            }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), hold.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(current_model(), "direct-update-abandon");
+    server.restart("Rpc").await.unwrap();
+    hold.release.notify_one();
+    let abandon_update_reply = client.response(abandon_update).await;
+    assert!(
+        abandon_update_reply.get("error").is_some(),
+        "{abandon_update_reply}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while current_model() != "alpha" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("caller leave after adopt rolled the branch model back to alpha");
+    assert_eq!(startup_binding_counts(&provider), (0, 0));
+
+    let mut client = Client::new_version(&server, false, 4).await;
+    let hold = hold_before_startup_retain(&provider);
+    let fail_update = client
+        .send(
+            "session.model.update",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "modelId": "direct-update-fail",
+                "startup": startup("http://127.0.0.1:1/v1", "openai-compatible", "update-fail-key")
+            }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), hold.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(current_model(), "direct-update-fail");
+    cancel_provider_stop(&provider);
+    hold.release.notify_one();
+    let fail_update_reply = client.response(fail_update).await;
+    assert!(
+        fail_update_reply.get("error").is_some(),
+        "session.model.update must fail when retention fails: {fail_update_reply}"
+    );
+    assert_eq!(
+        current_model(),
+        "alpha",
+        "explicit startup retention failure must roll back the branch model"
+    );
+    assert_eq!(startup_binding_counts(&provider), (0, 0));
+
+    drop(client);
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

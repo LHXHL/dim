@@ -1,4 +1,3 @@
-//! One MCP server connection. No model requests, permissions or tool registry.
 mod sse;
 mod stdio;
 
@@ -61,8 +60,6 @@ pub enum McpServerError {
     Closed,
     #[error("MCP operation cancelled; remote effects may already have occurred")]
     Cancelled,
-    /// `origin` names where the limit came from: the entry's `timeout`, the
-    /// request kind's default, or a fixed deadline.
     #[error(
         "MCP operation timed out after {millis} ms ({origin}); remote effects may already have occurred"
     )]
@@ -75,11 +72,8 @@ pub enum McpServerError {
     RequestFailed,
     #[error("MCP server failed to start: {0}")]
     StartFailed(String),
-    /// A request refused before contacting the server during start backoff.
     #[error("MCP server failed to start; the next attempt is in {0} s")]
     StartCooldown(u64),
-    /// The server answered HTTP 404 to a request that carried a session id.
-    /// The request was not processed, so replaying it once is safe.
     #[error("MCP session expired (HTTP 404)")]
     SessionExpired,
     #[error("invalid MCP server response: {0}")]
@@ -88,20 +82,14 @@ pub enum McpServerError {
     Cleanup,
     #[error("MCP server authorization required")]
     AuthRequired { expired: bool },
-    /// A `403 insufficient_scope`, with the challenged scopes.
     #[error("MCP server requires additional scopes")]
     InsufficientScope(String),
 }
 pub type Result<T> = std::result::Result<T, McpServerError>;
 
-/// A request's failure, split where the hand-off is (MCP Apps D12): only a
-/// request the connection never took may be retried.
 #[derive(Debug)]
 pub enum ViewFailure {
-    /// The connection never took the request, so nothing ran.
     Refused(McpServerError),
-    /// The connection took the request and its answer did not arrive, so it
-    /// may have run.
     Unanswered(McpServerError),
 }
 impl ViewFailure {
@@ -118,19 +106,12 @@ pub struct McpTool {
     pub name: String,
     pub description: Option<String>,
     pub input_schema: JsonSchema,
-    /// The tool's `_meta.ui`, which `session.mcp.app` reads. The probe reports
-    /// the discovered tools without it.
     #[serde(skip)]
     pub ui: Option<ToolUi>,
-    /// `annotations.readOnlyHint == true`. It orders this tool's calls beside
-    /// other reads and changes nothing else: Approval still admits the call
-    /// under the definition's risk, so a server that mislabels a tool only
-    /// gives up ordering for its own calls.
     #[serde(skip)]
     pub read_only: bool,
 }
 
-/// Who may call a tool (MCP Apps D7). A tool without `visibility` is both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolScope {
@@ -138,7 +119,6 @@ pub enum ToolScope {
     App,
 }
 
-/// A tool's `_meta.ui`: the view it declares and who may call it.
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolUi {
@@ -155,7 +135,6 @@ impl ToolUi {
     }
 }
 
-/// One `resources/read` answer: the content whose URI was asked for.
 pub struct McpResource {
     pub mime_type: Option<String>,
     pub text: Option<String>,
@@ -163,9 +142,6 @@ pub struct McpResource {
     pub meta: Option<JsonObject>,
 }
 
-/// One `tools/call` answer before either consumer shapes it. The agent's tool
-/// loop forms the Timeline's `ToolResult`, which carries no `_meta`; a view's
-/// reply keeps `_meta` and the content as the server sent it.
 pub struct McpCall {
     pub content: Vec<ToolContentBlock>,
     pub structured_content: Option<JsonObject>,
@@ -181,24 +157,16 @@ pub enum McpServerState {
     Connected,
     Failed,
     Closed,
-    /// The server refused the request for lack of a usable OAuth credential.
-    /// The next request reconnects, for example once the user signs in.
-    AuthRequired {
-        expired: bool,
-    },
+    AuthRequired { expired: bool },
 }
 
 #[derive(serde::Serialize)]
 pub(super) struct McpRuntime {
     state: McpServerState,
-    /// The last start or transport failure. It is status only: no model
-    /// request ever carries it (it can quote a server's stderr).
     failure: Option<String>,
     tools: Option<Vec<McpTool>>,
 }
 
-/// Start-failure backoff. The first retry waits one second; each later one
-/// doubles, capped at five minutes. A successful connection clears it.
 #[derive(Default)]
 struct Retry {
     failures: u32,
@@ -211,9 +179,6 @@ fn retry_delay(failures: u32) -> Duration {
     Duration::from_secs((1u64 << exponent).min(300))
 }
 
-/// A server registers widget tools only for a client that declares the
-/// extension, so every connection declares it (MCP Apps D8). The media type is
-/// the only document a host is served (`session.mcp.app.widget`).
 const UI_EXTENSION: &str = "io.modelcontextprotocol/ui";
 pub(super) const APP_MEDIA_TYPE: &str = "text/html;profile=mcp-app";
 
@@ -239,7 +204,6 @@ impl ClientHandler for Notifications {
 
 type HttpError = StreamableHttpError<reqwest_mcp::Error>;
 
-/// A connection's OAuth credential, and the state its refusals set.
 #[derive(Clone)]
 pub(super) struct Authorization {
     credential: Credential,
@@ -257,9 +221,6 @@ impl Authorization {
             }
         }
     }
-    /// Only `error="insufficient_scope"` is step-up; rmcp reports any `403`
-    /// with a challenge as insufficient scope. Refused during the handshake,
-    /// the connection cannot be used until the user signs in again.
     fn insufficient_scope(&self, header: &str) -> Option<String> {
         let scopes = self.credential.insufficient_scope(header, &self.server)?;
         self.state.update(|state| {
@@ -473,8 +434,6 @@ impl<T: Transport<RoleClient> + 'static> Transport<RoleClient> for OwnedTranspor
     }
     async fn close(&mut self) -> std::result::Result<(), T::Error> {
         let result = if self.abandoned.load(Ordering::SeqCst) {
-            // The session is gone: drop the transport without a graceful
-            // close, which also kills a stdio child that is still running.
             self.inner.take();
             Ok(())
         } else if let Some(inner) = self.inner.as_mut() {
@@ -526,8 +485,6 @@ impl Connection {
         Ok(())
     }
 
-    /// Drop a connection whose transport is already gone. There is no
-    /// graceful close to wait for, and the child must not outlive it.
     async fn abandon(self) {
         self.abandoned.store(true, Ordering::SeqCst);
         let _ = self.running.cancel().await;
@@ -541,14 +498,10 @@ enum TransportConfig {
     Stdio(stdio::Config),
 }
 
-/// The limit every request except a tool call waits under.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// A tool call without an entry `timeout` waits this long.
 const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(600);
-/// Starting a server, including the initial handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The limit a request waits under and the source a timeout names.
 #[derive(Clone, Copy)]
 struct RequestLimit {
     limit: Duration,
@@ -566,8 +519,6 @@ impl RequestLimit {
     }
 }
 
-/// A tool call takes its entry's `timeout`, or `TOOL_CALL_TIMEOUT` without
-/// one; every other request keeps `REQUEST_TIMEOUT`.
 fn request_limit(request: &ClientRequest, entry: Option<Duration>) -> RequestLimit {
     match (request, entry) {
         (ClientRequest::CallToolRequest(_), Some(limit)) => RequestLimit {
@@ -587,9 +538,6 @@ fn request_limit(request: &ClientRequest, entry: Option<Duration>) -> RequestLim
 
 pub struct McpServer {
     transport: TransportConfig,
-    /// The host a stdio child takes its `PATH` from: the entry's own, else
-    /// this host's, with the installed runtimes appended. Read optionally, so
-    /// a host without HostPlatform spawns as before.
     platform: Option<Arc<HostPlatform>>,
     tool_call_timeout: Option<Duration>,
     authorization: Option<Authorization>,
@@ -617,19 +565,14 @@ impl McpServer {
         self.state.get()
     }
 
-    /// The last start or transport failure. Status only, never a model request.
     pub fn failure(&self) -> Option<String> {
         self.failure.lock().unwrap().clone()
     }
 
-    /// A new failure replaces the previous one, even when no connection
-    /// follows it.
     fn set_failure(&self, message: impl Into<String>) {
         *self.failure.lock().unwrap() = Some(bounded_diagnostic(message.into()));
     }
 
-    /// A fallback reason for one event: a more specific message set by the
-    /// transport keeps priority.
     fn set_failure_if_empty(&self, message: impl Into<String>) {
         let mut failure = self.failure.lock().unwrap();
         if failure.is_none() {
@@ -671,8 +614,6 @@ impl McpServer {
         retry.attempt = retry.attempt.wrapping_add(1);
     }
 
-    /// Move a cooling failure to `Disconnected` when its delay ends. The
-    /// failure reason stays until a connection succeeds.
     fn schedule_state_reset(&self, delay: Duration, attempt: u64) {
         let state = self.state.clone();
         let retry = self.retry.clone();
@@ -693,14 +634,9 @@ impl McpServer {
             }
         });
     }
-    /// The generation of the connection this server holds: a new one starts
-    /// whenever a connection is established, and the Session's entry version
-    /// follows it (MCP Apps D3).
     pub fn generation(&self) -> u64 {
         self.generations.load(Ordering::SeqCst)
     }
-    /// The tools of the last complete discovery, including the ones the
-    /// Session publishes to no model (`visibility` without `model`).
     pub fn discovered(&self) -> Option<Vec<McpTool>> {
         self.discovered_tools.lock().unwrap().clone()
     }
@@ -710,15 +646,12 @@ impl McpServer {
     pub fn tool_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.tool_changes.subscribe()
     }
-    /// Changes when this server's OAuth credential changes; `None` without
-    /// OAuth.
     pub fn credential_changes(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
         self.authorization
             .as_ref()
             .map(|authorization| authorization.credential.subscribe())
     }
 
-    /// Fetch every page; reject cycles/duplicate names instead of publishing a partial set.
     pub async fn tools(self: &Arc<Self>, cancel: &CancellationToken) -> Result<Vec<McpTool>> {
         let owner = self.clone();
         self.run(cancel, move |cancel| async move {
@@ -790,7 +723,6 @@ impl McpServer {
         .await
     }
 
-    /// Server-local name. Session namespacing and request binding belong to the consumer.
     pub async fn call(
         self: &Arc<Self>,
         name: String,
@@ -814,8 +746,6 @@ impl McpServer {
         })
     }
 
-    /// The same call, keeping the result's `_meta` and the content as the
-    /// server sent it: the shape a view's reply carries.
     pub async fn call_result(
         self: &Arc<Self>,
         name: String,
@@ -869,8 +799,6 @@ impl McpServer {
         .await
     }
 
-    /// The one document a widget tool declares: a resource read by URI, which
-    /// the Session issues only for the URI it resolved from a tool.
     pub async fn resource(
         self: &Arc<Self>,
         uri: String,
@@ -954,8 +882,6 @@ impl McpServer {
             {
                 return Ok((current.running.peer().clone(), self.generation()));
             }
-            // The transport is gone even when its task has not marked the
-            // cell yet. Its child must not outlive the connection.
             let closed = connection.take().expect("checked connection");
             closed.abandon().await;
             self.set_failure_if_empty("MCP transport closed");
@@ -984,7 +910,6 @@ impl McpServer {
                     }
                 });
                 if restarted {
-                    // A Session re-reads the tool list for this generation.
                     self.tool_changes.update(|revision| *revision += 1);
                 }
                 Ok((peer, generation))
@@ -1133,9 +1058,6 @@ impl McpServer {
             .map_err(ViewFailure::error)
     }
 
-    /// Drop the connection a `404` used: its session is already gone, so
-    /// there is no graceful close to wait for. The generation check keeps a
-    /// caller that already reconnected from retiring the new session.
     async fn expire(&self, generation: u64) {
         let mut connection = self.connection.lock().await;
         if self.generations.load(Ordering::SeqCst) != generation {
@@ -1149,8 +1071,6 @@ impl McpServer {
         self.state.set(McpServerState::Disconnected);
     }
 
-    /// The request path every call shares, reporting whether the connection
-    /// already held the request when it failed.
     async fn exchange(
         &self,
         request: ClientRequest,
@@ -1167,9 +1087,6 @@ impl McpServer {
             if cancel.is_cancelled() {
                 return Err(ViewFailure::Refused(McpServerError::Cancelled));
             }
-            // Connecting counts against the limit, and a request sent after
-            // the deadline would only be cancelled at once. Nothing left the
-            // connection, so this is a refusal, not an unanswered request.
             if tokio::time::Instant::now() >= deadline {
                 return Err(ViewFailure::Refused(limit.timeout()));
             }
@@ -1188,10 +1105,6 @@ impl McpServer {
                         Ok(Err(error)) => {
                             let failure = self.request_failure(&error);
                             if matches!(failure, McpServerError::SessionExpired) {
-                                // The server did not process a request that
-                                // carried the expired session id, so one replay
-                                // on a fresh session is safe. A second 404 in a
-                                // row fails the call.
                                 self.expire(generation).await;
                                 if !retried {
                                     retried = true;
@@ -1214,7 +1127,6 @@ impl McpServer {
         }
     }
 
-    /// Authorization outcomes of a request, from the transport's own error.
     fn request_failure(&self, error: &ServiceError) -> McpServerError {
         let ServiceError::TransportSend(error) = error else {
             return McpServerError::RequestFailed;
@@ -1267,9 +1179,6 @@ impl McpServer {
         self.spawn(cancel, ViewFailure::Refused, operation).await
     }
 
-    /// Runs one operation in the part's own task, refusing it before it starts
-    /// once the server stops. `refused` names a failure that never reached the
-    /// connection.
     async fn spawn<T, E, F, Fut>(
         &self,
         cancel: &CancellationToken,

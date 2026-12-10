@@ -1,4 +1,3 @@
-//! Account-service endpoints: discovery, token exchange, refresh and userinfo.
 use crate::{Identity, Tokens, now};
 use dim_app_server::managed_provider::ManagedError;
 use regex::Regex;
@@ -15,7 +14,6 @@ pub(super) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 type Result<T> = std::result::Result<T, ManagedError>;
 pub(super) type Body = Map<String, Value>;
 
-/// Endpoints for one login, discovered from the selected directory.
 #[derive(Clone)]
 pub(super) struct Config {
     pub issuer: String,
@@ -28,12 +26,9 @@ pub(super) struct Config {
     pub relay: String,
 }
 
-/// The public OAuth client IDs of the account directories.
 #[derive(Clone, Debug)]
 pub struct ClientIds {
-    /// For the `dimagent.com` directory.
     pub global: String,
-    /// For every other directory.
     pub cn: String,
 }
 
@@ -61,7 +56,6 @@ pub(super) fn identity_headers() -> HashMap<String, String> {
     ])
 }
 
-/// A non-blank string, returned as given.
 pub(super) fn text(value: Option<&Value>, code: ManagedError) -> Result<String> {
     match value {
         Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.clone()),
@@ -74,7 +68,6 @@ pub(super) fn optional_text(value: Option<&Value>) -> Result<Option<String>> {
         value => text(value, ManagedError::InvalidResponse).map(Some),
     }
 }
-/// An absolute HTTP(S) URL without credentials or fragment.
 pub(super) fn http_url(value: Option<&Value>, code: ManagedError) -> Result<Url> {
     let url = Url::parse(&text(value, code)?).map_err(|_| code)?;
     if !matches!(url.scheme(), "http" | "https")
@@ -89,7 +82,6 @@ pub(super) fn http_url(value: Option<&Value>, code: ManagedError) -> Result<Url>
 pub(super) fn trimmed(url: &str) -> &str {
     url.trim_end_matches('/')
 }
-/// JavaScript's `Number.isSafeInteger` for non-negative values.
 pub(super) fn safe_integer(value: Option<&Value>) -> Option<u64> {
     match value? {
         Value::Number(n) => n.as_u64().or_else(|| {
@@ -115,9 +107,6 @@ async fn cancellable<T>(
     }
 }
 
-/// Sends one request. Transport failures and transient statuses become
-/// `Transient`; a malformed body only fails a successful response, so a
-/// caller's controlled 401 retry still sees the status.
 pub(super) async fn request(
     request: RequestBuilder,
     cancel: Option<&CancellationToken>,
@@ -173,7 +162,6 @@ pub(super) fn rejected(status: StatusCode, body: &Body) -> ManagedError {
     }
 }
 
-/// `expires_in` (default one hour) as an absolute millisecond deadline.
 pub(super) fn expiry(body: &Body) -> Result<u64> {
     static DECIMAL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?$").unwrap());
@@ -219,7 +207,6 @@ pub(super) async fn discover(
         ids.cn.clone()
     };
     if let Some(email) = email.filter(|email| !email.is_empty()) {
-        // Realm discovery falls back to the selected public directory.
         let realm = async {
             let mut url = Url::parse(&format!("{issuer}/api/realm/discover")).ok()?;
             url.query_pairs_mut().append_pair("email", email);

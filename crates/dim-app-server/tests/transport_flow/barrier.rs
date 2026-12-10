@@ -8,11 +8,6 @@ use rutis::host::CtxHost;
 use std::collections::HashMap;
 use tokio::sync::Notify;
 
-/// Deliberately delays the bus, not Dispatcher execution. This models the
-/// asynchronous gap that a delivery fence must cross before replying. A later
-/// record of one name reaches its listeners only once every listener of the
-/// earlier record has started, so the gate holds the listener's synchronous
-/// part; an awaiting listener would hold nothing.
 #[derive(Default)]
 struct Gate {
     entered: Notify,
@@ -28,7 +23,6 @@ impl Gate {
 }
 struct Delay(Arc<Gate>);
 impl Delay {
-    /// The listener's synchronous part.
     fn hold(&self, record: &SessionBroadcastEvent) {
         let block = matches!(record, SessionBroadcastEvent::Event { event, .. }
             if matches!(event.kind, dim_agent_types::EventKind::Text(_)))
@@ -261,8 +255,6 @@ async fn execution_cutoff_stays_fixed_while_new_input_advances_the_timeline() {
     server.join().await.unwrap();
 }
 
-/// Fence allocation and emission share the `issued` lock, so concurrent fences reach the listener
-/// in token order and a single monotonic `reached` watch suffices.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delivery_is_subscription_local_and_concurrent_waiters_complete() {
     let (server, mut client, sid, gate) = setup(false).await;

@@ -1,27 +1,3 @@
-//! `check` fails when a locale table does not hold the Simplified Chinese
-//! table's keys, or when a translation call (`t`, `tf`, `t_in`, `tf_in`) or a
-//! `ListPanel` text passes a key the Simplified Chinese table lacks. A key is
-//! the English text itself (`crates/dim-cli/src/ui/i18n/mod.rs`), so a table is
-//! a `lookup` function whose match arms are string literals, and a call site is
-//! a key argument that reduces to string literals: one literal, the text of a
-//! constant in scope, the branches of an `if`, `match` or block, or the
-//! expressions a macro argument separates by commas. `ListPanel` keeps its
-//! title, loading text, empty text and no-match text English until it draws, so
-//! those arguments are keys too.
-//!
-//! Both sides are parsed, not matched by hand: a table arm whose pattern is
-//! neither a string nor the catch-all is a failure, so a new shape cannot pass
-//! by being skipped. A `#[cfg(test)]` item is a fixture rather than text the
-//! interface draws, so the scan skips it.
-//!
-//! A constant is read only where its name still means it: a parameter, a local,
-//! a pattern, a `use` import, a static, a glob import or a constant an inner
-//! scope declares hides an outer one, including one a block a key argument
-//! evaluates to declares, and a name no lookup settles is counted
-//! instead. An inline module and a macro in statement or item position may hold
-//! a name the scan cannot see, so neither reads an outer constant either. A key
-//! argument that reduces to no literal is counted for the same reason: it names
-//! a parameter, a field, the result of a call or a constant of another file.
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -40,18 +16,11 @@ use syn::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-/// The locale tables, one directory per locale, one file per area.
 const TABLES: &str = "crates/dim-cli/src/ui/i18n";
-/// The sources whose translation calls are checked.
 const SOURCE: &str = "crates/dim-cli/src";
-/// The table every locale must hold the keys of.
 const BASE: &str = "zh_cn";
-/// The `ListPanel::new` arguments that hold text the panel translates when it
-/// draws: the title, the loading text, the empty text and the no-match text.
 const LIST_PANEL_TEXTS: &[usize] = &[0, 2, 3, 4];
 
-/// Checks every locale table and every literal call key. Each failure names
-/// the table or the call site and the key.
 pub fn check(root: &Path) -> Result<()> {
     let tables = tables(root)?;
     let base = tables
@@ -88,7 +57,6 @@ pub fn check(root: &Path) -> Result<()> {
     }
 }
 
-/// Every locale's keys, read from its `lookup` arms.
 fn tables(root: &Path) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let mut tables = BTreeMap::new();
     for entry in fs::read_dir(root.join(TABLES))? {
@@ -109,8 +77,6 @@ fn tables(root: &Path) -> Result<BTreeMap<String, BTreeSet<String>>> {
     Ok(tables)
 }
 
-/// The keys of one area table (`text`, named `name` in failures): the string
-/// literals its `lookup` match arms test, with the catch-all arm skipped.
 fn table_keys(text: &str, name: &str) -> Result<BTreeSet<String>> {
     let file: syn::File = syn::parse_file(text)?;
     let function = file
@@ -148,8 +114,6 @@ fn table_keys(text: &str, name: &str) -> Result<BTreeSet<String>> {
     Ok(keys)
 }
 
-/// Every key the sources pass to a translation call or to a `ListPanel` text,
-/// and every key argument that reduces to no literal.
 fn calls(root: &Path) -> Result<CallKeys> {
     let tables = root.join(TABLES);
     let mut found = CallKeys::default();
@@ -167,8 +131,6 @@ fn calls(root: &Path) -> Result<CallKeys> {
     Ok(found)
 }
 
-/// What the calls in one source pass: each key with the site that passes it,
-/// and the site of each key argument the check cannot read.
 #[derive(Default)]
 struct CallKeys {
     keys: Vec<(String, String)>,
@@ -186,8 +148,6 @@ impl CallKeys {
     }
 }
 
-/// Every key in `text` (`site` names it in the result), with the line it is
-/// passed on.
 fn call_keys(text: &str, site: &str) -> Result<CallKeys> {
     let file: syn::File = syn::parse_file(text)?;
     let mut calls = Calls {
@@ -200,8 +160,6 @@ fn call_keys(text: &str, site: &str) -> Result<CallKeys> {
     Ok(calls.found)
 }
 
-/// Whether `attributes` holds `#[cfg(test)]`, so the item is a fixture rather
-/// than text the interface draws.
 fn test_only(attributes: &[Attribute]) -> bool {
     attributes.iter().any(|attribute| {
         attribute.path().is_ident("cfg")
@@ -215,7 +173,6 @@ fn test_only(attributes: &[Attribute]) -> bool {
     })
 }
 
-/// Whether `item` is a fixture.
 fn test_item(item: &Item) -> bool {
     match item {
         Item::Const(item) => test_only(&item.attrs),
@@ -229,7 +186,6 @@ fn test_item(item: &Item) -> bool {
     }
 }
 
-/// Whether `item` is a fixture.
 fn test_impl_item(item: &ImplItem) -> bool {
     match item {
         ImplItem::Const(item) => test_only(&item.attrs),
@@ -238,8 +194,6 @@ fn test_impl_item(item: &ImplItem) -> bool {
     }
 }
 
-/// The argument positions of a call that hold a translation key, when its name
-/// is one the check reads.
 fn key_positions(function: &Expr) -> Option<&'static [usize]> {
     let Expr::Path(function) = function else {
         return None;
@@ -259,7 +213,6 @@ fn key_positions(function: &Expr) -> Option<&'static [usize]> {
     }
 }
 
-/// The text a `&str` constant holds, when its value is one string.
 fn constant_value(ty: &syn::Type, value: &Expr) -> Option<String> {
     let syn::Type::Reference(reference) = ty else {
         return None;
@@ -279,19 +232,13 @@ fn constant_value(ty: &syn::Type, value: &Expr) -> Option<String> {
     }
 }
 
-/// The names one scope declares, with the text of each constant, and whether a
-/// lookup may read a name outside it.
 #[derive(Default)]
 struct Scope {
     names: BTreeMap<String, Option<String>>,
-    /// A glob import, an inline module or a macro may bring in a name the scan
-    /// cannot see, so no lookup leaves the scope.
     barrier: bool,
 }
 
 impl Scope {
-    /// Declares `pattern`'s names as ones no scan can read. A pattern macro
-    /// may bind a name the scan cannot see, including one declared here.
     fn bind(&mut self, pattern: &Pat) {
         let (names, macro_pattern) = bindings(pattern);
         if macro_pattern {
@@ -305,7 +252,6 @@ impl Scope {
     }
 }
 
-/// The tokens of every macro `pattern` holds.
 #[derive(Default)]
 struct PatternMacros(Vec<TokenStream>);
 
@@ -315,8 +261,6 @@ impl<'ast> Visit<'ast> for PatternMacros {
     }
 }
 
-/// The names `pattern` binds, and whether it holds a pattern macro that may
-/// bind more.
 fn bindings(pattern: &Pat) -> (BTreeSet<String>, bool) {
     struct Bindings {
         names: BTreeSet<String>,
@@ -339,8 +283,6 @@ fn bindings(pattern: &Pat) -> (BTreeSet<String>, bool) {
     (bindings.names, bindings.macro_pattern)
 }
 
-/// The names `items` declare, for the scope they open: an item is in scope
-/// whole, so a call before the declaration reads it too.
 fn scope<'a>(items: impl IntoIterator<Item = &'a Item>) -> Scope {
     let mut scope = Scope::default();
     for item in items {
@@ -371,8 +313,6 @@ fn scope<'a>(items: impl IntoIterator<Item = &'a Item>) -> Scope {
     scope
 }
 
-/// Declares the names `tree` binds: a `use` import hides an outer constant of
-/// the same name, and a glob import hides every outer name.
 fn use_tree(tree: &syn::UseTree, parent: Option<&syn::Ident>, scope: &mut Scope) {
     match tree {
         syn::UseTree::Path(path) => use_tree(&path.tree, Some(&path.ident), scope),
@@ -398,8 +338,6 @@ fn use_tree(tree: &syn::UseTree, parent: Option<&syn::Ident>, scope: &mut Scope)
     }
 }
 
-/// The scope a signature opens: its parameters hide a constant of the same
-/// name.
 fn parameters(signature: &syn::Signature) -> Scope {
     let mut scope = Scope::default();
     for input in &signature.inputs {
@@ -410,8 +348,6 @@ fn parameters(signature: &syn::Signature) -> Scope {
     scope
 }
 
-/// Whether `tokens` holds a call to a translation function that is named
-/// directly rather than built from an expression.
 fn mentions_translation_call(tokens: &TokenStream) -> bool {
     let mut tokens = tokens.clone().into_iter().peekable();
     while let Some(token) = tokens.next() {
@@ -435,18 +371,12 @@ fn mentions_translation_call(tokens: &TokenStream) -> bool {
 
 struct Calls {
     site: String,
-    /// The scopes the call sits in, innermost last, each with the names it
-    /// declares and whether a lookup stops there.
     scopes: Vec<Scope>,
-    /// The arguments already counted, so one reached twice counts once.
     counted: BTreeSet<(usize, usize)>,
     found: CallKeys,
 }
 
 impl Calls {
-    /// Adds every literal `expr` reduces to, looking through the branches of an
-    /// `if`, `match` or block, a parenthesized expression and a nested
-    /// translation call.
     fn literals(&mut self, expr: &Expr) {
         match expr {
             Expr::Lit(ExprLit {
@@ -501,8 +431,6 @@ impl Calls {
         }
     }
 
-    /// Adds the literal a block evaluates to, read in the scope the block's own
-    /// items and bindings open.
     fn block(&mut self, block: &Block) {
         self.statements(block, |calls| match block.stmts.last() {
             Some(Stmt::Expr(value, None)) => calls.literals(value),
@@ -510,8 +438,6 @@ impl Calls {
         });
     }
 
-    /// Visits `block`'s statements in the scope its items and bindings open,
-    /// then runs `visit` in that same scope.
     fn statements(&mut self, block: &Block, visit: impl FnOnce(&mut Self)) {
         let scope = scope(block.stmts.iter().filter_map(|statement| match statement {
             Stmt::Item(item) => Some(item),
@@ -528,8 +454,6 @@ impl Calls {
         });
     }
 
-    /// Adds `text` at `span`, unless it is empty: a panel draws nothing for
-    /// one, so no table holds it.
     fn key(&mut self, text: &str, span: proc_macro2::Span) {
         if text.is_empty() {
             return;
@@ -543,8 +467,6 @@ impl Calls {
         }
     }
 
-    /// The text of the constant the bare path names, when the innermost scope
-    /// that declares the name declares a `&str` constant.
     fn constant(&self, path: &syn::Path) -> Option<String> {
         let name = path.get_ident()?.to_string();
         for scope in self.scopes.iter().rev() {
@@ -558,7 +480,6 @@ impl Calls {
         None
     }
 
-    /// Counts `span` as one key argument the check cannot read.
     fn unreadable(&mut self, span: proc_macro2::Span) {
         let start = span.start();
         if !self.counted.insert((start.line, start.column)) {
@@ -569,8 +490,6 @@ impl Calls {
             .push(format!("{}:{}", self.site, start.line));
     }
 
-    /// Declares the names `pattern` introduces in the innermost scope, and
-    /// reads a translation call a pattern macro holds.
     fn bind(&mut self, pattern: &Pat) {
         let mut macros = PatternMacros::default();
         macros.visit_pat(pattern);
@@ -582,8 +501,6 @@ impl Calls {
         }
     }
 
-    /// Marks the innermost scope as one that may hold a name no scan can see,
-    /// including one it declares itself.
     fn pollute(&mut self) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.names.clear();
@@ -591,16 +508,12 @@ impl Calls {
         }
     }
 
-    /// Runs `visit` inside a scope whose declared names hide an outer one's.
     fn scoped(&mut self, scope: Scope, visit: impl FnOnce(&mut Self)) {
         self.scopes.push(scope);
         visit(self);
         self.scopes.pop();
     }
 
-    /// Reads a macro's tokens as the expressions its commas separate, and
-    /// counts the macro as one argument the scan cannot read when they do not
-    /// parse but hold a translation call.
     fn macro_tokens(&mut self, tokens: &TokenStream) {
         match Punctuated::<Expr, Token![,]>::parse_terminated.parse2(tokens.clone()) {
             Ok(expressions) => {
@@ -751,7 +664,6 @@ impl<'ast> Visit<'ast> for Calls {
     }
 }
 
-/// The Rust sources under `directory`, recursively, sorted.
 fn sources(directory: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     sources_in(directory, &mut files);
@@ -833,8 +745,6 @@ mod tests {
         );
     }
 
-    /// A key argument collects the literal of every branch it can take, and a
-    /// branch that is not a literal is reported.
     #[test]
     fn the_literals_of_every_branch_are_keys() {
         let text = "fn draw(preset: Preset, confirm: bool, name: &str) {\n    let a = t(match preset {\n        Preset::ReadOnly => \"Read only\",\n        Preset::FullAccess => {\n            \"Full access\"\n        }\n    });\n    let b = tf(if confirm { \"Held {id}\" } else { \"Released {id}\" }, &[\"id\"]);\n    let c = t((\"Parenthesized\"));\n    let d = t(name);\n}\n";
@@ -852,8 +762,6 @@ mod tests {
         assert_eq!(keys.unreadable, vec!["src.rs:10".to_owned()]);
     }
 
-    /// The title, loading, empty and no-match text a `ListPanel` holds until it
-    /// draws are keys; its hint and its other constructor arguments are not.
     #[test]
     fn the_texts_a_list_panel_translates_when_it_draws_are_keys() {
         let text = "fn panel(hint: &str) {\n    let mut list = ListPanel::new(\"Title\", hint, \"Loading...\", \"Empty.\", \"No match.\", false);\n    list.set_empty_text(\"Nothing here.\");\n}\n";
@@ -870,8 +778,6 @@ mod tests {
         );
     }
 
-    /// A root whose Simplified Chinese table holds `table` and whose one source
-    /// file passes `source`, so `check` reads both.
     fn root(name: &str, table: &str, source: &str) -> PathBuf {
         let root =
             std::env::temp_dir().join(format!("dim-xtask-i18n-{name}-{}", std::process::id()));
@@ -933,8 +839,6 @@ mod tests {
         );
     }
 
-    /// A `const` of the same file is read as its literal; a path to another
-    /// file and a parameter are not.
     #[test]
     fn a_constant_of_the_same_file_is_read_and_a_parameter_is_not() {
         let text = "const HINT: &str = \"Kept\";\n\nfn footer(hint: &str) {\n    let a = t(HINT);\n    let b = t(crate::report::HINT);\n    let c = t(hint);\n}\n";
@@ -978,7 +882,6 @@ mod tests {
         );
     }
 
-    /// A macro that is a statement holds keys the same way an expression does.
     #[test]
     fn a_key_missing_from_a_statement_macro_is_refused_by_name() {
         let root = root(
@@ -995,7 +898,6 @@ mod tests {
         );
     }
 
-    /// An item macro holds keys like any other macro call.
     #[test]
     fn a_key_missing_from_an_item_macro_is_refused_by_name() {
         let root = root(
@@ -1012,9 +914,6 @@ mod tests {
         );
     }
 
-    /// A macro whose tokens are not expressions is one key argument the scan
-    /// cannot read when they hold a translation call, and no argument when they
-    /// do not.
     #[test]
     fn a_macro_the_scan_cannot_parse_is_counted_when_it_holds_a_translation_call() {
         let counted = call_keys(
@@ -1033,8 +932,6 @@ mod tests {
         assert!(quiet.unreadable.is_empty(), "{:?}", quiet.unreadable);
     }
 
-    /// A parameter that takes a constant's name hides it, so the scan reads no
-    /// key rather than the constant's text.
     #[test]
     fn a_parameter_that_hides_a_constant_is_not_read_as_its_key() {
         let text =
@@ -1044,8 +941,6 @@ mod tests {
         assert_eq!(keys.unreadable, vec!["src.rs:4".to_owned()]);
     }
 
-    /// Two modules may hold a constant of the same name: a call site reads the
-    /// one its own module declares.
     #[test]
     fn a_constant_is_read_from_the_module_of_the_call_site() {
         let text = "mod a {\n    const HINT: &str = \"A key\";\n\n    fn draw() {\n        let a = t(HINT);\n    }\n}\n\nmod b {\n    const HINT: &str = \"B key\";\n\n    fn draw() {\n        let b = t(HINT);\n    }\n}\n";
@@ -1059,8 +954,6 @@ mod tests {
         );
     }
 
-    /// A `#[cfg(test)]` item holds a fixture the interface never draws, so the
-    /// check reads no key from it.
     #[test]
     fn a_text_under_cfg_test_is_not_a_key() {
         let root = root(
@@ -1087,8 +980,6 @@ mod tests {
         );
     }
 
-    /// An inline module does not see a constant outside it, so a name it does
-    /// not declare is not read as one.
     #[test]
     fn a_module_does_not_read_a_constant_outside_it() {
         let text = "const HINT: &str = \"Outer key\";\n\nmod inner {\n    fn draw() {\n        let a = t(HINT);\n    }\n}\n";
@@ -1113,8 +1004,6 @@ mod tests {
         assert_eq!(imported.unreadable, vec!["src.rs:7".to_owned()]);
     }
 
-    /// A `use` that imports a name hides a constant of that name in the scope
-    /// it is written in.
     #[test]
     fn a_use_import_hides_a_constant_of_the_same_name() {
         let text = "const HINT: &str = \"Outer key\";\n\nfn draw() {\n    use crate::other::HINT;\n    let a = t(HINT);\n}\n";
@@ -1123,8 +1012,6 @@ mod tests {
         assert_eq!(keys.unreadable, vec!["src.rs:5".to_owned()]);
     }
 
-    /// `use ... as` binds the new name, and `use ...::{self}` binds the parent
-    /// segment.
     #[test]
     fn a_use_rename_and_a_self_import_hide_a_constant() {
         let renamed = call_keys(
@@ -1148,8 +1035,6 @@ mod tests {
         assert_eq!(parent.unreadable, vec!["src.rs:5".to_owned()]);
     }
 
-    /// A glob import may bring a constant into the scope, so an outer name is
-    /// not read there; a constant the same scope declares still is.
     #[test]
     fn a_glob_import_hides_an_outer_constant_but_not_a_local_one() {
         let text = "const OUTER: &str = \"Outer key\";\n\nfn draw() {\n    use other::*;\n    let a = t(OUTER);\n}\n\nmod kept {\n    const LOCAL: &str = \"Local key\";\n    use other::*;\n\n    fn draw() {\n        let b = t(LOCAL);\n    }\n}\n";
@@ -1161,8 +1046,6 @@ mod tests {
         assert_eq!(keys.unreadable, vec!["src.rs:5".to_owned()]);
     }
 
-    /// A static declared outside the function hides a constant of the same
-    /// name in the module.
     #[test]
     fn a_foreign_static_hides_a_constant_of_the_same_name() {
         let text = "const HINT: &str = \"Outer key\";\n\nextern \"C\" {\n    static HINT: i32;\n}\n\nfn draw() {\n    let a = t(HINT);\n}\n";
@@ -1171,7 +1054,6 @@ mod tests {
         assert_eq!(keys.unreadable, vec!["src.rs:8".to_owned()]);
     }
 
-    /// A static in a block hides a constant of the same name there.
     #[test]
     fn a_local_static_hides_a_constant_of_the_same_name() {
         let text = "const HINT: &str = \"Outer key\";\n\nfn draw() {\n    static HINT: &str = \"A static\";\n    let a = t(HINT);\n}\n";
@@ -1180,8 +1062,6 @@ mod tests {
         assert_eq!(keys.unreadable, vec!["src.rs:5".to_owned()]);
     }
 
-    /// An `if let` binding hides a constant in the `then` branch; the `else`
-    /// branch is outside the binding and still reads the constant.
     #[test]
     fn an_if_let_binding_hides_a_constant_and_the_else_branch_reads_it() {
         let text = "const HINT: &str = \"Kept\";\n\nfn draw(x: Option<&str>) {\n    let a = if let Some(HINT) = x {\n        t(HINT)\n    } else {\n        t(HINT)\n    };\n}\n";
@@ -1190,7 +1070,6 @@ mod tests {
         assert_eq!(keys.unreadable, vec!["src.rs:5".to_owned()]);
     }
 
-    /// A `while let` binding hides a constant in the body only.
     #[test]
     fn a_while_let_binding_hides_a_constant() {
         let text = "const HINT: &str = \"Kept\";\n\nfn draw(mut it: It) {\n    while let Some(HINT) = next(t(HINT)) {\n        t(HINT);\n    }\n    t(HINT);\n}\n";
@@ -1205,8 +1084,6 @@ mod tests {
         assert_eq!(keys.unreadable, vec!["src.rs:5".to_owned()]);
     }
 
-    /// A `for` binding hides a constant in the body, not in the expression its
-    /// loop iterates.
     #[test]
     fn a_for_binding_does_not_hide_a_constant_from_its_iterable() {
         let text = "const HINT: &str = \"Kept\";\n\nfn draw() {\n    for HINT in [t(HINT)] {\n        t(HINT);\n    }\n}\n";
@@ -1215,8 +1092,6 @@ mod tests {
         assert_eq!(keys.unreadable, vec!["src.rs:5".to_owned()]);
     }
 
-    /// A `match` arm binds its pattern for the arm body; a binding an `if let`
-    /// guard introduces stays inside the guard.
     #[test]
     fn a_match_arm_binding_hides_a_constant_and_a_guard_binding_stays_inside() {
         let text = "const HINT: &str = \"Kept\";\n\nfn draw(x: Option<&str>) {\n    if let Some(HINT) = x {\n        t(HINT);\n    }\n    match x {\n        Some(v) if let Some(HINT) = v => t(HINT),\n        Some(HINT) => t(HINT),\n        _ => t(HINT),\n    };\n}\n";
@@ -1234,8 +1109,6 @@ mod tests {
         );
     }
 
-    /// A binding on both sides of a subpattern hides a constant, including the
-    /// names the subpattern binds.
     #[test]
     fn a_binding_at_a_subpattern_hides_a_constant() {
         let text = "const INNER: &str = \"Kept\";\n\nfn draw(x: Option<Option<&str>>) {\n    if let HINT @ Some(INNER) = x {\n        t(HINT);\n        t(INNER);\n    }\n}\n";
@@ -1247,8 +1120,6 @@ mod tests {
         );
     }
 
-    /// A pattern macro may bind a name the scan cannot see, so no outer name is
-    /// read after it.
     #[test]
     fn a_pattern_macro_hides_a_constant() {
         let text = "const HINT: &str = \"Outer key\";\n\nfn draw(value: Value) {\n    let bound!(HINT) = value;\n    let a = t(HINT);\n}\n";
@@ -1267,8 +1138,6 @@ mod tests {
         );
     }
 
-    /// A macro in statement position may declare a name the scan cannot see,
-    /// so no outer name is read after it.
     #[test]
     fn a_statement_macro_hides_a_constant() {
         let text = "const HINT: &str = \"Outer key\";\n\nfn draw() {\n    bind_hint!(HINT);\n    let a = t(HINT);\n}\n";
@@ -1289,8 +1158,6 @@ mod tests {
         assert_eq!(local.unreadable, vec!["src.rs:4".to_owned()]);
     }
 
-    /// A translation call inside a `macro_rules!` definition is one argument
-    /// the scan cannot read, not a silent skip.
     #[test]
     fn a_translation_call_inside_a_macro_rules_definition_is_counted() {
         let text = "fn draw() {\n    macro_rules! warn_row {\n        () => {\n            t(\"Macro rules key\")\n        };\n    }\n}\n";
@@ -1299,8 +1166,6 @@ mod tests {
         assert_eq!(keys.unreadable, vec!["src.rs:3".to_owned()]);
     }
 
-    /// A block a key argument evaluates to reads the constant it declares, not
-    /// the constant of the same name outside it.
     #[test]
     fn a_block_key_argument_reads_the_constant_it_declares() {
         let text = "const HINT: &str = \"Outer key\";\n\nfn draw() {\n    let a = t({\n        const HINT: &str = \"Inner key\";\n        HINT\n    });\n}\n";
@@ -1316,8 +1181,6 @@ mod tests {
         );
     }
 
-    /// A block a key argument evaluates to reads the binding it declares, which
-    /// is not a constant, so the argument is counted instead.
     #[test]
     fn a_block_key_argument_reads_the_binding_it_declares() {
         let text = "const HINT: &str = \"Kept\";\n\nfn draw(q: &str) {\n    let a = t({\n        let HINT = q;\n        HINT\n    });\n}\n";
@@ -1326,8 +1189,6 @@ mod tests {
         assert_eq!(keys.unreadable, vec!["src.rs:6".to_owned()]);
     }
 
-    /// A block in a `match` arm of a key argument reads its own constant, while
-    /// an arm that declares none still reads the outer one.
     #[test]
     fn a_match_arm_block_key_argument_reads_its_own_constant() {
         let text = "const HINT: &str = \"Outer key\";\n\nfn draw(k: K) {\n    let a = t(match k {\n        K::A => {\n            const HINT: &str = \"Inner key\";\n            HINT\n        }\n        K::B => HINT,\n    });\n}\n";
@@ -1342,8 +1203,6 @@ mod tests {
         assert_eq!(keys.unreadable, Vec::<String>::new());
     }
 
-    /// A branch of an `if` key argument opens the scope of a block it holds, and
-    /// a block inside that block opens its own.
     #[test]
     fn an_if_branch_of_a_key_argument_reads_a_nested_block_scope() {
         let text = "const HINT: &str = \"Outer key\";\n\nfn draw(c: bool) {\n    let a = t(if c {\n        const HINT: &str = \"Inner key\";\n        { HINT }\n    } else {\n        HINT\n    });\n}\n";
@@ -1358,8 +1217,6 @@ mod tests {
         assert_eq!(keys.unreadable, Vec::<String>::new());
     }
 
-    /// A `use`, a `static` and a macro in a block a key argument evaluates to
-    /// each hide the constant of the same name, so the argument is counted.
     #[test]
     fn a_use_static_or_macro_in_a_key_argument_block_hides_the_constant() {
         let text = "const HINT: &str = \"Outer key\";\n\nfn draw(q: Q) {\n    let a = t({ use other::HINT; HINT });\n    let b = t({ static HINT: &str = \"A static\"; HINT });\n    let c = t({ bind_hint!(); HINT });\n}\n";

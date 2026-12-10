@@ -51,9 +51,6 @@ impl ErrorReference {
     ) -> Result<(Snapshot, Option<ModelId>), RpcError> {
         let (observed, branch, timeline) = match self {
             Self::Observed { observed } => {
-                // A report raised without a reference reads the line the
-                // Session's conversation is on; a provider without a Session
-                // has none, and reads the root (design §9, §15).
                 let branch = match tree {
                     Some(tree) => tree.directory().default,
                     None => DEFAULT_BRANCH_ID.to_owned(),
@@ -193,8 +190,6 @@ impl From<Observed> for CapturedError {
 pub(super) struct Snapshot {
     pub(super) error: Option<CapturedError>,
     pub(super) timeline: Result<TimelineEvidence, Missing>,
-    /// The label the reporting client sent for itself, when it sent one: a
-    /// comparison with the daemon's own label is what a report shows.
     pub(super) client_version: Option<String>,
     pub(super) conversation: crate::conversation::Conversation,
 }

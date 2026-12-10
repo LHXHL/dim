@@ -1,5 +1,3 @@
-//! Crate and module dependency boundaries from Cargo metadata and Rust source.
-
 use crate::modules;
 use serde_json::{Value, json};
 use std::path::Path;

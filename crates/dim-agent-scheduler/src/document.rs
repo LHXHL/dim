@@ -1,6 +1,3 @@
-//! The `schedule` settings document: the jobs a user writes, and their
-//! validation at the document boundary ([design](../../../docs/design/plugins/Scheduler.md),
-//! A.1, A.4, §2.3, §7.1).
 use croner::Cron;
 use dim_agent_types::{DEFAULT_BRANCH_ID, InputMode, ModelId, PermissionPolicy, PermissionPreset};
 use dim_app_server::settings::{BusinessDocument, SettingsError};
@@ -17,18 +14,14 @@ use std::{collections::HashSet, marker::PhantomData, str::FromStr};
 pub const MAX_PROMPT_BYTES: usize = 32 * 1024;
 pub const DEFAULT_MAX_RUN_MINUTES: u32 = 60;
 pub const DEFAULT_MAX_CONCURRENT_RUNS: u32 = 4;
-/// The most jobs one Session may create through the `schedule` tool (A13).
 pub const MAX_TOOL_JOBS_PER_SESSION: usize = 16;
 
-/// The `schedule` document. `Default` is what Settings uses when no file
-/// exists.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ScheduleDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     format_version: Option<u32>,
     pub jobs: Vec<Job>,
-    /// Retained for document compatibility; it does not control run admission.
     pub max_concurrent_runs: u32,
 }
 
@@ -43,8 +36,6 @@ impl Default for ScheduleDocument {
 }
 
 impl ScheduleDocument {
-    /// Older readers reject unknown document fields. Fence the entire document
-    /// while any of its jobs would launch differently on those readers.
     fn required_version(&self) -> Option<u32> {
         self.jobs
             .iter()
@@ -93,8 +84,6 @@ impl BusinessDocument for ScheduleDocument {
     }
 }
 
-/// A legacy job's `mode` (§2.3). New jobs store a target instead and never
-/// write this field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -102,8 +91,6 @@ pub enum Mode {
     Reuse,
 }
 
-/// Who created a job (A.1). It decides a legacy job's target (§2.3) and is
-/// otherwise provenance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
@@ -116,8 +103,6 @@ pub enum Origin {
     },
 }
 
-/// A job's target (§2.1): the branch that saved the job, or a Session each
-/// window launches.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Target {
@@ -143,17 +128,30 @@ pub enum Target {
     },
 }
 
-/// Why a delivery's target-gone failure disabled the job (A.1, A.3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DisabledReason {
     pub code: String,
-    /// The UTC instant the delivery settled at.
     pub at: String,
 }
 
 fn default_branch_id() -> String {
     DEFAULT_BRANCH_ID.to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobView {
+    pub id: String,
+    pub name: String,
+    pub schedule: Schedule,
+    pub prompt: String,
+    pub target: Option<Target>,
+    pub disabled_reason: Option<DisabledReason>,
+    pub enabled: bool,
+    pub enabled_at: Option<String>,
+    pub revision: u64,
+    pub created_by: Origin,
+    pub schedule_text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -163,8 +161,6 @@ pub struct Job {
     pub name: String,
     pub schedule: Schedule,
     pub prompt: String,
-    /// The job's target. A job saved before this change has none and is
-    /// mapped by [`Job::effective_target`] (A.1, §2.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<Target>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,8 +170,6 @@ pub struct Job {
     pub enabled_at: Option<String>,
     pub revision: u64,
     pub created_by: Origin,
-    // Legacy fields (A.1, §2.3): read and mapped, preserved by every write,
-    // never reported, and never written by a save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<Mode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,7 +249,6 @@ pub struct AtSchedule {
     pub at: Timestamp,
 }
 
-/// The time of day a timestamp field holds: UTC with three fractional digits.
 pub fn canonical_instant(text: &str) -> Option<Timestamp> {
     let instant = dim_agent_capabilities::timestamp::parse(text).ok()?;
     (format_instant(instant) == text
@@ -272,9 +265,6 @@ pub fn format_instant(instant: Timestamp) -> String {
 }
 
 impl Job {
-    /// The target this job delivers to: its stored target, or the fixed
-    /// legacy mapping of §2.3. `None` is a document the mapping cannot
-    /// express, which validation rejects.
     pub fn effective_target(&self) -> Option<Target> {
         if let Some(target) = &self.target {
             return Some(target.clone());
@@ -310,10 +300,6 @@ impl Job {
         }
     }
 
-    /// Whether the job's stored target replaced the Session its legacy
-    /// `reuse` binding names (A.7): the one legacy form that releases the
-    /// binding's launch ownership. A client that sends the mapped target
-    /// explicitly has not replaced it, so nothing is released.
     pub fn replaced_reuse_binding(&self) -> bool {
         if self.mode != Some(Mode::Reuse) {
             return false;
@@ -399,27 +385,22 @@ impl Job {
         self.schedule.validate()
     }
 
-    /// The job as an owner reports it (A.1, A.3): the normalised record
-    /// shape with its target, its derived schedule text, and none of the
-    /// legacy fields.
-    pub fn reported(&self) -> serde_json::Value {
-        serde_json::json!({
-            "id": self.id,
-            "name": self.name,
-            "schedule": self.schedule,
-            "prompt": self.prompt,
-            "target": self.effective_target(),
-            "disabled_reason": self.disabled_reason,
-            "enabled": self.enabled,
-            "enabled_at": self.enabled_at,
-            "revision": self.revision,
-            "created_by": self.created_by,
-            "schedule_text": self.schedule.canonical_text(),
-        })
+    pub fn reported(&self) -> JobView {
+        JobView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            schedule: self.schedule.clone(),
+            prompt: self.prompt.clone(),
+            target: self.effective_target(),
+            disabled_reason: self.disabled_reason.clone(),
+            enabled: self.enabled,
+            enabled_at: self.enabled_at.clone(),
+            revision: self.revision,
+            created_by: self.created_by.clone(),
+            schedule_text: self.schedule.canonical_text(),
+        }
     }
 
-    /// The latest window at or before `now`, if any has come due (A.4): after
-    /// a gap only this one is considered.
     pub fn latest_window(&self, now: Timestamp) -> Result<Option<Timestamp>, String> {
         if !self.enabled {
             return Ok(None);
@@ -434,8 +415,6 @@ impl Job {
                 }
                 let step = i64::from(every.every_minutes) * 60;
                 let k = now.duration_since(anchor).as_secs() / step;
-                // The first window is one interval after the anchor (A.4), so
-                // none has come due yet before then.
                 if k == 0 {
                     return Ok(None);
                 }
@@ -466,8 +445,6 @@ impl Job {
         }
     }
 
-    /// The first window after `after` (A.4). It is not capped by `now`: a
-    /// window already due is still next until the timer runs it.
     pub fn next_window(&self, after: Timestamp) -> Result<Option<Timestamp>, String> {
         if !self.enabled {
             return Ok(None);
@@ -480,11 +457,6 @@ impl Job {
 }
 
 impl Schedule {
-    /// The canonical display text reported beside the structured schedule
-    /// (A.1): fixed English, derived, never stored. A cron expression's
-    /// whitespace-separated fields are joined with single spaces, so the
-    /// documented one-line text cannot inherit a control character from the
-    /// stored expression.
     fn canonical_text(&self) -> String {
         match self {
             Self::Cron(CronSchedule { cron, tz }) => {
@@ -513,8 +485,6 @@ impl Schedule {
         }
     }
 
-    /// The first window after `after`; an `every` schedule anchors at the
-    /// enable time, and an `at` schedule is one instant.
     fn next_after(
         &self,
         after: Timestamp,
@@ -525,9 +495,6 @@ impl Schedule {
             Self::Every(every) => {
                 let anchor = anchor.ok_or("an every schedule needs enabled_at")?;
                 let step = i64::from(every.every_minutes) * 60;
-                // Windows are `anchor + k·n` for k >= 1: a saved job delivers
-                // nothing at its anchor, and re-enabling resets the anchor the
-                // same way (A.4).
                 let k = if after > anchor {
                     after.duration_since(anchor).as_secs() / step + 1
                 } else {
@@ -560,15 +527,9 @@ impl Schedule {
     }
 }
 
-/// How many DST-shifted or repeated occurrences a cron search passes over
-/// before giving up; each skip is at least one minute.
 const MAX_CRON_SKIPS: usize = 8;
 
 impl ParsedCron {
-    /// Whether `instant` is a real window (A.4): its wall time in the zone
-    /// matches the pattern (a time inside a DST gap does not exist, so the
-    /// occurrence moved out of it is skipped), and it is the first instant
-    /// with that wall time (a repeated fall-back time fires once).
     fn fires_at(&self, instant: Timestamp) -> bool {
         first_of_wall_time(&self.cron, instant, &self.zone)
     }
@@ -579,9 +540,6 @@ struct ParsedCron {
     zone: TimeZone,
 }
 
-/// Whether the wall time of `instant` in `zone` matches `cron` and no earlier
-/// instant has that wall time: the zone resolves it to `instant` or, when the
-/// time repeats at a fall-back, to its earlier occurrence.
 fn first_of_wall_time(cron: &Cron, instant: Timestamp, zone: &TimeZone) -> bool {
     let local = instant.to_zoned(zone.clone());
     if !cron.is_time_matching(&local).unwrap_or(false) {
@@ -597,7 +555,6 @@ fn first_of_wall_time(cron: &Cron, instant: Timestamp, zone: &TimeZone) -> bool 
     }
 }
 
-/// Five-field cron with an optional IANA time zone (A.4).
 fn cron_for(cron: &CronSchedule) -> Result<ParsedCron, &'static str> {
     if cron.cron.split_whitespace().count() != 5 {
         return Err("cron needs five fields, e.g. {\"cron\":\"*/30 * * * *\"}");

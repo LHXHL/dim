@@ -13,7 +13,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Model changed; reopen /effort to choose its reasoning effort." => {
             "モデルが変更されました。/effort を開き直して推論強度を選択してください。"
         }
-        // prompts.rs: exit confirmation
         "The agent is still running." => "エージェント実行中。",
         "AskUser is waiting for an answer." => "AskUser が回答待ち。",
         "A permission request is waiting." => "許可リクエスト待機中。",
@@ -24,7 +23,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y exit · n stay · ←→ move · enter confirm" => {
             "y 終了 · n 戻る · ←→ 移動 · enter 確定"
         }
-        // upgrade_dialog.rs
         "Update available" => "アップデートあり",
         "Version {latest} is available (you have {current})." => {
             "{latest} が利用可能（現在 {current}）。"
@@ -48,7 +46,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Skipped {version}." => "{version} をスキップ。",
         "Close" => "閉じる",
         "←→ move · Enter confirm · Esc close" => "←→ 移動 · Enter 確定 · Esc 閉じる",
-        // prompts.rs: permission request
         "Permission required" => "許可が必要",
         "Allow once" => "今回のみ許可",
         "Allow always" => "常に許可",
@@ -81,7 +78,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Permission on branch {branch}" => "ブランチ {branch} への許可",
         "Sending answer…" => "回答を送信中…",
         "Question not ready; press Enter to send again" => "質問の準備未完了。Enter で再送信",
-        // prompts.rs: AskUser
         "Confirm" => "確定",
         "Enter save · Esc back" => "Enter 保存 · Esc 戻る",
         "Enter submit · 1-9 edit · Tab/←→ back · / commands · Esc decline" => {
@@ -98,7 +94,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Type your own answer" => "自由回答を入力",
         "Review your answers and press Enter to submit." => "回答を確認し Enter で送信。",
         "Not answered" => "未回答",
-        // approvals_panel.rs
         "Tool Approvals" => "ツール承認",
         "Approval" => "承認",
         "Ask" => "確認",
@@ -124,7 +119,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Full access reduces confirmation prompts and can run sensitive actions, file changes, or external commands directly. Use it only when you trust the current task." => {
             "フルアクセスでは確認が減り、機密操作・ファイル変更・外部コマンドを直接実行可能。現在のタスクを信頼できる場合のみ使用。"
         }
-        // transcript/tool_group.rs: summary verbs
         "ran" => "実行",
         "running" => "実行中",
         "read" => "読取",
@@ -145,7 +139,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Editing" => "編集中",
         "Changed" => "変更",
         "Changing" => "変更中",
-        // transcript/tool_group.rs: counts
         "1 file" => "1 ファイル",
         "{count} files" => "{count} ファイル",
         "… {count} more" => "…ほか {count} 件",
@@ -167,7 +160,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         ", " => "、",
         " · {count} failed" => " · {count} 件失敗",
         " · {count} rejected" => " · {count} 件拒否",
-        // transcript/tool_group.rs: call rows
         "Read" => "読取",
         "List" => "一覧",
         "Grep" => "Grep",

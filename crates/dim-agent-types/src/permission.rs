@@ -1,7 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-/// The closed risk vocabulary a tool declaration or handler names, and the
-/// category a permission decision reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionRisk {
@@ -13,8 +11,6 @@ pub enum PermissionRisk {
     Unclassified,
 }
 impl PermissionRisk {
-    /// The category of a declaration's risk string; any unknown string is
-    /// `Unclassified`.
     pub fn of(risk: Option<&str>) -> Self {
         match risk {
             Some("read_filesystem") => Self::ReadFilesystem,
@@ -26,7 +22,6 @@ impl PermissionRisk {
         }
     }
 
-    /// The phrase a decision names this category by.
     pub fn describe(self) -> &'static str {
         match self {
             Self::ReadFilesystem => "reading files",
@@ -68,9 +63,6 @@ pub struct PermissionPolicy {
 }
 
 impl PermissionPolicy {
-    /// The launch cap (sessions service §6.1): the lower preset, the union of
-    /// the disallowed tools, and only the allowed tools both sides allow
-    /// unconditionally. It is never wider than either side.
     pub fn cap(&self, bound: &PermissionPolicy) -> PermissionPolicy {
         fn allows(policy: &PermissionPolicy, tool: &String) -> bool {
             policy.preset == PermissionPreset::FullAccess || policy.allowed_tools.contains(tool)
@@ -98,8 +90,6 @@ impl PermissionPolicy {
         }
     }
 
-    /// Whether capping this policy by `bound` changes nothing; tool lists are
-    /// compared as sets.
     pub fn within(&self, bound: &PermissionPolicy) -> bool {
         let capped = self.cap(bound);
         let same = |left: &[String], right: &[String]| {
@@ -113,7 +103,6 @@ impl PermissionPolicy {
 }
 
 impl PermissionPreset {
-    /// The order `read-only < workspace-write < full-access`.
     pub fn rank(self) -> u8 {
         match self {
             PermissionPreset::ReadOnly => 0,
@@ -137,8 +126,6 @@ pub struct PermissionChangedData {
     pub policy: PermissionPolicy,
 }
 
-/// Characters that end a simple command: shell separators, redirection and
-/// substitution. A command rule never contains one.
 pub const COMMAND_SEPARATORS: &[char] = &[';', '&', '|', '`', '(', ')', '<', '>', '$', '\n', '\r'];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,8 +142,6 @@ pub enum CommandRuleDecision {
     Deny,
 }
 
-/// A user's rule for commands of process-starting tool calls; `command` is
-/// compared word by word.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CommandRule {

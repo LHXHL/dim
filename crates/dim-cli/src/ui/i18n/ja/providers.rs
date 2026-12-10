@@ -25,7 +25,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Model list refreshed" => "モデル一覧を更新しました",
         "Model list refresh failed: {reason}" => "モデル一覧を更新できませんでした: {reason}",
         "Refreshing model list… · esc close" => "モデル一覧を更新中… · Esc で閉じる",
-        // providers_panel.rs
         "Providers" => "プロバイダー",
         "Enter open · Esc clear/close" => "Enter 開く · Esc 消去/閉じる",
         "↑↓/Tab move · Enter activate · Ctrl+R reread · Esc back" => {
@@ -54,7 +53,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "error" => "エラー",
         "not connected" => "未接続",
         "Add custom provider" => "カスタムプロバイダー追加",
-        // oauth_view.rs
         "Checking account…" => "アカウント確認中…",
         "Not signed in" => "未サインイン",
         "Signed in as {account}" => "{account} でサインイン中",

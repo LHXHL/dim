@@ -1,7 +1,3 @@
-//! MCP OAuth (F4) through the daemon's public methods: `mcp.auth.*`,
-//! `mcp.catalog` and `session.mcp`, against an in-process authorization
-//! server and an OAuth-protected MCP server (streamable HTTP and legacy SSE)
-//! on loopback. Every home is isolated under /tmp.
 use axum::{
     Json, Router,
     extract::State,
@@ -38,7 +34,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Everything every test logs, at debug level for every target.
 fn logs() -> Arc<Mutex<Vec<u8>>> {
     static LOGS: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
     LOGS.get_or_init(|| {
@@ -64,22 +59,15 @@ impl std::io::Write for Capture {
     }
 }
 
-/// The OAuth-protected MCP server: streamable HTTP at `/mcp`, legacy SSE at
-/// `/sse` with POSTs to `/messages`.
 #[derive(Default)]
 struct Resource {
     base: OnceLock<String>,
-    /// The authorization server its PRM names.
     authority: OnceLock<String>,
-    /// Access tokens it accepts, and those granted `files:write`.
     valid: Mutex<HashSet<String>>,
     wide: Mutex<HashSet<String>>,
-    /// `tools/list` needs `files:write`.
     require_write: AtomicBool,
-    /// Publishes Protected Resource Metadata.
     prm: AtomicBool,
     prm_origin: OnceLock<String>,
-    /// Bearer tokens it received, in order.
     bearers: Mutex<Vec<String>>,
     unauthorized: AtomicUsize,
     events: OnceLock<broadcast::Sender<String>>,
@@ -91,7 +79,6 @@ impl Resource {
     fn sse_url(&self) -> String {
         format!("{}/sse", self.base.get().unwrap())
     }
-    /// The bearer, or the `401` answer to a request without a valid one.
     fn authorize(&self, headers: &HeaderMap, path: &str) -> Result<String, Refusal> {
         let bearer = headers
             .get("authorization")
@@ -117,8 +104,6 @@ impl Resource {
             }
         }
     }
-    /// One JSON-RPC message: its result, `None` for a notification, or a
-    /// refusal.
     fn dispatch(&self, bearer: &str, message: &Value) -> Result<Option<Value>, Refusal> {
         Ok(Some(match message["method"].as_str().unwrap_or_default() {
             "initialize" => {
@@ -141,7 +126,6 @@ impl Resource {
         }))
     }
 }
-/// A refused request: its status and `WWW-Authenticate` challenge.
 type Refusal = (StatusCode, Option<String>);
 fn answer((status, challenge): Refusal) -> Response {
     match challenge {
@@ -217,26 +201,19 @@ struct Authority {
     base: OnceLock<String>,
     resource: Arc<Resource>,
     foreign_prm_reads: AtomicUsize,
-    /// Advertise PKCE `S256`.
     s256: AtomicBool,
-    /// Advertise a cleartext, non-loopback authorization endpoint.
     cleartext: AtomicBool,
-    /// `expires_in` of tokens issued for an authorization code.
     code_expires_in: AtomicU64,
     reject_refresh: AtomicBool,
     invalid_client: AtomicBool,
-    /// Requests that wait for `release` before they are answered: a token
-    /// grant type, or `metadata`. `held` tells the test one arrived.
     holds: Mutex<HashSet<&'static str>>,
     held: Notify,
     release: Notify,
     refreshes: AtomicUsize,
     issued: AtomicUsize,
-    /// Codes the user approved, with their PKCE challenge and scope.
     codes: Mutex<HashMap<String, (String, String)>>,
     refresh_tokens: Mutex<HashSet<String>>,
     registrations: Mutex<Vec<Value>>,
-    /// Each token request's form, with the authenticated client as `client`.
     token_requests: Mutex<Vec<HashMap<String, String>>>,
     revocations: Mutex<Vec<(String, String)>>,
 }
@@ -251,8 +228,6 @@ impl Authority {
             released.await;
         }
     }
-    /// Holds requests at `point` until `unhold`; the returned future
-    /// resolves when one arrives.
     fn hold(&self, point: &'static str) -> tokio::sync::futures::Notified<'_> {
         let held = self.held.notified();
         self.holds.lock().unwrap().insert(point);
@@ -501,10 +476,6 @@ impl Client {
             .unwrap_or_else(|| panic!("{method} should fail: {reply}"))
             .to_owned()
     }
-    /// Waits until `session.mcp` serves the Session again. A process plugin
-    /// restart returns once the process plugins are Active; the Session's
-    /// parts that depend on it reload after, and meanwhile `session.mcp`
-    /// answers `service_reloading`, which asks the client to retry.
     async fn until_serving(&mut self, session: &str) {
         tokio::time::timeout(Duration::from_secs(20), async {
             while self.rpc("session.mcp", json!({"sessionId":session})).await["error"]["data"]
@@ -517,7 +488,6 @@ impl Client {
         .await
         .expect("the Session's MCP parts reload");
     }
-    /// Waits until the Session reports server `id` in `state`.
     async fn mcp_state(&mut self, session: &str, id: &str, state: &str) -> Value {
         let mut last = Value::Null;
         let reached = tokio::time::timeout(Duration::from_secs(20), async {
@@ -550,9 +520,6 @@ impl Client {
             .unwrap()["auth"]
             .clone()
     }
-    /// Waits until a callback no longer reaches the attempt because it is
-    /// exchanging or closed. Each probe carries a wrong `state`, so it
-    /// changes nothing while the attempt is pending.
     async fn until_closed(&mut self, attempt: &Value, callback: &str) {
         let probe =
             json!({"attemptId":attempt,"callbackUrl":callback.replace("state=", "state=x")});
@@ -565,7 +532,6 @@ impl Client {
         .await
         .expect("the attempt stays open");
     }
-    /// Signs in through `start` and the user's consent; returns the attempt.
     async fn sign_in(&mut self, authority: &Authority, target: Value, code: &str) -> Value {
         let started = self.ok("mcp.auth.start", target).await;
         let callback = consent(authority, &started, code);
@@ -636,7 +602,6 @@ impl Daemon {
         .unwrap();
         Self { server, home, work }
     }
-    /// Another connection, for a call that waits while this test goes on.
     async fn connect(&self) -> Client {
         let mut client = Client(
             BufReader::new(
@@ -679,9 +644,6 @@ impl Daemon {
     }
 }
 
-/// The user's consent at the authorization server: approves a code for the
-/// attempt's PKCE challenge and scope, and returns the redirect the browser
-/// would follow.
 fn consent(authority: &Authority, started: &Value, code: &str) -> String {
     let url = url::Url::parse(started["authorizationUrl"].as_str().unwrap()).unwrap();
     let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
@@ -699,7 +661,6 @@ fn consent(authority: &Authority, started: &Value, code: &str) -> String {
     )
 }
 
-/// Whether a token request carried the authorization code.
 fn sent(authority: &Authority, code: &str) -> bool {
     authority
         .token_requests
@@ -766,17 +727,15 @@ async fn sign_in_connects_refreshes_once_per_key_and_signs_out() {
         .server
         .service::<dim_app_server::methods::ManagementMethods>()
         .unwrap();
-    let accepted = methods
-        .provider("mcp.auth.start")
-        .unwrap()
-        .accept(
-            "mcp.auth.start".into(),
-            user("docs"),
-            None,
-            cancelled,
-            |_| {},
-        )
-        .unwrap();
+    let accepted = dim_app_server::methods::ManagementMethods::call(
+        &methods,
+        "mcp.auth.start".into(),
+        user("docs"),
+        None,
+        cancelled,
+        |_| {},
+    )
+    .unwrap();
     let error = accepted.reply.await.unwrap().unwrap_err();
     assert_eq!(error.data.unwrap().app_error, "operation_interrupted");
     let _ = accepted.settled.await;
@@ -1023,8 +982,6 @@ async fn sign_in_rejects_cross_origin_resource_metadata_before_fetching_it() {
     servers.stop.cancel();
 }
 
-/// A POST `401` without `WWW-Authenticate` reaches rmcp as `UnexpectedServerResponse` text; that
-/// form must still count as an auth refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sign_in_refuses_unverifiable_servers_and_expires_rejected_grants() {
     let servers = Servers::start().await;
@@ -1206,8 +1163,6 @@ async fn step_up_project_entries_confidential_clients_and_sse() {
     client.mcp_state(&session, "legacy", "auth_required").await;
     client.mcp_state(&session, "pre", "auth_required").await;
 
-    // A project entry signs in only once the user enabled it (ADR 003 D3),
-    // and shares the record of its key: the same id and URL as a user entry.
     assert_eq!(
         client.error("mcp.auth.start", project.clone()).await,
         "mcp_unavailable"
@@ -1474,11 +1429,6 @@ async fn settings_inspection_tests_oauth_fields_and_cancellation_keep_credential
     servers.stop.cancel();
 }
 
-/// Only the key's current attempt redeems its code (design §7). Sign-out and
-/// a newer start supersede an attempt at every await of its exchange until
-/// its final currency check: once superseded it sends no code, and tokens a
-/// request already out obtains are revoked, never stored or published. After
-/// that check, its publication comes first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sign_out_and_newer_sign_ins_supersede_pending_attempts() {
     let servers = Servers::start().await;
@@ -1750,8 +1700,6 @@ async fn scope_moves_keep_the_oauth_record_and_the_sign_in_state() {
     daemon.close().await;
 }
 
-/// #952: authorization discovery and the authorization URL use the endpoint
-/// with its references expanded, while the stored entry keeps the text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oauth_discovery_uses_the_expanded_url() {
     let servers = Servers::start().await;
@@ -1781,8 +1729,6 @@ async fn oauth_discovery_uses_the_expanded_url() {
     servers.stop.cancel();
 }
 
-/// #952: a project stdio entry that shadows a user OAuth entry carries no
-/// sign-in status; the status belongs to the winning entry, not the id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shadowing_entry_does_not_show_the_shadowed_sign_in_status() {
     let servers = Servers::start().await;

@@ -61,15 +61,6 @@ pub enum BlobKind {
     Remote,
 }
 
-/// A tool input schema.
-///
-/// Deserialization accepts the JSON Schema forms an MCP server may send and
-/// stores the canonical shape the v22 format defines: a `type` array of one
-/// name becomes that name, two or more names become `anyOf` branches (under
-/// `allOf` when the node already has an `anyOf`), and a boolean subschema
-/// becomes `{}` or `{"not": {}}`. Keywords the struct does not type, such as
-/// `anyOf` branches or `$defs`, stay verbatim in `extensions` and are never
-/// walked. A rejected node's error names its path under `inputSchema`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JsonSchema {
@@ -99,8 +90,6 @@ impl<'de> Deserialize<'de> for JsonSchema {
     }
 }
 
-/// A rejected schema node: its path under the tool's `inputSchema`, and the
-/// reason it was rejected.
 struct SchemaError {
     path: String,
     reason: String,
@@ -149,8 +138,6 @@ impl JsonSchema {
         }
     }
 
-    /// A node the struct types as a schema: an object, or the boolean
-    /// subschema form `true` / `false`.
     fn from_subschema(value: serde_json::Value, path: &str) -> Result<Self, SchemaError> {
         match value {
             serde_json::Value::Bool(true) => Ok(Self::empty()),
@@ -210,8 +197,6 @@ impl JsonSchema {
         Ok(schema)
     }
 
-    /// Drops `type` and encodes the names as `anyOf` branches, keeping every
-    /// other keyword a sibling of that node.
     fn apply_type_names(&mut self, names: Vec<SchemaType>, path: &str) -> Result<(), SchemaError> {
         if names.len() == 1 {
             self.schema_type = Some(names[0]);
@@ -272,8 +257,6 @@ fn typed<T: serde::de::DeserializeOwned>(
     serde_json::from_value(value).map_err(|error| SchemaError::new(path, error.to_string()))
 }
 
-/// `type` as a name or an array of names, rejecting an empty array, a
-/// repeated name and a name outside the seven JSON Schema types.
 fn type_names(value: serde_json::Value, path: &str) -> Result<Vec<SchemaType>, SchemaError> {
     let names = match value {
         serde_json::Value::String(name) => vec![type_name(name, path)?],
@@ -520,17 +503,12 @@ pub struct ToolResult {
     pub effects: Option<Vec<ToolEffect>>,
 }
 
-/// What a call did, declared by the tool on its own result
-/// (session boundary A.6). The vocabulary is closed; anything else needs a
-/// requirements change.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ToolEffect {
-    /// The call wrote the file at `path`, the absolute resolved path the
-    /// result reports.
-    FileWritten { path: String },
-    /// The call ran `command`. At most one of `exit_code` and `signal` is
-    /// present; both absent mean the tool observed no exit status.
+    FileWritten {
+        path: String,
+    },
     CommandRun {
         command: String,
         #[serde(
@@ -576,9 +554,6 @@ impl Default for ToolResult {
 }
 
 impl ToolResult {
-    /// The effects the narrative projection tells for this result: each declared effect
-    /// shortened by [`ToolEffect::shortened`], and `None` when the result
-    /// declared none.
     pub fn shortened_effects(&self) -> Option<Vec<ToolEffect>> {
         self.effects
             .as_ref()
@@ -587,19 +562,9 @@ impl ToolResult {
     }
 }
 
-/// Characters of a command a read page or the compaction digest keeps before
-/// the cut is marked (ContextCompaction §5.10).
 const SHORTENED_COMMAND_CHARS: usize = 200;
 
 impl ToolEffect {
-    /// The effect as a reader sees it: a command keeps its first
-    /// [`SHORTENED_COMMAND_CHARS`] characters, counted before escaping, and a
-    /// longer one is cut there and marked with a trailing `…`; a path stays
-    /// verbatim, an exact identifier. The cut is ContextCompaction §5.10's
-    /// rule for the digest and the timeline branches design's rule for a read
-    /// page. The digest and the branch read page call it directly, and the
-    /// narrative projection calls it through [`ToolResult::shortened_effects`],
-    /// so no reader can drift.
     pub fn shortened(&self) -> ToolEffect {
         match self {
             ToolEffect::CommandRun {

@@ -1,5 +1,5 @@
-import { ref } from "vue"
-import { defineStore } from "pinia"
+import { ref } from "@vue/reactivity"
+import { defineStore } from "#workspace-store"
 
 export type ToastTone = "success" | "info" | "danger"
 
@@ -7,6 +7,7 @@ export type ToastInput = {
   tone: ToastTone
   title: string
   description?: string
+  persistent?: true
   /** One trailing ghost button ("Undo"); running it also dismisses the toast. */
   action?: { label: string; run: () => unknown }
 }
@@ -30,8 +31,11 @@ export const useToastStore = defineStore("toast", () => {
 
   /** (Re)starts the auto-dismiss countdown; hovering a toast pauses it. */
   function resume(id: number): void {
-    clearTimeout(timers.get(id))
-    timers.set(id, setTimeout(() => dismiss(id), DISMISS_AFTER_MS))
+    pause(id)
+    const toast = toasts.value.find((item) => item.id === id)
+    if (toast && !toast.persistent) {
+      timers.set(id, setTimeout(() => dismiss(id), DISMISS_AFTER_MS))
+    }
   }
 
   function pause(id: number): void {

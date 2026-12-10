@@ -138,7 +138,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "That message has already left the queue." => "Ce message a déjà quitté la file d’attente.",
         "Exported {format}: {path}" => "Exporté en {format} : {path}",
-        // tui.rs
         "Enter output / interrupt member · x stop command · Esc close" => {
             "Enter sortie / interrompre membre · x arrêter commande · Esc fermer"
         }
@@ -483,8 +482,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thought" => "Réflexion",
         "Thought for {duration}" => "Réflexion de {duration}",
         "Welcome to DIM {version}!" => "Bienvenue dans DIM {version}!",
-        "Type / for commands · Ctrl+O for the palette" => {
-            "Tapez / pour les commandes · Ctrl+O pour la palette"
+        "Type / for commands · Ctrl+P for the palette" => {
+            "Tapez / pour les commandes · Ctrl+P pour la palette"
         }
         "Workspace" => "Espace de travail",
         "Git branch" => "Branche Git",
@@ -501,7 +500,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "To resume this session:" => "Pour reprendre la session:",
 
-        // commands.rs: descriptions
         "start a new session" => "démarrer une session",
         "show or set the reasoning effort" => "voir ou régler l'effort de raisonnement",
         "show or set the priority service tier (on|off)" => {
@@ -534,7 +532,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "open settings" => "ouvrir les paramètres",
         "exit" => "quitter",
 
-        // composer/palette.rs
         "Default for new sessions in {folder}: {model}" => {
             "Modèle par défaut des nouvelles sessions dans {folder} : {model}"
         }
@@ -553,14 +550,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No matches" => "Aucun résultat",
         " (unavailable)" => " (indisponible)",
 
-        // composer/mod.rs
         "[Text: {preview} ({count} chars)]" => "[Texte: {preview} ({count} car.)]",
         "[... {count} lines]" => "[… {count} lignes]",
         "pasted text" => "texte collé",
 
-        // list_panel.rs
-
-        // settings_panel.rs
         "on" => "activé",
         "off" => "désactivé",
         "Interface" => "Interface",
@@ -584,20 +577,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "↑↓ déplacer · Enter choisir · ←→/Space changer · Esc fermer"
         }
 
-        // language_panel.rs
         "↑↓ preview · Enter save · Esc restore" => {
             "↑↓ aperçu · Enter enregistrer · Esc restaurer"
         }
         "System default ({locale})" => "Système ({locale})",
 
-        // theme_panel.rs
         "↑↓ preview · Enter apply · Esc cancel" => {
             "↑↓ aperçu · Enter appliquer · Esc annuler"
         }
         "System" => "Système",
         "Could not save the theme: {error}" => "Thème non enregistré: {error}",
 
-        // sessions_panel.rs
         "Sessions" => "Sessions",
         "Recent sessions unavailable: {error}" => "Sessions récentes indisponibles : {error}",
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
@@ -623,7 +613,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count}h ago" => "il y a {count} h",
         "{count}d ago" => "il y a {count} j",
 
-        // models_panel.rs
         "Select a model" => "Choisir un modèle",
         "Loading models..." => "Chargement…",
         "No models available. Connect a provider first." => {
@@ -724,7 +713,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Subagent model policy: {error}" => "Politique des sous-agents: {error}",
         "drawing diagram… {count} lines" => "dessin du diagramme… {count} lignes",
-        // notify.rs
         "Task complete" => "Tâche terminée",
         "Background task finished: {label}" => "Tâche d'arrière-plan terminée : {label}",
         "Background task failed: {label}" => "Tâche d'arrière-plan échouée : {label}",
@@ -741,7 +729,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Suggestions are paused in this session because offers went unused. Turn them off and on in /settings to resume." => {
             "Les suggestions sont en pause dans cette session parce que des propositions sont restées inutilisées. Désactivez puis réactivez dans /settings pour reprendre."
         }
-        // keys.rs
         "show the key bindings" => "afficher les raccourcis",
         "check for a newer version" => "rechercher une version plus récente",
         "Application keys" => "Raccourcis de l'app",
@@ -754,9 +741,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Empty draft: {keys} steer first queued" => {
             "Brouillon vide : {keys} transmet le premier message en attente à l’exécution"
         }
-        "Ctrl+O or Ctrl+P commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O ou Ctrl+P commandes · Esc interrompre, les messages en file reviennent · Shift+← modifier la dernière en file"
+        "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+P commandes · Ctrl+O déplier ou replier outils et réflexion · Esc interrompre, les messages en file reviennent · Shift+← modifier la dernière en file"
         }
+        "Reading file" => "Lecture du fichier",
+        "Searching" => "Recherche en cours",
+        "Editing file" => "Modification du fichier",
+        "Running command" => "Commande en cours",
+        "Running tool" => "Outil en cours",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter interrompt et envoie aussitôt : le brouillon et tous les messages retenus en un seul"
         }
@@ -890,11 +882,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc retour · ↑↓ PgUp PgDn défiler · Home/End aller"
         }
-        "Email text only · the purpose choice does not change the saved ZIP" => {
-            "Texte de l'e-mail uniquement · le choix ne change pas le ZIP enregistré"
-        }
-        "[x] Sensitive values are redacted" => "[x] Les valeurs sensibles sont masquées",
-        "[ ] Sensitive values are not redacted" => "[ ] Les valeurs sensibles ne sont pas masquées",
         "[x] Include chat context (redacted)" => "[x] Inclure le contexte du chat (masqué)",
         "[x] Include chat context (not redacted)" => "[x] Inclure le contexte du chat (non masqué)",
         "[ ] Include chat context" => "[ ] Inclure le contexte du chat",
@@ -904,10 +891,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] Omettre les codes d'erreur",
         "[x] Omit correlation IDs" => "[x] Omettre les IDs de corrélation",
         "[ ] Omit correlation IDs" => "[ ] Omettre les IDs de corrélation",
-        "Save the report ZIP locally" => "Enregistrer le ZIP du rapport localement",
-        "Open an email draft (saves the ZIP first)" => {
-            "Ouvrir un brouillon d'e-mail (enregistre le ZIP avant)"
-        }
+        "Save report ZIP locally" => "Enregistrer le ZIP",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "Inclut version de l'app, système, diagnostics de session et activité récente si disponible."
         }
@@ -979,6 +963,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Refresh report plan" => "Actualiser le plan du rapport",
         "Report ready" => "Rapport prêt",
         "Create an error report" => "Créer un rapport d'erreur",
+        "More options…" => "Plus d'options…",
+        "Collapse extra options" => "Replier les autres options",
+        "[x] Sensitive values are redacted (off = keep originals for evaluation)" => {
+            "[x] Les valeurs sensibles sont masquées (désactivé = conserver les originaux pour l'évaluation)"
+        }
+        "[ ] Not redacted — originals kept for evaluation" => {
+            "[ ] Non masqué — originaux conservés pour l'évaluation"
+        }
+        "Save ZIP + email draft" => "ZIP + brouillon",
+        "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
+            "Les valeurs sensibles sont masquées automatiquement ; le rapport est généré sur votre ordinateur et rien n'est envoyé avant que vous choisissiez de le partager."
+        }
+        "The email draft is for investigating this issue only." => {
+            "Le brouillon d'e-mail sert uniquement à investiguer ce problème."
+        }
+        "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
+            "Masquage désactivé — les originaux sont conservés pour l'évaluation ; rien n'est envoyé avant le partage."
+        }
         "Create a session report" => "Créer un rapport de session",
         "Resetting {field}; the old text is kept in {path}" => {
             "Réinitialisation de {field} ; l'ancien texte est conservé dans {path}"
@@ -1026,20 +1028,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Email unavailable without matching plan and ZIP previews." => {
             "L'e-mail n'est pas disponible sans aperçus concordants du plan et du ZIP."
         }
-        "(o) Investigation only" => "(o) Enquête uniquement",
-        "( ) Investigation only" => "( ) Enquête uniquement",
-        "(o) Allow team-internal regression testing" => {
-            "(o) Autoriser les tests de régression en interne"
-        }
-        "( ) Allow team-internal regression testing" => {
-            "( ) Autoriser les tests de régression en interne"
-        }
         "Preview report files" => "Aperçu des fichiers du rapport",
         "Email is for investigating this report only, not regression testing." => {
             "L'e-mail sert uniquement à examiner ce rapport, pas aux tests de régression."
-        }
-        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
-            "Ce ZIP peut servir aux tests de régression internes. Il ne sera pas transmis à des fournisseurs externes, utilisé pour l'entraînement ni publié."
         }
         "Open email draft" => "Ouvrir le brouillon d'e-mail",
         "Email details" => "Détails de l'e-mail",

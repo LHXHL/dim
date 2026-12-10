@@ -233,21 +233,22 @@ async fn a_product_style_app_server_runs_codemode_and_writes_child_facts() {
     assert_ok(&created);
     let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let loaded = server.agent().unwrap().get_session(&session).unwrap();
-    dim_agent_capabilities::prompt::configure_loaded(
-        loaded
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
-            .unwrap(),
-        Some(dim_agent_types::ModelSelection {
-            provider_id: "mock".into(),
-            model_id: "echo".into(),
-            capability_snapshot: None,
-            config: None,
-            metadata: None,
-        }),
-        vec![],
-    )
-    .await
-    .unwrap();
+    loaded
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(dim_agent_types::ModelSelection {
+                provider_id: "mock".into(),
+                model_id: "echo".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     assert_ok(
         &client
             .rpc("session.attach", json!({"sessionId":session}))
@@ -502,21 +503,23 @@ async fn a_codemode_delegated_call_asks_under_the_delegated_tool_identity() {
     assert_ok(&created);
     let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let loaded = server.agent().unwrap().get_session(&session).unwrap();
-    dim_agent_capabilities::prompt::configure_loaded(
-        loaded
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
-            .unwrap(),
-        Some(dim_agent_types::ModelSelection {
-            provider_id: "mock".into(),
-            model_id: "echo".into(),
-            capability_snapshot: None,
-            config: None,
-            metadata: None,
-        }),
-        vec![],
-    )
-    .await
-    .unwrap();
+    loaded
+        .line("main")
+        .unwrap()
+        .service::<dim_agent_capabilities::prompt::Prompt>()
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(dim_agent_types::ModelSelection {
+                provider_id: "mock".into(),
+                model_id: "echo".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     assert_ok(
         &client
             .rpc("session.attach", json!({"sessionId":session}))

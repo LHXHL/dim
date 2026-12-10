@@ -176,7 +176,7 @@ export class TmuxCase {
   /// the case's product home, so `/connect` manages real providers.
   async launch(
     argv = [],
-    {env = {}, cols = 100, rows = 30, name, command, waitForComposer = false, modelConfig = true, server = false} = {},
+    {env = {}, cols = 100, rows = 30, name, command, cwd, waitForComposer = false, modelConfig = true, server = false} = {},
   ) {
     const session = name ?? `cli-${this.sessions.length + 1}`;
     this.sessions.push(session);
@@ -190,7 +190,8 @@ export class TmuxCase {
         : modelConfig
           ? [this.binary, '--home', this.home, '--model-config', this.modelFile]
           : [this.binary, '--home', this.home]);
-    const line = shellCommand(this.environment(env), [...program, ...argv]);
+    const cdPrefix = cwd ? `cd ${quote(cwd)} && ` : '';
+    const line = cdPrefix + shellCommand(this.environment(env), [...program, ...argv]);
     // Keep the developer's login shell and profile out of the pane: the
     // placeholder is an explicit `/bin/sh` with the case's disposable HOME and
     // PATH, so nothing it does can write to the user's home or print into the

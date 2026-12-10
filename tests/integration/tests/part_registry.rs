@@ -1,8 +1,3 @@
-//! The part registry and the instances' mounters (ADR 006 D3): a plugin
-//! registers parts while it runs, each Session and branch mounts them, and
-//! the plugin's unload takes them out of every instance. A minimal host has
-//! a registry of its own; a plugin of the host hands it to the test, which
-//! mounts producers that register there.
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::{
@@ -26,8 +21,6 @@ fn builder() -> AgentBuilder {
 }
 
 type Registries = tokio::sync::mpsc::UnboundedReceiver<Arc<PartRegistry>>;
-/// A plugin of the host that hands the test the host's registry when the
-/// host starts.
 struct Host {
     send: tokio::sync::mpsc::UnboundedSender<Arc<PartRegistry>>,
     registry: Key<PartRegistry>,
@@ -58,20 +51,17 @@ impl DynPlugin for Host {
         })
     }
 }
-/// `builder` with [`Host`], and where its Agent's registry arrives.
 fn hosted(mut builder: AgentBuilder) -> (AgentBuilder, Registries) {
     let (send, registries) = tokio::sync::mpsc::unbounded_channel();
     builder.plugin(move |names| Ok(Box::new(Host::new(names, send.clone())?)));
     (builder, registries)
 }
-/// A minimal host for `builder` and its registry.
 async fn placed(builder: AgentBuilder) -> (MinimalHost, Arc<PartRegistry>) {
     let (builder, mut registries) = hosted(builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
     (agent, registries.recv().await.unwrap())
 }
 
-/// A process plugin that registers one part while it runs.
 struct Producer {
     registry: Arc<PartRegistry>,
     scope: PartScope,
@@ -114,7 +104,6 @@ async fn produce(
     view
 }
 
-/// Records where it is mounted and when it unloads.
 struct Recorder {
     log: Log,
     identity: Key<SessionScope>,
@@ -156,7 +145,6 @@ fn recorder(log: &Log) -> dim_agent_runtime::Generator {
     })
 }
 
-/// A branch part that records its branch.
 struct BranchRecorder {
     log: Log,
     identity: Key<BranchLifecycle>,
@@ -181,16 +169,14 @@ impl DynPlugin for BranchRecorder {
             let identity = ctx.require_at(&self.identity)?;
             self.log.lock().unwrap().push(format!(
                 "branch {}/{}",
-                identity.session_id(),
-                identity.branch_id()
+                identity.identity().session_id,
+                identity.identity().branch_id
             ));
             Ok(Effect::Done)
         })
     }
 }
 
-/// A part whose `apply` waits for a gate (or its unload: rutis does not
-/// abort an `apply`), or fails.
 struct Gated(Option<Arc<Notify>>);
 impl Plugin for Gated {
     type Deps = ();
@@ -214,7 +200,6 @@ impl Plugin for Gated {
     }
 }
 
-/// Whether `session` holds a copy of `name` that has not been disposed.
 fn mounted(session: &Session, name: &str) -> bool {
     session
         .diagnostics()

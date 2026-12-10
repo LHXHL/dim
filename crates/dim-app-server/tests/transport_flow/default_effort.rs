@@ -1,13 +1,7 @@
-//! #896: an adoption starts at the model's catalog default effort.
-//!
-//! Each test runs the App Server binary with a product home and a fake
-//! Anthropic-compatible endpoint that records the request body, so the adopted
-//! configuration, every public read and the wire agree.
 use super::*;
 use axum::{Json, Router, extract::State, routing::post};
 use std::{process::Stdio, sync::Mutex as StdMutex};
 
-/// The fake provider: records every request body and streams a short reply.
 #[derive(Default)]
 struct Capture {
     requests: StdMutex<Vec<Value>>,
@@ -51,8 +45,6 @@ async fn messages(
     )
 }
 
-/// The fake OpenAI-compatible provider: records every request body and
-/// streams a short reply.
 async fn completions(
     State(capture): State<Arc<Capture>>,
     Json(body): Json<Value>,
@@ -68,7 +60,6 @@ async fn completions(
     )
 }
 
-/// The fake Gemini provider: records every request body and streams a reply.
 async fn google(
     State(capture): State<Arc<Capture>>,
     uri: axum::http::Uri,
@@ -95,13 +86,9 @@ struct Server {
     child: tokio::process::Child,
     socket: std::path::PathBuf,
 }
-/// Runs the server on a socket below `directory`, with `profile` as its
-/// model profile.
 async fn launch(directory: &std::path::Path, profile: &[&str]) -> Server {
     launch_logging(directory, profile, None).await
 }
-/// [`launch`] with the daemon's log written to `log` instead of inherited, so
-/// a test can read what the server reported.
 async fn launch_logging(
     directory: &std::path::Path,
     profile: &[&str],
@@ -166,7 +153,6 @@ async fn connect(server: &Server) -> Client {
     client
 }
 
-/// A temporary directory with a product home the server can open.
 fn directory(name: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let directory = std::path::PathBuf::from("/tmp")
@@ -180,11 +166,6 @@ fn directory(name: &str) -> std::path::PathBuf {
     directory
 }
 
-/// A model descriptor whose reasoning declaration carries whether reasoning is
-/// on by default, the `default` effort beside its offered efforts, and `off`
-/// when the model declares one. `reasoning` is the model's reasoning
-/// capability: `false` denies the control the declaration would otherwise
-/// describe, and the projection derives the capability from it.
 fn model_with_off(
     model_id: &str,
     default_enabled: Option<bool>,
@@ -211,8 +192,6 @@ fn model_with_off(
         "capabilities":capabilities,"metadata":{"reasoning":declaration}})
 }
 
-/// A model descriptor whose reasoning declaration carries `default` beside
-/// its offered efforts.
 fn model(model_id: &str, default: Option<&str>, options: &[&str]) -> Value {
     model_with_off(
         model_id,
@@ -263,7 +242,6 @@ async fn turn(client: &mut Client, session_id: &Value, text: &str) {
     );
 }
 
-/// The `context/configured` payload of the newest public history read.
 async fn configured(client: &mut Client, session_id: &Value) -> Value {
     let attached = client
         .rpc("session.attach", json!({"sessionId":session_id}))
@@ -286,7 +264,6 @@ async fn configured(client: &mut Client, session_id: &Value) -> Value {
         .clone()
 }
 
-/// The last request body the fake provider received.
 fn last_body(capture: &Capture) -> Value {
     capture
         .requests
@@ -297,8 +274,6 @@ fn last_body(capture: &Capture) -> Value {
         .expect("the provider received a request")
 }
 
-/// The effort the last request carried, if any: the Anthropic effort field, or
-/// the effort field the compatible models write themselves.
 fn sent_effort(capture: &Capture) -> Option<String> {
     let body = capture.requests.lock().unwrap().last().cloned()?;
     body.get("output_config")
@@ -308,8 +283,6 @@ fn sent_effort(capture: &Capture) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// 1. A model with a declared default carries it in the creation reply, the
-/// attach reply and the configured view, and the request sends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_declared_default_reaches_every_read_and_the_request() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -371,7 +344,6 @@ async fn a_declared_default_reaches_every_read_and_the_request() {
     .unwrap();
 }
 
-/// 2. A model that declares no default sends nothing and reads back nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_model_with_no_declared_default_carries_none() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -429,9 +401,6 @@ async fn a_model_with_no_declared_default_carries_none() {
     .unwrap();
 }
 
-/// 3. A default outside the offered efforts, a model whose capabilities deny
-/// reasoning, and a protocol that cannot express an effort all adopt
-/// successfully with no effort.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_inexpressible_default_never_fails_an_adoption() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -503,8 +472,6 @@ async fn an_inexpressible_default_never_fails_an_adoption() {
         assert!(data.get("model_preferences").is_none(), "{data}");
         assert_eq!(sent_effort(&capture), None);
 
-        // Bedrock rejects every reasoning preference; the declared default is
-        // not applied and the adoption still succeeds.
         let bedrock = "018ec73f-0000-7000-8000-000000000104";
         assert_ok(
             &client
@@ -542,7 +509,6 @@ async fn an_inexpressible_default_never_fails_an_adoption() {
     .unwrap();
 }
 
-/// 4. An explicit preference wins over the declared default everywhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_explicit_preference_wins_over_the_declared_default() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -597,8 +563,6 @@ async fn an_explicit_preference_wins_over_the_declared_default() {
     .unwrap();
 }
 
-/// 5. A clear removes the Session's value and returns to the declared
-/// default, in the reads and on the wire.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clear_returns_to_the_declared_default() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -668,8 +632,6 @@ async fn a_clear_returns_to_the_declared_default() {
     .unwrap();
 }
 
-/// 6. A Session whose stored adopted configuration carries no effort keeps
-/// carrying none when another connection reopens it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stored_effortless_configuration_is_unchanged_on_reopen() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -703,8 +665,6 @@ async fn a_stored_effortless_configuration_is_unchanged_on_reopen() {
             .await;
         assert_ok(&created);
         let session_id = created["result"]["sessionId"].clone();
-        // A clear on a model that declares no default leaves the stored
-        // configuration without an effort.
         assert_ok(
             &client
                 .rpc(
@@ -736,10 +696,6 @@ async fn a_stored_effortless_configuration_is_unchanged_on_reopen() {
     .unwrap();
 }
 
-/// 7. A default `none` adopts the form the model declares: a native `none`
-/// reaches the request as the effort, an off declaration as the protocol's
-/// off field, and a declaration the protocol cannot express adopts with
-/// no effort.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_declared_default_none_needs_an_expressible_off_declaration() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -812,8 +768,6 @@ async fn a_declared_default_none_needs_an_expressible_off_declaration() {
         assert_eq!(wire["thinking"], json!({"type":"disabled"}), "{wire}");
         assert!(wire.get("reasoning_effort").is_none(), "{wire}");
 
-        // The declaration the protocol cannot express leaves the adoption
-        // without an effort, and it still succeeds.
         let created = client
             .rpc(
                 "session.create",
@@ -840,7 +794,6 @@ async fn a_declared_default_none_needs_an_expressible_off_declaration() {
     .unwrap();
 }
 
-/// 8. A model that declares a default service tier adopts it and sends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_declared_default_service_tier_is_applied() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -897,9 +850,6 @@ async fn a_declared_default_service_tier_is_applied() {
     .unwrap();
 }
 
-/// #897: a model-config profile records the protocol it adopts, so the
-/// configured effort reaches every read and the request, and a profile with
-/// no effort shows nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_configured_profile_shows_the_effort_it_sends() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -1011,10 +961,6 @@ async fn a_configured_profile_shows_the_effort_it_sends() {
     .unwrap();
 }
 
-/// #1376: a model whose declaration says reasoning is off by default adopts
-/// no reasoning at all when its declaration carries no way to say off, while a
-/// model that declares reasoning on, and one that leaves the field undeclared,
-/// keep taking the declared effort.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_model_that_does_not_reason_by_default_adopts_no_declared_effort() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -1108,9 +1054,6 @@ async fn a_model_that_does_not_reason_by_default_adopts_no_declared_effort() {
     .unwrap();
 }
 
-/// #1376: a model that declares reasoning off by default and declares how to
-/// say so adopts that declaration instead of the effort beside it, in each
-/// protocol that spells off its own way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_model_that_does_not_reason_by_default_adopts_its_off_declaration() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -1218,8 +1161,6 @@ async fn a_model_that_does_not_reason_by_default_adopts_its_off_declaration() {
     .unwrap();
 }
 
-/// The fake OpenAI Responses provider: records every request body and streams
-/// a short reply.
 async fn responses(
     State(capture): State<Arc<Capture>>,
     Json(body): Json<Value>,
@@ -1243,9 +1184,6 @@ async fn responses(
     )
 }
 
-/// A model descriptor declaring `summaries` beside its effort, on the OpenAI
-/// Responses protocol: the reasoning-off control there is a native `none`
-/// effort, so `none` is always offered.
 fn summarising(model_id: &str, default: Option<&str>, options: &[&str]) -> Value {
     let mut offered = options.to_vec();
     if !offered.contains(&"none") {
@@ -1279,9 +1217,6 @@ async fn baseline_turn(client: &mut Client, session_id: &Value) {
     turn(client, session_id, "hello").await;
 }
 
-/// The request body with the prompt replaced by its message roles. Every
-/// fixture sends the same session prompt and none of these tests is about it,
-/// but every other field is compared exactly as sent.
 fn wire_shape(body: &Value) -> Value {
     let mut shape = body.clone();
     shape["input"] = json!(
@@ -1296,8 +1231,6 @@ fn wire_shape(body: &Value) -> Value {
     shape
 }
 
-/// The fake endpoint the summary tests share: Responses, Chat and Messages on
-/// one port, all recording into one capture.
 async fn summary_endpoint() -> (Arc<Capture>, String, tokio::task::JoinHandle<()>) {
     let capture = Arc::new(Capture::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1312,7 +1245,6 @@ async fn summary_endpoint() -> (Arc<Capture>, String, tokio::task::JoinHandle<()
     (capture, format!("http://{endpoint}"), http)
 }
 
-/// The summary style the last request carried, if any.
 fn sent_summary(capture: &Capture) -> Option<String> {
     let body = capture.requests.lock().unwrap().last().cloned()?;
     body.get("reasoning")
@@ -1322,8 +1254,6 @@ fn sent_summary(capture: &Capture) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The effort the last request carried on any protocol this file drives,
-/// including the OpenAI Responses `reasoning` object.
 fn sent_reasoning_effort(capture: &Capture) -> Option<String> {
     let body = capture.requests.lock().unwrap().last().cloned()?;
     body.get("reasoning")
@@ -1333,8 +1263,6 @@ fn sent_reasoning_effort(capture: &Capture) -> Option<String> {
         .or_else(|| sent_effort(capture))
 }
 
-/// 1. A declared summary reaches the request beside the effort it summarizes,
-/// and 2(a). an explicit `none` effort sends none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_declared_summary_reaches_the_request_beside_the_effort() {
     tokio::time::timeout(Duration::from_secs(180), async {
@@ -1356,7 +1284,6 @@ async fn a_declared_summary_reaches_the_request_beside_the_effort() {
         )
         .await;
 
-        // The declared default effort carries the declared summary.
         let created = client
             .rpc(
                 "session.create",
@@ -1370,8 +1297,6 @@ async fn a_declared_summary_reaches_the_request_beside_the_effort() {
         assert_eq!(sent_reasoning_effort(&capture).as_deref(), Some("medium"));
         assert_eq!(sent_summary(&capture).as_deref(), Some("detailed"));
 
-        // An explicit `none` suppresses it: asking a provider to summarize the
-        // reasoning the same request just turned off is not a request dim sends.
         let created = client
             .rpc(
                 "session.create",
@@ -1384,8 +1309,6 @@ async fn a_declared_summary_reaches_the_request_beside_the_effort() {
         let session_id = created["result"]["sessionId"].clone();
         turn(&mut client, &session_id, "hello").await;
         let wire = last_body(&capture);
-        // The effort itself still reaches the wire as a native `none`; what
-        // must not follow it is a summary.
         assert_eq!(
             sent_reasoning_effort(&capture).as_deref(),
             Some("none"),
@@ -1401,9 +1324,6 @@ async fn a_declared_summary_reaches_the_request_beside_the_effort() {
     .unwrap();
 }
 
-/// 2(b) and 3. An update to `none` drops the summary, an update back to a
-/// concrete effort sends it again, and a clear returns to the declared default
-/// with the summary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_update_keeps_the_summary_in_step_with_the_effort() {
     tokio::time::timeout(Duration::from_secs(180), async {
@@ -1437,7 +1357,6 @@ async fn an_update_keeps_the_summary_in_step_with_the_effort() {
         turn(&mut client, &session_id, "hello").await;
         assert_eq!(sent_summary(&capture).as_deref(), Some("detailed"));
 
-        // Off: nothing a later update could carry back in.
         assert_ok(
             &client
                 .rpc(
@@ -1456,7 +1375,6 @@ async fn an_update_keeps_the_summary_in_step_with_the_effort() {
         );
         assert_eq!(sent_summary(&capture), None, "{wire}");
 
-        // Back on: the summary returns with the effort it summarizes.
         assert_ok(
             &client
                 .rpc(
@@ -1470,7 +1388,6 @@ async fn an_update_keeps_the_summary_in_step_with_the_effort() {
         assert_eq!(sent_reasoning_effort(&capture).as_deref(), Some("high"));
         assert_eq!(sent_summary(&capture).as_deref(), Some("detailed"));
 
-        // A clear returns to the declared default, summary included.
         assert_ok(
             &client
                 .rpc(
@@ -1492,10 +1409,6 @@ async fn an_update_keeps_the_summary_in_step_with_the_effort() {
     .unwrap();
 }
 
-/// 4. A declaration with no effort adds nothing: the request is byte-identical
-/// to the one `1efbd75df` sends, which reaches the model as a plain system
-/// prompt with no reasoning block. The expectation is the captured baseline,
-/// not a hand-written one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_summary_declaration_with_no_effort_sends_nothing() {
     tokio::time::timeout(Duration::from_secs(180), async {
@@ -1525,7 +1438,6 @@ async fn a_summary_declaration_with_no_effort_sends_nothing() {
         baseline_turn(&mut client, &session_id).await;
         let wire = last_body(&capture);
         assert!(wire.get("reasoning").is_none(), "{wire}");
-        // The baseline body captured at 1efbd75df for this fixture.
         assert_eq!(
             wire_shape(&wire),
             json!({
@@ -1547,8 +1459,6 @@ async fn a_summary_declaration_with_no_effort_sends_nothing() {
     .unwrap();
 }
 
-/// 5. The same declaration on a protocol with no place for a summary style
-/// adopts successfully and sends no summary field anywhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_summary_declaration_is_not_sent_where_it_is_not_expressible() {
     tokio::time::timeout(Duration::from_secs(180), async {
@@ -1577,8 +1487,6 @@ async fn a_summary_declaration_is_not_sent_where_it_is_not_expressible() {
                 json!({"kind":"thinking_budget","value":0}),
             ),
         ] {
-            // Not a Responses route: the declaration spells its own off
-            // mapping and offers no native `none`.
             let mut declared = summarising("declared", Some("medium"), &["low", "medium"]);
             declared["metadata"]["reasoning"]["effortOptions"] = json!(["low", "medium"]);
             declared["metadata"]["reasoning"]["off"] = off;
@@ -1613,8 +1521,6 @@ async fn a_summary_declaration_is_not_sent_where_it_is_not_expressible() {
     .unwrap();
 }
 
-/// 7. A model that declares nothing sends nothing new: the whole body matches
-/// the baseline captured at `1efbd75df`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_model_that_declares_no_summary_sends_the_baseline_body() {
     tokio::time::timeout(Duration::from_secs(180), async {
@@ -1643,8 +1549,6 @@ async fn a_model_that_declares_no_summary_sends_the_baseline_body() {
         let session_id = created["result"]["sessionId"].clone();
         baseline_turn(&mut client, &session_id).await;
         let wire = last_body(&capture);
-        // Baseline at 1efbd75df: the adapter's own default already sends
-        // `detailed` beside a concrete effort, so the body is unchanged.
         assert_eq!(
             wire_shape(&wire),
             json!({
@@ -1667,13 +1571,6 @@ async fn a_model_that_declares_no_summary_sends_the_baseline_body() {
     .unwrap();
 }
 
-/// #1377 r3: a configuration stored under a `--model-config` profile lands in a
-/// store a product daemon later opens, and `session.model.update` starts from
-/// that stored configuration. The profile's model file can put a style in the
-/// generic `reasoning.summary` field, so the rule sees a style it did not write:
-/// it keeps a `concise`, and re-derives a `detailed` that has no effort to follow.
-/// Both shapes of that are pinned: an update that moves the effort to `none`, and
-/// a configuration carrying no effort at all on a model that declares none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stored_generic_summary_keeps_its_style_and_follows_the_effort() {
     tokio::time::timeout(Duration::from_secs(180), async {
@@ -1681,8 +1578,6 @@ async fn a_stored_generic_summary_keeps_its_style_and_follows_the_effort() {
         let directory = directory("stored-generic-summary");
         let provider = "018ec73f-0000-7000-8000-000000000308";
 
-        // The product daemon creates the Provider the profile names, so the
-        // product catalog can resolve it after the profile wrote the store.
         let mut server = launch_product(&directory).await;
         let mut client = connect(&server).await;
         create_provider(
@@ -1698,11 +1593,6 @@ async fn a_stored_generic_summary_keeps_its_style_and_follows_the_effort() {
         .await;
         server.child.kill().await.unwrap();
 
-        // The profile's own configuration: an effort beside the style, or — for
-        // `silent` — no effort at all, so the stored configuration carries only
-        // the style. `sent` is the summary the profile's own first turn carries,
-        // which it passes through untouched; `expected` is what the product
-        // daemon's rule keeps once it finalizes the configuration again.
         for (model, style, effort, update, sent, expected) in [
             (
                 "summarised",
@@ -1768,8 +1658,6 @@ async fn a_stored_generic_summary_keeps_its_style_and_follows_the_effort() {
             );
             configured.child.kill().await.unwrap();
 
-            // The product daemon reopens the store and finalizes the stored
-            // configuration again, so the rule sees what the profile wrote.
             let mut server = launch_product(&directory).await;
             let mut client = connect(&server).await;
             assert_ok(
@@ -1794,7 +1682,6 @@ async fn a_stored_generic_summary_keeps_its_style_and_follows_the_effort() {
                 "{model} {style}: the style the body carries: {stored}"
             );
             if expected.is_some() {
-                // A kept style stays in the field it was configured in.
                 assert_eq!(generic, Some(style), "{model} {style}: {stored}");
             } else {
                 assert_eq!(generic, None, "{model} {style}: {stored}");
@@ -1809,8 +1696,6 @@ async fn a_stored_generic_summary_keeps_its_style_and_follows_the_effort() {
     .unwrap();
 }
 
-/// The newest stored `context/configured` settings of `session`, read after the
-/// daemon that wrote them exited.
 async fn stored_configuration(directory: &std::path::Path, session_id: &Value) -> Value {
     let database = directory.join("state/dimcode.sqlite");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -1840,14 +1725,6 @@ async fn stored_configuration(directory: &std::path::Path, session_id: &Value) -
     }
 }
 
-// #1449: the saved per-model effort and tier a client states nothing about.
-//
-// The product Provider owns them. `session.create`, `session.model.update` and
-// `session.model.preview` apply them; no other way of resolving a model does.
-// Every test runs the server binary with a product home and a fake provider
-// that records the request body, so the reads and the bytes agree.
-
-/// The fake Anthropic endpoint, recording every request body.
 async fn messages_endpoint(capture: Arc<Capture>) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -1858,7 +1735,6 @@ async fn messages_endpoint(capture: Arc<Capture>) -> (String, tokio::task::JoinH
     (format!("http://{address}"), http)
 }
 
-/// The fake OpenAI-compatible endpoint, recording every request body.
 async fn completions_endpoint(capture: Arc<Capture>) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -1869,7 +1745,6 @@ async fn completions_endpoint(capture: Arc<Capture>) -> (String, tokio::task::Jo
     (format!("http://{address}/v1"), http)
 }
 
-/// The saved preferences of one model, written the way `/models` writes them.
 async fn save_preferences(client: &mut Client, provider: &str, model: &str, patch: Value) {
     let managed = client
         .rpc("provider.management", json!({"providerId":provider}))
@@ -1887,8 +1762,6 @@ async fn save_preferences(client: &mut Client, provider: &str, model: &str, patc
     );
 }
 
-/// Selects `model` as the default the next Session reads, as `/models` Enter
-/// does.
 async fn make_default(client: &mut Client, provider: &str, model: &str) {
     assert_ok(
         &client
@@ -1900,7 +1773,6 @@ async fn make_default(client: &mut Client, provider: &str, model: &str) {
     );
 }
 
-/// #1449: a saved effort is what a new Session starts with, across a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_saved_effort_survives_a_restart_and_reaches_a_new_session() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -1958,7 +1830,6 @@ async fn a_saved_effort_survives_a_restart_and_reaches_a_new_session() {
     .unwrap();
 }
 
-/// A stated field wins over the saved one and the saved tier stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stated_effort_wins_and_keeps_the_saved_tier() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -2016,7 +1887,6 @@ async fn a_stated_effort_wins_and_keeps_the_saved_tier() {
     .unwrap();
 }
 
-/// A saved service tier reaches the request with no stated preference.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_saved_tier_reaches_the_request() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -2067,8 +1937,6 @@ async fn a_saved_tier_reaches_the_request() {
     .unwrap();
 }
 
-/// Each model keeps its own saved pair: switching back reads that model's own
-/// value, not the last one adopted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_model_keeps_its_own_saved_pair() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -2151,7 +2019,6 @@ async fn each_model_keeps_its_own_saved_pair() {
     .unwrap();
 }
 
-/// No saved value at all leaves the model's declared default in place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_saved_value_leaves_the_declared_default() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -2192,9 +2059,6 @@ async fn no_saved_value_leaves_the_declared_default() {
     .unwrap();
 }
 
-/// A saved effort the model no longer declares is dropped for that field: the
-/// create succeeds at the declared default and one warning names the Provider,
-/// the model and the field.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_saved_effort_falls_back_with_a_warning() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -2224,7 +2088,6 @@ async fn a_stale_saved_effort_falls_back_with_a_warning() {
         server.child.kill().await.unwrap();
         drop(client);
 
-        // A catalog sync drops `max` from the model's declared efforts.
         let mut server = launch_logging(
             &directory,
             &["--product-home", directory.join("home").to_str().unwrap()],
@@ -2275,9 +2138,6 @@ async fn a_stale_saved_effort_falls_back_with_a_warning() {
     .unwrap();
 }
 
-/// A stale saved effort is dropped for its own field alone: the valid saved
-/// tier beside it still reaches the request, so the fallback is field-local
-/// and not a general drop of the saved pair.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_saved_effort_keeps_the_valid_saved_tier() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -2311,8 +2171,6 @@ async fn a_stale_saved_effort_keeps_the_valid_saved_tier() {
         server.child.kill().await.unwrap();
         drop(client);
 
-        // An edit drops `max` from the model's declared efforts, so the saved
-        // effort is stale while the saved tier stays valid.
         let mut server = launch_logging(
             &directory,
             &["--product-home", directory.join("home").to_str().unwrap()],
@@ -2369,9 +2227,6 @@ async fn a_stale_saved_effort_keeps_the_valid_saved_tier() {
     .unwrap();
 }
 
-/// The reverse: a saved tier the model's route no longer carries is dropped for
-/// its own field alone, so the valid saved effort beside it still reaches the
-/// request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_saved_tier_keeps_the_valid_saved_effort() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -2419,8 +2274,6 @@ async fn a_stale_saved_tier_keeps_the_valid_saved_effort() {
         )
         .await;
         let mut client = connect(&server).await;
-        // The model's route moves to Anthropic, which carries no service tier:
-        // the saved tier is stale while the saved effort stays valid.
         let managed = client
             .rpc("provider.management", json!({"providerId":provider}))
             .await;
@@ -2469,8 +2322,6 @@ async fn a_stale_saved_tier_keeps_the_valid_saved_effort() {
     .unwrap();
 }
 
-/// A stated effort the model does not accept still fails, exactly as it did
-/// before a saved value became part of an adoption.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stated_invalid_effort_still_fails() {
     tokio::time::timeout(Duration::from_secs(120), async {

@@ -1,18 +1,11 @@
-//! `dimcode worktree`: the managed worktrees under the product home
-//! (#1451). Listing, removal and pruning are the daemon's `worktree`
-//! namespace, which owns the records and asks Git; the client keeps no state
-//! of its own and prints what the daemon answered.
-
 use crate::{Result, client::Client, sanitize::safe_line, ui::sessions_panel::relative_time};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Write};
 
-/// What `dimcode worktree` names besides the commands themselves.
 pub const USAGE: &str = "Use worktree list, worktree remove TASK_ID [--force] or \
 worktree prune (--older-than DURATION | --keep N) [--yes] [--force]";
 
-/// `worktree prune` takes exactly one selector, as `session cleanup` does.
 pub const SELECTOR_USAGE: &str =
     "Use worktree prune --older-than DURATION or worktree prune --keep N";
 
@@ -20,36 +13,24 @@ const LIST_UNSUPPORTED: &str = "This daemon does not support listing managed wor
 const REMOVE_UNSUPPORTED: &str = "This daemon does not support removing managed worktrees";
 const PRUNE_UNSUPPORTED: &str = "This daemon does not support pruning managed worktrees";
 
-/// The columns [`Worktree::row`] prints, named once beside the table.
 const COLUMNS: &str = "Columns: task id, repository, root, branch, head, changed, untracked, \
 last used, Sessions, state";
 
-/// One `dimcode worktree` command.
 #[derive(Clone, Debug)]
 pub enum Command {
-    /// `worktree list`: every managed worktree and its state.
     List,
-    /// `worktree remove TASK_ID`: one worktree and its record.
     Remove {
         task_id: String,
-        /// Remove uncommitted and untracked content too.
         force: bool,
     },
-    /// `worktree prune`: the unused worktrees one selector names.
     Prune {
-        /// Sessions last used at least this long ago, as the flag was given:
-        /// the daemon parses the same grammar.
         older_than: Option<String>,
-        /// The most recently used worktrees to keep, leaving the rest.
         keep: Option<usize>,
-        /// Remove without asking.
         yes: bool,
-        /// Remove a worktree whose content is not committed too.
         force: bool,
     },
 }
 
-/// Runs one `worktree` command and returns the exit code.
 pub async fn run(client: &mut Client, command: &Command, json: bool) -> Result<i32> {
     match command {
         Command::List => list(client, json).await,
@@ -63,8 +44,6 @@ pub async fn run(client: &mut Client, command: &Command, json: bool) -> Result<i
     }
 }
 
-/// `dimcode worktree list`: one row per managed worktree, under the product
-/// home, and its state.
 pub async fn list(client: &mut Client, json: bool) -> Result<i32> {
     if !client.supports(&["worktree.list"]) {
         return Err(LIST_UNSUPPORTED.into());
@@ -87,9 +66,6 @@ pub async fn list(client: &mut Client, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// `dimcode worktree remove TASK_ID`: removes one managed worktree and its
-/// record. The daemon refuses one a Session still uses, and, without
-/// `--force`, one whose content is not committed.
 pub async fn remove(client: &mut Client, task_id: &str, force: bool, json: bool) -> Result<i32> {
     if !client.supports(&["worktree.remove"]) {
         return Err(REMOVE_UNSUPPORTED.into());
@@ -105,16 +81,11 @@ pub async fn remove(client: &mut Client, task_id: &str, force: bool, json: bool)
     if removed.removed {
         println!("Removed {task_id}");
     } else {
-        // Another caller removed the record first: nothing of this run failed.
         println!("Already gone: {task_id}");
     }
     Ok(0)
 }
 
-/// `dimcode worktree prune`: shows the unused worktrees one selector names,
-/// with the reasons the rest stay, then removes them after confirmation.
-/// Without a terminal only `--yes` confirms; `--json` prints the daemon's
-/// reply, which is the preview without `--yes` and the applied prune with it.
 pub async fn prune(
     client: &mut Client,
     older_than: Option<&str>,
@@ -155,8 +126,6 @@ pub async fn prune(
         println!("Nothing was removed.");
         return Ok(0);
     }
-    // Apply exactly the previewed task ids: a selector re-read would remove a
-    // set the operator never saw.
     let ids: Vec<String> = selection
         .candidates
         .iter()
@@ -189,7 +158,6 @@ pub async fn prune(
     Ok(if applied.failed.is_empty() { 0 } else { 1 })
 }
 
-/// One managed worktree as `worktree.list` and `worktree.prune` report it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Worktree {
@@ -201,26 +169,20 @@ struct Worktree {
     branch: Option<String>,
     #[serde(default)]
     head: Option<String>,
-    /// How many tracked files Git reports changed.
     #[serde(default)]
     dirty: usize,
-    /// How many untracked files Git reports.
     #[serde(default)]
     untracked: usize,
     #[serde(default)]
     last_used_at_ms: Option<i64>,
     #[serde(default)]
     sessions: Vec<String>,
-    /// The directory is gone; the record is a candidate.
     #[serde(default)]
     missing: bool,
-    /// The directory exists but Git no longer names it as a worktree.
     #[serde(default)]
     git_missing: bool,
-    /// The path could not be inspected; never a candidate.
     #[serde(default)]
     unknown: bool,
-    /// No record names it: a directory a failed creation left behind.
     #[serde(default)]
     unregistered: bool,
 }
@@ -254,7 +216,6 @@ impl Worktree {
         )
     }
 
-    /// What is wrong with the worktree, or `ok` when nothing is.
     fn state(&self) -> &'static str {
         match (
             self.unknown,
@@ -272,7 +233,6 @@ impl Worktree {
     }
 }
 
-/// An optional column, `-` when the daemon reported none.
 fn column(value: &Option<String>) -> String {
     value
         .as_deref()
@@ -280,20 +240,16 @@ fn column(value: &Option<String>) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
-/// The `worktree.list` reply.
 #[derive(Deserialize)]
 struct Listed {
     worktrees: Vec<Worktree>,
 }
 
-/// The `worktree.remove` reply.
 #[derive(Deserialize)]
 struct Removed {
     removed: bool,
 }
 
-/// The `worktree.prune` reply: what the selector chose, what it kept with
-/// each reason, and the task ids an apply removed.
 #[derive(Deserialize)]
 struct Pruned {
     candidates: Vec<Worktree>,
@@ -305,7 +261,6 @@ struct Pruned {
     failed: Vec<Failed>,
 }
 
-/// One candidate an apply could not remove; its record stays.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Failed {
@@ -313,14 +268,12 @@ struct Failed {
     message: String,
 }
 
-/// One worktree prune keeps.
 #[derive(Deserialize)]
 struct Kept {
     worktree: Worktree,
     reason: String,
 }
 
-/// Prints a reply as the daemon sent it, for `--json`.
 fn print_json(reply: &Value) -> Result<()> {
     println!("{}", serde_json::to_string(reply)?);
     Ok(())
@@ -330,8 +283,6 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value, method: &str) -> Result<
     serde_json::from_value(value).map_err(|_| format!("Invalid {method} response").into())
 }
 
-/// The `worktree.prune` params: the selector, whether to apply, and whether
-/// content is removed regardless.
 fn prune_params(
     older_than: Option<&str>,
     keep: Option<usize>,
@@ -352,8 +303,6 @@ fn prune_params(
     params
 }
 
-/// Asks on the terminal, where only `y` or `yes` confirms; elsewhere the
-/// caller's `--yes` is the only confirmation.
 fn confirmed(count: usize) -> Result<bool> {
     if !std::io::stdin().is_terminal() {
         return Err(
@@ -371,7 +320,6 @@ fn confirmed(count: usize) -> Result<bool> {
     ))
 }
 
-/// What a prune with no candidate says, naming the selector that found none.
 fn nothing_to_prune(older_than: Option<&str>, keep: Option<usize>) -> String {
     match (older_than, keep) {
         (Some(age), _) => format!("Nothing to remove: no managed worktree is older than {age}."),

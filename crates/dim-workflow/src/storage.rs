@@ -1,10 +1,3 @@
-//! Bounded whole-file reads and atomic replacements for Workflow files.
-//!
-//! Paths are resolved by the caller. A replacement writes a sibling temporary
-//! file and renames it over the destination, so a failed write leaves the
-//! destination unchanged. The byte bound is the file's declared maximum; a
-//! larger file is refused before it is allocated.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -14,11 +7,6 @@ use std::sync::{Mutex, MutexGuard};
 static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
 static MANAGEMENT: Mutex<()> = Mutex::new(());
 
-/// Takes the lock that makes a management check and the write it guards one
-/// step.
-///
-/// Management runs in one process, so this lock is the whole of the exclusion:
-/// two callers that check for a name and then write cannot both pass the check.
 pub(crate) fn management_lock() -> MutexGuard<'static, ()> {
     MANAGEMENT
         .lock()
@@ -32,7 +20,6 @@ pub(crate) enum ReadError {
     Io(io::Error),
 }
 
-/// Reads one UTF-8 file, at most `limit` bytes, or `None` when it is missing.
 pub(crate) fn read_bounded(path: &Path, limit: usize) -> Result<Option<String>, ReadError> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -54,7 +41,6 @@ pub(crate) fn read_bounded(path: &Path, limit: usize) -> Result<Option<String>, 
         .map_err(|_| ReadError::NotUtf8)
 }
 
-/// Replaces `path` with `bytes`, creating its parent directory when missing.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(

@@ -1,4 +1,3 @@
-//! Session-owned, newest-first projection of committed file references.
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::host::{SessionFileErrorCode, SessionFiles};
 use dim_agent_capabilities::{methods::RpcError, timeline_tree::TimelineTree};
@@ -110,8 +109,6 @@ fn image<'a>(source: &'a ImageSource, call_id: Option<&'a str>) -> Option<FileBl
     })
 }
 
-// The ordinal is the original user block index, or the block index across a
-// tool-result batch. Count text and inline images even though they have no file.
 fn source_blocks<'a>(
     event: &'a AgentEvent,
     refs: Option<&'a ReferencedAttachments>,
@@ -224,8 +221,6 @@ pub(super) async fn list(
     let mut next = None;
     if cursor.sequence > 0 {
         let low = cursor.sequence.saturating_sub(SEQUENCE_WINDOW - 1).max(1);
-        // One lookbehind row lets the last input in the window recover its
-        // companion without querying history again or crossing the cutoff.
         let query = TimelineQuery {
             scope: TimelineQueryScope::Branch,
             from: Some(TimelinePosition {

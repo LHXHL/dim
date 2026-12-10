@@ -43,7 +43,6 @@ struct Approval {
     request_id: String,
     call: ApprovalCallView,
     reason: String,
-    /// Set after a failed rule write: the user can still answer once.
     #[serde(skip)]
     once: bool,
     #[serde(skip)]
@@ -55,11 +54,9 @@ struct Approval {
     >,
 }
 
-/// The rule an "always" answer adds before it answers allow (F2 §5.4).
 struct RuleWrite {
     request_id: String,
     add: permission::AddRule,
-    /// The outstanding request of `add`.
     call: u64,
 }
 
@@ -197,15 +194,11 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value, method: &str) -> Result<
     serde_json::from_value(value).map_err(|_| format!("Invalid {method} notification").into())
 }
 
-/// Ctrl+C at the line-mode prompt.
 #[cfg(unix)]
 pub(crate) type Interrupts = tokio::signal::unix::Signal;
 #[cfg(windows)]
 pub(crate) type Interrupts = tokio::signal::windows::CtrlC;
 
-/// Waits for a line command's operation; interrupts are reported and
-/// consumed until it settles, so the prompt returns only after the daemon
-/// answered.
 pub(crate) async fn settle<T>(
     interrupts: &mut Interrupts,
     notice: &str,
@@ -221,8 +214,6 @@ pub(crate) async fn settle<T>(
     }
 }
 
-/// The line the Session's conversation is on: the default branch the daemon
-/// reports, or the root of a Session that has not moved it (design §4, §14).
 async fn conversation(client: &mut Client, session_id: &str) -> Result<String> {
     if !client.supports(&["session.branches"]) {
         return Ok(ROOT_BRANCH_ID.to_owned());
@@ -280,7 +271,6 @@ pub async fn chat(
                 crate::sanitize::safe(&created.model.model_id)
             );
         }
-        // A script reading `--json` gets the daemon's records alone.
         if let Some(worktree) = &created.worktree
             && !display.json
         {
@@ -318,16 +308,10 @@ pub async fn chat(
     ))?;
     let attached = attach(client, &session_id, display.json).await?;
     let session_cwd = attached.cwd.clone();
-    // The attach reply names the line the conversation is on, beside the
-    // root's `sequence`; a server that predates the field leaves the directory
-    // as its answer (design §14).
     let conversation = attached
         .default_branch
         .as_ref()
         .map_or(listed, |cursor| cursor.branch_id.clone());
-    // The preset belongs to the line the reply names: the directory's answer is
-    // one round trip older, and the line may have moved between them
-    // (design §14).
     let selected = match (options.permission, &options.resume) {
         (Some(preset), Some(_)) => Some(
             permission::select(client, &session_id, &conversation, preset)
@@ -368,18 +352,12 @@ pub async fn chat(
     let mut questions = Questions::default();
     let result = async {
         display.muted = !interactive;
-        // The reply's configuration is the root's (design §14): a conversation
-        // on a line reads that line's own adopted configuration at its cursor.
-        // A reply that names no line comes from a server that cannot move the
-        // default branch, so its model is the Session's.
         let seeded = attached.default_branch.is_none() || conversation == ROOT_BRANCH_ID;
         display.model = if seeded {
             attached.configuration()
         } else {
             None
         };
-        // The attach reply's `defaultBranch` is the conversation's own cursor;
-        // its `sequence` stays the root's (design §14).
         display.model_through = if seeded {
             resume_cursor(attached.default_branch.as_ref(), attached.sequence, &conversation)
                 .unwrap_or(0)
@@ -387,11 +365,6 @@ pub async fn chat(
             0
         };
         display.cursor = window::read(client, &session_id, &conversation, &mut display).await?;
-        // The display transcript omits `context/configured`, and a bounded
-        // window can start after the adoption: a line's configuration is read
-        // through `session.model.get` at the cursor the reply named. A server
-        // without that read cannot name this line's configuration, and the
-        // reply's is the root's, so none is shown (design §14).
         if !display.json && !seeded && display.model.is_none() {
             if client.offers("session.model.get") {
                 let (through, configuration) = dim_client::configuration::adopted(
@@ -740,11 +713,7 @@ pub async fn chat(
     }
 }
 
-/// What a paged history read feeds: the read's fixed watermark, then each
-/// event in order.
 pub trait HistorySink {
-    /// The read's fixed watermark, before the first page's events. A sink that
-    /// writes it in a fixed position needs it; the others ignore it.
     fn watermark(&mut self, _through: u64) -> Result<()> {
         Ok(())
     }
@@ -1292,7 +1261,6 @@ async fn wait_turn(
                 if !written.event.id.is_empty() {
                     display.accepted(written.event.id)?;
                 }
-                // A check's warning names work the input was written without.
                 for warning in written.warnings {
                     display.record(&warning.message)?;
                 }

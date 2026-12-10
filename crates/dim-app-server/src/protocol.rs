@@ -25,8 +25,6 @@ pub(crate) async fn canonical_cwd(cwd: &str) -> Result<std::path::PathBuf, RpcEr
     Ok(path)
 }
 
-/// The working directory of a new Session: an accessible absolute directory,
-/// canonicalized and UTF-8. `session.create` and `sessions.launch` share it.
 pub(crate) async fn session_cwd(cwd: &str) -> Result<String, RpcError> {
     canonical_cwd(cwd)
         .await?
@@ -64,7 +62,6 @@ impl<'de> Deserialize<'de> for RequestId {
     }
 }
 
-/// The error of an unknown or closed Agent.
 pub(crate) fn agent_unknown() -> RpcError {
     RpcError::app(-32000, "agent_unknown", "Agent is closed or does not exist")
 }
@@ -89,12 +86,7 @@ pub struct Request {
 #[derive(Debug)]
 pub enum Call {
     Hello(Hello),
-    /// A method no built-in decodes: a management or Session method, routed
-    /// by Rpc with its raw params.
-    Contributed {
-        method: String,
-        params: Value,
-    },
+    Contributed { method: String, params: Value },
     Ping,
     Shutdown(Shutdown),
     Create(Box<Create>),
@@ -112,7 +104,7 @@ pub enum Call {
     Submit(Submit),
     InputLookup(InputLookup),
     History(History),
-    HistoryDisplay(History, bool, bool),
+    HistoryDisplay(History, DisplayOptions),
     HistoryDetail(HistoryDetail),
     Keys(Keys),
     Stop(Stop),
@@ -169,19 +161,15 @@ impl Call {
                 | Self::McpAppCall(_)
         )
     }
-    /// Methods that open and report the local web entry; local transport only.
     pub(crate) fn is_web_entry(&self) -> bool {
         matches!(
             self,
             Self::WebOpen(_) | Self::WebToggle(_) | Self::WebDisable | Self::WebStatus
         )
     }
-    /// Methods that act on the line the Session's conversation is on when the
-    /// caller names none (design §9, §15).
     pub(crate) fn defaults_to_the_default_branch(&self) -> bool {
         matches!(self, Self::Submit(_) | Self::Stop(_) | Self::Idle(_))
     }
-    /// Methods of the UI registry (Tui design §3.6); local transport only.
     pub(crate) fn is_ui_host(&self) -> bool {
         matches!(
             self,
@@ -205,10 +193,9 @@ pub const UI_HOST_METHODS: [&str; 6] = [
     "ui.replace",
 ];
 
-/// Management methods available to authenticated loopback Web clients.
-/// Replies contain account metadata and credential presence, never credentials.
 pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "report.prepare",
+    crate::workspace_files::SEARCH_PROJECT,
     "report.plan",
     "report.generate",
     "report.cancel",
@@ -330,9 +317,6 @@ pub const LOCAL_EXECUTION_METHODS: [&str; 10] = [
     "session.mcp.app.call",
 ];
 
-/// The request member `session.branch_create` accepts: a line's `title`.
-/// A client sends it only when `hello.features` names this feature, because
-/// an older daemon's request type refuses unknown fields.
 pub const BRANCH_CREATE_TITLE_FEATURE: &str = "session.branch_create.title";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -359,16 +343,12 @@ pub struct McpRejection {
     pub reason: String,
 }
 
-/// `session.mcp.app.widget`: the mount read starts from the published tool
-/// name a `tool/call` fact carries (MCP Apps D4).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpAppWidget {
     pub session_id: String,
     pub tool: String,
 }
-/// `session.mcp.app.call`: the server's own tool name in the entry the view
-/// was mounted from (MCP Apps §4.2).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpAppCall {
@@ -383,8 +363,6 @@ pub struct BranchRequest {
     pub session_id: String,
     pub branch_id: String,
 }
-/// `session.model.get`: one line's adopted configuration at that line's own
-/// cutoff. `through` fixes an earlier committed cutoff; absent reads the head.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GetModel {
@@ -413,7 +391,6 @@ pub struct StopExec {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateModel {
     pub session_id: String,
-    /// The line the update acts on; the default branch when omitted.
     #[serde(default, deserialize_with = "optional_non_null")]
     pub branch_id: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
@@ -442,20 +419,13 @@ pub struct ConfigurationResult {
 pub struct ModelUpdateResult {
     pub model: ModelId,
     pub outcome: &'static str,
-    /// The shaping floor's raise of the startup's auto-compaction window,
-    /// when this update applied one (#2235).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_compact_window_elevation: Option<crate::provider::AutoCompactWindowElevation>,
 }
-/// One line's adopted configuration as `session.model.get` answers it: the
-/// same values its `context/configured` event carries, at the requested
-/// line's own cutoff.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelGetResult {
     pub branch_id: String,
-    /// The requested line's own cutoff, never an ancestor's sequence: the
-    /// configuration is the one reading at this cutoff answers.
     pub through: u64,
     pub configuration: Option<ModelConfigurationView>,
 }
@@ -463,33 +433,20 @@ pub struct ModelGetResult {
 #[serde(rename_all = "camelCase")]
 pub struct ModelConfigurationView {
     pub model: ModelId,
-    /// The catalog Provider the adopted model was selected from, when a
-    /// temporary route is its execution identity: clients match the adopted
-    /// model against their catalog by this id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_provider_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capability_snapshot: Option<Box<dim_agent_types::ModelCapabilitySnapshot>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
-    /// The adopted startup compaction window in tokens, when one carries
-    /// over the configuration (#2235 PR 1b): clients resolve the effective
-    /// window of the session they read without re-deriving the startup
-    /// exemption.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_compact_window: Option<u64>,
-    /// The window was adopted from an explicit `auto` (#2235 PR 1b): it
-    /// holds no value, yet it is a deliberate choice a persisted setting
-    /// may not override. Absent when false, since a token or percentage
-    /// window already carries its own explicitness.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto_compact_window_explicit: bool,
 }
-/// The `session.methods` reply: the declared methods of the namespaces the
-/// Session lists whose providers are active, each `{name, mutating}`.
 #[derive(Debug, Serialize)]
 pub struct SessionMethodsResult {
-    pub methods: Vec<dim_agent_capabilities::methods::MethodDecl>,
+    pub methods: Vec<dim_agent_capabilities::methods::MethodListed>,
 }
 #[derive(Debug, Serialize)]
 pub struct SessionSkillsResult {
@@ -504,9 +461,6 @@ pub struct Hello {
     pub client_kind: ClientKind,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub client_name: Option<String>,
-    /// Capabilities this connection asks the daemon to project. Older daemons
-    /// reject the unknown member with invalid_params, so clients retry hello
-    /// once without it.
     #[serde(default)]
     pub features: Vec<String>,
 }
@@ -522,10 +476,6 @@ pub enum ClientKind {
 pub struct Shutdown {
     #[serde(default)]
     pub force: bool,
-    /// Refuse (`daemon_busy`) instead of stopping while another client
-    /// connection is open or a Session has an attached client, accepted
-    /// branch work or a runtime activity hold. Advertised as
-    /// `daemon.shutdown.ifIdle`.
     #[serde(default)]
     pub if_idle: bool,
 }
@@ -537,16 +487,11 @@ pub struct ModelSelection {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub model_id: Option<String>,
 }
-/// The optional managed-worktree request for `session.create` and `sessions.launch`:
-/// `cwd` is the source workspace, and the reply names the worktree and the Session's
-/// starting directory. Sent only when `hello.features` carries the entry's
-/// `session.create.worktree` or `sessions.launch.worktree` feature.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateWorktree {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub base: Option<String>,
-    /// Create-only: an existing branch is refused, never attached.
     #[serde(default, deserialize_with = "optional_non_null")]
     pub branch: Option<String>,
 }
@@ -585,27 +530,14 @@ pub struct Create {
     pub permission_policy: Option<PermissionPolicy>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub agent_id: Option<String>,
-    /// Absent keeps the Agent's Session config value, interactive by default;
-    /// clients send it only when `false` because older daemons reject
-    /// unknown fields.
     #[serde(default, deserialize_with = "optional_non_null")]
     pub interactive: Option<bool>,
-    /// The creation origin the client declares: `client` when absent, or
-    /// `acp` from an editor (#557). Any other value is refused at the boundary.
     #[serde(default, deserialize_with = "optional_non_null")]
     pub origin: Option<SessionOrigin>,
-    /// The operator's reply language for this Session. Absent means none was
-    /// selected and the base rule stands; clients send it only when the
-    /// daemon's `hello.features` names `session.language`, because older
-    /// daemons reject unknown fields.
     #[serde(default, deserialize_with = "optional_non_null")]
     pub language: Option<dim_agent_runtime::ReplyLanguage>,
-    /// The tool surface this Session runs (agent tool modes §5). Absent keeps
-    /// `normal`; clients send it only when `hello.features` names
-    /// `session.create.toolMode`, because older daemons reject unknown fields.
     #[serde(default, deserialize_with = "optional_non_null")]
     pub tool_mode: Option<dim_agent_runtime::ToolMode>,
-    /// The managed worktree to create with the Session; absent keeps `cwd`.
     #[serde(default, deserialize_with = "optional_worktree")]
     pub worktree: Option<CreateWorktree>,
 }
@@ -625,8 +557,6 @@ pub struct AgentClose {
 pub struct Summaries {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub agent_id: Option<String>,
-    /// Whether the catalog also lists Sessions this daemon closed, which
-    /// keep their stored rows.
     #[serde(default)]
     pub include_closed: bool,
 }
@@ -641,45 +571,28 @@ pub struct Catalog {
     pub query: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub cwd: Option<Workspaces>,
-    /// The Sessions this read selects, as a set of ids (#2246). The set is
-    /// part of the cursor's filter set.
     #[serde(default, deserialize_with = "optional_non_null")]
     pub session_ids: Option<SessionIds>,
     #[serde(default)]
     pub with_preview: bool,
-    /// Whether Sessions whose origin is `internal` are listed (#557).
     #[serde(default)]
     pub with_internal: bool,
-    /// Whether Sessions whose origin is `acp` are listed (#557).
     #[serde(default)]
     pub with_acp_sessions: bool,
-    /// Whether listed ACP Sessions bypass the preview and closed filters.
     #[serde(default)]
     pub with_acp_history: bool,
-    /// Whether Sessions whose origin is `automation` are listed: work a saved
-    /// configuration launched with no person present (#1421). Independent of
-    /// both other class filters.
     #[serde(default)]
     pub with_automation_sessions: bool,
-    /// Whether the catalog also lists Sessions this daemon closed, which
-    /// keep their stored rows. The flag is part of the cursor's filter set.
     #[serde(default)]
     pub include_closed: bool,
 }
 
-/// The Sessions a catalog read selects (#2246): the non-empty set of ids it
-/// filters by, with the number of entries the request submitted. The set is the
-/// filter and the cursor value, so a list, the same list reordered and the same
-/// list with a repeated id are one filter; the submitted count is what the read
-/// bounds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionIds {
     ids: std::collections::BTreeSet<String>,
     submitted: usize,
 }
 
-/// The largest id array one catalog read accepts, the maximum `limit` the method
-/// already allows. A longer array is refused, not clamped.
 pub const CATALOG_SESSION_IDS_MAX: usize = 200;
 
 impl SessionIds {
@@ -687,7 +600,6 @@ impl SessionIds {
         self.ids.into_iter().collect()
     }
 
-    /// The entries the request submitted, before deduplication.
     pub fn submitted(&self) -> usize {
         self.submitted
     }
@@ -731,9 +643,6 @@ impl<'de> Deserialize<'de> for SessionIds {
     }
 }
 
-/// The workspaces a catalog read selects: one workspace, or any of a set.
-/// Its serialized form is the deduplicated set in path order, so a single
-/// workspace, a one-element list and a reordered list are one filter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Workspaces(std::collections::BTreeSet<String>);
 
@@ -743,13 +652,19 @@ impl Workspaces {
     }
 }
 
+impl From<String> for Workspaces {
+    fn from(cwd: String) -> Self {
+        Self([cwd].into())
+    }
+}
+
 impl<'de> Deserialize<'de> for Workspaces {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         match Value::deserialize(deserializer)? {
-            Value::String(workspace) => Ok(Self([workspace].into())),
+            Value::String(workspace) => Ok(Self::from(workspace)),
             Value::Array(items) => {
                 let mut workspaces = std::collections::BTreeSet::new();
                 for item in items {
@@ -787,8 +702,6 @@ pub struct CatalogResult {
 pub struct CatalogCancel {
     pub request_id: RequestId,
 }
-/// `session.workspace.summaries`: the workspace aggregate a project list
-/// reads (session catalog §3.7).
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkspaceSummaries {
@@ -821,8 +734,6 @@ pub struct SessionId {
     pub session_id: String,
 }
 
-/// `session.delete`: with `requireInactive`, a Session in use refuses the
-/// delete with `session_active` instead of being closed and removed.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Delete {
@@ -830,7 +741,6 @@ pub struct Delete {
     #[serde(default)]
     pub require_inactive: bool,
 }
-/// `session.fork`: `at` is the last `main` sequence the fork inherits.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Fork {
@@ -865,8 +775,6 @@ pub struct Submit {
     pub user: Option<UserInput>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub mode: Option<InputMode>,
-    /// The turn's provider web-search switch; sent only when the daemon
-    /// advertises `session.submit.webSearch`.
     #[serde(default, deserialize_with = "optional_non_null")]
     pub web_search: Option<bool>,
 }
@@ -891,13 +799,17 @@ pub struct History {
     pub limit: Option<usize>,
     #[serde(default, deserialize_with = "optional_cursor")]
     pub through: Option<u64>,
-    /// The newest turn at or below `through`, newest page first
-    /// (session-history-window §4.2).
     #[serde(default)]
     pub latest_turn: bool,
-    /// Exclusive upper cursor of a backward page.
     #[serde(default, deserialize_with = "optional_cursor")]
     pub before: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DisplayOptions {
+    pub tail: bool,
+    pub transcript: bool,
+    pub entries: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -910,8 +822,6 @@ pub struct HistoryDetail {
     #[serde(deserialize_with = "cursor")]
     pub sequence: u64,
 }
-/// `session.keys`: the live keyed blocks of one branch segment at a fixed
-/// position (keyed-blocks §2.1).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Keys {
@@ -948,7 +858,6 @@ pub struct ApprovalRespond {
     pub decision: ApprovalDecision,
 }
 
-/// `session.branch_end`: the line the user ends (design §10).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BranchEnd {
@@ -956,7 +865,6 @@ pub struct BranchEnd {
     pub branch_id: String,
 }
 
-/// `session.branch_set_default`: the line the user continues on (design §14).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BranchSetDefault {
@@ -964,8 +872,6 @@ pub struct BranchSetDefault {
     pub branch_id: String,
 }
 
-/// `session.prompt.refresh`: the line whose prompt sources are re-read; the
-/// default branch when omitted.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PromptRefresh {
@@ -992,9 +898,6 @@ pub struct BranchCreate {
     pub title: Option<String>,
 }
 
-/// Methods still decoded by the built-in protocol cannot be shadowed by
-/// runtime contributions. Session-looking names not listed here remain valid
-/// contributed names (for example `session.shell`).
 const BUILTIN_METHODS: [&str; 47] = [
     "hello",
     "daemon.ping",
@@ -1045,7 +948,6 @@ const BUILTIN_METHODS: [&str; 47] = [
     "session.methods",
 ];
 
-/// Every exact built-in method name.
 pub(crate) fn builtin_methods() -> impl Iterator<Item = &'static str> {
     BUILTIN_METHODS.into_iter().chain(LOCAL_EXECUTION_METHODS)
 }
@@ -1054,16 +956,10 @@ pub(crate) fn is_builtin_method(method: &str) -> bool {
     builtin_methods().any(|builtin| builtin == method)
 }
 
-/// Whether `name` is one of [`Notification`]'s wire names, the built-ins a
-/// contributed notification may not take (methods contract A.1, "Reserved
-/// names"): a provider cannot impersonate a notification its connection
-/// already reads.
 pub(crate) fn is_builtin_notification(name: &str) -> bool {
     BUILTIN_NOTIFICATIONS.contains(&name)
 }
 
-/// Validates the envelope and built-in calls. Runtime contributions retain raw
-/// params until the owning adapter validates its concrete request type.
 pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|_| (None, RpcError::wire(-32700, "Invalid JSON")))?;
@@ -1131,7 +1027,19 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                     .map(params::<bool>)
                     .transpose()?
                     .unwrap_or(false);
-                Call::HistoryDisplay(params(value)?, tail, transcript)
+                let entries = value
+                    .as_object_mut()
+                    .and_then(|object| object.remove("entries"))
+                    .map(params::<u32>)
+                    .transpose()?;
+                Call::HistoryDisplay(
+                    params(value)?,
+                    DisplayOptions {
+                        tail,
+                        transcript,
+                        entries,
+                    },
+                )
             }
             "session.history.detail" => Call::HistoryDetail(params(raw_params)?),
             "session.keys" => Call::Keys(params(raw_params)?),
@@ -1209,7 +1117,6 @@ pub struct WebOpen {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebOpened {
-    /// Carries the bootstrap token in its fragment; never logged.
     pub url: String,
     pub address: std::net::SocketAddr,
 }
@@ -1232,15 +1139,11 @@ pub struct WebToggled {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<std::net::SocketAddr>,
 }
-/// `ui.attach`: the calling connection as one interface of a Session it is
-/// attached to (Tui design §3.6).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UiAttach {
     pub session_id: String,
     pub kind: String,
-    /// Present for a UI leaf: its id and the attach token from `ui.open`'s
-    /// reply.
     #[serde(default, deserialize_with = "optional_non_null")]
     pub ui_id: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
@@ -1252,21 +1155,15 @@ pub struct UiAttached {
     pub ui_id: String,
     pub generation: u64,
 }
-/// `ui.open`: open a session with a UI leaf, which runs its own `Tui`
-/// (Tui design §3.6).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UiOpen {
     pub session_id: String,
     pub kind: String,
-    /// The leaf's node id; it becomes the `uiId`.
     pub peer: String,
-    /// Where the leaf waits for the daemon's link.
     pub address: String,
-    /// An interface of the same Session to close once this leaf attaches.
     #[serde(default, deserialize_with = "optional_non_null")]
     pub replace: Option<String>,
-    /// The generation `replace` must still have.
     #[serde(default, deserialize_with = "optional_non_null")]
     pub expected_generation: Option<u64>,
 }
@@ -1275,10 +1172,8 @@ pub struct UiOpen {
 pub struct UiOpened {
     pub ui_id: String,
     pub generation: u64,
-    /// The one-time token the leaf's `Tui` passes to `ui.attach`.
     pub token: String,
 }
-/// `ui.close`: remove a registration; a leaf's session is closed.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UiClose {
@@ -1300,16 +1195,12 @@ pub struct UiShutdown {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub reason: Option<String>,
 }
-/// `ui.replace`: the caller registers on `session_id` and the old `ui_id`
-/// is asked to leave.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UiReplace {
     pub ui_id: String,
     pub session_id: String,
     pub kind: String,
-    /// The old generation the caller observed. A replacement that lost a
-    /// race is refused rather than closing a newer interface.
     #[serde(default, deserialize_with = "optional_non_null")]
     pub generation: Option<u64>,
 }
@@ -1321,18 +1212,14 @@ pub struct UiInstance {
     pub kind: String,
     pub since_ms: u64,
     pub generation: u64,
-    /// `online` for a connection registration; a leaf's `starting`,
-    /// `online` or `replacing` otherwise.
     pub state: &'static str,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiStatusResult {
     pub instances: Vec<UiInstance>,
-    /// Browser connections on the web entry: counted, not registered.
     pub web_connections: usize,
 }
-/// `ui.shutdown`, sent on the interface's own connection.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiShutdownNotice {
@@ -1344,7 +1231,6 @@ pub struct UiShutdownNotice {
 pub struct HelloResult {
     pub instance_id: String,
     pub server_version: &'static str,
-    /// The stamp of the artifact this daemon runs, absent for unstamped builds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_id: Option<String>,
     pub protocol_version: u32,
@@ -1375,8 +1261,6 @@ pub struct ModelPreviewResult {
     pub model: ModelId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
-    /// The shaping floor's raise of the startup's auto-compaction window,
-    /// when the previewed startup would apply one (#2235).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_compact_window_elevation: Option<crate::provider::AutoCompactWindowElevation>,
 }
@@ -1397,36 +1281,25 @@ pub struct AccountExpirationRequest {
 pub struct CreateResult {
     pub session_id: String,
     pub model: ModelId,
-    /// The preferences the Session's adopted configuration sends, derived from
-    /// it; only on this reply, not on `session.summaries` items, and absent
-    /// when it carries none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
     pub sequence: u64,
-    /// The managed worktree this creation made, when the request asked for one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<crate::worktrees::CreatedWorktreeReply>,
-    /// The shaping floor's raise of the startup's auto-compaction window,
-    /// when this creation's startup applied one (#2235).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_compact_window_elevation: Option<crate::provider::AutoCompactWindowElevation>,
 }
-/// The fork's id and its `main` head once it is published.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForkResult {
     pub session_id: String,
     pub sequence: u64,
 }
-/// The `session.delete` reply (S5c §3.1): `deleted` is true when this call
-/// removed the Session's stored rows, or, in a daemon without a native
-/// store, a loaded Session.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteResult {
     pub deleted: bool,
 }
-/// Who created a Session and why it exists (`session-classification.md` §3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionOrigin {
@@ -1434,12 +1307,9 @@ pub enum SessionOrigin {
     Acp,
     Internal,
     Unknown,
-    /// A Session `sessions.launch` created because its caller declared that a
-    /// saved configuration runs the work, with no person present (#1421).
     Automation,
 }
 impl SessionOrigin {
-    /// The value the stored Session record holds for this origin.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Client => "client",
@@ -1449,8 +1319,6 @@ impl SessionOrigin {
             Self::Automation => "automation",
         }
     }
-    /// The origin a stored value names; `None` for a value this build does not
-    /// know, which the column's `CHECK` and the store's format gate keep out.
     pub fn from_stored(value: &str) -> Option<Self> {
         match value {
             "client" => Some(Self::Client),
@@ -1474,51 +1342,31 @@ pub struct SessionInfo {
     pub attached_clients: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
-    /// The Session's creation origin; protocol v3 with a native store (#557).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<SessionOrigin>,
-    /// The stored parent Session; absent when the store records none (#557).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
-    /// `title`, `titleSource` and `titleRevision` from SessionStore (S5b);
-    /// protocol v3 only.
     #[serde(flatten)]
     pub title: Option<crate::storage::TitleFields>,
 }
-/// The line the Session's conversation is on, with that line's sequence: the
-/// branch-qualified cursor beside [`SessionInfo::sequence`], which keeps the
-/// root's meaning (design §14, §15).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchCursor {
     pub branch_id: String,
     pub sequence: u64,
 }
-/// One Session's record as `session.attach` answers it: the summary fields
-/// plus the branch-qualified cursor beside the root's `sequence`.
 #[derive(Debug)]
 pub struct SessionRecord {
     pub info: SessionInfo,
     pub default_branch: BranchCursor,
-    /// The default line's active turn, on protocol v3 and later; absent while
-    /// no started turn is running or stopping.
     pub turn_id: Option<String>,
 }
-/// The `session.attach` reply: the attached Session's directory record, as
-/// `session.summaries` gives it, plus the preferences its adopted
-/// configuration sends. Summaries do not include these preferences.
 #[derive(Debug, Serialize)]
 pub struct AttachResult {
     #[serde(flatten)]
     pub session: SessionInfo,
-    /// The line the configured conversation is on and its sequence. New
-    /// clients resume the shown line from it; `sequence` above stays the
-    /// root's, the cutoff every client built before this field existed reads
-    /// (design §14, §15).
     #[serde(rename = "defaultBranch")]
     pub default_branch: BranchCursor,
-    /// The active turn of the default line, read with its `running` above
-    /// (#2290); absent while the line is idle or reloading, and on v1/v2.
     #[serde(rename = "turnId", skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
     #[serde(rename = "catalogProviderId", skip_serializing_if = "Option::is_none")]
@@ -1527,10 +1375,6 @@ pub struct AttachResult {
     pub capability_snapshot: Option<Box<dim_agent_types::ModelCapabilitySnapshot>>,
     #[serde(rename = "modelPreferences", skip_serializing_if = "Option::is_none")]
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
-    /// The adopted startup compaction window in tokens, when the Session
-    /// carries one (#2235 PR 1b); `autoCompactWindowExplicit` marks the
-    /// explicit `auto` adoption that holds no value. Both absent when the
-    /// adopted configuration has no startup compaction choice.
     #[serde(rename = "autoCompactWindow", skip_serializing_if = "Option::is_none")]
     pub auto_compact_window: Option<u64>,
     #[serde(
@@ -1589,6 +1433,32 @@ pub struct AttentionNotice {
     pub attention: SessionAttention,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchSummary {
+    pub default_branch_id: String,
+    pub branch_count: u64,
+    pub open_branch_count: u64,
+    pub has_branches: bool,
+}
+
+impl BranchSummary {
+    pub(crate) fn from_directory(directory: &dim_agent_runtime::BranchDirectory) -> Self {
+        let branch_count = directory.lines.len() as u64;
+        let open_branch_count = directory
+            .lines
+            .iter()
+            .filter(|entry| entry.state == dim_agent_runtime::BranchDirectoryState::Open)
+            .count() as u64;
+        Self {
+            default_branch_id: directory.default.clone(),
+            branch_count,
+            open_branch_count,
+            has_branches: branch_count > 1,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
@@ -1599,15 +1469,11 @@ pub struct SessionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
     pub updated_at: u64,
-    /// Whether this daemon closed the Session; its rows stay stored, and
-    /// only a read that asked for closed Sessions lists it.
     pub closed: bool,
-    /// The canonical source workspace of the managed worktree this Session
-    /// was created in; absent when it was created outside one, or when the
-    /// stored repository does not name a working tree, as the association
-    /// records it. See [managed worktrees §4.1](../../../docs/design/worktree-management.md#41-来源工作区sourcecwd).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branches: Option<BranchSummary>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1616,10 +1482,6 @@ pub struct ActiveSession {
     pub cwd: String,
     pub title: Option<String>,
     pub running: bool,
-    /// The Session's last activity from the catalog projection, when this
-    /// daemon has a native store and the Session has a projection row. The
-    /// picker sorts it with the recent Sessions; `running` above describes
-    /// the active state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<u64>,
 }
@@ -1641,9 +1503,6 @@ pub struct AgentInfo {
 #[derive(Debug, Serialize)]
 pub struct SubmitResult {
     pub event: crate::tree_protocol::ProductEvent,
-    /// Work the submit checks did not do, for the caller to show: each warning
-    /// names the check that raised it (Hooks A.6.2). Absent when empty, and
-    /// never filled for protocol v1 or v2.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<dim_agent_types::SubmitWarning>,
 }
@@ -1665,12 +1524,7 @@ pub enum Reply {
     ModelPreview(ModelPreviewResult),
     AccountExpiration(AccountExpiration),
     Fork(ForkResult),
-    /// The `session.delete` reply: whether this call removed the Session.
     Deleted(DeleteResult),
-    /// The attached Session's directory record, with `model` and
-    /// `modelPreferences` from its latest adopted configuration, falling back
-    /// to the creation one; `session.summaries` items keep the creation model
-    /// until #795.
     Attach(AttachResult),
     Summaries(Vec<SessionSummary>),
     ActiveSessions(Vec<ActiveSession>),
@@ -1754,19 +1608,12 @@ pub struct ClosedNotice {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
-/// Progress of the contributed call `id` (methods contract A.2), sent only
-/// to the connection that made the call and before its reply.
 #[derive(Debug, Serialize)]
 pub struct ProgressNotice {
     pub id: RequestId,
     pub method: String,
     pub data: Value,
 }
-/// One built-in notification: its variant, payload and wire name in one
-/// entry. The [`Notification`] enum and [`BUILTIN_NOTIFICATIONS`] are both
-/// derived from this table, so a variant cannot be added without naming its
-/// wire name, and the name a provider may not take is the name it serializes
-/// under.
 macro_rules! notifications {
     ($(
         $(#[$doc:meta])*
@@ -1781,8 +1628,6 @@ macro_rules! notifications {
                 $variant $( { $($field : $ty),* } )? $( ( $payload ) )?,
             )+
         }
-        /// The wire name of every [`Notification`] variant, in the same order:
-        /// a contributed notification name may not collide with one.
         pub(crate) const BUILTIN_NOTIFICATIONS: &[&str] = &[$($wire),+];
     };
 }
@@ -1826,9 +1671,6 @@ pub enum Outbound {
         #[serde(flatten)]
         notification: Notification,
     },
-    /// A notification a provider contributed through `callChannel.notify`
-    /// (methods contract A.2): its declared name, written to the calling
-    /// connection only.
     Message {
         jsonrpc: &'static str,
         method: String,
@@ -1856,7 +1698,6 @@ impl Outbound {
             notification,
         }
     }
-    /// A contributed notification, `{"jsonrpc":"2.0","method","params"}`.
     pub fn message(method: String, params: serde_json::Map<String, Value>) -> Self {
         Self::Message {
             jsonrpc: "2.0",

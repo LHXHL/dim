@@ -1,6 +1,3 @@
-//! The non-force removal of an unregistered directory, over the local
-//! transport the product uses. A platform without handle-relative deletion
-//! refuses it, and `--force` remains the way to remove the tree.
 use dim_agent_capabilities::defaults;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_app_server::{ServerConfig, serve};

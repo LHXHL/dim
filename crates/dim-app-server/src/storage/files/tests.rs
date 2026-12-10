@@ -1,9 +1,3 @@
-//! Interleavings the public service cannot produce on demand (session-files
-//! §6): a hook runs between the file write and txn 2, and sweeps run where
-//! the test decides instead of in the background. The fork step is S5c's,
-//! run here inside a transaction as S5c's fork will run it. A second hook
-//! stops a Session delete between its output removal and its row
-//! transaction, as a crash would (S5c §4).
 use super::*;
 use crate::storage::{SessionStore, SqliteTimelineStore};
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
@@ -15,8 +9,6 @@ use tokio::sync::Semaphore;
 
 mod postgres_import;
 
-/// Hooks that run once, for the named Session, right before the
-/// cancellation check that precedes txn 2.
 type Hook = Box<dyn FnOnce() + Send>;
 static BEFORE_COMMIT: Mutex<Vec<(String, Hook)>> = Mutex::new(Vec::new());
 
@@ -37,12 +29,8 @@ fn on_commit(session_id: &str, hook: impl FnOnce() + Send + 'static) {
         .push((session_id.into(), Box::new(hook)));
 }
 
-/// Sessions whose next delete stops after its output removal.
 static STOP_AFTER_OUTPUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Sessions whose next delete waits after its output removal: the first
-/// semaphore is signalled when the delete reaches the pause, the second
-/// releases it.
 type OutputPause = (String, Arc<Semaphore>, Arc<Semaphore>);
 static PAUSE_AFTER_OUTPUT: Mutex<Vec<OutputPause>> = Mutex::new(Vec::new());
 
@@ -137,7 +125,6 @@ impl Fixture {
     fn connection(&self) -> Connection {
         Connection::open(self.home.join("dimcode.sqlite")).unwrap()
     }
-    /// `file_id|writer|owners` for every row.
     fn rows(&self) -> Vec<String> {
         self.connection()
             .prepare("SELECT file_id || '|' || ifnull(writer, '-') || '|' || (SELECT count(*) FROM session_file_owners o WHERE o.file_id = f.file_id) FROM session_files f ORDER BY file_id")
@@ -166,8 +153,6 @@ impl Fixture {
     }
 }
 
-/// §16 item 2: a fork owns its source's files without copying them, keeps
-/// them after the source is released, and the last release removes them.
 #[tokio::test]
 async fn a_fork_shares_files_until_their_last_owner_is_released() {
     let fixture = Fixture::new().await;
@@ -218,9 +203,6 @@ async fn a_fork_shares_files_until_their_last_owner_is_released() {
     fixture.close().await;
 }
 
-/// §6 and §16 items 3 and 6: a put that loses its Session, is cancelled, or
-/// has its row claimed by a later generation's sweep after the file is
-/// written owns nothing, and the sweep removes the written directory.
 #[tokio::test]
 async fn puts_ended_before_txn_2_are_abandoned_and_swept() {
     let fixture = Fixture::new().await;
@@ -290,9 +272,6 @@ async fn puts_ended_before_txn_2_are_abandoned_and_swept() {
     fixture.close().await;
 }
 
-/// S5c §4 and acceptance 9: a delete stopped after its output removal
-/// leaves every row and no output; its retry removes the rows and releases
-/// the Session's files, and the next generation's first put sweeps them.
 #[tokio::test]
 async fn an_interrupted_delete_converges_on_retry_and_the_next_sweep() {
     let fixture = Fixture::new().await;
@@ -367,15 +346,12 @@ async fn an_interrupted_delete_converges_on_retry_and_the_next_sweep() {
     fixture.close().await;
 }
 
-/// A fork persists the configuration its caller read: a source update that
-/// lands after that read changes neither the live fork nor its record.
 #[tokio::test]
 async fn a_fork_persists_the_configuration_its_caller_read() {
     let fixture = Fixture::new().await;
     let store = SessionStore::new(fixture.db.clone(), fixture.root.clone(), 0);
     fixture.session("source").await;
     let read = store.session_config_text("source").await.unwrap().unwrap();
-    // A concurrent update lands between the read and the fork.
     fixture
         .connection()
         .execute(
@@ -403,10 +379,6 @@ async fn a_fork_persists_the_configuration_its_caller_read() {
     fixture.close().await;
 }
 
-/// ADR 013 D4: the fork copies every output row, including one for a file
-/// that does not exist yet. `run_background` registers the output path before
-/// its command writes it, so the fork must own the file the command creates
-/// and keep it after the source delete.
 #[tokio::test]
 async fn a_fork_owns_output_registered_before_the_file_exists() {
     let fixture = Fixture::new().await;
@@ -448,8 +420,6 @@ async fn a_fork_owns_output_registered_before_the_file_exists() {
     fixture.close().await;
 }
 
-/// ADR 013 D4: a fork and a delete serialize on the ownership lock. A fork
-/// admitted while the delete is removing output cannot copy a row for it.
 #[tokio::test]
 async fn a_fork_waits_for_a_delete_that_removed_output() {
     let fixture = Fixture::new().await;
@@ -501,8 +471,6 @@ async fn a_fork_waits_for_a_delete_that_removed_output() {
     fixture.close().await;
 }
 
-/// ADR 013 D4 on Windows: the directory separator is also the LIKE escape
-/// character, so it must be escaped before the wildcard is appended.
 #[test]
 fn a_windows_style_directory_pattern_matches_a_nested_row() {
     let pattern = like_prefix(Path::new(r"C:\data\command-output\S"), '\\');
@@ -518,8 +486,6 @@ fn a_windows_style_directory_pattern_matches_a_nested_row() {
     assert!(matched);
 }
 
-/// ADR 013 D4: two concurrent deletes of a source and its copy must not both
-/// keep the shared directory and leave it without an owner.
 #[tokio::test]
 async fn concurrent_deletes_remove_a_shared_output_directory() {
     let fixture = Fixture::new().await;
@@ -558,9 +524,6 @@ async fn concurrent_deletes_remove_a_shared_output_directory() {
     fixture.close().await;
 }
 
-/// ADR 013 D4: a shell output directory goes through HostPlatform, is kept
-/// while another Session names a path under it, and is removed by the last
-/// owner's delete.
 #[tokio::test]
 async fn a_delete_removes_shell_output_of_its_last_owner() {
     let fixture = Fixture::new().await;
@@ -601,8 +564,6 @@ async fn a_delete_removes_shell_output_of_its_last_owner() {
     fixture.close().await;
 }
 
-/// ADR 012 D1: a delete removes the Session's grants in the same transaction
-/// as its other rows.
 #[tokio::test]
 async fn a_delete_removes_the_sessions_grants() {
     use dim_agent_types::grant::{GrantKind, GrantMode};

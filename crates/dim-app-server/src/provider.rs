@@ -1,8 +1,6 @@
-//! Product catalog, static connections and model selection. OAuth plugins own
-//! managed credentials; this plugin owns provider configuration and SQLite records.
-mod auxiliary;
 mod drivers;
 mod editing;
+mod face;
 mod legacy;
 pub(crate) mod management;
 mod models;
@@ -20,6 +18,10 @@ pub(crate) mod scoped_routes;
 mod secrets;
 mod startup;
 mod view;
+use crate::protocol::optional_non_null;
+pub use dim_agent_capabilities::provider_service::{
+    AutoCompactWindow, AutoCompactWindowElevation, StartupConnectionInput, StartupInput,
+};
 pub use dim_agent_types::ModelPreferences;
 pub use editing::{
     ConnectionInput, CreateProvider, ManagementUpdateSummary, ProbeProvider, ProbeResult,
@@ -33,7 +35,7 @@ pub use legacy::{
 pub use models::{ModelUpdateReply, PreferencesPatch, PreferencesUpdateReply, VersionReply};
 use secrets::StaticCredential;
 pub use secrets::{ProviderSecret, ProviderSecretHost, ResolveProviderSecret};
-pub use startup::{AutoCompactWindowElevation, StartupInput, StartupSelection};
+pub use startup::StartupSelection;
 pub use view::{
     ManagementInfo, ManagementModelPage, ManagementPage, ManagementPageRequest, ManagementProvider,
     ManagementView, ModelsListed,
@@ -199,13 +201,6 @@ pub struct ProviderModel {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_limits: Vec<String>,
     pub unavailable_reason: Option<String>,
-    /// Why the model cannot serve a non-conversational (modality) use. The
-    /// conversational reason above also excludes models a modality operation
-    /// may use (text modality, chat kind, text limits), so the two are
-    /// separate rules over the same entry, both derived from one
-    /// `Unavailable` the catalog builds. This rule is the App Server's own
-    /// and is never part of a reply: a client learns what modality can use
-    /// from `modality.*`, so the field is skipped on the wire.
     #[serde(skip)]
     pub(crate) modality_unavailable_reason: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -213,12 +208,6 @@ pub struct ProviderModel {
     pub metadata: Option<ModelMetadata>,
 }
 
-/// The error text for a model no source declares limits for: the entry, the
-/// limits it lacks and, when a step refused it, the rows that still disagree.
-/// Every provider kind declares a limit through `provider.models.edit`, which
-/// `ProviderService::update_model_config` serves by calling
-/// `BundledCatalog::merge_visible_edit` and storing the result in the record's
-/// `model_config_overrides`.
 fn undeclared_limits(provider_id: &str, model: &ProviderModel) -> String {
     let missing = model.capabilities.missing_limits().join(" or ");
     let candidates = model
@@ -245,9 +234,6 @@ fn undeclared_limits(provider_id: &str, model: &ProviderModel) -> String {
     )
 }
 
-/// The adopted capability snapshot of `model`: exactly the catalog fields a
-/// selection carries (ContextCompaction §13.2). A model with an undeclared
-/// limit cannot be converted, which is where adoption refuses it.
 fn capability_snapshot(
     model: &ProviderModel,
     target: ModelId,
@@ -263,7 +249,6 @@ fn capability_snapshot(
     })
 }
 
-/// The effective route and adopted descriptor of an admitted static selection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredSelection {
     pub protocol: ModelProtocol,
@@ -294,10 +279,8 @@ struct ProviderRecord {
     disabled_model_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     model_preferences: BTreeMap<String, ModelPreferences>,
-    /// The prefix this account's listed ids carry, as the user states it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     glued_prefix: Option<String>,
-    /// The listed ids this account states stand for another model.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     model_aliases: BTreeMap<String, String>,
     version: u32,
@@ -355,10 +338,8 @@ pub struct StaticProviderRecord {
     remote_models: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     endpoint_types: BTreeMap<String, NewApiEndpoint>,
-    /// Derived at the persistence/input boundary, never read from stored JSON.
     #[serde(skip)]
     routes: HashMap<String, ModelProtocol>,
-    /// Derived from an admitted Bedrock endpoint; never trusted from storage.
     #[serde(skip)]
     bedrock_region: Option<String>,
     #[serde(default)]
@@ -372,12 +353,8 @@ pub struct StaticProviderRecord {
     #[serde(default)]
     disabled_model_ids: Vec<String>,
     enabled: bool,
-    /// The prefix this Provider's listed ids carry, as the user states it,
-    /// stripped once before an id is matched. Absent means the ids carry none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     glued_prefix: Option<String>,
-    /// The listed ids this Provider states stand for another model, keyed by
-    /// the id the Provider spells.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     model_aliases: BTreeMap<String, String>,
     #[serde(default)]
@@ -396,8 +373,6 @@ impl StaticProviderRecord {
     pub fn is_builtin(&self) -> bool {
         self.kind == StaticRecordKind::Builtin
     }
-    /// A builtin at version 1, the version seeding writes: no import or
-    /// reseed has replaced it.
     pub fn is_pristine_builtin(&self) -> bool {
         self.is_builtin() && self.version == 1
     }
@@ -444,14 +419,6 @@ pub enum StaticAuth {
     AwsBedrock,
 }
 
-fn optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
-}
-
 #[derive(Clone, Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub enum CredentialUpdate {
@@ -484,10 +451,7 @@ pub struct ProviderSummary {
     pub timeout_ms: Option<u64>,
     pub header_names: Vec<String>,
     pub credential_configured: bool,
-    /// Whether `provider.refresh` can list this provider's models.
     pub remote_model_list: bool,
-    /// The prefix this provider's listed ids carry, absent when they carry
-    /// none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub glued_prefix: Option<String>,
     pub enabled: bool,
@@ -537,27 +501,6 @@ impl ProviderRecord {
         Ok(())
     }
 
-    /// Every model as this record serves it: the base entry with its
-    /// override's limits inherited and the bundled limits filled in, and the
-    /// reason those effective limits leave it unusable. The catalog, the
-    /// management view and the whole-set write all read this one derivation,
-    /// so the toggle a view offers is the toggle the write governs.
-    ///
-    /// The record's own statements about its ids are what identification reads:
-    /// its prefix and its aliases, on the same projection a static record
-    /// serves, so an account model is identified by the same steps, publishes
-    /// the same record of that answer and gains the limits of the row it stands
-    /// for exactly as a listed id on any other provider does.
-    ///
-    /// The stored reason records the base entry: `limits_undeclared` is
-    /// derived from the effective limits, so a supplied limit makes the
-    /// model available again, while the stored value stays for the reset
-    /// that puts the base entry back in force.
-    ///
-    /// The boundary rule classifies the entry, not only its reason: an
-    /// `unavailable` status excludes every use, so the catalog publishes the
-    /// stored reason (or the generic every-use one when the status alone is
-    /// the cause) for both uses and neither selection lists it.
     pub(crate) fn effective_models(&self, bundled: &BundledCatalog) -> Vec<EffectiveModel<'_>> {
         let projection = ProviderProjection {
             glued_prefix: self.glued_prefix.clone(),
@@ -583,8 +526,6 @@ impl ProviderRecord {
                 entry.resolve_service_tier(Some(source.protocol));
                 let missing_limits = entry.capabilities.missing_limits();
                 let unavailable = if source.excluded_from_every_use() {
-                    // A stored limits reason is the weaker derived fact and
-                    // does not name an entry the status excludes.
                     Some(Unavailable::every_use(
                         source
                             .unavailable_reason
@@ -655,9 +596,6 @@ fn project_model(model: EffectiveModel<'_>, name: String) -> ProviderModel {
     }
 }
 
-/// One model as a record serves it: the effective entry the catalog and the
-/// management view publish, and the reason those effective limits leave it
-/// unusable. `overridden` says whether an override supplied the entry.
 pub(crate) struct EffectiveModel<'a> {
     pub source: &'a ManagedModel,
     pub entry: ModelEntry,
@@ -666,22 +604,13 @@ pub(crate) struct EffectiveModel<'a> {
     pub overridden: bool,
 }
 
-/// Why a catalog entry cannot serve a use, and whether the same rule also
-/// excludes a non-conversational one. Both catalog builders produce it beside
-/// the reason they publish, so the conversational and the modality selection
-/// rules read one typed fact and neither parses the reason text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Unavailable {
-    /// The text a client reads as `unavailableReason`.
     pub reason: String,
-    /// True when the rule excludes a non-conversational use too: the status,
-    /// route, credential, provider and account rules do, while text modality,
-    /// chat kind and text limits do not.
     pub excludes_modality: bool,
 }
 
 impl Unavailable {
-    /// A rule that excludes every use, named from the static path.
     fn every_use(reason: &str) -> Self {
         Self {
             reason: reason.to_owned(),
@@ -689,7 +618,6 @@ impl Unavailable {
         }
     }
 
-    /// A rule that excludes a conversational use only.
     fn conversational(reason: &str) -> Self {
         Self {
             reason: reason.to_owned(),
@@ -697,8 +625,6 @@ impl Unavailable {
         }
     }
 
-    /// The class of a reason a managed record stored, through the one rule the
-    /// managed contract states.
     fn of(reason: String) -> Self {
         Self {
             excludes_modality: reason_excludes_modality(&reason),
@@ -706,15 +632,11 @@ impl Unavailable {
         }
     }
 
-    /// The reason a non-conversational use sees, `None` when this rule does
-    /// not exclude it.
     fn modality_reason(&self) -> Option<String> {
         self.excludes_modality.then(|| self.reason.clone())
     }
 }
 
-/// The two reasons a catalog publishes for one derivation: the conversational
-/// reason, and the modality one when the same rule excludes that use too.
 fn catalog_reasons(unavailable: &Option<Unavailable>) -> (Option<String>, Option<String>) {
     (
         unavailable
@@ -764,9 +686,6 @@ impl ProviderCatalog {
         })
     }
 
-    /// A model selectable for a non-conversational use: the same status,
-    /// route, credential and account rules as [`Self::selectable`], without
-    /// the text-modality, chat-kind and declared-text-limit requirements.
     fn selectable_modality(&self, id: &str) -> Option<&ProviderModel> {
         self.models.iter().find(|model| {
             model.id == id
@@ -776,9 +695,6 @@ impl ProviderCatalog {
     }
 }
 
-/// Image models whose listing may carry no media metadata: a relay or an
-/// account catalog lists them under their bare id. The operations are the ones
-/// the vendor documents for the id.
 const KNOWN_IMAGE_MODELS: &[&str] = &[
     "arcship-image",
     "gpt-image-2",
@@ -792,35 +708,6 @@ const KNOWN_IMAGE_MODELS: &[&str] = &[
 ];
 
 impl ProviderModel {
-    /// The `<category>.<operation>` ids this entry serves for modality
-    /// (Modality §9.2, provider management §3.6); `None` when it serves none.
-    /// An explicit `modalityCapabilities` list is the whole answer, an empty
-    /// one included; nothing below it is read. Without one, the entry's kind
-    /// is read as the catalog reads it — lowercased, `_` as `-`, `model` as
-    /// unspecified — and answers by its own rule alone: `video` or
-    /// `video-generation` declares `video.generate`, `speech`,
-    /// `speech-synthesis` or `tts` declares `speech.synthesize`,
-    /// `transcription`, `speech-transcription` or `stt` declares
-    /// `speech.transcribe`, `image` or `image-generation` with image or no
-    /// stated output declares the image operations, and `image-edit` declares
-    /// `image.edit` alone. `imageGeneration: false` opts the entry out of
-    /// image generation, and the opt-out wins over every inferred image
-    /// operation, a declared image kind included. The legacy flag says the
-    /// model is not an image model at all, so `image.edit` falls with the
-    /// generation it serves through; an edit-only model declares
-    /// `modalityCapabilities: ["image.edit"]` instead. Only a conversational or
-    /// unspecified kind (`chat`, `other` or no `type`) is neutral about
-    /// generation, so no output, id or `imageGeneration` marker adds a use a
-    /// declared kind contradicts: a transcription entry with a stale image
-    /// marker transcribes alone. On a neutral kind the output and the id
-    /// speak: a video-only output, or an id naming the `seedance` word
-    /// family — a whole word, so `seedancechat` names none — or both `minimax`
-    /// and `h3` words without `image` declares `video.generate`, an audio-only
-    /// output declares `speech.synthesize`, and the image inference reads the
-    /// known ids, the `seedream` family, a true `imageGeneration` flag and an
-    /// image-only output, always subject to the opt-out. Image operations are
-    /// `image.generate`, plus `image.edit` when the entry also reads images
-    /// or is a known or seedream id.
     fn modality_operations(&self) -> Option<Vec<String>> {
         let raw = self.metadata.as_ref().map(|metadata| &metadata.raw);
         let field = |name: &str| raw.and_then(|raw| raw.get(name));
@@ -873,13 +760,7 @@ impl ProviderModel {
                 (!image_opt_out)
                     .then(|| image_operations().into_iter().map(str::to_owned).collect())
             }
-            // The opt-out swallows this arm too: the legacy
-            // `imageGeneration: false` says the model is no image model at
-            // all, and an edit-only model declares
-            // `modalityCapabilities: ["image.edit"]` instead.
             Some("image-edit") => (!image_opt_out).then_some(vec!["image.edit".to_owned()]),
-            // `chat`, `other` and an absent or `model` kind are neutral about
-            // generation: the output and the id speak here.
             Some("chat" | "other") | None => {
                 let mut operations: Vec<&str> = Vec::new();
                 if !image_opt_out {
@@ -891,11 +772,6 @@ impl ProviderModel {
                         operations.extend(image_operations());
                     }
                 }
-                // Recognition reads its own whole-word table: it shares no
-                // family table with the adapter routing, and the two layers
-                // can disagree — a recognized seedance video stays refused
-                // there. `minimax-h3max` names no h3 word, and the `image`
-                // variants are image models.
                 let minimax_h3 = in_word_family(&self.id, "minimax")
                     && in_word_family(&self.id, "h3")
                     && !in_word_family(&self.id, "image");
@@ -908,16 +784,10 @@ impl ProviderModel {
                 (!operations.is_empty())
                     .then_some(operations.iter().map(|id| (*id).to_owned()).collect())
             }
-            // Any other declared kind answers by its own rule alone, and
-            // none of the kinds above infers another: a row whose kind
-            // contradicts the output and id guesses serves nothing.
             Some(_) => None,
         }
     }
 
-    /// The realtime transport this entry's `metadata.raw.realtime` declares,
-    /// parsed here where the catalog's external data enters (§3.6); `None`
-    /// when the entry declares none.
     fn realtime(&self) -> Result<Option<RealtimeDeclaration>, String> {
         let Some(value) = self.metadata.as_ref().and_then(|metadata| {
             metadata
@@ -939,8 +809,6 @@ pub struct ProviderSelection {
     pub version: u32,
 }
 
-/// Reads a complete native Provider record, including its admitted source base.
-/// The caller owns the SQLite read snapshot. Invalid records return an error.
 pub fn read_stored_static(
     connection: &rusqlite::Connection,
     provider_id: &str,
@@ -948,8 +816,6 @@ pub fn read_stored_static(
     persistence::static_read(connection, provider_id, persistence::Models::All)
 }
 
-/// Writes an admitted native Provider record and its indexes in the caller's transaction.
-/// Without an existing source base, supplied model history remains authoritative.
 pub fn write_stored_static(
     connection: &rusqlite::Connection,
     provider_id: &str,
@@ -1256,22 +1122,6 @@ fn static_entries_with_overrides(
         .collect()
 }
 
-/// The overrides a row-replacing write keeps, rebased onto the rows the write
-/// stores (#2189): what the user never edited follows the row it was written
-/// against, so the clone the record keeps is never older than the row itself.
-/// `before` is the effective base entries the replaced rows served and `after`
-/// the ones the replacement serves, in the same shape the read path rebases
-/// on. A legacy clone is compared against the entry it was taken from before
-/// its pins are applied: a capability value that differs there can only be
-/// the user's edit, so it is pinned first. The comparison runs wherever a row
-/// remains to compare against — including when the replacement drops the
-/// row, which is the last chance to record the pins before the old row is
-/// gone — and the override then carries `normalizedOverride`: its pin set
-/// is complete, so a later write or read applies exactly those pins and no
-/// difference the row's own movement left in the clone. A legacy clone whose
-/// row neither side of the replacement lists keeps what it had unflagged:
-/// nothing can tell its captured values from the user's edits yet, so the
-/// conservative inference stays open until a row returns to compare against.
 fn normalize_overrides(
     before: &[ModelEntry],
     after: &[ModelEntry],
@@ -1292,10 +1142,6 @@ fn normalize_overrides(
                 Some(base) => rebase_override(base, &pinned),
                 None => pinned,
             };
-            // The record the write stores is what later reads and writes
-            // compare, so the completion mark belongs on the stored clone
-            // itself: the rebase output is built from the row, which never
-            // carries it.
             if normalized {
                 result.normalized_override = true;
             }
@@ -1304,11 +1150,6 @@ fn normalize_overrides(
         .collect()
 }
 
-/// The normalized overrides of a static record whose listed rows the write
-/// replaces, computed with the effective entries both sides of the
-/// replacement: the record's raw rows are not the base the edit cloned,
-/// because the edit starts from the entries identification and the bundle
-/// filled in.
 fn normalize_static_overrides(
     bundled: &BundledCatalog,
     provider_id: &str,
@@ -1339,11 +1180,6 @@ fn static_models(
     static_models_from_entries(record, account_available, entries, &chat_unavailable)
 }
 
-/// The bundled route's chat statement. It belongs to the destination the
-/// selection actually uses: the connection's temporary route when one is
-/// configured, otherwise the record's own base URL. A record the user created
-/// has no such statement. At the bundled destination the given model id is
-/// refused; another destination, or another model id, follows its own route.
 fn bundled_chat_unavailable(
     bundled: &BundledCatalog,
     provider_id: &str,
@@ -1357,10 +1193,6 @@ fn bundled_chat_unavailable(
     }
 }
 
-/// The credential header a static auth inserts into the sending connection
-/// before the request is built. `Bearer` and the `authorization` key keep the
-/// credential in the connection's own fields instead, so they name no header
-/// here, exactly as the resolver builds the connection.
 fn credential_header_name(auth: &StaticAuth) -> Option<&str> {
     match auth {
         StaticAuth::ApiKey {
@@ -1375,15 +1207,8 @@ fn credential_header_name(auth: &StaticAuth) -> Option<&str> {
     }
 }
 
-/// The extension key carrying the route fact an adopted selection was
-/// admitted on: whether it reaches the official DeepSeek Responses route. It
-/// lives in the existing open metadata map, like `providerProtocol`, and is
-/// never projected to a client.
 const PROVIDER_WEB_SEARCH: &str = "providerWebSearch";
 
-/// Whether a static Provider record reaches the official DeepSeek Responses
-/// route for `model_id`: the one route predicate the catalog, adoption,
-/// preference updates and connection resolution share.
 fn static_official_route(record: &StaticProviderRecord, model_id: &str) -> bool {
     record.routes.get(model_id).is_some_and(|protocol| {
         dim_agent_types::deepseek_responses_base_url(
@@ -1401,10 +1226,6 @@ fn static_official_route(record: &StaticProviderRecord, model_id: &str) -> bool 
     })
 }
 
-/// The route fact an adopted selection records: the extension key for a
-/// selection adopted after the split, or the capability bit when a same-build
-/// selection adopted before the key carried it. `None` is a selection from
-/// before the feature, which has no recorded fact.
 fn adopted_route(
     metadata: Option<&dim_agent_types::RequestMetadata>,
     snapshot: Option<&ModelCapabilitySnapshot>,
@@ -1419,10 +1240,6 @@ fn adopted_route(
         })
 }
 
-/// The live route fact, refusing an adopted selection whose recorded fact no
-/// longer matches. A selection with no recorded fact predates the route bit
-/// and is admitted on the live fact; counting reads that same fact through the
-/// context model wrapper, so the two sides still agree.
 fn admitted_route(adopted: Option<bool>, live: bool) -> Result<bool, HostError> {
     if adopted.is_some_and(|adopted| adopted != live) {
         return Err(HostError::classified(
@@ -1450,9 +1267,6 @@ fn static_models_from_entries(
             let status_unavailable =
                 matches!(entry.status, crate::model_catalog::ModelStatus::Unavailable);
             let chat_route_unavailable = chat_unavailable.contains(&entry.model_id);
-            // Rules that exclude a model from chat but not from a
-            // non-conversational use: a non-text modality, a non-chat kind, or
-            // the bundled route's statement that it does not serve the id.
             let chat_only_unavailable = !entry.capabilities.modalities.iter().any(|m| m == "text")
                 || (record.driver_kind != "new-api-router"
                     && entry
@@ -1501,8 +1315,6 @@ fn static_models_from_entries(
         .collect()
 }
 
-/// Whether `provider.refresh` can list this static provider's models: its
-/// driver lists them, and the bundled definition does not opt out.
 fn can_list_models(
     bundled: &BundledCatalog,
     provider_id: &str,
@@ -1516,10 +1328,6 @@ fn can_list_models(
             .is_some_and(|metadata| metadata.remote_model_list == Some(false))
 }
 
-/// The conflict a listing raises when a discovered ID belongs to a user model.
-/// `provider.refresh` and an update that lists both fail with it — the catalog
-/// is never renamed or merged — and it names every colliding ID and the fix,
-/// so the user can delete them and retry.
 fn reject_user_model_conflicts(
     record: &StaticProviderRecord,
     models: &[ModelEntry],
@@ -1599,9 +1407,6 @@ fn static_catalog(
     }
 }
 
-/// The selection an admitted static record would execute, or why it cannot.
-/// The caller supplies the record and bundled catalog; this reads no store,
-/// account state or network and adds no second route or selectability rule.
 pub fn stored_selection(
     bundled: &BundledCatalog,
     provider_id: &str,
@@ -1735,19 +1540,29 @@ fn reseed_candidate(
     definition
 }
 
+type AdoptionKey = (String, i64);
+type AdoptionWaiter = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+
 pub struct ProviderService {
     db: Arc<SqliteStorage>,
     sessions: Option<Arc<crate::storage::SessionStore>>,
+    index: Option<Arc<crate::agents::AgentIndex>>,
     oauth: Arc<ManagedProviders>,
     codex: Arc<OpenAICodexOAuthService>,
     grok: Arc<GrokOAuthService>,
     secret_host: Option<Arc<ProviderSecretHost>>,
+    host: Arc<ModelHost>,
     bundled: Arc<BundledCatalog>,
     client: OnceCell<Client>,
     stop: CancellationToken,
     tasks: TaskTracker,
     admission: Mutex<()>,
+    adoptions: Mutex<HashMap<AdoptionKey, AdoptionWaiter>>,
     startup: Mutex<startup::StartupBindings>,
+    #[cfg(feature = "testing")]
+    before_retain_hold: Mutex<Option<Arc<testing::StartupRetainHold>>>,
+    #[cfg(feature = "testing")]
+    after_retain_hold: Mutex<Option<Arc<testing::StartupRetainHold>>>,
 }
 fn failure(error: impl std::fmt::Display) -> HostError {
     HostError::failed(error.to_string())
@@ -1803,20 +1618,6 @@ fn validate_catalog(version: u32, catalog: &ProviderRecord) -> dim_agent_runtime
     }
     Ok(())
 }
-/// The #522 format step. Projection output is re-derived, so a stored limit
-/// that neither `capabilityOverrideFields` marks nor `metadata.raw` declares
-/// there was the old assumed default and the upgrade deletes it, whatever its
-/// value: that is the remote listing of a record with `remoteModels`, a
-/// builtin record's bundle-derived `models`, and the managed record's
-/// `models[].entry`. A custom record's own models, its user models and its
-/// descriptor overrides hold what a client or the legacy importers supplied,
-/// which no format before this step marked; each field there is decided by
-/// `declare_supplied_limits`: a marked or raw-declared limit is a declaration,
-/// an unmarked limit equal to the assumed 128000/16384 may be the probe's fill
-/// and is deleted, and any other value was typed and gains the mark. A managed
-/// record's overrides are written only by `models.edit`, which marks every
-/// limit it edits, so they keep the strict rule. The storage layer calls this
-/// inside its startup transaction; this module owns the record's field names.
 pub(crate) fn rewrite_stored_limits(
     connection: &rusqlite::Connection,
 ) -> dim_agent_runtime::Result<()> {
@@ -1831,8 +1632,6 @@ pub(crate) fn rewrite_stored_limits(
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(storage)?;
     for (id, body) in rows {
-        // A record that does not parse is reported by `list`; the upgrade
-        // leaves its bytes untouched.
         let Ok(record) = serde_json::from_str::<PersistedProviderRecord>(&body) else {
             continue;
         };
@@ -1846,10 +1645,6 @@ pub(crate) fn rewrite_stored_limits(
                         declare_supplied_limits(model)
                     };
                 }
-                // A descriptor override holds what a client or the legacy
-                // importers supplied, and the importers copy the legacy row
-                // without a mark, so the override takes the same per-field
-                // rule as the user models.
                 for model in &mut record.model_config_overrides {
                     changed |= declare_supplied_limits(model);
                 }
@@ -1862,9 +1657,6 @@ pub(crate) fn rewrite_stored_limits(
                 let mut changed = false;
                 for model in &mut record.models {
                     changed |= drop_undeclared_limits(&mut model.entry);
-                    // The managed record shape keeps a reason on a model with
-                    // an absent limit; the catalog recomputes the reason from
-                    // the effective limits.
                     if !model.entry.capabilities.missing_limits().is_empty()
                         && model.unavailable_reason.is_none()
                     {
@@ -1890,8 +1682,6 @@ pub(crate) fn rewrite_stored_limits(
     Ok(())
 }
 
-/// A stored reason other than the limit-derived one stands; otherwise an
-/// absent limit names `limits_undeclared`, so a supplied limit clears it.
 pub(crate) fn limits_reason(
     reason: Option<String>,
     missing_limits: &[String],
@@ -2005,19 +1795,12 @@ fn selection_scope(cwd: Option<&Path>) -> Result<String, HostError> {
         Some(_) => Err(failure("Workspace path must be absolute")),
     }
 }
-/// Whether one resolution also applies the model's saved preferences.
-///
-/// A closed choice, so every caller of the shared core states which it means:
-/// a client adoption applies them, and every other caller withholds them, since
-/// a consumer model must not inherit what a person picked in `/models`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Saved {
-    /// Apply the saved value for each field the caller left unstated.
     Apply {
         clear_reasoning: bool,
         clear_service_tier: bool,
     },
-    /// Resolve at the model's declared defaults alone.
     Withhold,
 }
 
@@ -2029,11 +1812,6 @@ impl Saved {
 }
 
 impl ProviderService {
-    /// The preferences saved for one model, `{providerId, modelId}`: the
-    /// per-model record `/models` writes, and nothing else.
-    ///
-    /// Static and managed records both own model-scoped preferences. A Provider or model this build does not know answers empty, so
-    /// a disappeared record reads as no saved value rather than an error.
     async fn saved_preferences(
         self: &Arc<Self>,
         provider_id: &str,
@@ -2161,7 +1939,6 @@ impl ProviderService {
         })
         .await
     }
-    /// The persisted route of a selection made before the protocol was recorded in its metadata.
     pub(crate) async fn stored_protocol(
         self: &Arc<Self>,
         provider_id: &str,
@@ -2290,18 +2067,104 @@ impl ProviderService {
         let id = provider_id.to_owned();
         let db = self.db.clone();
         let bundled = self.bundled.clone();
-        self.owned(cancel, move |cancel| {
-            Box::pin(async move {
-                db.run(move |connection| {
-                    let tx = connection.transaction().map_err(storage)?;
-                    persistence::adopt(&tx, &id, &bundled, &cancel)?;
-                    tx.commit().map_err(storage)
+        let (activation, needed) = self
+            .owned(cancel, move |_| {
+                Box::pin(async move {
+                    db.run_read(move |connection| {
+                        let activation = persistence::catalog_activation(connection)?;
+                        let needed =
+                            persistence::needs_adopt(connection, &id, &bundled, activation)?;
+                        Ok((activation, needed))
+                    })
+                    .await
+                    .map_err(failure)
                 })
-                .await
-                .map_err(failure)
             })
-        })
-        .await
+            .await?;
+        if !needed {
+            return Ok(());
+        }
+        self.adopt_provider_at(provider_id, activation, cancel)
+            .await
+    }
+
+    async fn adopt_provider_at(
+        self: &Arc<Self>,
+        provider_id: &str,
+        activation: i64,
+        cancel: &CancellationToken,
+    ) -> Result<(), HostError> {
+        self.check(cancel)?;
+        let key = (provider_id.to_owned(), activation);
+        let mut rx = {
+            let _admission = self.admission.lock().unwrap();
+            self.check(cancel)?;
+            let mut flights = self
+                .adoptions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = flights.get(&key) {
+                existing.clone()
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                flights.insert(key.clone(), rx.clone());
+                let owner = self.clone();
+                let id = provider_id.to_owned();
+                let stop = self.stop.clone();
+                let flight_key = key.clone();
+                self.tasks.spawn(async move {
+                    struct ClearFlight {
+                        owner: Arc<ProviderService>,
+                        key: AdoptionKey,
+                    }
+                    impl Drop for ClearFlight {
+                        fn drop(&mut self) {
+                            self.owner
+                                .adoptions
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&self.key);
+                        }
+                    }
+                    let clear = ClearFlight {
+                        owner: owner.clone(),
+                        key: flight_key,
+                    };
+                    let bundled = owner.bundled.clone();
+                    let result = owner
+                        .db
+                        .run(move |connection| {
+                            let tx = connection.transaction().map_err(storage)?;
+                            persistence::adopt(&tx, &id, &bundled, &stop)?;
+                            tx.commit().map_err(storage)
+                        })
+                        .await
+                        .map_err(|error| error.to_string());
+                    drop(clear);
+                    let _ = tx.send(Some(result));
+                });
+                rx
+            }
+        };
+        loop {
+            if let Some(outcome) = rx.borrow_and_update().clone() {
+                return outcome.map_err(failure);
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(HostError::Cancelled("Provider operation cancelled".into()));
+                }
+                _ = self.stop.cancelled() => {
+                    return Err(HostError::Cancelled("Provider service stopped".into()));
+                }
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Err(failure("Provider adoption task ended"));
+                    }
+                }
+            }
+        }
     }
 
     pub async fn list(
@@ -2357,7 +2220,6 @@ impl ProviderService {
         Ok(list)
     }
 
-    /// Every model execution would accept, one snapshot per provider.
     pub async fn selectable_models(
         self: &Arc<Self>,
         cancel: &CancellationToken,
@@ -2396,11 +2258,6 @@ impl ProviderService {
         Ok(models)
     }
 
-    /// Every model a non-conversational use could select, with the modality
-    /// operations each declares (Modality §9.2). The same provider, account,
-    /// model, route, credential and status rules as [`Self::selectable_models`],
-    /// without its text-modality, chat-kind and declared-text-limit
-    /// requirements; a model that declares no operation is omitted.
     pub async fn selectable_modality_models(
         self: &Arc<Self>,
         cancel: &CancellationToken,
@@ -2427,9 +2284,6 @@ impl ProviderService {
                 let Some(operations) = model.modality_operations() else {
                     continue;
                 };
-                // A selectable model routes: a missing route already
-                // excludes the entry from a non-conversational use, so the
-                // endpoint of a selectable one is always present.
                 let protocol = model.endpoint.expect("a modality-selectable model routes");
                 models.push(ModalityModelSnapshot {
                     target: ModelId {
@@ -2698,18 +2552,11 @@ impl ProviderService {
                                         record.disabled_model_ids,
                                         record.model_config_overrides,
                                         record.model_preferences,
-                                        // A refresh rewrites the account's
-                                        // listings, not the user's own
-                                        // statements about their ids.
                                         record.glued_prefix,
                                         record.model_aliases,
                                     )
                                 },
                             );
-                            // The overrides the refresh keeps are rebased onto
-                            // the rows it writes, so the clone never falls
-                            // behind the row and an edit the clone cannot mark
-                            // is pinned before the row moves (#2189).
                             let new_rows: Vec<ModelEntry> = catalog
                                 .models
                                 .iter()
@@ -2834,13 +2681,6 @@ impl ProviderService {
         .map(|(selection, _)| selection)
     }
 
-    /// The configuration a consumer model runs at: the model's declared
-    /// defaults with an optional caller-pinned effort, without chat preferences.
-    ///
-    /// The host port and every part that resolves a model for its own work
-    /// call this rather than [`configuration`], so a consumer never inherits a
-    /// chat preference. `sessions.launch` and Scheduler launches reach it
-    /// through the port.
     pub(super) async fn configuration_at_defaults(
         self: &Arc<Self>,
         explicit: Option<ModelId>,
@@ -2859,8 +2699,6 @@ impl ProviderService {
                 cancel,
             )
             .await?;
-        // Model choice is complete. An incompatible preference cannot advance
-        // to another candidate, even when the caller did not pin the model.
         if let Some(effort) = reasoning_effort {
             let config = preferences::configure(
                 &ModelPreferences {
@@ -3154,8 +2992,6 @@ impl ProviderService {
         ))
     }
 
-    /// Applies a preference patch to the adopted model without reselecting
-    /// defaults. A cleared field takes the model's declared configuration.
     pub async fn apply_preferences(
         self: &Arc<Self>,
         current: &dim_agent_types::ModelConfiguration,
@@ -3282,19 +3118,12 @@ impl ProviderService {
         })
     }
 }
-/// What a connection is resolved for.
 #[derive(Clone, Copy)]
 enum ConnectionUse<'a> {
-    /// A chat request: the catalog's chat selection rule, plus the request
-    /// facts that shape its wire connection.
     Chat(&'a ModelRequest),
-    /// One non-conversational call of `operation`: the modality selection rule
-    /// and the operation the model must declare, with no request facts.
     Modality { operation: &'a str },
 }
 impl ConnectionUse<'_> {
-    /// The catalog entry `model_id` selects under this use's rule, or the
-    /// refusal execution reports for it.
     fn select<'a>(
         &self,
         catalog: &'a ProviderCatalog,
@@ -3327,8 +3156,6 @@ impl ConnectionUse<'_> {
         }
     }
 
-    /// The declared limits a chat request's temporary startup connection
-    /// supplies; no other use has them.
     fn startup_limits(&self) -> Option<(u64, u64)> {
         let Self::Chat(request) = self else {
             return None;
@@ -3341,8 +3168,6 @@ impl ConnectionUse<'_> {
         ))
     }
 
-    /// The protocol a chat request adopted for its route, which a route change
-    /// must keep. Only a chat request records one.
     fn adopted_protocol(&self) -> Option<&serde_json::Value> {
         let Self::Chat(request) = self else {
             return None;
@@ -3354,8 +3179,6 @@ impl ConnectionUse<'_> {
             .get("providerProtocol")
     }
 
-    /// The Session a chat request reports to the OpenCode Go gateway. A
-    /// non-conversational call reports none.
     fn session_id(&self) -> Option<&str> {
         let Self::Chat(request) = self else {
             return None;
@@ -3363,9 +3186,6 @@ impl ConnectionUse<'_> {
         request.metadata.as_ref()?.session_id.as_deref()
     }
 
-    /// The realtime transport the selected entry declares, for a `realtime.*`
-    /// operation only. A declaration that does not parse is an invalid request
-    /// naming the field, never a silent absence.
     fn realtime(&self, model: &ProviderModel) -> Result<Option<RealtimeDeclaration>, HostError> {
         match self {
             Self::Modality { operation } if operation.starts_with("realtime.") => model
@@ -3376,8 +3196,6 @@ impl ConnectionUse<'_> {
     }
 }
 
-/// What one resolution produced: the connection both ports hand out, the route
-/// the catalog carries, and a Modality model's declared realtime transport.
 struct Resolution {
     connection: ResolvedModelConnection,
     protocol: ModelProtocol,
@@ -3385,9 +3203,6 @@ struct Resolution {
 }
 
 impl ProviderService {
-    /// The live route fact of a static Provider record, for the context model
-    /// the host assembles. No credential is read and nothing is cached; a read
-    /// failure leaves the caller on its previous resolution.
     pub async fn official_route(
         self: &Arc<Self>,
         provider_id: &str,
@@ -3416,11 +3231,6 @@ impl ProviderService {
         .flatten()
     }
 
-    /// The one resolution both connection ports run: the static vs managed
-    /// (OAuth) split, the record read, the catalog build, selection and the
-    /// managed credential lease. `use_` decides the selectability rule; the
-    /// temporary startup connection and the adopted capability snapshot stay
-    /// with the chat port.
     async fn resolve_connection(
         self: &Arc<Self>,
         provider_id: &str,
@@ -3453,11 +3263,6 @@ impl ProviderService {
                 .await?
                 .ok_or_else(|| failure("Provider not found"))?;
             self.check(cancel)?;
-            // The adopted fact is the Session's route fact; this record is the
-            // route sending uses. Refuse a drifted record, as the protocol
-            // guard below does, so counting and sending cannot disagree. A
-            // selection from before the fact existed is admitted on the live
-            // route.
             if let ConnectionUse::Chat(request) = use_
                 && request
                     .metadata
@@ -3582,9 +3387,6 @@ impl ProviderService {
             }
             let mut connection =
                 drivers::connection(&record.driver_kind, protocol, &record.base_url, headers);
-            // The built-in xai entry serves xAI over the compatible protocol;
-            // its provider id is what says so, since custom providers take a
-            // generated UUID and never this id.
             if provider_id == "xai" {
                 connection.preset = Some("xai".into());
             }
@@ -3619,7 +3421,6 @@ impl ProviderService {
                         if parts.iter().any(|part| matches!(part, MessagePart::Image { .. })))
                 })
             {
-                // https://api-docs.deepseek.com/guides/vision/#limits
                 connection.network.max_request_body_bytes = NonZeroUsize::new(48 * 1024 * 1024);
             }
             return Ok(Resolution {
@@ -3735,9 +3536,6 @@ pub type ProviderRouteHost = Arc<
     dyn Fn(String, String, CancellationToken) -> BoxFuture<'static, Option<bool>> + Send + Sync,
 >;
 
-/// The late binding between the Provider owner's live route read and the
-/// context model the host assembles. A process whose Provider row has not
-/// loaded keeps an empty cell and resolves as before.
 #[derive(Clone, Default)]
 pub struct ProviderRouteCell {
     host: Arc<Mutex<Option<ProviderRouteHost>>>,
@@ -3769,12 +3567,6 @@ impl std::fmt::Debug for ProviderRouteCell {
     }
 }
 
-/// Resolves the context model of a request whose adopted selection predates the
-/// route fact: for the one model that can replay provider output, it reads the
-/// Provider record's live route and applies the same adopted-route check the
-/// sending side does before any window facts exist. A selection without the
-/// fact is admitted on the live route, so counting and sending judge one route.
-/// Every other request goes to the inner resolver.
 pub struct RouteContextModel {
     inner: Arc<dyn ResolveContextModel>,
     routes: ProviderRouteCell,
@@ -3850,11 +3642,6 @@ impl ResolveModelConnection for ProductResolver {
                         "Temporary model connection identity does not match request",
                     ));
                 }
-                // A stored binding is the route the user configured, whatever
-                // its base URL: it may be a dedicated deployment on the
-                // vendor's official URL. The bundled statement applies to the
-                // provider record's own route, which selection has already
-                // judged; resolution carries the configured route.
                 return Ok(ResolvedModelConnection {
                     connection: ModelConnection::Http(self.0.startup_connection(source)?),
                     recovery: None,
@@ -3873,46 +3660,6 @@ impl ResolveModelConnection for ProductResolver {
         })
     }
 }
-impl ProductResolver {
-    /// The model one request resolves to, resolved once. A caller's token
-    /// reaches the owner's read: dropping the call cancels it.
-    pub(crate) fn resolve(
-        &self,
-        request: ModelSelectionRequest,
-        cancel: CancellationToken,
-    ) -> HostFuture<'static, ModelSelection> {
-        let owner = self.0.clone();
-        Box::pin(async move {
-            owner
-                .configuration_at_defaults(
-                    request.explicit,
-                    request.cwd.as_deref().map(Path::new),
-                    request.reasoning_effort,
-                    &cancel,
-                )
-                .await
-        })
-    }
-
-    /// Every model execution would accept, read under the caller's token.
-    pub(crate) fn selectable(
-        &self,
-        cancel: CancellationToken,
-    ) -> HostFuture<'static, Vec<ModelCapabilitySnapshot>> {
-        let owner = self.0.clone();
-        Box::pin(async move { owner.selectable_models(&cancel).await })
-    }
-
-    /// Every model a non-conversational use could select.
-    pub(crate) fn selectable_for_modality(
-        &self,
-        cancel: CancellationToken,
-    ) -> HostFuture<'static, Vec<ModalityModelSnapshot>> {
-        let owner = self.0.clone();
-        Box::pin(async move { owner.selectable_modality_models(&cancel).await })
-    }
-}
-
 impl ResolveModalityConnection for ProductResolver {
     fn resolve_for_modality(
         &self,
@@ -4123,18 +3870,15 @@ pub struct ProviderPlugin {
     oauth: Key<ManagedProviders>,
     codex: Key<OpenAICodexOAuthService>,
     grok: Key<GrokOAuthService>,
-    /// ProviderSecretHost only when a plugin supplies it.
     secret_host: Option<Key<ProviderSecretHost>>,
     host: Key<ModelHost>,
     methods: Key<crate::methods::ManagementMethods>,
     routes: ProviderRouteCell,
 }
 impl ProviderPlugin {
-    /// The Provider part without a ProviderSecretHost.
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Self::keyed(names, false, false)
     }
-    /// The supplying plugin must provide ProviderSecretHost before activation.
     pub fn with_secret_host(names: &Names<'_>) -> rutis::Result<Self> {
         Self::keyed(names, true, false)
     }
@@ -4205,10 +3949,12 @@ impl DynPlugin for ProviderPlugin {
                 Arc::new(ProviderService {
                     db,
                     sessions,
+                    index: index.clone(),
                     oauth,
                     codex,
                     grok,
                     secret_host,
+                    host: host.clone(),
                     bundled: Arc::new(BundledCatalog::load().map_err(|error| {
                         rutis::Error::from(ErrorKind::PluginFailed(error.into()))
                     })?),
@@ -4216,7 +3962,12 @@ impl DynPlugin for ProviderPlugin {
                     stop: CancellationToken::new(),
                     tasks: TaskTracker::new(),
                     admission: Mutex::new(()),
+                    adoptions: Mutex::new(HashMap::new()),
                     startup: Mutex::new(startup::StartupBindings::default()),
+                    #[cfg(feature = "testing")]
+                    before_retain_hold: Mutex::new(None),
+                    #[cfg(feature = "testing")]
+                    after_retain_hold: Mutex::new(None),
                 });
             let owner = service.clone();
             ctx.effect(move || async move {
@@ -4276,28 +4027,11 @@ impl DynPlugin for ProviderPlugin {
             })?;
             let resolver = Arc::new(ProductResolver(service.clone()));
             ctx.provide(ProviderConnectionResolver(resolver.clone()))?;
-            let selection = resolver.clone();
-            dim_agent_capabilities::host::provide_model_selection(
-                ctx,
-                &ModelSelectionHost::new(Arc::new(move |request, cancel| {
-                    selection.resolve(request, cancel)
-                })),
-            )?;
-            ctx.provide(ModalityConnectionHost(resolver.clone()))?;
-            let selectable = resolver.clone();
-            let modalities = resolver;
-            dim_agent_capabilities::host::provide_selectable_models(
-                ctx,
-                &SelectableModelsHost::new(
-                    Arc::new(move |cancel| selectable.selectable(cancel)),
-                    Arc::new(move |cancel| modalities.selectable_for_modality(cancel)),
-                ),
-            )?;
-            let auxiliary = Arc::new(auxiliary::AuxiliaryModel {
-                owner: service.clone(),
-                host,
-            });
-            dim_agent_capabilities::auxiliary_model::provide(ctx, auxiliary)?;
+            ctx.provide(ModalityConnectionHost(resolver))?;
+            let face = dim_agent_capabilities::provider_service::ProviderService::new(Arc::new(
+                face::Face(service.clone()),
+            ));
+            ctx.provide(face)?;
             management::provide(ctx, &methods, service.clone())?;
             ctx.provide_as::<ProviderService>(service)?;
             Ok(Effect::Done)
@@ -4322,9 +4056,6 @@ pub(crate) fn image_destination(
     dim_agent_capabilities::images::ImageDestination { protocol, preset }
 }
 
-/// The model protocol recorded on an adopted selection, when it carries a
-/// readable one. For readback only: the route guards compare the recorded
-/// value itself, so an unreadable one is rejected rather than ignored.
 pub(crate) fn provider_protocol(
     metadata: Option<&dim_agent_types::RequestMetadata>,
 ) -> Option<ModelProtocol> {
@@ -4334,8 +4065,6 @@ pub(crate) fn provider_protocol(
         .and_then(|value| serde_json::from_value(value.clone()).ok())
 }
 
-/// The preferences an adopted configuration sends, derived from the
-/// configuration and the protocol recorded beside it. Absent when either is.
 pub(crate) fn adopted_selection_preferences(
     config: Option<&ModelConfig>,
     metadata: Option<&dim_agent_types::RequestMetadata>,
@@ -4355,6 +4084,33 @@ pub(crate) fn declared_reasoning_effort(
 #[cfg(feature = "testing")]
 pub mod testing {
     use super::*;
+
+    #[derive(Default)]
+    pub struct StartupRetainHold {
+        pub entered: tokio::sync::Notify,
+        pub release: tokio::sync::Notify,
+    }
+
+    pub fn hold_before_startup_retain(provider: &ProviderService) -> Arc<StartupRetainHold> {
+        let hold = Arc::new(StartupRetainHold::default());
+        *provider.before_retain_hold.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+
+    pub fn hold_after_startup_retain(provider: &ProviderService) -> Arc<StartupRetainHold> {
+        let hold = Arc::new(StartupRetainHold::default());
+        *provider.after_retain_hold.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+
+    pub fn startup_binding_counts(provider: &ProviderService) -> (usize, usize) {
+        let bindings = provider.startup.lock().unwrap();
+        (bindings.connections.len(), bindings.owner_count())
+    }
+
+    pub fn cancel_provider_stop(provider: &ProviderService) {
+        provider.stop.cancel();
+    }
 
     pub fn catalog_client_initialized(provider: &ProviderService) -> bool {
         provider.client.get().is_some()
@@ -4380,5 +4136,295 @@ pub mod testing {
             .execute("DELETE FROM provider_bases WHERE provider_id=?1", [id])
             .map_err(storage)?;
         persistence::write_pinned(connection, id, version, body)
+    }
+}
+
+#[cfg(test)]
+mod read_isolation_tests {
+    use super::*;
+    use crate::{
+        codex_oauth::OpenAICodexOAuthPlugin,
+        grok_oauth::GrokOAuthPlugin,
+        managed_provider::ManagedProvidersPlugin,
+        methods::ManagementMethodsPlugin,
+        storage::{SqliteStorage, SqliteStoragePlugin},
+    };
+    use dim_agent_capabilities::file_storage::FileStoragePlugin;
+
+    async fn test_root(
+        prefix: &str,
+    ) -> (
+        std::path::PathBuf,
+        Ctx,
+        Arc<SqliteStorage>,
+        Arc<ProviderService>,
+    ) {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let root = Ctx::root().unwrap();
+        let catalog = crate::catalog();
+        let build = rutis_loader::resolve::Build::default();
+        let names = Names::copy(&catalog, &build);
+        root.plugin(ManagementMethodsPlugin::typed(&catalog).unwrap());
+        root.plugin(FileStoragePlugin::new(vec![dir.clone()]));
+        root.plugin(SqliteStoragePlugin::new(dir.join("native.sqlite")));
+        root.plugin(ManagedProvidersPlugin::new(None));
+        root.plugin(OpenAICodexOAuthPlugin::new(&names, 0).unwrap());
+        root.plugin(GrokOAuthPlugin::new(&names, 0).unwrap());
+        root.plugin(dim_agent_aimux::AimuxPlugin::default());
+        let view = root.plugin(ProviderPlugin::new(&names).unwrap());
+        let mut status = view.watch();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while status.borrow().state != rutis::host::FiberState::Active {
+                assert_ne!(
+                    status.borrow().state,
+                    rutis::host::FiberState::Failed,
+                    "{:?}",
+                    *status.borrow()
+                );
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let db = root.get::<SqliteStorage>().unwrap();
+        let provider = root.get::<ProviderService>().unwrap();
+        (dir, root, db, provider)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn provider_reads_complete_on_pooled_readers_while_writer_is_held() {
+        let (dir, root, db, provider) = test_root("dim-provider-read-isolation").await;
+        let cancel = CancellationToken::new();
+
+        let target = "openai".to_owned();
+        let initial = provider
+            .management(target.clone(), None, &cancel)
+            .await
+            .unwrap();
+        provider
+            .update(
+                target.clone(),
+                initial.providers[0].info.version.unwrap(),
+                serde_json::from_value(serde_json::json!({
+                    "credential": {"action": "set", "value": "fixture-key"},
+                    "enabled": true
+                }))
+                .unwrap(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let warmed = provider
+            .management_page(
+                ManagementPageRequest {
+                    limit: Some(32),
+                    ..Default::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(warmed.providers.len(), 32);
+        provider
+            .query_models(
+                ModelQuery {
+                    provider_id: Some(target.clone()),
+                    ..Default::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hold_db = db.clone();
+        let holder = tokio::spawn(async move {
+            hold_db
+                .run(move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("writer lock released");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        entered_rx.await.unwrap();
+
+        let page = tokio::time::timeout(
+            Duration::from_secs(3),
+            provider.management_page(
+                ManagementPageRequest {
+                    limit: Some(32),
+                    ..Default::default()
+                },
+                &cancel,
+            ),
+        )
+        .await
+        .expect("management_page must not wait on the SQLite writer")
+        .unwrap();
+        assert_eq!(page.providers.len(), 32);
+
+        let detail = tokio::time::timeout(
+            Duration::from_secs(3),
+            provider.management(target.clone(), None, &cancel),
+        )
+        .await
+        .expect("management view must not wait on the SQLite writer")
+        .unwrap();
+        assert_eq!(detail.providers[0].info.provider_id, target);
+
+        let models = tokio::time::timeout(
+            Duration::from_secs(3),
+            provider.query_models(
+                ModelQuery {
+                    provider_id: Some(target.clone()),
+                    ..Default::default()
+                },
+                &cancel,
+            ),
+        )
+        .await
+        .expect("query_models must not wait on the SQLite writer")
+        .unwrap();
+        assert!(!models.models.is_empty() || !models.empty.is_empty());
+
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+        root.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_adoptions_share_one_inflight_write_and_isolate_cancellation() {
+        let (dir, root, db, provider) = test_root("dim-provider-singleflight").await;
+        let cancel = CancellationToken::new();
+
+        for id in ["openai", "anthropic", "deepseek"] {
+            let detail = provider.management(id.into(), None, &cancel).await.unwrap();
+            let version = detail.providers[0].info.version.unwrap();
+            provider
+                .update(
+                    id.into(),
+                    version,
+                    serde_json::from_value(serde_json::json!({
+                        "credential": {"action": "set", "value": "fixture-key"},
+                        "enabled": true
+                    }))
+                    .unwrap(),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+        }
+        db.run(|connection| {
+            connection
+                .execute_batch(
+                    "DELETE FROM provider_bundle; \
+                     CREATE TABLE adoption_audit (provider_id TEXT NOT NULL); \
+                     CREATE TRIGGER adoption_audit_trigger AFTER INSERT ON provider_bundle \
+                     BEGIN INSERT INTO adoption_audit VALUES (NEW.provider_id); END;",
+                )
+                .map_err(storage)
+        })
+        .await
+        .unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hold_db = db.clone();
+        let holder = tokio::spawn(async move {
+            hold_db
+                .run(move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("writer lock released");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        entered_rx.await.unwrap();
+
+        let cancel_a = CancellationToken::new();
+        let cancel_b = CancellationToken::new();
+        let cancel_c = CancellationToken::new();
+        let spawn_read = |cancel: CancellationToken| {
+            let provider = provider.clone();
+            tokio::spawn(async move {
+                provider
+                    .management_page(
+                        ManagementPageRequest {
+                            provider_id: Some("anthropic".into()),
+                            ..Default::default()
+                        },
+                        &cancel,
+                    )
+                    .await
+            })
+        };
+        let call_a = spawn_read(cancel_a.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !call_a.is_finished(),
+            "first caller should block behind the held SQLite writer"
+        );
+        let call_b = spawn_read(cancel_b.clone());
+        let call_c = spawn_read(cancel_c.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!call_b.is_finished());
+        assert!(!call_c.is_finished());
+
+        cancel_a.cancel();
+        let result_a = tokio::time::timeout(Duration::from_secs(2), call_a)
+            .await
+            .expect("cancelled waiter returns while writer is held")
+            .unwrap();
+        assert!(matches!(result_a, Err(ProviderError::Cancelled)));
+
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+
+        for (label, call) in [("call_b", call_b), ("call_c", call_c)] {
+            let page = tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .unwrap_or_else(|_| panic!("{label} completes once writer releases"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.providers.len(), 1);
+            assert_eq!(page.providers[0].provider_id, "anthropic");
+        }
+
+        let (adopted, writes) = db
+            .run_read(|connection| {
+                let adopted: Vec<String> = connection
+                    .prepare("SELECT provider_id FROM provider_bundle ORDER BY provider_id")
+                    .map_err(storage)?
+                    .query_map([], |row| row.get(0))
+                    .map_err(storage)?
+                    .collect::<rusqlite::Result<_>>()
+                    .map_err(storage)?;
+                let writes: i64 = connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM adoption_audit WHERE provider_id='anthropic'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage)?;
+                Ok((adopted, writes))
+            })
+            .await
+            .unwrap();
+        assert_eq!(adopted, vec!["anthropic".to_owned()]);
+        assert_eq!(writes, 1);
+
+        root.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,4 @@
 target/
-/docs/architecture/rust-agent/generated/
 dist/
 /release/
 /staging/

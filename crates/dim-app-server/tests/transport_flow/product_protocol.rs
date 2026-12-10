@@ -413,8 +413,6 @@ async fn project_entry_edits_keep_the_declared_configuration() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A remove whose revision is stale writes nothing: the project entry stays
-/// in the file, and the user's enablement of it still stands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_project_remove_leaves_the_enablement_unchanged() {
     let home = std::path::PathBuf::from("/tmp").join(format!("dsr-{}", uuid::Uuid::new_v4()));
@@ -441,7 +439,6 @@ async fn a_stale_project_remove_leaves_the_enablement_unchanged() {
     let stale = catalog["result"]["projectRevision"].clone();
     assert_ok(&client.rpc("mcp.set_enabled", json!({"source":"project","id":"local","cwd":project,"expectedVersion":stale,"enabled":true})).await);
 
-    // Another write to the source makes the catalog's revision stale.
     let view = client
         .rpc(
             "mcp.configuration",
@@ -622,9 +619,6 @@ async fn mcp_scope_move_preserves_withheld_values_and_enablement() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A source removal that fails after the destination committed answers
-/// `mcp_move_partial`; the destination is complete and the documented
-/// into-user recovery removes the project source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_into_user_partial_keeps_the_complete_user_entry_and_remove_finishes_the_move() {
     use std::os::unix::fs::PermissionsExt;
@@ -681,8 +675,6 @@ async fn an_into_user_partial_keeps_the_complete_user_entry_and_remove_finishes_
             )
             .await,
     );
-    // The entry's public skeleton moves into the project and its withheld
-    // values into the workspace's record.
     let catalog = client.rpc("mcp.catalog", json!({"cwd":project})).await;
     assert_ok(&catalog);
     assert_ok(
@@ -704,8 +696,6 @@ async fn an_into_user_partial_keeps_the_complete_user_entry_and_remove_finishes_
             .await,
     );
 
-    // The project source cannot be rewritten, so the move's last step fails
-    // after its destination write committed.
     let readonly = ReadonlyProject::new(&project);
     let catalog = client.rpc("mcp.catalog", json!({"cwd":project})).await;
     assert_ok(&catalog);
@@ -788,9 +778,6 @@ async fn an_into_user_partial_keeps_the_complete_user_entry_and_remove_finishes_
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A source removal that fails after the destination committed answers
-/// `mcp_move_partial`; the user source is intact and the documented
-/// into-project recovery removes the destination and retries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_into_project_partial_keeps_the_user_source_and_remove_finishes_the_move() {
     struct HoldsUserSource(rusqlite::Connection);
@@ -854,8 +841,6 @@ async fn an_into_project_partial_keeps_the_user_source_and_remove_finishes_the_m
             .await,
     );
 
-    // A trigger refuses the user source's rewrite, so the move's last step
-    // fails after its destination write committed.
     let holds = HoldsUserSource::new(&home.join("native"));
     let catalog = client.rpc("mcp.catalog", json!({"cwd":project})).await;
     assert_ok(&catalog);
@@ -932,8 +917,6 @@ async fn an_into_project_partial_keeps_the_user_source_and_remove_finishes_the_m
     assert_eq!(servers[0]["source"], json!("project"));
     assert_eq!(servers[0]["enabled"], false);
 
-    // The documented into-project recovery: remove the destination, then
-    // resend the move.
     assert_ok(
         &client
             .rpc(
@@ -1801,8 +1784,7 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
         let mut observed = None;
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                let Ok(skills) = session
-                    .service::<dim_agent_capabilities::skills::SkillsBranch>("main")
+                let Ok(skills) = session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::skills::SkillsBranch>())
                     .unwrap()
                     .list()
                 else {
@@ -1911,7 +1893,6 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     ] {
         assert!(client.features.as_array().unwrap().contains(&json!(method)));
     }
-    // ADR 003: no host-local approval methods or catalog approval state.
     for (method, params) in [
         (
             "mcp.approve",
@@ -2360,7 +2341,8 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     use dim_agent_capabilities::prompt_state::PromptSnapshot;
     let adopted = || {
         session
-            .get::<PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
             .unwrap()
             .unwrap()
             .configuration
@@ -2437,7 +2419,8 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     assert_eq!(adopted(), selected);
     assert!(
         !session
-            .get::<PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
             .unwrap()
             .unwrap()
             .system
@@ -2494,7 +2477,8 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     assert_ok(&client.rpc("session.prompt.refresh", branch.clone()).await);
     assert!(
         session
-            .get::<PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
             .unwrap()
             .unwrap()
             .system
@@ -2517,7 +2501,8 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     );
     assert!(
         !session
-            .get::<PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
             .unwrap()
             .unwrap()
             .entries
@@ -2570,7 +2555,8 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if session
-                .get::<dim_agent_capabilities::permission::PermissionState>("main")
+                .line("main")
+                .map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>())
                 .unwrap()
                 .unwrap()
                 .policy
@@ -2593,10 +2579,6 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The public `context/configured` view carries the effective preferences of
-/// the adopted configuration: what a client can draw and send back, the same
-/// after the Session is reopened, and absent when the configuration carries
-/// none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_configured_view_reads_back_the_adopted_model_preferences() {
     let home = std::env::temp_dir().join(format!("dim-effort-{}", uuid::Uuid::new_v4()));
@@ -2640,7 +2622,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
             .await,
     );
 
-    /// The `context/configured` payload of the newest public history read.
     async fn configured(client: &mut Client, session_id: &str) -> Value {
         let attached = client
             .rpc("session.attach", json!({"sessionId":session_id}))
@@ -2672,8 +2653,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
     assert_ok(&created);
     let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
 
-    // The first adoption through the public flow: the explicit target starts
-    // from the catalog defaults, and nothing names a preference of its own.
     assert_ok(
         &client
             .rpc(
@@ -2687,7 +2666,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
     assert_eq!(data["model_id"], "reasoning");
     assert!(data.get("model_preferences").is_none(), "{data}");
 
-    // `/effort high` reports the value the configuration will send.
     assert_ok(
         &client
             .rpc(
@@ -2702,7 +2680,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
         json!({"reasoningEffort":"high"})
     );
 
-    // `/fast on` keeps the effort and adds the tier.
     assert_ok(
         &client
             .rpc(
@@ -2718,15 +2695,12 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
         adopted
     );
 
-    // A Session reopened on another connection reads the same values.
     let mut reopened = Client::new_version(&server, false, 3).await;
     assert_eq!(
         configured(&mut reopened, &session_id).await["model_preferences"],
         adopted
     );
 
-    // The attach reply names the adopted model and values, not the creation
-    // configuration.
     let attached = client
         .rpc("session.attach", json!({"sessionId":session_id}))
         .await;
@@ -2736,7 +2710,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
         "{attached}"
     );
 
-    // Clearing one field keeps the other.
     assert_ok(
         &client
             .rpc(
@@ -2759,7 +2732,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
         "{attached}"
     );
 
-    // Repeating the clear changes nothing and publishes no new configured fact.
     let revision = configured(&mut client, &session_id).await["revision"].clone();
     let repeated = client
         .rpc(
@@ -2773,7 +2745,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
     assert_eq!(data["revision"], revision);
     assert_eq!(data["model_preferences"], tier_only);
 
-    // A set beside a clear in one request applies both.
     assert_ok(
         &client
             .rpc(
@@ -2789,7 +2760,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
         json!({"reasoningEffort":"low"})
     );
 
-    // Clearing the other field leaves no value, and the attach reply agrees.
     assert_ok(
         &client
             .rpc(
@@ -2810,7 +2780,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
     );
     assert_eq!(attached["result"]["model"]["modelId"], "reasoning");
 
-    // A model whose configuration carries no preference shows no field.
     assert_ok(
         &client
             .rpc(
@@ -2840,9 +2809,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The creation and attach replies name the preferences the Session's adopted
-/// configuration sends, so a client can label a Session that has not run yet;
-/// a configuration with no preference replies without the field.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_creation_replies_name_the_adopted_model_preferences() {
     let home = std::env::temp_dir().join(format!("dim-effort-create-{}", uuid::Uuid::new_v4()));
@@ -2896,8 +2862,6 @@ async fn the_creation_replies_name_the_adopted_model_preferences() {
         "{attached}"
     );
 
-    // The same live Session lists without the field: only the create and
-    // attach replies name the preferences.
     let listed = client.rpc("session.summaries", json!({})).await;
     assert_ok(&listed);
     let item = listed["result"]
@@ -2931,19 +2895,16 @@ async fn the_creation_replies_name_the_adopted_model_preferences() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Each Session's ModelProvider progress cell. The writer lands separately;
-/// the test sets the cell as ModelProvider would.
 struct ProgressCapture {
     cells: ProgressCells,
-    cell: rutis::host::Key<dim_agent_runtime::StateCell<dim_agent_runtime::ModelProgress>>,
+    provider: rutis::host::Key<dim_agent_capabilities::model_provider::ModelProvider>,
     identity: rutis::host::Key<dim_agent_runtime::SessionScope>,
 }
 impl ProgressCapture {
-    /// The branch's progress cell is a state cell, keyed by type there.
     fn new(names: &dim_agent_runtime::Names<'_>, cells: ProgressCells) -> rutis::Result<Self> {
         Ok(Self {
             cells,
-            cell: names.state_cell()?,
+            provider: names.key()?,
             identity: names.key()?,
         })
     }
@@ -2952,7 +2913,7 @@ type ProgressCells = Arc<
     std::sync::Mutex<
         std::collections::HashMap<
             String,
-            Arc<dim_agent_runtime::StateCell<dim_agent_runtime::ModelProgress>>,
+            Arc<dim_agent_capabilities::model_provider::ModelProvider>,
         >,
     >,
 >;
@@ -2961,28 +2922,27 @@ impl rutis::host::DynPlugin for ProgressCapture {
         "product-test.progress-capture"
     }
     fn injects(&self) -> Vec<rutis::host::TypeKey> {
-        vec![self.cell.erase(), self.identity.erase()]
+        vec![self.provider.erase(), self.identity.erase()]
     }
     fn apply<'a>(
         &'a self,
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
-            let cell = ctx.require_at(&self.cell)?;
+            let provider = ctx.require_at(&self.provider)?;
             let identity = ctx.require_at(&self.identity)?;
             let session = identity.session_id();
-            self.cells.lock().unwrap().insert(session, cell);
+            self.cells.lock().unwrap().insert(session, provider);
             Ok(rutis::host::Effect::Done)
         })
     }
 }
 
-/// `session.model.progress` carries each branch's current snapshot to v3
-/// subscribers: on attach, on change (coalesced) and again on re-attach.
-/// It is not a Timeline event and v2 subscribers never receive it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_progress_reaches_v3_subscribers_without_persisting() {
-    use dim_agent_runtime::{ModelProgress, ToolProgress};
+    use dim_agent_capabilities::model_provider::{
+        ModelProgress, RetryProgress, ToolProgress, set_progress_for_test,
+    };
     let cells = ProgressCells::default();
     let captured = cells.clone();
     let (server, agent) = launch_with(Arc::new(MockTools), ServerConfig::default(), |builder| {
@@ -3035,45 +2995,66 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
     };
     let updates = 200;
     for count in 1..=updates {
-        cell.set(progress(&"x".repeat(count)));
+        set_progress_for_test(&cell, progress(&"x".repeat(count)));
     }
     let mut notices = 0;
+    let mut reconstructed_thinking = String::new();
     let last = loop {
         let notice = client.notice("session.model.progress").await;
         notices += 1;
+        if let Some(delta) = notice["params"]["thinkingDelta"].as_str() {
+            assert_eq!(notice["params"]["thinking"], "");
+            reconstructed_thinking.push_str(delta);
+        } else {
+            reconstructed_thinking = notice["params"]["thinking"].as_str().unwrap().to_owned();
+        }
         if notice["params"]["text"] == "x".repeat(updates) {
             break notice;
         }
     };
     assert!(notices < updates, "{notices} notices for {updates} changes");
-    assert_eq!(
-        last["params"],
-        json!({"sessionId":sid,"branchId":"main","turnId":"turn-1","requestId":"request-1",
-            "textPartId":"text-part-1","thinkingPartId":"thinking-part-1",
-            "thinkingStartedAt":1_700_000_000_500u64,
-            "text":"x".repeat(updates),"textOffset":3,"thinking":"weighing","thinkingOffset":5,
-            "tools":[{"callId":"call-1","name":"echo","arguments":"{\"text\":\"he"}]})
-    );
+    assert_eq!(reconstructed_thinking, "weighing");
+    let expected_snapshot = json!({"sessionId":sid,"branchId":"main","turnId":"turn-1","requestId":"request-1",
+        "textPartId":"text-part-1","thinkingPartId":"thinking-part-1",
+        "thinkingStartedAt":1_700_000_000_500u64,
+        "text":"x".repeat(updates),"textOffset":3,"thinking":"weighing","thinkingOffset":5,
+        "tools":[{"callId":"call-1","name":"echo","arguments":"{\"text\":\"he"}]});
+    if notices == 1 {
+        assert_eq!(last["params"], expected_snapshot);
+    } else {
+        assert_eq!(
+            last["params"],
+            json!({"sessionId":sid,"branchId":"main","turnId":"turn-1","requestId":"request-1",
+                "textPartId":"text-part-1","thinkingPartId":"thinking-part-1",
+                "thinkingStartedAt":1_700_000_000_500u64,
+                "text":"x".repeat(updates),"textOffset":3,"thinking":"","thinkingOffset":5,
+                "thinkingDelta":"","thinkingBaseLength":13,
+                "tools":[{"callId":"call-1","name":"echo","arguments":"{\"text\":\"he"}]})
+        );
+    }
 
     let mut other = Client::new_version(&server, true, 3).await;
     assert_ok(&other.rpc("session.attach", json!({"sessionId":sid})).await);
     assert_eq!(
         other.notice("session.model.progress").await["params"],
-        last["params"]
+        expected_snapshot
     );
 
-    cell.set(ModelProgress {
-        turn_id: Some("turn-1".into()),
-        request_id: Some("request-1".into()),
-        retry: Some(dim_agent_runtime::RetryProgress {
-            attempt: 2,
-            max_attempts: 8,
-            retry_at_ms: 1_700_000_000_000,
-            kind: dim_agent_types::ModelFailureKind::ServerError,
-            reason: Some("fixture rejection".into()),
-        }),
-        ..Default::default()
-    });
+    set_progress_for_test(
+        &cell,
+        ModelProgress {
+            turn_id: Some("turn-1".into()),
+            request_id: Some("request-1".into()),
+            retry: Some(RetryProgress {
+                attempt: 2,
+                max_attempts: 8,
+                retry_at_ms: 1_700_000_000_000,
+                kind: dim_agent_types::ModelFailureKind::ServerError,
+                reason: Some("fixture rejection".into()),
+            }),
+            ..Default::default()
+        },
+    );
     let retrying = json!({"attempt":2,"maxAttempts":8,"retryAtMs":1_700_000_000_000u64,
         "kind":"server_error","reason":"fixture rejection"});
     assert_eq!(
@@ -3084,7 +3065,7 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
         other.notice("session.model.progress").await["params"]["retry"],
         retrying
     );
-    cell.set(ModelProgress::default());
+    set_progress_for_test(&cell, ModelProgress::default());
     assert_eq!(
         client.notice("session.model.progress").await["params"],
         empty
@@ -3118,7 +3099,7 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
             .await,
     );
     let legacy_cell = cells.lock().unwrap().get(&legacy_sid).unwrap().clone();
-    legacy_cell.set(progress("unseen"));
+    set_progress_for_test(&legacy_cell, progress("unseen"));
     tokio::time::sleep(Duration::from_millis(200)).await;
     legacy.rpc("daemon.ping", json!({})).await;
     assert!(
@@ -3133,8 +3114,192 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
     server.join().await.unwrap();
 }
 
-/// Provides the Session `PrepareContextHost` from a child plugin; restarting
-/// it reloads ContextPreparation and so ModelProvider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_progress_streams_thinking_deltas_by_default_and_snapshots_on_resets() {
+    use dim_agent_capabilities::model_provider::{
+        ModelProgress, ToolProgress, set_progress_for_test,
+    };
+    let cells = ProgressCells::default();
+    let captured = cells.clone();
+    let (server, _agent) = launch_with(Arc::new(MockTools), ServerConfig::default(), |builder| {
+        builder.require_feature(
+            Feature::new("product-test.progress-capture-delta")
+                .branch("product-test.progress-capture-delta", move |names| {
+                    Ok(Box::new(ProgressCapture::new(names, captured.clone())?))
+                }),
+        );
+    })
+    .await;
+
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut second_client = Client::new_version(&server, true, 3).await;
+
+    let created = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    assert_ok(
+        &second_client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    let _ = client.notice("session.model.progress").await;
+    let _ = second_client.notice("session.model.progress").await;
+
+    let cell = cells.lock().unwrap().get(&sid).unwrap().clone();
+    let make = |thinking: &str, part: &str, offset: u64| ModelProgress {
+        turn_id: Some("turn-1".into()),
+        request_id: Some("request-1".into()),
+        thinking_part_id: Some(part.into()),
+        thinking_started_at: Some(1_700_000_000_500),
+        thinking: thinking.into(),
+        thinking_offset: offset,
+        ..Default::default()
+    };
+
+    let seed = "思考开始🚀：";
+    set_progress_for_test(&cell, make(seed, "p1", 0));
+    let expected_seed = json!({
+        "sessionId": sid,
+        "branchId": "main",
+        "turnId": "turn-1",
+        "requestId": "request-1",
+        "thinkingPartId": "p1",
+        "thinkingStartedAt": 1_700_000_000_500u64,
+        "text": "",
+        "textOffset": 0,
+        "thinking": seed,
+        "thinkingOffset": 0,
+        "tools": [],
+    });
+    assert_eq!(
+        client.notice("session.model.progress").await["params"],
+        expected_seed
+    );
+    assert_eq!(
+        second_client.notice("session.model.progress").await["params"],
+        expected_seed
+    );
+
+    let mut accumulated = seed.to_owned();
+    let mut reconstructed = seed.to_owned();
+    let mut second_reconstructed = seed.to_owned();
+    let mut wire_bytes = 0usize;
+    let mut frames = 0usize;
+    let chunk = "验证步骤一二三四五六七八九十✨".repeat(20);
+    for _ in 0..8 {
+        accumulated.push_str(&chunk);
+        set_progress_for_test(&cell, make(&accumulated, "p1", 0));
+
+        let notice = client.notice("session.model.progress").await;
+        let params = &notice["params"];
+        wire_bytes += serde_json::to_vec(params).unwrap().len();
+        frames += 1;
+        assert_eq!(
+            params["thinking"], "",
+            "delta frame must not resend full thinking snapshot"
+        );
+        let base = params["thinkingBaseLength"].as_u64().unwrap();
+        assert_eq!(
+            base,
+            reconstructed.chars().count() as u64,
+            "base length must match prior Unicode scalar length"
+        );
+        reconstructed.push_str(params["thinkingDelta"].as_str().unwrap());
+
+        let second_notice = second_client.notice("session.model.progress").await;
+        let second_params = &second_notice["params"];
+        assert_eq!(second_params["thinking"], "");
+        assert_eq!(
+            second_params["thinkingBaseLength"].as_u64().unwrap(),
+            second_reconstructed.chars().count() as u64
+        );
+        second_reconstructed.push_str(second_params["thinkingDelta"].as_str().unwrap());
+    }
+    assert_eq!(reconstructed, accumulated);
+    assert_eq!(second_reconstructed, accumulated);
+    assert_eq!(frames, 8);
+    assert!(
+        wire_bytes < accumulated.len() * 2,
+        "delta payload must stay linear in block size (wire={wire_bytes}, block={})",
+        accumulated.len()
+    );
+
+    let mut late_client = Client::new_version(&server, false, 3).await;
+    assert_ok(
+        &late_client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    let late_initial = late_client.notice("session.model.progress").await;
+    assert_eq!(late_initial["params"]["thinking"], accumulated);
+    assert!(late_initial["params"].get("thinkingDelta").is_none());
+    assert!(late_initial["params"].get("thinkingBaseLength").is_none());
+
+    let mut with_tool = make(&accumulated, "p1", 0);
+    with_tool.tools.push(ToolProgress {
+        call_id: "call-1".into(),
+        name: "read".into(),
+        arguments: "{\"path\":\"a\"}".into(),
+    });
+    set_progress_for_test(&cell, with_tool);
+    let tool_frame = client.notice("session.model.progress").await;
+    assert_eq!(tool_frame["params"]["thinking"], "");
+    assert_eq!(tool_frame["params"]["thinkingDelta"], "");
+    assert_eq!(
+        tool_frame["params"]["thinkingBaseLength"].as_u64(),
+        Some(accumulated.chars().count() as u64)
+    );
+    let _ = late_client.notice("session.model.progress").await;
+
+    let replaced = format!("改写后的完整前缀{}", "补充内容".repeat(700));
+    assert!(replaced.len() > accumulated.len());
+    set_progress_for_test(&cell, make(&replaced, "p1", 0));
+    let fallback_snapshot = client.notice("session.model.progress").await;
+    assert_eq!(fallback_snapshot["params"]["thinking"], replaced);
+    assert!(fallback_snapshot["params"].get("thinkingDelta").is_none());
+    assert!(
+        fallback_snapshot["params"]
+            .get("thinkingBaseLength")
+            .is_none()
+    );
+
+    set_progress_for_test(&cell, make("偏移后首段", "p1", 100));
+    let handoff_snapshot = client.notice("session.model.progress").await;
+    assert_eq!(handoff_snapshot["params"]["thinking"], "偏移后首段");
+    assert_eq!(handoff_snapshot["params"]["thinkingOffset"], 100);
+    assert!(handoff_snapshot["params"].get("thinkingDelta").is_none());
+
+    set_progress_for_test(&cell, make("偏移后首段追加", "p1", 100));
+    let handoff_delta = client.notice("session.model.progress").await;
+    assert_eq!(handoff_delta["params"]["thinking"], "");
+    assert_eq!(handoff_delta["params"]["thinkingOffset"], 100);
+    assert_eq!(handoff_delta["params"]["thinkingDelta"], "追加");
+    assert_eq!(
+        handoff_delta["params"]["thinkingBaseLength"].as_u64(),
+        Some(100 + "偏移后首段".chars().count() as u64)
+    );
+
+    set_progress_for_test(&cell, make("第二段思考", "p2", 0));
+    let part_switch = client.notice("session.model.progress").await;
+    assert_eq!(part_switch["params"]["thinking"], "第二段思考");
+    assert!(part_switch["params"].get("thinkingDelta").is_none());
+    assert!(part_switch["params"].get("thinkingBaseLength").is_none());
+
+    set_progress_for_test(&cell, ModelProgress::default());
+    let cleared = client.notice("session.model.progress").await;
+    assert_eq!(cleared["params"]["thinking"], "");
+    assert!(cleared["params"].get("thinkingDelta").is_none());
+    assert!(cleared["params"].get("thinkingBaseLength").is_none());
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 struct ContextHostOwner {
     host: rutis::host::Key<dim_agent_capabilities::host::PrepareContextHost>,
     views: Arc<std::sync::Mutex<Vec<rutis::host::FiberView>>>,
@@ -3168,9 +3333,6 @@ impl Plugin for ContextHostPlugin {
     }
 }
 
-/// A ModelProvider reload replaces its progress cell; the subscription follows the new cell
-/// without re-attaching. The activation listener is registered before any progress cell is read,
-/// so a reload cannot be missed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_progress_follows_a_reloaded_provider() {
     use dim_agent_capabilities::{
@@ -3243,10 +3405,13 @@ async fn model_progress_follows_a_reloaded_provider() {
     })
     .await
     .expect("ModelProvider reloaded");
-    after.set(dim_agent_runtime::ModelProgress {
-        text: "after reload".into(),
-        ..Default::default()
-    });
+    dim_agent_capabilities::model_provider::set_progress_for_test(
+        &after,
+        dim_agent_capabilities::model_provider::ModelProgress {
+            text: "after reload".into(),
+            ..Default::default()
+        },
+    );
     let notice = client.notice("session.model.progress").await;
     assert_eq!(notice["params"]["text"], "after reload");
     server.shutdown();
@@ -3312,7 +3477,6 @@ async fn mcp_save_refuses_a_leftover_overlay_and_remove_cleans_it() {
         removed["error"]["data"]["appError"], "mcp_unknown_server",
         "removing an entry that is already absent deletes the leftover record"
     );
-    // The remove deleted the record, which the project revision covers.
     let catalog = client.rpc("mcp.catalog", json!({"cwd":project})).await;
     assert_ok(&catalog);
     assert_ok(&client.rpc("mcp.save", json!({"source":"project","id":"gh","cwd":project,"expectedVersion":catalog["result"]["projectRevision"],"configuration":{"command":"newcmd","args":["new-arg"],"enabled":false}})).await);
@@ -3441,8 +3605,6 @@ async fn mcp_update_refuses_oauth_over_an_overlay_static_credential() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An in-process MCP server that declares a widget tool, an app-only tool and
-/// a model-only tool, and serves the `ui://` document.
 struct Apps {
     calls: std::sync::Mutex<Vec<String>>,
 }
@@ -3700,8 +3862,6 @@ async fn mcp_app_methods_are_session_built_ins_that_json_rpc_serves() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// #951: a move names an entry, not a broken row: a broken source answers
-/// invalid config, a broken destination conflicts, and nothing moves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_move_refuses_broken_sources_and_destinations() {
     let home =
@@ -3787,8 +3947,6 @@ async fn mcp_move_refuses_broken_sources_and_destinations() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// #951: over the RPC path too, `null` in an optional member means absent;
-/// the saved entry loads as a server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_save_reads_null_optional_members_as_absent() {
     let home = std::path::PathBuf::from("/tmp").join(format!("dm-null-{}", uuid::Uuid::new_v4()));
@@ -3875,10 +4033,6 @@ async fn mcp_save_reads_null_optional_members_as_absent() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// #951: a document decodes entry by entry. A broken entry is reported in
-/// `invalid` with its field and expected kind, never a value, and is not a
-/// server; it is removable and replaceable, while an edit, enable, test or
-/// inspect is refused with its error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_broken_entries_are_reported_and_managed_entry_by_entry() {
     let home = std::path::PathBuf::from("/tmp").join(format!("dm-broken-{}", uuid::Uuid::new_v4()));
@@ -3996,7 +4150,6 @@ async fn mcp_broken_entries_are_reported_and_managed_entry_by_entry() {
         );
     }
 
-    // A save replaces the broken entry with a valid definition.
     assert_ok(
         &client
             .rpc(
@@ -4023,10 +4176,6 @@ async fn mcp_broken_entries_are_reported_and_managed_entry_by_entry() {
             .any(|entry| entry["id"] == "broken")
     );
 
-    // A broken project entry takes no overlay. Its kept record belongs to
-    // the entry a move created and a save replaces, so the save deletes it
-    // at the generation it read and the new entry starts without withheld
-    // values.
     assert_ok(
         &client
             .rpc(
@@ -4107,8 +4256,6 @@ async fn mcp_broken_entries_are_reported_and_managed_entry_by_entry() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// #952: management reads name the variables an entry references, and the
-/// names that are unset, without returning an expanded value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_catalog_names_referenced_and_unset_variables_without_expanding_them() {
     let home = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -4184,8 +4331,6 @@ async fn mcp_catalog_names_referenced_and_unset_variables_without_expanding_them
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// #952: one entry's configuration view keeps a reference as written instead
-/// of rejecting the entry because its URL is not yet a URL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_configuration_keeps_a_variable_reference_as_written() {
     let home = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -4252,9 +4397,6 @@ async fn mcp_configuration_keeps_a_variable_reference_as_written() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// `provider.catalog` is a public `provider.*` reply. The App Server's own
-/// rule for non-conversational use decides what `modality.*` offers, and it
-/// must not ride the reply; the rule itself still excludes the entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_catalog_does_not_publish_the_modality_rule() {
     let home = std::env::temp_dir().join(format!("dim-{}", uuid::Uuid::new_v4()));
@@ -4272,9 +4414,6 @@ async fn provider_catalog_does_not_publish_the_modality_rule() {
     .await;
     let mut client = Client::new_version(&server, false, 3).await;
     const PROVIDER: &str = "00000000-0000-4000-8000-000000000051";
-    // Disabled, so the entry is `provider_unavailable`: the same rule the
-    // App Server derives its own modality reason from, which makes that
-    // reason Some for this entry.
     let created = client
         .rpc(
             "provider.create",

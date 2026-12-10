@@ -1,11 +1,8 @@
-//! Captured QuerySpec shapes for the five identity lookups in #2402.
 use dim_agent_runtime::*;
 use dim_agent_types::*;
 use serde_json::{Value, json};
 use std::{num::NonZeroU64, sync::Arc};
 
-/// A hit, plausible text-only matches and unrelated rows of the same kinds.
-/// The later deleted Goal input and unsuccessful read must never win.
 pub fn events() -> Vec<StoredEvent> {
     let mut events = Vec::new();
     let mut push = |ty: &str, name: &str, data: Value| {
@@ -241,7 +238,6 @@ pub fn queries(target: &str) -> Vec<(&'static str, QuerySpec, QueryPage)> {
     ]
 }
 
-/// Each hint is a positive conjunct. Dropping it retains the consumer's exact predicate.
 pub fn without_hint(query: &mut QuerySpec) {
     fn remove(filter: &mut QueryFilter) {
         if let QueryFilter::And { conditions } = filter {

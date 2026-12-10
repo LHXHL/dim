@@ -1,10 +1,6 @@
 use super::*;
 use dim_agent_runtime::testing::chain_events;
 
-/// The execution switches are user settings read at each process start: with
-/// the sandbox on, a write outside the workspace fails, and the same write
-/// succeeds once the sandbox is off. A call that still sends `sandbox` is
-/// rejected rather than ignored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn execution_settings_decide_the_next_process_boundary() {
     use dim_agent_capabilities::model_provider::ModelProviderPlugin;

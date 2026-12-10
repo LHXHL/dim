@@ -1,7 +1,3 @@
-//! RuntimeManager (RuntimeManager §3): the runtimes arrive after startup and
-//! the plugin rows waiting for them start by themselves. `system` sources
-//! keep the interpreters off the network; the pinned packages are installed
-//! for real (`npm ci`, `pip install --require-hashes`).
 use super::*;
 use dim_app_server::{
     runtime_manager::{Environment, Kind, RuntimeService, Runtimes},
@@ -9,9 +5,6 @@ use dim_app_server::{
 };
 use std::path::{Path, PathBuf};
 
-/// A runtime the manager has not supplied is an optional row under
-/// acquisition: a plugin row waiting for it does not hold startup, and a
-/// client still connects.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unavailable_runtime_is_optional_under_acquisition() {
     let home = std::env::temp_dir().join(format!("drm-optional-{}", uuid::Uuid::new_v4()));
@@ -42,7 +35,6 @@ async fn an_unavailable_runtime_is_optional_under_acquisition() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The `runtime.list` entry of `runtime` once its status is `status`.
 async fn status(client: &mut Client, runtime: usize, status: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
@@ -70,8 +62,6 @@ async fn appears(path: &Path) {
     }
 }
 
-/// The unpacked archive directory holding `interpreter` (RuntimeManager
-/// §2.3): `bin/<name>` inside it, or the executable beside it on Windows.
 fn archive_directory(interpreter: &Path) -> PathBuf {
     let directory = interpreter.parent().expect("the interpreter's directory");
     if cfg!(windows) {
@@ -84,8 +74,6 @@ fn archive_directory(interpreter: &Path) -> PathBuf {
     }
 }
 
-/// The first `program` on this process's `PATH`: the interpreter a `system`
-/// source resolves to (§2.2).
 fn on_path(program: &str) -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").expect("a PATH"))
         .map(|directory| directory.join(program))
@@ -93,10 +81,6 @@ fn on_path(program: &str) -> PathBuf {
         .expect("the program is on PATH")
 }
 
-/// `runtime.list` reports an interpreter only while the record marks the
-/// runtime installed under the plan in effect (§2.4, §5), the same test that
-/// skips a download. Nothing is acquired here: the record and the directories
-/// it names are written by the test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn runtime_list_reports_a_path_only_while_its_record_matches_the_plan() {
     let home = PathBuf::from("/tmp").join(format!("drm-path-{}", uuid::Uuid::new_v4()));
@@ -178,9 +162,6 @@ async fn runtime_list_reports_a_path_only_while_its_record_matches_the_plan() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A relative search-path entry (§5): `which` resolves it against the daemon's
-/// working directory, so `runtime.list` reports the absolute interpreter path
-/// that a process started from another working directory can launch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn runtime_list_reports_an_absolute_path_for_a_relative_path_entry() {
     let home = std::env::temp_dir().join(format!("drm-relative-{}", uuid::Uuid::new_v4()));
@@ -198,9 +179,6 @@ async fn runtime_list_reports_an_absolute_path_for_a_relative_path_entry() {
     std::fs::create_dir_all(fixture.join("lib/node_modules/npm/bin")).unwrap();
     std::fs::write(fixture.join("lib/node_modules/npm/bin/npm-cli.js"), "").unwrap();
 
-    // The interpreter's directory as a relative entry, built from the current
-    // directory so no flow has to change it: one `..` per component of the
-    // current directory reaches the root, then the directory's path follows.
     let cwd = std::env::current_dir().unwrap();
     let absolute = bin.canonicalize().unwrap();
     let ups = cwd
@@ -281,13 +259,8 @@ async fn runtime_list_reports_an_absolute_path_for_a_relative_path_entry() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Fixture `uv` and `uvx` pairs in directories a search path points at,
-/// removed on drop; the process environment is never changed.
 struct FixtureUv {
-    /// The first directory: the uv the plan starts with.
     directory: PathBuf,
-    /// Directories after it on the search path. A reload resolves the first
-    /// of these once the first directory has no uv.
     fallbacks: Vec<PathBuf>,
 }
 
@@ -296,9 +269,6 @@ impl FixtureUv {
         Self::with_fallback(version, None)
     }
 
-    /// `A:B`: `A` holds the `version` uv and `B` one that reports
-    /// `fallback`, so removing `A`'s uv leaves the reload resolving `B`
-    /// before any uv installed on the host.
     fn with_fallback(version: &str, fallback: Option<&str>) -> Self {
         let directory = Self::fixture(version);
         let fallbacks: Vec<PathBuf> = fallback.into_iter().map(Self::fixture).collect();
@@ -308,14 +278,10 @@ impl FixtureUv {
         }
     }
 
-    /// The search path the runtimes resolve uv on: the fixture directories in
-    /// order, so a reload resolves the one written first and then the
-    /// fallback. The process environment is not involved.
     fn search_path(&self) -> std::ffi::OsString {
         std::env::join_paths(std::iter::once(&self.directory).chain(&self.fallbacks)).unwrap()
     }
 
-    /// One fixture directory: `uv` reporting `version`, and `uvx`.
     fn fixture(version: &str) -> PathBuf {
         let directory = std::env::temp_dir().join(format!("dm-uv-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
@@ -350,8 +316,6 @@ fn write_defaults(home: &Path, runtimes: &str) -> PathBuf {
     path
 }
 
-/// An environment holding only `path`, with every override unset: what a
-/// fixture's search path is.
 fn environment(path: std::ffi::OsString) -> Environment {
     Environment {
         path,
@@ -711,8 +675,6 @@ async fn runtime_defaults_report_how_to_recover_from_system_acquisition_failures
     server.join().await.unwrap();
 }
 
-/// `runtime.list` shows the uv tool, off until it is installed, after the two
-/// runtimes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn runtime_list_shows_the_uv_tool_off() {
     let home = std::env::temp_dir().join(format!("drm-uv-off-{}", uuid::Uuid::new_v4()));
@@ -752,9 +714,6 @@ async fn runtime_list_shows_the_uv_tool_off() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A `system` source resolves uv on `PATH`, accepts 0.11.0 or later with
-/// `uvx` beside it, and reads ready once installed, its path the fixture; the
-/// node and python runtimes are untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_system_uv_fixture_reads_ready_with_its_own_path() {
     let fixture = FixtureUv::new("0.13.7");
@@ -822,12 +781,6 @@ async fn a_system_uv_fixture_reads_ready_with_its_own_path() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A removed `system` uv reads off, and `runtime.install` acquires again:
-/// `runtime.list` and `install` ask the one installed predicate, which for a
-/// tool includes its executable, so a tool cannot stay off while install says
-/// it is installed. The reload then resolves the second fixture directory,
-/// whose uv is below the floor, so the acquisition fails with its version
-/// rather than with a missing file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_system_uv_reads_off_and_installs_again() {
     let fixture = FixtureUv::with_fallback("0.13.7", Some("0.10.9"));
@@ -862,15 +815,12 @@ async fn a_removed_system_uv_reads_off_and_installs_again() {
         "an installed tool whose executable is gone reports no path: {off}"
     );
 
-    // Not installed under the shared predicate, so the call acquires again;
-    // the reload resolves the fallback fixture, which is below the floor.
     assert_ok(&client.rpc("runtime.install", json!({"name": "uv"})).await);
     let failed = status(&mut client, 2, "failed").await;
     let reason = failed["reason"].as_str().unwrap_or_default();
     assert!(reason.contains("0.10.9"), "{failed}");
     assert!(reason.contains("0.11"), "{failed}");
 
-    // Restoring it lets the same call reach ready again.
     fixture.restore_uv("0.13.7");
     assert_ok(&client.rpc("runtime.install", json!({"name": "uv"})).await);
     let ready = status(&mut client, 2, "ready").await;
@@ -887,8 +837,6 @@ async fn a_removed_system_uv_reads_off_and_installs_again() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// `runtime.configure uv` writes the merge over the preset and applies it,
-/// without a launch command to withdraw or provide.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn configuring_uv_writes_the_merged_file_and_applies_it() {
     let fixture = FixtureUv::new("0.13.7");
@@ -950,9 +898,6 @@ async fn configuring_uv_writes_the_merged_file_and_applies_it() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The pinned uv downloads, verifies, unpacks and runs; it has no packages
-/// directory and no connection row. It downloads the archive, so it runs only
-/// with the other ignored flows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "downloads the uv archive"]
 async fn uv_runtime_manager_downloads_the_pinned_tool() {
@@ -1166,9 +1111,6 @@ async fn python_plugin_starts_after_runtime_install_and_daemon_restart() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The configuration is read when an action applies it, not at startup: a file
-/// written after the App Server started reaches `runtime.install`, and one that
-/// does not read fails that call and leaves the running runtime as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires node 22.19+ and the npm registry"]
 async fn node_runtime_manager_reads_the_configuration_when_it_applies_it() {
@@ -1292,9 +1234,6 @@ async fn node_runtime_manager_reads_the_configuration_when_it_applies_it() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Switching a running runtime's source replaces its launch command and
-/// starts the new interpreter, and leaves the other runtime alone: the case a
-/// configuration change exists for. It downloads the official archive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "downloads the Node archive and installs its packages"]
 async fn runtime_switches_from_system_to_downloaded_node() {
@@ -1391,9 +1330,6 @@ async fn runtime_switches_from_system_to_downloaded_node() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A home whose Node resolves through `environment`, with the runtime's own
-/// packages already there: acquiring Node then runs no npm, so only the call
-/// under test does.
 fn fixture_home(name: &str, environment: Environment) -> (PathBuf, Arc<Runtimes>) {
     let home = std::env::temp_dir().join(format!("drm-{name}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(home.join("runtimes")).unwrap();
@@ -1409,7 +1345,6 @@ fn fixture_home(name: &str, environment: Environment) -> (PathBuf, Arc<Runtimes>
     (home, runtimes)
 }
 
-/// A server serving `home`'s runtimes.
 async fn serve(home: &Path, runtimes: Arc<Runtimes>) -> RunningServer {
     launch(
         Arc::new(MockTools),
@@ -1422,7 +1357,6 @@ async fn serve(home: &Path, runtimes: Arc<Runtimes>) -> RunningServer {
     .await
 }
 
-/// A plugin's staging directory: its `package.json` and the lock npm reads.
 fn staging(home: &Path) -> PathBuf {
     let dir = home.join("plugins/.staging/fixture");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1439,7 +1373,6 @@ fn staging(home: &Path) -> PathBuf {
     dir
 }
 
-/// The names in `dir`, sorted.
 fn entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
@@ -1449,9 +1382,6 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
-/// `installPackages` installs a plugin's locked dependencies into the plugin's
-/// directory with Node's own npm, under the flags the runtime's own install
-/// uses (§5, §9 R1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn install_packages_installs_the_plugins_lock_with_the_nodes_own_npm() {
     let fixture = FixtureNode::with(
@@ -1497,21 +1427,16 @@ async fn install_packages_installs_the_plugins_lock_with_the_nodes_own_npm() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The registries are tried in the plan's order — `DIMCODE_NPM_REGISTRY`
-/// first, then `npmRegistries` (§5, G10) — and a failure names each one tried.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn install_packages_tries_the_environment_registry_first_and_names_each() {
     let registry = "https://env.invalid";
     let fixture = FixtureNode::with(
         "24.21.0",
-        // Refuses the registry this host sets; the pinned ones are tried next.
         &format!(
             "case \" $* \" in *\" --registry {registry} \"*) \
              echo 'registry unavailable' >&2; exit 1;; esac"
         ),
     );
-    // The environment is this host's input: the process is never read, so no
-    // other flow in this binary sees the registry.
     let mut environment = environment(fixture.search_path());
     environment.npm_registry = Some(registry.into());
     let (home, runtimes) = fixture_home("packages-registries", environment);
@@ -1538,7 +1463,6 @@ async fn install_packages_tries_the_environment_registry_first_and_names_each() 
         "{runs:?}"
     );
 
-    // npm failing for every registry names every one it was given.
     fixture.npm("echo refused >&2\nexit 1");
     let error = service.install_packages(&dir, &cancel).await.unwrap_err();
     assert_eq!(error.code, "install_failed", "{error}");
@@ -1553,15 +1477,12 @@ async fn install_packages_tries_the_environment_registry_first_and_names_each() 
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A cancelled `installPackages` kills npm and leaves `dir` to the caller:
-/// nothing is half-installed, and even the cache is gone (§5, §9 R1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn install_packages_cancelled_kills_npm_and_leaves_the_directory() {
     let fixture = FixtureNode::with("24.21.0", "exit 0");
     let running = fixture.path("running");
     std::fs::write(&running, "").unwrap();
     let pid = fixture.path("pid");
-    // npm blocks on a file until it is killed.
     fixture.npm(&format!(
         "echo $$ > '{0}.tmp' && mv '{0}.tmp' '{0}'\nexec tail -f '{1}'",
         pid.display(),
@@ -1581,7 +1502,6 @@ async fn install_packages_cancelled_kills_npm_and_leaves_the_directory() {
         async move { service.install_packages(&dir, &cancel).await }
     });
 
-    // npm is running once it has written its own process id.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while !pid.is_file() {
         assert!(tokio::time::Instant::now() < deadline, "npm never started");
@@ -1596,7 +1516,6 @@ async fn install_packages_cancelled_kills_npm_and_leaves_the_directory() {
     let error = call.await.unwrap().unwrap_err();
     assert_eq!(error.code, "cancelled", "{error}");
 
-    // The child is gone: dropping the command that owns it kills it.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while std::process::Command::new("kill")
         .args(["-0", &process.to_string()])
@@ -1624,11 +1543,8 @@ async fn install_packages_cancelled_kills_npm_and_leaves_the_directory() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Node off and unacquirable: `installPackages` answers `node_unavailable`
-/// with the acquisition's reason, and npm never runs (§5, §9 R1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn install_packages_without_node_names_the_acquisition_failure() {
-    // A Node below the floor cannot be acquired.
     let fixture = FixtureNode::with("22.18.0", "exit 0");
     let (home, runtimes) = fixture_home("packages-unavailable", environment(fixture.search_path()));
     let server = serve(&home, runtimes).await;
@@ -1655,10 +1571,6 @@ async fn install_packages_without_node_names_the_acquisition_failure() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A `download` Python marks its interpreter as externally managed inside its
-/// own archive directory (RuntimeManager §7), so pip never installs into a
-/// runtime Dim replaces. It downloads the archive and installs its packages,
-/// so it runs only with the other ignored flows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "downloads the Python archive and installs its packages"]
 async fn python_runtime_manager_marks_the_downloaded_interpreter_as_externally_managed() {
@@ -1742,7 +1654,6 @@ async fn python_runtime_manager_marks_the_downloaded_interpreter_as_externally_m
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The next item of watch call `id`: its `management.progress` data.
 async fn watch_item(client: &mut Client, id: u64) -> Value {
     loop {
         let notice = client.notice("management.progress").await;
@@ -1756,8 +1667,6 @@ async fn watch_item(client: &mut Client, id: u64) -> Value {
     }
 }
 
-/// Reads the watch's items, re-reading `runtime.list` after each as the
-/// client does, until `accept` takes the listing.
 async fn watch_until(
     client: &mut Client,
     id: u64,
@@ -1774,13 +1683,6 @@ async fn watch_until(
     }
 }
 
-/// A `system` Node that passes the version check and the package step without
-/// a real Node or npm: `bin/node` answers `--version` with its version, and
-/// `lib/node_modules/npm/bin/npm-cli.js` is the npm the check looks for.
-/// `new` answers nothing else, so its connection row never greets and goes
-/// down; `with` runs the npm body instead, after recording each run — the
-/// working directory, then the arguments. The plugin manager flows reuse the
-/// fixture for a plugin's dependency install.
 pub(super) struct FixtureNode {
     directory: PathBuf,
     log: PathBuf,
@@ -1799,7 +1701,6 @@ impl FixtureNode {
         Self { directory, log }
     }
 
-    /// A Node reporting `version` and otherwise running what it was given.
     pub(super) fn with(version: &str, npm: &str) -> Self {
         let directory = Self::directory();
         write_script(
@@ -1820,7 +1721,6 @@ impl FixtureNode {
         directory
     }
 
-    /// Replaces what npm does, after the run is recorded.
     pub(super) fn npm(&self, body: &str) {
         write_script(
             &self.directory.join("lib/node_modules/npm/bin"),
@@ -1833,12 +1733,10 @@ impl FixtureNode {
         self.directory.join(name)
     }
 
-    /// The search path that resolves the fixture as the system Node.
     pub(super) fn search_path(&self) -> std::ffi::OsString {
         self.directory.join("bin").into_os_string()
     }
 
-    /// Each npm run: its working directory, then its arguments.
     fn runs(&self) -> Vec<String> {
         std::fs::read_to_string(&self.log)
             .unwrap_or_default()
@@ -1854,8 +1752,6 @@ impl Drop for FixtureNode {
     }
 }
 
-/// Keeps the runtime context so a test can restart a row the way a reload
-/// does.
 struct Probe(Arc<std::sync::Mutex<Option<rutis::Ctx>>>);
 
 impl rutis::host::DynPlugin for Probe {
@@ -1873,8 +1769,6 @@ impl rutis::host::DynPlugin for Probe {
     }
 }
 
-/// A watch streams one item per committed change, and only to the connection
-/// that opened it; the client's re-read shows the installed tool (§10).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_watch_streams_a_tool_install_to_the_watching_connection_only() {
     let fixture = FixtureUv::new("0.13.7");
@@ -1937,8 +1831,6 @@ async fn a_watch_streams_a_tool_install_to_the_watching_connection_only() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A failed acquisition streams its item too, and the client's re-read shows
-/// `failed` with the reason (§10).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_watch_streams_a_failed_acquisition() {
     let fixture = FixtureUv::with_fallback("0.13.7", Some("0.10.9"));
@@ -1980,8 +1872,6 @@ async fn a_watch_streams_a_failed_acquisition() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// `runtime.configure` streams its item, and the client's re-read shows the
-/// configuration in effect (§10).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_watch_streams_a_configuration_change() {
     let _fixture = FixtureUv::new("0.13.7");
@@ -2024,8 +1914,6 @@ async fn a_watch_streams_a_configuration_change() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// One watch per connection: a second watch answers the first `{}`, and the
-/// surviving call receives one item per change (§10).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_watch_takes_over_the_first() {
     let _fixture = FixtureUv::new("0.13.7");
@@ -2080,8 +1968,6 @@ async fn a_second_watch_takes_over_the_first() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A closed connection stops being a watcher and fails nothing: the other
-/// watcher still receives its items (§10).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_watcher_fails_nothing_for_another_watcher() {
     let fixture = FixtureUv::new("0.13.7");
@@ -2121,7 +2007,6 @@ async fn a_closed_watcher_fails_nothing_for_another_watcher() {
         fixture.directory.join("uv").to_str().unwrap(),
         "{listed}"
     );
-    // The change after the close failed nothing: the next one is served too.
     assert_ok(
         &survivor
             .rpc("runtime.configure", json!({"name": "uv", "auto": true}))
@@ -2140,8 +2025,6 @@ async fn a_closed_watcher_fails_nothing_for_another_watcher() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A reload answers the open call `operation_interrupted`; a watch made on
-/// the new generation receives the next change (§10).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reload_answers_the_open_call_operation_interrupted() {
     let fixture = FixtureUv::new("0.13.7");
@@ -2232,8 +2115,6 @@ async fn a_reload_answers_the_open_call_operation_interrupted() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A connection row going `down` streams an item, and the client's re-read
-/// shows `down` with its reason (§10).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_watch_streams_a_row_going_down() {
     let node = FixtureNode::new();

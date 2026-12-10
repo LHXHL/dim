@@ -1,6 +1,3 @@
-//! The Apple Vision engine: one recognition request per page, its text blocks
-//! turned into the contract's regions. The frameworks are system libraries;
-//! nothing is downloaded.
 use crate::contract::{HelperError, Region};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -15,7 +12,6 @@ use objc2_vision::{
 };
 use std::path::Path;
 
-/// The Vision revision: 3 from macOS 13, 2 on 12.x.
 fn revision() -> usize {
     match crate::platform::macos_version() {
         Some((major, _)) if major >= 13 => 3,
@@ -23,7 +19,6 @@ fn revision() -> usize {
     }
 }
 
-/// The recognition languages, in the order the framework tries them.
 fn languages() -> Retained<NSArray<NSString>> {
     NSArray::from_retained_slice(&[
         NSString::from_str("zh-Hans"),
@@ -32,15 +27,12 @@ fn languages() -> Retained<NSArray<NSString>> {
     ])
 }
 
-/// An empty options dictionary: no camera intrinsics, no CI context.
 fn no_options() -> Retained<NSDictionary<VNImageOption, AnyObject>> {
     let keys: &[&NSString] = &[];
     let values: &[&AnyObject] = &[];
     NSDictionary::from_slices(keys, values)
 }
 
-/// The image source of `path`: the URL the handler reads and the pixel size
-/// the contract reports.
 pub fn image_source(path: &Path) -> Result<(Retained<NSURL>, u32, u32), HelperError> {
     let text = path
         .to_str()
@@ -76,7 +68,6 @@ pub fn image_source(path: &Path) -> Result<(Retained<NSURL>, u32, u32), HelperEr
     }
 }
 
-/// The ImageIO types the helper accepts, matched on the sniffed content.
 fn supported_image(kind: &str) -> bool {
     matches!(
         kind,
@@ -90,7 +81,6 @@ fn supported_image(kind: &str) -> bool {
     )
 }
 
-/// Recognizes an image the handler loads from `url`.
 pub fn recognize_url(url: &NSURL, width: u32, height: u32) -> Result<Vec<Region>, HelperError> {
     let options = no_options();
     // SAFETY: the URL names a regular image file and the handler owns the
@@ -105,7 +95,6 @@ pub fn recognize_url(url: &NSURL, width: u32, height: u32) -> Result<Vec<Region>
     }
 }
 
-/// Recognizes a rasterized page image.
 pub fn recognize_image(image: &CGImage) -> Result<Vec<Region>, HelperError> {
     let options = no_options();
     let width = CGImage::width(Some(image)) as u32;
@@ -121,8 +110,6 @@ pub fn recognize_image(image: &CGImage) -> Result<Vec<Region>, HelperError> {
     }
 }
 
-/// Performs one accurate text-recognition request and converts its results.
-///
 /// SAFETY: `handler` was created by one of the initializers above.
 unsafe fn recognize(
     handler: &VNImageRequestHandler,
@@ -184,15 +171,12 @@ unsafe fn recognize(
     }
 }
 
-/// A Vision corner in normalized, bottom-left coordinates as page pixels with
-/// a top-left origin.
 fn pixel(point: objc2_core_foundation::CGPoint, width: u32, height: u32) -> [f64; 2] {
     let x = (point.x * width as f64).clamp(0.0, width as f64);
     let y = ((1.0 - point.y) * height as f64).clamp(0.0, height as f64);
     [x, y]
 }
 
-/// Top to bottom, then left to right, with a 10-pixel row tolerance.
 fn reading_order(left: &Region, right: &Region) -> std::cmp::Ordering {
     let top = |region: &Region| {
         region
@@ -212,7 +196,6 @@ fn reading_order(left: &Region, right: &Region) -> std::cmp::Ordering {
         .unwrap_or(std::cmp::Ordering::Equal)
 }
 
-/// Writes `image` as a PNG at `path`.
 pub fn write_png(image: &CGImage, path: &Path) -> Result<(), HelperError> {
     let text = path
         .to_str()

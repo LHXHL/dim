@@ -1,6 +1,3 @@
-//! The provider replay record is a message property: compaction keeps it only
-//! on the messages it retains.
-
 use super::*;
 use dim_agent_types::ProviderResponseOutput;
 
@@ -153,9 +150,6 @@ fn compaction_replays_the_record_only_on_retained_messages() {
     );
 }
 
-/// A page that ends on `step/model-content` hands the fold its replay record: the
-/// next page's `step/model-output-end` settles the same assistant message as a
-/// whole-batch projection, record included.
 #[test]
 fn a_page_boundary_between_content_and_output_end_keeps_the_record() {
     let context = fixed(vec![
@@ -210,7 +204,6 @@ fn a_page_boundary_between_content_and_output_end_keeps_the_record() {
         .expect("the whole projection settles the record");
     assert_eq!(record.items[0]["signature"], "sig-one");
 
-    // `step/model-content` ends the first page; the output end opens the next.
     let boundary = context
         .events
         .iter()

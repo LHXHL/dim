@@ -1,5 +1,3 @@
-//! `dimcode modality` and `set-default`: the capability snapshot and one
-//! default write over the public wire (Modality A.5).
 use super::*;
 
 fn hello(wire: &mut Wire) {
@@ -206,7 +204,6 @@ fn a_daemon_without_modality_says_so_and_exits_one() {
     );
 }
 
-/// The record a daemon answers with (A.4), in `state`.
 fn record(task_id: &str, state: &str) -> Value {
     json!({
         "version": 1,
@@ -233,8 +230,6 @@ fn record(task_id: &str, state: &str) -> Value {
     })
 }
 
-/// `dimcode modality task status` prints a host task's row, its files and
-/// the executor's target.
 #[test]
 fn task_status_prints_a_host_task() {
     let home = Home::new();
@@ -271,7 +266,6 @@ fn task_status_prints_a_host_task() {
     );
 }
 
-/// `dimcode modality task cancel` reports the state the owner returned.
 #[test]
 fn task_cancel_cancels_a_host_task() {
     let home = Home::new();
@@ -298,8 +292,6 @@ fn task_cancel_cancels_a_host_task() {
     );
 }
 
-/// The first Ctrl+C during a wait prints the id, says the task continues,
-/// and exits 130 (A.5, A8).
 #[test]
 fn the_first_interrupt_prints_the_id_and_exits_130() {
     use std::sync::mpsc;
@@ -312,7 +304,6 @@ fn the_first_interrupt_prints_the_id_and_exits_130() {
         let wait = wire.read("modality.task.wait");
         assert_eq!(wait["params"]["task_id"], "ocr-2");
         waiting.send(()).unwrap();
-        // Left unanswered: the interrupt arrives while the CLI waits.
         assert!(wire.trailing_request().is_none());
     });
     let child = home
@@ -336,7 +327,6 @@ fn the_first_interrupt_prints_the_id_and_exits_130() {
     );
 }
 
-/// One operation of a `modality.capabilities` reply.
 fn listed<'a>(snapshot: &'a Value, category: &str, name: &str) -> &'a Value {
     snapshot["categories"]
         .as_array()
@@ -353,12 +343,9 @@ fn listed<'a>(snapshot: &'a Value, category: &str, name: &str) -> &'a Value {
         .unwrap()
 }
 
-/// The product daemon's own refusal reaches the CLI unchanged: the listing's
-/// reasons for `image.generate`, in order, then no task (D3, Appendix C).
 #[test]
 fn the_product_refusal_reaches_the_cli_unchanged() {
     let home = Home::new();
-    // The first command starts the product daemon for this home.
     let listing = home
         .command()
         .args(["modality", "--json"])
@@ -410,8 +397,6 @@ fn the_product_refusal_reaches_the_cli_unchanged() {
     );
 }
 
-/// A result transfer is stopped by the first Ctrl+C: no target and no
-/// temporary remain, the id is printed, and the command exits 130.
 #[test]
 fn the_first_interrupt_stops_a_result_transfer() {
     use std::sync::mpsc;
@@ -433,7 +418,6 @@ fn the_first_interrupt_stops_a_result_transfer() {
         let result = wire.read("modality.task.result");
         assert_eq!(result["params"]["name"], "image-1.png");
         waiting.send(()).unwrap();
-        // Left unanswered: the interrupt arrives inside the transfer.
         assert!(wire.trailing_request().is_none());
     });
     let child = home
@@ -466,9 +450,6 @@ fn the_first_interrupt_stops_a_result_transfer() {
     fs::remove_dir_all(&out).unwrap();
 }
 
-/// The real CLI submits its inputs by `node_path` whatever their size: one
-/// byte over 8 MiB and 100 MiB are accepted by the owner, and one byte over
-/// 100 MiB comes back as the owner's refusal unchanged (A.5).
 #[test]
 fn large_inputs_go_by_node_path_and_an_over_budget_one_is_refused() {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))

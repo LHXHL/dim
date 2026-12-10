@@ -23,13 +23,11 @@ fn builder() -> AgentBuilder {
     dim_agent_capabilities::defaults::install(&mut b);
     b
 }
-/// The external consumer as a feature of one branch part.
 fn consumer(declare: bool) -> Feature {
     Feature::new("ExternalConsumer").branch("ExternalConsumer", move |names| {
         Consumer::part(names, declare)
     })
 }
-/// The external provider as a feature of one branch part.
 fn provider() -> Feature {
     Feature::new("ExternalProvider").branch("ExternalProvider", |names| {
         Ok(Box::new(Provider::new(names)?))
@@ -54,8 +52,22 @@ async fn external_cross_crate_capabilities_are_isolated_and_installed_in_every_b
         .await
         .unwrap();
     one.idle("main").await.unwrap();
-    assert_eq!(one.get::<Snapshot>("main").unwrap().unwrap().inputs, 1);
-    assert_eq!(two.get::<Snapshot>("main").unwrap().unwrap().inputs, 0);
+    assert_eq!(
+        one.line("main")
+            .map(|owner| owner.get::<Snapshot>())
+            .unwrap()
+            .unwrap()
+            .inputs,
+        1
+    );
+    assert_eq!(
+        two.line("main")
+            .map(|owner| owner.get::<Snapshot>())
+            .unwrap()
+            .unwrap()
+            .inputs,
+        0
+    );
     let branch = one
         .branch(
             "main".into(),
@@ -71,17 +83,37 @@ async fn external_cross_crate_capabilities_are_isolated_and_installed_in_every_b
         .await
         .unwrap();
     one.idle(&branch).await.unwrap();
-    let initial = one.get::<Snapshot>(&branch).unwrap().unwrap().inputs;
+    let initial = one
+        .line(&branch)
+        .map(|owner| owner.get::<Snapshot>())
+        .unwrap()
+        .unwrap()
+        .inputs;
     one.submit("child".into(), InputMode::Queue, &branch)
         .await
         .unwrap();
     one.idle(&branch).await.unwrap();
     assert_eq!(
-        one.get::<Snapshot>(&branch).unwrap().unwrap().inputs,
+        one.line(&branch)
+            .map(|owner| owner.get::<Snapshot>())
+            .unwrap()
+            .unwrap()
+            .inputs,
         initial + 1
     );
-    assert_eq!(one.get::<Snapshot>("main").unwrap().unwrap().inputs, 1);
-    let mut changes = one.on::<Snapshot>(&branch).unwrap().unwrap();
+    assert_eq!(
+        one.line("main")
+            .map(|owner| owner.get::<Snapshot>())
+            .unwrap()
+            .unwrap()
+            .inputs,
+        1
+    );
+    let mut changes = one
+        .line(&branch)
+        .map(|owner| owner.on::<Snapshot>())
+        .unwrap()
+        .unwrap();
     one.submit("another".into(), InputMode::Queue, &branch)
         .await
         .unwrap();
@@ -104,7 +136,6 @@ async fn external_cross_crate_capabilities_are_isolated_and_installed_in_every_b
     agent.close().await.unwrap();
     assert!(closed.sessions().is_empty());
 }
-/// Tags each input with the branch whose `before` chain it passed.
 struct TagOwnBranch {
     timeline: Key<Timeline>,
     identity: Key<BranchLifecycle>,
@@ -128,18 +159,26 @@ impl DynPlugin for TagOwnBranch {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let identity = ctx.require_at(&self.identity)?;
-            let tag = format!("{}/{}", identity.session_id(), identity.branch_id());
-            timeline.before(ctx, "TagOwnBranch", &["input/message"], move |mut draft| {
-                draft.tags.get_or_insert_with(Vec::new).push(tag.clone());
-                Ok(draft)
-            })?;
+            let tag = format!(
+                "{}/{}",
+                identity.identity().session_id,
+                identity.identity().branch_id
+            );
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                "TagOwnBranch",
+                &["input/message"],
+                move |mut draft| {
+                    draft.tags.get_or_insert_with(Vec::new).push(tag.clone());
+                    Ok(draft)
+                },
+            )?;
             Ok(Effect::Done)
         })
     }
 }
 
-/// On the one bus, a branch's `before` chain runs only for its own commits,
-/// in two branches of one Session and in two Sessions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn before_runs_only_on_its_own_branch() {
     let mut b = builder();
@@ -230,9 +269,6 @@ async fn missing_dependency_and_undeclared_read_fail_before_session_publication(
     agent.close().await.unwrap();
 }
 
-/// The findings with their scope, as `(session, branch, plugin, rule)` tuples
-/// sorted by that prefix, so a test asserts the whole list rather than the
-/// presence of one entry.
 fn pairs(findings: &[AssemblyFinding]) -> Vec<(String, Option<String>, String, AssemblyRule)> {
     let mut pairs: Vec<_> = findings
         .iter()
@@ -249,9 +285,6 @@ fn pairs(findings: &[AssemblyFinding]) -> Vec<(String, Option<String>, String, A
     pairs
 }
 
-/// A required part that returns from `apply` without awaiting the child it
-/// registered leaves a plugin that is not `Active`. Creation does not wait for
-/// it; the assembly check reports it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unawaited_children_are_reported() {
     for scope in [PartScope::Session, PartScope::Branch] {
@@ -282,7 +315,6 @@ async fn unawaited_children_are_reported() {
     }
 }
 
-/// A tool source a mounted child registers from its own `apply`.
 struct SlowSource;
 impl ToolProvider for SlowSource {
     fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
@@ -312,11 +344,8 @@ impl ToolHandler for SlowCall {
     }
 }
 
-/// The service the slow child waits for; the row below provides it late.
 struct SlowService;
 
-/// A required row that provides `SlowService` only after it takes its time,
-/// so the child mounted by another row cannot load before it.
 struct SlowProvider {
     key: Key<SlowService>,
 }
@@ -329,7 +358,6 @@ impl Plugin for SlowProvider {
     }
 }
 
-/// A child whose own `apply` takes a while before it registers its tool.
 struct SlowChild {
     service: Key<SlowService>,
     tools: Key<ToolRegistry>,
@@ -345,13 +373,12 @@ impl DynPlugin for SlowChild {
         Box::pin(async move {
             let tools = ctx.require_at(&self.tools)?;
             tokio::time::sleep(Duration::from_millis(300)).await;
-            tools.register_source(ctx, "slow", Arc::new(SlowSource))?;
+            ToolRegistry::register_source(&tools, ctx, "slow", Arc::new(SlowSource))?;
             Ok(Effect::Done)
         })
     }
 }
 
-/// The required row that mounts the slow child.
 struct SlowOwner {
     service: Key<SlowService>,
     tools: Key<ToolRegistry>,
@@ -371,7 +398,6 @@ impl Plugin for SlowOwner {
     }
 }
 
-/// The tools of the last model call on `branch`, in the order it offered them.
 async fn last_request_tools(session: &Session, branch: &str) -> Vec<String> {
     chain_events(session, branch, ..)
         .await
@@ -391,9 +417,6 @@ async fn last_request_tools(session: &Session, branch: &str) -> Vec<String> {
         .expect("a model call")
 }
 
-/// #680: a required row waits for the child it mounts, so creation hands back
-/// a Session whose child is `Active`, the check reports nothing, and the first
-/// request offers the tool the child registers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_required_row_waits_for_the_child_it_mounts() {
     let mut b = builder();
@@ -428,7 +451,6 @@ async fn a_required_row_waits_for_the_child_it_mounts() {
     agent.close().await.unwrap();
 }
 
-/// A dependency nothing provides: the child below stays `Pending`.
 struct NeverProvided;
 struct MissingChild;
 impl DynPlugin for MissingChild {
@@ -451,8 +473,6 @@ impl Plugin for MissingOwner {
     }
 }
 
-/// #680: a child whose dependency never arrives fails creation at the
-/// opening's own no-progress bound, naming the child and what it waits for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_that_never_loads_fails_creation_and_is_named() {
     let mut b = builder();
@@ -473,16 +493,10 @@ async fn a_child_that_never_loads_fails_creation_and_is_named() {
     agent.close().await.unwrap();
 }
 
-/// A service a row depends on; the test withdraws it to take the row's
-/// generation away and provides it again to re-apply the row.
 struct Switch;
 
-/// A service a mounted child waits for; the test withholds it so the child
-/// stays `Pending` for as long as it likes.
 struct Late;
 
-/// Provides `T` while its toggle is open and withdraws it while it is closed,
-/// so the test decides when a dependency of other rows is there.
 struct Toggled<T: Send + Sync + 'static> {
     name: &'static str,
     key: Key<T>,
@@ -520,9 +534,6 @@ impl<T: Send + Sync + 'static> DynPlugin for Toggled<T> {
     }
 }
 
-/// A row that mounts its child and waits for it to be `Active`: the one
-/// scenario #680 is about. It reports each `apply` just before it mounts, so
-/// a test can take the generation away while the wait is under way.
 struct MountingOwner {
     switch: Key<Switch>,
     late: Key<Late>,
@@ -550,7 +561,6 @@ impl DynPlugin for MountingOwner {
     }
 }
 
-/// The child of [`MountingOwner`]: it cannot load until `Late` is provided.
 struct MountedChild {
     late: Key<Late>,
 }
@@ -566,9 +576,6 @@ impl DynPlugin for MountedChild {
     }
 }
 
-/// Registers `Switch` and `Late` in the Session group and installs the rows
-/// that provide them, whose toggles the test keeps, plus the owner's report
-/// of each apply that is about to mount.
 fn mounting_builder() -> (
     AgentBuilder,
     tokio::sync::watch::Sender<bool>,
@@ -617,8 +624,6 @@ fn mounting_builder() -> (
     (b, switch, late, starts)
 }
 
-/// The live fiber of the plugin named `name`, found once so the test can
-/// watch it instead of reading diagnostics.
 fn fiber(agent: &Agent, root: &Ctx, name: &str) -> FiberView {
     let id = agent
         .diagnostics()
@@ -631,7 +636,6 @@ fn fiber(agent: &Agent, root: &Ctx, name: &str) -> FiberView {
     root.view(id).expect("a live fiber")
 }
 
-/// Waits through `view`'s own watch until it is in `state`.
 async fn in_state(view: &FiberView, state: FiberState) {
     view.watch()
         .wait_for(|snapshot| snapshot.state == state)
@@ -639,10 +643,6 @@ async fn in_state(view: &FiberView, state: FiberState) {
         .unwrap();
 }
 
-/// #680: after creation a row re-applies and mounts a child whose dependency
-/// is gone. The wait has no deadline of its own, so the child's dependency
-/// returning later than the scope's startup timeout still ends with the row
-/// and the child `Active` instead of a sticky `Failed` on the row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reapplied_row_waits_for_a_child_whose_dependency_returns_late() {
     let (mut b, switch, late, _starts) = mounting_builder();
@@ -656,8 +656,6 @@ async fn a_reapplied_row_waits_for_a_child_whose_dependency_returns_late() {
     let owner = fiber(&agent, &root, "test.mounting-owner");
     let child = fiber(&agent, &root, "test.mounted-child");
 
-    // The child itself shows `Late` is gone, before the row is taken away and
-    // mounted again.
     late.send(false).unwrap();
     in_state(&child, FiberState::Pending).await;
     switch.send(false).unwrap();
@@ -669,13 +667,10 @@ async fn a_reapplied_row_waits_for_a_child_whose_dependency_returns_late() {
         .await
         .unwrap();
 
-    // The child the row mounts now waits on `Late`; bring `Late` back later
-    // than the scope's startup timeout.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     late.send(true).unwrap();
     in_state(&owner, FiberState::Active).await;
 
-    // Failed is sticky, so reaching Active proves the row never was.
     assert!(owner.state().error.is_none(), "{:?}", owner.state().error);
     let mounted = fiber(&agent, &root, "test.mounted-child");
     assert_ne!(mounted.id, child.id, "the re-apply mounted a child");
@@ -686,9 +681,6 @@ async fn a_reapplied_row_waits_for_a_child_whose_dependency_returns_late() {
     agent.close().await.unwrap();
 }
 
-/// #680: with no timer ending the wait, only the generation's cancellation
-/// does: a generation taken away while its child is `Pending` leaves
-/// `Loading`, and the child is disposed with its parent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_cancelled_while_its_child_waits_ends_the_wait() {
     let (b, switch, late, starts) = mounting_builder();
@@ -700,7 +692,6 @@ async fn a_row_cancelled_while_its_child_waits_ends_the_wait() {
         .unwrap();
     let owner = fiber(&agent, &root, "test.mounting-owner");
     let child = fiber(&agent, &root, "test.mounted-child");
-    // The creation apply reported; the next report is the re-apply's.
     starts.notified().await;
 
     late.send(false).unwrap();
@@ -708,8 +699,6 @@ async fn a_row_cancelled_while_its_child_waits_ends_the_wait() {
     switch.send(false).unwrap();
     in_state(&owner, FiberState::Pending).await;
     switch.send(true).unwrap();
-    // The re-apply reports right before it mounts, so the generation is
-    // taken away either with the wait about to start or with it running.
     starts.notified().await;
     switch.send(false).unwrap();
 
@@ -755,8 +744,6 @@ async fn a_row_cancelled_while_its_child_waits_ends_the_wait() {
     agent.close().await.unwrap();
 }
 
-/// Two branches of one Session carry the same faulty plugin: the findings are
-/// told apart by the branch they name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn findings_name_their_branch() {
     let mut b = builder();
@@ -849,10 +836,6 @@ async fn optional_reads_are_allowed_and_undeclared_required_reads_are_reported()
     }
 }
 
-/// A reader whose provider withdraws after the read keeps the access but loses
-/// the resolved dependency. Each plugin is checked once, by its innermost
-/// scope: the reader's branch reports its `Pending` state and the lost
-/// generation, and the required provider that left the tree is reported too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reads_of_a_withdrawn_generation_are_reported() {
     let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -999,8 +982,6 @@ impl DynPlugin for UndeclaredReader {
     }
 }
 
-/// Provides the marker until the test arms it, after creation, and then
-/// closes itself.
 struct WithdrawnProvider {
     marker: Key<Marker>,
     armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1026,7 +1007,6 @@ impl DynPlugin for WithdrawnProvider {
     }
 }
 
-/// Declares the marker and reads it once.
 struct DeclaredReader {
     marker: Key<Marker>,
 }
@@ -1167,8 +1147,6 @@ async fn initialization_preserves_each_distinct_cleanup_failure_once() {
 }
 
 struct Marker;
-/// Provides `Marker` under its Session's key and reads the marker of the
-/// first Session that loaded a probe.
 struct ScopeProbe {
     provide: Option<Key<Marker>>,
     read: std::sync::Arc<std::sync::Mutex<Option<Key<Marker>>>>,
@@ -1285,7 +1263,7 @@ async fn closed_session_and_branch_subtrees_leave_no_plugins_or_bindings() {
         let counts = (diagnostics.plugins.len(), diagnostics.bindings.len());
         assert_eq!(*baseline.get_or_insert(counts), counts, "round {round}");
     }
-    assert_eq!(baseline, Some((19, 8)));
+    assert_eq!(baseline, Some((20, 8)));
     agent.close().await.unwrap();
 }
 
@@ -1312,7 +1290,6 @@ impl Plugin for UnawaitedChild {
         Ok(())
     }
 }
-/// Pending until a never-provided gate opens when `pending` is set.
 impl DynPlugin for NamedCapability {
     fn name(&self) -> &str {
         self.name

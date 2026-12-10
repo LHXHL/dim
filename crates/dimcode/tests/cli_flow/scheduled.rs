@@ -1,5 +1,3 @@
-//! `dimcode scheduled ...` and the `/scheduled` panel: the Scheduler area
-//! through its adapter, over the public wire.
 use super::*;
 use std::sync::mpsc;
 
@@ -195,7 +193,6 @@ fn hello(wire: &mut Wire) {
     ]);
 }
 
-/// One run as the owner reports it.
 fn run(state: &str, detail: &str, ended: &str) -> Value {
     json!({
         "run_id": format!("run-{ended}"),
@@ -209,8 +206,6 @@ fn run(state: &str, detail: &str, ended: &str) -> Value {
     })
 }
 
-/// One job as `schedule.list` reports it: the record, its target, its next
-/// window and its last run (Scheduler A.1, A.3).
 fn job(id: &str, name: &str, revision: i64, enabled: bool, last_run: Value) -> Value {
     json!({
         "id": id,
@@ -226,7 +221,6 @@ fn job(id: &str, name: &str, revision: i64, enabled: bool, last_run: Value) -> V
     })
 }
 
-/// One job that delivers into a Session branch (Scheduler §2.1).
 fn session_job(id: &str, name: &str, revision: i64, enabled: bool, last_run: Value) -> Value {
     let mut job = job(id, name, revision, enabled, last_run);
     job["target"] = json!({"kind": "session", "session_id": "session-1",
@@ -241,7 +235,6 @@ fn jobs(enabled: bool) -> Value {
     ]})
 }
 
-/// The same two jobs, with job-1 delivering into a Session branch.
 fn session_jobs(enabled: bool) -> Value {
     json!({"jobs": [
         session_job("job-1", "nightly", 3, enabled, run("delivered", "", "2026-11-01T09:00:12.000Z")),
@@ -249,7 +242,6 @@ fn session_jobs(enabled: bool) -> Value {
     ]})
 }
 
-/// The jobs after another writer saved job-1: its revision moved on.
 fn newer_jobs() -> Value {
     json!({"jobs": [
         job("job-1", "nightly", 4, true, run("delivered", "", "2026-11-01T09:00:12.000Z")),
@@ -302,8 +294,6 @@ fn scheduled_list_prints_the_jobs_and_their_runs() {
     );
 }
 
-/// A delete the owner refuses as a conflict wrote nothing: the command says
-/// so and fails, as a conflicting save does.
 #[test]
 fn scheduled_remove_reports_a_conflict() {
     let home = Home::new();
@@ -314,7 +304,6 @@ fn scheduled_remove_reports_a_conflict() {
             "code":-32000,
             "message":"The jobs changed; read them before deleting",
             "data":{"appError":"schedule_conflict"}}}));
-        // The adapter reads the jobs again after the conflict.
         let request = wire.read("schedule.list");
         wire.reply(&request, jobs(true));
     });
@@ -332,8 +321,6 @@ fn scheduled_remove_reports_a_conflict() {
     );
 }
 
-/// An interactive edit needs a terminal; the error names the twin, which for
-/// a job takes the id and a path.
 #[test]
 fn scheduled_edit_refuses_stdin_that_is_not_a_terminal() {
     let home = Home::new();
@@ -359,8 +346,6 @@ fn scheduled_edit_refuses_stdin_that_is_not_a_terminal() {
     assert!(stderr.contains("scheduled set ID PATH"), "{stderr}");
 }
 
-/// The scheduler's answer to a failed read that follows an applied action:
-/// an error the client reports as the read error.
 fn read_failed(wire: &mut Wire, request: &Value) {
     wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
         "code":-32000,
@@ -428,8 +413,6 @@ fn scheduled_keeps_the_owners_answer_when_the_read_back_fails() {
     );
 }
 
-/// A remove the daemon accepted exits 0 when the read that follows fails,
-/// with the action's line on stdout and the read error on stderr.
 #[test]
 fn scheduled_remove_exits_zero_when_the_read_back_fails() {
     let home = Home::new();
@@ -458,9 +441,6 @@ fn scheduled_remove_exits_zero_when_the_read_back_fails() {
     );
 }
 
-/// An enable or a disable the daemon accepted reports its line even when the
-/// read that follows fails: the line names the id, the read error goes to
-/// stderr, and the exit stays 0.
 #[test]
 fn scheduled_enable_and_disable_report_the_line_when_the_read_back_fails() {
     for enabled in [true, false] {
@@ -553,11 +533,8 @@ fn scheduled_history_says_when_the_job_has_not_run() {
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "No run yet.\n");
 }
 
-/// A job's name and a run's reason are the owner's text, and the model can
-/// name a job with an escape sequence: each surface prints it made safe.
 #[test]
 fn scheduled_prints_owner_text_without_escape_sequences() {
-    // `run`: the name in the note, and the run's own state and detail.
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         hello(wire);
@@ -590,7 +567,6 @@ fn scheduled_prints_owner_text_without_escape_sequences() {
         "{stdout:?}"
     );
 
-    // `add`: the name the owner saved.
     let home = Home::new();
     let path = home.0.join("new.json");
     let document = json!({
@@ -625,7 +601,6 @@ fn scheduled_prints_owner_text_without_escape_sequences() {
         "{stdout:?}"
     );
 
-    // `history`: the run lines the owner recorded.
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         hello(wire);
@@ -655,8 +630,6 @@ fn scheduled_prints_owner_text_without_escape_sequences() {
     );
 }
 
-/// The document `set` writes for a job: the fields `schedule.save` takes, as
-/// the job reported them.
 fn edited_document() -> Value {
     json!({
         "enabled": true,
@@ -672,8 +645,6 @@ fn scheduled_set_writes_a_job_with_the_revision_read_before_it() {
     let home = Home::new();
     let path = home.0.join("job.json");
     fs::write(&path, serde_json::to_string(&edited_document()).unwrap()).unwrap();
-    // Only the member the draft changed travels, with the id and the
-    // revision.
     let expected = json!({
         "job": {
             "id": "job-1",
@@ -686,7 +657,6 @@ fn scheduled_set_writes_a_job_with_the_revision_read_before_it() {
         hello(wire);
         let request = wire.read("schedule.list");
         wire.reply(&request, jobs(true));
-        // The adapter reads the job again before it diffs the draft.
         let request = wire.read("schedule.list");
         wire.reply(&request, jobs(true));
         let request = wire.read("schedule.save");
@@ -716,8 +686,6 @@ fn scheduled_set_writes_a_job_with_the_revision_read_before_it() {
     );
 }
 
-/// A job's editable members as `schedule.list` reports them: the base of a
-/// draft that changes one of them.
 fn job_document() -> Value {
     json!({
         "enabled": true,
@@ -727,20 +695,16 @@ fn job_document() -> Value {
     })
 }
 
-/// A member the draft deleted cannot be cleared through the owner's patch:
-/// the write is refused before it is sent, and the refusal names the member.
 #[test]
 fn scheduled_set_refuses_a_deleted_member_the_owner_cannot_clear() {
     let home = Home::new();
     let path = home.0.join("job.json");
-    // The stored job has a target; the draft leaves it out.
     let listed = || jobs(true);
     fs::write(&path, serde_json::to_string(&job_document()).unwrap()).unwrap();
     let daemon = home.daemon(move |wire| {
         hello(wire);
         let request = wire.read("schedule.list");
         wire.reply(&request, listed());
-        // The adapter reads the job again and refuses: no save is sent.
         let request = wire.read("schedule.list");
         wire.reply(&request, listed());
         let mut line = String::new();
@@ -761,8 +725,6 @@ fn scheduled_set_refuses_a_deleted_member_the_owner_cannot_clear() {
     assert!(stderr.contains("Your text is kept in"), "{stderr}");
 }
 
-/// The revision moved between the read that supplied the draft and the
-/// save's re-read: the command refuses and sends no save.
 #[test]
 fn scheduled_set_refuses_a_revision_that_moved_before_the_write() {
     let home = Home::new();
@@ -772,7 +734,6 @@ fn scheduled_set_refuses_a_revision_that_moved_before_the_write() {
         hello(wire);
         let request = wire.read("schedule.list");
         wire.reply(&request, jobs(true));
-        // Another writer moved the job on before the save's re-read.
         let request = wire.read("schedule.list");
         wire.reply(&request, newer_jobs());
         let mut line = String::new();
@@ -797,8 +758,6 @@ fn scheduled_set_refuses_a_revision_that_moved_before_the_write() {
     assert!(stderr.contains("Your text is kept in"), "{stderr}");
 }
 
-/// The job already holds what the draft says at the save's re-read: the
-/// patch is empty, so the command refuses and sends no save.
 #[test]
 fn scheduled_set_refuses_a_patch_that_changes_nothing() {
     let home = Home::new();
@@ -808,8 +767,6 @@ fn scheduled_set_refuses_a_patch_that_changes_nothing() {
         hello(wire);
         let request = wire.read("schedule.list");
         wire.reply(&request, jobs(true));
-        // The job gained the draft's prompt and target since the draft was
-        // read.
         let mut job = job("job-1", "nightly", 3, true, Value::Null);
         job["prompt"] = json!("Summarize the day in one line.");
         job["target"] = json!({"kind": "launch", "cwd": "/elsewhere", "max_run_minutes": 60});
@@ -837,8 +794,6 @@ fn scheduled_set_refuses_a_patch_that_changes_nothing() {
     assert!(stderr.contains("Your text is kept in"), "{stderr}");
 }
 
-/// The job is gone at the save's re-read: the command refuses and sends no
-/// save.
 #[test]
 fn scheduled_set_refuses_a_job_that_is_gone_at_the_re_read() {
     let home = Home::new();
@@ -872,8 +827,6 @@ fn scheduled_set_refuses_a_job_that_is_gone_at_the_re_read() {
     assert!(stderr.contains("Your text is kept in"), "{stderr}");
 }
 
-/// A session target is replaced whole: a draft that turns it into a launch
-/// target sends that one target, not the fields it used to hold.
 #[test]
 fn scheduled_set_sends_a_whole_target_when_it_changes() {
     let home = Home::new();
@@ -920,9 +873,6 @@ fn scheduled_set_sends_a_whole_target_when_it_changes() {
     );
 }
 
-/// A stale revision on `set` states the owner's fact and where the text is,
-/// and nothing a surface adds: the panel's next-edit sentence belongs to
-/// the panel, not to the command line.
 #[test]
 fn scheduled_set_reports_a_conflict_without_the_panels_sentences() {
     let home = Home::new();
@@ -939,7 +889,6 @@ fn scheduled_set_reports_a_conflict_without_the_panels_sentences() {
             "code":-32000,
             "message":"The job changed; read it before updating",
             "data":{"appError":"schedule_conflict"}}}));
-        // The conflict wrote nothing, so the jobs are read again.
         let request = wire.read("schedule.list");
         wire.reply(&request, newer_jobs());
     });
@@ -961,8 +910,6 @@ fn scheduled_set_reports_a_conflict_without_the_panels_sentences() {
     assert!(!stderr.contains("Your next add"), "{stderr}");
 }
 
-/// A conflict whose re-read fails is still a conflict: the command says
-/// what changed, why the area cannot be shown, and where the text is.
 #[test]
 fn scheduled_set_reports_a_conflict_when_the_re_read_fails() {
     let home = Home::new();
@@ -979,7 +926,6 @@ fn scheduled_set_reports_a_conflict_when_the_re_read_fails() {
             "code":-32000,
             "message":"The job changed; read it before updating",
             "data":{"appError":"schedule_conflict"}}}));
-        // The conflict wrote nothing; the read that would show the jobs fails.
         let request = wire.read("schedule.list");
         read_failed(wire, &request);
     });
@@ -1000,8 +946,6 @@ fn scheduled_set_reports_a_conflict_when_the_re_read_fails() {
     assert!(stderr.contains("Your text is kept in"), "{stderr}");
 }
 
-/// `scheduled edit ID` opens the job's own document in the editor and
-/// writes it at the revision the listing reported.
 #[test]
 fn scheduled_edit_writes_what_the_editor_leaves() {
     let home = Home::new();
@@ -1014,7 +958,6 @@ fn scheduled_edit_writes_what_the_editor_leaves() {
         hello(wire);
         let request = wire.read("schedule.list");
         wire.reply(&request, jobs(true));
-        // The adapter reads the job again before it diffs the draft.
         let request = wire.read("schedule.list");
         wire.reply(&request, jobs(true));
         let request = wire.read("schedule.save");
@@ -1104,8 +1047,6 @@ fn scheduled_add_reads_a_job_from_a_file_and_from_stdin() {
     }
 }
 
-/// A daemon that does not advertise `schedule.save` refuses an add before it
-/// reads the input it was given.
 #[test]
 fn scheduled_add_is_refused_before_stdin_is_read() {
     let home = Home::new();
@@ -1124,7 +1065,6 @@ fn scheduled_add_is_refused_before_stdin_is_read() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // The write end stays open and nothing is written: a read would wait.
     let _stdin = child.stdin.take();
     let output = wait(child);
     daemon.join().unwrap();
@@ -1137,8 +1077,6 @@ fn scheduled_add_is_refused_before_stdin_is_read() {
     );
 }
 
-/// A daemon that does not advertise `schedule.save` refuses a set before it
-/// reads the input it was given.
 #[test]
 fn scheduled_set_is_refused_before_stdin_is_read() {
     let home = Home::new();
@@ -1157,7 +1095,6 @@ fn scheduled_set_is_refused_before_stdin_is_read() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // The write end stays open and nothing is written: a read would wait.
     let _stdin = child.stdin.take();
     let output = wait(child);
     daemon.join().unwrap();
@@ -1197,9 +1134,6 @@ fn scheduled_commands_refuse_a_daemon_that_does_not_advertise_them() {
     }
 }
 
-/// A daemon that serves the read but not the kind's method is refused by
-/// name: the sentence says which kind is missing, not that the area is
-/// unmanageable, and the refusal is made before anything is sent.
 #[test]
 fn scheduled_remove_names_the_kind_the_daemon_cannot_serve() {
     let home = Home::new();
@@ -1226,8 +1160,6 @@ fn scheduled_remove_names_the_kind_the_daemon_cannot_serve() {
     );
 }
 
-/// `/scheduled` lists the jobs with their schedule, state, next window and
-/// last outcome, and every kind calls the method its design names.
 #[test]
 fn tui_scheduled_panel_lists_and_manages_jobs() {
     let home = Home::new();
@@ -1253,7 +1185,6 @@ fn tui_scheduled_panel_lists_and_manages_jobs() {
         wait_shown.recv_timeout(PATIENCE).unwrap();
         let request = wire.read("schedule.list");
         wire.reply(&request, session_jobs(true));
-        // Enter pauses the selected job.
         let request = wire.read("schedule.set_enabled");
         assert_eq!(
             request["params"],
@@ -1262,14 +1193,11 @@ fn tui_scheduled_panel_lists_and_manages_jobs() {
         wire.reply(&request, json!({"job": session_job("job-1", "nightly", 3, false, Value::Null)}));
         let request = wire.read("schedule.list");
         wire.reply(&request, session_jobs(false));
-        // Ctrl+T runs it now, and the message reports the owner's answer.
         let request = wire.read("schedule.run_now");
         assert_eq!(request["params"], json!({"job_id": "job-1"}));
         wire.reply(&request, run("delivering", "", "2026-11-01T10:00:00.000Z"));
         let request = wire.read("schedule.list");
         wire.reply(&request, session_jobs(false));
-        // Tab asks for the job's history: the adapter names the job from the
-        // catalog it reads first.
         let request = wire.read("schedule.list");
         wire.reply(&request, session_jobs(false));
         let request = wire.read("schedule.history");
@@ -1278,13 +1206,11 @@ fn tui_scheduled_panel_lists_and_manages_jobs() {
             &request,
             json!({"runs": [run("delivered", "", "2026-11-01T09:00:12.000Z")]}),
         );
-        // Ctrl+X asks, Enter removes.
         let request = wire.read("schedule.delete");
         assert_eq!(request["params"], json!({"job_id": "job-1"}));
         wire.reply(&request, json!({"job_id": "job-1"}));
         let request = wire.read("schedule.list");
         wire.reply(&request, json!({"jobs": [job("job-2", "release", 7, false, Value::Null)]}));
-        // /schedule is the panel's alias: it reads the area again.
         let request = wire.read("schedule.list");
         wire.reply(&request, json!({"jobs": [job("job-2", "release", 7, false, Value::Null)]}));
         let mut line = String::new();
@@ -1311,7 +1237,6 @@ fn tui_scheduled_panel_lists_and_manages_jobs() {
     terminal.raw(b"\x1b");
     terminal.until_gone("Recent runs of nightly");
     terminal.raw(b"\x18");
-    // The hint's parts are painted separately: assert one contiguous run.
     terminal.until("nightly? Enter confirm");
     terminal.raw(b"\r");
     terminal.until("Removed nightly.");
@@ -1325,8 +1250,6 @@ fn tui_scheduled_panel_lists_and_manages_jobs() {
     daemon.join().unwrap();
 }
 
-/// An editor that adds a prompt to whatever document it is given: what new
-/// and existing jobs need to be written.
 fn editor(home: &Home, name: &str, script: &str) -> PathBuf {
     let path = home.0.join(name);
     fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -1348,8 +1271,6 @@ const EDITS_THE_PROMPT: &str = "case \"$(cat \"$1\")\" in\n\
     *) printf '%s' '{\"name\":\"example\",\"prompt\":\"New.\",\"schedule\":{\"every_minutes\":60},\"target\":{\"kind\":\"launch\",\"cwd\":\"/workspace\",\"max_run_minutes\":60}}' > \"$1\";;\n\
     esac";
 
-/// Ctrl+E opens the job's document, Ctrl+N the create document, and each
-/// writes with the method its kind names, in both terminal modes.
 #[test]
 fn tui_scheduled_panel_edits_and_creates_jobs() {
     for fullscreen in [false, true] {
@@ -1377,8 +1298,6 @@ fn tui_scheduled_panel_edits_and_creates_jobs() {
             wait_shown.recv_timeout(PATIENCE).unwrap();
             let request = wire.read("schedule.list");
             wire.reply(&request, jobs(true));
-            // Ctrl+E writes the job's own document at its revision; the
-            // adapter reads the job again before it diffs the draft.
             let request = wire.read("schedule.list");
             wire.reply(&request, jobs(true));
             let request = wire.read("schedule.save");
@@ -1388,7 +1307,6 @@ fn tui_scheduled_panel_edits_and_creates_jobs() {
             wire.reply(&request, json!({"job": job("job-1", "nightly", 4, true, Value::Null)}));
             let request = wire.read("schedule.list");
             wire.reply(&request, jobs(true));
-            // Ctrl+N writes a new job, with no revision.
             let request = wire.read("schedule.save");
             assert_eq!(request["params"].get("revision"), None);
             assert_eq!(request["params"]["job"]["name"], "example");
@@ -1396,8 +1314,6 @@ fn tui_scheduled_panel_edits_and_creates_jobs() {
             wire.reply(&request, json!({"job": job("job-3", "example", 1, true, Value::Null)}));
             let request = wire.read("schedule.list");
             wire.reply(&request, jobs(true));
-            // Tab asks for the history in this mode too: the adapter names
-            // the job from the catalog it reads first.
             let request = wire.read("schedule.list");
             wire.reply(&request, jobs(true));
             let request = wire.read("schedule.history");
@@ -1406,7 +1322,6 @@ fn tui_scheduled_panel_edits_and_creates_jobs() {
                 &request,
                 json!({"runs": [run("delivered", "", "2026-11-01T09:00:12.000Z")]}),
             );
-            // Ctrl+X asks, Enter removes.
             let request = wire.read("schedule.delete");
             assert_eq!(request["params"], json!({"job_id": "job-1"}));
             wire.reply(&request, json!({"job_id": "job-1"}));
@@ -1431,7 +1346,6 @@ fn tui_scheduled_panel_edits_and_creates_jobs() {
         terminal.raw(b"\x1b");
         terminal.until_gone("Recent runs of nightly");
         terminal.raw(b"\x18");
-        // The hint's parts are painted separately: assert one contiguous run.
         terminal.until("nightly? Enter confirm");
         terminal.raw(b"\r");
         terminal.until("Removed nightly.");
@@ -1443,8 +1357,6 @@ fn tui_scheduled_panel_edits_and_creates_jobs() {
     }
 }
 
-/// A stale revision writes nothing, says so, reads the area again, and the
-/// next edit opens the stored job, in both terminal modes.
 #[test]
 fn tui_scheduled_panel_keeps_the_users_text_when_the_revision_is_stale() {
     for fullscreen in [false, true] {
@@ -1472,7 +1384,6 @@ fn tui_scheduled_panel_keeps_the_users_text_when_the_revision_is_stale() {
             wait_shown.recv_timeout(PATIENCE).unwrap();
             let request = wire.read("schedule.list");
             wire.reply(&request, jobs(true));
-            // The adapter reads the job again before it diffs the draft.
             let request = wire.read("schedule.list");
             wire.reply(&request, jobs(true));
             let request = wire.read("schedule.save");
@@ -1481,12 +1392,8 @@ fn tui_scheduled_panel_keeps_the_users_text_when_the_revision_is_stale() {
                 "code":-32000,
                 "message":"The job changed; read it before updating",
                 "data":{"appError":"schedule_conflict"}}}));
-            // The conflict writes nothing, so the adapter reads the area
-            // again, and the panel moves to the newer revision.
             let request = wire.read("schedule.list");
             wire.reply(&request, newer_jobs());
-            // The next edit opens the stored job at that revision, not the
-            // rejected text, and the adapter reads the job again to diff it.
             let request = wire.read("schedule.list");
             wire.reply(&request, newer_jobs());
             let request = wire.read("schedule.save");
@@ -1518,8 +1425,6 @@ fn tui_scheduled_panel_keeps_the_users_text_when_the_revision_is_stale() {
     }
 }
 
-/// A delete the owner refuses as a conflict writes nothing, says so, and
-/// shows the jobs as they now are.
 #[test]
 fn tui_scheduled_panel_reports_a_conflict_on_remove() {
     let home = Home::new();
@@ -1545,14 +1450,12 @@ fn tui_scheduled_panel_reports_a_conflict_on_remove() {
         wait_shown.recv_timeout(PATIENCE).unwrap();
         let request = wire.read("schedule.list");
         wire.reply(&request, jobs(true));
-        // Ctrl+X, Enter: the delete races a tool save.
         let request = wire.read("schedule.delete");
         assert_eq!(request["params"], json!({"job_id": "job-1"}));
         wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
             "code":-32000,
             "message":"The jobs changed; read them before deleting",
             "data":{"appError":"schedule_conflict"}}}));
-        // The conflict wrote nothing, so the jobs are read again.
         let request = wire.read("schedule.list");
         wire.reply(&request, json!({"jobs": [
             job("job-1", "nightly", 4, true, run("delivered", "", "2026-11-01T09:00:12.000Z")),
@@ -1572,8 +1475,6 @@ fn tui_scheduled_panel_reports_a_conflict_on_remove() {
     terminal.until("nightly? Enter confirm");
     terminal.raw(b"\r");
     terminal.until("The job changed since it was read; nothing was removed.");
-    // The job is still listed at the revision the read reported: asking
-    // again names it.
     terminal.raw(b"\x18");
     terminal.until("nightly? Enter confirm");
     terminal.raw(b"\x1b");
@@ -1585,9 +1486,6 @@ fn tui_scheduled_panel_reports_a_conflict_on_remove() {
     daemon.join().unwrap();
 }
 
-/// At 80 columns the Scheduler's keys wrap above the bottom border, so every
-/// key stays visible, and the remove confirmation for a long name is drawn
-/// whole, in both terminal modes.
 #[test]
 fn tui_scheduled_panel_shows_every_key_and_confirmation_at_80_columns() {
     for fullscreen in [false, true] {
@@ -1644,10 +1542,6 @@ fn tui_scheduled_panel_shows_every_key_and_confirmation_at_80_columns() {
         shown.send(()).unwrap();
         terminal.write(b"/scheduled\r");
         terminal.until("every 60 minutes");
-        // Every key is drawn, wrapped above the border at this width. A key
-        // and its action are painted as separate spans, so each is asserted
-        // on its own; a frame redraws the same hint, so each search starts
-        // anywhere in the transcript.
         for key in [
             "Enter", "Ctrl+E", "Ctrl+R", "Ctrl+N", "Ctrl+X", "Ctrl+T", "Tab", "Esc",
         ] {
@@ -1660,21 +1554,16 @@ fn tui_scheduled_panel_shows_every_key_and_confirmation_at_80_columns() {
         }
         terminal.raw(b"\x18");
         terminal.until("a job whose name is rather long? Enter confirm");
-        // Esc cancels the confirmation.
         terminal.raw(b"\x1b");
         terminal.until_gone("a job whose name is rather long? Enter confirm");
-        // A sixty-cell name wraps the confirmation across rows; the keys and
-        // their actions are drawn whole, never cut.
         terminal.raw(b"\x1b[B");
         terminal.until("Disabled: session_closed at 2026-11-01T08:00:00.000Z.");
         terminal.raw(b"\x18");
-        // The confirmation names the selected job, then its keys.
         terminal.until("sixty cells wide to wrap it well?");
         terminal.until("Enter");
         terminal.until(" confirm");
         terminal.until("Esc");
         terminal.until(" cancel");
-        // A second Esc closes the panel.
         terminal.raw(b"\x1b");
         terminal.until_gone("sixty cells wide to wrap it well?");
         terminal.leave_command_bar();
@@ -1685,8 +1574,6 @@ fn tui_scheduled_panel_shows_every_key_and_confirmation_at_80_columns() {
     }
 }
 
-/// A create the owner refuses keeps the user's text, and the next Ctrl+N
-/// writes that same text again with no revision, in both terminal modes.
 #[test]
 fn tui_scheduled_panel_keeps_the_users_text_when_a_create_is_refused() {
     for fullscreen in [false, true] {
@@ -1714,7 +1601,6 @@ fn tui_scheduled_panel_keeps_the_users_text_when_a_create_is_refused() {
             wait_shown.recv_timeout(PATIENCE).unwrap();
             let request = wire.read("schedule.list");
             wire.reply(&request, jobs(true));
-            // Ctrl+N: the owner refuses the create.
             let request = wire.read("schedule.save");
             assert_eq!(request["params"].get("revision"), None);
             let edited = request["params"]["job"].clone();
@@ -1723,7 +1609,6 @@ fn tui_scheduled_panel_keeps_the_users_text_when_a_create_is_refused() {
                 "code":-32000,
                 "message":"The job is not acceptable",
                 "data":{"appError":"schedule_invalid"}}}));
-            // The next Ctrl+N writes the same text again, with no revision.
             let request = wire.read("schedule.save");
             assert_eq!(request["params"].get("revision"), None);
             assert_eq!(request["params"]["job"], edited);
@@ -1753,9 +1638,6 @@ fn tui_scheduled_panel_keeps_the_users_text_when_a_create_is_refused() {
     }
 }
 
-/// A refused edit keeps its text for its own job: editing another job after
-/// the refusal opens that job's document, and coming back reopens the kept
-/// text at the revision it was read at.
 #[test]
 fn tui_scheduled_panel_keeps_a_refused_edit_for_its_own_job() {
     let home = Home::new();
@@ -1799,8 +1681,6 @@ fn tui_scheduled_panel_keeps_a_refused_edit_for_its_own_job() {
         wait_shown.recv_timeout(PATIENCE).unwrap();
         let request = wire.read("schedule.list");
         wire.reply(&request, jobs(true));
-        // Ctrl+E on the first job: the owner refuses the invalid cron. The
-        // adapter reads the job again before it diffs the draft.
         let request = wire.read("schedule.list");
         wire.reply(&request, jobs(true));
         let request = wire.read("schedule.save");
@@ -1814,8 +1694,6 @@ fn tui_scheduled_panel_keeps_a_refused_edit_for_its_own_job() {
             "code":-32000,
             "message":"Invalid cron expression or time zone",
             "data":{"appError":"schedule_invalid"}}}));
-        // Ctrl+E on the second job: a fresh document for that job, written
-        // with its own id and revision.
         let request = wire.read("schedule.list");
         wire.reply(&request, jobs(true));
         let request = wire.read("schedule.save");
@@ -1825,7 +1703,6 @@ fn tui_scheduled_panel_keeps_a_refused_edit_for_its_own_job() {
         wire.reply(&request, json!({"job": job("job-2", "release", 8, false, Value::Null)}));
         let request = wire.read("schedule.list");
         wire.reply(&request, jobs(true));
-        // Back on the first job: its kept text reopens at its own revision.
         let request = wire.read("schedule.list");
         wire.reply(&request, jobs(true));
         let request = wire.read("schedule.save");
@@ -1848,11 +1725,9 @@ fn tui_scheduled_panel_keeps_a_refused_edit_for_its_own_job() {
     terminal.raw(b"\x05");
     terminal.until("Invalid cron expression or time zone");
     terminal.until("kept in");
-    // The second job's edit is its own document, not the kept text.
     terminal.raw(b"\x1b[B");
     terminal.raw(b"\x05");
     terminal.until("Saved release.");
-    // The first job's edit opens the text the owner refused.
     terminal.raw(b"\x1b[A");
     terminal.raw(b"\x05");
     terminal.until("Saved nightly.");
@@ -1873,13 +1748,9 @@ fn tui_scheduled_panel_keeps_a_refused_edit_for_its_own_job() {
     daemon.join().unwrap();
 }
 
-/// A job the owner named with an escape sequence, a newline and a tab stays
-/// on one line wherever the name is drawn: the command line's columns, the
-/// panel's row and the remove confirmation.
 #[test]
 fn scheduled_draws_a_job_name_on_one_line() {
     const NAME: &str = "evil\u{1b}[2J\nx\ty";
-    // The command line's columns: one line per job, no escape sequence.
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         hello(wire);
@@ -1900,7 +1771,6 @@ fn scheduled_draws_a_job_name_on_one_line() {
         String::from_utf8(output.stdout).unwrap(),
         "job-1\tevil x y\tevery 60 minutes\tenabled\t2026-11-02T09:00:00.000Z\t—\tlaunch /workspace\n"
     );
-    // The panel's row and the confirmation it asks in.
     let home = Home::new();
     let (shown, wait_shown) = mpsc::channel();
     let daemon = home.daemon(move |wire| {
@@ -1938,7 +1808,6 @@ fn scheduled_draws_a_job_name_on_one_line() {
     terminal.write(b"/scheduled\r");
     terminal.until("evil x y");
     terminal.raw(b"\x18");
-    // The hint's parts are painted separately: assert one contiguous run.
     terminal.until("evil x y? Enter confirm");
     assert!(
         !terminal.transcript.contains("[2J"),
@@ -1953,9 +1822,6 @@ fn scheduled_draws_a_job_name_on_one_line() {
     daemon.join().unwrap();
 }
 
-/// A create the owner accepted whose answer does not parse is applied work,
-/// not a refusal: the draft's file goes, and the next Ctrl+N opens a fresh
-/// document instead of the text the user wrote.
 #[test]
 fn tui_scheduled_panel_reports_an_unreadable_create_reply_as_applied() {
     let home = Home::new();
@@ -1992,14 +1858,11 @@ fn tui_scheduled_panel_reports_an_unreadable_create_reply_as_applied() {
         wait_shown.recv_timeout(PATIENCE).unwrap();
         let request = wire.read("schedule.list");
         wire.reply(&request, jobs(true));
-        // Ctrl+N: the owner wrote the job, and its answer has no job object.
         let request = wire.read("schedule.save");
         assert_eq!(request["params"].get("revision"), None);
         wire.reply(&request, json!({}));
-        // The read that reports the jobs still works.
         let request = wire.read("schedule.list");
         wire.reply(&request, jobs(true));
-        // The next Ctrl+N writes a fresh document, not the one just saved.
         let request = wire.read("schedule.save");
         assert_eq!(request["params"].get("revision"), None);
         wire.reply(&request, json!({"job": job("job-3", "attempt", 1, true, Value::Null)}));
@@ -2016,11 +1879,8 @@ fn tui_scheduled_panel_reports_an_unreadable_create_reply_as_applied() {
     terminal.write(b"/scheduled\r");
     terminal.until("every 60 minutes");
     terminal.raw(b"\x0e");
-    // The parse error is the read error, and the line still says what was
-    // done.
     terminal.until("Added.");
     terminal.until("schedule.save:");
-    // The panel keeps no view, so Ctrl+R reads the jobs again.
     terminal.raw(b"\x12");
     terminal.until("every 60 minutes");
     terminal.raw(b"\x0e");
@@ -2042,8 +1902,6 @@ fn tui_scheduled_panel_reports_an_unreadable_create_reply_as_applied() {
     daemon.join().unwrap();
 }
 
-/// A daemon without the Scheduler's methods leaves the panel open on the
-/// unsupported-daemon sentence rather than an empty list.
 #[test]
 fn tui_scheduled_panel_says_when_the_daemon_cannot_manage_it() {
     let home = Home::new();
@@ -2084,10 +1942,6 @@ fn tui_scheduled_panel_says_when_the_daemon_cannot_manage_it() {
     daemon.join().unwrap();
 }
 
-/// A held input with source raw blocks, such as a scheduled delivery, is
-/// outside the user queue, so neither send now nor `Esc` then `Enter`
-/// withdraws it. The test pins that the two keys agree: each stops the run and
-/// submits only the typed draft, and the automatic input stays pending.
 #[test]
 fn a_held_scheduled_input_is_left_by_send_now_and_by_escape_then_enter() {
     let mut seen = Vec::new();
@@ -2135,8 +1989,6 @@ fn a_held_scheduled_input_is_left_by_send_now_and_by_escape_then_enter() {
                     method => panic!("unexpected opening request: {method}"),
                 }
             }
-            // Past the opening the polls answer themselves, so only the
-            // operator's own commands are left to read.
             wire.2 = true;
             let submit = loop {
                 let request = wire.read_any();

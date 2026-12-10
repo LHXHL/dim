@@ -1,5 +1,3 @@
-//! `dimcode skills list|enable|disable|reload` and the `/skills` panel: one
-//! management area through its adapter, over the public wire.
 use super::*;
 use std::sync::mpsc;
 
@@ -111,8 +109,6 @@ fn catalog(enabled: bool) -> Value {
     })
 }
 
-/// The catalog a daemon serves before each entry reports its source: the
-/// same reply in every other field, as `skills.catalog` answered it.
 fn older_catalog(enabled: bool) -> Value {
     let mut catalog = catalog(enabled);
     for entry in catalog["entries"].as_array_mut().unwrap() {
@@ -121,8 +117,6 @@ fn older_catalog(enabled: bool) -> Value {
     catalog
 }
 
-/// A daemon that reports no source is still toggled: what the user asked for
-/// is the change, and the read still names the entry.
 #[test]
 fn skills_enable_from_a_daemon_without_sources_reports_the_entry() {
     let home = Home::new();
@@ -162,9 +156,6 @@ fn skills_enable_from_a_daemon_without_sources_reports_the_entry() {
     );
 }
 
-/// A toggle the daemon accepted is done even when the read after it fails:
-/// the line names the id the user gave, since the read is what supplies the
-/// name, and the command exits 0.
 #[test]
 fn skills_enable_reports_the_toggle_when_the_read_after_it_fails() {
     let home = Home::new();
@@ -210,8 +201,6 @@ fn skills_enable_reports_the_toggle_when_the_read_after_it_fails() {
     assert!(stderr.contains("catalog unavailable"), "{stderr}");
 }
 
-/// A reload the daemon accepted is done even when the read after it fails:
-/// the owner rescanned the roots, so the command says so and exits 0.
 #[test]
 fn skills_reload_reports_the_rescan_when_the_read_after_it_fails() {
     let home = Home::new();
@@ -364,8 +353,6 @@ fn skills_commands_refuse_a_daemon_that_does_not_advertise_them() {
     }
 }
 
-/// A daemon that advertises the catalog alone lists Skills and refuses to
-/// change one: the adapter takes only the methods it was given.
 #[test]
 fn a_daemon_without_skill_enablement_lists_but_refuses_a_change() {
     let home = Home::new();
@@ -411,9 +398,6 @@ fn a_daemon_without_skill_enablement_lists_but_refuses_a_change() {
     );
 }
 
-/// Ctrl+R after a read that failed reads the area again: a daemon that
-/// serves only `skills.catalog` answers the retry, and the panel never asks
-/// for a rescan.
 #[test]
 fn tui_skills_panel_reads_again_after_a_failed_read() {
     let home = Home::new();
@@ -464,8 +448,6 @@ fn tui_skills_panel_reads_again_after_a_failed_read() {
     daemon.join().unwrap();
 }
 
-/// `/skills` opens the panel on the catalog and Tab toggles the selected
-/// entry; `/reload-skills` rescans without a panel and reports what it found.
 #[test]
 fn tui_skills_panel_lists_toggles_and_reloads() {
     let home = Home::new();
@@ -491,8 +473,6 @@ fn tui_skills_panel_lists_toggles_and_reloads() {
         }
         wait_shown.recv_timeout(PATIENCE).unwrap();
         let request = wire.read("skills.catalog");
-        // The panel works on the Session's workspace, not the directory the
-        // client started in.
         assert_eq!(request["params"]["cwd"], "/workspace");
         wire.reply(&request, catalog(true));
         let request = wire.read("skills.set_enabled");
@@ -533,8 +513,6 @@ fn tui_skills_panel_lists_toggles_and_reloads() {
     terminal.raw(b"\t");
     terminal.until("Disabled commit.");
     terminal.leave_command_bar();
-    // Esc alone stands: a byte arriving within the escape window would read
-    // as its modifier.
     terminal.write(b"/reload-skills\r");
     terminal.until("Reloaded Skills: 0 entries.");
     terminal.until("/w/old: unreadable");
@@ -544,8 +522,6 @@ fn tui_skills_panel_lists_toggles_and_reloads() {
     daemon.join().unwrap();
 }
 
-/// An empty area still rescans: reload belongs to the area, so Ctrl+R works
-/// with nothing to select.
 #[test]
 fn tui_skills_panel_reloads_an_empty_catalog() {
     let home = Home::new();
@@ -613,8 +589,6 @@ fn tui_skills_panel_reloads_an_empty_catalog() {
     daemon.join().unwrap();
 }
 
-/// A daemon without the Skills methods leaves the panel open on the
-/// unsupported-daemon error rather than an empty list.
 #[test]
 fn tui_skills_panel_says_when_the_daemon_cannot_manage_them() {
     let home = Home::new();

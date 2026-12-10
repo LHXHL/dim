@@ -3,7 +3,12 @@ use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
     host::*,
-    tool_registry::{ToolContribution, ToolRegistry, definition},
+    provider_service::{
+        CredentialReply, CredentialRequest, InvokeReply, InvokeRequest, MediaRouteReply,
+        MediaRouteRequest, PreferencesRequest, ProviderOperations, ProviderService, ResolveRequest,
+        RetainStartupRequest, SelectableReply, SelectableRequest, cancelled_on,
+    },
+    tool_registry::{AdoptionId, RunCall, ToolRegistry, definition},
 };
 use dim_agent_runtime::{BranchLifecycle, testing::branch_events, *};
 use dim_agent_types::*;
@@ -30,15 +35,9 @@ const PNG: &str =
 const REFERENCE: &str = "img:12c5f2d047c10416";
 const PROVIDER: &str = "176ea61e-7705-491f-b005-e2085d52b431";
 const GEMINI_PROVIDER: &str = "b5f2c4b6-31d6-4a9a-9f0b-7a3f0c1a2d64";
-/// A 1x1 GIF: a format Gemini does not take.
 const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
-/// A 1x1 WebP: a format only the compatible, Chat and Responses protocols take.
 const WEBP: &str = "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==";
-/// The two native xAI driver kinds. The built-in `xai` and `grok-build`
-/// providers route through the compatible protocol, so only a custom provider
-/// reaches these.
 const NATIVE_XAI: [&str; 2] = ["xai", "xai-responses"];
-/// The New API route whose model the reuse tests re-point.
 const ROUTED_PROVIDER: &str = "2b0f6f5c-6b8f-4a3e-9a02-5e5b1f9c7d31";
 
 fn image() -> ImageSource {
@@ -233,7 +232,10 @@ impl DynPlugin for CaptureHistory {
         Box::pin(async move {
             let identity = ctx.require_at(&self.identity)?;
             self.histories.lock().unwrap().insert(
-                (identity.session_id().clone(), identity.branch_id().clone()),
+                (
+                    identity.identity().session_id.clone(),
+                    identity.identity().branch_id.clone(),
+                ),
                 ctx.require_at(&self.timeline)?,
             );
             Ok(Effect::Done)
@@ -276,24 +278,100 @@ impl DynPlugin for ObserveSelection {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let selection = ctx.require::<ModelSelectionHost>()?;
-            let script = self.script.clone();
-            let observed = ModelSelectionHost::new(Arc::new(move |request, cancel| {
-                let selection = selection.clone();
-                let script = script.clone();
-                Box::pin(async move {
-                    let result = selection.resolve(request, cancel).await;
-                    script.selections.fetch_add(1, Ordering::SeqCst);
-                    result.map_err(|error| HostError::failed(error.to_string()))
-                })
+            let inner = ctx.require::<ProviderService>()?;
+            let observed = ProviderService::new(Arc::new(Observed {
+                inner,
+                script: self.script.clone(),
             }));
-            let ctx = ctx.isolate(
-                TypeKey::of::<ModelSelectionHost>(),
-                "fixture-image-selection",
-            );
+            let ctx = ctx.isolate(TypeKey::of::<ProviderService>(), "fixture-image-selection");
             ctx.provide(observed)?;
             self.modality.apply(&ctx).await
         })
+    }
+}
+
+struct Observed {
+    inner: Arc<ProviderService>,
+    script: Arc<Script>,
+}
+
+fn unobserved(operation: &str) -> HostError {
+    HostError::failed(format!("the image test does not observe {operation}"))
+}
+
+impl ProviderOperations for Observed {
+    fn resolve(
+        &self,
+        request: ResolveRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelSelection> {
+        let inner = self.inner.clone();
+        let script = self.script.clone();
+        Box::pin(async move {
+            let result = inner.resolve(request).await;
+            script.selections.fetch_add(1, Ordering::SeqCst);
+            result.map_err(|error| HostError::failed(error.to_string()))
+        })
+    }
+
+    fn preferences(
+        &self,
+        _request: PreferencesRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelSelection> {
+        Box::pin(async { Err(unobserved("preferences")) })
+    }
+
+    fn selectable(
+        &self,
+        request: SelectableRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, SelectableReply> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            inner
+                .selectable(request)
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))
+        })
+    }
+
+    fn invoke(
+        &self,
+        request: InvokeRequest,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, InvokeReply> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            inner
+                .invoke(request, cancelled_on(&cancel))
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))
+        })
+    }
+
+    fn retain_startup(
+        &self,
+        _request: RetainStartupRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ()> {
+        Box::pin(async { Err(unobserved("retainStartup")) })
+    }
+
+    fn media_route(
+        &self,
+        _request: MediaRouteRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, MediaRouteReply> {
+        Box::pin(async { Err(unobserved("mediaRoute")) })
+    }
+
+    fn credential(
+        &self,
+        _request: CredentialRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, CredentialReply> {
+        Box::pin(async { Err(unobserved("credential")) })
     }
 }
 
@@ -339,6 +417,10 @@ impl Fixture {
         );
         defaults::tool_host(&mut builder, Arc::new(ReadImage));
         names::register::<dim_modality::ModalityAdapterService>(builder.catalog_mut(), None);
+        dim_agent_runtime::names::register::<dim_modality::ModalityTargets>(
+            builder.catalog_mut(),
+            None,
+        );
         builder.catalog_mut().register_shared("modalityTargets");
         let observed = script.clone();
         builder.optional_plugin(move |names| {
@@ -413,17 +495,20 @@ impl Fixture {
         fixture
     }
     async fn rpc(&self, name: &str, params: Value) -> Value {
-        self.server
-            .service::<ManagementMethods>()
-            .unwrap()
-            .provider(name)
-            .unwrap()
-            .accept(name.into(), params, None, CancellationToken::new(), |_| {})
-            .unwrap()
-            .reply
-            .await
-            .unwrap()
-            .unwrap()
+        let methods = self.server.service::<ManagementMethods>().unwrap();
+        ManagementMethods::call(
+            &methods,
+            name.into(),
+            params,
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap()
+        .reply
+        .await
+        .unwrap()
+        .unwrap()
     }
     async fn configure(&self, model: Option<&str>) {
         self.configure_to(PROVIDER, model).await;
@@ -432,8 +517,6 @@ impl Fixture {
         let revision = self.rpc("modality.capabilities", json!({})).await["revision"].clone();
         self.rpc("modality.configure", json!({"expectedRevision":revision,"category":"image","operation":"understand","model":model.map(|id| json!({"providerId":provider,"modelId":id}))})).await;
     }
-    /// A custom provider of one native xAI driver kind, serving a vision
-    /// model on this fixture's endpoint.
     async fn native_xai(&self, driver: &str) -> String {
         let provider = uuid::Uuid::new_v4().to_string();
         let mut vision = CatalogCapabilities::with_limits(128_000, 1024);
@@ -448,9 +531,6 @@ impl Fixture {
         .await;
         provider
     }
-    /// Points the built-in `xai` provider at this fixture's endpoint: the
-    /// catalog entry serves xAI over the compatible protocol, so this keeps its
-    /// identity and driver while the wire goes to the fixture.
     async fn builtin_xai(&self) {
         let view = self
             .rpc("provider.management", json!({"providerId":"xai"}))
@@ -469,9 +549,6 @@ impl Fixture {
         )
         .await;
     }
-    /// A New API route that serves `openai` at first: its model's protocol is
-    /// the route metadata, which a model edit can move without changing the
-    /// provider or the model id.
     async fn routed(&self) {
         let mut vision = CatalogCapabilities::with_limits(128_000, 1024);
         vision.vision = true;
@@ -485,7 +562,6 @@ impl Fixture {
         }))
         .await;
     }
-    /// Moves the routed model's protocol, keeping its provider and model id.
     async fn move_route(&self, endpoint: &str) {
         let catalog = self
             .rpc("provider.catalog", json!({"providerId":ROUTED_PROVIDER}))
@@ -516,10 +592,15 @@ impl Fixture {
             .await
             .unwrap()
     }
-    fn tool(&self, session: &Session) -> Arc<ToolContribution> {
-        self.tools.lock().unwrap()[session.id()]
-            .contributed("image_understand")
+    fn adopt(&self, session: &Session) -> (Arc<ToolRegistry>, rutis::Ctx, AdoptionId) {
+        let registry = self.tools.lock().unwrap()[session.id()].clone();
+        let declarations = registry.declarations();
+        let root = rutis::Ctx::root().unwrap();
+        let adoption = registry
+            .adopt(&root, declarations.tools, declarations.sources)
             .unwrap()
+            .adoption;
+        (registry, root, adoption)
     }
     async fn ask(&self, session: &Session, branch: &str, id: &str, input: Value) -> ToolResult {
         self.script.push(&[("image_understand", id, input)]);
@@ -635,13 +716,13 @@ async fn attach_image(
         .await
         .unwrap();
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(model),
-                ..Default::default()
-            },
-            branch,
-        )
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(model),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let source = ImageSource {
@@ -691,13 +772,13 @@ fn selection(model_id: &str, vision: bool, session: &str) -> ModelSelection {
 }
 async fn configure_model(session: &Session, branch: &str, model_id: &str, vision: bool) {
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(selection(model_id, vision, session.id())),
-                ..Default::default()
-            },
-            branch,
-        )
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selection(model_id, vision, session.id())),
+            ..Default::default()
+        })
         .await
         .unwrap();
 }
@@ -778,9 +859,6 @@ fn request_texts(request: &ModelRequest) -> Vec<String> {
     texts
 }
 
-/// A standalone image question has no history a content reference could
-/// resolve against, so a target that does not take the image's format fails
-/// the call instead of answering without seeing the image.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_image_the_target_cannot_take_fails_without_an_answer() {
     let fixture = Fixture::new().await;
@@ -1398,7 +1476,7 @@ async fn concurrent_image_waiters_cancel_independently_and_last_drop_releases_pr
     attach(&fixture, &session, "main").await;
     let gate = CancellationToken::new();
     *fixture.script.gate.lock().unwrap() = Some(gate.clone());
-    let tool = fixture.tool(&session);
+    let (registry, _root, adoption) = fixture.adopt(&session);
     let context = || ToolExecutionContext {
         branch_id: "main".into(),
         request_id: "fixture".into(),
@@ -1410,12 +1488,22 @@ async fn concurrent_image_waiters_cancel_independently_and_last_drop_releases_pr
         input: question().as_object().unwrap().clone(),
     };
     let first_cancel = CancellationToken::new();
-    let first = tool
-        .handler
-        .execute(call(), context(), first_cancel.clone());
-    let second = tool
-        .handler
-        .execute(call(), context(), CancellationToken::new());
+    let first = registry.run(
+        RunCall {
+            adoption: adoption.clone(),
+            call: call(),
+            caller: context(),
+        },
+        dim_agent_capabilities::host::cancelled_on(&first_cancel),
+    );
+    let second = registry.run(
+        RunCall {
+            adoption: adoption.clone(),
+            call: call(),
+            caller: context(),
+        },
+        dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+    );
     tokio::pin!(first, second);
     tokio::time::timeout(Duration::from_secs(10), async {
         while fixture.script.auxiliary.lock().unwrap().is_empty() {
@@ -1439,27 +1527,37 @@ async fn concurrent_image_waiters_cancel_independently_and_last_drop_releases_pr
     .expect("the second call finishes its current-target owner read and waits for the answer");
     assert_eq!(fixture.script.auxiliary.lock().unwrap().len(), 1);
     first_cancel.cancel();
-    assert!(matches!(first.await, Err(HostError::Cancelled(_))));
+    assert!(matches!(
+        first.await,
+        Err(dim_agent_capabilities::tool_registry::ToolError::Cancelled { .. })
+    ));
     gate.cancel();
     assert_eq!(text(&second.await.unwrap()), "answer from alpha");
     assert_eq!(fixture.script.auxiliary.lock().unwrap().len(), 1);
     assert_eq!(fixture.script.dropped.load(Ordering::SeqCst), 0);
     *fixture.script.gate.lock().unwrap() = Some(CancellationToken::new());
-    let mut third = tool
-        .handler
-        .execute(call(), context(), CancellationToken::new());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            assert!(futures_util::poll!(&mut third).is_pending());
-            if fixture.script.auxiliary.lock().unwrap().len() == 2 {
-                break;
+    {
+        let third = registry.run(
+            RunCall {
+                adoption,
+                call: call(),
+                caller: context(),
+            },
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+        );
+        tokio::pin!(third);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                assert!(futures_util::poll!(&mut third).is_pending());
+                if fixture.script.auxiliary.lock().unwrap().len() == 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    drop(third);
+        })
+        .await
+        .unwrap();
+    }
     tokio::time::timeout(Duration::from_secs(10), async {
         while fixture.script.dropped.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
@@ -1564,8 +1662,6 @@ async fn a_compacted_image_resolves_from_history_after_the_index_is_rebuilt() {
     fixture.close().await;
 }
 
-/// A standalone call has no history a content reference could resolve against,
-/// so both native xAI routes refuse a WebP before they send anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_image_the_native_xai_target_cannot_take_fails_without_a_request() {
     let fixture = Fixture::new().await;
@@ -1604,8 +1700,6 @@ async fn an_image_the_native_xai_target_cannot_take_fails_without_a_request() {
     fixture.close().await;
 }
 
-/// The built-in `xai` target is an xAI destination served over the compatible
-/// protocol, so a WebP fails the standalone call before it sends anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_image_the_builtin_xai_target_cannot_take_fails_without_a_request() {
     let fixture = Fixture::new().await;
@@ -1642,10 +1736,6 @@ async fn an_image_the_builtin_xai_target_cannot_take_fails_without_a_request() {
     fixture.close().await;
 }
 
-/// An answer already committed for the built-in `xai` target is not reused for
-/// an image the destination does not take: the reference names the content, so
-/// the same bytes re-attached as a WebP still find the committed answer, and the
-/// format rule of the route that serves the target judges it first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_committed_for_the_builtin_xai_target_is_not_reused_for_an_unsupported_format() {
     let fixture = Fixture::new().await;
@@ -1691,9 +1781,6 @@ async fn an_answer_committed_for_the_builtin_xai_target_is_not_reused_for_an_uns
     fixture.close().await;
 }
 
-/// An answer stamped on a route that took the image is not reused after the
-/// same provider and model id move to a route that does not, while a format the
-/// new route still takes keeps its answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_is_not_reused_after_the_route_stops_taking_the_image_format() {
     let fixture = Fixture::new().await;
@@ -1733,8 +1820,6 @@ async fn an_answer_is_not_reused_after_the_route_stops_taking_the_image_format()
     fixture.close().await;
 }
 
-/// A call that arrives after the route moved is not handed the answer another
-/// caller's older route is still producing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_in_flight_is_not_shared_with_a_route_that_cannot_take_the_image() {
     let fixture = Fixture::new().await;
@@ -1744,7 +1829,7 @@ async fn an_answer_in_flight_is_not_shared_with_a_route_that_cannot_take_the_ima
     fixture.configure_to(ROUTED_PROVIDER, Some("routed")).await;
     let gate = CancellationToken::new();
     *fixture.script.gate.lock().unwrap() = Some(gate.clone());
-    let tool = fixture.tool(&session);
+    let (registry, _root, adoption) = fixture.adopt(&session);
     let context = || ToolExecutionContext {
         branch_id: "main".into(),
         request_id: "fixture".into(),
@@ -1755,9 +1840,14 @@ async fn an_answer_in_flight_is_not_shared_with_a_route_that_cannot_take_the_ima
         name: "image_understand".into(),
         input: gif_question().as_object().unwrap().clone(),
     };
-    let first = tool
-        .handler
-        .execute(call(), context(), CancellationToken::new());
+    let first = registry.run(
+        RunCall {
+            adoption: adoption.clone(),
+            call: call(),
+            caller: context(),
+        },
+        dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+    );
     tokio::pin!(first);
     tokio::time::timeout(Duration::from_secs(10), async {
         while fixture.script.auxiliary.lock().unwrap().is_empty() {
@@ -1769,9 +1859,14 @@ async fn an_answer_in_flight_is_not_shared_with_a_route_that_cannot_take_the_ima
     .expect("the first call reaches the route and waits for its answer");
     fixture.move_route("gemini").await;
     let selections = fixture.script.selections.load(Ordering::SeqCst);
-    let second = tool
-        .handler
-        .execute(call(), context(), CancellationToken::new());
+    let second = registry.run(
+        RunCall {
+            adoption: adoption.clone(),
+            call: call(),
+            caller: context(),
+        },
+        dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+    );
     tokio::pin!(second);
     let second = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -1779,8 +1874,6 @@ async fn an_answer_in_flight_is_not_shared_with_a_route_that_cannot_take_the_ima
                 break result;
             }
             if fixture.script.selections.load(Ordering::SeqCst) > selections {
-                // The second call has read the moved route; let the answer in
-                // flight settle so the call returns either way.
                 gate.cancel();
             }
             tokio::task::yield_now().await;

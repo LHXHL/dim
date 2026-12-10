@@ -1,17 +1,3 @@
-//! The `dim.workflow/script/v1` script definition boundary and saved-script
-//! locations.
-//!
-//! A script is one UTF-8 `.js` file whose first statement is `export const
-//! meta = <strict JSON>`; the rest of the file is the JavaScript body. The
-//! metadata object is extracted by balanced-brace scanning and parsed as JSON,
-//! so reading a definition never executes it. A run copies the original source
-//! bytes, and [`ScriptDefinition::source_hash`] is the integrity check for that
-//! copy.
-//!
-//! Saved scripts live at `<product>/workflow/scripts/<name>.js` (user) and
-//! `<workspace>/.dimcode/workflows/<name>.js` (project). Project scripts are
-//! enabled per workspace in `<product>/workflow/enabled.json`.
-
 use crate::run_archive::RunSource;
 use crate::storage::{self, ReadError};
 use serde::{Deserialize, Serialize};
@@ -28,7 +14,6 @@ pub const MAX_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_META_BYTES: usize = 64 * 1024;
 pub const MAX_SOURCE_BYTES: usize = MAX_BODY_BYTES + MAX_META_BYTES;
 pub const MAX_ARGS_BYTES: usize = 256 * 1024;
-/// One stage prompt, in bytes of UTF-8.
 pub const MAX_PROMPT_BYTES: usize = 32 * 1024;
 pub const MAX_NAME_CHARS: usize = 64;
 pub const MAX_DESCRIPTION_CHARS: usize = 256;
@@ -114,7 +99,6 @@ pub struct ScriptDefinition {
 }
 
 impl ScriptDefinition {
-    /// Parses one `.js` definition without executing it.
     pub fn parse(bytes: &[u8]) -> Result<Self, ScriptDefinitionError> {
         if bytes.len() > MAX_SOURCE_BYTES {
             return Err(ScriptDefinitionError::LimitExceeded {
@@ -178,7 +162,6 @@ impl ScriptDefinition {
         })
     }
 
-    /// Reads and parses one saved script file.
     pub fn read(path: &Path) -> Result<Self, ScriptDefinitionError> {
         match storage::read_bounded(path, MAX_SOURCE_BYTES) {
             Ok(Some(text)) => Self::parse(text.as_bytes()),
@@ -195,7 +178,6 @@ impl ScriptDefinition {
         }
     }
 
-    /// The JavaScript body after the meta statement.
     pub fn body(&self) -> &str {
         &self.source[self.body_start..]
     }
@@ -205,7 +187,6 @@ pub fn source_hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-/// Whether `name` is a definition name: `[a-z0-9][a-z0-9-]{0,63}`.
 pub fn is_valid_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     match bytes.next() {
@@ -216,21 +197,13 @@ pub fn is_valid_name(name: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-/// A legacy artifact this version keeps on disk but never reads.
-///
-/// Detection checks fixed paths under the product home and one flat directory
-/// under the workspace; it never recurses and never opens an artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LegacyArtifact {
-    /// `<product>/workflow/runs.json`: the steps implementation's run store.
     RunsFile { path: PathBuf },
-    /// `<product>/workflow.json`: the steps implementation's Settings document.
     SettingsFile { path: PathBuf },
-    /// `<workspace>/.dimcode/workflows` holding `.yaml` project definitions.
     ProjectScripts { path: PathBuf, count: usize },
 }
 
-/// One legacy artifact as `workflow.list` and the startup log report it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LegacyReport {
     pub kind: &'static str,
@@ -248,12 +221,10 @@ impl LegacyArtifact {
         }
     }
 
-    /// The identity that makes one process report an artifact only once.
     pub fn key(&self) -> String {
         format!("{}:{}", self.name(), self.path().display())
     }
 
-    /// The one-line description `workflow.list` shows and the log carries.
     pub fn describe(&self) -> String {
         match self {
             Self::RunsFile { path } => {
@@ -270,7 +241,6 @@ impl LegacyArtifact {
         }
     }
 
-    /// The artifact as a reply item.
     pub fn report(&self) -> LegacyReport {
         LegacyReport {
             kind: self.name(),
@@ -292,10 +262,6 @@ impl LegacyArtifact {
     }
 }
 
-/// The legacy artifacts under one product home.
-///
-/// The scan is two existence checks: no directory is listed and no file is
-/// opened.
 pub fn legacy_product_artifacts(product: &Path) -> Vec<LegacyArtifact> {
     let mut found = Vec::new();
     let runs = product.join(LEGACY_RUNS_FILE);
@@ -309,10 +275,6 @@ pub fn legacy_product_artifacts(product: &Path) -> Vec<LegacyArtifact> {
     found
 }
 
-/// The legacy artifacts under one workspace.
-///
-/// Only the flat project script directory is read, and only to count `.yaml`
-/// entries; the files themselves are never opened.
 pub fn legacy_workspace_artifacts(workspace: &Path) -> Vec<LegacyArtifact> {
     if !workspace.is_absolute() {
         return Vec::new();
@@ -339,14 +301,12 @@ pub fn legacy_workspace_artifacts(workspace: &Path) -> Vec<LegacyArtifact> {
     }]
 }
 
-/// The legacy artifacts `workflow.list` reports for one product and workspace.
 pub fn legacy_artifacts(product: &Path, workspace: &Path) -> Vec<LegacyArtifact> {
     let mut found = legacy_product_artifacts(product);
     found.extend(legacy_workspace_artifacts(workspace));
     found
 }
 
-/// Serializes run arguments and checks the `256 KiB` argument bound.
 pub fn args_json(args: &Value) -> Result<String, ScriptDefinitionError> {
     let text = serde_json::to_string(args).map_err(|error| {
         ScriptDefinitionError::Args(format!("the arguments cannot be serialized: {error}"))
@@ -360,12 +320,10 @@ pub fn args_json(args: &Value) -> Result<String, ScriptDefinitionError> {
     Ok(text)
 }
 
-/// The user script path `<product>/workflow/scripts/<name>.js`.
 pub fn user_script_path(product: &Path, name: &str) -> Result<PathBuf, ScriptDefinitionError> {
     script_path(&product.join(USER_SCRIPTS), name)
 }
 
-/// The project script path `<workspace>/.dimcode/workflows/<name>.js`.
 pub fn project_script_path(workspace: &Path, name: &str) -> Result<PathBuf, ScriptDefinitionError> {
     if !workspace.is_absolute() || workspace.to_str().is_none() {
         return Err(ScriptDefinitionError::Workspace(workspace.to_path_buf()));
@@ -462,7 +420,6 @@ impl EnabledConfig {
     }
 }
 
-/// `<product>/workflow/enabled.json`: per-workspace project enablement.
 pub struct EnabledStore {
     path: PathBuf,
 }
@@ -478,7 +435,6 @@ impl EnabledStore {
         &self.path
     }
 
-    /// Reads the file; a missing file is the empty configuration.
     pub fn read(&self) -> Result<EnabledConfig, ScriptDefinitionError> {
         let text = match storage::read_bounded(&self.path, MAX_ENABLED_BYTES) {
             Ok(Some(text)) => text,
@@ -526,12 +482,6 @@ impl EnabledStore {
         })
     }
 
-    /// Sets one project script's enablement and returns the stored configuration.
-    ///
-    /// `expected_revision` makes the write conditional; a mismatch returns
-    /// [`ScriptDefinitionError::RevisionConflict`] and changes nothing. The read,
-    /// the check and the write are one step within this process, so callers
-    /// holding the same revision cannot both store it.
     pub fn set(
         &self,
         workspace: &Path,
@@ -570,7 +520,6 @@ fn invalid_data(path: &Path, message: impl Into<String>) -> ScriptDefinitionErro
     }
 }
 
-/// One saved script as the listing shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ScriptEntry {
@@ -583,7 +532,6 @@ pub struct ScriptEntry {
     pub problem: Option<ScriptProblem>,
 }
 
-/// Why a saved script cannot be read as a definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ScriptProblem {
@@ -600,14 +548,12 @@ impl ScriptProblem {
     }
 }
 
-/// One user or project script that a run can start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedScript {
     pub definition: ScriptDefinition,
     pub source: RunSource,
 }
 
-/// The script a `workflow.save` writes.
 #[derive(Debug, Clone)]
 pub struct SaveScript {
     pub source: RunSource,
@@ -616,17 +562,6 @@ pub struct SaveScript {
     pub overwrite: bool,
 }
 
-/// Lists the user scripts and the workspace's project scripts.
-///
-/// A script that cannot be parsed is listed with its file name and its
-/// problem, so the listing stays the one place a caller reads every issue. A
-/// user script is enabled by its file; a project script is enabled per
-/// workspace by [`EnabledStore`].
-///
-/// # Errors
-///
-/// The enabled settings must be readable and valid; a corrupt file is
-/// `invalid_data` rather than an empty configuration.
 pub fn list_scripts(
     product: &Path,
     workspace: &Path,
@@ -657,11 +592,6 @@ pub fn list_scripts(
     Ok(entries)
 }
 
-/// Reads the script a `workflow.start` names.
-///
-/// Without a `source`, a user script is preferred and the workspace's project
-/// script is used when no user script has that name. A project script is
-/// usable only when the workspace enables it.
 pub fn resolve_script(
     product: &Path,
     workspace: &Path,
@@ -702,12 +632,6 @@ pub fn resolve_script(
     }
 }
 
-/// Writes one script, whole, to its user or project location.
-///
-/// The definition is parsed before anything is written, and the request name
-/// must be the script's own `meta.name`. An existing file is replaced only
-/// with `overwrite`; the existence check and the write are one step within this
-/// process, so of two saves of a missing name exactly one stores its script.
 pub fn save_script(
     product: &Path,
     workspace: &Path,
@@ -745,11 +669,6 @@ pub fn save_script(
     Ok(path)
 }
 
-/// Enables or disables one project script of `workspace` in the enabled
-/// settings.
-///
-/// Enabling reads and parses the script first, so the settings never name a
-/// script the owner would refuse to start.
 pub fn enable_script(
     product: &Path,
     workspace: &Path,
@@ -968,7 +887,6 @@ fn object_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// Whether `value` nests no deeper than `limit` levels.
 pub(crate) fn json_depth_within(value: &Value, limit: usize) -> bool {
     let mut stack = vec![(value, 1usize)];
     while let Some((value, depth)) = stack.pop() {

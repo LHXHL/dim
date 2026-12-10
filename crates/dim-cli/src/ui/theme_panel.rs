@@ -1,7 +1,3 @@
-//! The `/theme` panel: the registry themes of the terminal's background
-//! family, previewed while moving and persisted on Enter (port of
-//! `openThemePanel` / `handleThemePanelKey`).
-
 use crate::ui::i18n::{t, tf};
 use crate::ui::list_panel::{Event, Item, ListPanel};
 use crate::ui::prompts::Effect;
@@ -12,7 +8,6 @@ use crate::ui::theme::{Appearance, ColorMode, Palette};
 pub const SYSTEM: &str = "system";
 const HINT: &str = "↑↓ preview · Enter apply · Esc cancel";
 
-/// `(id, label)` of the themes this terminal may use.
 pub fn entries(mode: ColorMode, appearance: Appearance) -> Vec<(&'static str, &'static str)> {
     let mut list = vec![(SYSTEM, "System")];
     if matches!(mode, ColorMode::TrueColor | ColorMode::Ansi256) {
@@ -29,7 +24,6 @@ pub fn entries(mode: ColorMode, appearance: Appearance) -> Vec<(&'static str, &'
 
 pub struct ThemePanel {
     list: ListPanel,
-    /// The theme in effect when the panel opened (restored on Esc).
     original: String,
 }
 
@@ -50,7 +44,6 @@ impl ThemePanel {
         }
     }
 
-    /// A paste goes into the filter.
     pub fn paste(&mut self, text: &str) {
         self.list.paste(text);
     }
@@ -75,7 +68,6 @@ impl ThemePanel {
     }
 }
 
-/// The label of theme `id` (`System` for the default).
 pub fn label_of(id: &str) -> &'static str {
     THEMES
         .iter()
@@ -83,14 +75,12 @@ pub fn label_of(id: &str) -> &'static str {
         .map_or(t("System"), |theme| theme.label)
 }
 
-/// The theme id saved in `config.json` (`themeId`), if any.
 pub fn saved_theme_id(home: &std::path::Path) -> Option<String> {
     crate::ui::config::read(home, "themeId")?
         .as_str()
         .map(str::to_owned)
 }
 
-/// Writes `themeId` into `config.json`; the error text on failure.
 pub fn save_theme_id(home: &std::path::Path, id: &str) -> Option<String> {
     crate::ui::config::write(home, "themeId", id.into())
         .map(|e| tf("Could not save the theme: {error}", &[("error", &e)]))

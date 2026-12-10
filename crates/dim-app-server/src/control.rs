@@ -1,6 +1,6 @@
-use crate::ServerError;
-use rutis::host::BoxFuture;
+use rutis::host::{BoxFuture, CtxHost};
 use rutis::{Ctx, Plugin};
+use serde::{Deserialize, Serialize};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -8,52 +8,163 @@ use std::sync::{
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-type ShutdownReply = Box<dyn FnOnce(bool) -> BoxFuture<'static, ()> + Send>;
-
-/// Admission for process-owned work, including work accepted before a Session
-/// exists. A hold starts before acceptance and ends after the last owned effect.
-/// It also observes the host's initial publication.
-pub struct ProcessActivity {
-    count: Arc<AtomicUsize>,
-    foreign: Mutex<ActivityState>,
-    ready: watch::Receiver<bool>,
-    shutdown: CancellationToken,
-}
-
 const PAUSED: usize = 1 << (usize::BITS - 1);
 
-#[derive(Default)]
-struct ActivityState {
-    next: u64,
-    holds: std::collections::HashMap<u64, ProcessHold>,
+pub struct ProcessActivity {
+    ready: watch::Sender<bool>,
+    shutdown: CancellationToken,
+    force: AtomicBool,
+    fault: Mutex<Option<ProcessFault>>,
+    count: Arc<AtomicUsize>,
+    requested: AtomicBool,
+    settled: watch::Sender<Option<bool>>,
+}
+
+struct AdmissionGuard(Arc<AtomicUsize>);
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Default for ProcessActivity {
-    /// Creates a standalone admission owner whose publication is already complete.
     fn default() -> Self {
-        Self::observing(watch::channel(true).1, CancellationToken::new())
+        Self::observing(watch::channel(true).0, CancellationToken::new())
     }
 }
 
 impl ProcessActivity {
-    fn observing(ready: watch::Receiver<bool>, shutdown: CancellationToken) -> Self {
+    fn new() -> Self {
+        Self::observing(watch::channel(false).0, CancellationToken::new())
+    }
+
+    fn observing(ready: watch::Sender<bool>, shutdown: CancellationToken) -> Self {
+        let (settled, _) = watch::channel(None);
         Self {
-            count: Default::default(),
-            foreign: Default::default(),
             ready,
             shutdown,
+            force: AtomicBool::new(false),
+            fault: Mutex::new(None),
+            count: Arc::new(AtomicUsize::new(0)),
+            requested: AtomicBool::new(false),
+            settled,
         }
     }
+
+    fn enter(&self) -> Option<AdmissionGuard> {
+        self.count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count & PAUSED == 0).then_some(count + 1)
+            })
+            .ok()?;
+        Some(AdmissionGuard(self.count.clone()))
+    }
+
+    /// Holds process admission while `work` runs and returns its output
+    /// directly, releasing admission on return, panic, caller drop, or row
+    /// unload. A paused or closing process rejects with `paused` without
+    /// invoking `work`.
+    pub async fn keep_typed<T, Fut>(
+        activity: &Self,
+        caller: &Ctx,
+        work: impl FnOnce() -> Fut,
+    ) -> std::result::Result<T, ProcessActivityError>
+    where
+        Fut: std::future::Future<Output = T>,
+    {
+        let hold = activity
+            .enter()
+            .ok_or_else(|| ProcessActivityError::Paused {
+                message: "Process admission is paused".into(),
+            })?;
+        let caller_cancel = caller.cancellation_token();
+        if caller_cancel.is_cancelled() {
+            drop(hold);
+            return Err(ProcessActivityError::Cancelled {
+                message: "caller row unloaded".into(),
+            });
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = caller_cancel.cancelled() => {
+                Err(ProcessActivityError::Cancelled {
+                    message: "caller row unloaded".into(),
+                })
+            }
+            result = work() => Ok(result),
+        };
+        drop(hold);
+        outcome
+    }
+}
+
+pub(crate) fn open(activity: &ProcessActivity) {
+    activity.ready.send_replace(true);
+}
+
+pub(crate) fn is_ready(activity: &ProcessActivity) -> bool {
+    *activity.ready.borrow() && !activity.shutdown.is_cancelled()
+}
+
+pub(crate) fn try_pause(activity: &ProcessActivity) -> bool {
+    activity
+        .count
+        .compare_exchange(0, PAUSED, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+pub(crate) fn request_shutdown(activity: &ProcessActivity, force: bool) -> bool {
+    if force {
+        if activity.force.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        activity.requested.store(true, Ordering::Release);
+        activity.count.fetch_or(PAUSED, Ordering::AcqRel);
+        activity.shutdown.cancel();
+        return true;
+    }
+    if activity.requested.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    activity.count.fetch_or(PAUSED, Ordering::AcqRel);
+    activity.shutdown.cancel();
+    true
+}
+
+pub(crate) async fn shutdown_requested(activity: &ProcessActivity) {
+    activity.shutdown.cancelled().await;
+}
+
+pub(crate) fn closing_token(activity: &ProcessActivity) -> CancellationToken {
+    activity.shutdown.clone()
+}
+
+pub(crate) fn forced(activity: &ProcessActivity) -> bool {
+    activity.force.load(Ordering::Acquire)
+}
+
+pub(crate) fn settle_shutdown(activity: &ProcessActivity, success: bool) {
+    activity.settled.send_replace(Some(success));
+}
+
+pub(crate) fn take_fault(activity: &ProcessActivity) -> Option<ProcessFault> {
+    activity.fault.lock().expect("process fault").take()
+}
+
+pub(crate) async fn settled(activity: &ProcessActivity) -> bool {
+    let mut settled = activity.settled.subscribe();
+    settled
+        .wait_for(|success| success.is_some())
+        .await
+        .map(|success| success.unwrap_or(false))
+        .unwrap_or(false)
 }
 
 #[rutis::service]
 impl ProcessActivity {
-    /// Resolves once the host has opened after every required process row
-    /// became Active. Resolves false when startup fails or shutdown begins
-    /// before that observation. A row reload does not reset it.
-    /// Calls after shutdown begins return false, even after an earlier true.
     pub async fn activated(&self) -> bool {
-        let mut ready = self.ready.clone();
+        let mut ready = self.ready.subscribe();
         tokio::select! {
             biased;
             _ = self.shutdown.cancelled() => false,
@@ -61,165 +172,155 @@ impl ProcessActivity {
         }
     }
 
-    /// The native binding of a hold. Dropping it releases the settled work.
-    #[must_use = "dropping the hold releases admission"]
-    #[rutis::service(skip)]
-    pub fn take_hold(&self) -> Option<ProcessHold> {
-        self.count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count & PAUSED == 0).then_some(count + 1)
-            })
-            .ok()?;
-        Some(ProcessHold(self.count.clone()))
+    pub async fn closing(&self) {
+        self.shutdown.cancelled().await;
     }
 
-    /// Admits work unless admission is paused. Release the returned id after
-    /// settlement. A lost owner leaves admission busy until process shutdown;
-    /// an unload or crash is not evidence that its accepted work settled.
-    pub fn hold(&self) -> Option<u64> {
-        let hold = self.take_hold()?;
-        let mut state = self.foreign.lock().expect("process activity");
-        state.next += 1;
-        let id = state.next;
-        state.holds.insert(id, hold);
-        Some(id)
-    }
-
-    /// Releases a settled operation's hold. Already released holds return false.
-    pub fn release(&self, id: u64) -> bool {
-        self.foreign
-            .lock()
-            .expect("process activity")
-            .holds
-            .remove(&id)
-            .is_some()
-    }
-
-    #[rutis::service(skip)]
-    pub(crate) fn pause(&self) -> Option<ProcessPause> {
-        self.count
-            .compare_exchange(0, PAUSED, Ordering::AcqRel, Ordering::Acquire)
-            .ok()?;
-        Some(ProcessPause(Some(self.count.clone())))
-    }
-}
-
-/// A native operation admitted by [`ProcessActivity`].
-pub struct ProcessHold(Arc<AtomicUsize>);
-
-impl Drop for ProcessHold {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-pub(crate) struct ProcessPause(Option<Arc<AtomicUsize>>);
-
-impl ProcessPause {
-    fn commit(mut self) {
-        self.0.take();
-    }
-}
-
-impl Drop for ProcessPause {
-    fn drop(&mut self) {
-        if let Some(count) = &self.0 {
-            count.store(0, Ordering::Release);
-        }
-    }
-}
-
-/// Process admission: the readiness gate, shutdown intent and listener faults.
-pub struct ServerControl {
-    ready: watch::Sender<bool>,
-    shutdown: CancellationToken,
-    force: AtomicBool,
-    fault: Mutex<Option<ServerError>>,
-    shutdown_replies: Mutex<Vec<ShutdownReply>>,
-    pub(crate) activity: Arc<ProcessActivity>,
-    paused: Mutex<Vec<dim_agent_runtime::SessionPause>>,
-}
-impl ServerControl {
-    fn new() -> Self {
-        Self::with_shutdown(CancellationToken::new())
-    }
-    fn with_shutdown(shutdown: CancellationToken) -> Self {
-        let (ready, activity_ready) = watch::channel(false);
-        let activity = Arc::new(ProcessActivity::observing(activity_ready, shutdown.clone()));
-        Self {
-            ready,
-            shutdown,
-            force: AtomicBool::new(false),
-            fault: Mutex::new(None),
-            shutdown_replies: Mutex::new(Vec::new()),
-            activity,
-            paused: Mutex::new(Vec::new()),
-        }
-    }
-    pub(crate) fn keep_paused(
+    /// Holds process admission while `work` runs and releases it on return,
+    /// failure, panic, caller drop, or row unload. A paused or closing process
+    /// rejects with `paused` without invoking `work`.
+    pub async fn keep<F>(
         &self,
-        pause: ProcessPause,
-        sessions: Vec<dim_agent_runtime::SessionPause>,
-    ) {
-        *self.paused.lock().expect("process pause") = sessions;
-        pause.commit();
+        caller: &Ctx,
+        work: F,
+    ) -> std::result::Result<serde_json::Value, ProcessActivityError>
+    where
+        F: FnOnce() -> BoxFuture<
+            'static,
+            std::result::Result<serde_json::Value, ProcessActivityError>,
+        >,
+    {
+        Self::keep_typed(self, caller, work).await?
     }
-    pub(crate) fn defer_shutdown_reply(&self, reply: ShutdownReply) {
-        self.shutdown_replies
-            .lock()
-            .expect("shutdown replies")
-            .push(reply);
+
+    pub fn holds(&self) -> usize {
+        self.count.load(Ordering::Acquire) & !PAUSED
     }
-    /// Called after all connection handoffs; success also requires graph cleanup.
-    pub(crate) async fn complete_shutdown(&self, success: bool) {
-        self.paused.lock().expect("process pause").clear();
-        let replies = std::mem::take(&mut *self.shutdown_replies.lock().expect("shutdown replies"));
-        futures_util::future::join_all(replies.into_iter().map(|reply| reply(success))).await;
+
+    pub async fn shutdown(
+        &self,
+        request: ShutdownRequest,
+    ) -> std::result::Result<ShutdownReply, ShutdownError> {
+        if !request_shutdown(self, request.force) {
+            return Err(ShutdownError::Conflict {
+                message: "Shutdown already requested".into(),
+            });
+        }
+        Ok(ShutdownReply {
+            success: settled(self).await,
+        })
     }
-    pub(crate) fn open(&self) {
-        self.ready.send_replace(true);
-    }
-    /// Resolves once every selected plugin is ready; never after shutdown began.
-    pub(crate) async fn opened(&self) -> bool {
-        self.activity.activated().await
-    }
-    pub(crate) fn is_ready(&self) -> bool {
-        *self.ready.borrow() && !self.shutdown.is_cancelled()
-    }
-    pub(crate) fn shutdown(&self) -> &CancellationToken {
-        &self.shutdown
-    }
-    pub(crate) fn force(&self) {
-        self.force.store(true, Ordering::Release);
-    }
-    pub(crate) fn forced(&self) -> bool {
-        self.force.load(Ordering::Acquire)
-    }
-    /// A listener exit is a process failure; the first one is kept.
-    pub(crate) fn fail(&self, error: ServerError) {
+
+    pub fn fault(&self, fault: ProcessFault) {
         self.fault
             .lock()
-            .expect("server fault")
-            .get_or_insert(error);
+            .expect("process fault")
+            .get_or_insert(fault);
+        self.count.fetch_or(PAUSED, Ordering::AcqRel);
         self.shutdown.cancel();
     }
-    pub(crate) fn take_fault(&self) -> Option<ServerError> {
-        self.fault.lock().expect("server fault").take()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ProcessActivityError {
+    #[error("{message}")]
+    Paused { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
+    #[error("{message}")]
+    #[serde(rename_all = "camelCase")]
+    WorkFailed {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause_data: Option<serde_json::Value>,
+    },
+}
+
+impl From<rutis::host::CallError> for ProcessActivityError {
+    fn from(error: rutis::host::CallError) -> Self {
+        if let Some(remote) = error
+            .raw()
+            .and_then(|raw| raw.downcast_ref::<rutis_bridge::session::Error>())
+        {
+            return match remote {
+                rutis_bridge::session::Error::Remote { message, .. } => Self::WorkFailed {
+                    message: message.clone(),
+                    cause_code: remote.code().map(str::to_owned),
+                    cause_data: remote.data(),
+                },
+                other => Self::WorkFailed {
+                    message: other.to_string(),
+                    cause_code: other.code().map(str::to_owned),
+                    cause_data: other.data(),
+                },
+            };
+        }
+        Self::WorkFailed {
+            message: error.to_string(),
+            cause_code: None,
+            cause_data: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShutdownRequest {
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownReply {
+    pub success: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ShutdownError {
+    #[error("{message}")]
+    Conflict { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProcessFault {
+    pub code: String,
+    pub message: String,
+}
+
+impl ProcessFault {
+    pub(crate) fn io(error: std::io::Error) -> Self {
+        Self {
+            code: "io".into(),
+            message: error.to_string(),
+        }
+    }
+
+    pub(crate) fn join(error: tokio::task::JoinError) -> Self {
+        Self {
+            code: "join".into(),
+            message: error.to_string(),
+        }
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct ServerControlPlugin(pub Arc<ServerControl>);
+pub(crate) struct ServerControlPlugin(pub Arc<ProcessActivity>);
 impl ServerControlPlugin {
     pub fn new() -> Self {
-        Self(Arc::new(ServerControl::new()))
+        Self(Arc::new(ProcessActivity::new()))
     }
-    /// [`ServerControlPlugin::new`] sharing `shutdown` with the caller.
-    /// Feature `testing` only, so a test can hold publication and exercise
-    /// the host's own shutdown path through the same token.
     #[cfg(feature = "testing")]
     pub fn with_shutdown(shutdown: CancellationToken) -> Self {
-        Self(Arc::new(ServerControl::with_shutdown(shutdown)))
+        Self(Arc::new(ProcessActivity::observing(
+            watch::channel(false).0,
+            shutdown,
+        )))
     }
 }
 impl Plugin for ServerControlPlugin {
@@ -228,16 +329,11 @@ impl Plugin for ServerControlPlugin {
         "ServerControl"
     }
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
-        ctx.provide_as::<ProcessActivity>(self.0.activity.clone())?;
-        ctx.provide_as::<ServerControl>(self.0.clone())?;
+        ctx.provide_as::<ProcessActivity>(self.0.clone())?;
         Ok(())
     }
 }
 
-/// Feature `testing`: a hold between the required rows becoming Active and
-/// the host's opening publication. `serve` waits on it; `shutdown` is the
-/// host's own shutdown token, so cancelling it ends the hold the way leaving
-/// startup does.
 #[cfg(feature = "testing")]
 #[derive(Debug, Default)]
 pub struct PublicationHold {
@@ -248,7 +344,6 @@ pub struct PublicationHold {
 
 #[cfg(feature = "testing")]
 impl PublicationHold {
-    /// Notifies `waiting`, then waits for `release` or the host shutdown.
     pub async fn wait(&self) {
         self.waiting.notify_one();
         tokio::select! {
@@ -257,8 +352,46 @@ impl PublicationHold {
         }
     }
 
-    /// Lets the held host continue to publication.
     pub fn release(&self) {
         self.release.notify_one();
+    }
+}
+
+#[cfg(feature = "testing")]
+#[derive(Default)]
+pub struct AssemblyProbe {
+    provider_reached: tokio::sync::Notify,
+    provider_release: tokio::sync::Notify,
+    agents_applied: tokio::sync::Notify,
+}
+
+#[cfg(feature = "testing")]
+impl std::fmt::Debug for AssemblyProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AssemblyProbe").finish()
+    }
+}
+
+#[cfg(feature = "testing")]
+impl AssemblyProbe {
+    pub async fn provider_reached(&self) {
+        self.provider_reached.notified().await;
+    }
+
+    pub fn release_provider(&self) {
+        self.provider_release.notify_one();
+    }
+
+    pub async fn agents_applied(&self) {
+        self.agents_applied.notified().await;
+    }
+
+    pub(crate) async fn hold_provider(&self) {
+        self.provider_reached.notify_one();
+        self.provider_release.notified().await;
+    }
+
+    pub(crate) fn note_agents_applied(&self) {
+        self.agents_applied.notify_one();
     }
 }

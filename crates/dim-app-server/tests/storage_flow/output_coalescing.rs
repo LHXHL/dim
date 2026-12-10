@@ -1,7 +1,3 @@
-//! The stored shape the writer keeps for output deltas: one physical write per output row per
-//! round, split boundaries identical to one round per delta, the first text insert without a
-//! delete, and no ghost text candidates after an overwrite or a row delete.
-
 use super::*;
 use dim_agent_runtime::{
     QueryFilter, QueryOutput, QueryPage, QuerySelect, QuerySpec, TimelineReadScope,
@@ -12,7 +8,6 @@ use std::num::NonZeroU64;
 
 const REQUEST: &str = "request";
 
-/// One `step/text` delta stamped at `create_at`, on `request`.
 fn delta(sequence: u64, request: &str, text: &str, create_at: u64) -> StoredEvent {
     delta_with_id(
         sequence,
@@ -23,8 +18,6 @@ fn delta(sequence: u64, request: &str, text: &str, create_at: u64) -> StoredEven
     )
 }
 
-/// One `step/text` delta with a chosen event id, for a Session whose lines reuse the same
-/// sequence numbers.
 fn delta_with_id(
     sequence: u64,
     request: &str,
@@ -46,8 +39,6 @@ fn delta_with_id(
     entry
 }
 
-/// The trigram expression a `MATCH` over the text index needs: `detail=none` rejects plain
-/// phrases, so each three-character window is its own quoted term.
 fn grams(term: &str) -> String {
     term.as_bytes()
         .windows(3)
@@ -66,7 +57,6 @@ fn text_matches(connection: &Connection, term: &str) -> i64 {
         .unwrap()
 }
 
-/// One `step/thinking` delta stamped at `create_at`, on `request`.
 fn thinking(sequence: u64, request: &str, text: &str, create_at: u64) -> StoredEvent {
     let mut entry = record(
         sequence,
@@ -84,8 +74,8 @@ fn thinking(sequence: u64, request: &str, text: &str, create_at: u64) -> StoredE
 struct Stamp {
     events: Vec<EventRow>,
     identities: Vec<(String, i64, i64)>,
-    texts: Vec<(i64, i64, String, String)>,
-    tails: Vec<(String, String)>,
+    texts: Vec<(i64, i64, i64, Vec<u8>)>,
+    watermarks: Vec<(String, i64)>,
     sequence: i64,
     preview: Option<String>,
 }
@@ -121,11 +111,15 @@ fn event_rows(connection: &Connection, session: &str, branch: &str) -> Vec<Event
 fn identity_rows(connection: &Connection, session: &str) -> Vec<(String, i64, i64)> {
     connection
         .prepare(
-            "SELECT event_id, physical_sequence, logical_sequence FROM timeline_output_ids \
+            "SELECT uuid_id, event_id, physical_sequence, logical_sequence FROM timeline_output_ids \
              WHERE session_id = ?1 ORDER BY logical_sequence",
         )
         .unwrap()
-        .query_map([session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .query_map([session], |row| {
+            let uuid_id: i64 = row.get(0)?;
+            let bytes: Vec<u8> = row.get(1)?;
+            Ok((decode_compact_id(uuid_id, &bytes), row.get(2)?, row.get(3)?))
+        })
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap()
@@ -135,11 +129,11 @@ fn text_rows(
     connection: &Connection,
     session: &str,
     branch: &str,
-) -> Vec<(i64, i64, String, String)> {
+) -> Vec<(i64, i64, i64, Vec<u8>)> {
     connection
         .prepare(
-            "SELECT sequence, physical_sequence, property, partition_key FROM timeline_text \
-             WHERE session_id = ?1 AND branch_id = ?2 ORDER BY sequence, property",
+            "SELECT first_sequence, last_sequence, property, partition_key FROM timeline_text \
+             WHERE session_id = ?1 AND branch_id = ?2 ORDER BY first_sequence, property",
         )
         .unwrap()
         .query_map(params![session, branch], |row| {
@@ -150,11 +144,11 @@ fn text_rows(
         .unwrap()
 }
 
-fn tail_rows(connection: &Connection, session: &str) -> Vec<(String, String)> {
+fn watermark_rows(connection: &Connection, session: &str) -> Vec<(String, i64)> {
     connection
         .prepare(
-            "SELECT request_id, tail FROM timeline_text_tails WHERE session_id = ?1 \
-             ORDER BY request_id",
+            "SELECT branch_id, indexed_through FROM timeline_text_watermarks WHERE session_id = ?1 \
+             ORDER BY branch_id",
         )
         .unwrap()
         .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -163,9 +157,6 @@ fn tail_rows(connection: &Connection, session: &str) -> Vec<(String, String)> {
         .unwrap()
 }
 
-/// Counts every write of `timeline_events`, keyed by the row it wrote. The store's own
-/// statements fire these triggers: a trigger is a schema object of the file, not of the
-/// connection that created it.
 fn count_event_writes(connection: &Connection) {
     connection
         .execute_batch(
@@ -217,7 +208,6 @@ fn page(limit: u64) -> QueryPage {
     }
 }
 
-/// How many streams of `session` the text candidate for `term` reaches.
 async fn candidate_streams(
     store: &SqliteTimelineStore,
     session: &str,
@@ -247,8 +237,6 @@ async fn candidate_streams(
     rows.len()
 }
 
-/// Multi-frame `step/text` and `step/thinking` rounds whose encoded rows stay well under the
-/// 4096-byte split, so one round covers several deltas of one physical row.
 #[tokio::test]
 async fn same_round_output_deltas_write_each_physical_row_once() {
     let database = Database::new();
@@ -295,15 +283,12 @@ async fn same_round_output_deltas_write_each_physical_row_once() {
     db.close().await.unwrap();
 }
 
-/// The same record script written as one round and as one round per delta: a single-delta
-/// round is what every delta did before the round cache, so the two stored shapes have to be
-/// identical, byte for byte, across both split conditions.
 async fn split_run(
     per_frame: bool,
 ) -> (
     Vec<EventRow>,
     Vec<(String, i64, i64)>,
-    Vec<(i64, i64, String, String)>,
+    Vec<(i64, i64, i64, Vec<u8>)>,
     usize,
 ) {
     let database = Database::new();
@@ -338,8 +323,6 @@ async fn split_run(
     run
 }
 
-/// 45 deltas of about 200 bytes on one request: the encoded row passes 4096 bytes part way,
-/// two deltas spell one word across a split, and a 1500 ms gap starts a row on the time rule.
 fn split_script() -> Vec<StoredEvent> {
     let mut records = Vec::new();
     let mut create_at = 1_000;
@@ -413,10 +396,6 @@ fn user_input(sequence: u64, text: &str) -> StoredEvent {
     )
 }
 
-/// A child line has no row of its own when it opens, so the catalog dates it by its first stored
-/// row. A round that writes that row and moves the default to the line must flush the row before
-/// the catalog read inside the same transaction; otherwise the move dates the line by the
-/// Session's creation time.
 #[tokio::test]
 async fn a_branch_default_round_dates_the_line_from_the_rounded_up_output_row() {
     let database = Database::new();
@@ -565,7 +544,7 @@ fn stamp(connection: &Connection, session: &str) -> Stamp {
         events: event_rows(connection, session, "main"),
         identities: identity_rows(connection, session),
         texts: text_rows(connection, session, "main"),
-        tails: tail_rows(connection, session),
+        watermarks: watermark_rows(connection, session),
         sequence: connection
             .query_row(
                 "SELECT sequence FROM timeline_branches WHERE session_id = ?1 AND branch_id = 'main'",
@@ -583,8 +562,6 @@ fn stamp(connection: &Connection, session: &str) -> Stamp {
     }
 }
 
-/// Two rounds: the second would merge into the row the first one stored. With `inject` the
-/// second round is aborted by the test's trigger, released, and written again.
 async fn retry_run(inject: bool) -> Stamp {
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
@@ -642,10 +619,6 @@ async fn a_failed_round_leaves_no_row_behind_and_the_retry_matches_an_uninterrup
     );
 }
 
-/// A `DELETE` of a rowid the FTS table does not hold is invisible: it writes no frame and no
-/// shadow row. So the first insert is observed through a sentinel at the rowid the upcoming
-/// `timeline_text` row takes: the conflict path's `DELETE ... WHERE rowid = ?1` removes it, a
-/// first insert leaves it.
 #[tokio::test]
 async fn a_streaming_first_insert_runs_no_delete_on_the_text_index() {
     let database = Database::new();
@@ -676,9 +649,29 @@ async fn a_streaming_first_insert_runs_no_delete_on_the_text_index() {
     )
     .await
     .unwrap();
+    assert!(
+        text_rows(&connection, "first", "main").is_empty(),
+        "a streaming-only round writes zero FTS rows"
+    );
+    append(
+        &store,
+        key("first", "main"),
+        vec![record(
+            2,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn".into(),
+                request_id: REQUEST.into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        )],
+    )
+    .await
+    .unwrap();
 
     let ids: Vec<i64> = connection
-        .prepare("SELECT id FROM timeline_text WHERE session_id = 'first' ORDER BY id")
+        .prepare("SELECT id FROM timeline_text WHERE session_id = 'first' AND first_sequence = 1 ORDER BY id")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -687,7 +680,7 @@ async fn a_streaming_first_insert_runs_no_delete_on_the_text_index() {
     assert_eq!(
         ids,
         vec![next, next + 1],
-        "the delta's two documents take the ids the sentinels were placed on"
+        "the closed output's two documents take the ids the sentinels were placed on"
     );
     for (term, rowid) in [("sentineldata", next), ("sentineldelta", next + 1)] {
         let found = text_matches(&connection, term);
@@ -697,14 +690,11 @@ async fn a_streaming_first_insert_runs_no_delete_on_the_text_index() {
         );
     }
     let written = text_matches(&connection, "streamed");
-    assert_eq!(written, 2, "the delta's own words are indexed twice");
+    assert_eq!(written, 2, "the closed output's words are indexed twice");
     store.close().await.unwrap();
     db.close().await.unwrap();
 }
 
-/// No live append reuses a text key, so the conflict path is reached through the import entry
-/// that reindexes stored rows. Changing the stored delta first makes a skipped `DELETE` visible:
-/// the word only the old body had would keep matching.
 #[tokio::test]
 async fn an_overwrite_or_a_row_delete_leaves_no_ghost_text_candidate() {
     let database = Database::new();
@@ -714,6 +704,18 @@ async fn an_overwrite_or_a_row_delete_leaves_no_ghost_text_candidate() {
         .create_session("ghost", &SessionConfig::default())
         .await
         .unwrap();
+    let close = |sequence: u64, request: &str| {
+        record(
+            sequence,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn".into(),
+                request_id: request.into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        )
+    };
     append(
         &store,
         key("ghost", "main"),
@@ -724,7 +726,9 @@ async fn an_overwrite_or_a_row_delete_leaves_no_ghost_text_candidate() {
                 &format!("ghostword {}", "a".repeat(400)),
                 1_000,
             ),
-            delta(2, "request-new", "keepword beta", 1_010),
+            close(2, "request-old"),
+            delta(3, "request-new", "keepword beta", 1_010),
+            close(4, "request-new"),
         ],
     )
     .await
@@ -757,14 +761,14 @@ async fn an_overwrite_or_a_row_delete_leaves_no_ghost_text_candidate() {
 
     let id: i64 = connection
         .query_row(
-            "SELECT id FROM timeline_text WHERE session_id = 'ghost' AND sequence = 2 AND property = 'data'",
+            "SELECT id FROM timeline_text WHERE session_id = 'ghost' AND first_sequence = 3 AND property = 0",
             [],
             |row| row.get(0),
         )
         .unwrap();
     connection
         .execute(
-            "DELETE FROM timeline_text WHERE session_id = 'ghost' AND sequence = 2 AND property = 'data'",
+            "DELETE FROM timeline_text WHERE session_id = 'ghost' AND first_sequence = 3 AND property = 0",
             [],
         )
         .unwrap();

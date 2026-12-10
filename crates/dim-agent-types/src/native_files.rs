@@ -53,8 +53,6 @@ pub struct ImportedFile {
 }
 
 impl ImportedFile {
-    /// Keep the upload's file identity when the Session method table lists
-    /// `session.sources`. Older Sessions accept the display text.
     pub fn into_content(
         self,
         text: String,

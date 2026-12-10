@@ -1,13 +1,9 @@
-//! `dimcode login|logout|account` and the `/connect` sign-in follow the
-//! account descriptor `provider.management` reports.
 use super::*;
 
-/// A `provider.management` reply with the given providers.
 fn management(providers: Value) -> Value {
     json!({"providers": providers, "errors": []})
 }
 
-/// One described provider, with the connection fields the panel reads.
 fn described(id: &str, name: &str, namespace: &str, methods: &[&str], signed_in: bool) -> Value {
     json!({
         "providerId": id,
@@ -473,8 +469,6 @@ fn logout_reports_the_grant_owners_revocation_instructions() {
     }
 }
 
-/// #825: a build without the Dim account provider says so and names the
-/// API-key alternative, from every account command.
 #[test]
 fn account_commands_name_the_missing_account_provider() {
     const MISSING: &str = "This build has no Dim account provider, so the Dim account is unavailable; configure an API-key provider instead.";
@@ -533,8 +527,6 @@ fn account_help_prints_usage_without_contacting_a_daemon() {
     assert!(!home.0.join("rust").exists(), "the help started a daemon");
 }
 
-/// The `/connect` panel signs in through each described namespace; a
-/// daemon without the method shows the error in the sign-in step.
 #[test]
 fn the_provider_panel_signs_in_through_each_described_namespace() {
     for fullscreen in [false, true] {
@@ -710,9 +702,6 @@ fn login_reaches_the_codex_account_of_the_production_daemon() {
     terminal.until("Sign in to OpenAI Codex");
     terminal.until("Open: https://auth.openai.com/oauth/authorize?");
     terminal.until("Callback URL: ");
-    // An empty callback cancels the attempt through the daemon's
-    // `account.codex.login.cancel`, the same exit the Ctrl+C path takes. A
-    // signal would race the handler's installation just after the prompt.
     terminal.write(b"\r");
     let status = terminal.wait();
     assert_eq!(status.code(), Some(130));

@@ -2,12 +2,15 @@ mod content;
 mod network;
 
 use crate::{
-    managed_provider::{ManagedSearch, ManagedSearchError, WebSearchRequest},
-    settings::{Settings, SettingsChanged, SettingsScope, SourceDeclaration, settings_changes},
+    account::DimAccount,
+    managed_provider::WebSearchRequest,
+    settings::{
+        ReadUser, Settings, SettingsChanged, SettingsScope, SourceDeclaration, settings_changes,
+    },
 };
 use content::{convert, plain_text, redact};
 use dim_agent_capabilities::{
-    host::{HostFuture, ToolExecutionContext},
+    host::{HostFuture, ToolExecutionContext, cancelled_on},
     tool_registry::{
         ToolConcurrency, ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged,
         ToolRegistry, ToolSourceSet, tool_provider_changes,
@@ -40,8 +43,6 @@ use uuid::Uuid;
 const CACHE_LIMIT: usize = 50 * 1024 * 1024;
 const CACHE_TTL_MS: u64 = 15 * 60_000;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-/// The `web` Settings source and the name the `web_search` source registers
-/// under.
 const SOURCE: &str = "web";
 const SEARCH_TOOL: &str = "web_search";
 
@@ -192,7 +193,6 @@ fn now_ms() -> u64 {
 pub struct WebSessionPlugin {
     settings: Key<Settings>,
     tools: Key<ToolRegistry>,
-    managed: Key<ManagedSearch>,
     config: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
     session: InstanceId,
@@ -203,7 +203,6 @@ impl WebSessionPlugin {
         Ok(Self {
             settings: names.key()?,
             tools: names.key()?,
-            managed: names.key()?,
             config: names.key()?,
             lifecycle: names.key()?,
             session: names.instance(SESSION_GROUP)?,
@@ -220,7 +219,6 @@ impl DynPlugin for WebSessionPlugin {
         vec![
             self.settings.erase(),
             self.tools.erase(),
-            self.managed.erase(),
             self.config.erase(),
             self.lifecycle.erase(),
         ]
@@ -230,7 +228,7 @@ impl DynPlugin for WebSessionPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let tools = ctx.require_at(&self.tools)?;
-            let managed = ctx.require_at(&self.managed)?;
+            let account = ctx.get::<DimAccount>();
             let config = Arc::new(
                 ctx.require_at(&self.config)?
                     .describe()
@@ -247,7 +245,8 @@ impl DynPlugin for WebSessionPlugin {
                 .is_none_or(|names| names.iter().any(|name| name == SEARCH_TOOL));
             let state = Arc::new(SessionState {
                 settings,
-                managed: managed.clone(),
+                account: account.clone(),
+                available: AtomicBool::new(false),
                 mounted,
                 cache: Mutex::new(PageCache::default()),
                 closing: CancellationToken::new(),
@@ -266,7 +265,8 @@ impl DynPlugin for WebSessionPlugin {
                 Ok(())
             })?;
             let runner = state.clone();
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: definition(
@@ -289,14 +289,16 @@ impl DynPlugin for WebSessionPlugin {
                     async { Ok(None) }
                 })?;
             let mut settings_wake = wake.subscribe();
-            let mut usable_changes = managed.subscribe_usable();
             let document = state.document(&cancel).await;
-            let needed = mounted && document.as_ref().is_ok_and(managed_search_needed);
-            let signed_in = if needed {
-                managed.refresh_usable(&cancel).await
-            } else {
-                false
+            let needed = mounted && document.as_ref().is_ok_and(account_search_needed);
+            let signed_in = match (&account, needed) {
+                (Some(account), true) => account
+                    .availability()
+                    .await
+                    .is_ok_and(|reply| reply.available),
+                _ => false,
             };
+            state.available.store(signed_in, Ordering::SeqCst);
             let available = mounted
                 && match &document {
                     Ok(document) => search_configured(document, signed_in),
@@ -304,7 +306,7 @@ impl DynPlugin for WebSessionPlugin {
                 };
             let source = SearchSource::new(state.clone(), needed);
             source.set_available(available);
-            tools.register_source(ctx, SOURCE, source.clone())?;
+            ToolRegistry::register_source(&tools, ctx, SOURCE, source.clone())?;
             let task_cancel = cancel;
             let task_ctx = ctx.clone();
             let session = self.session;
@@ -318,7 +320,23 @@ impl DynPlugin for WebSessionPlugin {
                         biased;
                         _ = task_cancel.cancelled() => return,
                         _ = settings_wake.changed() => {}
-                        _ = usable_changes.changed() => {}
+                        changed = async {
+                            match state.account.clone() {
+                                Some(account) => Some(
+                                    account
+                                        .subscribe(cancelled_on(&task_cancel))
+                                        .await,
+                                ),
+                                None => {
+                                    task_cancel.cancelled().await;
+                                    None
+                                }
+                            }
+                        } => {
+                            if let Some(Ok(reply)) = changed {
+                                state.available.store(reply.available, Ordering::SeqCst);
+                            }
+                        }
                     }
                     source.reconcile(&task_cancel, session, &task_ctx).await;
                 }
@@ -340,16 +358,10 @@ fn definition(name: &str, description: &str, schema: Value) -> ToolDefinition {
     }
 }
 
-/// The dynamic source that offers `web_search` while a search service is
-/// usable. It owns the set and the tool; the Session state owns no reference
-/// back, so neither outlives the registration.
 struct SearchSource {
     state: Arc<SessionState>,
     tool: Arc<ToolContribution>,
     set: Mutex<Option<Arc<ToolSourceSet>>>,
-    /// Whether the Session's current managed-search need already asked the
-    /// owner for its one observation. Cleared when the configuration stops
-    /// needing the managed account, so a later switch observes again.
     observed: AtomicBool,
 }
 
@@ -374,9 +386,6 @@ impl SearchSource {
         })
     }
 
-    /// Offers or withdraws the set, returning whether it changed. A new set
-    /// carries a new version; an unchanged declaration keeps its version, so
-    /// adoption does not repeat.
     fn set_available(&self, available: bool) -> bool {
         let mut set = self.set.lock().unwrap();
         if available == set.is_some() {
@@ -392,24 +401,30 @@ impl SearchSource {
         true
     }
 
-    /// Re-evaluates the declaration from configuration and the managed
-    /// account, announcing the source when the offered set changed. The first
-    /// evaluation that needs the managed account observes it once through the
-    /// owner, so another process's login or logout is visible without an
-    /// account RPC; afterwards that provider's watch is the source.
     async fn reconcile(&self, cancel: &CancellationToken, session: InstanceId, ctx: &Ctx) {
         let Ok(document) = self.state.document(cancel).await else {
             return;
         };
-        let needed = self.state.mounted && managed_search_needed(&document);
+        let needed = self.state.mounted && account_search_needed(&document);
         let observe = needed && !self.observed.swap(true, Ordering::SeqCst);
         if !needed {
             self.observed.store(false, Ordering::SeqCst);
         }
         let signed_in = if observe {
-            self.state.managed.refresh_usable(cancel).await
+            match &self.state.account {
+                Some(account) => match account.availability().await {
+                    Ok(reply) => {
+                        self.state
+                            .available
+                            .store(reply.available, Ordering::SeqCst);
+                        reply.available
+                    }
+                    Err(_) => self.state.available.load(Ordering::SeqCst),
+                },
+                None => false,
+            }
         } else {
-            self.state.managed.usable()
+            self.state.available.load(Ordering::SeqCst)
         };
         let available = self.state.mounted && search_configured(&document, signed_in);
         if self.set_available(available)
@@ -434,8 +449,6 @@ struct WebToolHandler {
 }
 
 impl ToolHandler for WebToolHandler {
-    /// A fetch or a search reads a remote page and writes only this Session's
-    /// private page cache.
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
         ToolConcurrency::Concurrent
     }
@@ -523,8 +536,8 @@ struct Hit {
 
 struct SessionState {
     settings: Arc<Settings>,
-    managed: Arc<ManagedSearch>,
-    /// Whether the Session's mount list names `web_search`.
+    account: Option<Arc<DimAccount>>,
+    available: AtomicBool,
     mounted: bool,
     cache: Mutex<PageCache>,
     closing: CancellationToken,
@@ -532,11 +545,16 @@ struct SessionState {
 }
 
 impl SessionState {
-    /// Reads the business document a declaration decision or a call uses.
     async fn document(&self, cancel: &CancellationToken) -> Result<WebDocument, WebError> {
         let snapshot = self
             .settings
-            .read(SOURCE, SettingsScope::User, cancel)
+            .read_user(
+                ReadUser {
+                    source: SOURCE.into(),
+                    scope: SettingsScope::User,
+                },
+                cancelled_on(cancel),
+            )
             .await
             .map_err(|_| {
                 WebError::new("settings_unavailable", "Web settings could not be read.")
@@ -882,29 +900,37 @@ impl SessionState {
             } else {
                 effective_query
             };
-            let reply = self
-                .managed
+            let Some(account) = &self.account else {
+                return Err(WebError::new(
+                    "search_unavailable",
+                    "No usable search service is configured.",
+                ));
+            };
+            let reply = account
                 .search(
                     WebSearchRequest {
                         query: relay_query,
                         count: count as u32,
                     },
-                    cancel,
+                    cancelled_on(cancel),
                 )
                 .await
                 .map_err(|err| {
-                    if cancel.is_cancelled() {
+                    if cancel.is_cancelled()
+                        || matches!(err, crate::account::AccountError::Cancelled { .. })
+                    {
                         WebError::new("cancelled", "Call cancelled.")
+                    } else if matches!(
+                        err,
+                        crate::account::AccountError::Unavailable { .. }
+                            | crate::account::AccountError::Reloading { .. }
+                    ) {
+                        WebError::new(
+                            "search_unavailable",
+                            "No usable search service is configured.",
+                        )
                     } else {
-                        match err {
-                            ManagedSearchError::Unavailable => WebError::new(
-                                "search_unavailable",
-                                "No usable search service is configured.",
-                            ),
-                            ManagedSearchError::SearchFailed => {
-                                WebError::new("search_failed", "The search service failed.")
-                            }
-                        }
+                        WebError::new("search_failed", "The search service failed.")
                     }
                 })?;
             let mut hits = Vec::with_capacity(reply.results.len());
@@ -914,7 +940,8 @@ impl SessionState {
                 })?;
                 let published_at = item
                     .published_at
-                    .map(|p| plain_text(&p))
+                    .as_deref()
+                    .map(plain_text)
                     .filter(|p| !p.is_empty())
                     .map(|p| truncate_chars(&p, 500));
                 hits.push(Hit {
@@ -1016,23 +1043,15 @@ impl SessionState {
     }
 }
 
-/// Whether a `web_search` call would have a service to use: the signed-in
-/// managed account for the default or `dim-oauth` configuration, or an adapter
-/// with its API key for `brave`. An adapter's call-time configuration errors
-/// (an unparsable endpoint or proxy) keep it declared and are reported by the
-/// call.
 fn search_configured(document: &WebDocument, signed_in: bool) -> bool {
     match document.search_service.as_ref() {
         None => signed_in,
         Some(service) if service.kind == "brave" => service.api_key.is_some(),
-        Some(_) => managed_search_needed(document) && signed_in,
+        Some(_) => account_search_needed(document) && signed_in,
     }
 }
 
-/// Whether deciding the declaration needs the managed account: the default
-/// service, or `dim-oauth` without an endpoint or key. An explicit adapter or
-/// an unusable `dim-oauth` configuration answers without an account read.
-fn managed_search_needed(document: &WebDocument) -> bool {
+fn account_search_needed(document: &WebDocument) -> bool {
     match document.search_service.as_ref() {
         None => true,
         Some(service) => {

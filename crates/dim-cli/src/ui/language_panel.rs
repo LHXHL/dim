@@ -1,7 +1,3 @@
-//! The `/language` panel (port of the TS language dialog): the system
-//! default, then every locale. Moving previews the language, Enter saves it,
-//! Esc puts the one in effect back.
-
 use crate::ui::i18n::{self, LOCALES, Locale, tf};
 use crate::ui::list_panel::{Event, Item, ListPanel};
 use crate::ui::prompts::Effect;
@@ -12,11 +8,9 @@ const SYSTEM: &str = "system";
 
 pub struct LanguagePanel {
     list: ListPanel,
-    /// The saved choice when the panel opened; `None` is the system default.
     original: Option<Locale>,
 }
 
-/// The choice a row stands for.
 fn choice(id: &str) -> Option<Locale> {
     Locale::from_code(id)
 }
@@ -49,7 +43,6 @@ impl LanguagePanel {
         }
     }
 
-    /// A paste goes into the filter.
     pub fn paste(&mut self, text: &str) {
         self.list.paste(text);
     }

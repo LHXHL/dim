@@ -1,11 +1,7 @@
-//! `/report` over the product: the daemon names the build it runs in the
-//! report it generates, and names a client whose label is another one.
 use super::*;
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
 
-/// A raw client on the daemon's socket, so the flow can send the reported
-/// error itself and choose the label the client claims.
 struct Attach {
     stream: BufReader<UnixStream>,
     id: u64,
@@ -56,7 +52,6 @@ impl Attach {
     }
 }
 
-/// Starts the product daemon on `home` and waits for its socket.
 fn daemon(home: &Home) -> (Child, std::path::PathBuf) {
     let socket = home.0.join("rust/daemon.sock");
     daemon_cleanup::mark_test_server(&home.0);
@@ -88,8 +83,6 @@ fn daemon(home: &Home) -> (Child, std::path::PathBuf) {
     (daemon, socket)
 }
 
-/// The report body an observed error generates, and what it names as the
-/// client's label; `None` when the client's label matched the daemon's.
 fn report(client: &mut Attach, claimed: &str) -> (String, Option<Value>) {
     let observed = json!({
         "operation": "session_read",

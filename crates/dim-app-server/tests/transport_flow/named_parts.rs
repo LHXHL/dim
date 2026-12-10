@@ -1,8 +1,3 @@
-//! Name-bound Rust parts across languages (plugin contract P2, rutis usage
-//! §3.5): a Rust Session part provides a crossing name that a TypeScript
-//! row reads, and a Rust branch part reads a name that TypeScript row
-//! provides. Each Session's parts see their own Session's copies.
-
 use super::session_typescript::{fixture, new_session, setup};
 use super::*;
 use dim_agent_runtime::{BranchLifecycle, SESSION_GROUP, SessionScope};
@@ -12,7 +7,6 @@ use std::sync::Mutex;
 
 type Log = Arc<Mutex<Vec<String>>>;
 
-/// `testGreeter` of one Session, served to other languages by name.
 struct Greeter(String);
 impl HostDispatch for Greeter {
     fn invoke(&self, method: &str, _: RpcValue) -> Reply {
@@ -51,8 +45,6 @@ impl rutis::host::DynPlugin for GreeterPart {
     }
 }
 
-/// Reads the TypeScript row's `namedGreeter` from each branch, at the
-/// name's catalog key.
 struct MethodsReader {
     log: Log,
     methods: Key<dyn HostDispatch>,
@@ -85,7 +77,7 @@ impl rutis::host::DynPlugin for MethodsReader {
                 "{} {} for {}",
                 methods.provider().unwrap_or_default(),
                 methods.methods().unwrap_or_default(),
-                branch.session_id()
+                branch.identity().session_id
             ));
             Ok(rutis::host::Effect::Done)
         })

@@ -1,9 +1,3 @@
-//! The Modality commands against a scripted daemon: the Unix socket fixture
-//! and the tests that drive it. The CLI speaks only the protocol, so these
-//! tests link no App Server; the product composition is proven in
-//! `crates/dimcode/tests/cli_flow/`. The tests that need no socket live in
-//! `tests.rs` and run on every platform; this module is Unix-only.
-
 use super::run;
 use super::tests::parse;
 use crate::args::{Action, Options};
@@ -18,16 +12,12 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// How long one scripted step waits before it fails instead of hanging.
 const PATIENCE: Duration = Duration::from_secs(10);
 
-/// The capability read every Modality command needs.
 const CAPABILITIES: &str = "modality.capabilities";
 
-/// The features every daemon advertises, so the handshake passes them.
 const BASE_FEATURES: [&str; 2] = ["session.create", "session.history"];
 
-/// The daemon's hello, advertising `features`.
 fn hello_result(features: &[&str]) -> Value {
     let features: Vec<&str> = BASE_FEATURES
         .iter()
@@ -43,7 +33,6 @@ fn hello_result(features: &[&str]) -> Value {
     })
 }
 
-/// One scripted daemon and the home its socket sits in.
 pub(super) struct Script {
     home: tempfile::TempDir,
     socket: PathBuf,
@@ -51,8 +40,6 @@ pub(super) struct Script {
 }
 
 impl Script {
-    /// Binds the socket, then runs `flow` on the one connection the CLI
-    /// opens. Binding first means a client can connect at once.
     pub(super) fn start(flow: impl FnOnce(&mut Wire) + Send + 'static) -> Self {
         let home = tempfile::tempdir().unwrap();
         let socket = home.path().join("daemon.sock");
@@ -72,7 +59,6 @@ impl Script {
         }
     }
 
-    /// A connected client, past the handshake every CLI action starts with.
     pub(super) async fn client(&self) -> Client {
         let config = ConnectionConfig {
             endpoint: self.socket.clone(),
@@ -92,7 +78,6 @@ impl Script {
         self.home.path()
     }
 
-    /// Surfaces a scripted assertion that failed in the daemon's thread.
     pub(super) fn join(&mut self) {
         if let Some(daemon) = self.daemon.take() {
             daemon.join().unwrap();
@@ -100,7 +85,6 @@ impl Script {
     }
 }
 
-/// The daemon's side of the connection: JSON-RPC frames, one line each.
 pub(super) struct Wire(BufReader<std::os::unix::net::UnixStream>);
 
 impl Wire {
@@ -108,7 +92,6 @@ impl Wire {
         self.next_frame().expect("the CLI closed before a frame")
     }
 
-    /// The next request, or `None` when the CLI closed first.
     pub(super) fn next_frame(&mut self) -> Option<Value> {
         let deadline = Instant::now() + PATIENCE;
         let mut line = String::new();
@@ -137,7 +120,6 @@ impl Wire {
         self.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}));
     }
 
-    /// An error reply carrying `app_error`, as the owner's refusals do.
     pub(super) fn error(&mut self, request: &Value, app_error: &str, message: &str) {
         self.send(json!({
             "jsonrpc": "2.0",
@@ -163,7 +145,6 @@ impl Wire {
         }
     }
 
-    /// Answers the handshake, advertising `features`.
     pub(super) fn hello(&mut self, features: &[&str]) {
         let hello = self.frame();
         assert_eq!(hello["method"], "hello");
@@ -171,7 +152,6 @@ impl Wire {
     }
 }
 
-/// Runs the parsed Modality command, returning its exit code and streams.
 pub(super) async fn invoke(
     client: &mut Client,
     options: &Options,
@@ -179,7 +159,6 @@ pub(super) async fn invoke(
     invoke_with(client, options, false).await
 }
 
-/// [`invoke`], with the progress rule as a terminal would set it.
 pub(super) async fn invoke_with(
     client: &mut Client,
     options: &Options,
@@ -219,7 +198,6 @@ fn operation(category: &str, operation: &str, available: bool) -> Value {
     })
 }
 
-/// The snapshot one daemon answers, so a flow can reply with it.
 fn snapshot(revision: &str) -> Value {
     json!({
         "revision": revision,
@@ -251,7 +229,6 @@ fn snapshot(revision: &str) -> Value {
     })
 }
 
-/// The table of the listing: a header and one tab-separated row per operation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_listing_renders_every_operation_with_its_reasons() {
     let mut script = Script::start(|wire| {
@@ -285,7 +262,6 @@ async fn the_listing_renders_every_operation_with_its_reasons() {
     script.join();
 }
 
-/// `--json` is the reply the daemon sent, so a client of the snapshot reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn json_prints_the_snapshot_unchanged() {
     let mut script = Script::start(|wire| {
@@ -302,8 +278,6 @@ async fn json_prints_the_snapshot_unchanged() {
     script.join();
 }
 
-/// `set-default` writes the revision it just read and reports the operation's
-/// row from the reply, which is the next snapshot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_default_writes_the_revision_it_read() {
     let mut script = Script::start(|wire| {
@@ -342,8 +316,6 @@ async fn set_default_writes_the_revision_it_read() {
     script.join();
 }
 
-/// `--clear` sends a null model and no operation for a category-keyed
-/// category.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clear_sends_a_null_model() {
     let mut script = Script::start(|wire| {
@@ -373,7 +345,6 @@ async fn clear_sends_a_null_model() {
     script.join();
 }
 
-/// A stale revision is reread once, and the retry carries the new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_conflict_is_reread_and_retried_once() {
     let mut script = Script::start(|wire| {
@@ -410,7 +381,6 @@ async fn a_conflict_is_reread_and_retried_once() {
     script.join();
 }
 
-/// A second conflict is the command's failure, with the owner's message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_conflict_fails_with_the_owner_message() {
     let mut script = Script::start(|wire| {
@@ -453,7 +423,6 @@ async fn a_second_conflict_fails_with_the_owner_message() {
     script.join();
 }
 
-/// A daemon that does not advertise the read serves no Modality.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_daemon_without_modality_says_so() {
     let mut script = Script::start(|wire| {
@@ -473,7 +442,6 @@ async fn a_daemon_without_modality_says_so() {
     script.join();
 }
 
-/// The record a daemon answers with (A.4), in `state`.
 fn record(task_id: &str, state: &str) -> Value {
     json!({
         "task": {
@@ -502,7 +470,6 @@ fn record(task_id: &str, state: &str) -> Value {
     })
 }
 
-/// A succeeded record whose one result file is `name`.
 fn succeeded(task_id: &str, name: &str, bytes: u64) -> Value {
     let mut record = record(task_id, "succeeded");
     record["task"]["result"] = json!({
@@ -512,15 +479,12 @@ fn succeeded(task_id: &str, name: &str, bytes: u64) -> Value {
     record
 }
 
-/// Writes `bytes` to `dir/name` and returns the path.
 fn input(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, bytes).unwrap();
     path
 }
 
-/// `image generate` inlines its input, waits out a non-terminal reply, and
-/// fetches the result in two chunks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_submission_imports_its_input_and_fetches_the_result() {
     let payload = b"hello world";
@@ -631,8 +595,6 @@ async fn a_submission_above_the_inline_total_names_its_files_by_path() {
     script.join();
 }
 
-/// `image edit --mask` sends the mask as an input file and names it in
-/// `params.mask` (A.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_mask_is_an_input_file_named_by_its_parameter() {
     let mut script = Script::start(|wire| {
@@ -669,8 +631,6 @@ async fn the_mask_is_an_input_file_named_by_its_parameter() {
     script.join();
 }
 
-/// `--json --no-wait` prints the queued record, and without `--json` the id
-/// alone (D5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn json_no_wait_prints_the_queued_record() {
     let mut script = Script::start(|wire| {
@@ -690,8 +650,6 @@ async fn json_no_wait_prints_the_queued_record() {
     script.join();
 }
 
-/// An existing target refuses every write before the first one, names the
-/// files, and says how to fetch them elsewhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_existing_target_refuses_to_write_anything() {
     let mut script = Script::start(|wire| {
@@ -700,7 +658,6 @@ async fn an_existing_target_refuses_to_write_anything() {
         wire.reply(&submit, record("task-5", "queued"));
         let wait = wire.frame();
         wire.reply(&wait, succeeded("task-5", "image-1.png", 5));
-        // No `modality.task.result` arrives: the CLI refused before reading.
         assert!(wire.next_frame().is_none(), "the transfer must not start");
     });
     let mut client = script.client().await;
@@ -738,8 +695,6 @@ async fn an_existing_target_refuses_to_write_anything() {
     script.join();
 }
 
-/// The owner's refusal reaches the CLI unchanged, so its reason lines are
-/// what the user reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unavailable_operation_prints_the_owner_message_verbatim() {
     let message = "image.generate is unavailable.\n\
@@ -758,8 +713,6 @@ async fn an_unavailable_operation_prints_the_owner_message_verbatim() {
     script.join();
 }
 
-/// A failed task exits 2 and prints the owner's error line with terminal
-/// controls removed; a cancelled one exits 130.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_task_exits_two_and_a_cancelled_task_exits_130() {
     let mut script = Script::start(|wire| {
@@ -789,8 +742,6 @@ async fn a_failed_task_exits_two_and_a_cancelled_task_exits_130() {
     script.join();
 }
 
-/// `task list` renders one row per task, asks with the flags it was given,
-/// and puts the page hint on stderr; `--json` is the reply unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_list_prints_rows_and_the_page_hint() {
     let mut first = record("task-1", "running")["task"].clone();
@@ -853,7 +804,6 @@ async fn task_list_prints_rows_and_the_page_hint() {
     script.join();
 }
 
-/// `task status` prints the row, the progress and one line per result file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_status_prints_progress_and_files() {
     let mut answered = succeeded("task-3", "image-1.png", 1234);
@@ -879,8 +829,6 @@ async fn task_status_prints_progress_and_files() {
     script.join();
 }
 
-/// `task wait` writes results only when `--out` names a directory; without
-/// it the state line is all it prints.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_wait_writes_only_with_out() {
     let mut script = Script::start(|wire| {
@@ -888,8 +836,6 @@ async fn task_wait_writes_only_with_out() {
         let wait = wire.frame();
         assert_eq!(wait["method"], "modality.task.wait");
         wire.reply(&wait, succeeded("task-4", "image-1.png", 5));
-        // No `modality.task.result` arrives: results are written only with
-        // `--out`, so a status check never litters the working directory.
         assert!(wire.next_frame().is_none(), "the transfer must not start");
     });
     let mut client = script.client().await;
@@ -934,8 +880,6 @@ async fn task_wait_writes_only_with_out() {
     script.join();
 }
 
-/// `task cancel` says `Cancelled` for a task it cancelled, and reports the
-/// state of one that was already terminal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_cancel_reports_the_state_it_found() {
     let mut script = Script::start(|wire| {
@@ -959,7 +903,6 @@ async fn task_cancel_reports_the_state_it_found() {
     script.join();
 }
 
-/// A succeeded OCR task whose `text.txt` holds `text_bytes` bytes.
 fn ocr_succeeded(task_id: &str, text_bytes: u64, layout: bool) -> Value {
     let mut record = record(task_id, "succeeded");
     record["task"]["category"] = json!("ocr");
@@ -982,8 +925,6 @@ fn ocr_succeeded(task_id: &str, text_bytes: u64, layout: bool) -> Value {
     record
 }
 
-/// `dimcode ocr` submits one `ocr.recognize`, prints a short text inline with
-/// terminal controls removed and writes nothing at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ocr_prints_a_short_text_inline_and_writes_nothing() {
     let text = "\u{1b}[2Jhello from ocr\n";
@@ -1006,8 +947,6 @@ async fn ocr_prints_a_short_text_inline_and_writes_nothing() {
             &result,
             json!({"data_base64": STANDARD.encode(text), "eof": true}),
         );
-        // Nothing else is fetched: `result.json` would be, had anything been
-        // written.
         assert!(
             wire.next_frame().is_none(),
             "the result set must not be written"
@@ -1025,9 +964,6 @@ async fn ocr_prints_a_short_text_inline_and_writes_nothing() {
     script.join();
 }
 
-/// A text above 64 KiB is written, and the command prints a 2,000-character
-/// preview with terminal controls removed and the file that holds the rest,
-/// whose bytes are the daemon's own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ocr_writes_a_long_text_and_prints_its_preview() {
     let text = format!("\u{1b}[2J{}", "a".repeat(70_000));
@@ -1089,7 +1025,6 @@ async fn ocr_writes_a_long_text_and_prints_its_preview() {
     script.join();
 }
 
-/// A text within 64 KiB but above 30,000 UTF-16 units does not fit either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ocr_writes_a_text_above_the_unit_limit() {
     let text = "a".repeat(40_000);
@@ -1144,8 +1079,6 @@ async fn ocr_writes_a_text_above_the_unit_limit() {
     script.join();
 }
 
-/// `--output-mode layout` asks for the page images and prints every written
-/// path; `--json` prints the record instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ocr_layout_writes_the_pages_and_json_prints_the_record() {
     let mut script = Script::start(|wire| {
@@ -1223,8 +1156,6 @@ async fn ocr_layout_writes_the_pages_and_json_prints_the_record() {
     script.join();
 }
 
-/// A target that appears while the transfer runs is refused, not replaced:
-/// it keeps its bytes and the temporary is removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_target_created_during_the_transfer_is_not_replaced() {
     let out = tempfile::tempdir().unwrap();
@@ -1236,8 +1167,6 @@ async fn a_target_created_during_the_transfer_is_not_replaced() {
         wire.reply(&submit, record("task-1", "queued"));
         let wait = wire.frame();
         wire.reply(&wait, succeeded("task-1", "image-1.png", 5));
-        // The request proves the pre-write check passed; the file appears
-        // here, after that check and before the transfer is placed.
         let result = wire.frame();
         assert_eq!(result["method"], "modality.task.result");
         std::fs::write(&creating, b"mine").unwrap();
@@ -1270,8 +1199,6 @@ async fn a_target_created_during_the_transfer_is_not_replaced() {
     script.join();
 }
 
-/// A result name that is not exactly one path component is refused before
-/// anything is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_result_name_that_is_not_one_component_is_refused() {
     let mut script = Script::start(|wire| {
@@ -1279,7 +1206,6 @@ async fn a_result_name_that_is_not_one_component_is_refused() {
         let submit = wire.frame();
         wire.reply(&submit, record("task-1", "queued"));
         let wait = wire.frame();
-        // An absolute name would replace `out` when joined.
         wire.reply(&wait, succeeded("task-1", "/etc/escape.png", 5));
         assert!(
             wire.next_frame().is_none(),

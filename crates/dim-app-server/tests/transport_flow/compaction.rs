@@ -1,13 +1,9 @@
-//! ContextCompaction acceptance against the product profile: the App Server
-//! binary with a product home and a mock HTTP provider with a small window.
 use super::*;
 use axum::{Json, Router, extract::State, routing::post};
 use std::{process::Stdio, sync::atomic::AtomicBool};
 
 const SUMMARIZER: &str = "You summarize a coding session";
 
-/// An OpenAI-compatible provider: the summarizer gets a fixed summary and
-/// can be held open; every other request gets a short answer.
 #[derive(Default)]
 struct Provider {
     requests: std::sync::Mutex<Vec<Value>>,
@@ -51,8 +47,6 @@ struct Server {
     child: tokio::process::Child,
     socket: std::path::PathBuf,
 }
-/// Runs the server on a socket below `directory`, with `profile` as its
-/// model profile.
 async fn launch(directory: &std::path::Path, profile: &[&str]) -> Server {
     let socket = directory.join("ipc/server.sock");
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
@@ -109,9 +103,6 @@ async fn connect(server: &Server) -> Client {
     client
 }
 
-/// A read the serving row may answer `operation_interrupted` for when it
-/// unloads mid-call: the caller re-reads state instead of treating the reply
-/// as a failure (runtime_manager::a_reload_answers_the_open_call_operation_interrupted).
 async fn read(client: &mut Client, method: &str, params: Value) -> Value {
     for _ in 0..5 {
         let reply = client.rpc(method, params.clone()).await;
@@ -162,13 +153,10 @@ async fn turn(client: &mut Client, sid: &Value, text: &str) {
             .await,
     );
 }
-/// A turn of `tokens` estimated tokens (four bytes each).
 fn big(index: usize, tokens: f64) -> String {
     format!("turn-{index} {}", "x".repeat((tokens * 4.) as usize))
 }
 
-/// Each start has exactly one result with its `start` and ids; no result
-/// names a start that does not exist (acceptance 8).
 fn assert_paired(events: &[Value]) {
     for start in events
         .iter()
@@ -435,10 +423,6 @@ async fn product_compaction_runs_automatically_on_request_and_settles_after_a_cr
             }
         }
         assert!(held.is_some(), "no automatic compaction was held");
-        // The held automatic compaction is the latest start without a
-        // result: depending on the window, a request can cross the
-        // threshold or go straight to the provider's output budget, and
-        // both are automatic.
         let mut observer = connect(&server).await;
         let running = loop {
             let events = history(&mut observer, &sid).await;
@@ -479,10 +463,6 @@ async fn product_compaction_runs_automatically_on_request_and_settles_after_a_cr
     .unwrap();
 }
 
-/// The model-file profile compacts like the product profile: the window comes
-/// from the model entry, automatic and requested compaction complete, and
-/// images still go out unchanged with no capability snapshot
-/// (ContextCompaction §4, §5.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn configured_compaction_uses_the_window_declared_in_the_model_file() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -627,9 +607,6 @@ async fn configured_compaction_uses_the_window_declared_in_the_model_file() {
     .unwrap();
 }
 
-/// The conversation keeps its own reasoning while the summarizer's comes from
-/// the strategy's factory defaults, and the diagnostics say which value it ran
-/// with (ContextCompaction §13.2, §13.5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn summary_reasoning_comes_from_factory_configuration() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -679,11 +656,6 @@ async fn summary_reasoning_comes_from_factory_configuration() {
         assert_ok(&usage);
         let threshold = usage["result"]["thresholdTokens"].as_f64().unwrap();
         let overhead = usage["result"]["estimatedInputTokens"].as_f64().unwrap();
-        // Two turns of a fifth of the remaining budget: the estimate after
-        // the second stays more than a quarter of that budget below the
-        // threshold, so the window and the built-in instructions do not
-        // decide the compaction below, while the first turn still leaves
-        // most of the window free.
         let size = (threshold - overhead) / 5.;
         assert!(size > 0., "the fixed request exceeds the threshold: {usage}");
         for index in 0..2 {
@@ -740,11 +712,6 @@ async fn summary_reasoning_comes_from_factory_configuration() {
     .unwrap();
 }
 
-/// A branch whose fixed request alone crosses the threshold has no cut that
-/// removes more than the strategy's planned replacement: the automatic
-/// threshold trigger records the existing skip with no summarizer request,
-/// while a manual `/compact` on the same history still calls the summarizer
-/// and reports its own outcome (ContextCompaction §5.2, §5.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_automatic_compaction_skips_a_cut_that_removes_no_more_than_its_replacement() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -769,10 +736,6 @@ async fn an_automatic_compaction_skips_a_cut_that_removes_no_more_than_its_repla
         .unwrap();
         let mut server = launch_binary(&directory).await;
         let mut client = connect(&server).await;
-        // The fixed request, the shell-input guide entry included, crosses the
-        // threshold at 0.8 × (window − output) while the window still leaves
-        // room for the requested output, so the turn meets no output-budget
-        // recovery and the threshold skip is what it measures.
         let (context_window, max_output_tokens) = (3_200, 200);
         let capabilities = dim_agent_types::CatalogCapabilities::with_limits(
             context_window,
@@ -797,9 +760,6 @@ async fn an_automatic_compaction_skips_a_cut_that_removes_no_more_than_its_repla
         assert_ok(&usage);
         let threshold = usage["result"]["thresholdTokens"].as_f64().unwrap();
         let budget = (context_window - max_output_tokens) as f64;
-        // ContextModel::threshold_tokens (context_model.rs:78-83): the trigger
-        // leaves 10% of the input budget, at least 16000 tokens and at most
-        // 20% of it.
         let reserve = (0.10 * budget).max(16_000.).min(0.20 * budget);
         assert_eq!(threshold, budget - reserve);
         let overhead = usage["result"]["estimatedInputTokens"].as_f64().unwrap();
@@ -813,9 +773,6 @@ async fn an_automatic_compaction_skips_a_cut_that_removes_no_more_than_its_repla
             .iter()
             .filter(|event| is(event, "context/compaction"))
             .collect();
-        // The threshold trigger records the first request's own estimate. It
-        // must leave room for the output the model asks for, or the turn would
-        // meet provider-output-budget recovery instead of this skip.
         let request = results
             .first()
             .and_then(|event| event["data"]["diagnostics"]["estimatedInputTokens"].as_f64())

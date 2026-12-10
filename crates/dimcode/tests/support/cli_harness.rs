@@ -40,9 +40,6 @@ impl Home {
     pub fn at(path: PathBuf) -> Self {
         Self(path, Arc::new(AtomicBool::new(false)))
     }
-    /// A home whose saved send mode is `queue`, for the flows that pin the
-    /// queue route: the TUI's default is now steer, so an unsaved value would
-    /// steer instead.
     pub fn queued() -> Self {
         let home = Self::new();
         fs::write(
@@ -52,17 +49,11 @@ impl Home {
         .unwrap();
         home
     }
-    /// Ends the CLI itself, as the last step of a flow. From here on a closed
-    /// connection is the end the flow expects; before it, `Wire` fails on one.
     pub fn kill(&self, terminal: &Terminal) {
         self.1.store(true, Ordering::SeqCst);
         terminal.signal(libc::SIGKILL);
     }
     pub fn daemon(&self, flow: impl FnOnce(&mut Wire) + Send + 'static) -> thread::JoinHandle<()> {
-        // Each flow owns the deliberate-kill mark. A prior flow's `kill` must
-        // not make this one accept an unexpected close, and a flow's own kill
-        // is only set while it runs: the tests join an earlier daemon before
-        // starting the next, so nothing is pending here.
         self.1.store(false, Ordering::SeqCst);
         let path = self.0.join("rust/daemon.sock");
         let listener = UnixListener::bind(&path).unwrap();
@@ -70,8 +61,6 @@ impl Home {
         listener.set_nonblocking(true).unwrap();
         let ending = Arc::clone(&self.1);
         thread::spawn(move || {
-            // A client that fails before connecting must fail the test, not
-            // hang the run.
             let deadline = Instant::now() + HANG_GUARD;
             let stream = loop {
                 match listener.accept() {
@@ -112,25 +101,10 @@ impl Drop for Home {
     }
 }
 
-/// How long a step that should succeed may take before the test fails. CI
-/// shares one machine between jobs, and a debug CLI starting under that load
-/// can take several seconds; a passing step never waits this long.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
-/// Bounds a peer frame that never arrives, so a broken path fails instead of
-/// hanging; it is not a step's budget. A frame is due when the CLI and the
-/// fixture's daemon reach it, and a debug CLI starting on a loaded machine can
-/// take tens of seconds, so ten times the 30 s step budget keeps machine load
-/// out of the result: the scripted daemon's socket reads, the deadline
-/// `Wire::frame` retries within, and the terminal waits for what the CLI draws
-/// or accepts (#807).
 pub const HANG_GUARD: Duration = Duration::from_secs(300);
 
-/// The process id `path` records, once the script that writes it has finished.
-/// A redirect creates the file before `echo` or `printf` writes into it, so a
-/// read that lands in between sees nothing; the writer ends its write with a
-/// newline, so only a whole, newline-terminated line counts. `patience` is the
-/// caller's own deadline, so moving a wait here never loosens it.
 pub fn recorded_pid(path: &std::path::Path, what: &str, patience: Duration) -> i32 {
     let deadline = Instant::now() + patience;
     loop {
@@ -149,8 +123,6 @@ pub fn recorded_pid(path: &std::path::Path, what: &str, patience: Duration) -> i
     }
 }
 
-/// The next connection before `deadline`, waiting in `poll` instead of
-/// retrying a nonblocking accept on a fixed interval.
 pub fn accepted(
     listener: &std::net::TcpListener,
     deadline: Instant,
@@ -183,11 +155,6 @@ pub fn accepted(
     }
 }
 
-/// The test ended the CLI itself: the flow stops where it would answer a CLI
-/// that is gone. `Home::kill` sets that expectation before the signal; without
-/// it a closed connection fails the flow, so a CLI that exits on its own still
-/// fails the daemon thread. A CLI that stays connected and silent is not gone;
-/// that still fails at `HANG_GUARD`.
 pub struct PeerGone;
 
 pub struct Wire(pub BufReader<UnixStream>, pub Arc<AtomicBool>, pub bool);
@@ -241,8 +208,6 @@ impl Wire {
         self.reply(request, result);
         true
     }
-    /// The next request, whichever it is: for requests whose order the
-    /// flow does not fix.
     pub fn read_any(&mut self) -> Value {
         loop {
             let value = self.frame();
@@ -277,9 +242,6 @@ impl Wire {
         }
         serde_json::from_str(&line).unwrap()
     }
-    /// The request that arrives after the flow settled, or `None` when the CLI
-    /// closed first. A client killed with a reply still unread resets the
-    /// connection instead of ending it; both mean no request arrived.
     pub fn trailing_request(&mut self) -> Option<String> {
         let deadline = Instant::now() + HANG_GUARD;
         let mut line = String::new();
@@ -325,8 +287,6 @@ impl Wire {
             Err(error) => panic!("{error}"),
         }
     }
-    /// A closed connection while the flow waits: the end of the flow only when
-    /// the test ended the CLI with `Home::kill`.
     pub fn closed(&self, message: String) -> ! {
         if self.1.load(Ordering::SeqCst) {
             std::panic::panic_any(PeerGone);
@@ -385,7 +345,6 @@ impl Wire {
         }
         self.attached();
     }
-    /// Answers `hello`, advertising `extra` methods besides the Session basics.
     pub fn hello(&mut self, extra: &[&str]) {
         let hello = self.read("hello");
         let version = if hello["params"]["clientName"] == "AcpGateway" {
@@ -420,10 +379,6 @@ impl Wire {
         self.reply(&attach, attach_record(&attach));
         self.resumed_on("main", 8);
     }
-    /// The attach reply, then the policy read of the line it names and the
-    /// window, pending-question and idle reads that follow: a Session's first
-    /// frame names one line, and the reply is where it comes from
-    /// (design §14).
     pub fn attached_with_policy(&mut self, policy: Value) {
         let attach = self.read("session.attach");
         self.reply(&attach, attach_record(&attach));
@@ -435,13 +390,9 @@ impl Wire {
         self.reply(&get, policy);
         self.resumed_on("main", 8);
     }
-    /// The window, pending-question and idle reads a resumed Session makes on
-    /// `branch`, after its attach reply.
     pub fn resumed_on(&mut self, branch: &str, through: u64) {
         let history = self.read("session.history");
         assert_eq!(history["params"]["branchId"], branch);
-        // A line's window carries the configuration it adopted; the root takes
-        // the attach reply's model instead.
         let events = if branch == "main" {
             json!([])
         } else {
@@ -469,9 +420,6 @@ impl Wire {
             json!({"branchId":"main","through":through,"batches":[],"next":null}),
         );
     }
-    /// Answers the context reading the interface asks for when it enters a
-    /// Session: this fixture reports the method as unknown, as a Session
-    /// that does not contribute it would.
     pub fn no_context(&mut self) {
         let request = self.read("session.context.usage");
         self.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
@@ -488,8 +436,6 @@ impl Wire {
         let detach = self.read("session.detach");
         self.reply(&detach, json!({}));
     }
-    /// Holds the connection open until the client leaves, answering nothing:
-    /// a flow the test drives with notices instead of replies.
     pub fn hold(&mut self) {
         let mut line = String::new();
         loop {
@@ -513,10 +459,6 @@ impl Wire {
     }
 }
 
-/// The record `session.attach` replies for the Session it names: that
-/// Session's `SessionInfo`, whose model follows its latest adopted
-/// configuration rather than the creation model `session.summaries` reports until
-/// #795 lands.
 pub fn attach_record(request: &Value) -> Value {
     json!({
         "sessionId": request["params"]["sessionId"],
@@ -529,8 +471,6 @@ pub fn attach_record(request: &Value) -> Value {
     })
 }
 
-/// The public `context/configured` event: the adopted model, and the
-/// preferences the configuration carries when it carries any.
 pub fn configured_event(sequence: u64, model_id: &str, preferences: Value) -> Value {
     let mut data = json!({
         "timeline":"main","revision":"revision-1",
@@ -565,9 +505,6 @@ pub fn wait(child: Child) -> Output {
     }
 }
 
-/// A process a flow starts and must end. A `Child` does not end when it is
-/// dropped, so a flow that fails between its spawn and the step that ends it
-/// would leave it running after the test home is gone; this ends it there.
 pub struct OwnedChild(pub Option<Child>);
 impl OwnedChild {
     pub fn spawn(command: &mut Command) -> Self {
@@ -582,7 +519,6 @@ impl OwnedChild {
     pub fn id(&self) -> u32 {
         self.0.as_ref().unwrap().id()
     }
-    /// Waits for the process to end, so its output can be read.
     pub fn wait(mut self) -> Output {
         wait(self.0.take().unwrap())
     }
@@ -592,8 +528,6 @@ impl Drop for OwnedChild {
         let Some(mut child) = self.0.take() else {
             return;
         };
-        // A process that already exited reports its status here; one that
-        // did not is killed. Neither may panic: this runs while unwinding.
         if child.try_wait().ok().flatten().is_none() {
             let _ = child.kill();
             let _ = child.wait();
@@ -601,9 +535,6 @@ impl Drop for OwnedChild {
     }
 }
 
-/// The label this build prints, without the command name. A flow whose
-/// expected text names the build reads it from here, so the expectation
-/// follows the label the binary reports instead of assuming the mark alone.
 pub fn printed_label(home: &Home) -> String {
     let output = home.command().arg("--version").output().unwrap();
     assert!(
@@ -618,9 +549,6 @@ pub fn printed_label(home: &Home) -> String {
         .to_owned()
 }
 
-/// The command reports the version in its own package's manifest, so a flow can
-/// read back which version an installation is on. It resolves the link it was
-/// started through, as the installed command does.
 pub const REPORTS_VERSION: &str = r#"#!/bin/sh
 target=$0
 while [ -L "$target" ]; do
@@ -656,7 +584,6 @@ pub fn import_image(wire: &mut Wire, media: &str) -> (Value, Vec<u8>) {
     (source, bytes)
 }
 
-/// Deterministic RGB noise of `width`×`height` pixels.
 pub fn noise_rgb(width: u32, height: u32) -> Vec<u8> {
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut step = || {
@@ -673,8 +600,6 @@ pub fn noise_rgb(width: u32, height: u32) -> Vec<u8> {
     pixels
 }
 
-/// Deterministic noise: JPEG quality 100 keeps it over 5 MiB, and its long
-/// edge is over the shared edge limit, so an entry has to scale it.
 pub fn noise_jpeg(width: u32, height: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 100);
@@ -689,8 +614,6 @@ pub fn noise_jpeg(width: u32, height: u32) -> Vec<u8> {
     bytes
 }
 
-/// `noise_jpeg`, with a minimal EXIF APP1 segment whose one IFD0 entry is the
-/// orientation: `3` turns the image 180° and `6` 90° clockwise.
 pub fn oriented_jpeg(width: u32, height: u32, orientation: u16) -> Vec<u8> {
     let mut bytes = noise_jpeg(width, height);
     let mut exif = vec![0xFF, 0xE1, 0x00, 0x22];
@@ -708,8 +631,6 @@ pub fn oriented_jpeg(width: u32, height: u32, orientation: u16) -> Vec<u8> {
     bytes
 }
 
-/// Deterministic noise as PNG: within the shared edge limit while its base64
-/// is over the byte limit, so it is sent as a JPEG at the same size.
 pub fn noise_png(width: u32, height: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
     image::ImageEncoder::write_image(
@@ -723,8 +644,6 @@ pub fn noise_png(width: u32, height: u32) -> Vec<u8> {
     bytes
 }
 
-/// `text` without its ANSI escape sequences, so a painted row reads as the
-/// text the user sees.
 pub fn strip_ansi(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -756,8 +675,6 @@ pub fn strip_ansi(text: &str) -> String {
     plain
 }
 
-/// A CLI running on its own pseudo-terminal. Dropping it before the CLI has
-/// exited, as a failed flow does, ends the CLI's whole process group.
 pub struct Terminal {
     pub master: Option<fs::File>,
     pub child: Child,
@@ -770,8 +687,6 @@ impl Terminal {
         self.until("\u{1b}[?2004h");
         self.until("Ctrl+J: newline");
     }
-    /// Launches under a pty with the line client; a dimcode chat in a pty
-    /// otherwise opens the terminal UI.
     pub fn launch(mut command: Command) -> Self {
         if command.get_program() == env!("CARGO_BIN_EXE_dimcode") {
             command.arg("--no-tui");
@@ -859,13 +774,9 @@ impl Terminal {
     pub fn signal(&self, signal: libc::c_int) {
         assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
     }
-    /// Bytes the child wrote that the terminal has not consumed yet. A pty
-    /// master reports the queue on its other side through `TIOCOUTQ` on
-    /// macOS, while `FIONREAD` there always answers zero; Linux has no
-    /// `TIOCOUTQ` for terminals and answers through `FIONREAD`.
     pub fn unread(&self) -> libc::c_int {
         #[cfg(target_os = "macos")]
-        const WAITING_BYTES: libc::c_ulong = 0x4004_7473; // TIOCOUTQ
+        const WAITING_BYTES: libc::c_ulong = 0x4004_7473;
         #[cfg(not(target_os = "macos"))]
         const WAITING_BYTES: libc::c_ulong = libc::FIONREAD as libc::c_ulong;
         let mut waiting: libc::c_int = 0;
@@ -873,8 +784,6 @@ impl Terminal {
         assert_eq!(unsafe { libc::ioctl(fd, WAITING_BYTES, &mut waiting) }, 0);
         waiting
     }
-    /// The terminal's local mode. Both ends of a pty share one termios, so
-    /// the master reads what raw mode set on the slave.
     pub fn local_mode(&self) -> libc::tcflag_t {
         let mut mode = unsafe { std::mem::zeroed::<libc::termios>() };
         let fd = self.master.as_ref().unwrap().as_raw_fd();
@@ -898,11 +807,6 @@ impl Terminal {
                 Err(error) => panic!("{error}"),
             }
             if let Some(status) = self.child.try_wait().unwrap() {
-                // The pty keeps what the child wrote until a reader takes it.
-                // A flow that waits for exit alone would answer the status
-                // before its last frame was read, so drain what is left. A
-                // descendant that holds the slave open, or keeps writing,
-                // must not replace the status this wait already has.
                 let grace = Instant::now() + Duration::from_millis(250);
                 while Instant::now() < grace {
                     let mut bytes = [0u8; 4096];
@@ -921,9 +825,6 @@ impl Terminal {
             thread::sleep(Duration::from_millis(10));
         }
     }
-    /// Waits for the child without reading its output: the terminal stopped
-    /// consuming it, as a suspended application's or a stalled remote
-    /// session's terminal does, and stays that way until the child is gone.
     pub fn wait_without_reading(&mut self) -> ExitStatus {
         let deadline = Instant::now() + HANG_GUARD;
         loop {
@@ -938,8 +839,6 @@ impl Terminal {
             thread::sleep(Duration::from_millis(10));
         }
     }
-    /// Waits until the terminal has shown `expected` anywhere, for a frame
-    /// whose place among the frames already consumed the flow does not fix.
     pub fn until_anywhere(&mut self, expected: &str) {
         let consumed = std::mem::take(&mut self.consumed);
         self.until(expected);
@@ -950,12 +849,6 @@ impl Terminal {
             tail.find(expected).map(|index| index + expected.len())
         });
     }
-    /// The rows the interface painted from their first column since transcript
-    /// offset `from`, in the order it painted them. The live region is
-    /// repainted in place, so a row it drew before a change is still in the
-    /// transcript; a frame paints a row as one cursor move to its first column
-    /// and the row's text, and this reads those paints instead of every write
-    /// the transcript ever held.
     pub fn painted_rows(&self, from: usize) -> Vec<String> {
         let mut rows = Vec::new();
         let mut row: Option<String> = None;
@@ -972,8 +865,6 @@ impl Terminal {
                                 None => break None,
                             }
                         };
-                        // Styling splits a row into runs that still read as one;
-                        // anything else (an erase, a move) ends the row.
                         if final_byte == Some('m') {
                             continue;
                         }
@@ -1008,7 +899,6 @@ impl Terminal {
         rows.retain(|row| !row.is_empty());
         rows
     }
-    /// Waits for text on the terminal screen at a completed synchronized frame.
     pub fn until_visible(&mut self, expected: &str) {
         let mut size = unsafe { std::mem::zeroed::<libc::winsize>() };
         let fd = self.master.as_ref().unwrap().as_raw_fd();
@@ -1032,8 +922,6 @@ impl Terminal {
             None
         });
     }
-    /// Waits for a completed synchronized frame whose screen no longer shows
-    /// `expected`.
     pub fn until_gone(&mut self, expected: &str) {
         let mut size = unsafe { std::mem::zeroed::<libc::winsize>() };
         let fd = self.master.as_ref().unwrap().as_raw_fd();
@@ -1057,19 +945,12 @@ impl Terminal {
             None
         });
     }
-    /// Waits until the text the user reads has shown `expected`. A row an
-    /// attribute splits into runs, as a highlighted token is, does not hold
-    /// its own text contiguously, so a wait on what the row says reads the
-    /// transcript without its escape sequences.
     pub fn until_plain(&mut self, expected: &str) {
         let wanted = expected.to_owned();
         self.wait_for(expected, move |tail| {
             strip_ansi(tail).contains(&wanted).then_some(tail.len())
         });
     }
-    /// Waits until the row labelled `label` shows `value`: a panel paints a
-    /// row's value in the same write as its label, so the text that follows
-    /// the label is the row's loaded state.
     pub fn until_row(&mut self, label: &str, value: &str) {
         let expected = format!("{label:?} showing {value:?}");
         self.wait_for(&expected, |tail| {
@@ -1084,8 +965,6 @@ impl Terminal {
             None
         });
     }
-    /// Reads until `found` names how far into the unconsumed transcript the
-    /// wait is satisfied.
     pub fn wait_for(&mut self, expected: &str, mut found: impl FnMut(&str) -> Option<usize>) {
         let deadline = Instant::now() + HANG_GUARD;
         loop {
@@ -1132,11 +1011,6 @@ impl Terminal {
                 .collect::<Vec<_>>(),
         );
     }
-    /// Leaves the command bar from a child page: returns through the panel
-    /// pages and its root, clears the command filter and closes the bar. A
-    /// panel close and the following write cannot share one event-loop turn:
-    /// input queued behind the escapes is read in the panel's old mode, so the
-    /// fixed pause stays until a generic close frame exists (#2216).
     pub fn leave_command_bar(&mut self) {
         self.write(b"\x1b[27u\x1b[27u\x1b[27u\x1b[27u");
         thread::sleep(Duration::from_millis(200));
@@ -1183,8 +1057,6 @@ impl Drop for Terminal {
     }
 }
 
-/// The command with the terminal already laid out `cols` wide by the time the
-/// interface starts, so its first frame is drawn at that width.
 pub fn sized(command: &mut Command, cols: u16, rows: u16) {
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(command, move || {
@@ -1244,7 +1116,6 @@ impl Drop for OwnedDaemon {
     }
 }
 
-/// Reads until the CLI closes the connection, failing on any catalog read.
 pub fn no_catalog(wire: &mut Wire) {
     let mut line = String::new();
     while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {

@@ -1,8 +1,8 @@
 use crate::local_support;
 
-use dim_agent_capabilities::execution_settings::ExecutionSettingsError;
 use dim_agent_capabilities::{
-    execution_settings::{ExecutionSettings, ExecutionSettingsHost},
+    execution_settings::{ExecutionSettings, Switches},
+    host::HostError,
     settings::{SettingsChanged, SettingsScope, settings_changes},
 };
 use dim_agent_runtime::BranchOptions;
@@ -24,21 +24,18 @@ fn changed(env: &Env, revision: &str) {
         .unwrap();
 }
 
-/// A mutable execution-settings source: the test changes it as another client
-/// would.
-struct Execution(Arc<Mutex<ExecutionSettings>>);
+struct Execution(Arc<Mutex<Switches>>);
 impl Execution {
-    /// The switches as the face's `read` answers them.
-    fn host(&self) -> ExecutionSettingsHost {
+    fn host(&self) -> Arc<ExecutionSettings> {
         let settings = self.0.clone();
-        ExecutionSettingsHost::new(Arc::new(move |_| {
+        Arc::new(ExecutionSettings::from_read(move |_| {
             let settings = *settings.lock().unwrap();
             Box::pin(async move { Ok(settings) })
         }))
     }
 }
 impl Execution {
-    fn set(&self, settings: ExecutionSettings) {
+    fn set(&self, settings: Switches) {
         *self.0.lock().unwrap() = settings;
     }
 }
@@ -68,22 +65,17 @@ async fn until_block(session: &Session, needle: &str) {
 async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     let dirs = Dirs::new();
     let cwd = dirs.dir("work");
-    let execution = Arc::new(Execution(Arc::new(
-        Mutex::new(ExecutionSettings::default()),
-    )));
+    let execution = Arc::new(Execution(Arc::new(Mutex::new(Switches::default()))));
     let env = env(
         &dirs,
         Options {
-            execution: Some(Arc::new(execution.host())),
+            execution: Some(execution.host()),
             ..Options::default()
         },
     )
     .await;
     let session = env.session(&cwd, "").await.unwrap();
 
-    // The branch may take its first turn before the part's detached append
-    // lands (`execution_settings/prompt.rs`), so wait for the snapshot's
-    // Timeline append before the turn that must carry it.
     until_block(
         &session,
         "<dim-state source=\"dim/settings/execution\">Execution sandbox: off.",
@@ -98,7 +90,7 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
         "{text}"
     );
 
-    execution.set(ExecutionSettings {
+    execution.set(Switches {
         sandbox: true,
         network: false,
     });
@@ -119,7 +111,7 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
         "an unchanged value must not write another block:\n{text}"
     );
 
-    execution.set(ExecutionSettings {
+    execution.set(Switches {
         sandbox: true,
         network: true,
     });
@@ -133,7 +125,7 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
         "{text}"
     );
 
-    execution.set(ExecutionSettings::default());
+    execution.set(Switches::default());
     changed(&env, "3");
     run(&session, "off").await;
     until_block(&session, "Execution sandbox: off.").await;
@@ -149,29 +141,25 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     env.agent.close().await.unwrap();
 }
 
-/// A settings source the test holds: every read waits until [`Self::release`]
-/// and then answers the switches the test configured.
 struct Held {
-    settings: ExecutionSettings,
+    settings: Switches,
     open: tokio::sync::watch::Sender<bool>,
 }
 impl Held {
-    fn new(settings: ExecutionSettings) -> Arc<Self> {
+    fn new(settings: Switches) -> Arc<Self> {
         Arc::new(Self {
             settings,
             open: tokio::sync::watch::channel(false).0,
         })
     }
-    fn host(self: &Arc<Self>) -> ExecutionSettingsHost {
+    fn host(self: &Arc<Self>) -> Arc<ExecutionSettings> {
         let held = self.clone();
-        ExecutionSettingsHost::new(Arc::new(move |cancel| {
+        Arc::new(ExecutionSettings::from_read(move |cancel| {
             let held = held.clone();
             Box::pin(async move {
                 let mut open = held.open.subscribe();
                 tokio::select! {
-                    _ = cancel.cancelled() => Err(ExecutionSettingsError::Failed {
-                        message: "cancelled".into(),
-                    }),
+                    _ = cancel.cancelled() => Err(HostError::failed("cancelled")),
                     _ = async {
                         while !*open.borrow() {
                             if open.changed().await.is_err() {
@@ -188,7 +176,6 @@ impl Held {
     }
 }
 
-/// The execution-settings snapshot bodies `branch` holds, oldest first.
 async fn settings_snapshots(session: &Session, branch: &str) -> Vec<String> {
     dim_agent_runtime::testing::branch_events(session, branch, ..)
         .await
@@ -209,14 +196,14 @@ async fn settings_snapshots(session: &Session, branch: &str) -> Vec<String> {
 async fn a_held_settings_read_never_holds_a_branch_open() {
     let dirs = Dirs::new();
     let cwd = dirs.dir("work");
-    let held = Held::new(ExecutionSettings {
+    let held = Held::new(Switches {
         sandbox: true,
         network: false,
     });
     let store = Arc::new(dim_agent_runtime::MemoryTimelineStore::default());
     let options = || Options {
         store: Some(store.clone()),
-        execution: Some(Arc::new(held.host())),
+        execution: Some(held.host()),
         ..Options::default()
     };
     let first = env(&dirs, options()).await;
@@ -274,21 +261,18 @@ async fn a_held_settings_read_never_holds_a_branch_open() {
     second.agent.close().await.unwrap();
 }
 
-/// The opening read is bounded by the branch's own opening budget: with a
-/// budget shorter than the part's retry interval, a stalled source still lets
-/// the session open, and its snapshot is appended once the source answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_read_fits_a_budget_shorter_than_the_retry_interval() {
     let dirs = Dirs::new();
     let cwd = dirs.dir("work");
-    let held = Held::new(ExecutionSettings {
+    let held = Held::new(Switches {
         sandbox: true,
         network: false,
     });
     let env = env(
         &dirs,
         Options {
-            execution: Some(Arc::new(held.host())),
+            execution: Some(held.host()),
             startup_timeout: Some(Duration::from_millis(500)),
             ..Options::default()
         },

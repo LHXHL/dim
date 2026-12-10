@@ -1,4 +1,3 @@
-//! Observe fixture-owned processes from the host, including private PID namespaces.
 use std::{path::Path, time::Duration};
 
 pub fn alive(pid: &str) -> bool {

@@ -40,7 +40,8 @@ pub(in crate::managed_provider) fn provide(
     use crate::protocol::Empty;
     use dim_agent_capabilities::methods::{Interruption, MethodDecl, params, reply};
 
-    methods.register(
+    crate::methods::ManagementMethods::register_handler(
+        methods,
         ctx,
         NAMESPACE,
         [

@@ -1,10 +1,13 @@
+use crate::support;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
+    agent_loop::AgentLoop,
     context_preparation::ContextPreparation,
     defaults,
     history::HistoryRenderer,
     host::*,
     input_queue::InputQueue,
+    model_provider::{ModelProgress, ModelProvider, ToolProgress},
     tool_executor::ToolExecutor,
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -165,7 +168,7 @@ struct Extension {
     barrier: Arc<ExtensionBarrier>,
     dispatcher: Key<Dispatcher>,
     context_preparation: Key<ContextPreparation>,
-    model_progress: Key<StateCell<ModelProgress>>,
+    model_provider: Key<ModelProvider>,
     tool_executor: Key<ToolExecutor>,
 }
 impl Extension {
@@ -175,7 +178,7 @@ impl Extension {
             dispatcher: names.key()?,
             context_preparation: rutis::host::Key::of()
                 .instance(names.instance(dim_agent_runtime::BRANCH_GROUP).unwrap()),
-            model_progress: names.state_cell()?,
+            model_provider: names.key()?,
             tool_executor: names.key()?,
         })
     }
@@ -188,7 +191,7 @@ impl DynPlugin for Extension {
         vec![
             self.dispatcher.erase(),
             self.context_preparation.erase(),
-            self.model_progress.erase(),
+            self.model_provider.erase(),
             self.tool_executor.erase(),
         ]
     }
@@ -203,11 +206,11 @@ impl DynPlugin for Extension {
                 Ok(())
             })?;
             let signal = self.barrier.clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "test.interrupt-extension",
-                &["stop/interrupt"],
-                move |_| {
+                "test.interrupt-extension".to_owned(),
+                vec!["stop/interrupt".to_owned()],
+                Arc::new(move |_| {
                     if !signal.once.swap(true, Ordering::SeqCst) {
                         let signal = signal.clone();
                         signal.seen.notify_one();
@@ -216,7 +219,7 @@ impl DynPlugin for Extension {
                         });
                     }
                     Box::pin(async { Ok(()) })
-                },
+                }),
             )?;
             Ok(Effect::Done)
         })
@@ -237,7 +240,7 @@ async fn interrupt_reaches_every_capability_before_native_cleanup_and_stop_waits
                 barrier: native.clone(),
                 calls: model_calls.clone(),
             }))))
-            .session_value(Arc::new(ToolHost(Arc::new(Tools {
+            .session_value(Arc::new(ToolHost::new(Arc::new(Tools {
                 stage,
                 barrier: native.clone(),
                 calls: tool_calls.clone(),
@@ -361,26 +364,21 @@ struct Gate {
     once: AtomicBool,
     timeline: Mutex<Option<Timeline>>,
 }
-/// Which capabilities an [`InputGate`] loads after, besides the Timeline and
-/// Dispatcher it reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum After {
     Dispatcher,
     InputQueue,
-    /// InputQueue and Loop.
     Loop,
 }
-/// Holds the first dispatch of its event key (`event`) until released.
 struct InputGate {
     gate: Arc<Gate>,
     event: &'static str,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     input_queue: Option<Key<InputQueue>>,
-    loop_state: Option<Key<dyn LoopState>>,
+    agent_loop: Option<Key<AgentLoop>>,
 }
 impl InputGate {
-    /// The gate as a branch part loading after `after`.
     fn part(
         names: &Names<'_>,
         gate: Arc<Gate>,
@@ -395,7 +393,7 @@ impl InputGate {
             input_queue: (after != After::Dispatcher)
                 .then(|| names.key())
                 .transpose()?,
-            loop_state: (after == After::Loop).then(|| names.key()).transpose()?,
+            agent_loop: (after == After::Loop).then(|| names.key()).transpose()?,
         }))
     }
 }
@@ -406,7 +404,7 @@ impl DynPlugin for InputGate {
     fn injects(&self) -> Vec<TypeKey> {
         let mut keys = vec![self.timeline.erase(), self.dispatcher.erase()];
         keys.extend(self.input_queue.as_ref().map(Key::erase));
-        keys.extend(self.loop_state.as_ref().map(Key::erase));
+        keys.extend(self.agent_loop.as_ref().map(Key::erase));
         keys
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -415,16 +413,21 @@ impl DynPlugin for InputGate {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             *self.gate.timeline.lock().unwrap() = Some((*timeline).clone());
             let gate = self.gate.clone();
-            dispatcher.subscribe(ctx, "test.input-gate", &[self.event], move |_| {
-                let gate = gate.clone();
-                Box::pin(async move {
-                    if !gate.once.swap(true, Ordering::SeqCst) {
-                        gate.entered.notify_one();
-                        gate.release.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.input-gate".to_owned(),
+                vec![self.event.to_owned()],
+                Arc::new(move |_| {
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        if !gate.once.swap(true, Ordering::SeqCst) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -477,7 +480,8 @@ async fn input_written_before_an_interrupt_waits_for_the_next_driving_input() {
     )));
     assert_eq!(
         session
-            .get::<InputSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<InputSnapshot>())
             .unwrap()
             .unwrap()
             .queued,
@@ -551,7 +555,6 @@ async fn a_steer_input_after_a_stop_starts_a_turn() {
     soon(agent.close()).await.unwrap();
 }
 
-/// Model whose first reply proposes one `echo` call; later replies echo.
 struct ProposesTool;
 impl ModelDriver for ProposesTool {
     fn invoke(
@@ -619,7 +622,9 @@ async fn a_tool_call_already_committed_when_the_interrupt_arrives_is_not_execute
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(ProposesTool))))
-        .session_value(Arc::new(ToolHost(Arc::new(CountedTools(executed.clone())))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(CountedTools(
+            executed.clone(),
+        )))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(Prepare {
             stage: Stage::Model,
             barrier: Arc::new(Barrier::default()),
@@ -691,7 +696,7 @@ async fn stop_waits_for_an_interrupted_turn_whose_start_is_not_yet_dispatched() 
             barrier: next_model.clone(),
             calls: Arc::new(AtomicUsize::new(0)),
         }))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(None)))
         .session_value(Arc::new(CompactionStrategyHost(None)))
@@ -727,7 +732,12 @@ async fn stop_waits_for_an_interrupted_turn_whose_start_is_not_yet_dispatched() 
     gate.release.notify_one();
     soon(end_gate.entered.notified()).await;
     assert_eq!(
-        session.get::<LoopSnapshot>("main").unwrap().unwrap().phase,
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap()
+            .state()
+            .phase,
         LoopPhase::Idle
     );
     assert!(
@@ -763,16 +773,18 @@ async fn stop_waits_for_an_interrupted_turn_whose_start_is_not_yet_dispatched() 
         "stop returned at {returned}, turn ended at {end}"
     );
     assert_eq!(
-        session.get::<LoopSnapshot>("main").unwrap().unwrap().phase,
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap()
+            .state()
+            .phase,
         LoopPhase::Running
     );
     next_model.release.notify_one();
     soon(agent.close()).await.unwrap();
 }
 
-/// Streams the chunks a test sends to its first call, whatever the
-/// cancellation; the stream ends when the test drops the sender. Later calls
-/// echo.
 struct ChannelModel {
     first: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<ModelChunk>>>,
     cancel: Mutex<Option<CancellationToken>>,
@@ -820,7 +832,6 @@ impl ModelDriver for ChannelModel {
     }
 }
 impl ChannelModel {
-    /// The token of the first call, once it was invoked.
     async fn invoked(&self) -> CancellationToken {
         soon(async {
             loop {
@@ -887,10 +898,6 @@ fn echo_call(id: &str, text: &str) -> ToolCall {
     }
 }
 
-/// A stop during output keeps the text received so far, drops the thinking
-/// block in progress, and closes every started call, complete or not, with
-/// one result batch in start order, committed atomically before the
-/// cancelled terminal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_during_output_keeps_its_text_and_closes_every_started_call() {
     let (model, chunks) = channel_model();
@@ -931,11 +938,11 @@ async fn a_stop_during_output_keeps_its_text_and_closes_every_started_call() {
     ] {
         chunks.send(chunk).unwrap();
     }
-    let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+    let mut progress = support::observe_progress(&session, "main").await;
     soon(progress.wait_for(|progress| progress.text == "tail"))
         .await
         .unwrap();
-    let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
+    let shown = support::model_progress(&session, "main");
     assert_eq!(shown.thinking, "half a thought");
     assert_eq!(
         shown.tools,
@@ -951,7 +958,7 @@ async fn a_stop_during_output_keeps_its_text_and_closes_every_started_call() {
     drop(chunks);
     soon(stop).await.unwrap().unwrap();
     assert_eq!(
-        session.get::<ModelProgress>("main").unwrap().unwrap(),
+        support::model_progress(&session, "main"),
         ModelProgress::default()
     );
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1045,13 +1052,8 @@ fn replaced_terminal(events: &[Arc<AgentEvent>], request_id: &str) -> bool {
     })
 }
 
-/// A steer consumed before the request received any model output replaces
-/// it: ModelProvider cancels the invocation and writes a Cancelled terminal
-/// once its host ends, with no output even when the host keeps streaming
-/// after the cancellation. The turn then goes on with the steer. A usage
-/// chunk is a billing fact and is still committed for the replaced request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replaced_request_commits_no_output_its_host_still_streams() {
+async fn a_steer_during_a_model_call_lets_output_finish_and_drives_the_next_request() {
     let (model, chunks) = channel_model();
     let mut builder = channel_builder(model.clone());
     defaults::install(&mut builder);
@@ -1096,29 +1098,24 @@ async fn a_replaced_request_commits_no_output_its_host_still_streams() {
         .await
         .unwrap();
     assert!(
-        model
+        !model
             .cancel
             .lock()
             .unwrap()
             .as_ref()
             .unwrap()
             .is_cancelled(),
-        "the invocation is cancelled"
+        "a steer during an active model call must not cancel the in-flight invocation"
     );
     for chunk in [
         ModelChunk::MessageStart {
-            message_id: "late".into(),
+            message_id: "first-reply".into(),
         },
-        ModelChunk::Text("late text".into()),
+        ModelChunk::Text("first answer".into()),
         ModelChunk::TextEnd,
-        ModelChunk::ToolStart {
-            id: "late-call".into(),
-            name: "echo".into(),
-        },
-        ModelChunk::ToolUse(echo_call("late-call", "late")),
         ModelChunk::MessageStop {
-            message_id: "late".into(),
-            reason: ModelStopReason::ToolUse,
+            message_id: "first-reply".into(),
+            reason: ModelStopReason::EndTurn,
         },
     ] {
         chunks.send(chunk).unwrap();
@@ -1129,32 +1126,30 @@ async fn a_replaced_request_commits_no_output_its_host_still_streams() {
     let events = chain_events(&session, "main", ..).await.unwrap();
     let starts = model_starts(&events);
     assert_eq!(starts.len(), 2);
-    let replaced = starts[0].1.clone();
-    let request_of = |event: &AgentEvent| match &event.kind {
-        EventKind::Text(d) | EventKind::Thinking(d) => Some(d.request_id.clone()),
-        EventKind::ToolUseStart(d) => Some(d.request_id.clone()),
-        EventKind::ToolUse(d) => Some(d.request_id.clone()),
-        EventKind::ModelContent(d) => Some(d.request_id.clone()),
-        EventKind::ModelOutputEnd(d) => Some(d.request_id.clone()),
-        EventKind::ToolResult(d) => Some(d.request_id.clone()),
-        _ => None,
-    };
-    let written: Vec<_> = events
-        .iter()
-        .filter(|event| request_of(event).as_ref() == Some(&replaced))
-        .collect();
-    assert_eq!(
-        written.len(),
-        1,
-        "only the terminal of the replaced request"
+    let first = starts[0].1.clone();
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                request_id,
+                outcome: ModelOutputOutcome::Completed { .. },
+                ..
+            }) if request_id == &first
+        )),
+        "the active model call finishes normally before the steer runs"
     );
-    assert!(replaced_terminal(&events, &replaced));
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::Text(data) if data.request_id == first && data.delta == "first answer"
+        )),
+        "the active model call keeps its output"
+    );
     assert!(
         events.iter().any(|event| matches!(&event.kind,
-            EventKind::ModelUsage(data) if data.request_id == replaced && data.usage.total_tokens == 6.)),
-        "usage for the replaced request must remain a committed billing fact"
+            EventKind::ModelUsage(data) if data.request_id == first && data.usage.total_tokens == 6.)),
+        "usage remains a committed billing fact"
     );
-    assert!(written[0].sequence < starts[1].0);
     assert!(echoed(&events, "STEER-MARKER"));
     assert_eq!(
         events
@@ -1164,15 +1159,12 @@ async fn a_replaced_request_commits_no_output_its_host_still_streams() {
         1
     );
     assert_eq!(
-        session.get::<ModelProgress>("main").unwrap().unwrap(),
+        support::model_progress(&session, "main"),
         ModelProgress::default()
     );
     soon(agent.close()).await.unwrap();
 }
 
-/// A steer consumed while ContextPreparation prepares the request replaces
-/// it: the preparation is cancelled, the request ends Cancelled without a
-/// `model/call`, and the next request of the same turn carries the steer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_during_preparation_ends_the_request_before_the_model_call() {
     let native = Arc::new(Barrier::default());
@@ -1245,8 +1237,6 @@ async fn a_steer_during_preparation_ends_the_request_before_the_model_call() {
     soon(agent.close()).await.unwrap();
 }
 
-/// Holds `input/message` after InputQueue has committed `input/applied`, before
-/// the dispatcher can deliver that next event to any of its subscribers.
 #[derive(Default)]
 struct AppliedGate {
     armed: AtomicBool,
@@ -1278,25 +1268,26 @@ impl DynPlugin for AppliedGatePlugin {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let gate = self.gate.clone();
-            dispatcher.subscribe(ctx, "test.applied-gate", &["input/message"], move |_| {
-                let gate = gate.clone();
-                Box::pin(async move {
-                    if gate.armed.swap(false, Ordering::SeqCst) {
-                        gate.entered.notify_one();
-                        gate.release.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.applied-gate".to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(move |_| {
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        if gate.armed.swap(false, Ordering::SeqCst) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
 }
 
-/// A steer applied before the request's first output but consumed by
-/// ModelProvider after that output arrived does not replace the request:
-/// ModelProvider decides by the output it received, and the steer joins the
-/// same turn once the output ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_consumed_after_the_first_output_waits_for_the_output_end() {
     let (model, chunks) = channel_model();
@@ -1381,9 +1372,6 @@ async fn a_steer_consumed_after_the_first_output_waits_for_the_output_end() {
     soon(agent.close()).await.unwrap();
 }
 
-/// Holds the commit of the next `step/model-output-end` once armed: lets the
-/// held `input/applied` of a steer go and waits a while for every handler to
-/// consume it, recording whether they did before the terminal commits.
 #[derive(Default)]
 struct TerminalHold {
     armed: AtomicBool,
@@ -1422,7 +1410,8 @@ impl DynPlugin for TerminalHoldPlugin {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let (hold, gate) = (self.hold.clone(), self.gate.clone());
-            timeline.before(
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
                 ctx,
                 "test.terminal-hold",
                 &["step/model-output-end"],
@@ -1449,7 +1438,6 @@ impl DynPlugin for TerminalHoldPlugin {
         })
     }
 }
-/// Registers the steer gate after InputQueue and holds the request's terminal.
 fn hold_terminal(builder: &mut AgentBuilder) -> (Arc<AppliedGate>, Arc<TerminalHold>) {
     let gate = Arc::new(AppliedGate::default());
     let hold = Arc::new(TerminalHold::default());
@@ -1472,8 +1460,6 @@ fn hold_terminal(builder: &mut AgentBuilder) -> (Arc<AppliedGate>, Arc<TerminalH
     ));
     (gate, hold)
 }
-/// Applies a steer whose dispatch the gate holds, and arms the hold of the
-/// next terminal with it.
 async fn hold_steer(session: &Session, gate: &AppliedGate, hold: &TerminalHold) {
     gate.armed.store(true, Ordering::SeqCst);
     let steer = session
@@ -1490,9 +1476,6 @@ async fn hold_steer(session: &Session, gate: &AppliedGate, hold: &TerminalHold) 
     hold.applied.store(applied, Ordering::SeqCst);
     hold.armed.store(true, Ordering::SeqCst);
 }
-/// The steer was not consumed while the request's terminal was committed:
-/// the terminal is the failure its owner saw, and the steer still reaches
-/// the model in a later request.
 fn assert_steer_after_terminal(events: &[Arc<AgentEvent>], hold: &TerminalHold, error: &str) {
     assert!(!hold.armed.load(Ordering::SeqCst), "the terminal was held");
     assert!(
@@ -1509,17 +1492,10 @@ fn assert_steer_after_terminal(events: &[Arc<AgentEvent>], hold: &TerminalHold, 
     assert!(echoed(events, "STEER-MARKER"));
 }
 
-/// A model call that fails without output and a steer consumed by
-/// ModelProvider meanwhile: the final recheck, the terminal and releasing
-/// the call are one step under ModelProvider's state, so the steer is
-/// consumed either before it (and replaces the request) or after it; never
-/// in between, where it would find no running call yet not decide the
-/// terminal (time-bus §4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_steer_is_not_consumed_between_a_failed_call_and_its_terminal() {
+async fn a_steer_during_a_failed_call_keeps_its_failure_and_drives_the_next_turn() {
     let (model, chunks) = channel_model();
     let mut builder = channel_builder(model.clone());
-    let (gate, hold) = hold_terminal(&mut builder);
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
@@ -1530,15 +1506,24 @@ async fn a_steer_is_not_consumed_between_a_failed_call_and_its_terminal() {
         .await
         .unwrap();
     model.invoked().await;
-    hold_steer(&session, &gate, &hold).await;
+    session
+        .submit("STEER-MARKER".into(), InputMode::Steer, "main")
+        .await
+        .unwrap();
     drop(chunks);
     soon(session.idle("main")).await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
-    assert_steer_after_terminal(&events, &hold, "Provider stream ended without message_stop");
+    let first = &model_starts(&events)[0].1;
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::ModelOutputEnd(ModelOutputEndData {
+            request_id,
+            outcome: ModelOutputOutcome::Failed { error: failed, .. },
+            ..
+        }) if request_id == first && failed == "Provider stream ended without message_stop")));
+    assert!(echoed(&events, "STEER-MARKER"));
     soon(agent.close()).await.unwrap();
 }
 
-/// Fails its first preparation once released; later ones pass through.
 #[derive(Default)]
 struct FailingPrepare {
     started: Notify,
@@ -1563,9 +1548,6 @@ impl PrepareContext for FailingPrepare {
     }
 }
 
-/// The same for a preparation that fails: ContextPreparation keeps the
-/// request until its terminal is committed, under the state its steer
-/// handler takes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_steer_is_not_consumed_between_a_failed_preparation_and_its_terminal() {
     let prepare = Arc::new(FailingPrepare::default());
@@ -1601,8 +1583,6 @@ async fn a_steer_is_not_consumed_between_a_failed_preparation_and_its_terminal()
     soon(agent.close()).await.unwrap();
 }
 
-/// `stop_turn` stops the open turn it names and writes nothing for another id
-/// or for a turn that already ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_turn_stops_only_the_open_turn_it_names() {
     let (model, chunks) = channel_model();
@@ -1631,17 +1611,14 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
         })
         .expect("the turn started");
     let control = session
-        .service::<dim_agent_capabilities::agent_loop::AgentLoop>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
         .unwrap();
 
-    // Another id names no open turn: nothing is written.
     assert_eq!(
-        dim_agent_capabilities::agent_loop::stop_turn(
-            &control,
-            "not-the-open-turn",
-            "operator stop".into(),
-        )
-        .unwrap(),
+        control
+            .stop_turn("not-the-open-turn".to_owned(), "operator stop".into())
+            .unwrap(),
         None
     );
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1651,11 +1628,10 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
             .any(|event| matches!(&event.kind, EventKind::StopInterrupt(_)))
     );
 
-    // The open turn is stopped, and its model call is cancelled.
-    let sequence =
-        dim_agent_capabilities::agent_loop::stop_turn(&control, &turn, "operator stop".into())
-            .unwrap()
-            .expect("the open turn is stopped");
+    let sequence = control
+        .stop_turn(turn.clone(), "operator stop".into())
+        .unwrap()
+        .expect("the open turn is stopped");
     soon(cancel.cancelled()).await;
     drop(chunks);
     let events = until_events(&session, |events| {
@@ -1682,18 +1658,14 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
         })
     ));
 
-    // The same turn has ended: naming it again writes nothing.
     let stops = events
         .iter()
         .filter(|event| matches!(&event.kind, EventKind::StopInterrupt(_)))
         .count();
     assert_eq!(
-        dim_agent_capabilities::agent_loop::stop_turn(
-            &control,
-            &turn,
-            "operator stop again".into(),
-        )
-        .unwrap(),
+        control
+            .stop_turn(turn, "operator stop again".into())
+            .unwrap(),
         None
     );
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1707,16 +1679,11 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
     soon(agent.close()).await.unwrap();
 }
 
-/// One batch `[x0, x1, c2]`: X0 holds the turn, the two calls after it wait
-/// for their steps.
 struct HoldingTools {
     entered: Arc<Notify>,
-    /// Names whose calls only read.
     concurrent: Vec<&'static str>,
     started: Arc<Mutex<Vec<String>>>,
-    /// Wakes the test when the held call's cancel token fires.
     cancelled: Arc<Notify>,
-    /// Calls left running when the batch settled.
     live: Arc<AtomicUsize>,
 }
 struct Live(Arc<AtomicUsize>);
@@ -1770,7 +1737,6 @@ impl ToolDriver for HoldingTools {
     }
 }
 
-/// The model's first reply is the batch `[x0, x1, c2]`, then text.
 struct BatchModel;
 impl ModelDriver for BatchModel {
     fn invoke(
@@ -1830,7 +1796,7 @@ async fn an_interrupt_while_a_later_segment_waits_cancels_those_calls() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(BatchModel))))
-        .session_value(Arc::new(ToolHost(tools)))
+        .session_value(Arc::new(ToolHost::new(tools)))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(None)))
         .session_value(Arc::new(CompactionStrategyHost(None)))

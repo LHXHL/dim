@@ -1,14 +1,12 @@
-//! Execution settings source and the read-only host port.
-//!
-//! The source is a declared Settings document (`execution.json`, user scope)
-//! with the two switches. The App Server owns the source; HostPlatform reads
-//! the port at process preparation.
 use crate::methods::ManagementMethods;
 use crate::protocol::Empty;
-use crate::settings::{Settings, SettingsScope, SourceDeclaration};
-use dim_agent_capabilities::execution_settings::{
-    ExecutionSettingsError, ExecutionSettingsHost, SOURCE,
+use crate::settings::{
+    ReadSettings, Settings, SettingsFaceError, SettingsScope, SourceDeclaration, SourceId,
 };
+use dim_agent_capabilities::execution_settings::{
+    ExecutionSettings, ExecutionSettingsRead, SOURCE, Switches,
+};
+use dim_agent_capabilities::host::{HostError, HostFuture, cancelled_on};
 use dim_agent_capabilities::host_platform::{HostPlatform, SandboxBackend};
 use dim_agent_capabilities::methods::{Interruption, MethodCall, MethodDecl, params, reply};
 use dim_agent_runtime::{Names, PartRegistry};
@@ -16,6 +14,7 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::json;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 pub struct ExecutionSettingsPlugin {
     settings: Key<Settings>,
@@ -42,7 +41,7 @@ impl DynPlugin for ExecutionSettingsPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let parts = ctx.require_at(&self.parts)?;
-            settings.register(
+            let source = settings.register(
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),
@@ -59,25 +58,40 @@ impl DynPlugin for ExecutionSettingsPlugin {
                     user_only: Vec::new(),
                 },
             )?;
-            let host = ExecutionSettingsHost::new(Arc::new(move |cancel| {
-                let settings = settings.clone();
-                Box::pin(async move {
-                    let snapshot = settings
-                        .read(SOURCE, SettingsScope::User, &cancel)
-                        .await
-                        .map_err(|error| ExecutionSettingsError::Failed {
-                            message: error.to_string(),
-                        })?;
-                    serde_json::from_value(snapshot.document).map_err(|error| {
-                        ExecutionSettingsError::Failed {
-                            message: error.to_string(),
-                        }
-                    })
-                })
-            }));
-            dim_agent_capabilities::execution_settings::provide(ctx, &host)?;
+            let owner = Arc::new(ExecutionSettingsOwner {
+                settings: settings.clone(),
+                source,
+            });
+            ctx.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::new(owner)))?;
             dim_agent_capabilities::execution_settings::prompt::register_parts(ctx, &parts)?;
             Ok(Effect::Done)
+        })
+    }
+}
+
+struct ExecutionSettingsOwner {
+    settings: Arc<Settings>,
+    source: SourceId,
+}
+
+impl ExecutionSettingsRead for ExecutionSettingsOwner {
+    fn read(&self, cancel: CancellationToken) -> HostFuture<'_, Switches> {
+        Box::pin(async move {
+            let document = self
+                .settings
+                .read(
+                    ReadSettings {
+                        source: self.source.clone(),
+                        scope: SettingsScope::User,
+                    },
+                    cancelled_on(&cancel),
+                )
+                .await
+                .map_err(|error| match error {
+                    SettingsFaceError::Cancelled => HostError::Cancelled(error.to_string()),
+                    error => HostError::failed(error.to_string()),
+                })?;
+            serde_json::from_value(document).map_err(|error| HostError::failed(error.to_string()))
         })
     }
 }
@@ -89,8 +103,6 @@ struct BackendView {
     reason: Option<&'static str>,
 }
 
-/// The read-only management surface HostPlatform's backend availability needs.
-/// The switches themselves stay `settings.read`/`settings.update`.
 pub struct ExecutionBackendPlugin {
     platform: Key<HostPlatform>,
     methods: Key<ManagementMethods>,
@@ -116,7 +128,8 @@ impl DynPlugin for ExecutionBackendPlugin {
         Box::pin(async move {
             let platform = ctx.require_at(&self.platform)?;
             let methods = ctx.require_at(&self.methods)?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "host.execution",
                 vec![MethodDecl::new(

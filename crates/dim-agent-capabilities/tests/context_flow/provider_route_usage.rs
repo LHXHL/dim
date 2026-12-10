@@ -1,10 +1,7 @@
-//! History usage across a route change: one accumulated total keeps plain
-//! content and replayed provider bytes apart, and a read folds the replay
-//! bytes in only on the route that hands the record back.
 use super::context_reads::CountContextReads;
 use super::*;
 use dim_agent_capabilities::{
-    agent_loop::{AgentLoop, compact},
+    agent_loop::AgentLoop,
     context_model::{ProductContextModel, window_facts_for_route},
     context_preparation::ContextPreparation,
     defaults,
@@ -133,8 +130,6 @@ impl ResolveModelConnection for Local {
     }
 }
 
-/// The live route fact a resolved connection carries, independent of the
-/// selection's frozen snapshot: the same fact the sending side rebuilds.
 struct FlagRoute {
     window: u64,
     official: Arc<AtomicBool>,
@@ -218,9 +213,11 @@ async fn route_session(
 
 async fn usage(session: &Session) -> dim_agent_capabilities::context_preparation::ContextUsage {
     session
-        .service::<ContextPreparation>("main")
+        .line("main")
         .unwrap()
-        .usage(CancellationToken::new())
+        .service::<ContextPreparation>()
+        .unwrap()
+        .usage()
         .await
         .unwrap()
 }
@@ -240,8 +237,6 @@ async fn completions(session: &Session) -> usize {
         .count()
 }
 
-/// The epoch of the latest saved usage result: the accumulated total a route
-/// change must keep instead of replacing it with a recount.
 async fn usage_epoch(session: &Session) -> String {
     chain_events(session, "main", ..)
         .await
@@ -257,8 +252,6 @@ async fn usage_epoch(session: &Session) -> String {
         .expect("the Session saved a usage result")
 }
 
-/// The retained assistant message carrying the record, from the same
-/// projection the budget counts.
 async fn recorded_message(session: &Session) -> Message {
     use dim_agent_capabilities::history::{context_messages, project_context_history};
     let through = session.sequence("main").unwrap();
@@ -296,9 +289,6 @@ async fn record_tokens(session: &Session, model_id: &str) -> f64 {
     (with - without) as f64 / 4.
 }
 
-/// The route a configuration adopts is read at send and count time; changing
-/// it keeps the one accumulated total, folding the replay bytes by the current
-/// route without recounting history or replacing the epoch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_route_change_keeps_the_epoch_and_reads_no_history() {
     let store = Arc::new(CountContextReads::default());
@@ -326,13 +316,14 @@ async fn a_route_change_keeps_the_epoch_and_reads_no_history() {
     store.event_queries.lock().unwrap().clear();
     store.context_pages.lock().unwrap().clear();
     session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(selection("large", false, SWITCHED_WINDOW)),
-            },
-            "main",
-        )
+        .line("main")
+        .unwrap()
+        .service::<dim_agent_capabilities::prompt::Prompt>()
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selection("large", false, SWITCHED_WINDOW)),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let switched = usage(&session).await;
@@ -391,13 +382,14 @@ async fn a_route_change_keeps_the_epoch_and_reads_no_history() {
     let switched_after = usage(&session).await;
 
     session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(selection(OFFICIAL_MODEL, true, OFFICIAL_WINDOW)),
-            },
-            "main",
-        )
+        .line("main")
+        .unwrap()
+        .service::<dim_agent_capabilities::prompt::Prompt>()
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selection(OFFICIAL_MODEL, true, OFFICIAL_WINDOW)),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let back = usage(&session).await;
@@ -409,8 +401,6 @@ async fn a_route_change_keeps_the_epoch_and_reads_no_history() {
     drop(agent);
 }
 
-/// A model change that neither side can replay for is not a route fact: it
-/// keeps the accumulated total and reads no history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_non_replaying_model_switch_reads_no_history() {
     let store = Arc::new(CountContextReads::default());
@@ -436,13 +426,14 @@ async fn a_non_replaying_model_switch_reads_no_history() {
     store.event_queries.lock().unwrap().clear();
     store.context_pages.lock().unwrap().clear();
     session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(selection("plain-b", false, OFFICIAL_WINDOW)),
-            },
-            "main",
-        )
+        .line("main")
+        .unwrap()
+        .service::<dim_agent_capabilities::prompt::Prompt>()
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selection("plain-b", false, OFFICIAL_WINDOW)),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let after = usage(&session).await;
@@ -475,10 +466,13 @@ async fn a_non_replaying_model_switch_reads_no_history() {
     drop(agent);
 }
 
-/// Runs one manual compaction and waits for its result: the Loop processes
-/// the command on the branch's next publication.
 async fn compact_and_wait(session: &Session) -> ContextCompactionData {
-    let command = compact(&session.service::<AgentLoop>("main").unwrap())
+    let command = session
+        .line("main")
+        .unwrap()
+        .service::<AgentLoop>()
+        .unwrap()
+        .compact()
         .expect("the manual compaction command");
     let mut published = session
         .publication("main")
@@ -504,8 +498,6 @@ async fn compact_and_wait(session: &Session) -> ContextCompactionData {
     .expect("the compaction result is committed")
 }
 
-/// A compaction cut recorded before a later route change stays addressable:
-/// its removal and the growth before the change remain usable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_manual_cut_before_a_switch_keeps_usage_available() {
     let driver = Arc::new(Driver::default());
@@ -519,13 +511,14 @@ async fn a_manual_cut_before_a_switch_keeps_usage_available() {
         session.idle("main").await.unwrap();
     }
     session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(selection("large", false, SWITCHED_WINDOW)),
-            },
-            "main",
-        )
+        .line("main")
+        .unwrap()
+        .service::<dim_agent_capabilities::prompt::Prompt>()
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selection("large", false, SWITCHED_WINDOW)),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let result = compact_and_wait(&session).await;
@@ -534,9 +527,11 @@ async fn a_manual_cut_before_a_switch_keeps_usage_available() {
         "the manual cut is the latest turn's start, before the route change: {result:?}"
     );
     let usage = session
-        .service::<ContextPreparation>("main")
+        .line("main")
         .unwrap()
-        .usage(CancellationToken::new())
+        .service::<ContextPreparation>()
+        .unwrap()
+        .usage()
         .await;
     let usage = usage.expect("a cut before the route change leaves usage available");
     assert!(
@@ -588,8 +583,6 @@ fn restored_builder(
     builder
 }
 
-/// A restored Session folds the persisted replay bytes by the route it
-/// resolves now, not by the route that wrote the saved total.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restore_folds_replay_bytes_by_the_current_route() {
     let store = Arc::new(CountContextReads::default());
@@ -636,9 +629,11 @@ async fn restore_folds_replay_bytes_by_the_current_route() {
         .await
         .unwrap();
     let usage = restored
-        .service::<ContextPreparation>("main")
+        .line("main")
         .unwrap()
-        .usage(CancellationToken::new())
+        .service::<ContextPreparation>()
+        .unwrap()
+        .usage()
         .await
         .expect("the restored Session reports usage");
     assert_eq!(
@@ -671,9 +666,11 @@ async fn restore_folds_replay_bytes_by_the_current_route() {
     .unwrap();
     let restored = agent.restore_session(id, Default::default()).await.unwrap();
     let usage = restored
-        .service::<ContextPreparation>("main")
+        .line("main")
         .unwrap()
-        .usage(CancellationToken::new())
+        .service::<ContextPreparation>()
+        .unwrap()
+        .usage()
         .await
         .expect("the restored Session reports usage on the replaying route");
     assert_eq!(
@@ -683,8 +680,6 @@ async fn restore_folds_replay_bytes_by_the_current_route() {
     agent.close().await.unwrap();
 }
 
-/// A result saved as `context-usage/v5` restores under `v6` with zero replay
-/// bytes, keeps its epoch, and stays addressable across a later compaction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_v5_usage_result_restores_and_compacts_under_v6() {
     let store = Arc::new(CountContextReads::default());
@@ -764,9 +759,11 @@ async fn a_v5_usage_result_restores_and_compacts_under_v6() {
     .unwrap();
     let restored = agent.restore_session(id, Default::default()).await.unwrap();
     let usage = restored
-        .service::<ContextPreparation>("main")
+        .line("main")
         .unwrap()
-        .usage(CancellationToken::new())
+        .service::<ContextPreparation>()
+        .unwrap()
+        .usage()
         .await
         .expect("v5 statistics restore under v6");
     assert_eq!(
@@ -784,9 +781,11 @@ async fn a_v5_usage_result_restores_and_compacts_under_v6() {
         "a v5 result stays usable across a compaction cut: {result:?}"
     );
     let after = restored
-        .service::<ContextPreparation>("main")
+        .line("main")
         .unwrap()
-        .usage(CancellationToken::new())
+        .service::<ContextPreparation>()
+        .unwrap()
+        .usage()
         .await;
     assert!(
         after.is_ok(),

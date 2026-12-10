@@ -1,8 +1,3 @@
-//! Colour roles and the System theme. Every role is a colour spec (see
-//! [`super::ansi`]). System uses the terminal's own foreground,
-//! slots of its palette and the faint attribute, so it follows whatever
-//! colour scheme the terminal has, on dark and light backgrounds alike.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Appearance {
     Dark,
@@ -18,15 +13,10 @@ pub enum ColorMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Palette {
-    /// Titles, the selected row's background, inline code.
     pub accent: String,
-    /// Text on an accent background.
     pub on_accent: String,
-    /// The user's messages.
     pub user: String,
-    /// Keys named in menus and hints.
     pub keybind: String,
-    /// Model activity, blue in every theme.
     pub activity: String,
     pub text: String,
     pub text_soft: String,
@@ -41,19 +31,13 @@ pub struct Palette {
     pub diff_add: Option<String>,
     pub diff_remove: Option<String>,
     pub tool_hover: Option<String>,
-    /// Headings and the transient notice.
     pub highlight: String,
     pub border: String,
-    /// The user-message band; none where a terminal has no subtle step.
     pub surface: Option<String>,
     pub scroll_thumb: String,
     pub scroll_track: String,
 }
 
-/// Syntax colours for fenced code, kept apart from the chrome roles. A
-/// colour written as a palette slot (`ansi:N`) follows the terminal's scheme,
-/// so the highlighter must use its polarity-safe syntax mode; hex colours are
-/// used as they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodePalette {
     pub keyword: String,
@@ -67,14 +51,6 @@ pub struct CodePalette {
     pub punctuation: String,
 }
 
-/// The chromatic roles of a light terminal, as the TS build painted them:
-/// the 16-colour slots of a light profile (Terminal.app's ochre yellow and
-/// sea-green cyan on white among them) were not chosen for reading on their
-/// own background, so each hue drops to the lightness that carries it on
-/// paper. The faint attribute is a light grey on Terminal.app's white, so
-/// muted and faint take the TS build's greys too (`L 0.47` / `0.61`);
-/// text and border stay the terminal's own, which it pairs with its
-/// background.
 pub struct LightRamp {
     pub yellow: &'static str,
     pub green: &'static str,
@@ -95,14 +71,10 @@ pub const LIGHT_RAMP: LightRamp = LightRamp {
     faint: "#82828e",
 };
 
-/// True where a light terminal takes the hex ramp: 16 colours have no other
-/// yellow to offer.
 pub fn light_ramp_applies(mode: ColorMode, appearance: Appearance) -> bool {
     appearance == Appearance::Light && mode != ColorMode::Ansi16
 }
 
-/// The default theme. The scrollbar takes fixed greys of the 256-colour
-/// cube, one step off the background of each appearance.
 pub fn terminal_palette(mode: ColorMode, appearance: Appearance) -> Palette {
     let own = |spec: &str| spec.to_owned();
     let (thumb, track) = match appearance {
@@ -201,9 +173,6 @@ fn code(
     }
 }
 
-/// Syntax colours of the default theme, as palette slots: keywords
-/// and types blue, calls cyan, numbers yellow, strings green, operators
-/// plain. A light terminal takes the same hues from the ramp.
 pub fn terminal_code_palette(mode: ColorMode, appearance: Appearance) -> CodePalette {
     if light_ramp_applies(mode, appearance) {
         let r = &LIGHT_RAMP;

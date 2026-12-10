@@ -1,24 +1,10 @@
-//! The built-in Modality adapter: the media operations aimux serves, executed
-//! for one task at a time.
-//!
-//! The vendor is the catalog provider's identity ([`vendor`]); the connection
-//! is Provider's per-call resolution; nothing is kept between calls except the
-//! job a blocking operation is still running and, for video, the handle the
-//! start call produced.
-//!
-//! A blocking operation does its whole call in `wait` and returns no handle,
-//! so a restart leaves it `interrupted` — A.2's statement for an adapter with
-//! no handle. Video starts a provider job in `submit`, stores the operation
-//! reference as the handle, and polls it in `wait`, so a restart resumes the
-//! same job instead of starting a second one.
-
 mod job;
 mod media;
 mod realtime;
 pub mod vendor;
 
-use aimux_core::AiMuxError;
-use aimux_core::video_model::VideoOperationStatus;
+use aimux_provider::AiMuxError;
+use aimux_provider::video_model::VideoOperationStatus;
 use aimux_provider_utils::FetchFunction;
 use dim_agent_aimux::MediaTransport;
 use dim_agent_capabilities::host::{ModalityConnection, ModelConnection, ModelNetwork};
@@ -40,50 +26,24 @@ use tokio_util::sync::CancellationToken;
 
 use vendor::{Binding, Operation, Package};
 
-/// How long a video job may run before its task fails.
-///
-/// It exists for one failure mode: a provider job that never settles would
-/// otherwise hold a scheduler slot of its category for the life of the
-/// process (A.6 runs at most four per category). One hour is a bound, not a
-/// provider's own limit; a job past it fails `provider_error`, and the record
-/// keeps the remote handle, so an operator can still see what was running.
 pub const MAX_VIDEO_WAIT: Duration = Duration::from_secs(60 * 60);
-/// How long `wait` sleeps between two `do_status` calls.
 pub const VIDEO_POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// The most a downloaded video may write; aimux's own download guard uses it.
 pub const MAX_VIDEO_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// How long a blocking job waits in the map for the `wait` that removes it.
-///
-/// The engine can skip `wait` after a successful `submit`: a cancel during the
-/// submit phase, an adapter that turned unavailable or a connection failure,
-/// or a cancel that wins the select before `wait` is polled. Such a job is
-/// never looked at again, so it must expire instead of living with the
-/// process.
 const MAX_PENDING_AGE: Duration = Duration::from_secs(10 * 60);
-/// The most blocking jobs the map keeps: an age bound alone still lets a
-/// burst of submits hold every job for the full age.
 const MAX_PENDING_JOBS: usize = 64;
 
-/// One submitted blocking job, waiting for its `wait`.
 struct Pending {
     job: Job,
     since: Instant,
 }
 
-/// The process-scoped `modalityAdapter` the product serves.
 pub struct MediaAdapter {
     transport: media::Transport,
-    /// The openai-realtime relay's sessions (A.2 `realtimeOpen`).
     relay: realtime::Relay,
-    /// The jobs of blocking operations this generation is running: their
-    /// `wait` carries no handle, so the job is kept from `submit` to `wait`
-    /// and never across a generation. The map is bounded because the engine
-    /// can skip `wait`; see [`MAX_PENDING_AGE`].
     jobs: Mutex<HashMap<String, Pending>>,
 }
 
 impl MediaAdapter {
-    /// The adapter the product installs: the connection's own transport.
     pub fn new() -> Self {
         Self {
             transport: media::Transport::Shared(MediaTransport::new()),
@@ -91,7 +51,6 @@ impl MediaAdapter {
             jobs: Mutex::new(HashMap::new()),
         }
     }
-    /// An adapter whose requests are answered by `fetch`, for tests.
     pub fn scripted(fetch: FetchFunction) -> Self {
         Self {
             transport: media::Transport::Fixed(fetch),
@@ -99,7 +58,6 @@ impl MediaAdapter {
             jobs: Mutex::new(HashMap::new()),
         }
     }
-    /// Holds a blocking job until its `wait`, within the bounds above.
     fn keep(&self, job: Job, now: Instant) {
         let mut jobs = self.jobs.lock().unwrap();
         jobs.retain(|_, pending| now.saturating_duration_since(pending.since) < MAX_PENDING_AGE);
@@ -140,9 +98,6 @@ impl ModalityAdapter for MediaAdapter {
         model: &ModelId,
         protocol: Option<dim_agent_types::ModelProtocol>,
     ) -> Vec<AdapterOperation> {
-        // The relay speaks the openai-realtime protocol a catalog entry
-        // declares; the connection carries the base URL, headers and proxy,
-        // so any provider with such an entry opens through it (A.2).
         let mut operations = vec![AdapterOperation {
             category: "realtime".to_owned(),
             operation: "voice".to_owned(),
@@ -150,10 +105,6 @@ impl ModalityAdapter for MediaAdapter {
         }];
         let provider_id = model.provider_id.as_str();
         if let Some(vendor) = vendor::vendor(provider_id) {
-            // The row's kinds decide which operations are enumerated at all;
-            // the same `vendor::binding` submit and wait resolve then decides
-            // each one per model, so a model the row does not serve — a
-            // minimax row's legacy ids — is never listed as available.
             let edit =
                 match vendor::binding(provider_id, &model.model_id, protocol, Operation::Image) {
                     Ok(binding) => media::serves_edit(&binding, &model.model_id),
@@ -172,9 +123,6 @@ impl ModalityAdapter for MediaAdapter {
             }
             return operations;
         }
-        // A rowless provider — a created one's UUID, or the Dim account
-        // relay — answers what its protocol family serves (Modality A.2),
-        // in the same order a vendor row's statements list.
         if let Ok(binding) =
             vendor::binding(provider_id, &model.model_id, protocol, Operation::Image)
         {
@@ -296,8 +244,6 @@ impl ModalityAdapter for MediaAdapter {
         progress: ProgressSink,
         cancel: CancellationToken,
     ) -> AdapterFuture<'_, AdapterOutput> {
-        // The record's strings are borrowed from the caller; the future owns
-        // them so it never outlives the call's arguments.
         let task_id = task_id.to_owned();
         let handle = handle.map(str::to_owned);
         Box::pin(async move {
@@ -306,8 +252,6 @@ impl ModalityAdapter for MediaAdapter {
                     .wait_video(&handle, &connection, progress, cancel)
                     .await;
             }
-            // A blocking operation's job belongs to this generation only: a
-            // recorded task never reaches here with an empty handle (A.6).
             let pending = self.jobs.lock().unwrap().remove(&task_id).ok_or_else(|| {
                 AdapterError::provider_error(format!(
                     "This generation never started the task {task_id}"
@@ -337,7 +281,7 @@ impl ModalityAdapter for MediaAdapter {
                     )?;
                     let model = media::image_model(&provider, &connection.model)?;
                     let options = job::image_options(&job, &binding)?;
-                    let result = aimux_core::image_model::generate_image(&*model, options)
+                    let result = aimux_core::generate_image::generate_image(&*model, options)
                         .await
                         .map_err(|error| failure(error, &cancel, &secrets))?;
                     let files =
@@ -364,7 +308,7 @@ impl ModalityAdapter for MediaAdapter {
                     )?;
                     let model = media::speech_model(&provider, &connection.model)?;
                     let options = job::speech_options(&job, &binding)?;
-                    let result = aimux_core::speech_model::generate_speech(&*model, options)
+                    let result = aimux_core::generate_speech::generate_speech(&*model, options)
                         .await
                         .map_err(|error| failure(error, &cancel, &secrets))?;
                     let files =
@@ -391,7 +335,7 @@ impl ModalityAdapter for MediaAdapter {
                     )?;
                     let model = media::transcription_model(&provider, &connection.model)?;
                     let options = job::transcription_options(&job, &binding)?;
-                    let result = aimux_core::transcription_model::transcribe(&*model, options)
+                    let result = aimux_core::transcribe::transcribe(&*model, options)
                         .await
                         .map_err(|error| failure(error, &cancel, &secrets))?;
                     let data = job::transcription_data(&result);
@@ -413,8 +357,6 @@ impl ModalityAdapter for MediaAdapter {
         _handle: &str,
         _connection: ModalityConnection,
     ) -> AdapterFuture<'_, RemoteCancel> {
-        // aimux exposes no cancel for a video job: the provider finishes and
-        // bills it whatever this build does (A.2 `unsupported`).
         Box::pin(async { Ok(RemoteCancel::Unsupported) })
     }
 
@@ -444,15 +386,11 @@ impl ModalityAdapter for MediaAdapter {
     }
 }
 
-/// A realtime session's parameters: the relay takes none; a client configures
-/// the provider session with its first text frame (A.3, D7).
 fn realtime_schema() -> Value {
     json!({"type": "object", "maxProperties": 0})
 }
 
 impl MediaAdapter {
-    /// Polls one started video job, downloads what it produced, and returns
-    /// its files.
     async fn wait_video(
         &self,
         handle: &str,
@@ -485,9 +423,6 @@ impl MediaAdapter {
         });
         let deadline = handle.started_at.saturating_add(MAX_VIDEO_WAIT.as_secs());
         let result = loop {
-            // The hour bounds the provider settling the job, including a status
-            // request in flight and the wait between polls: the connection's
-            // own timeout may be longer than what is left.
             let remaining = deadline.saturating_sub(now());
             if remaining == 0 {
                 return Err(AdapterError::provider_error(
@@ -525,9 +460,6 @@ impl MediaAdapter {
             let index = files.len() + 1;
             let name = job::video_name(index, &link.media_type);
             let path = handle.job.work_dir.join(&name);
-            // The credential travels only to the connection's own origin, and
-            // the client follows a redirect only as far as that credential
-            // may go.
             let credentialed = match &connection.resolved.connection {
                 ModelConnection::Http(http) => same_origin(&link.url, &http.base_url),
                 _ => false,
@@ -544,12 +476,9 @@ impl MediaAdapter {
     }
 }
 
-/// The network facts of one connection.
 fn network(connection: &ModalityConnection) -> Result<&ModelNetwork, AdapterError> {
     match &connection.resolved.connection {
         ModelConnection::Http(http) => Ok(&http.network),
-        // Media::provider refuses both before a call reaches here; the fixed
-        // sentences keep one reason for a connection no media row serves.
         ModelConnection::Bedrock(_) => Err(AdapterError::unavailable(
             "No bundled catalog model declares media on an Amazon Bedrock connection",
         )),
@@ -559,28 +488,13 @@ fn network(connection: &ModalityConnection) -> Result<&ModelNetwork, AdapterErro
     }
 }
 
-/// One started video job, as the task record keeps it.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct VideoHandle {
-    /// `VideoOperationStart.operation`: the provider's own reference.
     operation: Value,
-    /// Everything `wait` needs after a restart, which the record does not hand
-    /// back to the adapter.
     job: Job,
-    /// When `submit` started the job, in Unix seconds: the one-hour bound
-    /// counts from here, a restart included.
     started_at: u64,
 }
 
-/// Streams one video into `path`, counting the bytes.
-///
-/// Every byte is flushed to `path` before this returns, so a reader that
-/// opens the file after the call sees the whole video: a `tokio::fs::File`
-/// does not finish its writes when it is dropped.
-///
-/// The connection's headers reach the request only when the URL shares the
-/// connection's origin: a provider hands back a pre-signed URL on another
-/// host, and the credential must not travel there.
 async fn download(
     url: &str,
     connection: &ModalityConnection,
@@ -639,7 +553,6 @@ async fn download(
     Ok(written)
 }
 
-/// Whether two URLs share scheme, host and port.
 fn same_origin(left: &str, right: &str) -> bool {
     url::Url::parse(left)
         .ok()
@@ -647,8 +560,6 @@ fn same_origin(left: &str, right: &str) -> bool {
         .is_some_and(|(left, right)| left.origin() == right.origin())
 }
 
-/// The values one call must never write into a record: the credential, and
-/// the header values that may carry it.
 struct Secrets(Vec<String>);
 
 impl Secrets {
@@ -668,7 +579,6 @@ impl Secrets {
         }
         Self(values)
     }
-    /// The message with every URL and every secret removed.
     fn redact(&self, message: &str) -> String {
         let mut text = strip_urls(message);
         for secret in &self.0 {
@@ -678,7 +588,6 @@ impl Secrets {
     }
 }
 
-/// `message` with every `http(s)://…` token replaced by `[url]`.
 fn strip_urls(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
     let mut rest = message;
@@ -707,9 +616,6 @@ fn strip_urls(message: &str) -> String {
     out
 }
 
-/// One aimux failure as the adapter reports it, with nothing a record may not
-/// hold: [`dim_agent_aimux::failure`] is the one-line classification a chat
-/// call already reports, and the adapter scrubs what a record must not store.
 fn failure(error: AiMuxError, cancel: &CancellationToken, secrets: &Secrets) -> AdapterError {
     let unavailable = matches!(
         error,
@@ -732,7 +638,6 @@ fn now() -> u64 {
         .unwrap_or_default()
 }
 
-/// The aimux operation a job's `<category>.<operation>` names.
 fn kind_of(job: &Job) -> Result<Operation, AdapterError> {
     match (job.category.as_str(), job.operation.as_str()) {
         ("image", "generate") | ("image", "edit") => Ok(Operation::Image),
@@ -778,17 +683,8 @@ fn image_edit_schema() -> Value {
     })
 }
 
-/// `outputFormat` on the routes whose package chooses the encoding: the
-/// adapter names the result by its returned bytes, so the value only names a
-/// file whose bytes it cannot recognize. Both new image packages answer
-/// their own format, and neither binding carries a `format` key to forward.
 const OUTPUT_FORMAT_FALLBACK: &str = "Names the result file only when the returned bytes carry no recognizable image format; the provider chooses the encoding.";
 
-/// The submission-time schema of the bytedance Seedream image route. The
-/// package takes one image per call (`n = 1`), requires a prompt for both
-/// generation and reference-image editing, reads `size` and `seed`, rejects
-/// masks and only warns about `aspectRatio`; the schema names only what the
-/// route honors.
 fn seedream_image_schema() -> Value {
     json!({
         "type": "object",
@@ -805,12 +701,6 @@ fn seedream_image_schema() -> Value {
     })
 }
 
-/// The submission-time schema of the MiniMax H3 image route. The package
-/// takes one image per call (`n = 1`), requires a prompt of at most 32,000
-/// characters, reads `size` and `aspectRatio` (`X:Y`; `auto` is available
-/// through `providerOptions.minimax.aspectRatio`), and drops a seed with a
-/// warning; the schema names no seed and no mask, because the package honors
-/// neither.
 fn minimax_image_schema() -> Value {
     json!({
         "type": "object",
@@ -844,12 +734,6 @@ fn video_schema() -> Value {
     })
 }
 
-/// The submission-time schema one resolved binding validates against. The
-/// native routes name their own parameters: the two video routes carry
-/// tiered resolutions and an adaptive ratio neither the compatible family's
-/// pixel spellings nor its aspect ratio pattern can express, and the
-/// Seedream and MiniMax H3 image routes carry only what their packages
-/// accept and honor. Everything else shares the generic shapes.
 fn schema_for(binding: &Binding, model_id: &str, kind: Operation, operation: &str) -> Value {
     match (kind, operation) {
         (Operation::Image, "edit") => match binding.package {
@@ -875,18 +759,6 @@ fn schema_for(binding: &Binding, model_id: &str, kind: Operation, operation: &st
     }
 }
 
-/// The submission-time schema of one Seedance video model. The duration is
-/// the selected model's own: Ark documents 2-12 seconds for Seedance 1.0 pro
-/// and 1.0 pro fast, 4-15 for the 2.0 series and 4-30 for the 2.5 series. The
-/// Dim account relay's aliases (`seedance-2.0`, `seedance-2.0-fast`,
-/// `seedance-2.5`) name those families and publish no duration contract of
-/// their own, so each reads the range of the family it names.
-///
-/// An id outside the documented families states no model-specific range: this
-/// build has no source for its contract, and a range here would be the
-/// family-wide guess this per-model schema replaces. Its only bounds are the
-/// wire type's: `durationSeconds` must fit the package's unsigned 32-bit
-/// duration, and no video schema admits zero.
 fn seedance_video_schema(model_id: &str) -> Value {
     let duration = match seedance_duration_seconds(model_id) {
         Some((minimum, maximum)) => {
@@ -911,9 +783,6 @@ fn seedance_video_schema(model_id: &str) -> Value {
     })
 }
 
-/// The documented output-duration range of one Seedance model id in seconds.
-/// Both Ark spellings (`doubao-`/`dreamina-` dated ids and the relay aliases)
-/// reach the same family table; the vendor namespace is dropped first.
 fn seedance_duration_seconds(model_id: &str) -> Option<(u64, u64)> {
     let name = model_id
         .rsplit('/')
@@ -937,12 +806,6 @@ fn seedance_duration_seconds(model_id: &str) -> Option<(u64, u64)> {
     }
 }
 
-/// The submission-time schema of one MiniMax H3 video model, precise to the
-/// model's own tier table (`aimux-providers` `minimax/video_model.rs`
-/// MODELS): H3 alone reads the 2K tier, and H3-Max's minimum duration is
-/// five seconds where the other three take four. `fps` and `seed` are
-/// absent because the package answers them with a silent warning, and a
-/// schema refusal is the honest version of the same fact.
 fn minimax_video_schema(model_id: &str) -> Value {
     let (resolutions, minimum) = match model_id {
         "MiniMax-H3" => (json!(["768P", "2K"]), 4),
@@ -993,7 +856,6 @@ fn transcription_schema() -> Value {
     })
 }
 
-/// The plugin that provides the adapter at the process scope.
 struct AdapterPlugin(Arc<MediaAdapter>);
 
 impl DynPlugin for AdapterPlugin {
@@ -1002,19 +864,12 @@ impl DynPlugin for AdapterPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<Effect, rutis::Error>> {
         Box::pin(async move {
-            // One binding per name: a provider copy another adapter claims is
-            // one this adapter must not hold, so it provides the family copy
-            // and leaves every provider slot available (Modality A.2).
             ctx.provide(ModalityAdapterService(self.0.clone()))?;
             Ok(Effect::Done)
         })
     }
 }
 
-/// Installs the built-in adapter as a process plugin.
-///
-/// Registers and provides the family copy; Modality reads it per call when
-/// no provider-specific copy is available (Modality A.2).
 pub fn install(builder: &mut AgentBuilder) {
     dim_agent_runtime::names::register::<ModalityAdapterService>(builder.catalog_mut(), None);
     builder.plugin(|_| {

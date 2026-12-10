@@ -200,8 +200,6 @@ fn input_consumed_while_a_request_is_open_projects_at_its_position_and_branch_re
     );
 }
 
-/// An input consumed while an output is open keeps its position; the partial
-/// output is placed where its calls are closed, before their results.
 #[test]
 fn input_consumed_during_a_failed_model_output_keeps_its_position() {
     let ids = || ("t".to_owned(), "r".to_owned());

@@ -157,7 +157,6 @@ impl SqliteStorage {
         .await
     }
 
-    /// The Agents a leader Session owns, in id order.
     pub(crate) async fn owned_agents(self: &Arc<Self>, owner: &str) -> Result<Vec<String>> {
         let owner = owner.to_owned();
         self.run_read(move |connection| {
@@ -175,7 +174,6 @@ impl SqliteStorage {
         .await
     }
 
-    /// The member Sessions a leader Session leads, in id order.
     pub(crate) async fn led_members(self: &Arc<Self>, leader: &str) -> Result<Vec<String>> {
         let leader = leader.to_owned();
         self
@@ -196,7 +194,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// The stored Sessions of an Agent, in id order.
     pub(crate) async fn member_sessions(self: &Arc<Self>, agent: &str) -> Result<Vec<String>> {
         let agent = agent.to_owned();
         self.run_read(move |connection| {
@@ -214,8 +211,6 @@ impl SqliteStorage {
         .await
     }
 
-    /// An Agent's `owner_session_id`: `None` when the Agent is public or
-    /// absent, `Some(owner)` when a leader Session owns it.
     pub(crate) async fn agent_owner(self: &Arc<Self>, agent: &str) -> Result<Option<String>> {
         let agent = agent.to_owned();
         self.run_read(move |connection| {
@@ -232,7 +227,6 @@ impl SqliteStorage {
         .await
     }
 
-    /// Every stored member Session and its leader, in Session id order.
     pub(crate) async fn members(self: &Arc<Self>) -> Result<Vec<(String, String)>> {
         self
             .run_read(|connection| {
@@ -255,9 +249,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// Owned Agents left without a member Session, and owned Agents whose
-    /// owner row is gone. A completed delegation leaves neither, so startup
-    /// removes them.
     pub(crate) async fn unfinished_owned(self: &Arc<Self>) -> Result<UnfinishedOwned> {
         self
             .run_read(|connection| {

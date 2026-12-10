@@ -1,4 +1,3 @@
-//! Stateless vendor routing. Provider owns configuration; Aimux owns execution.
 use super::new_api;
 use crate::model_catalog::{ModelEntry, NewApiEndpoint};
 use dim_agent_capabilities::host::{HostError, HttpModelConnection, ModelProtocol};
@@ -100,9 +99,6 @@ pub(super) fn connection(
     {
         headers.insert("APP-Code".into(), "WHVL9885".into());
     }
-    // The vendor package the compatible protocol builds by name. The managed
-    // Grok subscription serves xAI itself, so it names the xai package rather
-    // than its own driver.
     let preset = match driver {
         "xai-grok-build" => Some("xai".to_owned()),
         "deepseek" | "moonshotai" | "aihubmix" | "zenmux"
@@ -127,9 +123,6 @@ pub(super) fn connection(
 mod tests {
     use super::*;
 
-    /// A compatible connection names the vendor package whose rules it follows:
-    /// the managed Grok subscription is xAI itself, while the generic driver
-    /// and an unrelated endpoint name none.
     #[test]
     fn a_compatible_connection_names_the_vendor_package_its_driver_builds() {
         let named = |driver| {

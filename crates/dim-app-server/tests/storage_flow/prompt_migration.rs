@@ -12,13 +12,6 @@ fn builder(store: &Arc<SqliteTimelineStore>) -> AgentBuilder {
     builder
 }
 
-/// A Session whose `main` adopted the same source twice, then lost every saved
-/// reference: the history the guard demands an explicit migration for.
-///
-/// The two adoptions are what makes the first `prompt/changed` differ from the
-/// last, which is the condition `Projection::load` refuses without a saved
-/// reference; dropping the recovery rows leaves exactly the store a branch
-/// written before `prompt-state/v2` has.
 async fn legacy_session(database: &Path) -> String {
     let db = SqliteStorage::open(database.to_owned()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
@@ -28,7 +21,10 @@ async fn legacy_session(database: &Path) -> String {
         .await
         .unwrap();
     let id = session.id().to_owned();
-    let prompt = session.service::<Prompt>("main").unwrap();
+    let prompt = session
+        .line("main")
+        .and_then(|owner| owner.service::<Prompt>())
+        .unwrap();
     let scope = PromptScope::Branch {
         timeline: "main".into(),
     };
@@ -46,13 +42,17 @@ async fn legacy_session(database: &Path) -> String {
             order: 0,
         };
         assert_eq!(
-            dim_agent_capabilities::prompt::configure_loaded(
-                prompt.clone(),
-                None,
-                vec![(target.clone(), Some(entry))]
-            )
-            .await
-            .unwrap(),
+            prompt
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target: target.clone(),
+                        entry: Some(entry),
+                        version: None,
+                    }],
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
             ConfigureOutcome::Adopted
         );
     }
@@ -79,8 +79,6 @@ async fn legacy_session(database: &Path) -> String {
     id
 }
 
-/// Restores `id` in a fresh Agent and returns its prompt state, or the error
-/// the guard raised.
 async fn resume(
     database: &Path,
     id: &str,
@@ -95,7 +93,8 @@ async fn resume(
     .await;
     let snapshot = match result {
         Ok(session) => session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap(),
         Err(error) => {
             let _ = agent.close().await;
@@ -206,9 +205,6 @@ async fn the_offline_entry_refuses_a_held_store_and_an_unsupported_format() {
         "a refused run does not change the database"
     );
     let connection = Connection::open(&database.0).unwrap();
-    // A store whose schema is not the current format's: an extra object is
-    // enough for `known_format` to stop matching, and an older dimcode
-    // leaves a shape this one refuses rather than upgrades.
     connection
         .execute_batch("CREATE TABLE legacy_marker (id TEXT)")
         .unwrap();
@@ -242,8 +238,6 @@ async fn the_offline_entry_refuses_a_held_store_and_an_unsupported_format() {
     );
 }
 
-/// The command the guard's message names, run as the released binary runs it:
-/// the same store, migrated through `dimcode --migrate-prompt-references`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_shipped_binary_migrates_what_its_error_told_the_user_to_migrate() {
     let database = Database::new();

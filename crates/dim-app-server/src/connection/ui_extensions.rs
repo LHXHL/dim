@@ -1,52 +1,37 @@
 use super::*;
-use crate::ui_extensions::UiExtensions;
+use crate::ui_extensions::{ExtensionsChanged, UiExtensions};
 use rutis::host::FiberStatusChanged;
 use tokio::sync::watch;
 
 impl Connection {
-    pub(crate) fn follow_ui_extensions(self: &Arc<Self>, ctx: &Ctx) -> rutis::Result<()> {
-        let (changed, mut availability) = watch::channel(());
+    pub(crate) fn follow_ui_extensions(self: &Arc<Self>) -> rutis::Result<()> {
+        let ctx = self.hub.ctx.clone();
+        let (wake, mut changed) = watch::channel(());
+        let availability_wake = wake.clone();
         let listener = ctx.on::<FiberStatusChanged>(move |_event, _call| {
-            changed.send_replace(());
+            availability_wake.send_replace(());
             async { Ok(None) }
         })?;
-        let mut owner = ctx.get::<UiExtensions>();
-        let mut revisions = owner.as_ref().map(|owner| owner.subscribe());
+        let revision_listener = ctx.on::<ExtensionsChanged>(move |_event, _call| {
+            wake.send_replace(());
+            async { Ok(None) }
+        })?;
         let connection = self.clone();
-        let ctx = ctx.clone();
-        let mut last = revisions
-            .as_mut()
-            .map(|revisions| *revisions.borrow_and_update())
+        let mut last = ctx
+            .get::<UiExtensions>()
+            .map(|owner| owner.directory().revision)
             .unwrap_or(0);
         self.hub.tasks.spawn(async move {
             loop {
                 tokio::select! {
                     _ = connection.closed.cancelled() => break,
-                    result = availability.changed() => if result.is_err() { break; },
-                    _ = async {
-                        match &mut revisions {
-                            Some(revisions) => {
-                                let _ = revisions.changed().await;
-                            }
-                            None => std::future::pending().await,
-                        }
-                    } => {},
+                    result = changed.changed() => if result.is_err() { break; },
                 }
-                let current = ctx.get::<UiExtensions>();
-                let replaced = match (&owner, &current) {
-                    (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
-                    (None, None) => false,
-                    _ => true,
-                };
-                if replaced {
-                    revisions = current.as_ref().map(|owner| owner.subscribe());
-                    owner = current;
-                }
-                let revision = match &mut revisions {
-                    Some(revisions) => *revisions.borrow_and_update(),
-                    None => 0,
-                };
-                if !replaced && revision == last {
+                let revision = ctx
+                    .get::<UiExtensions>()
+                    .map(|owner| owner.directory().revision)
+                    .unwrap_or(0);
+                if revision == last {
                     continue;
                 }
                 last = revision;
@@ -59,6 +44,7 @@ impl Connection {
                 }
             }
             let _ = listener.dispose().await;
+            let _ = revision_listener.dispose().await;
         });
         Ok(())
     }

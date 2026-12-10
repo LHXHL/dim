@@ -2,8 +2,6 @@ use super::deletion::Store;
 use super::*;
 use rusqlite::params;
 
-/// Writes Sessions straight into the catalog projection, one owner and one
-/// `main` branch each, so a test controls every value the aggregate reads.
 fn seed(store: &Store, sessions: &[(&'static str, &'static str, u64, u64)]) {
     let mut connection = store.connection();
     let agent: String = connection
@@ -40,8 +38,6 @@ fn seed(store: &Store, sessions: &[(&'static str, &'static str, u64, u64)]) {
     tx.commit().unwrap();
 }
 
-/// Creates the store's database and stops the server so the test can write
-/// its own rows into the empty catalog.
 async fn seedable_store() -> Store {
     let store = Store::new();
     let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
@@ -57,7 +53,6 @@ async fn seeded_store(sessions: &[(&'static str, &'static str, u64, u64)]) -> St
     store
 }
 
-/// Creates a Session in `cwd` and returns its id.
 async fn create_in(client: &mut Client, cwd: &str) -> String {
     let mut params = create(json!(["wait"]));
     params["cwd"] = json!(cwd);
@@ -80,10 +75,6 @@ fn row(page: &Value, cwd: &str) -> Value {
         .unwrap_or_else(|| panic!("{cwd} is missing from the workspace page: {page}"))
 }
 
-/// #2245: one bounded read answers a workspace's Session count, its non-ACP
-/// count, its earliest creation and its latest activity, over exactly the
-/// origins a project list shows, and agrees with the catalog rows of the same
-/// workspace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_summaries_count_each_origin_and_agree_with_the_catalog() {
     let store = seeded_store(&[
@@ -189,10 +180,6 @@ async fn workspace_summaries_count_each_origin_and_agree_with_the_catalog() {
     server.join().await.unwrap();
 }
 
-/// #2330: a stored Session the catalog cannot decode — its config names no
-/// model provider and id, the fields a `SessionSummary` requires — is skipped
-/// by the catalog, and the aggregate skips it too: it moves no count, no time
-/// and no workspace position.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_summaries_leave_out_a_session_the_catalog_cannot_decode() {
     let store = seeded_store(&[
@@ -261,9 +248,6 @@ async fn workspace_summaries_leave_out_a_session_the_catalog_cannot_decode() {
     server.join().await.unwrap();
 }
 
-/// #2330: a workspace whose newest Session closes between pages can fall
-/// behind the page boundary. Its cursor can no longer guarantee the earlier
-/// page is not repeated, so the read refuses it and the client restarts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_summaries_invalidate_a_cursor_when_a_returned_workspace_falls_behind() {
     let store = Store::new();
@@ -331,9 +315,6 @@ async fn workspace_summaries_invalidate_a_cursor_when_a_returned_workspace_falls
     server.join().await.unwrap();
 }
 
-/// #2330: four workspaces share one activity time; a three-row first page
-/// continues with the fourth in ascending path order and the cursor is not
-/// invalidated by the tie at its boundary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_summaries_continue_through_tied_activity_times() {
     let store = seeded_store(&[
@@ -378,10 +359,6 @@ async fn workspace_summaries_continue_through_tied_activity_times() {
     server.join().await.unwrap();
 }
 
-/// #2330: a close that lowers the returned workspace and a rise that lifts
-/// another workspace cancel in a count, so the cursor must still invalidate:
-/// the counted membership changed and the earlier page can no longer be
-/// guaranteed not to repeat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_summaries_invalidate_a_cursor_when_a_close_and_a_rise_cancel() {
     let store = Store::new();
@@ -443,10 +420,6 @@ async fn workspace_summaries_invalidate_a_cursor_when_a_close_and_a_rise_cancel(
     server.join().await.unwrap();
 }
 
-/// #2245: workspaces order by latest activity with the workspace path
-/// breaking a tie; when an activity change moves a workspace between pages,
-/// the continuation asks the client to restart and a fresh read starts from
-/// the new first page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_summaries_page_in_activity_order_with_a_path_tie_break() {
     let store = seeded_store(&[
@@ -512,10 +485,6 @@ async fn workspace_summaries_page_in_activity_order_with_a_path_tie_break() {
     server.join().await.unwrap();
 }
 
-/// #2330: switching a returned workspace's default line to an older one
-/// lowers its latest activity without changing membership. The continuation
-/// sees the changed ordering and asks the client to restart instead of
-/// returning the workspace again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_summaries_invalidate_a_cursor_when_a_workspace_activity_falls() {
     let store = seeded_store(&[
@@ -568,10 +537,6 @@ async fn workspace_summaries_invalidate_a_cursor_when_a_workspace_activity_falls
     server.join().await.unwrap();
 }
 
-/// #2245: a cursor continues only under the canonical set of workspaces it
-/// was taken under; the set's order and a one-element list do not change the
-/// filter, and a read outside 1 to 200 or a `cwds` that is not a set of
-/// workspaces is refused as invalid parameters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_summaries_cursor_and_limits_belong_to_one_request() {
     let store = seeded_store(&[
@@ -631,8 +596,6 @@ async fn workspace_summaries_cursor_and_limits_belong_to_one_request() {
     server.join().await.unwrap();
 }
 
-/// #2245: an empty catalog has no workspace to summarize, with or without a
-/// requested set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_summaries_of_an_empty_catalog_are_empty() {
     let store = Store::new();
@@ -650,9 +613,6 @@ async fn workspace_summaries_of_an_empty_catalog_are_empty() {
     server.join().await.unwrap();
 }
 
-/// #2245: a Session this daemon closed is not counted and does not move the
-/// workspace's latest activity, as it leaves the default catalog page; a
-/// restart forgets the close and counts it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_summaries_leave_out_a_closed_session() {
     let store = Store::new();
@@ -714,8 +674,6 @@ async fn workspace_summaries_leave_out_a_closed_session() {
     server.join().await.unwrap();
 }
 
-/// #2245: the aggregate is a native-store read, so a daemon without one does
-/// not advertise it, and protocol v1 and v2 do not see it either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_summaries_need_the_native_store_and_protocol_v3() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -744,11 +702,6 @@ async fn workspace_summaries_need_the_native_store_and_protocol_v3() {
     server.join().await.unwrap();
 }
 
-/// #2245, server-side cost evidence: a client that aggregates the catalog
-/// itself reads every Session row of the requested workspaces, while the
-/// aggregate answers one row per workspace. Ignored because it measures
-/// rather than asserts; run it with
-/// `cargo test -p dim-app-server --test transport_flow workspace_summaries_cost -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "measurement, not an assertion"]
 async fn workspace_summaries_cost() {

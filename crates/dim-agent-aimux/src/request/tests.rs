@@ -1,5 +1,5 @@
 use super::*;
-use aimux_core::{
+use aimux_provider::{
     LanguageModel, language_model_message::LanguageModelMessage, stream_part::StreamPart,
 };
 use aimux_provider_utils::Resolvable;
@@ -92,8 +92,6 @@ async fn send(options: CallOptions, provider: &str) -> Value {
     .unwrap()
 }
 
-/// One request as the OpenAI Chat model sends it to a server that only
-/// records it: the model the `openai-chat` protocol builds.
 async fn send_chat(options: CallOptions, model_id: &str) -> Value {
     capture(
         |url| {
@@ -114,7 +112,6 @@ async fn send_chat(options: CallOptions, model_id: &str) -> Value {
     .await
 }
 
-/// One request as the model sends it to a server that only records it.
 async fn capture<F>(build: F, options: CallOptions) -> Value
 where
     F: FnOnce(String) -> Arc<dyn LanguageModel>,
@@ -141,8 +138,6 @@ where
     .unwrap()
 }
 
-/// [`capture`], also returning the warnings the model raised, so a test can
-/// assert the adapter had nothing to clamp.
 async fn capture_warnings<F>(build: F, options: CallOptions) -> (Value, Vec<String>)
 where
     F: FnOnce(String) -> Arc<dyn LanguageModel>,
@@ -188,16 +183,10 @@ fn request(config: Value) -> ModelRequest {
     request
 }
 
-/// The request with a capability snapshot whose reasoning declaration states
-/// `budget` as its range, which is what the catalog carries for a model that
-/// thinks with a budget.
 fn request_declaring(config: Value, model: &str, budget: Option<Value>) -> ModelRequest {
     request_declaring_mode(config, model, budget, Some("budget"), Some(false))
 }
 
-/// The request with a capability snapshot stating the model's reasoning
-/// declaration outright: its `mode`, whether thinking is on by default, and
-/// the budget range it declares.
 fn request_declaring_mode(
     config: Value,
     model: &str,
@@ -330,7 +319,6 @@ async fn final_request_replays_multimodal_tool_history_and_only_model_readable_r
     assert_eq!(body["temperature"], 0.0);
     assert_eq!(body["top_p"], 0.0);
     assert_eq!(body["stop"], json!([]));
-    // Both Chat models replay the reasoning text main replayed.
     let compatible = convert(&request, &ProviderKind::OpenaiCompatible, None).unwrap();
     let body = send(compatible.options, "openai").await;
     assert_eq!(body["messages"][3]["reasoning_content"], "plan");
@@ -574,9 +562,6 @@ async fn tool_name_compatibility_preserves_hash_recovery_and_rejects_wire_collis
     assert!(error.to_string().contains("tools[1].name"));
 }
 
-// The canonical schema every protocol must send for a tool whose input
-// schema arrived from MCP with a `type` array on one property.
-
 fn mcp_shaped_tool() -> Value {
     json!({
         "name": "spaces", "description": "", "source": "dynamic",
@@ -615,7 +600,6 @@ fn options_with(tool: Value, kind: ProviderKind, preset: Option<&str>) -> CallOp
         .options
 }
 
-/// The same tool with `additionalProperties: false`.
 fn mcp_shaped_tool_closed() -> Value {
     let mut tool = mcp_shaped_tool();
     tool["inputSchema"]["additionalProperties"] = json!(false);
@@ -672,8 +656,6 @@ async fn the_openai_chat_and_compatible_bodies_carry_the_canonical_tool_schema()
     );
 }
 
-/// Zenmux takes the registry's wire field: `max_completion_tokens`, not the
-/// `max_tokens` dim wrote before the upgrade.
 #[tokio::test]
 async fn a_zenmux_chat_request_carries_max_completion_tokens() {
     let mut options = options(ProviderKind::OpenaiCompatible);
@@ -734,9 +716,6 @@ async fn the_anthropic_body_carries_the_canonical_tool_schema() {
 
 #[tokio::test]
 async fn the_xai_body_carries_the_canonical_tool_schema() {
-    // dim's xai protocol is served by the OpenAI-compatible Chat model, which
-    // passes the stored schema through as it is: the dedicated xAI Chat model
-    // that removed `additionalProperties: false` is gone with aimux 0.6.
     let options = options_with(
         mcp_shaped_tool_closed(),
         ProviderKind::OpenaiCompatible,
@@ -829,12 +808,9 @@ async fn the_gemini_body_carries_the_stored_nullable_type_verbatim() {
     assert_eq!(parameters["required"], json!(["space_id"]));
 }
 
-/// A 1x1 GIF: Gemini does not take GIF in any part of a request.
 const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
-/// A 1x1 WebP: a format the native xAI routes do not take.
 const WEBP: &str = "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==";
 
-/// Gemini takes PNG, JPEG and WebP but not GIF; a GIF becomes its reference.
 #[tokio::test]
 async fn a_gif_image_reaches_gemini_as_its_reference() {
     let request: ModelRequest = serde_json::from_value(json!({
@@ -870,7 +846,6 @@ async fn a_gif_image_reaches_gemini_as_its_reference() {
     );
 }
 
-/// A native xAI body for `request` as it reaches the wire.
 async fn native_xai_capture(
     request: ModelRequest,
     kind: ProviderKind,
@@ -902,9 +877,6 @@ async fn native_xai_capture(
     .await
 }
 
-/// Native xAI takes PNG and JPEG only: a WebP in user content and a GIF in a
-/// tool result become their references and reach no wire as pixels, on either
-/// native route.
 #[tokio::test]
 async fn an_unsupported_image_reaches_native_xai_as_its_reference() {
     for kind in [ProviderKind::Xai, ProviderKind::XaiResponses] {
@@ -949,8 +921,6 @@ async fn an_unsupported_image_reaches_native_xai_as_its_reference() {
     }
 }
 
-/// A compatible xAI body for `request` as it reaches the wire: the generic
-/// Chat model the `xai` preset builds.
 async fn compatible_xai_capture(request: ModelRequest, preset: Option<&str>) -> Value {
     capture(
         |url| {
@@ -971,7 +941,6 @@ async fn compatible_xai_capture(request: ModelRequest, preset: Option<&str>) -> 
     .await
 }
 
-/// One request with a WebP in user content and a GIF in a tool result.
 fn compatible_image_request() -> ModelRequest {
     serde_json::from_value(json!({
         "providerId": "application-alias", "modelId": "grok-4",
@@ -997,9 +966,6 @@ fn compatible_image_request() -> ModelRequest {
     .unwrap()
 }
 
-/// The `xai` preset on the compatible protocol takes PNG and JPEG only: a WebP
-/// in user content and a GIF in a tool result become their references and reach
-/// no wire as pixels.
 #[tokio::test]
 async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference() {
     let body = compatible_xai_capture(compatible_image_request(), Some("xai")).await;
@@ -1020,9 +986,6 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
     );
 }
 
-/// The `xai` preset changes the image parts and nothing else: a request without
-/// images reaches the wire byte for byte as it does without the preset, and the
-/// same image request without the preset still sends the WebP and the GIF.
 #[tokio::test]
 async fn a_compatible_xai_preset_changes_no_request_without_images() {
     let text: ModelRequest = serde_json::from_value(json!({
@@ -1058,11 +1021,8 @@ async fn a_compatible_xai_preset_changes_no_request_without_images() {
     );
 }
 
-/// The line a failed result's text starts with where the destination's wire
-/// form reports no status field.
 const TOOL_ERROR_MARKER_TEXT: &str = "[Error: this tool result reports a failed tool call.]";
 
-/// One Bedrock request whose tool result carries a PNG.
 fn bedrock_tool_image_request(model: &str, is_error: bool) -> ModelRequest {
     serde_json::from_value(json!({
         "providerId": "application-alias", "modelId": model,
@@ -1084,7 +1044,6 @@ fn bedrock_tool_image_request(model: &str, is_error: bool) -> ModelRequest {
     .unwrap()
 }
 
-/// A Bedrock body for `request` as it reaches the wire.
 async fn bedrock_capture(request: ModelRequest, model: &'static str) -> Value {
     let transform = super::tool_result_status_rewrite(&ProviderKind::Bedrock, model);
     capture(
@@ -1124,8 +1083,6 @@ fn bedrock_tool_result(body: &Value) -> &Value {
     &bedrock_tool_result_part(body)["content"]
 }
 
-/// Bedrock takes an image inside `toolResult` only on the models that support
-/// that block; the others receive it in the user message after the result.
 #[tokio::test]
 async fn a_bedrock_tool_image_uses_a_placement_the_model_supports() {
     for model in [
@@ -1168,10 +1125,6 @@ async fn a_bedrock_tool_image_uses_a_placement_the_model_supports() {
     }
 }
 
-/// Bedrock's optional `status` field is supported only on Amazon Nova and
-/// Anthropic Claude 3 and 4. The other models keep the image placement without
-/// the field, for either result status, and a failure names itself in the
-/// result text.
 #[tokio::test]
 async fn a_bedrock_tool_status_reaches_only_the_models_that_support_it() {
     for (model, supports_status) in [
@@ -1232,7 +1185,6 @@ async fn a_bedrock_tool_status_reaches_only_the_models_that_support_it() {
     }
 }
 
-/// One Bedrock request whose tool result carries `content` and no image.
 fn bedrock_text_tool_result_request(model: &str, is_error: bool, blocks: bool) -> ModelRequest {
     let content = if blocks {
         json!([{"type": "text", "text": "result text"}])
@@ -1256,9 +1208,6 @@ fn bedrock_text_tool_result_request(model: &str, is_error: bool, blocks: bool) -
     .unwrap()
 }
 
-/// A Bedrock result without an image keeps its text-only form. Where AWS does
-/// not support the status field, a failure names itself in that text for both
-/// text forms.
 #[tokio::test]
 async fn a_bedrock_result_without_an_image_names_its_failure_in_the_text() {
     let model = "us.meta.llama4-maverick-17b-instruct-v1:0";
@@ -1285,8 +1234,6 @@ async fn a_bedrock_result_without_an_image_names_its_failure_in_the_text() {
     }
 }
 
-/// The in-memory form backs the wire assertion above: an unsupported model
-/// keeps an error result's text as an error and moves its image out.
 #[tokio::test]
 async fn a_bedrock_error_tool_image_keeps_the_error_text_and_moves_the_image() {
     let model = "test-model";
@@ -1316,7 +1263,6 @@ async fn a_bedrock_error_tool_image_keeps_the_error_text_and_moves_the_image() {
     );
 }
 
-/// A stored reply, the only varying input of #1038's switch table.
 fn switch_request(assistant: Value, config: Value) -> ModelRequest {
     let mut request: ModelRequest = serde_json::from_value(json!({
         "providerId": "p",
@@ -1346,7 +1292,6 @@ fn thinking_on() -> Value {
     json!({"providerOptions": {"anthropic": {"thinking": {"type": "enabled", "budgetTokens": 2048}}}})
 }
 
-/// The assistant message of a built request.
 fn replied(prepared: &PreparedRequest) -> &[AssistantPart] {
     prepared
         .options
@@ -1391,8 +1336,6 @@ fn is_reasoning(part: &AssistantPart) -> bool {
     matches!(part, AssistantPart::Reasoning(_))
 }
 
-/// #1038: a stored reply whose continuation data belongs to another protocol
-/// is built as a reply with no data, for every target protocol that has none.
 #[test]
 fn stored_foreign_continuation_data_builds_as_if_absent() {
     for kind in [
@@ -1414,7 +1357,6 @@ fn stored_foreign_continuation_data_builds_as_if_absent() {
         );
         assert_eq!(text_of(content), ["earlier answer"], "{kind:?}");
     }
-    // The Responses protocol leaves a thinking part without its own data out.
     let prepared = convert(
         &switch_request(anthropic_thinking_reply(), Value::Null),
         &ProviderKind::OpenaiResponses,
@@ -1426,8 +1368,6 @@ fn stored_foreign_continuation_data_builds_as_if_absent() {
     assert!(!content.iter().any(is_reasoning), "{content:?}");
     assert_eq!(text_of(content), ["earlier answer"]);
 
-    // A thinking part from the Responses protocol does not block an Anthropic
-    // request that has thinking on: the part is left out, its data never sent.
     let prepared = convert(
         &switch_request(
             json!([
@@ -1446,7 +1386,6 @@ fn stored_foreign_continuation_data_builds_as_if_absent() {
     assert!(!content.iter().any(is_reasoning), "{content:?}");
     assert_eq!(text_of(content), ["earlier answer"]);
 
-    // Text with metadata from another protocol is sent as plain text.
     for (assistant, kind) in [
         (
             json!([{"type": "text", "text": "earlier answer",
@@ -1465,8 +1404,6 @@ fn stored_foreign_continuation_data_builds_as_if_absent() {
         assert_eq!(text_of(content), ["earlier answer"], "{kind:?}");
     }
 
-    // The target protocol's own metadata on a content kind it never produces
-    // still fails: stored content cannot reach the request that way.
     for (assistant, kind) in [
         (
             json!([{"type": "text", "text": "answer",
@@ -1489,8 +1426,6 @@ fn stored_foreign_continuation_data_builds_as_if_absent() {
     }
 }
 
-/// #1038: Anthropic leaves stored thinking out when thinking is off, and
-/// replays the stored signature when it is on.
 #[test]
 fn anthropic_replays_stored_thinking_only_with_thinking_on() {
     let prepared = convert(
@@ -1525,8 +1460,6 @@ fn anthropic_replays_stored_thinking_only_with_thinking_on() {
     assert_eq!(text_of(content), ["earlier answer"]);
 }
 
-/// #1038: Bedrock leaves a stored thinking part out when it has no data for
-/// Bedrock, whether it has none at all or another protocol's.
 #[test]
 fn bedrock_leaves_stored_thinking_without_its_data_out() {
     for assistant in [
@@ -1549,10 +1482,6 @@ fn bedrock_leaves_stored_thinking_without_its_data_out() {
     }
 }
 
-/// The Gemini model carries the stored JSON Schema as `parametersJsonSchema`;
-/// the converter turns the boolean subschemas into object schemas there, so
-/// `true` reaches the wire as `{}` and `false` as `{"not": {}}`. Recorded here
-/// so a change in the converter is visible; dim does not compensate.
 #[tokio::test]
 async fn gemini_emits_stored_boolean_subschemas_as_object_schemas() {
     let request = tool_request(vec![json!({
@@ -1583,9 +1512,6 @@ async fn gemini_emits_stored_boolean_subschemas_as_object_schemas() {
     assert_eq!(properties["y"], json!({"not": {}}));
 }
 
-/// #1466: the output allowance reserves an answer room, and a thinking budget
-/// never takes it. The table is the rule, in numbers a reader can check
-/// without running the function.
 #[test]
 fn the_thinking_budget_keeps_the_answer_room_of_the_allowance() {
     use dim_agent_capabilities::context_model::{answer_tokens, thinking_tokens};
@@ -1610,10 +1536,6 @@ fn the_thinking_budget_keeps_the_answer_room_of_the_allowance() {
     }
 }
 
-/// A budget above the thinking room is capped by it, so the wire cap stays the
-/// allowance and the adapter never clamps the sum. This is the #1466
-/// regression: before the split the same request sent `max_tokens + budget`
-/// past the adapter's cap and failed before any output.
 #[tokio::test]
 async fn a_budget_above_the_thinking_room_keeps_the_allowance_and_the_answer() {
     for (model, allowance, thinking) in [
@@ -1641,8 +1563,6 @@ async fn a_budget_above_the_thinking_room_keeps_the_allowance_and_the_answer() {
     }
 }
 
-/// A budget below the thinking room is kept as it is: the room is the budget's
-/// upper bound, not a replacement for the value the configuration stated.
 #[tokio::test]
 async fn a_budget_below_the_thinking_room_is_kept() {
     let (body, _) = anthropic_body("claude-sonnet-4-5", 64_000., 8_192.).await;
@@ -1654,9 +1574,6 @@ async fn a_budget_below_the_thinking_room_is_kept() {
     );
 }
 
-/// The split never turns thinking on: a request without a reasoning
-/// configuration keeps today's body, on a model that declares a budget and on
-/// one whose effort-only request stays adaptive.
 #[tokio::test]
 async fn no_model_starts_thinking_because_of_the_split() {
     let (body, _) = anthropic_body("claude-sonnet-4-5", 64_000., 0.).await;
@@ -1671,9 +1588,6 @@ async fn no_model_starts_thinking_because_of_the_split() {
     assert_eq!(body["max_tokens"], json!(128_000), "{body}");
 }
 
-/// Bedrock's Converse body keeps the allowance as `maxTokens` with the capped
-/// budget beside it, which that adapter takes as given rather than summed into
-/// its cap.
 #[tokio::test]
 async fn a_bedrock_budget_keeps_the_answer_room() {
     let (body, _) = bedrock_body("claude-sonnet-4-5", 64_000., 60_000.).await;
@@ -1689,8 +1603,6 @@ async fn a_bedrock_budget_keeps_the_answer_room() {
     );
 }
 
-/// Gemini counts thinking inside its cap, so the allowance stays the cap and
-/// only the budget is lowered, to the room and to the model's own maximum.
 #[tokio::test]
 async fn a_gemini_budget_is_the_room_never_above_the_model_maximum() {
     let (body, _) = gemini_body("gemini-2.5-flash", 64_000., 60_000.).await;
@@ -1712,8 +1624,6 @@ async fn a_gemini_budget_is_the_room_never_above_the_model_maximum() {
     );
 }
 
-/// An effort-only protocol has no field for a reserve: the allowance stays the
-/// cap and nothing else about the request changes.
 #[tokio::test]
 async fn an_effort_only_protocol_carries_no_budget_at_any_allowance() {
     for allowance in [8192.0, 64000.0] {
@@ -1728,8 +1638,6 @@ async fn an_effort_only_protocol_carries_no_budget_at_any_allowance() {
     }
 }
 
-/// Asking for thinking when the allowance cannot hold the protocol's floor
-/// fails before HTTP, naming the field the configuration set.
 #[test]
 fn thinking_below_the_protocol_floor_fails_before_http() {
     for (field, config) in [
@@ -1754,8 +1662,6 @@ fn thinking_below_the_protocol_floor_fails_before_http() {
     }
 }
 
-/// An Anthropic request body carrying `budget` as its budget, or none when
-/// `budget` is zero.
 async fn anthropic_body(model: &'static str, allowance: f64, budget: f64) -> (Value, Vec<String>) {
     let config = if budget == 0.0 {
         json!({"maxTokens": allowance})
@@ -1785,7 +1691,6 @@ async fn anthropic_body(model: &'static str, allowance: f64, budget: f64) -> (Va
     .await
 }
 
-/// An Anthropic request body carrying an effort and no budget.
 async fn anthropic_effort(model: &'static str, allowance: f64) -> (Value, Vec<String>) {
     capture_warnings(
         move |url| {
@@ -1814,7 +1719,6 @@ async fn anthropic_effort(model: &'static str, allowance: f64) -> (Value, Vec<St
     .await
 }
 
-/// A Bedrock Converse body carrying `budget` as its thinking budget.
 async fn bedrock_body(model: &'static str, allowance: f64, budget: f64) -> (Value, Vec<String>) {
     let id = format!("anthropic.{model}-20250929-v1:0");
     capture_warnings(
@@ -1847,8 +1751,6 @@ async fn bedrock_body(model: &'static str, allowance: f64, budget: f64) -> (Valu
     .await
 }
 
-/// A Gemini body carrying `budget` as its thinking budget, on a model whose
-/// declaration states `max` as its own ceiling.
 async fn gemini_body(model: &'static str, allowance: f64, budget: f64) -> (Value, Vec<String>) {
     capture_warnings(
         move |url| {
@@ -1877,7 +1779,6 @@ async fn gemini_body(model: &'static str, allowance: f64, budget: f64) -> (Value
     .await
 }
 
-/// A Gemini body carrying an effort and no budget.
 async fn gemini_effort(model: &'static str, allowance: f64, effort: &str) -> (Value, Vec<String>) {
     capture_warnings(
         move |url| {
@@ -1906,9 +1807,6 @@ async fn gemini_effort(model: &'static str, allowance: f64, effort: &str) -> (Va
     .await
 }
 
-/// Without an output allowance every protocol keeps the path it had before
-/// #1466: a configured budget is sent as it is, with nothing to cap it by.
-/// Asserted on the conversion, which is where a cap would be set.
 #[test]
 fn a_request_without_an_allowance_keeps_the_budget_it_states() {
     let prepared = convert(
@@ -1925,7 +1823,6 @@ fn a_request_without_an_allowance_keeps_the_budget_it_states() {
         prepared.options.max_output_tokens.is_none(),
         "no allowance was stated, so none is sent"
     );
-    // Bedrock refuses an enable without a budget, as it always has.
     let Err(error) = convert(
         &request_declaring_mode(
             json!({"reasoning": {"enabled": true}}),
@@ -1947,8 +1844,6 @@ fn a_request_without_an_allowance_keeps_the_budget_it_states() {
     );
 }
 
-/// A configured budget keeps the validation and the message it always had: the
-/// room is not the reason a value is refused.
 #[test]
 fn a_configured_budget_keeps_todays_validation_text() {
     for (budget, expected) in [
@@ -1976,13 +1871,8 @@ fn a_configured_budget_keeps_todays_validation_text() {
     }
 }
 
-/// A level-mode model is left alone: a budget beside its level would be
-/// refused, so the request keeps the body it had.
 #[tokio::test]
 async fn a_level_mode_model_is_not_given_a_budget() {
-    // A level-mode model that declares a numeric range and states no effort:
-    // only the mode check keeps a budget off it, because a budget beside a
-    // level is refused and the level is this family's whole control.
     let request = request_declaring_mode(
         json!({"maxTokens": 64000}),
         "gemini-3-flash-preview",
@@ -2001,7 +1891,6 @@ async fn a_level_mode_model_is_not_given_a_budget() {
         "{body}"
     );
 
-    // Beside an effort it keeps the level it always sent.
     let request = request_declaring_mode(
         json!({"maxTokens": 64000, "reasoning": {"enabled": true, "effort": "high"}}),
         "gemini-3-flash-preview",
@@ -2022,9 +1911,6 @@ async fn a_level_mode_model_is_not_given_a_budget() {
     );
 }
 
-/// A budget-mode model whose declaration says thinking is on sends the room as
-/// its thinking budget even when the configuration states none, so thinking
-/// cannot spend the answer's share.
 #[tokio::test]
 async fn a_budget_mode_model_that_thinks_sends_the_room() {
     let request = request_declaring_mode(
@@ -2046,8 +1932,6 @@ async fn a_budget_mode_model_that_thinks_sends_the_room() {
         "{body}"
     );
 
-    // An effort is a thinking level, which a budget cannot sit beside: the
-    // level stays alone.
     let request = request_declaring_mode(
         json!({"maxTokens": 64000, "reasoning": {"effort": "high"}}),
         "gemini-2.5-flash",
@@ -2062,7 +1946,6 @@ async fn a_budget_mode_model_that_thinks_sends_the_room() {
         "{body}"
     );
 
-    // A model whose declaration says thinking is off by default is left alone.
     let request = request_declaring_mode(
         json!({"maxTokens": 64000}),
         "gemini-2.5-flash",
@@ -2077,7 +1960,6 @@ async fn a_budget_mode_model_that_thinks_sends_the_room() {
     );
 }
 
-/// A Gemini body for `request` as it reaches the wire.
 async fn gemini_capture(request: ModelRequest, model: &'static str) -> (Value, Vec<String>) {
     capture_warnings(
         move |url| {
@@ -2098,11 +1980,8 @@ async fn gemini_capture(request: ModelRequest, model: &'static str) -> (Value, V
     .await
 }
 
-/// The split never turns thinking off or on: a derived room below the model's
-/// declared floor sends no budget, so the model keeps its own default.
 #[tokio::test]
 async fn a_derived_gemini_room_below_the_floor_sends_no_budget() {
-    // A floor of 128 with an allowance of 200: the room is 100, under the floor.
     let request = request_declaring_mode(
         json!({"maxTokens": 200}),
         "gemini-2.5-pro",
@@ -2116,7 +1995,6 @@ async fn a_derived_gemini_room_below_the_floor_sends_no_budget() {
         "the room is 100, below the floor of 128: {body}"
     );
 
-    // An allowance of 1 gives a room of 0, and `0` would turn thinking off.
     let request = request_declaring_mode(
         json!({"maxTokens": 1}),
         "gemini-2.5-flash",
@@ -2130,8 +2008,6 @@ async fn a_derived_gemini_room_below_the_floor_sends_no_budget() {
         "a room of 0 is not a budget: {body}"
     );
 
-    // A floor the catalog states as 0 still leaves thinking on: no model turns
-    // thinking off because of the split, and the floor is at least 1.
     let request = request_declaring_mode(
         json!({"maxTokens": 2}),
         "gemini-2.5-flash",
@@ -2147,8 +2023,6 @@ async fn a_derived_gemini_room_below_the_floor_sends_no_budget() {
     );
 }
 
-/// A configured budget the room lowers below the model's floor is refused,
-/// naming the allowance; a budget already below the floor keeps its own path.
 #[tokio::test]
 async fn a_capped_gemini_budget_below_the_floor_is_refused() {
     let request = request_declaring_mode(
@@ -2170,9 +2044,6 @@ async fn a_capped_gemini_budget_below_the_floor_is_refused() {
     assert!(message.contains("200"), "the allowance is named: {message}");
     assert!(message.contains("128"), "the floor is named: {message}");
 
-    // A configured budget the room lowers below the floor is refused even when
-    // the configured value is itself below the floor: dropping it silently
-    // would be the alternative.
     let request = request_declaring_mode(
         json!({"maxTokens": 64, "reasoning": {"budgetTokens": 64}}),
         "gemini-2.5-pro",
@@ -2193,8 +2064,6 @@ async fn a_capped_gemini_budget_below_the_floor_is_refused() {
     assert!(message.contains("32"), "the room is named: {message}");
     assert!(message.contains("128"), "the floor is named: {message}");
 
-    // A budget already below the floor is not the room's doing: it keeps
-    // today's path, where the adapter owns the value.
     let request = request_declaring_mode(
         json!({"maxTokens": 64000, "reasoning": {"budgetTokens": 64}}),
         "gemini-2.5-pro",
@@ -2214,8 +2083,6 @@ async fn a_capped_gemini_budget_below_the_floor_is_refused() {
     );
 }
 
-/// Gemini's own off and dynamic settings are sent as they are: they skip the
-/// cap path entirely, so neither is narrowed through the room.
 #[tokio::test]
 async fn gemini_off_and_dynamic_budgets_are_sent_as_configured() {
     for (configured, sent) in [(-1.0, -1), (0.0, 0)] {
@@ -2235,8 +2102,6 @@ async fn gemini_off_and_dynamic_budgets_are_sent_as_configured() {
     }
 }
 
-/// A native Gemini budget is sent as the configuration states it, the same as
-/// Anthropic's native budget: the split neither caps nor derives over it.
 #[tokio::test]
 async fn a_native_gemini_budget_is_not_capped() {
     let request = request_declaring_mode(
@@ -2254,7 +2119,6 @@ async fn a_native_gemini_budget_is_not_capped() {
     );
 }
 
-/// A Gemini body, or the failure the builder raised before HTTP.
 async fn gemini_capture_or_error(
     request: ModelRequest,
     model: &'static str,
@@ -2283,18 +2147,6 @@ async fn gemini_capture_or_error(
     }
 }
 
-/// The wire half of the published-offer contract (#2189): whatever the
-/// per-slug acceptance table reports for the slugs the ChatGPT catalog
-/// serves, dim's conversion passes the effort through unchanged and the
-/// aimux Responses model — the request path the route actually runs —
-/// serializes every one of those efforts without an unsupported warning,
-/// because such a warning ends the turn before any content. The table is the
-/// live one `accepted_reasoning_efforts` reads rather than a copy of it, so
-/// the test does not go red when the table alone changes; what it pins is
-/// the invariant that an effort the table accepts cannot be dropped on the
-/// wire. The negative control proves the harness sees a rejection: the first
-/// effort value outside the table must be dropped with a warning rather than
-/// serialized.
 #[test]
 fn the_chatgpt_effort_offer_survives_responses_serialization() {
     let prepared = |model: &str, effort: &str| {
@@ -2308,8 +2160,6 @@ fn the_chatgpt_effort_offer_survives_responses_serialization() {
         .unwrap()
         .options
     };
-    // One minor-versioned and one major-only spelling, the two table shapes
-    // the catalog projection intersects with.
     for model in ["gpt-6.2-sol", "gpt-6-sol"] {
         let accepted = crate::accepted_reasoning_efforts(model)
             .expect("the fixture slugs are constrained by the acceptance table");
@@ -2332,7 +2182,7 @@ fn the_chatgpt_effort_offer_survives_responses_serialization() {
             assert!(
                 result.warnings.iter().all(|warning| !matches!(
                     warning,
-                    aimux_core::types::Warning::Unsupported { .. }
+                    aimux_provider::types::Warning::Unsupported { .. }
                 )),
                 "an effort the table accepts must not fail the turn: {:?}",
                 result.warnings
@@ -2353,7 +2203,7 @@ fn the_chatgpt_effort_offer_survives_responses_serialization() {
         assert!(
             result.warnings.iter().any(|warning| matches!(
                 warning,
-                aimux_core::types::Warning::Unsupported { feature, .. } if feature == "reasoningEffort"
+                aimux_provider::types::Warning::Unsupported { feature, .. } if feature == "reasoningEffort"
             )),
             "the control effort outside the table must be dropped with a warning: {:?}",
             result.warnings
@@ -2365,8 +2215,6 @@ fn the_chatgpt_effort_offer_survives_responses_serialization() {
     }
 }
 
-/// A provider response record is handed back only on its own endpoint and
-/// model; every other destination silently falls back to the plain content.
 #[test]
 fn a_response_record_replays_only_on_its_endpoint_and_model() {
     use dim_agent_types::{

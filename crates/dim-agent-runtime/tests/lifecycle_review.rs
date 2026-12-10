@@ -1,4 +1,3 @@
-//! Independent public regressions for construction ownership and close failures.
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, AgentError, Feature, SessionConfig, testing::MinimalHost,
     wait_active,
@@ -9,8 +8,6 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-/// Bounds a flow step that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 const SETTLED: Duration = Duration::from_secs(10);
 
 struct SlowInitialization {
@@ -179,9 +176,7 @@ fn agent_close_freezes_build_ownership_before_the_close_task_can_be_polled() {
     assert!(contains(&error, "rollback resource failure"), "{error:?}");
 }
 
-/// A service no row provides.
 struct Unprovided;
-/// Stays Pending: it injects `Unprovided`.
 struct Dependent;
 impl Plugin for Dependent {
     type Deps = Arc<Unprovided>;

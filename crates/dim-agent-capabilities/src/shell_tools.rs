@@ -1,12 +1,7 @@
-//! Session-level tool host for the persistent shell: the `execute` tool.
-//!
-//! Defines the tool, resolves the calling branch's ShellSession, and
-//! dispatches execution.
-
 use crate::{
     host::{HostError, HostFuture, ToolExecutionContext},
     host_platform::{HostInfo, HostPlatform, ISOLATION_SUMMARY},
-    shell_session::{CallContext, ShellCommandRequest},
+    shell_session::{CallContext, INVALID_TITLE_REASON, ShellCommandRequest},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{AgentBuilder, LineCall, Names, SessionScope};
@@ -16,7 +11,6 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::json;
 use std::sync::Arc;
 
-/// The `execute` tool definition.
 fn execute_definition(platform: &HostInfo) -> dim_agent_types::ToolDefinition {
     let mut env_line = format!(
         "Environment: {}/{}",
@@ -35,15 +29,15 @@ fn execute_definition(platform: &HostInfo) -> dim_agent_types::ToolDefinition {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "Shell command to execute." },
+                "title": { "type": "string", "minLength": 1, "description": "A 2-5 word noun phrase naming what the command does, such as \"CLI check\" or \"Diff review\", with a capitalized first word; for other languages use a short single-line label, capitalizing the first word where it applies. Shown in the background task list; separate from the command." },
                 "runInBackground": { "type": "boolean", "description": "Run in background without waiting. Returns a taskId and an output file path; the session wakes when the command completes." },
                 "timeoutMs": { "type": "number", "description": "Optional milliseconds to wait before returning; a command still running keeps running. Default 300000." }
             },
-            "required": ["command"]
+            "required": ["command", "title"]
         }),
     )
 }
 
-/// The `execute` handler.
 struct ShellTool {
     scope: Arc<SessionScope>,
 }
@@ -62,6 +56,11 @@ impl ToolHandler for ShellTool {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            let title = match input.get("title") {
+                None => None,
+                Some(serde_json::Value::String(title)) => Some(title.clone()),
+                Some(_) => return Err(HostError::failed(INVALID_TITLE_REASON)),
+            };
             let run_in_background = input
                 .get("runInBackground")
                 .and_then(serde_json::Value::as_bool)
@@ -77,6 +76,7 @@ impl ToolHandler for ShellTool {
             };
             let request = ShellCommandRequest {
                 command,
+                title,
                 context: call_context,
                 timeout_ms,
                 run_in_background,
@@ -96,7 +96,6 @@ impl ToolHandler for ShellTool {
     }
 }
 
-/// Installs the shell tools into a Session.
 pub fn install(builder: &mut AgentBuilder) {
     builder.require_feature(
         dim_agent_runtime::Feature::new("ShellTools").session("ShellTools", |names| {
@@ -105,7 +104,6 @@ pub fn install(builder: &mut AgentBuilder) {
     );
 }
 
-/// The plugin.
 pub struct ShellToolsPlugin {
     tools: Key<ToolRegistry>,
     platform: Key<HostPlatform>,
@@ -144,7 +142,8 @@ impl DynPlugin for ShellToolsPlugin {
             let scope = ctx.require_at(&self.scope)?;
             let mut definition = execute_definition(&host);
             definition.risk = Some("execute_process".into());
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition,

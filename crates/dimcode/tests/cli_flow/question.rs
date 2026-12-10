@@ -1,8 +1,3 @@
-//! Line-mode answers to `ask_user` (Questions design A.5) against a scripted
-//! daemon: choices, custom text, a decline, questions of another branch read
-//! from its pending inventory, every `session.question.respond` reply, closing on
-//! another client's answer or a cancel, Ctrl+C and EOF, also with an answer
-//! in flight, and `exec` without a terminal.
 use super::*;
 use std::sync::mpsc;
 
@@ -15,7 +10,6 @@ fn step(wire: &mut Wire, branch: &str, sequence: u64, name: &str, data: Value) {
 fn event(branch: &str, sequence: u64, name: &str, data: Value) -> Value {
     json!({"id":format!("{branch}-{sequence}"),"sequence":sequence,"create_at":1,"type":"step","name":name,"data":data})
 }
-/// `step/tool-call` data of model request `request` asking `call`.
 fn asked(request: &str, call: &str, questions: Value) -> Value {
     json!({"turn_id":"turn","request_id":request,"calls":[{"id":call,"name":"ask_user","input":{"questions":questions}}]})
 }
@@ -43,9 +37,6 @@ fn features() -> Value {
 fn today() -> Value {
     json!({"question":"Ship today?","allowCustom":false,"options":[{"label":"Yes"},{"label":"No"}]})
 }
-/// `ask_user` inputs the handler rejects at once (A.1), one rule each, and
-/// the text that would show if one were asked. An empty list, the remaining
-/// rule, has nothing to show.
 fn rejected() -> Vec<(Value, &'static str)> {
     let question = |text: &str| json!({"question":text,"options":[{"label":"a"},{"label":"b"}]});
     let with = |text: &'static str, key: &str, value: Value| {
@@ -159,14 +150,6 @@ fn main_questions_outside_the_window_survive_resume_without_replaying_settled_ca
     );
 }
 
-/// A.5: one question at a time with its options; an invalid line asks
-/// again; several labels, "Other" text and an empty first answer (decline)
-/// become `session.question.respond` params. Input the handler rejects and
-/// other tools ask nothing. An approval waits for an open question and a
-/// question for an open approval; other notices wait too. A result read
-/// before the reply leaves the reply to decide; a call id used again is
-/// asked again. A branch whose history cannot be read is reported, unless
-/// it closed. A shell result waits for the question too.
 #[test]
 fn interactive_questions_take_choices_custom_text_and_a_decline() {
     let home = Home::new();
@@ -295,12 +278,6 @@ fn interactive_questions_take_choices_custom_text_and_a_decline() {
     }
 }
 
-/// A9 and A.3: a question asked on another branch before the attach is read
-/// from that branch's pending inventory and answered with its `branchId`.
-/// `invalid_params` asks again; other failures and `question_not_pending`
-/// keep the answer for a resend. A prompt closes on its call's
-/// `step/tool-result` when another client answered or the call was
-/// cancelled, also while this client's answer is in flight.
 #[test]
 fn questions_of_every_branch_are_answered_and_close_on_their_results() {
     let home = Home::new();
@@ -385,10 +362,6 @@ fn questions_of_every_branch_are_answered_and_close_on_their_results() {
     );
 }
 
-/// §4.3: a later model request asks with a call id an earlier one used. The
-/// later call and the earlier result arrive while the pending read is in flight.
-/// The result above its cutoff settles only the earlier call; the later
-/// prompt stays open, and the answer names the later call's request.
 #[test]
 fn a_reused_call_id_is_answered_with_its_own_request() {
     let home = Home::new();
@@ -441,11 +414,6 @@ fn a_reused_call_id_is_answered_with_its_own_request() {
     );
 }
 
-/// A.5: Ctrl+C or EOF at a question of another branch stops that branch
-/// once, which ends its other call too, and exits with 130; nothing else is
-/// asked. While `main` runs, Ctrl+C stops `main` too, before a shell run, as
-/// at an approval. The reply to an answer in flight is drained. A call read
-/// after `main` settled is still asked.
 #[test]
 fn ctrl_c_or_eof_at_a_question_stops_its_branch() {
     for case in ["eof", "ctrl-c", "running", "in-flight"] {
@@ -547,9 +515,6 @@ fn ctrl_c_or_eof_at_a_question_stops_its_branch() {
     }
 }
 
-/// A8: without terminal input every question read stops its branch, and
-/// `main` while it runs, and the CLI exits with 3 after every stop reply. A
-/// call whose result was read before its history asks nothing.
 #[test]
 fn exec_without_a_terminal_stops_at_a_question_with_exit_code_3() {
     for case in ["main", "child", "child after main", "settled"] {
@@ -924,11 +889,6 @@ fn tui_member_questions_stay_read_only_and_a_leader_question_takes_the_prompt() 
     daemon.join().unwrap();
 }
 
-/// A pending question does not block commands: `/` and `Ctrl+O` open the
-/// palette over it, `/mcp list` prints its report and leaves the question
-/// pending (nothing is answered), a command that opens a panel hands the
-/// question back with its answer, and `Esc` in the palette returns to the
-/// question instead of declining it.
 #[test]
 fn tui_commands_run_over_a_pending_question() {
     for fullscreen in [false, true] {
@@ -1005,7 +965,7 @@ fn tui_commands_run_over_a_pending_question() {
         terminal.write(b"/mcp list\r");
         terminal.until("No MCP server is configured.");
 
-        terminal.write(b"\x0f");
+        terminal.write(b"\x10");
         terminal.until(if fullscreen {
             "Command Palette"
         } else {
@@ -1014,7 +974,7 @@ fn tui_commands_run_over_a_pending_question() {
         terminal.write(&[0x1b]);
         terminal.until("Review your answers");
 
-        terminal.write(b"\x0f");
+        terminal.write(b"\x10");
         terminal.write(b"permissions\r");
         terminal.until("Process isolation");
         terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
@@ -1027,9 +987,6 @@ fn tui_commands_run_over_a_pending_question() {
     }
 }
 
-/// A command's argument is typed over a pending question: `/mcp logout`
-/// carries the server id to the daemon, nothing answers the question before
-/// its confirmation, and the question then answers normally.
 #[test]
 fn tui_command_arguments_run_over_a_pending_question() {
     for fullscreen in [false, true] {
@@ -1119,9 +1076,6 @@ fn tui_command_arguments_run_over_a_pending_question() {
     }
 }
 
-/// `/` inside a free-text answer is text, so an answer can start with a
-/// path; and a question answered elsewhere while the palette is open leaves
-/// the palette as the ordinary one, over which a message still submits.
 #[test]
 fn tui_free_text_answers_keep_their_slashes_and_the_palette_survives_a_dropped_question() {
     let home = Home::new();

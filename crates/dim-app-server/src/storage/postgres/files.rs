@@ -1,4 +1,3 @@
-//! Ownership of immutable Session files and command outputs. File I/O stays on the resource node.
 use super::{PostgresStorage, db_error};
 use crate::storage::files::{Commit, FileRecords};
 use dim_agent_runtime::Result;

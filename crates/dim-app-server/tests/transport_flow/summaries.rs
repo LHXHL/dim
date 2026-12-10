@@ -4,9 +4,6 @@ use dim_agent_runtime::testing::branch_events as read_branch_events;
 use dim_agent_runtime::{Session, SessionLines};
 use dim_agent_types::{EventKind, InputBlock, InputMessageData, ROOT_BRANCH_ID};
 
-/// Waits for a line of `parent` that `done` accepts, waking when the parent
-/// publishes a new branch. The read comes first, so a line already opened is
-/// found without waiting for another publication.
 async fn branch_until(
     session: &Session,
     parent: &str,
@@ -34,8 +31,6 @@ async fn branch_until(
     .expect("the parent opens the line")
 }
 
-/// Waits until `branch`'s state satisfies `done`, waking when the line says its
-/// state may read differently.
 async fn state_until(
     session: &Session,
     branch: &str,
@@ -370,9 +365,6 @@ async fn product_management_without_execution_still_exposes_summaries() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A Session this daemon closed stays out of `session.summaries` until the
-/// read asks for it; `includeClosed` lists it marked `closed`, and an
-/// unknown parameter is still refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn summaries_list_a_closed_session_only_when_asked() {
     let store = deletion::Store::new();
@@ -424,8 +416,6 @@ async fn summaries_list_a_closed_session_only_when_asked() {
     server.join().await.unwrap();
 }
 
-/// Holds a tool line's opening turn on `wait`, so the line has its opening
-/// event and no activity of its own while the listings read it.
 struct HeldToolLine;
 impl HeldToolLine {
     fn hold(id: &str) -> Vec<dim_agent_capabilities::host::ModelChunk> {
@@ -529,9 +519,6 @@ async fn launch_holding_tool_line_with(
     (server, agent)
 }
 
-/// A tool line switched to while its first turn runs has an opening event but
-/// no activity of its own: both listings date it by that opening, not by the
-/// Session's creation (session-catalog §3.2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_tool_line_is_dated_by_its_opening_in_both_listings() {
     let store = deletion::Store::new();
@@ -664,9 +651,6 @@ async fn an_empty_tool_line_is_dated_by_its_opening_in_both_listings() {
     }
 }
 
-/// Delegates to the in-memory store and holds the first summary activity read
-/// on a line that is not the root, so a test can move the default branch away
-/// and end that line while the read is in flight.
 struct SummaryHoldStore {
     memory: dim_agent_runtime::MemoryTimelineStore,
     entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -694,8 +678,6 @@ impl SummaryHoldStore {
         )
     }
 
-    /// The summary's activity read: the newest activity timestamp on a line
-    /// other than the root (session catalog §3.2).
     fn holds(
         &self,
         scope: &dim_agent_runtime::TimelineReadScope,
@@ -838,10 +820,6 @@ impl dim_agent_runtime::TimelineStore for SummaryHoldStore {
     }
 }
 
-/// A storeless listing reads a row's default branch and its activity in more
-/// than one read. Another client moving the default back to the root ends the
-/// line between them; the listing still answers the row, from the Session's
-/// new default (session catalog §3.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_storeless_summary_survives_its_default_line_ending_mid_read() {
     let (store, entered, release) = SummaryHoldStore::new();
@@ -915,8 +893,6 @@ async fn a_storeless_summary_survives_its_default_line_ending_mid_read() {
     .await
     .expect("the line ends while the listing holds its activity read");
     assert_ok(&ended);
-    // The ended line's notice starts a turn on the root once `branch/ended` is
-    // recorded; waiting for it leaves the retried row a settled root.
     let mut published = session
         .publication("main")
         .expect("main is published")
@@ -973,10 +949,6 @@ async fn a_storeless_summary_survives_its_default_line_ending_mid_read() {
     server.join().await.unwrap();
 }
 
-/// A storeless listing decides the selected line's lifecycle in one tree
-/// lookup: a concurrent move and end makes it an ended line, so the row takes
-/// the bounded re-read from the Session's new default instead of failing the
-/// listing as an unknown branch (session catalog §3.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_storeless_summary_reclassifies_a_line_ended_mid_lookup() {
     let (server, agent) = launch_holding_tool_line(ServerConfig::default()).await;
@@ -1044,8 +1016,6 @@ async fn a_storeless_summary_reclassifies_a_line_ended_mid_lookup() {
     .await
     .expect("the line ends while the listing holds its lookup");
     assert_ok(&ended);
-    // The ended line's notice starts a turn on the root once `branch/ended` is
-    // recorded; waiting for it leaves the retried row a settled root.
     let mut published = session
         .publication("main")
         .expect("main is published")

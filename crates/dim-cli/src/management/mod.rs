@@ -1,17 +1,3 @@
-//! The area adapters behind the native client's management surfaces
-//! (cli-commands.md "Management surfaces").
-//!
-//! One adapter per management area talks to the daemon through the client
-//! connection, so a subcommand needs no Session; turns its owner's reply into
-//! one [`ManagementView`] at that boundary; performs the area's actions; and
-//! refuses an action whose methods the daemon does not advertise, without
-//! falling back. The panel and the subcommands both call [`apply`] and know no
-//! area's methods.
-//!
-//! Each area is one table: the read that reports it and the method behind each
-//! kind it has. [`supported`], [`actions`] and the views read that table, so
-//! adding an area, or a kind to an area, writes the method once.
-
 pub mod editor;
 pub mod hooks;
 pub mod models;
@@ -30,16 +16,9 @@ use crate::model::session::{
 };
 use crate::ui::i18n::{self, t, tf};
 
-/// One area's management methods: the read that reports the area, every
-/// method behind each kind it has, and the name the area goes by.
 struct Methods {
     catalog: &'static str,
-    /// Each kind and every method it calls. A kind is offered only when all
-    /// of them are advertised.
     kinds: &'static [(ActionKind, &'static [&'static str])],
-    /// What the area manages, as the unsupported sentences name it: a
-    /// plural noun phrase behind "This daemon cannot manage ..." and the
-    /// subject of "This daemon lists ... but cannot ... them.".
     manages: &'static str,
 }
 
@@ -67,7 +46,6 @@ const HOOKS: Methods = Methods {
     kinds: &[
         (ActionKind::Toggle, &["hooks.set_enabled"]),
         (ActionKind::Edit, &["hooks.save"]),
-        // A reload re-reads the document, so it needs no rescan method.
         (ActionKind::Reload, &["hooks.catalog"]),
     ],
 };
@@ -90,7 +68,6 @@ const MCP: Methods = Methods {
     kinds: &[
         (ActionKind::Toggle, &["mcp.set_enabled"]),
         (ActionKind::Edit, &["mcp.update"]),
-        // A reload re-reads every Settings source; the catalog call does it.
         (ActionKind::Reload, &["mcp.catalog"]),
         (ActionKind::Add, &["mcp.save"]),
         (ActionKind::Remove, &["mcp.remove"]),
@@ -105,7 +82,6 @@ const SCHEDULED: Methods = Methods {
     kinds: &[
         (ActionKind::Toggle, &["schedule.set_enabled"]),
         (ActionKind::Edit, &["schedule.save"]),
-        // A reload re-reads the jobs, so it needs no rescan method.
         (ActionKind::Reload, &["schedule.list"]),
         (ActionKind::Add, &["schedule.save"]),
         (ActionKind::Remove, &["schedule.delete"]),
@@ -114,8 +90,6 @@ const SCHEDULED: Methods = Methods {
     ],
 };
 
-/// One Provider's models. The reload names the read, not the rescan: the
-/// adapter asks for a rescan itself when the Provider offers one.
 const MODELS: Methods = Methods {
     catalog: "provider.management",
     manages: "models",
@@ -133,7 +107,6 @@ const PERMISSIONS: Methods = Methods {
     catalog: "permission.rules",
     manages: "command rules",
     kinds: &[
-        // A reload re-reads the rules, so it needs no rescan method.
         (ActionKind::Reload, &["permission.rules"]),
         (ActionKind::Add, &["permission.set_rules"]),
         (ActionKind::Remove, &["permission.set_rules"]),
@@ -152,7 +125,6 @@ fn methods_of(area: &Area) -> &'static Methods {
     }
 }
 
-/// The kind an action exercises; a read has none.
 fn kind(action: &ManagementAction) -> Option<ActionKind> {
     match action {
         ManagementAction::List => None,
@@ -166,12 +138,10 @@ fn kind(action: &ManagementAction) -> Option<ActionKind> {
     }
 }
 
-/// Whether a kind acts on the area itself rather than on one entry.
 fn acts_on_the_area(kind: ActionKind) -> bool {
     matches!(kind, ActionKind::Reload | ActionKind::Add)
 }
 
-/// The kinds of `available` that act on the area, in their order.
 pub(super) fn area_kinds(available: &[ActionKind]) -> Vec<ActionKind> {
     available
         .iter()
@@ -180,7 +150,6 @@ pub(super) fn area_kinds(available: &[ActionKind]) -> Vec<ActionKind> {
         .collect()
 }
 
-/// The kinds of `available` that act on one entry, in their order.
 pub(super) fn entry_kinds(available: &[ActionKind]) -> Vec<ActionKind> {
     available
         .iter()
@@ -189,8 +158,6 @@ pub(super) fn entry_kinds(available: &[ActionKind]) -> Vec<ActionKind> {
         .collect()
 }
 
-/// The action kinds the daemon can serve for `area`, in the order a panel
-/// offers them. An area the daemon cannot read offers none.
 pub fn actions(client: &Client, area: &Area) -> Vec<ActionKind> {
     let methods = methods_of(area);
     if !client.supports(&[methods.catalog]) {
@@ -204,9 +171,6 @@ pub fn actions(client: &Client, area: &Area) -> Vec<ActionKind> {
         .collect()
 }
 
-/// Refuses a request the daemon cannot serve: an area without the method, or
-/// a kind the area does not have. The client never falls back to a file,
-/// another method or the host's own environment.
 pub fn supported(client: &Client, request: &ManagementRequest) -> Result<(), String> {
     match kind(&request.action) {
         Some(kind) => supports_kind(client, &request.area, kind),
@@ -221,9 +185,6 @@ pub fn supported(client: &Client, request: &ManagementRequest) -> Result<(), Str
     }
 }
 
-/// Refuses a kind the daemon cannot serve for `area`: the area's sentence
-/// when the read is missing, and the kind's when the read is served without
-/// the kind's method, for a surface that checks before it gathers anything.
 pub fn supports_kind(client: &Client, area: &Area, kind: ActionKind) -> Result<(), String> {
     let methods = methods_of(area);
     if !client.supports(&[methods.catalog]) {
@@ -235,10 +196,6 @@ pub fn supports_kind(client: &Client, area: &Area, kind: ActionKind) -> Result<(
     }
 }
 
-/// The unsupported-daemon sentence: the area alone when the daemon does not
-/// serve its read, and the kind's own sentence when it serves the read
-/// without the kind's method. `manages` is always a plural noun phrase, so
-/// "them" holds for every area, and each sentence is translated whole.
 pub(crate) fn unsupported(area: &Area, kind: Option<ActionKind>) -> String {
     let methods = methods_of(area);
     let Some(kind) = kind else {
@@ -250,10 +207,6 @@ pub(crate) fn unsupported(area: &Area, kind: Option<ActionKind>) -> String {
     tf(kind_sentence(kind), &[("area", t(methods.manages))])
 }
 
-/// The sentence a refused kind names, one per kind, so each language can
-/// word the whole refusal its own way. A kind whose method is the catalog
-/// itself (reload for Hooks and the Scheduler) cannot reach its sentence:
-/// the read's check has already passed. Skills' reload has its own method.
 fn kind_sentence(kind: ActionKind) -> &'static str {
     match kind {
         ActionKind::UseSkill => unreachable!("drafting a Skill makes no management request"),
@@ -267,8 +220,6 @@ fn kind_sentence(kind: ActionKind) -> &'static str {
     }
 }
 
-/// The id of the entry `action` names and, when it carries one, the source
-/// of its row, whenever it names one.
 pub fn named_entry(action: &ManagementAction) -> Option<(&str, Option<&str>)> {
     match action {
         ManagementAction::Toggle { id, source, .. }
@@ -283,15 +234,10 @@ pub fn named_entry(action: &ManagementAction) -> Option<(&str, Option<&str>)> {
     }
 }
 
-/// The id of the entry `action` names, when it names one.
 pub fn named_id(action: &ManagementAction) -> Option<&str> {
     named_entry(action).map(|(id, _)| id)
 }
 
-/// The label of the entry `action` names in `view`, when the view has it.
-///
-/// The source the action carries picks the row when two sources hold one id;
-/// an action without one is an area whose ids are unique on their own.
 pub fn entry_name<'a>(view: &'a ManagementView, action: &ManagementAction) -> Option<&'a str> {
     let (id, source) = named_entry(action)?;
     view.groups
@@ -303,10 +249,6 @@ pub fn entry_name<'a>(view: &'a ManagementView, action: &ManagementAction) -> Op
         .map(|entry| entry.label.as_str())
 }
 
-/// The line an applied action reports. `name` is the entry's label from the
-/// freshest read the surface holds; without one the line names the id the
-/// action was sent with. An adapter with a better line — a create's name, a
-/// run's answer — answers with it instead.
 pub fn applied_line(action: &ManagementAction, name: Option<&str>) -> String {
     match action {
         ManagementAction::Toggle { id, enabled, .. } => tf(
@@ -327,48 +269,33 @@ pub fn applied_line(action: &ManagementAction, name: Option<&str>) -> String {
         ManagementAction::Reload => t("Reloaded.").to_owned(),
         ManagementAction::Add { .. } => t("Added.").to_owned(),
         ManagementAction::Run { id, .. } => tf("Ran {name}.", &[("name", name.unwrap_or(id))]),
-        // A read applies nothing: the adapters answer with one only after an
-        // action of the kinds above.
         ManagementAction::List | ManagementAction::Inspect { .. } => {
             unreachable!("a read does not report an applied action")
         }
     }
 }
 
-/// The Session and the line whose panel issued a request: what a run started
-/// from the panel reports to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLine {
     pub session_id: String,
     pub branch_id: String,
 }
 
-/// Sets the language management text is composed in, from a locale code
-/// (`config.json` stores the same spelling). The session thread composes the
-/// panel's text, so the interface hands it the language it chose.
 pub fn use_language(code: &str) {
     if let Some(locale) = i18n::Locale::from_code(code) {
         i18n::set(locale);
     }
 }
 
-/// The workspace a request for `area` names. Only an area that names one is
-/// reached by a command whose options resolved it, so a request path never
-/// runs without it.
 fn named(workspace: Option<&str>) -> &str {
     workspace.expect("a request for this area names the workspace")
 }
 
-/// What applying a management action came to, and the Skills entries it read:
-/// the palette lists the same entries the panel's view was built from.
 pub struct Applied {
     pub result: ManagementResult,
     pub skills: Option<Vec<skills::Entry>>,
 }
 
-/// Applies `request` to its area and reports what it came to. `workspace` is
-/// the resolved workspace a request for its area names, and `None` for an
-/// area that names none.
 pub async fn apply(
     client: &mut Client,
     request: &ManagementRequest,
@@ -529,8 +456,6 @@ pub async fn apply(
     }
 }
 
-/// Entries collected under the headings their owner reports, in the order it
-/// reports them.
 #[derive(Default)]
 struct Groups(Vec<ManagementGroup>);
 

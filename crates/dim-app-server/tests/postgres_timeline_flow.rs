@@ -1,4 +1,3 @@
-//! Local Docker parity and recovery flow. Supply DIM_TEST_POSTGRES_URL_FILE and run with --ignored.
 #[path = "fixtures/postgres_request.rs"]
 mod request_fixture;
 use dim_agent_runtime::{
@@ -237,7 +236,6 @@ async fn timeline_round_trip_fixed_tail_query_and_reopen_match_sqlite() {
         json!(pg.latest_snapshot(&key, 2, "test").await.unwrap().unwrap()),
         json!(snapshot)
     );
-    // A repeated batch can be a committed transaction whose reply was lost.
     publish(pg.as_ref(), &key, &rows[..2]).await.unwrap();
     assert_eq!(pg.head(&key).await.unwrap(), 5);
     let other = TimelineKey {
@@ -285,8 +283,6 @@ async fn timeline_round_trip_fixed_tail_query_and_reopen_match_sqlite() {
     sqlite.close().await.unwrap();
 }
 
-/// Forward the local, unencrypted test protocol until PostgreSQL acknowledges
-/// COMMIT. Dropping that frame makes the real client lose a successful commit.
 async fn proxy_connection(
     front: tokio::net::TcpStream,
     backend: (String, u16),
@@ -515,7 +511,6 @@ async fn cli_checks_import_target_and_local_binding_before_upgrading_postgres() 
     local.close().await.unwrap();
     sqlite.close().await.unwrap();
     drop((local, sqlite));
-    // The empty target accepts an import. Its resulting receipt also exercises retry on v2.
     assert!(run(&import).await.unwrap().status.success());
     let receipt = client
         .query_one(
@@ -669,7 +664,6 @@ async fn request_queries_observe_content_only_for_referenced_properties() {
     correlated.filter = Some(QueryFilter::Exists {
         condition: Box::new(same_request.clone()),
     });
-    // An ACCESS SHARE lock for even a single read would block behind this transaction.
     let lock = observer.transaction().await.unwrap();
     lock.batch_execute("LOCK timeline_request_content IN ACCESS EXCLUSIVE MODE")
         .await
@@ -762,7 +756,6 @@ async fn request_queries_observe_content_only_for_referenced_properties() {
         serde_json::to_vec(&pg.trace(&key, 7).await.unwrap()).unwrap(),
         serde_json::to_vec(&expected[0].trace).unwrap()
     );
-    // Fail after content insertion and before the second event can commit.
     let before: i64 = observer
         .query_one("SELECT count(*) FROM timeline_request_content", &[])
         .await

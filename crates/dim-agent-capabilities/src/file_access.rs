@@ -1,4 +1,3 @@
-//! Session file facts and on-demand worktree membership.
 use crate::{
     host::{HostError, HostFuture, SessionFiles},
     host_platform::{
@@ -24,8 +23,6 @@ use std::{
 use tokio::sync::{Mutex, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-/// A canonical Git common directory and worktree root. This records a
-/// repository relationship, not permission, creation or deletion authority.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeDirectory {
@@ -33,10 +30,6 @@ pub struct WorktreeDirectory {
     pub root: PathBuf,
 }
 
-/// One worktree association to record: the Session, the Git common directory
-/// and worktree root it belongs to, and the Session's verified subtree. The
-/// paths are UTF-8 strings, as every path that crosses is ([service faces
-/// §1](../../../docs/design/service-faces.md#1-规则)).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorktreeAssociation {
@@ -47,7 +40,6 @@ pub struct WorktreeAssociation {
 }
 
 impl WorktreeAssociation {
-    /// The recorded directory, as the file-access owner passes it.
     pub fn directory(&self) -> WorktreeDirectory {
         WorktreeDirectory {
             repository: self.repository.clone().into(),
@@ -56,7 +48,6 @@ impl WorktreeAssociation {
     }
 }
 
-/// What `store.associateWorktree` fails with: `{code, message}`.
 #[derive(Debug, serde::Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum WorktreeAssociationError {
@@ -64,23 +55,15 @@ pub enum WorktreeAssociationError {
     Failed { message: String },
 }
 
-/// An owner's write of one association, bound as the face's one operation.
-/// Missing Sessions and storage failures fail without publishing either
-/// record; the closure says which by its message.
 pub type WorktreeAssociationWrite = Arc<
     dyn Fn(WorktreeAssociation) -> BoxFuture<'static, Result<(), WorktreeAssociationError>>
         + Send
         + Sync,
 >;
 
-/// The `store.associateWorktree` operation: the association store records a verified
-/// directory and its Session subtree atomically. The owner binds its write; a
-/// Rust reader calls [`Self::associate`] directly and a part of another
-/// language calls the same operation by name.
 pub struct WorktreeAssociations(WorktreeAssociationWrite);
 
 impl WorktreeAssociations {
-    /// Binds an owner's write as the face's operation.
     pub fn new(associate: WorktreeAssociationWrite) -> Self {
         Self(associate)
     }
@@ -88,7 +71,6 @@ impl WorktreeAssociations {
 
 #[rutis::service]
 impl WorktreeAssociations {
-    /// Records `request`'s directory and Session subtree as one association.
     pub async fn associate(
         &self,
         request: WorktreeAssociation,
@@ -97,19 +79,15 @@ impl WorktreeAssociations {
     }
 }
 
-/// Facts for one resolved path under one branch's file-access policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileFacts {
     pub workspace: bool,
     pub system: bool,
     pub owned: bool,
     pub grant: bool,
-    /// Discovery failed without expanding the workspace. Original file
-    /// approvals remain available and include this reason.
     pub discovery_error: Option<String>,
 }
 
-/// The Session's resolved file facts and confirmed process workspace roots.
 pub trait ReadFileAccessFacts: Send + Sync + 'static {
     fn facts(
         &self,
@@ -119,9 +97,6 @@ pub trait ReadFileAccessFacts: Send + Sync + 'static {
         mode: GrantMode,
         cancel: CancellationToken,
     ) -> HostFuture<'_, FileFacts>;
-    /// Recognizes the resolved cwd, then returns the original workspace and
-    /// validated confirmed roots for process preparation.
-    /// Failure or cancellation must not start a process with an expanded boundary.
     fn workspace_roots(
         &self,
         cwd: &Path,
@@ -263,11 +238,13 @@ impl DynPlugin for FileAccessFactsPlugin {
                     .config,
             );
             let platform = ctx.require_at(&self.platform)?;
+            let identity = ctx.require_at(&self.identity)?;
             let worktrees = Worktrees::new(
                 ctx.clone(),
                 platform.clone(),
                 ctx.require_at(&self.lifecycle)?,
-                ctx.require_at(&self.identity)?.session_id().clone(),
+                identity.clone(),
+                identity.session_id(),
                 PathBuf::from(&config.cwd),
             );
             let owner = worktrees.clone();
@@ -290,7 +267,7 @@ impl DynPlugin for FileAccessFactsPlugin {
     }
 }
 
-const METADATA_LIMIT: u64 = 64 * 1024;
+const METADATA_LIMIT_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone)]
 struct Root {
@@ -321,6 +298,7 @@ struct Worktrees {
     ctx: Ctx,
     platform: Arc<HostPlatform>,
     lifecycle: Arc<SessionLifecycle>,
+    scope: Arc<SessionScope>,
     session: String,
     workspace: PathBuf,
     source: Mutex<Option<(WorktreeDirectory, PathBuf)>>,
@@ -333,6 +311,7 @@ impl Worktrees {
         ctx: Ctx,
         platform: Arc<HostPlatform>,
         lifecycle: Arc<SessionLifecycle>,
+        scope: Arc<SessionScope>,
         session: String,
         workspace: PathBuf,
     ) -> Arc<Self> {
@@ -341,6 +320,7 @@ impl Worktrees {
             ctx,
             platform,
             lifecycle,
+            scope,
             session,
             workspace,
             source: Mutex::new(None),
@@ -376,7 +356,7 @@ impl Worktrees {
     }
 
     async fn confirm(self: &Arc<Self>, path: PathBuf) -> Result<bool, HostError> {
-        if self.lifecycle.phase() != SessionPhase::Active {
+        if self.scope.phase() != SessionPhase::Active {
             return Err(cancelled());
         }
         let mut state = self.state.lock().await;
@@ -437,7 +417,7 @@ impl Worktrees {
         if !blocking(move || Ok(check.valid())).await? {
             return Ok(false);
         }
-        if self.stopping.is_cancelled() || self.lifecycle.phase() != SessionPhase::Active {
+        if self.stopping.is_cancelled() || self.scope.phase() != SessionPhase::Active {
             return Err(cancelled());
         }
         let request = association(&self.session, &root)?;
@@ -445,7 +425,7 @@ impl Worktrees {
             .associate(request)
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
-        if self.stopping.is_cancelled() || self.lifecycle.phase() != SessionPhase::Active {
+        if self.stopping.is_cancelled() || self.scope.phase() != SessionPhase::Active {
             return Err(cancelled());
         }
         let check = root.clone();
@@ -617,7 +597,7 @@ impl Worktrees {
     }
 
     async fn git_path(&self, cwd: &Path, option: &str) -> Result<Option<PathBuf>, HostError> {
-        if self.stopping.is_cancelled() || self.lifecycle.phase() != SessionPhase::Active {
+        if self.stopping.is_cancelled() || self.scope.phase() != SessionPhase::Active {
             return Err(cancelled());
         }
         let cwd_text = cwd.to_string_lossy().into_owned();
@@ -637,7 +617,7 @@ impl Worktrees {
             stdin: None,
             timeout_ms: 3_000,
             limits: OutputLimits {
-                stdout: METADATA_LIMIT as usize,
+                stdout: METADATA_LIMIT_BYTES as usize,
                 stderr: 16 * 1024,
             },
         };
@@ -716,10 +696,10 @@ fn metadata_text(path: &Path) -> Result<String, HostError> {
         return Err(HostError::failed("Git metadata is not a regular file"));
     }
     let mut text = String::new();
-    file.take(METADATA_LIMIT + 1)
+    file.take(METADATA_LIMIT_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(failed)?;
-    if text.len() as u64 > METADATA_LIMIT {
+    if text.len() as u64 > METADATA_LIMIT_BYTES {
         return Err(HostError::failed("Git metadata exceeds the path limit"));
     }
     Ok(text)
@@ -749,7 +729,6 @@ fn existing_directory(path: &Path) -> Result<PathBuf, HostError> {
             .ok_or_else(|| HostError::failed("No existing directory for worktree discovery"))?;
     }
 }
-/// The wire form of one association: its three paths as UTF-8 strings.
 fn association(session: &str, root: &Root) -> Result<WorktreeAssociation, HostError> {
     let path = |path: &Path| {
         path.to_str().map(str::to_owned).ok_or_else(|| {

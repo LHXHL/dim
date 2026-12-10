@@ -1,24 +1,25 @@
 use super::{
-    CatalogChanged, CatalogView, SkillDefinition, SkillSummary, SkillView, SkillsCatalog,
-    SkillsError,
+    CatalogChanged, CatalogView, SkillDefinition, SkillSummary, SkillView, SkillsError,
+    SkillsFaceError, management_key,
 };
 use crate::{
     host::{HostError, HostFuture, LoadPrompt, ToolExecutionContext},
     input_queue::{
-        CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry,
+        CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry,
     },
-    prompt_registry::{PromptRegistry, targets},
-    prompt_sources::sha256_version,
+    prompt_sources::{
+        PromptRegistryReady, PromptSources, registry_ready_key, sha256_version, source_callback,
+        targets,
+    },
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{
-    BRANCH_GROUP, BranchLifecycle, ConfigureControl, ConfigureUpdate, Names, PromptSourceTarget,
-    SESSION_GROUP, SessionLifecycle, SessionLoader, SessionScope,
+    BranchLifecycle, Names, PromptSourceTarget, SESSION_GROUP, SessionLifecycle, SessionLoader,
+    SessionScope,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error};
-use rutis_bridge::session::{HostDispatch, Reply, Value as BridgeValue, host_key_in};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -26,14 +27,11 @@ use std::{
 use tokio::sync::watch;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-/// The prompt source of the Skill list, delivered as state.
 pub const LIST: &str = "dim/skills/list";
-/// The prompt source of how to use Skills, part of the system prompt.
 pub const INSTRUCTIONS_SOURCE: &str = "dim/skills/instructions";
 
 type View = Result<Arc<SkillView>, SkillsError>;
 
-/// Identifies a view for change detection, including an unavailable one.
 fn view_version(view: &View) -> String {
     match view {
         Ok(view) => view.version.clone(),
@@ -41,7 +39,6 @@ fn view_version(view: &View) -> String {
     }
 }
 
-/// The catalog view as a Session that offers only `selection` names sees it.
 fn offered(
     view: Result<CatalogView, SkillsError>,
     selection: &Option<Vec<String>>,
@@ -54,16 +51,10 @@ fn offered(
     Ok(view)
 }
 
-/// The Session's current Skill view, or why it is unavailable.
 struct SessionSkills {
     current: Mutex<View>,
-    /// The Skills this Session offers, by name; `None` offers every Skill its
-    /// cwd resolves.
     selection: Option<Vec<String>>,
-    /// The how-to-use text: [`super::INSTRUCTIONS`] or the factory
-    /// configuration's replacement.
     instructions: Arc<str>,
-    /// Notified when the current view changes.
     changed: watch::Sender<()>,
 }
 impl SessionSkills {
@@ -75,7 +66,6 @@ impl SessionSkills {
             changed: watch::Sender::new(()),
         }
     }
-    /// Whether this Session offers `name`.
     fn offers(&self, name: &str) -> bool {
         self.selection
             .as_ref()
@@ -84,7 +74,6 @@ impl SessionSkills {
     fn current(&self) -> View {
         self.current.lock().unwrap().clone()
     }
-    /// Enabled Skills of the current view, for input suggestions.
     fn list(&self) -> Result<Vec<SkillSummary>, SkillsError> {
         Ok(self
             .current()?
@@ -108,9 +97,6 @@ impl SessionSkills {
     }
 }
 
-/// Two prompt sources: how to use Skills, in the system prompt, and the
-/// Skill list, state after the rules and the environment. The list escapes
-/// its own SKILL.md values.
 impl LoadPrompt for SessionSkills {
     fn load(
         &self,
@@ -149,49 +135,36 @@ impl LoadPrompt for SessionSkills {
     }
 }
 
-/// Session part: the current view, its list as a prompt source, and the
-/// fixed `skill` tool.
 pub struct SkillsPlugin {
-    /// The Session instance its content services are keyed in.
     session: InstanceId,
-    catalog: Key<SkillsCatalog>,
+    catalog: Key<super::SkillsManagement>,
     config: Key<SessionScope>,
     loader: Key<SessionLoader>,
     lifecycle: Key<SessionLifecycle>,
-    prompts: Key<PromptRegistry>,
+    prompts: Key<PromptSources>,
+    registry: Key<PromptRegistryReady>,
     tools: Key<ToolRegistry>,
     checks: Key<SubmitChecks>,
     skills: Key<SessionSkills>,
-    /// The assembly's [`super::SkillsConfig`], when the assembly installed
-    /// the capability ([`super::install_with_config`]): the install call
-    /// registers the name and provides the value. The app server registers
-    /// the parts from its catalog plugin for every assembly with a home and
-    /// not every such assembly installs the capability, so a part with no
-    /// name to declare keeps the built-in [`super::INSTRUCTIONS`].
-    factory: Option<Key<super::SkillsConfig>>,
-    /// The host's user override of the instructions, when the host provides
-    /// one.
-    settings: Option<Key<super::SkillsInstructionsSettingsHost>>,
+    settings: Option<Key<crate::prompt_settings::PromptSettings>>,
 }
 impl SkillsPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
+        let session = names.instance(SESSION_GROUP)?;
         Ok(Self {
-            session: names.instance(SESSION_GROUP)?,
-            catalog: super::owner_key(),
+            session,
+            catalog: management_key(),
             config: names.key()?,
             loader: names.key()?,
             lifecycle: names.key()?,
             prompts: names.key()?,
+            registry: registry_ready_key(session),
             tools: names.key()?,
             checks: names.key()?,
-            skills: Key::of().instance(names.instance(SESSION_GROUP)?),
-            factory: names
-                .registered::<super::SkillsConfig>()
-                .then(|| names.key::<super::SkillsConfig>())
-                .transpose()?,
+            skills: Key::of().instance(session),
             settings: names
-                .registered::<super::SkillsInstructionsSettingsHost>()
-                .then(|| names.key::<super::SkillsInstructionsSettingsHost>())
+                .registered::<crate::prompt_settings::PromptSettings>()
+                .then(|| names.key::<crate::prompt_settings::PromptSettings>())
                 .transpose()?,
         })
     }
@@ -201,17 +174,16 @@ impl DynPlugin for SkillsPlugin {
         "Skills"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        let mut keys = vec![
+        vec![
             self.catalog.erase(),
             self.config.erase(),
             self.loader.erase(),
             self.lifecycle.erase(),
             self.prompts.erase(),
+            self.registry.erase(),
             self.tools.erase(),
             self.checks.erase(),
-        ];
-        keys.extend(self.factory.iter().map(Key::erase));
-        keys
+        ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
@@ -266,14 +238,9 @@ impl DynPlugin for SkillsPlugin {
                     }
                 })
                 .await?;
-            // The factory configuration's text replaces the built-in
-            // instructions ([`super::SkillsConfig`]); the host's user
-            // override fills in when the factory sets none
-            // ([`super::SkillsInstructionsSettingsHost`]).
-            let factory = match &self.factory {
-                Some(key) => ctx.require_at(key)?.instructions.clone(),
-                None => None,
-            };
+            let factory = ctx
+                .get_at(&super::config_key(self.session))
+                .and_then(|config| config.instructions.clone());
             let instructions: Arc<str> = match factory {
                 Some(text) => text,
                 None => {
@@ -283,12 +250,15 @@ impl DynPlugin for SkillsPlugin {
                     };
                     match settings {
                         Some(settings) => match settings
-                            .0
-                            .instructions(ctx.cancellation_token().child_token())
+                            .skills(crate::host::cancelled_on(
+                                &ctx.cancellation_token().child_token(),
+                            ))
                             .await
                         {
-                            Ok(Some(text)) => text,
-                            Ok(None) => super::INSTRUCTIONS.into(),
+                            Ok(reply) => match reply.text {
+                                Some(text) => Arc::from(text),
+                                None => super::INSTRUCTIONS.into(),
+                            },
                             Err(error) => {
                                 tracing::warn!(%error, "skills instructions setting was not read");
                                 super::INSTRUCTIONS.into()
@@ -303,6 +273,13 @@ impl DynPlugin for SkillsPlugin {
                 config.skills.clone(),
                 instructions,
             ));
+            for source in [INSTRUCTIONS_SOURCE, LIST] {
+                prompts.register(
+                    ctx,
+                    source.into(),
+                    source_callback(&prompts, skills.clone()),
+                )?;
+            }
             let owner = skills.clone();
             let stopped = lifecycle.clone();
             let selection = config.skills.clone();
@@ -337,7 +314,8 @@ impl DynPlugin for SkillsPlugin {
                     owner.replace(view);
                 }
             });
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: skill_definition(),
@@ -348,23 +326,19 @@ impl DynPlugin for SkillsPlugin {
                 },
             )?;
             let checks = ctx.require_at(&self.checks)?;
-            checks.register(
-                ctx,
-                "skills",
-                Arc::new(SkillSubmitCheck {
-                    skills: skills.clone(),
-                    stopped: lifecycle,
-                }),
-            )?;
-            for source in [INSTRUCTIONS_SOURCE, LIST] {
-                prompts.register(ctx, source, skills.clone())?;
-            }
+            let check = Arc::new(SkillSubmitCheck {
+                skills: skills.clone(),
+                stopped: lifecycle,
+            });
+            checks.register(ctx, "skills".to_owned(), move |request, cancelled| {
+                let check = check.clone();
+                Box::pin(async move { check.check(request, cancelled).await })
+            })?;
             ctx.provide_at(self.skills.clone(), skills)?;
             Ok(Effect::Done)
         })
     }
 }
-/// TS `skillToolDefinition`.
 fn skill_definition() -> ToolDefinition {
     ToolDefinition {
         risk: Some("session".into()),
@@ -385,8 +359,6 @@ fn skill_definition() -> ToolDefinition {
     }
 }
 
-/// The text a loaded Skill carries: the `skill` tool's result and the block a
-/// referenced Skill adds to the operator's input share it.
 fn skill_text(skill: &SkillDefinition) -> String {
     let mut parts = vec![
         format!("Skill: {}", skill.name),
@@ -400,91 +372,75 @@ fn skill_text(skill: &SkillDefinition) -> String {
     parts.join("\n")
 }
 
-/// The `skills` submit check (Hooks A.6.2): an operator's `/skill:<name>`
-/// tokens load those Skills with the same input, before the model sees it.
-/// `$skill: <name>` still loads, for inputs and habits from before the token.
 struct SkillSubmitCheck {
     skills: Arc<SessionSkills>,
-    /// The part's lifetime: a stopped or reloading part adds nothing.
     stopped: CancellationToken,
 }
-impl CheckSubmission for SkillSubmitCheck {
-    fn check(
+impl SkillSubmitCheck {
+    async fn check(
         &self,
         request: SubmitCheckRequest,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, SubmitCheckReply> {
-        Box::pin(async move {
-            let interrupted = || HostError::Cancelled("the entry's call was interrupted".into());
+        cancelled: CheckCancelled,
+    ) -> std::result::Result<SubmitCheckReply, HostError> {
+        let cancel = cancelled.token();
+        let interrupted = || HostError::Cancelled("the entry's call was interrupted".into());
+        if cancel.is_cancelled() {
+            return Err(interrupted());
+        }
+        let nothing = SubmitCheckReply::Proceed {
+            blocks: Vec::new(),
+            warnings: Vec::new(),
+        };
+        if request.entry == SubmitEntry::Branch {
+            return Ok(nothing);
+        }
+        let Some(user) = request.user.as_ref() else {
+            return Ok(nothing);
+        };
+        let names = referenced(&user.content);
+        if names.is_empty() {
+            return Ok(nothing);
+        }
+        if self.stopped.is_cancelled() {
+            return Ok(nothing);
+        }
+        let Ok(view) = self.skills.current() else {
+            return Ok(nothing);
+        };
+        let already: std::collections::BTreeSet<String> = user
+            .content
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| existing_skill(index, block))
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut blocks = Vec::new();
+        for name in names {
             if cancel.is_cancelled() {
                 return Err(interrupted());
             }
-            let nothing = SubmitCheckReply::Proceed {
-                blocks: Vec::new(),
-                warnings: Vec::new(),
+            if !seen.insert(name.clone()) || already.contains(&crate::context_block::attr(&name)) {
+                continue;
+            }
+            let Some(skill) = view.skills.get(&name) else {
+                continue;
             };
-            // A branch's first input is built from its prompt alone.
-            if request.entry == SubmitEntry::Branch {
-                return Ok(nothing);
+            if !skill.user_invocable {
+                continue;
             }
-            let Some(user) = request.user.as_ref() else {
-                return Ok(nothing);
-            };
-            let names = referenced(&user.content);
-            if names.is_empty() {
-                return Ok(nothing);
-            }
-            // A stopped part, or an unavailable view, has no opinion.
-            if self.stopped.is_cancelled() {
-                return Ok(nothing);
-            }
-            let Ok(view) = self.skills.current() else {
-                return Ok(nothing);
-            };
-            // A steer of a queued input carries the block the input already
-            // loaded: its reference must not load the Skill a second time.
-            let already: std::collections::BTreeSet<String> = user
-                .content
-                .iter()
-                .enumerate()
-                .filter_map(|(index, block)| existing_skill(index, block))
-                .collect();
-            let mut seen = std::collections::BTreeSet::new();
-            let mut blocks = Vec::new();
-            for name in names {
-                if cancel.is_cancelled() {
-                    return Err(interrupted());
-                }
-                if !seen.insert(name.clone())
-                    || already.contains(&crate::context_block::attr(&name))
-                {
-                    continue;
-                }
-                let Some(skill) = view.skills.get(&name) else {
-                    continue;
-                };
-                // `user-invocable: false` is the model's alone to load.
-                if !skill.user_invocable {
-                    continue;
-                }
-                blocks.push(crate::context_block::element(
-                    "dim-skill",
-                    &[("name", skill.name.as_str())],
-                    &skill_text(skill),
-                ));
-            }
-            Ok(SubmitCheckReply::Proceed {
-                blocks,
-                warnings: Vec::new(),
-            })
+            blocks.push(crate::context_block::element(
+                "dim-skill",
+                &[("name", skill.name.as_str())],
+                &skill_text(skill),
+            ));
+        }
+        Ok(SubmitCheckReply::Proceed {
+            blocks,
+            warnings: Vec::new(),
         })
     }
 }
 
-/// Whether a text block after the first is runtime content: the prompt guide
-/// says the operator's words carry no runtime tag, and every runtime block
-/// starts with `<dim-`, the same test `operator_input` uses in the Hooks
-/// runner. The first block is always the operator's own.
 fn runtime_block(index: usize, block: &ContentBlock) -> bool {
     if index == 0 {
         return false;
@@ -495,8 +451,6 @@ fn runtime_block(index: usize, block: &ContentBlock) -> bool {
     text.starts_with("<dim-")
 }
 
-/// The Skill name an existing block already loaded, as its attribute holds
-/// it: a text block after the first that starts with the marker.
 fn existing_skill(index: usize, block: &ContentBlock) -> Option<String> {
     if index == 0 {
         return None;
@@ -509,9 +463,6 @@ fn existing_skill(index: usize, block: &ContentBlock) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-/// The Skill names the operator's own text references, in order. A runtime
-/// block is not the operator's text, so a steer follows no reference inside
-/// it.
 fn referenced(content: &[ContentBlock]) -> Vec<String> {
     let mut names = Vec::new();
     for (index, block) in content.iter().enumerate() {
@@ -526,10 +477,6 @@ fn referenced(content: &[ContentBlock]) -> Vec<String> {
     names
 }
 
-/// Pushes the Skill names `text` references, in the order they appear: every
-/// `/skill:<name>` token ([`dim_agent_types::skill_token`]), and the
-/// compatibility marker `$skill:`, optional spaces and the run of
-/// non-whitespace characters that follows, matched exactly.
 fn references(text: &str, names: &mut Vec<String>) {
     let mut found: Vec<(usize, &str)> = dim_agent_types::skill_token::tokens(text)
         .map(|token| (token.start, token.name))
@@ -554,7 +501,6 @@ struct SkillTool {
     stopped: CancellationToken,
 }
 impl ToolHandler for SkillTool {
-    /// Loading a skill reads its document and changes nothing.
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
         ToolConcurrency::Concurrent
     }
@@ -621,60 +567,29 @@ fn failure(message: String) -> ToolResult {
     }
 }
 
-/// The refusal for a name the Session's view does not hold; a Skill installed
-/// during the Session's life becomes visible after `/reload-skills`.
 fn unknown_skill(name: &str) -> String {
     format!("Unknown skill: {name}. Run /reload-skills and retry.")
 }
 
-/// Branch part: while the branch is loaded, has Prompt adopt the Skill list
-/// when the Session's view changes. Prompt delivers the list at
-/// `branch/start` and `branch/resume`.
 pub struct SkillsBranch {
     skills: Arc<SessionSkills>,
 }
+#[rutis::service]
 impl SkillsBranch {
-    /// Enabled Skills of the Session's current view, for input suggestions.
-    pub fn list(&self) -> Result<Vec<SkillSummary>, SkillsError> {
-        self.skills.list()
-    }
-}
-
-impl HostDispatch for SkillsBranch {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({"list": "sync"}))
-    }
-
-    fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
-        match method {
-            "list" => {
-                let _: crate::port_faces::Empty = crate::port_faces::request("skillsBranch", args)?;
-                let skills = self.list().map_err(|error| {
-                    rutis_bridge::exports::failure(
-                        "skillsBranch",
-                        error.code(),
-                        error.to_string(),
-                        None,
-                    )
-                })?;
-                rutis_bridge::session::arg(&skills)
-            }
-            _ => Err(crate::port_faces::unknown_method("skillsBranch", method)),
-        }
+    pub fn list(&self) -> Result<Vec<SkillSummary>, SkillsFaceError> {
+        Ok(self.skills.list()?)
     }
 }
 
 pub struct SkillsBranchPlugin {
-    instance: InstanceId,
     skills: Key<SessionSkills>,
     phase: Key<BranchLifecycle>,
-    configure: Key<dyn ConfigureControl>,
+    configure: Key<crate::prompt::Prompt>,
     branch: Key<SkillsBranch>,
 }
 impl SkillsBranchPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
         Ok(Self {
-            instance: names.instance(BRANCH_GROUP)?,
             skills: Key::of().instance(names.instance(SESSION_GROUP)?),
             phase: names.key()?,
             configure: names.key()?,
@@ -713,13 +628,14 @@ impl DynPlugin for SkillsBranchPlugin {
                         _ = phase.closing() => return,
                         result = changed.changed() => if result.is_err() { return },
                     }
-                    let update = ConfigureUpdate {
-                        sources: targets([LIST]),
+                    let request = crate::prompt::PromptConfigure {
                         model: None,
+                        sources: Vec::new(),
+                        reload: targets([LIST]),
                     };
                     tokio::select! {
                         _ = lifecycle.cancelled() => return,
-                        result = configure.clone().configure(update) => if let Err(error) = result {
+                        result = configure.configure(request) => if let Err(error) = result {
                             tracing::warn!(%error, "Skill list was not adopted");
                         },
                     }
@@ -730,12 +646,7 @@ impl DynPlugin for SkillsBranchPlugin {
                 tasks.wait().await;
                 Ok(())
             })?;
-            let service = Arc::new(SkillsBranch { skills });
-            ctx.provide_at(self.branch.clone(), service.clone())?;
-            ctx.provide_at::<dyn HostDispatch>(
-                host_key_in("skillsBranch", self.instance),
-                service,
-            )?;
+            ctx.provide_at(self.branch.clone(), Arc::new(SkillsBranch { skills }))?;
             Ok(Effect::Done)
         })
     }

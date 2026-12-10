@@ -13,9 +13,6 @@ const STARTUP_ENV: &[&str] = &[
     "DIM_AUTO_COMPACT_WINDOW",
 ];
 
-/// The text of the terminal's final screen, the way `until_visible` parses
-/// frames: the user reads one screen, and a notice painted once per frame is
-/// one notice however often the frame repeats.
 fn screen_contents(terminal: &Terminal, transcript: &str) -> String {
     use std::os::fd::AsRawFd;
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };
@@ -28,7 +25,6 @@ fn screen_contents(terminal: &Terminal, transcript: &str) -> String {
     parser.screen().contents()
 }
 
-/// One submitted turn that completes without tool calls.
 fn quiet_turn(wire: &mut Wire) {
     let submit = wire.read("session.submit");
     wire.reply(&submit, json!({"event":{}}));
@@ -193,8 +189,6 @@ fn home_previews_the_model_without_creating_a_session_and_survives_preview_error
     }
 }
 
-/// The `provider.catalog` reply for a model that advertises `low`, `high`
-/// and reasoning off, and both service tiers.
 fn preview_catalog() -> Value {
     json!({"catalog":{"version":1,"disabledModelIds":[],"models":[{
         "id":"preview-model","name":"Preview model",
@@ -206,8 +200,6 @@ fn preview_catalog() -> Value {
             "serviceTier":{"supported":true,"options":["default","priority"]}}}]}})
 }
 
-/// Bare `/effort` at Home lists the preview's advertised efforts, with the
-/// preview's own preference marked current.
 #[test]
 fn bare_effort_at_home_lists_the_preview_models_choices() {
     for fullscreen in [false, true] {
@@ -252,8 +244,6 @@ fn bare_effort_at_home_lists_the_preview_models_choices() {
     }
 }
 
-/// A Home with neither a preview nor a model says what to do instead of
-/// waiting for choices from a model it does not show.
 #[test]
 fn bare_effort_at_home_without_a_model_says_what_to_do() {
     let home = Home::new();
@@ -276,8 +266,6 @@ fn bare_effort_at_home_without_a_model_says_what_to_do() {
     assert!(!terminal.transcript.contains("adopted model"));
 }
 
-/// A choice made at Home reaches the Session the first message creates, and
-/// writes no saved preference.
 #[test]
 fn a_choice_at_home_reaches_the_first_session_and_saves_nothing() {
     for fullscreen in [false, true] {
@@ -338,7 +326,6 @@ fn a_choice_at_home_reaches_the_first_session_and_saves_nothing() {
         terminal.until("preview-provider / preview-model · high");
         terminal.write(b"/effort\r");
         terminal.until("Current: high");
-        // The dialog paints `low` above the current `high`.
         terminal.write(b"\x1b[A\r");
         terminal.until("Reasoning effort for the first Session: low");
         terminal.until("preview-provider / preview-model · low");
@@ -358,8 +345,6 @@ fn a_choice_at_home_reaches_the_first_session_and_saves_nothing() {
     }
 }
 
-/// `/models` at Home drops the effort Home chose, because it was chosen for
-/// the model the picker replaced.
 #[test]
 fn a_model_picked_at_home_drops_the_effort_home_chose() {
     let home = Home::new();
@@ -375,8 +360,6 @@ fn a_model_picked_at_home_drops_the_effort_home_chose() {
         let mut picked = preview_catalog();
         picked["catalog"]["models"][0]["id"] = json!("other-model");
         picked["catalog"]["models"][0]["name"] = json!("Other model");
-        // The preview's own catalog names the model Home shows, until
-        // `/models` opens and the picker's provider lists another.
         let previewed = preview_catalog();
         let mut picking = false;
         let mut read = false;
@@ -465,9 +448,6 @@ fn a_model_picked_at_home_drops_the_effort_home_chose() {
     );
 }
 
-/// A Home reached by `/new` from a Session inherits that Session's model
-/// through `modelFromSession`, which a creation's preferences cannot
-/// accompany, so a value says where it applies instead of never arriving.
 #[test]
 fn home_that_inherits_a_model_refuses_a_preference_choice() {
     let home = Home::new();
@@ -514,9 +494,6 @@ fn home_that_inherits_a_model_refuses_a_preference_choice() {
     daemon.join().unwrap();
 }
 
-/// Bare `/fast` at Home lists the tiers the preview advertises; a valued form
-/// is held for the first Session, and refused when the model advertises no
-/// tiers.
 #[test]
 fn fast_at_home_lists_tiers_and_holds_a_choice_for_the_first_session() {
     for tiers in [true, false] {
@@ -869,8 +846,6 @@ fn resume_startup_is_adopted_or_explicitly_rejected_before_input_in_every_client
                 let request = wire.read_any();
                 let update = if request["method"] == "session.attach" {
                     wire.reply(&request, attach_record(&request));
-                    // The launch attaches before it adopts, and the attach
-                    // opens the UI and the conversation's window first.
                     loop {
                         let next = wire.read_any();
                         match next["method"].as_str().unwrap_or_default() {
@@ -1056,8 +1031,6 @@ fn home_first_message_inherits_the_adopted_model_without_replaying_startup() {
             "session-source / model"
         });
         terminal.write(b"/new\r");
-        // The palette row ("start a new session") carries the words before
-        // `/new` runs; the boundary rule follows the switch's composer clear.
         terminal.until("─ new session ─");
         terminal.write(b"hello\r");
         terminal.until("startup fixture rejection");
@@ -1084,9 +1057,6 @@ fn home_first_message_inherits_the_adopted_model_without_replaying_startup() {
     }
 }
 
-/// The shaping floor's raise of the startup window is a one-time notice
-/// (#2235): the Home preview and the first creation raise the same window,
-/// and the client reports it once in both TUI modes.
 #[test]
 fn the_shaping_floor_notice_appears_once_in_both_tui_modes() {
     for fullscreen in [false, true] {
@@ -1127,8 +1097,6 @@ fn the_shaping_floor_notice_appears_once_in_both_tui_modes() {
         terminal.until("temporary-preview / first-model");
         terminal.write(b"first text\r");
         terminal.until_visible("first input accepted");
-        // The exit screen replaces the notice: the user's screen is read
-        // while the Session is still open.
         let screen = screen_contents(&terminal, &terminal.transcript.clone());
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
@@ -1147,9 +1115,6 @@ fn the_shaping_floor_notice_appears_once_in_both_tui_modes() {
     }
 }
 
-/// A creation's raise of the startup window is diagnostics: it reaches the
-/// line mode's stderr, and `--json` keeps it out of the machine stream
-/// (#2235).
 #[test]
 fn the_shaping_floor_notice_reaches_stderr_and_json_skips_it() {
     for json_output in [false, true] {
@@ -1202,8 +1167,6 @@ fn the_shaping_floor_notice_reaches_stderr_and_json_skips_it() {
     }
 }
 
-/// A resumed Session's startup adoption carries the raise on
-/// `session.model.update`'s reply, and the line mode reports it (#2235).
 #[test]
 fn a_resumed_startup_raise_is_reported_in_line_mode() {
     let home = Home::new();
@@ -1264,18 +1227,9 @@ fn a_resumed_startup_raise_is_reported_in_line_mode() {
     );
 }
 
-/// The real App Server's startup replies reach this CLI under one spelling
-/// (#2235): a fresh `exec` reports its creation's raise once on stderr, and a
-/// resumed Session's `session.model.update` reply reports it once on stderr
-/// again, while `--json` keeps the notice out of both streams. Unlike the
-/// scripted daemons above, every frame here is the server's own
-/// serialization: the daemon this CLI spawns is the real product one.
 #[test]
 fn a_resumed_startup_raise_is_reported_at_the_real_boundary() {
     let home = Home::new();
-    // The App Server the first command spawns is this test's own process:
-    // `daemon stop` ends it gracefully, and the fallback is the same RPC
-    // rather than a signal.
     let _daemon = OwnedDaemon(home.0.join("rust/daemon.sock"));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -1435,8 +1389,6 @@ fn anonymous_direct_startup_sends_no_credentials() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("startup fixture rejection"));
 }
 
-/// A percentage compaction window reaches the daemon as the percentage
-/// string the server resolves against the adopted model (#2235).
 #[test]
 fn a_percentage_compaction_window_reaches_the_daemon_as_a_percentage() {
     let home = Home::new();
@@ -2088,8 +2040,6 @@ fn home_creation_uses_the_advertised_product_or_configured_model() {
         terminal.resize(160, 32);
         terminal.until(&format!("{provider} / model"));
         terminal.write(b"/new\r");
-        // The palette row ("start a new session") carries the words before
-        // `/new` runs; the boundary rule follows the switch's composer clear.
         terminal.until("─ new session ─");
         terminal.write(b"hello\r");
         terminal.until("startup fixture rejection");
@@ -2099,8 +2049,6 @@ fn home_creation_uses_the_advertised_product_or_configured_model() {
     }
 }
 
-/// `-p` on `tui` is the interface's first message: one submission, and the
-/// interface stays open for the next one.
 #[test]
 fn a_first_prompt_is_submitted_once_and_the_interface_stays() {
     for fullscreen in [false, true] {
@@ -2146,8 +2094,6 @@ fn a_first_prompt_is_submitted_once_and_the_interface_stays() {
     }
 }
 
-/// `-p` with `--image` submits the text and the image together through the
-/// same composer a typed message uses.
 #[test]
 fn a_first_prompt_submits_its_image_with_the_text() {
     let home = Home::new();
@@ -2206,7 +2152,6 @@ fn a_first_prompt_submits_its_image_with_the_text() {
     assert_eq!(status.code(), Some(0), "{}", terminal.transcript);
 }
 
-/// A first prompt on a resumed Session attaches first and submits into it.
 #[test]
 fn a_first_prompt_on_a_resumed_session_submits_into_it() {
     let home = Home::new();
@@ -2248,7 +2193,6 @@ fn a_first_prompt_on_a_resumed_session_submits_into_it() {
     assert_eq!(status.code(), Some(0), "{}", terminal.transcript);
 }
 
-/// A first prompt that names a command runs it instead of sending it.
 #[test]
 fn a_first_prompt_that_names_a_command_runs_it() {
     let home = Home::new();
@@ -2278,7 +2222,6 @@ fn a_first_prompt_that_names_a_command_runs_it() {
     assert_eq!(status.code(), Some(0), "{}", terminal.transcript);
 }
 
-/// A first message no Session can take stays in the composer.
 #[test]
 fn a_first_prompt_without_a_session_stays_in_the_draft() {
     let home = Home::new();
@@ -2295,12 +2238,8 @@ fn a_first_prompt_without_a_session_stays_in_the_draft() {
     let mut command = command(&home);
     command.args(["tui", "--scrollback", "-p", "hello"]);
     let mut terminal = Terminal::launch_tui(command);
-    // The Home hint arrives with the first frame, before the message is
-    // submitted; the draft follows the refusal.
     terminal.until("Sign in with /login");
     terminal.until("hello");
-    // The unsent message is in the composer, where a typed command would
-    // join it; clear it before naming the exit command.
     terminal.write(b"\x03");
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
@@ -2316,8 +2255,6 @@ fn a_first_prompt_without_a_session_stays_in_the_draft() {
     assert_eq!(status.code(), Some(0), "{}", terminal.transcript);
 }
 
-/// A first message stays in the composer when the resumed Session cannot
-/// attach, the other way no Session takes it.
 #[test]
 fn a_first_prompt_is_kept_when_the_resumed_session_cannot_attach() {
     let home = Home::new();
@@ -2333,8 +2270,6 @@ fn a_first_prompt_is_kept_when_the_resumed_session_cannot_attach() {
     command.args(["tui", "--scrollback", "--resume", "gone", "-p", "hello"]);
     let mut terminal = Terminal::launch_tui(command);
     terminal.until("hello");
-    // A failed session ends on Ctrl+C, which keeps the draft on screen
-    // instead of taking an exit command's text.
     terminal.write(b"\x03");
     terminal.until("Bye!");
     let status = terminal.wait();
@@ -2349,8 +2284,6 @@ fn a_first_prompt_is_kept_when_the_resumed_session_cannot_attach() {
     assert_eq!(status.code(), Some(0), "{}", terminal.transcript);
 }
 
-/// A draft the user starts before the refusal returns keeps the composer,
-/// and the refused first message is reported instead of silently dropped.
 #[test]
 fn a_first_prompt_a_new_draft_keeps_out_is_reported() {
     let home = Home::new();
@@ -2362,7 +2295,6 @@ fn a_first_prompt_a_new_draft_keeps_out_is_reported() {
         wire.reply(&providers, json!([]));
         let create = wire.read("session.create");
         created.send(()).unwrap();
-        // The user starts another draft while the creation is in flight.
         answered.recv_timeout(PATIENCE).unwrap();
         wire.send(json!({"jsonrpc":"2.0","id":create["id"],"error":{
             "code":-32000,"message":"No available model","data":{"appError":"provider_failed"}}}));
@@ -2376,8 +2308,6 @@ fn a_first_prompt_a_new_draft_keeps_out_is_reported() {
     terminal.until("later draft");
     release.send(()).unwrap();
     terminal.until("The first message was not sent; your new draft was kept.");
-    // The newer draft still holds the composer; the refused message was
-    // reported, not restored over it.
     terminal.until("later draft");
     terminal.write(b"\x03");
     terminal.write(b"/exit\r");
@@ -2387,9 +2317,6 @@ fn a_first_prompt_a_new_draft_keeps_out_is_reported() {
     assert_eq!(status.code(), Some(0), "{}", terminal.transcript);
 }
 
-/// A model server that records the User-Agent of every chat request it
-/// receives, answers the model list, and answers each turn with "ok". A test
-/// stops it with [`IdentityFixture::stop`] once the CLI has exited.
 struct IdentityFixture {
     address: std::net::SocketAddr,
     seen: Arc<Mutex<Vec<String>>>,
@@ -2490,27 +2417,22 @@ impl IdentityFixture {
         }
     }
 
-    /// The User-Agent of every chat request so far.
     fn user_agents(&self) -> Vec<String> {
         self.seen.lock().unwrap().clone()
     }
 
-    /// Ends the server and joins it.
     fn stop(self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         self.model.join().unwrap();
     }
 }
 
-/// The model config that points a started process at `address`.
 fn identity_model(home: &Home, address: std::net::SocketAddr) -> PathBuf {
     let config = home.0.join("model.json");
     fs::write(&config, json!({"defaultModel":{"providerId":"fixture","modelId":"fixture-model"},"providers":[{"id":"fixture","kind":"openai-compatible","baseUrl":format!("http://{address}/v1"),"models":[{"id":"fixture-model","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":128}}]}]}).to_string()).unwrap();
     config
 }
 
-/// `DIM_USER_AGENT` reaches the model requests of the process that hosts
-/// models, followed by the library's own parts.
 #[test]
 fn a_started_process_sends_the_dim_user_agent_from_its_environment() {
     let home = Home::new();
@@ -2547,15 +2469,10 @@ fn a_started_process_sends_the_dim_user_agent_from_its_environment() {
     }
 }
 
-/// A value a request cannot carry fails the process that hosts models: exit
-/// code 1 and the validation message, before anything is served. `--help`
-/// stays reachable with the same value, because the override is read after
-/// the arguments are parsed.
 #[test]
 fn an_invalid_dim_user_agent_fails_startup() {
     for invalid in ["", "private client\u{1}/1", "dím/1.0"] {
         let home = Home::new();
-        // Startup fails before any request, so nothing listens here.
         let model = identity_model(&home, "127.0.0.1:9".parse().unwrap());
         let socket = home.0.join("rust/daemon.sock");
         daemon_cleanup::mark_test_server(&home.0);
@@ -2606,8 +2523,6 @@ fn an_invalid_dim_user_agent_fails_startup() {
     );
 }
 
-/// A startup connection's own `User-Agent` wins over dim's identity and over
-/// `DIM_USER_AGENT`; the library's parts still follow it.
 #[test]
 fn a_startup_connection_user_agent_wins_over_the_identity() {
     let home = Home::new();

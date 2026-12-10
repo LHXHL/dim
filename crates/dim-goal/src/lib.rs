@@ -1,9 +1,3 @@
-//! Goal as a native plugin ([Goal](../../../docs/design/plugins/Goal.md),
-//! [Pursuit](../../../docs/design/plugins/Pursuit.md)): one row that registers
-//! its Settings source, the Session part that writes change inputs by branch
-//! id, and the branch part that folds the branch's events and decides
-//! continuation.
-
 mod branch;
 mod fold;
 mod read;
@@ -22,24 +16,15 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::json;
 use std::sync::Arc;
 
-/// Goal's Settings source, and the plugin row's name.
 const SOURCE: &str = "goal";
 
-/// The name of Goal's Session part, as the assembly profile requires it.
 pub const SESSION_PART: &str = "GoalSession";
-/// The name of Goal's branch part.
 pub const BRANCH_PART: &str = "GoalBranch";
 
-/// Installs Goal with its shipped policy texts (A.5.1).
 pub fn install(builder: &mut AgentBuilder) {
     install_with(builder, GoalTexts::default());
 }
 
-/// Installs Goal with `texts` in place of the shipped policy sentences: a
-/// candidate replaces them at the factory, so the code keeps no copy of
-/// either sentence (model-prompts §8.1). The branch parts' `goalLine` face is
-/// a shared name in the catalog; it never reaches the TypeScript declarations
-/// (#2033).
 pub fn install_with(builder: &mut AgentBuilder, texts: GoalTexts) {
     builder.catalog_mut().register_shared_instance(
         dim_agent_runtime::names::name_of::<branch::GoalLine>(),
@@ -73,7 +58,8 @@ impl DynPlugin for GoalPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.require_at(&self.settings)?.register(
+            let settings = ctx.require_at(&self.settings)?;
+            settings.register(
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),

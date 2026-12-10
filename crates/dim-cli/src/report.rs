@@ -215,17 +215,11 @@ pub const EMAIL_SUBJECT: &str = "Dim report";
 pub enum MailScope {
     #[default]
     ReportOnly,
-    InternalRegression,
 }
 
 impl MailScope {
     fn purpose(self) -> &'static str {
-        match self {
-            Self::ReportOnly => "Issue investigation only; no regression-testing authorization.",
-            Self::InternalRegression => {
-                "Issue investigation and team-internal regression testing of this ZIP only. No external model providers, training, or publication."
-            }
-        }
+        "Issue investigation only; no regression-testing authorization."
     }
 
     pub fn body(self, bytes: &[u8]) -> String {

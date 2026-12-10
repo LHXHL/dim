@@ -1,8 +1,3 @@
-//! Reads each OpenWebUI chat's active path into a SessionImport transcript. The caller supplies
-//! `cwd` as data. The reader never opens the workspace or resolves an attachment or URL.
-//! Structured assistant output is the replay source. Plain messages use `content`. Citation
-//! metadata (`sources`) has no `MessagePart` representation and stays outside the transcript.
-
 mod error;
 mod output;
 
@@ -15,7 +10,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
-/// The source name these transcripts carry.
 pub const SOURCE: &str = "openwebui";
 
 #[derive(Deserialize)]
@@ -51,11 +45,6 @@ struct Message {
     files: Vec<Value>,
 }
 
-/// Returns all active transcripts in export order, or one error. Inactive alternatives are ignored.
-/// Source IDs escape `%` and `#` as `%25` and `%23`. Each record after the first from the same
-/// message appends `#` and its zero-based index. Source timestamps are required Unix seconds.
-/// Provider-resolved calls use the model's function, and provider batches are refused as a unit.
-/// SessionImport owns call pairing, size limits and fact generation.
 pub fn parse_export(export: &str, cwd: &str) -> Result<Vec<ImportedSession>, ParseError> {
     let chats: Vec<Chat> =
         serde_json::from_str(export).map_err(|e| ParseError::InvalidJson(e.to_string()))?;

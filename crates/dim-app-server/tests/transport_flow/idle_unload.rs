@@ -1,7 +1,3 @@
-//! Idle Session unload (idle unload design §13) on disposable native stores
-//! with a grace period of a few hundred milliseconds. Every wait ends on an
-//! observed transition: the release of a loaded instance (`Session::closed`),
-//! the loaded count in `agent.list`, or a call's reply.
 use super::super::deletion::eventually;
 use super::*;
 use dim_agent_capabilities::file_storage::{FileStorage, testing};
@@ -9,13 +5,12 @@ use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
 use dim_agent_runtime::{SessionScope, TimelineLifecycle};
 use dim_app_server::mcp::config::McpSettings;
-use dim_app_server::settings::{SettingsScope, SettingsService};
+use dim_app_server::settings::{Settings, SettingsScope};
 use rutis::host::CtxHost;
 use std::sync::Weak;
 use tokio::sync::Notify;
 
 const GRACE: Duration = Duration::from_millis(200);
-/// Deadline of one transition; a passing run stays far below it.
 const DEADLINE: Duration = Duration::from_secs(20);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -84,10 +79,6 @@ async fn checked_attach_rejects_a_different_cwd_before_restoring_the_session() {
     server.join().await.unwrap();
 }
 
-/// Every load of a Session, creation or restore, with its Timeline tree held
-/// weakly: once a released instance is no longer referenced anywhere, its
-/// tree is gone. It can also hold one Session's next unload in its cleanup,
-/// keeping that release under way until the test lets it finish.
 #[derive(Clone, Default)]
 pub(crate) struct Loads(Arc<LoadsState>);
 type Load = (String, bool, Weak<dyn TimelineLifecycle>);
@@ -107,7 +98,6 @@ impl Loads {
             }),
         );
     }
-    /// How often `id` has loaded, and whether its last load restored it.
     pub(crate) fn of(&self, id: &str) -> (usize, bool) {
         let loads = self.0.loads.lock().unwrap();
         let mut of = loads.iter().filter(|(session, ..)| session == id);
@@ -117,8 +107,6 @@ impl Loads {
             of.next_back().is_some_and(|(_, restored, _)| *restored),
         )
     }
-    /// Waits until no instance of `id` is referenced any more: nothing keeps
-    /// a released Session alive.
     pub(crate) async fn released(&self, id: &str) {
         eventually(&format!("instances of {id} released"), || {
             self.0
@@ -131,12 +119,9 @@ impl Loads {
         })
         .await;
     }
-    /// Holds the next unload of `id` in its cleanup until [`Self::release`].
     fn hold(&self, id: &str) {
         *self.0.held.lock().unwrap() = Some(id.to_owned());
     }
-    /// Waits until the held unload has started: the pass holds the
-    /// Session's admission gate until it finishes.
     async fn entered(&self) {
         tokio::time::timeout(DEADLINE, self.0.entered.notified())
             .await
@@ -178,8 +163,6 @@ impl rutis::host::DynPlugin for LoadsPart {
             let tree = ctx.require_at(&self.2)?;
             let lifecycle = ctx.require_at(&self.3)?;
             let state = self.0.0.clone();
-            // `restored` says the Session came from storage, not that it is
-            // leaving by idle release: the lifecycle answers that.
             let restored = identity
                 .describe()
                 .map(|description| description.restored)
@@ -218,7 +201,6 @@ async fn serve_unloading(store: &Store, loads: &Loads, grace: Duration) -> Serve
     .await
 }
 
-/// The default Agent's loaded Sessions, as `agent.list` reports them.
 async fn loaded(client: &mut Client) -> u64 {
     let listed = client.rpc("agent.list", json!({})).await;
     listed["result"][0]["sessions"].as_u64().unwrap()
@@ -236,7 +218,6 @@ fn text_input(id: &str, submission: &str, text: &str) -> Value {
     json!({"sessionId":id,"branchId":"main","mode":"queue","submissionId":submission,
         "rawBlocks":[],"content":[{"type":"text","text":text}]})
 }
-/// `main` through `through`, in pages of `limit`.
 async fn pages(sessions: &Sessions, id: &str, through: u64, limit: usize) -> Vec<Value> {
     let mut events = vec![];
     let mut after = 0;
@@ -322,10 +303,6 @@ async fn fifty_dropped_runs_unload_and_the_next_input_restores_one() {
     server.join().await.unwrap();
 }
 
-/// §13 item 2: a run's calls (`input`, `idle`, three `history` pages) come
-/// closer together than the grace period, so the pass never releases the
-/// Session between them: it loads once and `main` gets no `branch/resume`.
-/// Once the run is over the Session unloads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_run_is_not_restored_between_its_calls() {
     const GRACE: Duration = Duration::from_millis(800);
@@ -374,9 +351,6 @@ async fn a_run_is_not_restored_between_its_calls() {
     server.join().await.unwrap();
 }
 
-/// §13 item 11: without a native store no pass runs, so nothing is
-/// unloaded. Nothing happens to wait for, so the test waits several grace
-/// periods.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_is_unloaded_without_a_native_store() {
     let loads = Loads::default();
@@ -404,8 +378,6 @@ async fn nothing_is_unloaded_without_a_native_store() {
     server.join().await.unwrap();
 }
 
-/// §6.2: the grace period is positive. `serve` refuses zero, with which
-/// the pass would run in a loop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_zero_grace_is_refused() {
     let refused = serve(
@@ -424,7 +396,6 @@ async fn a_zero_grace_is_refused() {
     );
 }
 
-/// A launched Session, idle after one turn: the loaded instance.
 async fn idle_run(sessions: &Sessions, agent: &Agent) -> Session {
     let id = launch(sessions).await;
     sessions.input(text_input(&id, "test:run", "hello")).await;
@@ -432,10 +403,6 @@ async fn idle_run(sessions: &Sessions, agent: &Agent) -> Session {
     agent.get_session(&id).unwrap()
 }
 
-/// §13 item 3: a Session part holds the Session's unload in its cleanup, so
-/// a release is under way when `sessions.history` and an Rpc
-/// `session.history` arrive. Both wait for the admission gate the pass
-/// holds, then read the restored Session; neither replies `session_closed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_during_an_unload_wait_and_read_the_restored_session() {
     let store = Store::new();
@@ -485,9 +452,6 @@ async fn calls_during_an_unload_wait_and_read_the_restored_session() {
     server.join().await.unwrap();
 }
 
-/// ADR 021 D3: a client `session.history` read of a Session the pass has
-/// unloaded acquires it and pages the same stored facts; the protocol has no
-/// branch that reads them without a Session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_history_read_acquires_an_unloaded_session() {
     let store = Store::new();
@@ -531,10 +495,6 @@ async fn a_client_history_read_acquires_an_unloaded_session() {
     server.join().await.unwrap();
 }
 
-/// §13 item 9: an Agents index reload while a release is held under way, as
-/// in item 3. The reload waits for it; no Session is lost; the next
-/// generation unloads the lease-free Session the old pass never reached; and
-/// a call after the reload restores the released one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_index_reload_waits_for_a_release_and_the_next_generation_unloads() {
     let store = Store::new();
@@ -586,17 +546,11 @@ async fn an_index_reload_waits_for_a_release_and_the_next_generation_unloads() {
     server.join().await.unwrap();
 }
 
-/// Waits until a lease-free Session created now has been unloaded: at least
-/// two passes have run since, each over every loaded Session.
 async fn passes(sessions: &Sessions, agent: &Agent) {
     let id = launch(sessions).await;
     unloaded(agent.get_session(&id).unwrap()).await;
 }
 
-/// §13 item 5: an attached client holds its Session. It stays loaded while
-/// lease-free Sessions beside it unload; after a detach it unloads, a
-/// re-attach restores it and its events stream again, and closing the
-/// connection releases it as a detach does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_attached_client_holds_its_session_until_it_detaches_or_disconnects() {
     let store = Store::new();
@@ -650,10 +604,6 @@ async fn an_attached_client_holds_its_session_until_it_detaches_or_disconnects()
     server.join().await.unwrap();
 }
 
-/// §13 item 7: a launched non-interactive Session whose turn waits on an
-/// approval nobody answers holds no lease, yet stays loaded while lease-free
-/// Sessions beside it unload. `stop` ends the turn, and the Session unloads
-/// after the grace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pending_approval_keeps_a_launched_session_until_stop() {
     let store = Store::new();
@@ -678,8 +628,6 @@ async fn a_pending_approval_keeps_a_launched_session_until_stop() {
     server.join().await.unwrap();
 }
 
-/// Echo model whose first reply streams its first half, then waits for the
-/// test before the rest.
 struct HeldStream {
     held: std::sync::atomic::AtomicBool,
     entered: Arc<Notify>,
@@ -733,10 +681,6 @@ impl dim_agent_capabilities::host::ModelDriver for HeldStream {
     }
 }
 
-/// A refused unload never disturbs the turn it found: a launched Session
-/// whose model response is half streamed holds no lease, and every pass
-/// refuses to release it. Once the stream resumes the turn ends with the
-/// whole response, uninterrupted, and the Session unloads after the grace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_unload_leaves_a_streaming_response_intact() {
     let store = Store::new();
@@ -802,7 +746,6 @@ async fn a_refused_unload_leaves_a_streaming_response_intact() {
     server.join().await.unwrap();
 }
 
-/// The stored head of each branch of `id`.
 fn stored_heads(store: &Store, id: &str) -> std::collections::BTreeMap<String, u64> {
     let connection = rusqlite::Connection::open(store.database()).unwrap();
     let mut query = connection
@@ -815,10 +758,6 @@ fn stored_heads(store: &Store, id: &str) -> std::collections::BTreeMap<String, u
         .collect()
 }
 
-/// §13 item 4, the Session's own part: an unload is not a close. It leaves
-/// the stored head of every branch where it was, writing no `stop/interrupt`
-/// or anything else; the Session stays in `session.summaries`; and the restore
-/// adds only a `branch/resume` to each branch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unload_writes_nothing_and_the_restore_only_records_housekeeping() {
     let store = Store::new();
@@ -856,9 +795,6 @@ async fn an_unload_writes_nothing_and_the_restore_only_records_housekeeping() {
         heads.insert(branch.to_owned(), idle);
     }
     assert_eq!(stored_heads(&store, &id), heads);
-    // #1099: the activity time is what the turn wrote. Unload writes
-    // nothing, and the restore writes only `branch/resume`, which is
-    // housekeeping, so the row must not move either time.
     let updated_at = |store: &Store, id: &str| -> i64 {
         rusqlite::Connection::open(store.database())
             .unwrap()
@@ -912,9 +848,6 @@ async fn an_unload_writes_nothing_and_the_restore_only_records_housekeeping() {
     server.join().await.unwrap();
 }
 
-/// §13 item 8, the Agents part: `session.summaries`, called again and again
-/// while Sessions unload under it, never fails and never omits a stored
-/// Session or event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn listing_while_sessions_unload_never_fails_or_omits_one() {
     let store = Store::new();
@@ -975,9 +908,6 @@ async fn listing_while_sessions_unload_never_fails_or_omits_one() {
     server.join().await.unwrap();
 }
 
-/// §13 item 10: `sessions.delete` of an unloaded Session removes its rows
-/// without restoring it. A fork of an unloaded source restores the source,
-/// and both unload after the grace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unloaded_session_is_deleted_as_stored_and_forked_after_a_restore() {
     let store = Store::new();
@@ -1049,7 +979,6 @@ async fn an_unloaded_session_is_deleted_as_stored_and_forked_after_a_restore() {
     server.join().await.unwrap();
 }
 
-/// One catalog row's `sequence`, as a client reads it.
 async fn catalog_sequence(client: &mut Client, id: &str) -> u64 {
     let listed = client.rpc("session.catalog", json!({})).await;
     assert_ok(&listed);
@@ -1063,10 +992,6 @@ async fn catalog_sequence(client: &mut Client, id: &str) -> u64 {
         .unwrap()
 }
 
-/// §14: the catalog row's `sequence` is the root's in both projections, so an
-/// idle unload with the default branch on a longer line changes no sequence;
-/// only the running state and the activity follow the default branch (design
-/// §14, §15).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_catalog_sequence_stays_the_roots_across_an_idle_unload() {
     let store = Store::new();
@@ -1097,7 +1022,6 @@ async fn the_catalog_sequence_stays_the_roots_across_an_idle_unload() {
         .as_str()
         .unwrap()
         .to_owned();
-    // The line runs two turns, so its head passes the root's.
     sessions
         .idle(&json!({"sessionId":id,"branchId":"main"}))
         .await;
@@ -1146,9 +1070,6 @@ async fn the_catalog_sequence_stays_the_roots_across_an_idle_unload() {
     server.join().await.unwrap();
 }
 
-/// A server with Settings and its store in `store`'s directory, which
-/// authorizes a Session's project, and a configured model so a client can
-/// create Sessions.
 async fn serve_with_project(store: &Store, grace: Duration) -> Served {
     use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
     let models = Arc::new(
@@ -1171,9 +1092,17 @@ async fn serve_with_project(store: &Store, grace: Duration) -> Served {
     .await
 }
 
-/// A Session that stops using a project gives up its root descriptor; the
-/// authorization keeps the index, and the next operation opens the directory
-/// again.
+fn project_root(
+    settings: &dim_app_server::settings::Settings,
+    cwd: &std::path::Path,
+) -> Option<usize> {
+    settings
+        .authorized_projects()
+        .into_iter()
+        .find(|authorized| std::path::Path::new(&authorized.cwd) == cwd)
+        .map(|authorized| authorized.root)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unloaded_session_releases_its_project_root() {
     let store = Store::new();
@@ -1181,7 +1110,7 @@ async fn an_unloaded_session_releases_its_project_root() {
         server, mut client, ..
     } = serve_with_project(&store, GRACE).await;
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = store.0.canonicalize().unwrap().join("project");
     std::fs::create_dir(&project).unwrap();
     let created = client
@@ -1191,9 +1120,7 @@ async fn an_unloaded_session_releases_its_project_root() {
         )
         .await;
     assert_ok(&created);
-    let root = settings
-        .project_root(&project)
-        .expect("the creation authorized the project");
+    let root = project_root(&settings, &project).expect("the creation authorized the project");
     assert!(
         testing::root_held(&files, root),
         "the Session holds the project's directory"
@@ -1204,13 +1131,21 @@ async fn an_unloaded_session_releases_its_project_root() {
     })
     .await;
     assert_eq!(
-        settings.project_root(&project),
+        project_root(&settings, &project),
         Some(root),
         "the unload kept the authorization"
     );
     let cancel = CancellationToken::new();
     assert_eq!(
-        settings.authorize_project(project, &cancel).await.unwrap(),
+        settings
+            .authorize_project(
+                dim_app_server::settings::AuthorizeProject {
+                    cwd: project.to_string_lossy().into_owned(),
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
+            )
+            .await
+            .unwrap(),
         root
     );
     assert!(
@@ -1221,8 +1156,6 @@ async fn an_unloaded_session_releases_its_project_root() {
     server.join().await.unwrap();
 }
 
-/// A close ends the Session's use of its project the same way an unload does,
-/// and keeps the authorization.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_session_releases_its_project_root() {
     let store = Store::new();
@@ -1230,7 +1163,7 @@ async fn a_closed_session_releases_its_project_root() {
         server, mut client, ..
     } = serve_with_project(&store, Duration::from_secs(30)).await;
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = store.0.canonicalize().unwrap().join("project");
     std::fs::create_dir(&project).unwrap();
     let created = client
@@ -1241,9 +1174,7 @@ async fn a_closed_session_releases_its_project_root() {
         .await;
     assert_ok(&created);
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    let root = settings
-        .project_root(&project)
-        .expect("the creation authorized the project");
+    let root = project_root(&settings, &project).expect("the creation authorized the project");
     assert!(testing::root_held(&files, root));
     let released = testing::root_releases(&files, root);
     assert_ok(&client.rpc("session.close", json!({"sessionId": id})).await);
@@ -1252,13 +1183,21 @@ async fn a_closed_session_releases_its_project_root() {
         "the close released the project's descriptor"
     );
     assert_eq!(
-        settings.project_root(&project),
+        project_root(&settings, &project),
         Some(root),
         "the close kept the authorization"
     );
     let cancel = CancellationToken::new();
     assert_eq!(
-        settings.authorize_project(project, &cancel).await.unwrap(),
+        settings
+            .authorize_project(
+                dim_app_server::settings::AuthorizeProject {
+                    cwd: project.to_string_lossy().into_owned(),
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
+            )
+            .await
+            .unwrap(),
         root
     );
     assert!(testing::root_held(&files, root));
@@ -1266,9 +1205,6 @@ async fn a_closed_session_releases_its_project_root() {
     server.join().await.unwrap();
 }
 
-/// A Session only the runtime closes, as the fault supervisor does, ends the
-/// ownership its load registered and releases the project's root, without an
-/// App Server close, delete or unload settling it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_runtime_close_releases_the_project_root_a_load_registers() {
     let store = Store::new();
@@ -1297,14 +1233,10 @@ async fn a_runtime_close_releases_the_project_root_a_load_registers() {
         ..
     } = serve_with_project(&store, Duration::from_secs(30)).await;
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
-    // A stored Session loads through the Agents index on its next use, and that
-    // load is what registers the ownership this test never holds itself.
+    let settings = server.service::<Settings>().unwrap();
     assert_ok(&client.rpc("session.attach", json!({"sessionId": id})).await);
     let session = agent.get_session(&id).expect("the use loaded the Session");
-    let root = settings
-        .project_root(&project)
-        .expect("the load authorized the project");
+    let root = project_root(&settings, &project).expect("the load authorized the project");
     assert!(
         testing::root_held(&files, root),
         "the loaded Session holds the project's directory"
@@ -1316,7 +1248,7 @@ async fn a_runtime_close_releases_the_project_root_a_load_registers() {
     })
     .await;
     assert_eq!(
-        settings.project_root(&project),
+        project_root(&settings, &project),
         Some(root),
         "the runtime close kept the authorization"
     );
@@ -1324,9 +1256,6 @@ async fn a_runtime_close_releases_the_project_root_a_load_registers() {
     server.join().await.unwrap();
 }
 
-/// A delete ends a loaded Session without going through `session.close`, so it
-/// releases the project's descriptor itself once no Session uses it, and keeps
-/// the authorization.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_session_releases_its_project_root() {
     let store = Store::new();
@@ -1334,7 +1263,7 @@ async fn a_deleted_session_releases_its_project_root() {
         server, mut client, ..
     } = serve_with_project(&store, Duration::from_secs(30)).await;
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = store.0.canonicalize().unwrap().join("project");
     std::fs::create_dir(&project).unwrap();
     let created = client
@@ -1345,9 +1274,7 @@ async fn a_deleted_session_releases_its_project_root() {
         .await;
     assert_ok(&created);
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    let root = settings
-        .project_root(&project)
-        .expect("the creation authorized the project");
+    let root = project_root(&settings, &project).expect("the creation authorized the project");
     assert!(testing::root_held(&files, root));
     let released = testing::root_releases(&files, root);
     assert_ok(&client.rpc("session.delete", json!({"sessionId": id})).await);
@@ -1356,7 +1283,7 @@ async fn a_deleted_session_releases_its_project_root() {
         "the delete released the project's descriptor"
     );
     assert_eq!(
-        settings.project_root(&project),
+        project_root(&settings, &project),
         Some(root),
         "the delete kept the authorization"
     );
@@ -1364,8 +1291,6 @@ async fn a_deleted_session_releases_its_project_root() {
     server.join().await.unwrap();
 }
 
-/// `agent.close` ends every Session of its Agent at once; each project those
-/// Sessions used loses its descriptor, and the authorization stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_close_releases_its_sessions_project_roots() {
     let store = Store::new();
@@ -1373,7 +1298,7 @@ async fn an_agent_close_releases_its_sessions_project_roots() {
         server, mut client, ..
     } = serve_with_project(&store, Duration::from_secs(30)).await;
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = store.0.canonicalize().unwrap().join("project");
     std::fs::create_dir(&project).unwrap();
     let agent = client.rpc("agent.create", json!({})).await;
@@ -1391,9 +1316,7 @@ async fn an_agent_close_releases_its_sessions_project_roots() {
         )
         .await;
     assert_ok(&created);
-    let root = settings
-        .project_root(&project)
-        .expect("the creation authorized the project");
+    let root = project_root(&settings, &project).expect("the creation authorized the project");
     assert!(testing::root_held(&files, root));
     let released = testing::root_releases(&files, root);
     assert_ok(
@@ -1406,7 +1329,7 @@ async fn an_agent_close_releases_its_sessions_project_roots() {
         "the Agent close released its Session's project"
     );
     assert_eq!(
-        settings.project_root(&project),
+        project_root(&settings, &project),
         Some(root),
         "the Agent close kept the authorization"
     );
@@ -1414,9 +1337,6 @@ async fn an_agent_close_releases_its_sessions_project_roots() {
     server.join().await.unwrap();
 }
 
-/// Two Sessions share one project. Ending one leaves the project in use: its
-/// descriptor stays, and the other Session reads and writes the project's
-/// settings through the same root. The last close releases the descriptor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_of_two_sessions_in_a_project_keeps_its_root_in_use() {
     let store = Store::new();
@@ -1424,7 +1344,7 @@ async fn one_of_two_sessions_in_a_project_keeps_its_root_in_use() {
         server, mut client, ..
     } = serve_with_project(&store, Duration::from_secs(30)).await;
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = store.0.canonicalize().unwrap().join("project");
     std::fs::create_dir(&project).unwrap();
     let mut sessions = Vec::new();
@@ -1438,13 +1358,13 @@ async fn one_of_two_sessions_in_a_project_keeps_its_root_in_use() {
         assert_ok(&created);
         sessions.push(created["result"]["sessionId"].as_str().unwrap().to_owned());
     }
-    let root = settings
-        .project_root(&project)
-        .expect("the creations authorized the project");
+    let root = project_root(&settings, &project).expect("the creations authorized the project");
     assert!(testing::root_held(&files, root));
     let cancel = CancellationToken::new();
     let scope = SettingsScope::Project(root);
-    let missing = settings.read::<McpSettings>(scope, &cancel).await.unwrap();
+    let missing = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
+        .await
+        .unwrap();
     assert_eq!(missing.revision, "missing");
     assert_ok(
         &client
@@ -1455,16 +1375,18 @@ async fn one_of_two_sessions_in_a_project_keeps_its_root_in_use() {
         testing::root_held(&files, root),
         "the other Session still uses the project"
     );
-    let written = settings
-        .update(
-            scope,
-            &missing.revision,
-            McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
-            &cancel,
-        )
+    let written = dim_app_server::settings::replace_typed(
+        &settings,
+        scope,
+        &missing.revision,
+        McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let read = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
         .await
         .unwrap();
-    let read = settings.read::<McpSettings>(scope, &cancel).await.unwrap();
     assert!(
         read.document == written.document,
         "the second Session read back the document it wrote"
@@ -1484,10 +1406,6 @@ async fn one_of_two_sessions_in_a_project_keeps_its_root_in_use() {
     server.join().await.unwrap();
 }
 
-/// The project's directory is replaced while a Session is loaded: the next
-/// creation registers the path again and serves the new directory, so the
-/// settings read and write reach it instead of the directory the path no
-/// longer names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replaced_project_directory_is_served_after_a_session_is_created() {
     let store = Store::new();
@@ -1495,7 +1413,7 @@ async fn a_replaced_project_directory_is_served_after_a_session_is_created() {
         server, mut client, ..
     } = serve_with_project(&store, Duration::from_secs(30)).await;
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = store.0.canonicalize().unwrap().join("project");
     std::fs::create_dir(&project).unwrap();
     let created = client
@@ -1505,25 +1423,24 @@ async fn a_replaced_project_directory_is_served_after_a_session_is_created() {
         )
         .await;
     assert_ok(&created);
-    let root = settings
-        .project_root(&project)
-        .expect("the creation authorized the project");
+    let root = project_root(&settings, &project).expect("the creation authorized the project");
     assert!(testing::root_held(&files, root));
     let cancel = CancellationToken::new();
     let scope = SettingsScope::Project(root);
-    let missing = settings.read::<McpSettings>(scope, &cancel).await.unwrap();
-    settings
-        .update(
-            scope,
-            &missing.revision,
-            McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
-            &cancel,
-        )
+    let missing = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
         .await
         .unwrap();
+    dim_app_server::settings::replace_typed(
+        &settings,
+        scope,
+        &missing.revision,
+        McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
+        &cancel,
+    )
+    .await
+    .unwrap();
     assert_ne!(
-        settings
-            .read::<McpSettings>(scope, &cancel)
+        dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
             .await
             .unwrap()
             .revision,
@@ -1541,27 +1458,28 @@ async fn a_replaced_project_directory_is_served_after_a_session_is_created() {
         .await;
     assert_ok(&created);
     assert_eq!(
-        settings.project_root(&project),
+        project_root(&settings, &project),
         Some(root),
         "the registration kept the authorization and its index"
     );
-    let replaced = settings.read::<McpSettings>(scope, &cancel).await.unwrap();
+    let replaced = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
+        .await
+        .unwrap();
     assert_eq!(
         replaced.revision, "missing",
         "the root serves the replacement directory, which holds no document"
     );
-    settings
-        .update(
-            scope,
-            &replaced.revision,
-            McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
-            &cancel,
-        )
-        .await
-        .unwrap();
+    dim_app_server::settings::replace_typed(
+        &settings,
+        scope,
+        &replaced.revision,
+        McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
+        &cancel,
+    )
+    .await
+    .unwrap();
     assert_ne!(
-        settings
-            .read::<McpSettings>(scope, &cancel)
+        dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
             .await
             .unwrap()
             .revision,

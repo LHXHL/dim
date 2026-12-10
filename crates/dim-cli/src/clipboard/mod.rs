@@ -1,7 +1,3 @@
-//! The system clipboard: reading files, an image or text for Ctrl+V
-//! (below, or through the terminal: `terminal`), and copying text out of
-//! the fullscreen interface (`copy`).
-
 mod copy;
 pub mod terminal;
 pub use copy::{copy_local, native_writer, osc52, write_native};
@@ -13,8 +9,6 @@ use crate::{
 };
 use std::path::PathBuf;
 
-/// The most bytes one clipboard image read may make the CLI hold in memory:
-/// a read guard, not an image limit.
 pub const IMAGE_READ_LIMIT: usize = 64 * 1024 * 1024;
 
 pub enum Source {
@@ -295,9 +289,6 @@ mod native_flow {
                 }
             }
 
-            // A TIFF the decoder cannot read is the image refusal, not a raw
-            // decode error: the header is recognized, the offset points past
-            // the bytes.
             board.clearContents();
             assert!(board.setData_forType(
                 Some(&NSData::with_bytes(b"II*\0\x08\0\0\0")),

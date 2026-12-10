@@ -1,9 +1,6 @@
-//! MCP configuration directory. Connections belong to McpServer, not Settings.
 mod auth;
 pub mod config;
 mod discovery;
-mod face;
-pub use face::McpService as McpServiceBinding;
 mod import;
 pub(crate) mod management;
 mod publication;
@@ -18,10 +15,10 @@ mod temporary;
 pub use publication::{McpApplication, McpOwner, McpPublication};
 pub use session::{
     McpAppCallResult, McpAppError, McpSession, McpSessionPlugin, McpSessionState, McpSourceState,
-    McpWidgetResult, install,
+    McpStateChanged, McpWidgetResult, install, state_changes as session_state_changes,
 };
 
-use crate::settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService};
+use crate::settings::{BusinessDocument, Settings, SettingsError, SettingsScope};
 use config::{
     McpEntryError, McpPluginDocument, McpPluginServers, McpProjectEnablement, McpSecretEntry,
     McpSecrets, McpServerSettings, McpSettings,
@@ -82,8 +79,6 @@ pub enum McpError {
 }
 pub type Result<T> = std::result::Result<T, McpError>;
 
-/// Where an entry comes from. Plugin entries come after the user's and
-/// before a project's, which shadows both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum McpSource {
     User,
@@ -91,8 +86,6 @@ pub enum McpSource {
     Project(usize),
 }
 impl McpSource {
-    /// The Settings source a user or project entry is written in; plugin
-    /// entries change only through their plugin.
     pub fn scope(self) -> Option<SettingsScope> {
         match self {
             Self::User => Some(SettingsScope::User),
@@ -110,32 +103,18 @@ impl From<SettingsScope> for McpSource {
     }
 }
 
-/// The sources in ascending precedence. The last source that holds a decoded
-/// entry for an id is that id's server; a broken entry holds none, so it
-/// shadows nothing.
 pub(crate) fn sources_in_precedence(project: Option<usize>) -> impl Iterator<Item = McpSource> {
     [McpSource::User, McpSource::Plugins]
         .into_iter()
         .chain(project.map(McpSource::Project))
 }
 
-/// Server-side configuration, including secrets. Not a wire or logging type.
-/// For a project entry the configuration is the effective view: the overlay
-/// is merged, the workspace `cwd` is joined and the enablement comes from the
-/// user's record (`config::effective`). Environment references stay as the
-/// user wrote them; only the resolved entry's expanded copy is what a
-/// connection runs.
 #[derive(Clone)]
 pub struct McpServerEntry {
     pub source: McpSource,
     pub configuration: McpServerSettings,
-    /// Names the effective view references, as written.
     pub referenced_variables: BTreeSet<String>,
-    /// Referenced names that are unset and have no default.
     pub unset_variables: BTreeSet<String>,
-    /// The expanded credential key of an entry that can use OAuth, carried
-    /// beside the entry so a shadowing entry never inherits the key of the
-    /// entry it shadows.
     pub(crate) credential: Option<auth::CredentialKey>,
 }
 impl McpServerEntry {
@@ -144,55 +123,34 @@ impl McpServerEntry {
     }
 }
 
-/// One source entry as a path that contacts the server sees it: the effective
-/// view, the user overlay that supplied its withheld members, and the
-/// configuration with environment references expanded.
 pub struct McpResolvedEntry {
     pub entry: McpServerEntry,
     pub secret: Option<McpSecretEntry>,
     pub expanded: McpServerSettings,
 }
 
-/// The environment a connection expands its references from.
 pub(crate) fn daemon_environment(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-/// One source's entry as that source declares it, for editing: the declared
-/// configuration, the source revision a write takes (absent for a plugin
-/// entry) and the enablement the entry runs with.
 pub struct McpEditableEntry {
     pub configuration: McpServerSettings,
-    /// Names the declared configuration references, as written.
     pub referenced_variables: BTreeSet<String>,
-    /// Referenced names that are unset and have no default.
     pub unset_variables: BTreeSet<String>,
     pub revision: Option<String>,
     pub enabled: bool,
-    /// The entry has a user-scope secret overlay; the withheld members are
-    /// read-only in project scope.
     pub secrets_in_user_scope: bool,
-    /// The overlay record, kept server-side for stripping a non-secret patch.
     pub secret: Option<McpSecretEntry>,
 }
 
-/// The terminal outcome of one probe. `mcp.test` exercises a configuration
-/// with a disposable connection and reports what happened rather than failing
-/// the call.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpProbe {
     pub status: ProbeStatus,
-    /// Milliseconds from opening the disposable connection to this outcome,
-    /// excluding cleanup.
     pub latency_ms: u64,
-    /// Every discovered tool, or `null` unless the probe connected.
     pub tools: Option<Vec<server::McpTool>>,
-    /// The refusal is a credential Dim held and the server rejected, not one
-    /// Dim lacks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expired: Option<bool>,
-    /// The scopes a `403 insufficient_scope` named while discovering.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_scopes: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -249,9 +207,6 @@ impl McpProbe {
             ..Self::base(ProbeStatus::Failed, latency)
         }
     }
-    /// The URL still names references the daemon does not set, so it cannot
-    /// address a server and the probe contacts nothing: it reports the names
-    /// rather than a configuration error (D19).
     fn unresolved(names: &BTreeSet<String>) -> Self {
         let (noun, verb) = if names.len() == 1 {
             ("variable", "is")
@@ -267,7 +222,6 @@ impl McpProbe {
             ..Self::base(ProbeStatus::Failed, std::time::Duration::ZERO)
         }
     }
-    /// The server answered, and its answer ends the probe.
     fn ended(error: server::McpServerError, latency: std::time::Duration) -> Self {
         match error {
             server::McpServerError::AuthRequired { expired } => Self {
@@ -290,17 +244,13 @@ impl McpProbe {
     }
 }
 
-/// Source CAS tokens are distinct from connection and tool-source versions.
-/// Sources are read independently, not in a cross-source transaction.
 pub struct McpCatalog {
     pub user_revision: String,
     pub project_revision: Option<String>,
     pub servers: BTreeMap<String, McpServerEntry>,
-    /// Entries that did not decode, in the source that declares them.
     pub invalid: Vec<McpInvalidEntry>,
 }
 
-/// One entry the catalog could not decode, with the entry's own error.
 pub struct McpInvalidEntry {
     pub id: String,
     pub source: McpSource,
@@ -313,8 +263,6 @@ pub enum McpChange {
     SetEnabled(bool),
 }
 
-/// A lease on one connection generation. Tool handlers retain this lease,
-/// not a lookup into the directory's newest generation.
 pub struct McpConnection {
     service: Arc<McpServer>,
     released: Option<tokio::sync::watch::Sender<()>>,
@@ -322,7 +270,6 @@ pub struct McpConnection {
     source: Option<McpSource>,
 }
 impl McpConnection {
-    // Temporary children belong directly to their binding, outside the directory.
     fn temporary(service: Arc<McpServer>) -> Self {
         Self {
             service,
@@ -331,30 +278,21 @@ impl McpConnection {
             source: None,
         }
     }
-    /// The configured entry's source; `None` for a temporary binding, whose
-    /// client-supplied name is not a configuration entry.
     pub fn source(&self) -> Option<McpSource> {
         self.source
     }
     pub fn state(&self) -> server::McpServerState {
         self.service.state()
     }
-    /// The last start or transport failure; status only, never a model request.
     pub fn failure(&self) -> Option<String> {
         self.service.failure()
     }
-    /// The connection generation this lease names; a new one starts whenever
-    /// the server establishes a connection.
     pub fn generation(&self) -> u64 {
         self.service.generation()
     }
-    /// The tools of this generation's last complete discovery, including the
-    /// ones no model sees.
     pub fn discovered(&self) -> Option<Vec<server::McpTool>> {
         self.service.discovered()
     }
-    /// The generation was retired because its entry was disabled or removed,
-    /// not because the connection failed.
     pub fn withdrawn(&self) -> bool {
         self.withdrawn.load(Ordering::SeqCst)
     }
@@ -364,7 +302,6 @@ impl McpConnection {
     pub fn tool_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.service.tool_changes()
     }
-    /// Changes when the server's OAuth credential changes; `None` without OAuth.
     pub fn credential_changes(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
         self.service.credential_changes()
     }
@@ -403,12 +340,8 @@ impl Drop for McpConnection {
     }
 }
 
-/// One source entry with every derived field: the effective view a read
-/// shows, the overlay that supplied its withheld members, the expansion a
-/// connection runs, and the credential key of that expansion. Every read and
-/// every path that contacts a server uses this one order.
 fn resolved_entry(
-    settings: &SettingsService,
+    settings: &Settings,
     source: McpSource,
     id: &str,
     configuration: McpServerSettings,
@@ -456,34 +389,324 @@ fn resolved_entry(
     })
 }
 
-/// A plugin document's last refusal message and optional stable reason.
 pub type McpPluginRefusal = (String, Option<&'static str>);
 
 pub struct McpService {
-    settings: Arc<SettingsService>,
+    settings: Arc<Settings>,
     credentials: Arc<CredentialVariablesHost>,
-    /// Why the last registration of a plugin was refused, by plugin id: the
-    /// raw error, and its static reason when the cause has one
-    /// (PluginManager A.2).
     refused: Mutex<BTreeMap<String, McpPluginRefusal>>,
     publication: Arc<publication::Publication>,
     stopping: CancellationToken,
     gate: Mutex<()>,
     tasks: TaskTracker,
 }
-/// The private native key for MCP owner parts and embedding hosts.
-pub fn owner_key() -> Key<McpService> {
-    Key::named("dim/mcp/owner")
+pub fn management_key() -> Key<McpOperations> {
+    Key::named("dim/mcp/management")
+}
+
+#[derive(Clone)]
+pub struct McpOperations(Arc<McpService>);
+impl McpOperations {
+    pub fn new(owner: Arc<McpService>) -> Self {
+        Self(owner)
+    }
+
+    pub fn project_root(&self, cwd: &std::path::Path) -> Option<usize> {
+        self.0
+            .settings
+            .authorized_projects()
+            .into_iter()
+            .find(|project| std::path::Path::new(&project.cwd) == cwd)
+            .map(|project| project.root)
+    }
+
+    pub fn applied(&self) -> tokio::sync::watch::Receiver<BTreeMap<McpSource, McpApplication>> {
+        self.0.publication.applied()
+    }
+
+    pub fn refresh(&self) {
+        self.0.publication.refresh();
+    }
+
+    pub async fn server(
+        &self,
+        instance_owner: McpOwner,
+        project: Option<usize>,
+        id: String,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<McpConnection>> {
+        self.0
+            .clone()
+            .server(instance_owner, project, id, cancel)
+            .await
+    }
+
+    pub async fn disconnect(
+        &self,
+        source: impl Into<McpSource>,
+        id: String,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.0.clone().disconnect(source, id, cancel).await
+    }
+
+    pub fn application(&self, source: impl Into<McpSource>) -> McpApplication {
+        self.0.application(source)
+    }
+
+    pub async fn catalog(
+        &self,
+        project: Option<usize>,
+        cancel: &CancellationToken,
+    ) -> Result<McpCatalog> {
+        self.0.catalog(project, cancel).await
+    }
+
+    pub async fn entry(
+        &self,
+        source: McpSource,
+        id: String,
+        cancel: &CancellationToken,
+    ) -> Result<McpServerEntry> {
+        self.0.entry(source, id, cancel).await
+    }
+
+    pub async fn editable(
+        &self,
+        source: McpSource,
+        id: String,
+        cancel: &CancellationToken,
+    ) -> Result<McpEditableEntry> {
+        self.0.editable(source, id, cancel).await
+    }
+
+    pub async fn overlay(
+        &self,
+        source: SettingsScope,
+        id: String,
+        cancel: &CancellationToken,
+    ) -> Result<Option<McpSecretEntry>> {
+        self.0.overlay(source, id, cancel).await
+    }
+
+    pub async fn clear_secret_if(
+        &self,
+        source: SettingsScope,
+        id: String,
+        generation: String,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.0.clear_secret_if(source, id, generation, cancel).await
+    }
+
+    pub async fn update(
+        &self,
+        source: SettingsScope,
+        expected: String,
+        id: String,
+        change: McpChange,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        self.0.update(source, expected, id, change, cancel).await
+    }
+
+    pub async fn move_entry(
+        &self,
+        from: McpSource,
+        to: McpSource,
+        id: String,
+        expected_from: String,
+        expected_to: String,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.0
+            .move_entry(from, to, id, expected_from, expected_to, cancel)
+            .await
+    }
+}
+
+#[derive(Debug, serde::Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum McpFaceError {
+    #[error("{message}")]
+    McpInvalidConfig {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'static str>,
+    },
+    #[error("{message}")]
+    McpSettingsConflict { message: String },
+    #[error("{message}")]
+    McpSettingsRead { message: String },
+    #[error("Server service is reloading; retry")]
+    ServiceReloading,
+    #[error("{message}")]
+    OperationInterrupted { message: String },
+    #[error("{message}")]
+    McpUnavailable { message: String },
+}
+
+impl McpFaceError {
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::McpInvalidConfig { reason, .. } => *reason,
+            _ => None,
+        }
+    }
+}
+
+impl From<McpError> for McpFaceError {
+    fn from(error: McpError) -> Self {
+        match error {
+            McpError::Settings(SettingsError::Conflict) => Self::McpSettingsConflict {
+                message: SettingsError::Conflict.to_string(),
+            },
+            McpError::Settings(
+                error @ (SettingsError::Invalid(_)
+                | SettingsError::Document(_)
+                | SettingsError::DocumentShape { .. }),
+            ) => Self::McpInvalidConfig {
+                message: error.to_string(),
+                reason: error.reason(),
+            },
+            error @ (McpError::InvalidId | McpError::InvalidEntry(_)) => Self::McpInvalidConfig {
+                message: error.to_string(),
+                reason: None,
+            },
+            McpError::Closed
+            | McpError::Settings(SettingsError::Closed)
+            | McpError::Auth(McpAuthError::Closed) => Self::ServiceReloading,
+            error @ (McpError::Cancelled | McpError::Settings(SettingsError::Cancelled)) => {
+                Self::OperationInterrupted {
+                    message: error.to_string(),
+                }
+            }
+            McpError::Settings(SettingsError::Worker(_)) => Self::McpSettingsRead {
+                message: "MCP worker failed".into(),
+            },
+            McpError::Settings(error) => Self::McpSettingsRead {
+                message: error.to_string(),
+            },
+            McpError::Worker(_) => Self::McpUnavailable {
+                message: "MCP worker failed".into(),
+            },
+            error => Self::McpUnavailable {
+                message: error.to_string(),
+            },
+        }
+    }
+}
+
+#[rutis::service]
+impl McpService {
+    pub async fn register(
+        &self,
+        request: RegisterMcpPlugin,
+    ) -> std::result::Result<(), McpFaceError> {
+        let cancel = CancellationToken::new();
+        let _cancelled = cancel.clone().drop_guard();
+        let RegisterMcpPlugin {
+            plugin,
+            dir,
+            document,
+        } = request;
+        let dir = std::path::PathBuf::from(dir);
+        let valid = McpSettings::from_value(document).and_then(|mut document| {
+            if let Some(error) = document.invalid_entries().values().next() {
+                return Err(SettingsError::Document(error.to_string()));
+            }
+            document.extra.clear();
+            let registration = McpPluginDocument {
+                dir,
+                servers: document,
+            };
+            McpPluginServers {
+                plugins: BTreeMap::from([(plugin.clone(), registration.clone())]),
+                extra: BTreeMap::new(),
+            }
+            .validate()
+            .and_then(|()| registration.confine())
+            .map(|()| registration)
+        });
+        let result = match valid {
+            Ok(registration) => {
+                self.set_plugin(plugin.clone(), Some(registration), &cancel)
+                    .await
+            }
+            Err(error) => {
+                let _ = self.set_plugin(plugin.clone(), None, &cancel).await;
+                Err(error.into())
+            }
+        };
+        let mut refused = self.refused.lock().unwrap();
+        match &result {
+            Err(McpError::Settings(error)) => {
+                refused.insert(plugin, (error.to_string(), error.reason()));
+            }
+            Err(error) => {
+                refused.insert(plugin, (error.to_string(), None));
+            }
+            Ok(()) => {
+                refused.remove(&plugin);
+            }
+        };
+        Ok(result?)
+    }
+
+    pub async fn withdraw(
+        &self,
+        request: McpPluginRequest,
+    ) -> std::result::Result<(), McpFaceError> {
+        let cancel = CancellationToken::new();
+        let _cancelled = cancel.clone().drop_guard();
+        self.refused.lock().unwrap().remove(&request.plugin);
+        Ok(self.set_plugin(request.plugin, None, &cancel).await?)
+    }
+
+    pub async fn plugins(&self) -> std::result::Result<Vec<String>, McpFaceError> {
+        let cancel = CancellationToken::new();
+        let _cancelled = cancel.clone().drop_guard();
+        Ok(self
+            .run(&cancel, move |settings, cancel| async move {
+                Ok(crate::settings::read_typed::<McpPluginServers>(
+                    &settings,
+                    SettingsScope::User,
+                    &cancel,
+                )
+                .await?
+                .document
+                .plugins
+                .into_keys()
+                .collect())
+            })
+            .await?)
+    }
+
+    pub fn refusal(&self, request: McpPluginRequest) -> Option<McpPluginRefusal> {
+        self.refused.lock().unwrap().get(&request.plugin).cloned()
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterMcpPlugin {
+    pub plugin: String,
+    pub dir: String,
+    pub document: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpPluginRequest {
+    pub plugin: String,
 }
 
 impl McpService {
-    /// The credential variable names the daemon owns now.
-    pub(crate) fn protected(&self) -> BTreeSet<String> {
+    pub(in crate::mcp) fn protected(&self) -> BTreeSet<String> {
         self.credentials.variables().variables
     }
 
-    /// Acquire a generation in an explicit owner's loader subtree.
-    pub async fn server(
+    pub(in crate::mcp) async fn server(
         self: &Arc<Self>,
         instance_owner: McpOwner,
         project: Option<usize>,
@@ -500,9 +723,7 @@ impl McpService {
         .await
     }
 
-    /// Explicitly close one source, including a source removed from settings.
-    /// Old handles remain closed; a later server() creates a new generation.
-    pub async fn disconnect(
+    pub(in crate::mcp) async fn disconnect(
         self: &Arc<Self>,
         source: impl Into<McpSource>,
         id: String,
@@ -516,101 +737,8 @@ impl McpService {
         .await
     }
 
-    pub fn application(&self, source: impl Into<McpSource>) -> McpApplication {
+    pub(in crate::mcp) fn application(&self, source: impl Into<McpSource>) -> McpApplication {
         self.publication.application(source.into())
-    }
-
-    /// Adds or replaces the MCP document of `plugin` (a plugin id, PluginManager
-    /// §3.7), whose stdio entries run in `dir` unless they name another `cwd`
-    /// inside it; a `cwd` that is absolute, uses `..` or resolves outside `dir`
-    /// through a symbolic link refuses the document. Its entries run as `<plugin>:<server>`. The registration is
-    /// kept in `mcp-plugins.json` and survives Mcp's reload. A document that
-    /// fails validation is refused: the plugin then has no entries, and
-    /// [`Self::plugin_refusal`] reports why.
-    pub async fn register_plugin(
-        &self,
-        plugin: String,
-        dir: std::path::PathBuf,
-        document: serde_json::Value,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        let valid = McpSettings::from_value(document).and_then(|mut document| {
-            // A plugin registers its MCP content as one unit, and dim does
-            // not manage a plugin entry on its own. Refuse the document
-            // with the first broken entry's error rather than drop it.
-            if let Some(error) = document.invalid_entries().values().next() {
-                return Err(SettingsError::Document(error.to_string()));
-            }
-            // The wrapper owns its members: `dir` and the file's shape are
-            // `McpPluginDocument`'s, and a plugin document's own top-level
-            // members are not part of the registration, as the typed map
-            // dropped them. Keeping one would write a second `dir` beside the
-            // wrapper's and make the whole file unreadable for every plugin.
-            document.extra.clear();
-            let registration = McpPluginDocument {
-                dir,
-                servers: document,
-            };
-            McpPluginServers {
-                plugins: BTreeMap::from([(plugin.clone(), registration.clone())]),
-                extra: BTreeMap::new(),
-            }
-            .validate()
-            .and_then(|()| registration.confine())
-            .map(|()| registration)
-        });
-        let result = match valid {
-            Ok(registration) => {
-                self.set_plugin(plugin.clone(), Some(registration), cancel)
-                    .await
-            }
-            Err(error) => {
-                let _ = self.set_plugin(plugin.clone(), None, cancel).await;
-                Err(error.into())
-            }
-        };
-        let mut refused = self.refused.lock().unwrap();
-        match &result {
-            Err(McpError::Settings(error)) => {
-                refused.insert(plugin, (error.to_string(), error.reason()));
-            }
-            Err(error) => {
-                refused.insert(plugin, (error.to_string(), None));
-            }
-            Ok(()) => {
-                refused.remove(&plugin);
-            }
-        };
-        result
-    }
-
-    /// Withdraws the MCP document of `plugin` and retires its entries in
-    /// every Session; nothing when it registered none.
-    pub async fn withdraw_plugin(&self, plugin: String, cancel: &CancellationToken) -> Result<()> {
-        self.refused.lock().unwrap().remove(&plugin);
-        self.set_plugin(plugin, None, cancel).await
-    }
-
-    /// Why Mcp refused the last document `plugin` registered: the raw error,
-    /// and its static reason when the cause has one (PluginManager A.2).
-    /// Both under one lock, so a registration between two reads cannot pair
-    /// one cause's error with another's reason.
-    pub fn plugin_refusal(&self, plugin: &str) -> Option<McpPluginRefusal> {
-        self.refused.lock().unwrap().get(plugin).cloned()
-    }
-
-    /// The plugin ids whose MCP documents Mcp holds.
-    pub async fn plugins(&self, cancel: &CancellationToken) -> Result<Vec<String>> {
-        self.run(cancel, move |settings, cancel| async move {
-            Ok(settings
-                .read::<McpPluginServers>(SettingsScope::User, &cancel)
-                .await?
-                .document
-                .plugins
-                .into_keys()
-                .collect())
-        })
-        .await
     }
 
     async fn set_plugin(
@@ -622,9 +750,12 @@ impl McpService {
         let changed = self
             .run(cancel, move |settings, cancel| async move {
                 loop {
-                    let current = settings
-                        .read::<McpPluginServers>(SettingsScope::User, &cancel)
-                        .await?;
+                    let current = crate::settings::read_typed::<McpPluginServers>(
+                        &settings,
+                        SettingsScope::User,
+                        &cancel,
+                    )
+                    .await?;
                     let mut document = current.document;
                     if document.plugins.get(&plugin) == registration.as_ref() {
                         return Ok(false);
@@ -639,9 +770,14 @@ impl McpService {
                             document.plugins.remove(&plugin);
                         }
                     }
-                    match settings
-                        .update(SettingsScope::User, &current.revision, document, &cancel)
-                        .await
+                    match crate::settings::replace_typed(
+                        &settings,
+                        SettingsScope::User,
+                        &current.revision,
+                        document,
+                        &cancel,
+                    )
+                    .await
                     {
                         Ok(_) => return Ok(true),
                         Err(SettingsError::Conflict) => continue,
@@ -661,9 +797,7 @@ impl McpService {
         Ok(())
     }
 
-    /// Project ids are host-authorized FileStorage indices, never client paths.
-    /// Project entries shadow user entries even when disabled.
-    pub async fn catalog(
+    pub(in crate::mcp) async fn catalog(
         &self,
         project: Option<usize>,
         cancel: &CancellationToken,
@@ -680,27 +814,36 @@ impl McpService {
             };
             let mut invalid: BTreeMap<(McpSource, String), McpEntryError> = BTreeMap::new();
             let enablement = match project {
-                Some(_) => settings
-                    .read::<McpProjectEnablement>(SettingsScope::User, &cancel)
-                    .await
-                    .map(|snapshot| snapshot.document)
-                    .unwrap_or_default(),
+                Some(_) => crate::settings::read_typed::<McpProjectEnablement>(
+                    &settings,
+                    SettingsScope::User,
+                    &cancel,
+                )
+                .await
+                .map(|snapshot| snapshot.document)
+                .unwrap_or_default(),
                 None => McpProjectEnablement::default(),
             };
             let secrets = match project {
                 Some(_) => {
-                    settings
-                        .read::<McpSecrets>(SettingsScope::User, &cancel)
-                        .await?
-                        .document
+                    crate::settings::read_typed::<McpSecrets>(
+                        &settings,
+                        SettingsScope::User,
+                        &cancel,
+                    )
+                    .await?
+                    .document
                 }
                 None => McpSecrets::default(),
             };
             for source in sources_in_precedence(project) {
                 let Some(scope) = source.scope() else {
-                    let plugins = settings
-                        .read::<McpPluginServers>(SettingsScope::User, &cancel)
-                        .await?;
+                    let plugins = crate::settings::read_typed::<McpPluginServers>(
+                        &settings,
+                        SettingsScope::User,
+                        &cancel,
+                    )
+                    .await?;
                     let (entries, broken) = plugins.document.into_entries();
                     for (id, error) in broken {
                         invalid.insert((source, id), error);
@@ -724,7 +867,8 @@ impl McpService {
                     SettingsScope::Project(_) => Some(config::workspace(&settings, scope)?),
                     SettingsScope::User => None,
                 };
-                let snapshot = settings.read::<McpSettings>(scope, &cancel).await?;
+                let snapshot =
+                    crate::settings::read_typed::<McpSettings>(&settings, scope, &cancel).await?;
                 match scope {
                     SettingsScope::User => catalog.user_revision = snapshot.revision,
                     SettingsScope::Project(_) => {
@@ -766,9 +910,7 @@ impl McpService {
         .await
     }
 
-    /// One source's entry, with its effective configuration, whether or not
-    /// another source shadows it.
-    pub async fn entry(
+    pub(in crate::mcp) async fn entry(
         &self,
         source: McpSource,
         id: String,
@@ -777,10 +919,7 @@ impl McpService {
         Ok(self.resolved(source, id, cancel).await?.entry)
     }
 
-    /// One source's entry for a path that contacts the server: the effective
-    /// view, the overlay that supplied its withheld members, and the same
-    /// expanded configuration the publisher gives a connection.
-    pub async fn resolved(
+    pub(in crate::mcp) async fn resolved(
         &self,
         source: McpSource,
         id: String,
@@ -790,11 +929,14 @@ impl McpService {
         self.run(cancel, move |settings, cancel| async move {
             let protected = credentials.variables().variables;
             let Some(scope) = source.scope() else {
-                let (mut entries, mut invalid) = settings
-                    .read::<McpPluginServers>(SettingsScope::User, &cancel)
-                    .await?
-                    .document
-                    .into_entries();
+                let (mut entries, mut invalid) = crate::settings::read_typed::<McpPluginServers>(
+                    &settings,
+                    SettingsScope::User,
+                    &cancel,
+                )
+                .await?
+                .document
+                .into_entries();
                 let Some(configuration) = entries.remove(&id) else {
                     return match invalid.remove(&id) {
                         Some(error) => Err(McpError::InvalidEntry(error)),
@@ -812,7 +954,8 @@ impl McpService {
                 );
             };
             let source = scope;
-            let snapshot = settings.read::<McpSettings>(source, &cancel).await?;
+            let snapshot =
+                crate::settings::read_typed::<McpSettings>(&settings, source, &cancel).await?;
             let document = snapshot.document;
             let Some(configuration) = document.get(&id).cloned() else {
                 return match document.invalid_error(&id) {
@@ -835,8 +978,7 @@ impl McpService {
         .await
     }
 
-    /// One source's entry as that source declares it, for reading and patching.
-    pub async fn editable(
+    pub(in crate::mcp) async fn editable(
         &self,
         source: McpSource,
         id: String,
@@ -848,11 +990,14 @@ impl McpService {
         let protected = self.protected();
         self.run(cancel, move |settings, cancel| async move {
             let Some(scope) = source.scope() else {
-                let configuration = match settings
-                    .read::<McpPluginServers>(SettingsScope::User, &cancel)
-                    .await?
-                    .document
-                    .declared(&id)
+                let configuration = match crate::settings::read_typed::<McpPluginServers>(
+                    &settings,
+                    SettingsScope::User,
+                    &cancel,
+                )
+                .await?
+                .document
+                .declared(&id)
                 {
                     Ok(Some(configuration)) => configuration,
                     Ok(None) => return Err(McpError::UnknownServer),
@@ -881,7 +1026,8 @@ impl McpService {
                     secret: None,
                 });
             };
-            let snapshot = settings.read::<McpSettings>(scope, &cancel).await?;
+            let snapshot =
+                crate::settings::read_typed::<McpSettings>(&settings, scope, &cancel).await?;
             let Some(mut configuration) = snapshot.document.get(&id).cloned() else {
                 return match snapshot.document.invalid_error(&id) {
                     Some(error) => Err(McpError::InvalidEntry(error.clone())),
@@ -933,9 +1079,7 @@ impl McpService {
         .await
     }
 
-    /// One project entry's withheld record, including a record whose project
-    /// entry no longer exists.
-    pub async fn overlay(
+    pub(in crate::mcp) async fn overlay(
         &self,
         source: SettingsScope,
         id: String,
@@ -950,10 +1094,7 @@ impl McpService {
         .await
     }
 
-    /// Deletes a project entry's withheld record only while it still carries
-    /// the captured generation. A replacement entry for the same id writes a
-    /// new generation, even with equal values, and that record is kept.
-    pub async fn clear_secret_if(
+    pub(in crate::mcp) async fn clear_secret_if(
         &self,
         source: SettingsScope,
         id: String,
@@ -970,11 +1111,7 @@ impl McpService {
         .await
     }
 
-    /// The configuration a connection runs, from the declared one a client
-    /// reads and patches. The caller merges the stored overlay exactly once
-    /// into that configuration; `overlay` answers only which members are the
-    /// user's own text for the expansion guard.
-    pub(crate) async fn connected(
+    pub(in crate::mcp) async fn connected(
         &self,
         scope: SettingsScope,
         id: String,
@@ -1008,7 +1145,7 @@ impl McpService {
         .await
     }
 
-    async fn test(
+    pub(in crate::mcp) async fn test(
         &self,
         ctx: Ctx,
         id: String,
@@ -1063,27 +1200,7 @@ impl McpService {
         .await
     }
 
-    /// Mutate exactly one persisted source, not the merged effective view.
-    /// Concurrent edits fail CAS rather than overwriting another server.
-    /// Returns the source's revision token after the change, the same token
-    /// `mcp.catalog` reports for it; a disable whose document could not be
-    /// read returns the caller's `expected` unchanged, since nothing was
-    /// read to compute a newer one.
-    ///
-    /// A project entry's enablement is the user's record (ADR 003 D3), never
-    /// project files. Enabling checks `expected` against the project source and
-    /// that the entry exists there. A disable withdraws the record without
-    /// depending on the project file, so an entry the user turned off stays off
-    /// even if the file is unreadable. A remove needs a readable source, and a
-    /// remove whose `expectedVersion` is stale when it arrives writes nothing.
-    /// A source change that lands while the remove runs, after that check, can
-    /// still leave the record withdrawn: the entry is then off, which fails
-    /// closed, and the reply is the conflict. A remove deletes the entry's
-    /// withheld record only while it still carries the generation captured
-    /// before the removal, so a replacement entry for the same id keeps its
-    /// own. Disabling or removing returns once the publisher has retired the
-    /// entry's generations in every Session.
-    pub async fn update(
+    pub(in crate::mcp) async fn update(
         &self,
         source: SettingsScope,
         expected: String,
@@ -1117,9 +1234,6 @@ impl McpService {
                 })
                 .await;
         }
-        // The source's token names the document and, for a project source, the
-        // records, which the removal's cleanup may have deleted. When the
-        // document could not be read, the caller's token is the best answer.
         let revision = match &written.revision {
             Some(document) => read_source_revision(&self.settings, source, document, cancel).await,
             None => supplied,
@@ -1127,16 +1241,15 @@ impl McpService {
         Ok(revision)
     }
 
-    /// Previews importing one `mcpServers` document into one source. The
-    /// source is read with its revision; nothing is written or executed.
-    pub(crate) async fn preview_import(
+    pub(in crate::mcp) async fn preview_import(
         &self,
         source: SettingsScope,
         document: McpSettings,
         cancel: &CancellationToken,
     ) -> Result<import::ImportPreview> {
         self.run(cancel, move |settings, cancel| async move {
-            let snapshot = settings.read::<McpSettings>(source, &cancel).await?;
+            let snapshot =
+                crate::settings::read_typed::<McpSettings>(&settings, source, &cancel).await?;
             let overlays = overlays(&settings, source, &cancel).await?;
             Ok(import::preview(
                 &document,
@@ -1149,11 +1262,7 @@ impl McpService {
         .await
     }
 
-    /// Imports the entries a selection accepts from one `mcpServers`
-    /// document. The source is read once at `expected`; every accepted entry
-    /// is written into that snapshot and committed with one Settings update,
-    /// so one revision change covers the whole import.
-    pub(crate) async fn import_entries(
+    pub(in crate::mcp) async fn import_entries(
         &self,
         source: SettingsScope,
         expected: String,
@@ -1167,10 +1276,7 @@ impl McpService {
         .await
     }
 
-    /// Move one entry between the user and project sources. The destination is
-    /// written first and the source removed last; a failure after the first
-    /// destination write is reported as `MovePartial`, not success.
-    pub async fn move_entry(
+    pub(in crate::mcp) async fn move_entry(
         &self,
         from: McpSource,
         to: McpSource,
@@ -1195,8 +1301,10 @@ impl McpService {
         }
         let into_project = matches!(to_scope, SettingsScope::Project(_));
         self.run(cancel, move |settings, cancel| async move {
-            let from_snapshot = settings.read::<McpSettings>(from_scope, &cancel).await?;
-            let to_snapshot = settings.read::<McpSettings>(to_scope, &cancel).await?;
+            let from_snapshot =
+                crate::settings::read_typed::<McpSettings>(&settings, from_scope, &cancel).await?;
+            let to_snapshot =
+                crate::settings::read_typed::<McpSettings>(&settings, to_scope, &cancel).await?;
             let from_overlays = overlays(&settings, from_scope, &cancel).await?;
             let to_overlays = overlays(&settings, to_scope, &cancel).await?;
             if source_revision(from_scope, &from_snapshot.revision, &from_overlays) != expected_from
@@ -1232,9 +1340,14 @@ impl McpService {
                     set_project_enabled(&settings, to_scope, &id, false, &cancel).await?;
                     let mut destination = to_snapshot.document;
                     destination.insert(id.clone(), skeleton);
-                    settings
-                        .update(to_scope, &to_snapshot.revision, destination, &cancel)
-                        .await?;
+                    crate::settings::replace_typed(
+                        &settings,
+                        to_scope,
+                        &to_snapshot.revision,
+                        destination,
+                        &cancel,
+                    )
+                    .await?;
                     if let Some(secret) = to_secret {
                         if let Err(error) =
                             write_secret(&settings, &workspace, &id, secret, &cancel).await
@@ -1248,10 +1361,15 @@ impl McpService {
                     }
                     let mut source = from_snapshot.document;
                     source.remove(&id);
-                    settings
-                        .update(from_scope, &from_snapshot.revision, source, &cancel)
-                        .await
-                        .map_err(|error| partial(error.into(), into_project))?;
+                    crate::settings::replace_typed(
+                        &settings,
+                        from_scope,
+                        &from_snapshot.revision,
+                        source,
+                        &cancel,
+                    )
+                    .await
+                    .map_err(|error| partial(error.into(), into_project))?;
                 }
                 SettingsScope::User => {
                     let workspace = config::workspace(&settings, from_scope)?;
@@ -1261,9 +1379,14 @@ impl McpService {
                     *field = Some(enabled);
                     let mut destination = to_snapshot.document;
                     destination.insert(id.clone(), entry);
-                    settings
-                        .update(to_scope, &to_snapshot.revision, destination, &cancel)
-                        .await?;
+                    crate::settings::replace_typed(
+                        &settings,
+                        to_scope,
+                        &to_snapshot.revision,
+                        destination,
+                        &cancel,
+                    )
+                    .await?;
                     if let Err(error) =
                         set_project_enabled(&settings, from_scope, &id, false, &cancel).await
                     {
@@ -1276,10 +1399,15 @@ impl McpService {
                     }
                     let mut source = from_snapshot.document;
                     source.remove(&id);
-                    settings
-                        .update(from_scope, &from_snapshot.revision, source, &cancel)
-                        .await
-                        .map_err(|error| partial(error.into(), into_project))?;
+                    crate::settings::replace_typed(
+                        &settings,
+                        from_scope,
+                        &from_snapshot.revision,
+                        source,
+                        &cancel,
+                    )
+                    .await
+                    .map_err(|error| partial(error.into(), into_project))?;
                 }
             }
             Ok(())
@@ -1290,7 +1418,7 @@ impl McpService {
     async fn run<T, F, Fut>(&self, cancel: &CancellationToken, operation: F) -> Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(Arc<SettingsService>, CancellationToken) -> Fut + Send + 'static,
+        F: FnOnce(Arc<Settings>, CancellationToken) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
         let task = {
@@ -1320,26 +1448,26 @@ impl McpService {
     }
 }
 
-/// The user's enablement of project entries; empty for the user source, whose
-/// entries carry their own field.
 async fn enablement(
-    settings: &SettingsService,
+    settings: &Settings,
     scope: SettingsScope,
     cancel: &CancellationToken,
 ) -> McpProjectEnablement {
     match scope {
         SettingsScope::User => McpProjectEnablement::default(),
-        SettingsScope::Project(_) => settings
-            .read::<McpProjectEnablement>(SettingsScope::User, cancel)
-            .await
-            .map(|snapshot| snapshot.document)
-            .unwrap_or_default(),
+        SettingsScope::Project(_) => crate::settings::read_typed::<McpProjectEnablement>(
+            settings,
+            SettingsScope::User,
+            cancel,
+        )
+        .await
+        .map(|snapshot| snapshot.document)
+        .unwrap_or_default(),
     }
 }
 
-/// One project entry's user-scope secret overlay, if it has one.
 async fn secret(
-    settings: &SettingsService,
+    settings: &Settings,
     scope: SettingsScope,
     id: &str,
     cancel: &CancellationToken,
@@ -1348,30 +1476,21 @@ async fn secret(
         return Ok(None);
     };
     let workspace = config::workspace(settings, scope)?;
-    let snapshot = settings
-        .read::<McpSecrets>(SettingsScope::User, cancel)
-        .await?;
+    let snapshot =
+        crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel).await?;
     Ok(snapshot.document.get(&workspace, id).cloned())
 }
 
-/// A probe gives one disposable connection this long to initialize and list
-/// every tool page.
 const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// One source mutation's committed result: the source document's revision,
-/// absent when a disable could not read the file, the generation of the
-/// withheld record captured before a project entry removal, and whether the
-/// entry was already absent.
 struct WriteOutcome {
     revision: Option<String>,
     captured: Option<String>,
     entry_absent: bool,
 }
 
-/// Writes one change to its source and returns the source's revision and the
-/// removal's captured record generation.
 async fn write(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     source: SettingsScope,
     expected: String,
     id: String,
@@ -1380,10 +1499,7 @@ async fn write(
 ) -> Result<WriteOutcome> {
     let project = matches!(source, SettingsScope::Project(_));
     if project && matches!(change, McpChange::SetEnabled(false)) {
-        // A disable does not need the project file, so an unreadable file
-        // still withdraws the record. A readable file names a broken entry,
-        // whose disable is refused.
-        let snapshot = settings.read::<McpSettings>(source, cancel).await;
+        let snapshot = crate::settings::read_typed::<McpSettings>(settings, source, cancel).await;
         if let Ok(snapshot) = &snapshot
             && let Some(error) = snapshot.document.invalid_error(&id)
         {
@@ -1396,7 +1512,7 @@ async fn write(
             entry_absent: false,
         });
     }
-    let snapshot = settings.read::<McpSettings>(source, cancel).await?;
+    let snapshot = crate::settings::read_typed::<McpSettings>(settings, source, cancel).await?;
     let overlays = overlays(settings, source, cancel).await?;
     if source_revision(source, &snapshot.revision, &overlays) != expected {
         return Err(SettingsError::Conflict.into());
@@ -1427,8 +1543,6 @@ async fn write(
         McpChange::Remove => {
             let present = document.contains(&id) || document.invalid_error(&id).is_some();
             document.remove(&id);
-            // The record goes before the source is rewritten, and only once
-            // the revision matched, so a stale remove withdraws nothing.
             if project && present {
                 set_project_enabled(settings, source, &id, false, cancel).await?;
             }
@@ -1448,21 +1562,18 @@ async fn write(
         }
     };
     let Some(present) = removed else {
-        let written = settings
-            .update(source, &snapshot.revision, document, cancel)
-            .await?;
+        let written =
+            crate::settings::replace_typed(settings, source, &snapshot.revision, document, cancel)
+                .await?;
         return Ok(WriteOutcome {
             revision: Some(written.revision),
             captured: None,
             entry_absent: false,
         });
     };
-    // Capture the record generation this removal owns before the document
-    // commit, so the cleanup cannot delete a replacement entry's record.
     let captured = overlays.get(&id).map(|secret| secret.generation.clone());
     let revision = if present {
-        settings
-            .update(source, &snapshot.revision, document, cancel)
+        crate::settings::replace_typed(settings, source, &snapshot.revision, document, cancel)
             .await?
             .revision
     } else {
@@ -1475,28 +1586,15 @@ async fn write(
     })
 }
 
-/// Writes every entry a resolution accepts with one document revision check
-/// and one Settings update. A request that accepts no entry writes nothing,
-/// so re-importing unchanged entries leaves the source revision as it was.
-///
-/// A project import writes what a move into project writes (D25): the public
-/// skeleton enters `.mcp.json` and the withheld part the workspace's
-/// user-scope record. The enablement records are withdrawn first, so an
-/// imported configuration never runs enabled; a compare-and-set that then
-/// fails writes no entry but leaves an entry the import would have replaced
-/// disabled, and `mcp.set_enabled` enables it again. The source update
-/// commits next and the withheld records last; a record failure after the
-/// source commit answers `ImportPartial`, and the source entries stay as
-/// written.
 async fn write_import(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     source: SettingsScope,
     expected: String,
     document: McpSettings,
     resolutions: BTreeMap<String, import::ImportResolution>,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    let snapshot = settings.read::<McpSettings>(source, cancel).await?;
+    let snapshot = crate::settings::read_typed::<McpSettings>(settings, source, cancel).await?;
     let project = matches!(source, SettingsScope::Project(_));
     let overlays = overlays(settings, source, cancel).await?;
     if source_revision(source, &snapshot.revision, &overlays) != expected {
@@ -1517,20 +1615,12 @@ async fn write_import(
         for (id, configuration) in changes {
             target.insert(id, configuration);
         }
-        let written = settings
-            .update(source, &snapshot.revision, target, cancel)
-            .await?;
+        let written =
+            crate::settings::replace_typed(settings, source, &snapshot.revision, target, cancel)
+                .await?;
         return Ok(source_revision(source, &written.revision, &overlays));
     }
     let workspace = config::workspace(settings, source)?;
-    // Every id the import writes, an import or a replace, has its
-    // `mcp-projects` record withdrawn before the source write, so an imported
-    // configuration never runs enabled and a replaced entry cannot run while
-    // it reads its new skeleton with its old record (D24, D25). Withdrawing
-    // first also makes a failed compare-and-set fail closed: it writes no
-    // entry, but an entry it would have replaced stays disabled, and
-    // `mcp.set_enabled` enables it again. A failed withdrawal answers before
-    // the source write, so `.mcp.json` is unchanged.
     for id in changes.keys() {
         set_project_enabled(settings, source, id, false, cancel).await?;
     }
@@ -1540,10 +1630,10 @@ async fn write_import(
         target.insert(id.clone(), skeleton);
         records.push((id, record));
     }
-    let revision = settings
-        .update(source, &snapshot.revision, target, cancel)
-        .await?
-        .revision;
+    let revision =
+        crate::settings::replace_typed(settings, source, &snapshot.revision, target, cancel)
+            .await?
+            .revision;
     #[cfg(feature = "testing")]
     import::testing::pause(&workspace).await;
     write_import_secrets(settings, &workspace, &records, &overlays, cancel)
@@ -1552,25 +1642,17 @@ async fn write_import(
     Ok(read_source_revision(settings, source, &revision, cancel).await)
 }
 
-/// Writes the withheld records of one import in one update. A record a
-/// concurrent writer renewed since the plan is not ours to write: the import
-/// answers `ImportPartial`, having already committed its skeletons, rather
-/// than replacing a newer record with the one it planned (`mcp_import_partial`
-/// reaches the caller through `write_import`). Other ids still commute, so a
-/// lost race on one of them only re-runs the update. An entry with no withheld
-/// part removes the destination's record, so the pair the import leaves is
-/// exactly the configuration the document carried.
 async fn write_import_secrets(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     workspace: &str,
     records: &[(String, Option<McpSecretEntry>)],
     planned: &BTreeMap<String, McpSecretEntry>,
     cancel: &CancellationToken,
 ) -> Result<()> {
     loop {
-        let snapshot = settings
-            .read::<McpSecrets>(SettingsScope::User, cancel)
-            .await?;
+        let snapshot =
+            crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel)
+                .await?;
         let current = snapshot
             .document
             .entries
@@ -1596,9 +1678,14 @@ async fn write_import_secrets(
                 }
             }
         }
-        match settings
-            .update(SettingsScope::User, &snapshot.revision, document, cancel)
-            .await
+        match crate::settings::replace_typed(
+            settings,
+            SettingsScope::User,
+            &snapshot.revision,
+            document,
+            cancel,
+        )
+        .await
         {
             Ok(_) => return Ok(()),
             Err(SettingsError::Conflict) => continue,
@@ -1607,10 +1694,8 @@ async fn write_import_secrets(
     }
 }
 
-/// The `mcp-secrets` records of one project source's workspace, by id. A user
-/// source has no record.
 async fn overlays(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     source: SettingsScope,
     cancel: &CancellationToken,
 ) -> Result<BTreeMap<String, McpSecretEntry>> {
@@ -1618,25 +1703,20 @@ async fn overlays(
         return Ok(BTreeMap::new());
     };
     let workspace = config::workspace(settings, source)?;
-    Ok(settings
-        .read::<McpSecrets>(SettingsScope::User, cancel)
-        .await?
-        .document
-        .overlays(&workspace))
+    Ok(
+        crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel)
+            .await?
+            .document
+            .overlays(&workspace),
+    )
 }
 
 fn partial(_error: McpError, into_project: bool) -> McpError {
     McpError::MovePartial { into_project }
 }
 
-/// What separates this digest from any other digest of the same document.
 const PROJECT_REVISION_TAG: &[u8] = b"dim-mcp-project-source-v1";
 
-/// One project source's revision: its `.mcp.json` revision and this
-/// workspace's withheld records as `(id, generation)` pairs, under one digest,
-/// so the value a client holds covers both documents an entry is served from
-/// (D23). A generation is random and renewed on every write (`config.rs`), so
-/// the digest identifies a record version without deriving from its values.
 fn project_revision(file: &str, overlays: &BTreeMap<String, McpSecretEntry>) -> String {
     let mut digest = Sha256::new();
     digest.update(PROJECT_REVISION_TAG);
@@ -1651,9 +1731,6 @@ fn project_revision(file: &str, overlays: &BTreeMap<String, McpSecretEntry>) -> 
     format!("{:x}", digest.finalize())
 }
 
-/// The revision every method hands out and checks: a user source's document
-/// revision unchanged, a project source's digest of that revision and its
-/// withheld records.
 fn source_revision(
     source: SettingsScope,
     file: &str,
@@ -1665,11 +1742,8 @@ fn source_revision(
     }
 }
 
-/// `source_revision` with the records read here, for the returns that do not
-/// already hold them. A source whose records cannot be read keeps the document
-/// revision: no caller can apply against it, so the fallback fails closed.
 async fn read_source_revision(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     source: SettingsScope,
     file: &str,
     cancel: &CancellationToken,
@@ -1681,56 +1755,62 @@ async fn read_source_revision(
 }
 
 async fn write_secret(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     workspace: &str,
     id: &str,
     mut secret: McpSecretEntry,
     cancel: &CancellationToken,
 ) -> Result<()> {
     secret.generation = uuid::Uuid::new_v4().to_string();
-    let snapshot = settings
-        .read::<McpSecrets>(SettingsScope::User, cancel)
-        .await?;
+    let snapshot =
+        crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel).await?;
     let mut document = snapshot.document;
     document.set(workspace, id, secret);
-    settings
-        .update(SettingsScope::User, &snapshot.revision, document, cancel)
-        .await?;
+    crate::settings::replace_typed(
+        settings,
+        SettingsScope::User,
+        &snapshot.revision,
+        document,
+        cancel,
+    )
+    .await?;
     Ok(())
 }
 
 async fn remove_secret(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     workspace: &str,
     id: &str,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let snapshot = settings
-        .read::<McpSecrets>(SettingsScope::User, cancel)
-        .await?;
+    let snapshot =
+        crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel).await?;
     let mut document = snapshot.document;
     if !document.remove(workspace, id) {
         return Ok(());
     }
-    settings
-        .update(SettingsScope::User, &snapshot.revision, document, cancel)
-        .await?;
+    crate::settings::replace_typed(
+        settings,
+        SettingsScope::User,
+        &snapshot.revision,
+        document,
+        cancel,
+    )
+    .await?;
     Ok(())
 }
 
-/// Deletes the record only while it still carries `generation`; a replacement
-/// move writes a new generation for the same id, and that record is kept.
 async fn remove_secret_if(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     workspace: &str,
     id: &str,
     generation: &str,
     cancel: &CancellationToken,
 ) -> Result<()> {
     loop {
-        let snapshot = settings
-            .read::<McpSecrets>(SettingsScope::User, cancel)
-            .await?;
+        let snapshot =
+            crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel)
+                .await?;
         let Some(current) = snapshot.document.get(workspace, id) else {
             return Ok(());
         };
@@ -1739,9 +1819,14 @@ async fn remove_secret_if(
         }
         let mut document = snapshot.document;
         document.remove(workspace, id);
-        match settings
-            .update(SettingsScope::User, &snapshot.revision, document, cancel)
-            .await
+        match crate::settings::replace_typed(
+            settings,
+            SettingsScope::User,
+            &snapshot.revision,
+            document,
+            cancel,
+        )
+        .await
         {
             Ok(_) => return Ok(()),
             Err(SettingsError::Conflict) => continue,
@@ -1750,11 +1835,8 @@ async fn remove_secret_if(
     }
 }
 
-/// Records the user's enablement of one project entry. Toggles of different
-/// entries commute, so a lost race on the shared record is retried rather
-/// than reported as a conflict the caller cannot observe.
 async fn set_project_enabled(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     source: SettingsScope,
     id: &str,
     enabled: bool,
@@ -1762,16 +1844,24 @@ async fn set_project_enabled(
 ) -> Result<()> {
     let workspace = config::workspace(settings, source)?;
     loop {
-        let current = settings
-            .read::<McpProjectEnablement>(SettingsScope::User, cancel)
-            .await?;
+        let current = crate::settings::read_typed::<McpProjectEnablement>(
+            settings,
+            SettingsScope::User,
+            cancel,
+        )
+        .await?;
         let mut record = current.document;
         if !record.set(&workspace, id, enabled) {
             return Ok(());
         }
-        match settings
-            .update(SettingsScope::User, &current.revision, record, cancel)
-            .await
+        match crate::settings::replace_typed(
+            settings,
+            SettingsScope::User,
+            &current.revision,
+            record,
+            cancel,
+        )
+        .await
         {
             Ok(_) => return Ok(()),
             Err(SettingsError::Conflict) => continue,
@@ -1780,12 +1870,9 @@ async fn set_project_enabled(
     }
 }
 
-/// The plugin: the directory, its management methods, the OAuth credential
-/// authority, whose store `mcp-oauth.json` lives in the home root, and the
-/// Session part `McpSession`, which it registers.
 pub struct McpPlugin {
     home_root: usize,
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     publication: Key<publication::Publication>,
     files: Key<FileStorage>,
     methods: Key<crate::methods::ManagementMethods>,
@@ -1827,10 +1914,10 @@ impl DynPlugin for McpPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let parts = ctx.require_at(&self.parts)?;
             let credentials = ctx.require_at(&self.credentials)?;
-            settings.register::<McpSettings>(ctx)?;
-            settings.register::<McpProjectEnablement>(ctx)?;
-            settings.register::<McpPluginServers>(ctx)?;
-            settings.register::<McpSecrets>(ctx)?;
+            crate::settings::register_typed::<McpSettings>(&settings, ctx)?;
+            crate::settings::register_typed::<McpProjectEnablement>(&settings, ctx)?;
+            crate::settings::register_typed::<McpPluginServers>(&settings, ctx)?;
+            crate::settings::register_typed::<McpSecrets>(&settings, ctx)?;
             let auth = McpAuth::new(files, self.home_root).map_err(ErrorKind::PluginFailed)?;
             let service = Arc::new(McpService {
                 settings,
@@ -1859,13 +1946,11 @@ impl DynPlugin for McpPlugin {
                 auth.clone(),
             )?;
             ctx.provide_as::<McpAuth>(auth)?;
-            ctx.provide_at(owner_key(), service.clone())?;
-            let binding = Arc::new(McpServiceBinding(service));
-            ctx.provide_as::<McpServiceBinding>(binding.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("mcpService"),
-                binding,
+            ctx.provide_at(
+                management_key(),
+                Arc::new(McpOperations::new(service.clone())),
             )?;
+            ctx.provide_as::<McpService>(service)?;
             parts.register(
                 ctx,
                 dim_agent_runtime::PartScope::Session,

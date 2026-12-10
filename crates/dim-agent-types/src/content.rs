@@ -37,7 +37,6 @@ pub enum ContentBlock {
     Text {
         text: String,
     },
-    /// A user-visible attachment reference whose display text is preserved.
     Attachment {
         text: String,
         #[serde(rename = "fileId")]
@@ -58,7 +57,6 @@ pub enum ContentBlock {
 }
 
 impl ContentBlock {
-    /// The text shown in a transcript or sent to a text-only model.
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::Text { text } | Self::Attachment { text, .. } => Some(text),
@@ -67,7 +65,6 @@ impl ContentBlock {
     }
 }
 
-/// A text or image block returned by a tool to the model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ToolContentBlock {
@@ -102,7 +99,6 @@ impl From<&str> for ToolContent {
     }
 }
 
-/// Native continuation facts preserved at the model boundary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "protocol", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ContentMetadata {
@@ -148,10 +144,6 @@ pub enum ContentMetadata {
         )]
         #[serde(rename = "encryptedContent")]
         encrypted_content: Option<String>,
-        // Sessions written before the aimux v0.6.0 upgrade carry this index.
-        // The provider no longer emits it, and the Responses converter ignores
-        // the key when it replays a request: the field stays readable for those
-        // sessions, but nothing writes it and nothing puts it on the wire.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -280,8 +272,6 @@ pub enum Role {
 pub struct Message {
     pub role: Role,
     pub content: MessageContent,
-    /// The provider's complete output for this assistant message, replayed
-    /// unchanged on a later request to the same endpoint and model.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -300,7 +290,6 @@ impl Message {
     }
 }
 
-/// An owner-authorized source for importing a task result into a Session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskFileSource {

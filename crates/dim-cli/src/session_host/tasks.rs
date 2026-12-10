@@ -1,5 +1,3 @@
-//! Finite history pages and addressed stops owned by the Session worker.
-
 use std::collections::{HashSet, VecDeque};
 
 use dim_agent_types::{BranchCreateFailedData, ROOT_BRANCH_ID};
@@ -15,10 +13,6 @@ pub(super) struct BranchHistory {
     pub error: Option<String>,
     live: Vec<Event>,
     pub(super) window_complete: bool,
-    /// The first window's failed read; the line shows it instead of a
-    /// transcript until the line is opened again. A later read (an inventory
-    /// refresh or an `/earlier` page) records `error` and leaves the loaded
-    /// window in place.
     pub(super) window_error: Option<String>,
     inventory_index: usize,
     inventory_cursor: Option<serde_json::Value>,
@@ -29,10 +23,6 @@ pub(super) struct BranchHistory {
     pub seen_reply: u64,
 }
 
-/// The earlier read a branch is recorded as waiting for: none, one queued or
-/// in flight, or one that failed while the window still holds the older
-/// request it was asked for. Only `Reading` folds the page that lands as older
-/// history; `Failed` is there to be read again.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum EarlierRead {
     #[default]
@@ -61,7 +51,6 @@ pub(super) struct StopBatch {
     session_id: String,
     projection_id: u64,
     targets: VecDeque<TaskKind>,
-    /// The outstanding request, its label and the Workflow run it stops.
     pub request: Option<(u64, String, Option<String>)>,
     attempted: usize,
     errors: usize,
@@ -80,7 +69,6 @@ impl HistoryRequest {
 }
 
 impl Worker {
-    /// The replacement releases this attachment after creating or finding its Session.
     pub(super) fn invalidate_projection(&mut self) -> String {
         self.opening_reads.clear();
         self.compaction_targets(Default::default());
@@ -206,8 +194,6 @@ impl Worker {
                 if newly_failed {
                     self.send(Update::Notice(format!("Branch {branch}: {error}")));
                 }
-                // Terminal for the directory as soon as the fact arrives; the
-                // transcript still waits for the window that recorded it.
                 let first_terminal = !self.projection.creation_failed(branch);
                 self.projection.apply(branch, event);
                 if self.focus == *branch {
@@ -229,7 +215,6 @@ impl Worker {
                     self.reset_loops();
                     self.changed();
                 } else if first_terminal {
-                    // `/lines` draws the directory from published snapshots.
                     self.changed();
                 }
             }
@@ -303,9 +288,6 @@ impl Worker {
         self.task_history_queue.push_back(line.to_owned());
     }
 
-    /// Whether the view `earlier()` would act on has older history to read.
-    /// It reads the same fields `earlier()` tests: `earlier_member` for a
-    /// selected member, otherwise `task_history[focus]` in `earlier`.
     pub(super) fn earlier_view(&self) -> Earlier {
         if self.members.selected.is_some() {
             return self.earlier_observation();
@@ -480,8 +462,9 @@ impl Worker {
                 self.task_history[&branch_id].window.params_with_display(
                     &self.session_id,
                     &branch_id,
-                    self.client.offers("session.history.display.tail"),
-                    self.client.offers("session.history.display.transcript"),
+                    dim_client::window::DisplayMode::negotiate(|feature| {
+                        self.client.offers(feature)
+                    }),
                 ),
             )
         };
@@ -683,9 +666,6 @@ impl Worker {
                         transcript_mut(&mut self.projection, &mut self.lines, &request.branch_id)
                     {
                         projection.prepend(older);
-                        // A duplicated row's head is extended in place, so
-                        // the streaming planners re-validate what they
-                        // already consumed (`ViewSnapshot::stream_revision`).
                         self.stream_revision += 1;
                     }
                 } else {
@@ -708,12 +688,6 @@ impl Worker {
             }
         }
         self.changed();
-        // A display transcript omits `context/configured`, and a bounded window
-        // can start after it: the shown line's configuration is read through
-        // `session.model.get` once its window is ready, unless a later fact
-        // already set it (design §14). A server without the read names no
-        // configuration, and the reply's is the root's, so the line carries
-        // no model until a fact or a move supplies one.
         if window_ready
             && self.model.is_none()
             && request.branch_id == self.default_branch
@@ -751,9 +725,6 @@ impl Worker {
         Ok(())
     }
 
-    /// Records a failed history read. A first window that never loaded is a
-    /// window failure; a failed older page leaves the loaded window in place
-    /// and returns `/earlier` to its unread state.
     fn fail_history(&mut self, branch: &str, error: String) {
         let history = self.task_history.get_mut(branch).expect("a line's history");
         history.error = Some(error.clone());
@@ -957,7 +928,6 @@ mod tests {
     use crate::client::Message;
     use crate::model::view::{RowKind, ViewSnapshot};
 
-    /// One `step/text` event, as the daemon sends it on the wire and in a page.
     fn text(sequence: u64, request: &str, delta: &str) -> serde_json::Value {
         json!({
             "id": format!("text-{sequence}"), "sequence": sequence, "create_at": 2000,
@@ -966,8 +936,6 @@ mod tests {
         })
     }
 
-    /// The same event with a durable id the test chooses: the same block can
-    /// arrive as one id on every delta or as one id per event.
     fn text_with_id(sequence: u64, id: &str, request: &str, delta: &str) -> serde_json::Value {
         json!({
             "id": id, "sequence": sequence, "create_at": 2000,
@@ -976,7 +944,6 @@ mod tests {
         })
     }
 
-    /// The end of `request`'s model output, as the daemon sends it.
     fn output_end(sequence: u64, request: &str) -> serde_json::Value {
         json!({
             "sequence": sequence, "create_at": 2000,
@@ -988,7 +955,6 @@ mod tests {
         })
     }
 
-    /// The start of a turn, as the daemon sends it.
     fn turn_start(sequence: u64) -> serde_json::Value {
         json!({
             "sequence": sequence, "create_at": 2000,
@@ -997,7 +963,6 @@ mod tests {
         })
     }
 
-    /// The end of a turn, as the daemon sends it.
     fn turn_end(sequence: u64) -> serde_json::Value {
         json!({
             "sequence": sequence, "create_at": 2000,
@@ -1006,7 +971,6 @@ mod tests {
         })
     }
 
-    /// The start of `request`'s model output, as the daemon sends it.
     fn model_start(sequence: u64, request: &str) -> serde_json::Value {
         json!({
             "sequence": sequence, "create_at": 2000,
@@ -1015,8 +979,6 @@ mod tests {
         })
     }
 
-    /// The first half of `request`'s call to `call`, before its arguments
-    /// are complete.
     fn tool_use_start(sequence: u64, request: &str, call: &str) -> serde_json::Value {
         json!({
             "sequence": sequence, "create_at": 2000,
@@ -1025,12 +987,10 @@ mod tests {
         })
     }
 
-    /// The same event, decoded as the live stream decodes it.
     fn event(sequence: u64, request: &str, delta: &str) -> Event {
         serde_json::from_value(text(sequence, request, delta)).expect("a text event")
     }
 
-    /// One user message, as the daemon sends it on the wire and in a page.
     fn said(sequence: u64, message: &str) -> serde_json::Value {
         json!({
             "id": format!("in-{sequence}"), "sequence": sequence, "create_at": 2000,
@@ -1039,7 +999,6 @@ mod tests {
         })
     }
 
-    /// The withdrawal of `input`, as the daemon sends it on the wire and in a page.
     fn input_deleted(sequence: u64, input: &str) -> serde_json::Value {
         json!({
             "id": format!("deleted-{sequence}"), "sequence": sequence, "create_at": 2000,
@@ -1047,7 +1006,6 @@ mod tests {
         })
     }
 
-    /// The creation of `branch` in `parent`'s history, cut after `at`.
     fn line_created(sequence: u64, branch: &str, at: u64) -> serde_json::Value {
         json!({
             "id": format!("create-{branch}"), "sequence": sequence, "create_at": 2000,
@@ -1060,12 +1018,10 @@ mod tests {
         })
     }
 
-    /// The same `input` or `branch` event, decoded as the live stream decodes it.
     fn tell(event: serde_json::Value) -> Event {
         serde_json::from_value(event).expect("a Session event")
     }
 
-    /// The line `id` of the Session's line list.
     fn listed(worker: &Worker, id: &str) -> crate::model::view::LineView {
         worker
             .projection
@@ -1076,7 +1032,6 @@ mod tests {
             .unwrap_or_else(|| panic!("line {id} is listed"))
     }
 
-    /// Answers the outstanding history read with the daemon's failure.
     async fn fail(worker: &mut Worker, what: &str) {
         let id = worker
             .task_history_request
@@ -1096,7 +1051,6 @@ mod tests {
             .unwrap();
     }
 
-    /// Answers the outstanding history read with a page.
     async fn answer(worker: &mut Worker, page: serde_json::Value) {
         let id = worker
             .task_history_request
@@ -1112,9 +1066,6 @@ mod tests {
             .unwrap();
     }
 
-    /// Drives one `/earlier` read through the pages that complete its
-    /// window, in the host's order: each reply is pushed and the read
-    /// continues until the window's budget or the branch's start.
     async fn read_earlier_pages(worker: &mut Worker, pages: Vec<serde_json::Value>) {
         worker.task_history_queue.clear();
         worker.earlier(DEFAULT_BRANCH_ID, false);
@@ -1124,12 +1075,10 @@ mod tests {
         }
     }
 
-    /// A `branch/create-failed` event for `branch`, as the daemon sends it.
     fn create_failed(sequence: u64, branch: &str) -> Event {
         serde_json::from_value(create_failed_page(sequence, branch)).expect("a create-failed event")
     }
 
-    /// The wire form of [`create_failed`], for a page that records it.
     fn create_failed_page(sequence: u64, branch: &str) -> serde_json::Value {
         json!({
             "id": format!("create-failed-{sequence}"),
@@ -1144,8 +1093,6 @@ mod tests {
         })
     }
 
-    /// A client whose daemon answered hello and then hung up: the next request
-    /// fails where it is written, before any reply exists.
     async fn hung_up_client() -> Client {
         use std::os::unix::fs::PermissionsExt;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1202,11 +1149,6 @@ mod tests {
         client
     }
 
-    /// A branch whose earlier read failed reports `Unread` and reads again on
-    /// the next press. A failure that kept the read recorded as in flight makes
-    /// `earlier_view` report `Reading` with nothing sent, and `earlier` returns
-    /// at its own state: PageUp, the load-more row and `/earlier` never read
-    /// that line again.
     #[tokio::test]
     async fn a_failed_earlier_read_returns_the_branch_to_unread_and_reads_again() {
         let (mut worker, _receiver, _sent) =
@@ -1250,11 +1192,6 @@ mod tests {
         );
     }
 
-    /// A `/tasks` retry of a failed earlier read reads the same older request
-    /// the window still holds, and the rows it brings go ahead of the ones
-    /// already loaded. A retry that records no earlier read folds the page as a
-    /// first window instead: every event in it is at or below the line's
-    /// cutoff, so none of them reach the transcript.
     #[tokio::test]
     async fn a_retried_earlier_read_prepends_the_rows_it_reads() {
         let (mut worker, _receiver, _sent) =
@@ -1329,10 +1266,6 @@ mod tests {
         );
     }
 
-    /// A prepend that overlaps the loaded rows concatenates the duplicated
-    /// row's head in place, so the screen's streaming planners can no longer
-    /// trust the bytes they consumed: the prepend starts the stream revision
-    /// over, and the re-validating planners republish nothing committed.
     #[tokio::test]
     async fn an_overlapping_earlier_page_starts_the_stream_revision_over() {
         let (mut worker, _receiver, _sent) =
@@ -1354,9 +1287,6 @@ mod tests {
 
         worker.earlier("b-7c", false);
         worker.poll_task_history().await.unwrap();
-        // The page overlaps the loaded rows: one of its events continues the
-        // request the loaded event completed, so the prepend concatenates
-        // that row's head in place.
         let mut older: Vec<_> = (2..=100)
             .map(|sequence| text(sequence, &format!("r-older-{sequence}"), "older "))
             .collect();
@@ -1378,10 +1308,6 @@ mod tests {
         );
     }
 
-    /// A branch that ends while its older page is in flight does not finish
-    /// its window on that page: the page is history the window has not read
-    /// yet, not the branch's first window. Only a reply that answered no
-    /// earlier read finishes an ended branch.
     #[tokio::test]
     async fn an_ended_branch_does_not_finish_on_an_earlier_page() {
         let (mut worker, _receiver, _sent) =
@@ -1425,11 +1351,6 @@ mod tests {
         );
     }
 
-    /// Opening a branch's line after its earlier read failed starts the line
-    /// over: the window that read was asked for is gone with the reset. A
-    /// failure left in place outlives the window it belonged to, and a retry
-    /// from the tasks panel then folds the line's first window as an older
-    /// page, which prepends rows below the cutoff and never reads it on.
     #[tokio::test]
     async fn a_line_opened_after_a_failed_earlier_read_records_no_read() {
         let (mut worker, _receiver, _sent) =
@@ -1461,8 +1382,6 @@ mod tests {
         );
     }
 
-    /// A retried earlier read is an earlier read again: the line reports
-    /// `Reading` while it is in flight, and a press during it queues nothing.
     #[tokio::test]
     async fn a_tasks_retry_of_an_earlier_read_reports_reading() {
         let (mut worker, _receiver, _sent) =
@@ -1499,9 +1418,6 @@ mod tests {
         );
     }
 
-    /// A request that fails on the transport, before any reply exists, lands a
-    /// first window in its failed state: the line shows the failure instead of
-    /// staying blank and nothing reads it again on its own.
     #[tokio::test]
     async fn a_failed_window_send_lands_the_line_in_the_error_state() {
         let (mut worker, mut receiver, _sent) =
@@ -1538,10 +1454,6 @@ mod tests {
         assert!(!snapshot.history_complete, "the window did not load");
     }
 
-    /// A first window that failed is not kept as the line's failure once its
-    /// creation fails: the creation settles the line and `/tasks` no longer
-    /// lists the read error, so a stale read failure would be all the line
-    /// still showed.
     #[tokio::test]
     async fn a_create_failure_clears_a_failed_window() {
         let (mut worker, mut receiver, _sent) =
@@ -1580,8 +1492,6 @@ mod tests {
         );
     }
 
-    /// The state of the child in each snapshot the worker published after it
-    /// was created, in the order it published them.
     fn child_states(receiver: &mut std::sync::mpsc::Receiver<Update>) -> Vec<LineState> {
         let mut states = Vec::new();
         while let Ok(update) = receiver.try_recv() {
@@ -1604,8 +1514,6 @@ mod tests {
         snapshot.expect("a published snapshot")
     }
 
-    /// A line's own window can start after its start. The lines it opened show
-    /// no count then, and the earlier page that reaches the start fills it in.
     #[tokio::test]
     async fn an_earlier_page_of_a_line_counts_the_lines_it_opened() {
         let (mut worker, _receiver, _sent) =
@@ -1672,7 +1580,6 @@ mod tests {
         );
     }
 
-    /// The directory's row for `branch`, a line of `parent` cut at `at`.
     fn listed_line(branch: &str, parent: &str, at: u64) -> dim_client::wire::BranchEntry {
         dim_client::wire::BranchEntry {
             purpose: Some(branch.into()),
@@ -1687,10 +1594,6 @@ mod tests {
         }
     }
 
-    /// A Session whose main history is whole and cut `b-7c` after its first
-    /// message, and a `session.turn.get` read that moved the Session cursor to
-    /// the head of `b-7c` without replaying an event of its history. `b-90` was
-    /// created before this attachment read `b-7c`, so only the directory lists it.
     async fn a_line_discovered_through_its_cut(worker: &mut Worker) {
         worker.session_id = "s1".into();
         worker.discover_branch("main");
@@ -1723,7 +1626,6 @@ mod tests {
         );
     }
 
-    /// Opens `branch` and answers the first page its history read asks for.
     async fn open_line(worker: &mut Worker, branch: &str, page: serde_json::Value) {
         worker.task_history_queue.clear();
         worker
@@ -1735,11 +1637,6 @@ mod tests {
         worker.task_history_queue.clear();
     }
 
-    /// A cut read moves the Session cursor to a line's head without replaying
-    /// its events. Opening the line replays its history below that cursor, and
-    /// the line list must still count it: the child the line created before this
-    /// attachment, and the child it opens afterwards, show the count of the
-    /// whole prefix, and the same page again counts nothing twice.
     #[tokio::test]
     async fn opening_a_line_counts_the_history_the_cursor_passed() {
         let (mut worker, _receiver, _sent) =
@@ -1802,9 +1699,6 @@ mod tests {
         );
     }
 
-    /// A line opened before its history reaches its start shows no count for the
-    /// lines it opened, not a smaller one; the earlier page that reaches the
-    /// start completes the count.
     #[tokio::test]
     async fn a_line_opened_before_its_start_counts_after_the_earlier_page() {
         let (mut worker, _receiver, _sent) =
@@ -1847,8 +1741,6 @@ mod tests {
         );
     }
 
-    /// The line list counts the same whichever of a line's open page and an
-    /// earlier page arrives first, and counts nothing twice.
     #[tokio::test]
     async fn a_line_counts_the_same_whichever_page_arrives_first() {
         let page = || {
@@ -1895,9 +1787,6 @@ mod tests {
         );
     }
 
-    /// The open page carries the withdrawal and a cut after it while the
-    /// withdrawn input sits on an earlier page: the cut after the withdrawal
-    /// leaves the input out, and a cut before it keeps counting the input.
     #[tokio::test]
     async fn a_withdrawal_below_the_cursor_keeps_each_cut_at_its_own_sequence() {
         let (mut worker, _receiver, _sent) =
@@ -1955,9 +1844,6 @@ mod tests {
         );
     }
 
-    /// A line read only through `session.turn.get` never loaded its history:
-    /// the cuts that count it show nothing, even when live events already
-    /// counted them.
     #[tokio::test]
     async fn a_line_read_only_through_its_cut_counts_nothing() {
         let (mut worker, _receiver, _sent) =
@@ -1998,8 +1884,6 @@ mod tests {
         );
     }
 
-    /// The methods a test worker offers when its history reads use display
-    /// transcript pages, whose `done` flag says the page reached the start.
     const TRANSCRIPT_FEATURES: [&str; 7] = [
         "session.create",
         "session.history",
@@ -2010,7 +1894,6 @@ mod tests {
         "session.history.display.transcript",
     ];
 
-    /// A display transcript page carrying `items` and the cursor below them.
     fn transcript_page(
         items: Vec<serde_json::Value>,
         next_before: u64,
@@ -2022,9 +1905,6 @@ mod tests {
         })
     }
 
-    /// The six display items a real session records for one round whose reply
-    /// is `<thinking>x</thinking>answer`: the input's three events, the text
-    /// step, the model output's end and the turn's end.
     fn thinking_round(first: u64, request: &str) -> Vec<serde_json::Value> {
         let input = format!("in-{first}");
         vec![
@@ -2052,27 +1932,18 @@ mod tests {
         ]
     }
 
-    /// `count` display-only text events from `first`; each request id is its
-    /// own transcript row.
     fn draft_page(first: u64, count: u64) -> Vec<serde_json::Value> {
         (first..first + count)
             .map(|sequence| text(sequence, &format!("r{sequence}"), "draft "))
             .collect()
     }
 
-    /// `count` user messages from `first`, each its own transcript row and each
-    /// one a message a cut counts.
     fn asked_page(first: u64, count: u64) -> Vec<serde_json::Value> {
         (first..first + count)
             .map(|sequence| said(sequence, &format!("ask {sequence}")))
             .collect()
     }
 
-    /// Opens `b-7c` in a transcript window that starts after its own start,
-    /// then answers an `/earlier` read whose pages carry 10, 20, 30 and 250
-    /// rows. The retention budget keeps the newest 300 rows, so the oldest
-    /// page is dropped even though its `done` flag reached the line's start;
-    /// that page carries every user message `b-90` inherits.
     async fn a_transcript_read_that_drops_its_oldest_page() -> Worker {
         let (mut worker, _receiver, _sent) =
             crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
@@ -2113,9 +1984,6 @@ mod tests {
         worker
     }
 
-    /// The page that reached the line's start is dropped under the retention
-    /// budget, so the retained history does not cover the start: the cut stays
-    /// unknown instead of counting the messages that happened to survive.
     #[tokio::test]
     async fn a_history_read_that_drops_its_oldest_page_leaves_the_cut_unknown() {
         let worker = a_transcript_read_that_drops_its_oldest_page().await;
@@ -2126,8 +1994,6 @@ mod tests {
         );
     }
 
-    /// The dropped page loaded on a later `/earlier` fills the gap: the cut is
-    /// recalculated from the whole history, equal to a complete read.
     #[tokio::test]
     async fn loading_the_page_a_retention_drop_omitted_recounts_the_cut() {
         let mut worker = a_transcript_read_that_drops_its_oldest_page().await;
@@ -2170,12 +2036,6 @@ mod tests {
             if view.earlier == Earlier::Unread && view.rows.iter().any(|row| row.text.contains("the loaded page")))));
     }
 
-    /// A three-page read: A's opening text is the oldest page, the middle
-    /// page starts at A's next text, and the newest page holds only B. The first forward read cannot see where A began, so it keeps the
-    /// tag literally; the read that brings the start joins the whole block
-    /// under the first event's id, as one pass over the events does. Both
-    /// spellings of the block's durable id are covered: one id per event and
-    /// one id on every delta.
     #[tokio::test]
     async fn an_earlier_page_keeps_the_unseen_start_of_the_block_it_brings() {
         use crate::model::view::RowKind;
@@ -2274,8 +2134,6 @@ mod tests {
         }
     }
 
-    /// A projection's rows as a page join has to reproduce them: kind, text
-    /// and row id.
     fn rows_of(projection: &crate::projection::Projection) -> Vec<(RowKind, String, String)> {
         projection
             .snapshot()
@@ -2285,8 +2143,6 @@ mod tests {
             .collect()
     }
 
-    /// The rows the branch's whole history shows: every event in one pass,
-    /// through the declaration the host makes at the branch's start.
     fn whole_rows(branch: &str, events: &[serde_json::Value]) -> Vec<(RowKind, String, String)> {
         let mut whole = crate::projection::Projection::for_branch(branch);
         for event in events {
@@ -2296,9 +2152,6 @@ mod tests {
         rows_of(&whole)
     }
 
-    /// Every row a partial view drew as a thought must be the same thought in
-    /// the whole history; a row whose start the loaded pages never showed may
-    /// stay literal there.
     fn assert_thoughts_cover_whole(
         partial: &[(RowKind, String, String)],
         whole: &[(RowKind, String, String)],
@@ -2320,7 +2173,6 @@ mod tests {
         }
     }
 
-    /// Opens the child line `b-7c` and answers its first history page.
     async fn open_child_page(worker: &mut Worker, page: serde_json::Value) {
         worker.session_id = "s1".into();
         worker.discover_branch("b-7c");
@@ -2335,9 +2187,6 @@ mod tests {
         answer(worker, page).await;
     }
 
-    /// A child page that starts inside an assistant block has no proof of the
-    /// block's start: the tag stays literal. The page that brings the prefix
-    /// joins the fragments under the first event's id, equal to one pass.
     #[tokio::test]
     async fn a_child_page_that_starts_inside_a_block_keeps_its_tag_literal() {
         let (mut worker, _receiver, _sent) =
@@ -2395,9 +2244,6 @@ mod tests {
         );
     }
 
-    /// A child page that reaches the line's start proves the blocks it loaded:
-    /// a leading tag that a suffix page kept literal groups after the empty
-    /// page that completes the history, exactly as one pass groups it.
     #[tokio::test]
     async fn a_child_page_that_reaches_the_start_groups_its_leading_tag() {
         let (mut worker, _receiver, _sent) =
@@ -2438,9 +2284,6 @@ mod tests {
         );
     }
 
-    /// The cut read of a child line only counts the line's cuts: it leaves
-    /// the main transcript's rows, including an unproven block's marker, as
-    /// they were.
     #[tokio::test]
     async fn a_child_cut_does_not_rewrite_the_main_transcript() {
         let (mut worker, _receiver, _sent) =
@@ -2481,9 +2324,6 @@ mod tests {
         );
     }
 
-    /// A metadata-only cut of a child line settles that line's counts and
-    /// nothing else: the root's pending text-start marker survives the cut,
-    /// and the root's own prefix still judges the block by its start.
     #[tokio::test]
     async fn a_child_cut_counts_the_line_and_keeps_the_main_block_start() {
         let (mut worker, _receiver, _sent) =
@@ -2592,9 +2432,6 @@ mod tests {
         );
     }
 
-    /// A completed child read declares its own history incomplete or whole;
-    /// neither declaration rescans the main transcript, whose prefix was
-    /// never read.
     #[tokio::test]
     async fn a_completed_child_read_does_not_rewrite_the_main_transcript() {
         let (mut worker, _receiver, _sent) =
@@ -2675,10 +2512,6 @@ mod tests {
         );
     }
 
-    /// A mid-turn window has no turn start of its own. The earlier page that
-    /// brings it proves the turn began before the live request, so the live
-    /// text groups its tag even when no model start reaches this side; a live
-    /// request whose own model start arrives keeps grouping it.
     #[tokio::test]
     async fn a_live_request_after_an_earlier_page_groups_its_tag() {
         use crate::model::view::RowKind;
@@ -2760,10 +2593,6 @@ mod tests {
         );
     }
 
-    /// A window that opens after a tool use starts the request's second block
-    /// at block zero. The earlier page's tool use start proves a block ended
-    /// before it, so the tag block groups the way the same events project in
-    /// one pass; the block start the window never showed stays literal.
     #[tokio::test]
     async fn a_page_that_brings_the_tool_use_start_groups_the_block_it_cut() {
         use crate::model::view::RowKind;
@@ -2830,11 +2659,6 @@ mod tests {
         );
     }
 
-    /// The default 32-item transcript tail of a nine-round session: the
-    /// fourth round's output and turn end, then the fifth to ninth rounds
-    /// whole. Every whole round groups its leading tag, because the end in
-    /// front of it proves its block begins there; the transcript leaves out
-    /// the turns' and requests' starts.
     #[tokio::test]
     async fn a_default_transcript_tail_groups_every_round_after_its_end_events() {
         use crate::model::view::RowKind;
@@ -2879,11 +2703,6 @@ mod tests {
         );
     }
 
-    /// The newest page holds only the second half of a tagged block; the page
-    /// before it brings the request's model start and the opening half, and
-    /// the branch start is still further up. The fragments join at once and
-    /// group under the first event's id, equal to a single pass, whatever ids
-    /// the two halves carry; a page that brings no start leaves them literal.
     #[tokio::test]
     async fn a_page_that_brings_the_model_start_joins_the_block_whatever_its_ids() {
         use crate::model::view::RowKind;
@@ -3000,10 +2819,6 @@ mod tests {
         );
     }
 
-    /// A creation that fails while the line's first window is in flight
-    /// returns to the line the directory knows, not to `main`: that parent's
-    /// window starts over and is read again, while `/lines` refuses the failed
-    /// line before the parent's window loads and after it fails.
     #[tokio::test]
     async fn a_create_failure_returns_to_the_parent_the_directory_knows() {
         let (mut worker, _receiver, _sent) =
@@ -3090,11 +2905,6 @@ mod tests {
         );
     }
 
-    /// A live creation failure the parent's page has not projected yet, or a
-    /// page that records the creation and its failure together, leaves the
-    /// child terminal: `/lines` refuses it, the parent's finished window
-    /// neither resets nor queues it, and opening the failed line starts no
-    /// window read.
     #[tokio::test]
     async fn a_create_failure_is_terminal_whatever_the_page_order() {
         let create = json!({
@@ -3119,7 +2929,6 @@ mod tests {
                 .unwrap();
             worker.poll_task_history().await.unwrap();
             if live {
-                // Beyond the page's cutoff, so the page cannot record it.
                 worker.task_event("b-7c", create_failed(400, "b-7d"));
                 assert!(
                     !worker
@@ -3230,10 +3039,6 @@ mod tests {
         }
     }
 
-    /// A creation failure that first makes the directory row terminal while
-    /// another line is focused publishes the terminal state on its own, so
-    /// `/lines` cannot keep showing the child as waiting; a repeated failure
-    /// schedules no second snapshot.
     #[tokio::test]
     async fn a_live_create_failure_publishes_the_terminal_directory_without_focus() {
         let (mut worker, mut receiver, _sent) =
@@ -3325,7 +3130,6 @@ mod tests {
         );
     }
 
-    /// The end `main` records for `branch`, as a fork writes it.
     fn line_ended(sequence: u64, branch: &str, end_event: u64) -> serde_json::Value {
         json!({
             "id": format!("ended-{branch}"),
@@ -3341,11 +3145,6 @@ mod tests {
         })
     }
 
-    /// A Session's attach read the directory, then replays `main`'s history.
-    /// A creation fact for a line the directory lists as ended stays ended and
-    /// starts no turn read; one the directory lists as open keeps its waiting
-    /// row and its read; a `branch/create-failed` still shows its terminal row
-    /// (S5c §6.3, #1978).
     #[tokio::test]
     async fn a_replayed_creation_follows_the_directory_the_attach_read() {
         let (mut fork, _receiver, _sent) =
@@ -3416,5 +3215,85 @@ mod tests {
             LineState::Waiting,
             "the source's line is still open"
         );
+    }
+
+    #[tokio::test]
+    async fn entries_mode_negotiates_on_all_five_features_and_falls_back_to_transcript() {
+        const ENTRIES_FEATURES: [&str; 9] = [
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.history.display",
+            "session.history.detail",
+            "session.history.display.tail",
+            "session.history.display.transcript",
+            "session.history.display.entries",
+        ];
+        async fn wait_sent(
+            sent: &std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+            index: usize,
+        ) -> serde_json::Value {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Some(value) = sent.lock().unwrap().get(index).cloned() {
+                    return value;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for sent request #{index}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        let (mut worker, _receiver, sent) =
+            crate::session_host::test_worker(&ENTRIES_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.discover_branch("main");
+        worker.poll_task_history().await.unwrap();
+        let initial = wait_sent(&sent, 0).await;
+        assert_eq!(initial["method"], "session.history.display");
+        assert_eq!(initial["params"]["tail"], true);
+        assert_eq!(initial["params"]["transcript"], true);
+        assert_eq!(
+            initial["params"]["entries"],
+            dim_client::window::INITIAL_ENTRIES
+        );
+        assert_eq!(
+            initial["params"]["limit"],
+            dim_client::window::INITIAL_ENTRIES_LIMIT
+        );
+        answer(&mut worker, transcript_page(asked_page(10, 1), 10, false)).await;
+        worker.task_history_queue.clear();
+        worker.task_history.get_mut("main").unwrap().done = true;
+
+        worker.earlier("main", false);
+        worker.poll_task_history().await.unwrap();
+        let earlier = wait_sent(&sent, 1).await;
+        assert_eq!(earlier["method"], "session.history.display");
+        assert_eq!(earlier["params"]["tail"], true);
+        assert_eq!(earlier["params"]["transcript"], true);
+        assert_eq!(
+            earlier["params"]["entries"],
+            dim_client::window::EARLIER_ENTRIES
+        );
+        assert_eq!(
+            earlier["params"]["limit"],
+            dim_client::window::EARLIER_ENTRIES_LIMIT
+        );
+        assert_eq!(earlier["params"]["before"], 10);
+
+        let (mut fallback, _receiver, sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        fallback.session_id = "s1".into();
+        fallback.discover_branch("main");
+        fallback.poll_task_history().await.unwrap();
+        let initial = wait_sent(&sent, 0).await;
+        assert_eq!(initial["method"], "session.history.display");
+        assert_eq!(initial["params"]["tail"], true);
+        assert_eq!(initial["params"]["transcript"], true);
+        assert!(initial["params"].get("entries").is_none());
+        assert_eq!(initial["params"]["limit"], 32);
     }
 }

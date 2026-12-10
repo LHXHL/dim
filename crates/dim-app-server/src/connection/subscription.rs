@@ -1,17 +1,15 @@
-//! A connection's subscription to one Session: a listener on the Session
-//! broadcast channel, pending approval replay, branch states, owners' notices
-//! and the end.
 use super::*;
 use crate::session_tree::ended_head;
 use crate::session_tree::lines;
 use crate::tree_protocol as wire;
 use crate::{mcp_identity, mcp_identity::ToolIdentities};
 use dim_agent_capabilities::approval::ApprovalToolMetas;
+use dim_agent_capabilities::model_provider::{ModelProgress, ModelProvider};
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
 use dim_agent_capabilities::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, session_channel,
 };
-use dim_agent_runtime::{BranchStatus, ModelProgress};
+use dim_agent_runtime::BranchStatus;
 use dim_agent_types::{
     APPROVAL_TOOL_FEATURE, AgentEvent, ApprovalToolMeta, EventKind, ROOT_BRANCH_ID,
 };
@@ -22,28 +20,16 @@ use std::{collections::HashMap, sync::atomic::AtomicBool};
 use tokio::sync::{mpsc, watch};
 use tokio_util::task::TaskTracker;
 
-/// Replacing, detaching or closing ends the subscription and its listener.
 pub(super) struct Attachment {
     pub generation: u64,
-    /// Released when the attachment is dropped, after `retire` awaited the
-    /// work below.
     pub _usage: crate::agents::SessionUse,
     pub cancel: CancellationToken,
     pub listener: Option<Disposer>,
-    /// v3: signals plugin activation, so a reloaded progress cell is reacquired.
     pub availability: Option<Disposer>,
-    /// The `follow` and `follow_mcp` tasks this subscription spawned.
     pub tasks: TaskTracker,
     pub delivery: Arc<Delivery>,
 }
 impl Attachment {
-    /// Ends the subscription and waits until nothing of it remains: the
-    /// listeners are disposed, the tasks it spawned have returned, and the
-    /// usage is released last, so a later attach, detach or finish starts
-    /// from none of it. Disposal errors are logged, never dropped. When the
-    /// follow task ends the Session itself it removes its own attachment and
-    /// this value is dropped instead; that runs off-thread, so `finish`
-    /// settles such a subscription by its absence from the map.
     pub(super) async fn retire(mut self) {
         self.cancel.cancel();
         for disposer in [self.listener.take(), self.availability.take()]
@@ -59,9 +45,6 @@ impl Attachment {
     }
 }
 impl Drop for Attachment {
-    /// The fallback that cannot wait: the Session ended and the follow task
-    /// removed its own attachment, or the attach reply could not be sent.
-    /// Cancels and runs the listener disposal off-thread.
     fn drop(&mut self) {
         self.cancel.cancel();
         for listener in [self.listener.take(), self.availability.take()]
@@ -73,33 +56,34 @@ impl Drop for Attachment {
     }
 }
 
-/// Changes within this interval reach a connection as one progress notice.
-const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-
 type ProgressChange = Pending<'static, (String, Option<watch::Receiver<ModelProgress>>)>;
 fn progress_change(branch: String, mut receiver: watch::Receiver<ModelProgress>) -> ProgressChange {
     Box::pin(async move {
         if receiver.changed().await.is_err() {
             return (branch, None);
         }
-        tokio::time::sleep(PROGRESS_INTERVAL).await;
         (branch, Some(receiver))
     })
 }
 
-/// v3 model progress of the watched branches (ADR agent-029). ModelProvider
-/// owns the cell and a reload replaces it, so every branch's current cell is
-/// looked up again when a plugin becomes active.
+struct FollowedProgress {
+    provider: Arc<ModelProvider>,
+    receiver: watch::Receiver<ModelProgress>,
+    _stop: tokio_util::sync::DropGuard,
+}
+
+struct SentProgress {
+    snapshot: ModelProgress,
+    thinking_chars: u64,
+}
+
 #[derive(Default)]
 struct Progress {
     changes: FuturesUnordered<ProgressChange>,
-    /// Watched branches and the cell each currently follows, if any.
-    cells: HashMap<String, Option<watch::Receiver<ModelProgress>>>,
-    sent: HashMap<String, ModelProgress>,
+    cells: HashMap<String, Option<FollowedProgress>>,
+    sent: HashMap<String, SentProgress>,
 }
 impl Progress {
-    /// Follows the branch's current cell, reporting its snapshot when the
-    /// cell is new; false once the subscription is gone.
     fn follow(
         &mut self,
         connection: &Connection,
@@ -107,24 +91,51 @@ impl Progress {
         generation: u64,
         branch: String,
     ) -> bool {
-        let current = session.on::<ModelProgress>(&branch).ok().flatten();
+        let current = session
+            .line(&branch)
+            .and_then(|owner| owner.service::<ModelProvider>())
+            .ok();
         let followed = self.cells.entry(branch.clone()).or_default();
-        let Some(mut receiver) = current else {
+        let Some(provider) = current else {
             *followed = None;
             return true;
         };
         if followed
             .as_ref()
-            .is_some_and(|old| old.same_channel(&receiver))
+            .is_some_and(|old| Arc::ptr_eq(&old.provider, &provider))
         {
             return true;
         }
-        *followed = Some(receiver.clone());
-        let snapshot = receiver.borrow_and_update().clone();
+        let snapshot = provider.progress();
+        let (tx, receiver) = watch::channel(snapshot.clone());
+        let stop = CancellationToken::new();
+        let observed = provider.clone();
+        let observe_stop = stop.clone();
+        tokio::spawn(async move {
+            let listener = Arc::new(move |next: ModelProgress| {
+                tx.send_if_modified(|current| {
+                    if *current != next {
+                        *current = next;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                Box::pin(async { Ok(()) })
+                    as rutis::host::BoxFuture<'static, Result<(), rutis::Error>>
+            });
+            observed
+                .observe(listener, dim_agent_runtime::cancelled_on(&observe_stop))
+                .await;
+        });
+        *followed = Some(FollowedProgress {
+            provider,
+            receiver: receiver.clone(),
+            _stop: stop.drop_guard(),
+        });
         self.changes.push(progress_change(branch.clone(), receiver));
-        self.report(connection, session, generation, branch, snapshot)
+        self.report(connection, session, generation, branch, &snapshot)
     }
-    /// Reports a change of a followed cell; a replaced cell's change is dropped.
     fn changed(
         &mut self,
         connection: &Connection,
@@ -138,16 +149,21 @@ impl Progress {
         };
         let followed = matches!(
             self.cells.get(&branch),
-            Some(Some(followed)) if followed.same_channel(&receiver)
+            Some(Some(followed)) if followed.receiver.same_channel(&receiver)
         );
         if !followed {
             return true;
         }
-        let snapshot = receiver.borrow_and_update().clone();
-        self.changes.push(progress_change(branch.clone(), receiver));
-        self.report(connection, session, generation, branch, snapshot)
+        let delivered = {
+            let snapshot = receiver.borrow_and_update();
+            self.report(connection, session, generation, branch.clone(), &snapshot)
+        };
+        if !delivered {
+            return false;
+        }
+        self.changes.push(progress_change(branch, receiver));
+        true
     }
-    /// A plugin became active: a reloaded ModelProvider has a new cell.
     fn reacquire(&mut self, connection: &Connection, session: &Session, generation: u64) -> bool {
         let branches: Vec<_> = self.cells.keys().cloned().collect();
         branches
@@ -160,12 +176,59 @@ impl Progress {
         session: &Session,
         generation: u64,
         branch: String,
-        progress: ModelProgress,
+        progress: &ModelProgress,
     ) -> bool {
-        if self.sent.get(&branch) == Some(&progress) {
-            return true;
+        let mut thinking_delta = None;
+        match self.sent.get_mut(&branch) {
+            Some(prev) if prev.snapshot == *progress => return true,
+            Some(prev) => {
+                let is_thinking_continuation = prev.snapshot.turn_id == progress.turn_id
+                    && prev.snapshot.request_id == progress.request_id
+                    && prev.snapshot.thinking_part_id == progress.thinking_part_id
+                    && prev.snapshot.thinking_offset == progress.thinking_offset
+                    && !prev.snapshot.thinking.is_empty()
+                    && progress.thinking.len() >= prev.snapshot.thinking.len()
+                    && progress.thinking.starts_with(&prev.snapshot.thinking);
+                if is_thinking_continuation {
+                    let ModelProgress {
+                        turn_id: _,
+                        request_id: _,
+                        text_part_id,
+                        thinking_part_id: _,
+                        thinking_started_at,
+                        text,
+                        text_offset,
+                        thinking,
+                        thinking_offset: _,
+                        tools,
+                        retry,
+                    } = progress;
+                    let suffix = &thinking[prev.snapshot.thinking.len()..];
+                    let base_len = prev.snapshot.thinking_offset + prev.thinking_chars;
+                    prev.thinking_chars += suffix.chars().count() as u64;
+                    prev.snapshot.thinking.push_str(suffix);
+                    prev.snapshot.thinking_started_at = *thinking_started_at;
+                    prev.snapshot.text_part_id.clone_from(text_part_id);
+                    prev.snapshot.text.clone_from(text);
+                    prev.snapshot.text_offset = *text_offset;
+                    prev.snapshot.tools.clone_from(tools);
+                    prev.snapshot.retry.clone_from(retry);
+                    thinking_delta = Some((base_len, suffix.to_owned()));
+                } else {
+                    prev.thinking_chars = progress.thinking.chars().count() as u64;
+                    prev.snapshot.clone_from(progress);
+                }
+            }
+            None => {
+                self.sent.insert(
+                    branch.clone(),
+                    SentProgress {
+                        thinking_chars: progress.thinking.chars().count() as u64,
+                        snapshot: progress.clone(),
+                    },
+                );
+            }
         }
-        self.sent.insert(branch.clone(), progress.clone());
         let identities = (!progress.tools.is_empty()
             && connection.protocol_version() >= 3
             && connection.mcp_identity())
@@ -174,24 +237,22 @@ impl Progress {
         connection.notify(
             session.id(),
             generation,
-            Notification::ModelProgress(wire::ModelProgressNotice::new(
+            Notification::ModelProgress(wire::ModelProgressNotice::from_ref(
                 session.id().to_owned(),
                 branch,
                 progress,
                 identities.as_ref(),
+                thinking_delta,
             )),
         )
     }
 }
 
 enum Signal {
-    /// A v2 branch without a state watch produced an event.
     Branch(String),
-    /// The Session channel ended: every broadcast event was delivered.
     Closed,
 }
 
-/// One subscription's observation progress, independent of Session execution.
 pub(super) struct Delivery {
     ctx: Ctx,
     session_id: String,
@@ -247,29 +308,62 @@ fn subscription_changed() -> RpcError {
     )
 }
 
-/// Projects broadcast records to this connection's notifications; never waits.
+enum ForwardState {
+    Buffering(Vec<Arc<SessionBroadcast>>),
+    Live,
+}
+
 struct Forward {
     connection: Weak<Connection>,
     session: Session,
     session_id: String,
     generation: u64,
     display: bool,
-    /// `Closed` was seen: the subscription forwards no later notice, so
-    /// `session.closed` stays its last Session notification.
     ended: AtomicBool,
     watched: Arc<Mutex<HashSet<String>>>,
     signals: mpsc::UnboundedSender<Signal>,
     delivery: Arc<Delivery>,
+    state: Mutex<ForwardState>,
 }
 impl Forward {
-    async fn on_event(&self, event: &SessionBroadcast) -> Result<Option<()>, Error> {
-        match &event.record {
+    async fn on_event(&self, event: Arc<SessionBroadcast>) -> Result<Option<()>, Error> {
+        let mut state = self.state.lock().expect("forward state");
+        match &mut *state {
+            ForwardState::Buffering(buffered) => buffered.push(event),
+            ForwardState::Live => self.deliver(&event.record),
+        }
+        Ok(None)
+    }
+
+    fn release(&self, pending: Vec<Notification>, pending_ids: &HashSet<String>) {
+        let mut state = self.state.lock().expect("forward state");
+        if let Some(connection) = self.connection.upgrade() {
+            for notice in pending {
+                connection.notify(&self.session_id, self.generation, notice);
+            }
+        }
+        if let ForwardState::Buffering(buffered) =
+            std::mem::replace(&mut *state, ForwardState::Live)
+        {
+            for event in buffered {
+                if let SessionBroadcastEvent::Event { event, .. } = &event.record
+                    && let EventKind::ApprovalRequest(data) = &event.kind
+                    && pending_ids.contains(&data.approval_id)
+                {
+                    continue;
+                }
+                self.deliver(&event.record);
+            }
+        }
+    }
+
+    fn deliver(&self, record: &SessionBroadcastEvent) {
+        match record {
             SessionBroadcastEvent::Closed => {
                 self.ended.store(true, Ordering::Relaxed);
                 self.acknowledge(u64::MAX);
                 let _ = self.signals.send(Signal::Closed);
             }
-            // v3 only: the v1 and v2 notification sets are frozen (#278).
             SessionBroadcastEvent::Notice(notice) => {
                 if !self.ended.load(Ordering::Relaxed)
                     && let Some(connection) = self.connection.upgrade()
@@ -304,9 +398,9 @@ impl Forward {
                         .then(|| match &event.kind {
                             EventKind::ApprovalRequest(data) => self
                                 .session
-                                .get::<ApprovalToolMetas>(branch_id)
+                                .line(branch_id)
                                 .ok()
-                                .flatten()
+                                .and_then(|owner| owner.get::<ApprovalToolMetas>())
                                 .and_then(|metas| {
                                     metas
                                         .get(&data.approval_id)
@@ -333,7 +427,6 @@ impl Forward {
                 }
             }
         }
-        Ok(None)
     }
 }
 
@@ -359,9 +452,6 @@ impl Forward {
     }
 }
 
-/// v1 carries main business events; approvals of every branch keep their
-/// v1 notifications. v2 carries every branch. `identities` is present only
-/// for a `v3+` event whose projection can name a tool.
 struct Projection {
     identities: Option<Arc<ToolIdentities>>,
     mcp_identity: bool,
@@ -413,7 +503,6 @@ fn project(
                 reason: data.reason.clone(),
             },
         )),
-        // v3 only: the v1 and v2 notification sets are frozen (#278).
         EventKind::ApprovalRespond(data) if version >= 3 => {
             Some(Notification::TreeApprovalResolved(wire::ApprovalResolved {
                 session_id: session_id.to_owned(),
@@ -488,7 +577,6 @@ fn approval_request(
     }
 }
 
-/// Whether a `v3+` event projection can name a tool.
 fn names_identity(kind: &EventKind) -> bool {
     matches!(
         kind,
@@ -528,15 +616,6 @@ fn state_notice(
     }
 }
 
-/// One branch's next state, or `None` for its receiver, which means the line
-/// is gone: it is reported once as ended instead of being dropped unread
-/// ([#2027]).
-/// A watched line's next status change. The selected [`Line`] travels with
-/// its receiver, so a change is read from the line that was watched, also
-/// while that line is closing, instead of selecting it again by id ([#2227]).
-///
-/// [`Line`]: dim_agent_runtime::Line
-/// [#2227]: https://github.com/arcships/dim/pull/2227
 type StateChange = Pending<
     'static,
     Option<(
@@ -551,7 +630,6 @@ fn state_change(
 ) -> StateChange {
     Box::pin(async move {
         match receiver.changed().await {
-            // The status sender went with the line: report that it ended.
             Err(_) => Some((id, None)),
             Ok(()) => Some((id, Some((line, receiver)))),
         }
@@ -559,9 +637,6 @@ fn state_change(
 }
 
 impl Connection {
-    /// Replies the attached Session's directory record, then forwards the
-    /// Session broadcast from this point on. Events before the listener are
-    /// not replayed; pending approvals are.
     #[tracing::instrument(parent = None, target = "dim_app_server::startup_timing", level = "trace", name = "session.attach", skip_all)]
     pub(super) async fn attach(
         self: &Arc<Self>,
@@ -588,17 +663,7 @@ impl Connection {
             .session_record(&host, &session, version)
             .await
             .map_err(RpcError::from_session_read)?;
-        // The transition lock keeps one attach, detach or finish in flight per
-        // connection. When this attach replaces an existing attachment, the new
-        // one is in place before the previous retires, so every event committed
-        // after this reply's pin has a listener: the previous one until the map
-        // changes, this one after. With no previous attachment — a first
-        // attach, or a detach that completed first — events committed between
-        // the pin and the new listener have none.
         if let Some(expected) = &params.expected_config {
-            // Feature `testing`: a test holds the check after this record is
-            // captured, moves the default away and ends the former default,
-            // then releases it.
             #[cfg(feature = "testing")]
             if let Some(hold) = self.hub.take_attach_check_hold() {
                 hold.entered.notify_one();
@@ -616,7 +681,8 @@ impl Connection {
         let mut scoped_admission = None;
         if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
             let current = session
-                .get::<PromptSnapshot>(ROOT_BRANCH_ID)
+                .line(ROOT_BRANCH_ID)
+                .map(|owner| owner.get::<PromptSnapshot>())
                 .map_err(RpcError::from_session_read)?
                 .and_then(|snapshot| snapshot.configuration);
             let model = current.map_or_else(
@@ -642,28 +708,46 @@ impl Connection {
                         "Session advanced before temporary route adoption",
                     ));
                 }
-                let outcome = session
-                    .configure(
-                        dim_agent_runtime::ConfigureUpdate {
-                            model: Some(route.model.clone()),
+                let outcome = crate::agents::configure_prompt(
+                    rpc.index.as_ref(),
+                    session.id(),
+                    ROOT_BRANCH_ID,
+                    dim_agent_capabilities::prompt::PromptConfigure {
+                        model: Some(route.model.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                configuration_outcome(outcome)?;
+                let retained = match rpc
+                    .ctx
+                    .get::<dim_agent_capabilities::provider_service::ProviderService>(
+                ) {
+                    Some(face) => face
+                        .retain_startup(
+                            dim_agent_capabilities::provider_service::RetainStartupRequest {
+                                session_id: session.id().to_owned(),
+                                generation: session.instance().ok().map(|id| id.to_string()),
+                                model: route.model.clone(),
+                            },
+                        )
+                        .await
+                        .map_err(port_error),
+                    None => Err(RpcError::reloading()),
+                };
+                if let Err(error) = retained {
+                    let rollback = crate::agents::configure_prompt(
+                        rpc.index.as_ref(),
+                        session.id(),
+                        ROOT_BRANCH_ID,
+                        dim_agent_capabilities::prompt::PromptConfigure {
+                            model: Some(model),
                             ..Default::default()
                         },
-                        ROOT_BRANCH_ID,
                     )
                     .await?;
-                configuration_outcome(outcome)?;
-                if let Err(error) = provider.retain_startup(&session, &route.model) {
-                    let rollback = session
-                        .configure(
-                            dim_agent_runtime::ConfigureUpdate {
-                                model: Some(model),
-                                ..Default::default()
-                            },
-                            ROOT_BRANCH_ID,
-                        )
-                        .await?;
                     configuration_outcome(rollback)?;
-                    return Err(provider_error(error));
+                    return Err(error);
                 }
                 record.info.sequence =
                     rpc_line(rpc.index.as_ref(), session.id(), ROOT_BRANCH_ID)?.sequence();
@@ -700,23 +784,20 @@ impl Connection {
             watched: watched.clone(),
             signals,
             delivery: delivery.clone(),
+            state: Mutex::new(ForwardState::Buffering(Vec::new())),
         });
         #[cfg(feature = "testing")]
         if self.hub.take_attach_failure_before_registration() {
             return Err(RpcError::closed());
         }
-        // An idle shutdown that has decided to close the daemon refuses the
-        // attach; before that decision, the attachment below is registered
-        // and counted. The guard covers the registration only, so it is
-        // dropped before the previous subscription settles.
-        let admitted = self.hub.admit()?;
+        let listener_forward = forward.clone();
         let listener = host
             .ctx
             .listen::<SessionBroadcast>()
             .name(session_channel(&session_id))
             .on(move |event, _| {
-                let forward = forward.clone();
-                async move { forward.on_event(&event).await }
+                let forward = listener_forward.clone();
+                async move { forward.on_event(event).await }
             })
             .map_err(|_| RpcError::closed())?;
         let (signal, active) = watch::channel(());
@@ -739,11 +820,48 @@ impl Connection {
             None
         };
         let (availability, active) = availability.unzip();
+        let pending = crate::approval::pending(rpc.index.as_ref(), &session_id).await;
+        let mut pending_ids = HashSet::with_capacity(pending.len());
+        let mut pending_notices = Vec::with_capacity(pending.len());
+        for (branch_id, request) in pending {
+            pending_ids.insert(request.approval_id.clone());
+            let identities = (version >= 3 && self.mcp_identity())
+                .then(|| mcp_identity::live(&session, &branch_id))
+                .flatten();
+            let approval_tool = (version >= 3 && self.offers(APPROVAL_TOOL_FEATURE))
+                .then(|| {
+                    session
+                        .line(&branch_id)
+                        .ok()
+                        .and_then(|owner| owner.get::<ApprovalToolMetas>())
+                        .and_then(|metas| {
+                            metas
+                                .get(&request.approval_id)
+                                .map(|identity| identity.for_reader(&self.id))
+                        })
+                })
+                .flatten();
+            pending_notices.push(approval_request(
+                version,
+                &session_id,
+                branch_id,
+                request,
+                identities.as_ref(),
+                approval_tool,
+            ));
+        }
+        let admitted = match self.hub.admit() {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                tokio::spawn(listener.dispose());
+                if let Some(availability) = availability {
+                    tokio::spawn(availability.dispose());
+                }
+                return Err(error);
+            }
+        };
         let ended = session.is_closing();
         let tasks = TaskTracker::new();
-        // The reply carries the count this attach produces. The hub reads every
-        // connection's attachment map, including this one's, and the reply must
-        // be sent under that same map so no notice precedes it.
         let attached_clients =
             self.hub.attached_clients(&session_id) + usize::from(!self.is_attached(&session_id));
         let previous = {
@@ -761,14 +879,11 @@ impl Connection {
                 },
             );
             let adopted = session
-                .get::<PromptSnapshot>(ROOT_BRANCH_ID)
+                .line(ROOT_BRANCH_ID)
+                .map(|owner| owner.get::<PromptSnapshot>())
                 .ok()
                 .flatten()
                 .and_then(|snapshot| snapshot.configuration);
-            // The adopted startup compaction choice (#2235 PR 1b), copied
-            // out before the configuration is destructured: the wire view
-            // carries the two fields clients resolve the effective window
-            // from.
             let compaction_window = match adopted
                 .as_ref()
                 .map(|configuration| &configuration.metadata)
@@ -834,40 +949,23 @@ impl Connection {
                 .send(Outbound::result(id, Ok(Reply::Attach(reply))), false)
                 .is_err()
             {
-                attachments.remove(&session_id);
+                if let Some(removed) = attachments.remove(&session_id) {
+                    tokio::spawn(removed.retire());
+                }
+                if let Some(previous) = previous {
+                    tokio::spawn(previous.retire());
+                }
                 return Err(RpcError::wire(-32603, "Connection closed"));
             }
             previous
         };
         drop(admitted);
         drop(scoped_admission);
-        // The previous subscription settles before this attach returns, but
-        // after the new one is in place: its own listeners and tasks cannot
-        // strand an event committed from now on.
+        forward.release(pending_notices, &pending_ids);
         if let Some(previous) = previous {
             previous.retire().await;
         }
         self.hub.notify_clients(&session_id);
-        crate::approval::replay(&session, |branch_id, request, tool| {
-            let identities = (version >= 3 && self.mcp_identity())
-                .then(|| mcp_identity::live(&session, branch_id))
-                .flatten();
-            let approval_tool = (version >= 3 && self.offers(APPROVAL_TOOL_FEATURE))
-                .then(|| tool.map(|tool| tool.for_reader(&self.id)))
-                .flatten();
-            self.notify(
-                &session_id,
-                generation,
-                approval_request(
-                    version,
-                    &session_id,
-                    branch_id.to_owned(),
-                    request.clone(),
-                    identities.as_ref(),
-                    approval_tool,
-                ),
-            );
-        });
         if version >= 3 && rpc.mcp.is_some() {
             let this = self.clone();
             let host = host.clone();
@@ -897,11 +995,6 @@ impl Connection {
         Ok(())
     }
 
-    /// The line `session` names, through the current holder's index: a
-    /// reloaded handler is read again, so a following connection sees the
-    /// generation that holds the Session now.
-    /// The line `session` names, answering `branch_ended` for a line the tree
-    /// has ended: a read or write on it is the one the facade refused before.
     pub(super) fn line_ended_aware(
         &self,
         session: &Session,
@@ -926,8 +1019,6 @@ impl Connection {
             .map_err(RpcError::from)
     }
 
-    /// Branch states (v3: and model progress) until the Session channel
-    /// ends, then `session.closed`.
     #[expect(
         clippy::too_many_arguments,
         reason = "one parameter per part of the follow loop's state"
@@ -1037,9 +1128,6 @@ impl Connection {
                         continue;
                     };
                     let Some((line, mut receiver)) = receiver else {
-                        // The line's status sender went with it: the branch
-                        // ended, and a client attached to it still needs that
-                        // answer ([#2027]).
                         let gone = BranchStatus {
                             closed: true,
                             ..Default::default()
@@ -1067,15 +1155,9 @@ impl Connection {
                                 watches.push(state_change(branch, line, receiver));
                             }
                         }
-                        // The owner reloads under the line: the next change
-                        // reads it again.
                         Err(dim_agent_runtime::AgentError::Reloading(_)) => {
                             watches.push(state_change(branch, line, receiver));
                         }
-                        // The line's state is no longer readable: it ended, or
-                        // it went with its Session. A client that was watching
-                        // it still needs that answer, so it is reported as
-                        // ended rather than dropped unread ([#2027]).
                         Err(_) => {
                             let closed = BranchStatus {
                                 closed: true,
@@ -1138,9 +1220,6 @@ impl Connection {
                 .collect()
         };
         for branch in branches {
-            // A line that went with the Session reads closed: the client still
-            // needs the notice that ends its branch, and the Session's own
-            // `closed` notice follows.
             let status = self
                 .line(&session, &branch)
                 .and_then(|line| line.context().state().map_err(RpcError::from))

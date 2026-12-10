@@ -1,5 +1,3 @@
-//! `mcp-oauth.json` under the home root: Mcp's own credential store. One
-//! writer (Mcp), atomic 0600 replace through FileStorage, versioned.
 use super::{CredentialKey, McpAuthError};
 use dim_agent_capabilities::file_storage::{
     FileError, FileStorage, ReadRequest, RootRef, UpdateRequest,
@@ -37,22 +35,16 @@ impl Document {
     }
 }
 
-/// One credential key's record. A record without `tokens` is expired: the
-/// user must sign in again. Secrets never leave this module except as
-/// request material; nothing here implements `Debug`.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Record {
     pub server_id: String,
     pub url: String,
-    /// The `resource` sent on the authorization request, repeated on every
-    /// token request.
     pub resource: String,
     pub issuer: String,
     pub token_endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revocation_endpoint: Option<String>,
-    /// Cleared when the authorization server answers `invalid_client`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<Client>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,7 +79,6 @@ impl Record {
     }
 }
 
-/// What an authorization binds a record to, besides its client and tokens.
 #[derive(Clone)]
 pub(super) struct Binding {
     pub resource: String,
@@ -115,7 +106,6 @@ pub(super) enum Registration {
     Dynamic,
 }
 
-/// Client authentication at the token and revocation endpoints.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum AuthMethod {
@@ -130,7 +120,6 @@ pub(super) struct Tokens {
     pub access_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
-    /// Unix ms, computed from `expires_in` on receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
     pub scopes: Vec<String>,
@@ -159,7 +148,6 @@ impl Store {
         .into_owned())
     }
 
-    /// A lock-free read: writes are atomic replaces.
     pub async fn read(&self, _cancel: &CancellationToken) -> Result<Document, McpAuthError> {
         let path = self.path().await?;
         decode(
@@ -173,7 +161,6 @@ impl Store {
         )
     }
 
-    /// Feature `testing` only: holds the next write open at `home`.
     #[cfg(feature = "testing")]
     pub(super) async fn testing_pause(&self) {
         let path = self.path().await.expect("a mounted store");
@@ -185,8 +172,6 @@ impl Store {
         .await;
     }
 
-    /// Writes a document this process already decided. The caller serializes
-    /// its reads and decisions, so the callback only persists the result.
     pub(super) async fn save(&self, document: Document) -> Result<(), McpAuthError> {
         self.work::<(), McpAuthError, _>(move |_| {
             Box::pin(async move { Ok((document, true, Ok(()))) })
@@ -195,10 +180,6 @@ impl Store {
         Ok(())
     }
 
-    /// Runs `work` on the document under the file's key, so a read-modify-write
-    /// that includes a token request is serialized with every other writer.
-    /// `work` returns whether to write its document and the value the caller
-    /// receives.
     pub(super) async fn work<T, E, F>(&self, work: F) -> Result<Result<T, E>, McpAuthError>
     where
         T: Send + 'static,
@@ -276,7 +257,6 @@ impl Store {
     }
 }
 
-/// An unknown version or an unreadable document is never overwritten.
 fn encode(document: &Document) -> Result<Vec<u8>, ()> {
     let mut value = serde_json::to_value(document).map_err(|_| ())?;
     value
@@ -307,8 +287,6 @@ fn decode(
     serde_json::from_value(value).map_err(|_| McpAuthError::Unsupported)
 }
 
-/// Holds a credential store write open for race flow tests. Feature
-/// `testing` only; production builds have no hook.
 #[cfg(feature = "testing")]
 pub mod testing {
     use std::{
@@ -320,14 +298,11 @@ pub mod testing {
     type Hold = (PathBuf, oneshot::Sender<()>, oneshot::Receiver<()>);
     static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
 
-    /// Holds the next credential store write under `home`, before it
-    /// replaces the file, until this is dropped.
     pub struct HeldWrite {
         arrived: oneshot::Receiver<()>,
         _release: oneshot::Sender<()>,
     }
     impl HeldWrite {
-        /// Resolves once the held write has arrived.
         pub async fn arrived(&mut self) {
             let _ = (&mut self.arrived).await;
         }

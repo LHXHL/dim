@@ -1,5 +1,3 @@
-//! `graph` assembles the App Server product profile through `serve` and
-//! records its process plugins in `target/architecture/app-server/`.
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
     context_model::ProductContextModel,
@@ -27,93 +25,36 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// The candidate texts that replace their factory configuration members in
-/// the assembly [`serve_home`] builds (model-prompts §8.1). The product never
-/// sets a member here.
 #[derive(Clone, Debug, Default)]
 pub struct Overrides {
-    /// The base prompt in place of the built-in identity and rules
-    /// (model-prompts §8.1, PromptSources §2).
     pub base_prompt: Option<Arc<str>>,
-    /// The summary strategy's system prompt in place of its built-in
-    /// `SYSTEM` (ContextCompaction §13.5).
     pub summary_prompt: Option<Arc<str>>,
-    /// Factory configuration members a default plugin's manifest `config`
-    /// gains, by plugin name: the member a candidate text replaces
-    /// (model-prompts §8.1). The product sets none.
     pub plugin_configs: BTreeMap<String, Value>,
-    /// The `branch` tool's description in place of its built-in text
-    /// (timeline branches §12.4).
     pub branch_description: Option<Arc<str>>,
-    /// The roster's closing sentence in place of its built-in text
-    /// (timeline branches §12.4).
     pub roster_closing: Option<Arc<str>>,
-    /// The `How you work here:` bullets of the note a move writes on a tool
-    /// line it makes the default branch, in place of its built-in text
-    /// (timeline branches §12.4).
     pub default_note: Option<Arc<str>>,
-    /// The same bullets on a line the user opened that becomes the default
-    /// branch (timeline branches §12.4).
     pub user_default_note: Option<Arc<str>>,
-    /// The same bullets on the former default branch of either source
-    /// (timeline branches §12.4).
     pub former_default_note: Option<Arc<str>>,
-    /// Goal's objective policy sentence in place of the shipped one
-    /// (model-prompts §8.1).
     pub goal_objective: Option<Arc<str>>,
-    /// Goal's continuation policy sentence in place of the shipped one.
     pub goal_continuation: Option<Arc<str>>,
-    /// EventHub's guide entry for the markers in place of the shipped one
-    /// (EventHub design A.6).
     pub eventhub_entry: Option<Arc<str>>,
-    /// The `events` tool's description in place of the shipped one (EventHub
-    /// design A.4).
     pub eventhub_tool: Option<Arc<str>>,
-    /// The `schedule` tool's description in place of the shipped one
-    /// (Scheduler design §5.1).
     pub scheduler_description: Option<Arc<str>>,
 }
 
-/// What one run adds to the product assembly: the overrides above, the model
-/// configuration file `dim-app-server --model-config` serves, and the local
-/// endpoint a client connects to. The product path leaves every field empty.
 #[derive(Clone)]
 pub struct RunSettings {
     pub overrides: Overrides,
     pub model_config: Option<PathBuf>,
     pub unix_path: Option<PathBuf>,
-    /// The default plugin configuration file both arms load when set: the
-    /// product's own `--defaults` (PluginManager §2.3). The product path
-    /// leaves it empty.
     pub defaults: Option<PathBuf>,
-    /// The Node executable and the rutis runtime its rows import, when
-    /// `defaults` is set.
     pub node: Option<PathBuf>,
     pub js_runtime: Option<PathBuf>,
-    /// The file-tool root boundary an isolated run's sessions serve: reads
-    /// in the workspace, the disposable home and the system roots, writes
-    /// only in the workspace. The product path leaves it empty.
     pub boundary: Option<dim_agent_capabilities::workspace_tools::FileToolBoundary>,
-    /// Whether the served process registers the `plugin` management tool.
-    /// The product and the other evaluations keep it; an isolated scenario
-    /// run turns it off, so the tools the process registers are the ceiling
-    /// its Sessions can declare.
     pub plugin_tools: bool,
-    /// A test hook: a timed-out run's Session close and its server's shutdown
-    /// never settle, to check that its child still returns the outcome and
-    /// frees the worker that runs it. The product and the evaluations set it
-    /// off.
     pub stall_cleanup: bool,
-    /// A test hook: a timed-out run's whole cleanup budget in milliseconds, in
-    /// place of the run's cleanup budget. The product and the evaluations set
-    /// it off.
     pub cleanup_budget_ms: Option<u64>,
-    /// A test hook: this scenario's Timeline export never completes, to check
-    /// that a timed-out run keeps its outcome without an export. The product
-    /// and the evaluations set it off.
     pub stall_export: Option<String>,
-    /// A test hook: the judge phase's budget in milliseconds, in place of the
-    /// runner's own phase budget. The product and the evaluations set it off.
     pub judge_budget_ms: Option<u64>,
 }
 
@@ -137,9 +78,6 @@ impl Default for RunSettings {
 }
 
 impl RunSettings {
-    /// The native store the served profile keeps under `home`: `home/rust`
-    /// holds it in the product layout, and a model configuration's profile
-    /// (`dim-app-server --model-config`) keeps it in `home` itself.
     pub fn database(&self, home: &Path) -> PathBuf {
         if self.model_config.is_some() {
             home.join("dimcode.sqlite")
@@ -149,16 +87,12 @@ impl RunSettings {
     }
 }
 
-/// A scratch directory for one profile, removed by the caller.
 pub fn scratch(label: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("dim-xtask-{label}-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     Ok(dir.canonicalize()?)
 }
 
-/// Serves the product profile in `dir` with the Agent assembly
-/// `dim-app-server --product-home` installs (`cli.rs`), after `observe` adds
-/// what the caller observes it with.
 pub async fn serve_product(
     dir: &Path,
     observe: impl FnOnce(&mut AgentBuilder),
@@ -173,15 +107,6 @@ pub async fn serve_product(
     .await
 }
 
-/// [`serve_product`] on an existing product home: its native store stays at
-/// `home/rust`, the layout `dimcode` starts the daemon with. `run` selects the
-/// model profile and the overrides a run adds; the product path passes
-/// [`RunSettings::default`].
-///
-/// A served profile allows 60 s for a process row to become Active instead of
-/// the product's 10 s: it is assembled on a loaded CI host, where `Provider`
-/// loading can leave no progress for 10 s, and the 60 s is the value the
-/// scheduler flows serve with.
 pub async fn serve_home(
     home: &Path,
     cwd: &Path,
@@ -190,9 +115,6 @@ pub async fn serve_home(
     observe: impl FnOnce(&mut AgentBuilder),
 ) -> Result<RunningServer> {
     let home = home.to_path_buf();
-    // The product CLI creates `<root>/scheduler`, `<root>/eventhub` and
-    // `<root>/workflow` for the authorized file transactions
-    // (`crates/dim-app-server/src/cli.rs`); a served profile creates them too.
     for name in ["scheduler", "eventhub", "workflow"] {
         let mut directory = std::fs::DirBuilder::new();
         directory.recursive(true);
@@ -213,10 +135,6 @@ pub async fn serve_home(
         } else {
             home.clone()
         }),
-        // The served profile's option: an isolated scenario run turns it
-        // off, so the tools the process registers are the ceiling a run's
-        // Sessions can declare, members included. The product path and the
-        // other evaluations keep the tool.
         plugin_tools: run.plugin_tools,
         startup_timeout: Duration::from_secs(60),
         ..Default::default()
@@ -236,8 +154,6 @@ pub async fn serve_home(
             .clone()
             .ok_or("the default plugins need DIM_TEST_JS_RUNTIME")?;
         config.plugin_defaults = Some(defaults.clone());
-        // A model configuration's profile has no product home; its plugins
-        // still need a files root for their data directories.
         config.plugin_files = Some(home.clone());
         config.session_typescript = Some(SessionTypeScriptConfig {
             node,
@@ -255,6 +171,7 @@ pub async fn serve_home(
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
     dim_session_title::install(&mut builder);
+    dim_codemode::install(&mut builder);
     config.output_root = Some(output_root.clone());
     defaults::install_local_execution_with(
         &mut builder,
@@ -309,23 +226,12 @@ pub async fn serve_home(
     dim_agent_capabilities::prompt_suggestion::install(&mut builder);
     dim_app_server::collaboration::install(&mut builder);
     dim_agent_questions::install(&mut builder);
-    // The product installs Scheduler (`crates/dimcode/src/main.rs`), so the
-    // served profile installs it too; its `schedule` description comes from
-    // the factory configuration the product leaves at the shipped text
-    // (Scheduler design §5.1).
     let mut scheduler = dim_agent_scheduler::SchedulerTexts::default();
     if let Some(description) = &run.overrides.scheduler_description {
         scheduler.description = description.to_string();
     }
     dim_agent_scheduler::install_with(&mut builder, scheduler)?;
-    // The product installs the native Workflow owner by default, so the
-    // served profile does too; its `workflow` tool and management namespace
-    // belong to the plugin graph and documentation checks. A model profile
-    // has no product home, so its run archive uses the temporary home.
     dim_workflow::install(&mut builder, Some(home.clone()));
-    // The product installs EventHub (`crates/dimcode/src/main.rs`), so the
-    // served profile installs it too; its entry text comes from the factory
-    // configuration the product leaves at the shipped text (EventHub A.6).
     let mut event_hub = dim_event_hub::EventHubTexts::default();
     if let Some(entry) = &run.overrides.eventhub_entry {
         event_hub.entry = entry.to_string();
@@ -347,8 +253,6 @@ pub async fn serve_home(
     Ok(serve(builder, config).await?)
 }
 
-/// Serves the product profile and returns the process layer: every plugin
-/// outside the Agent instances.
 pub async fn graph() -> Result<Value> {
     let dir = scratch("server")?;
     let server = serve_product(&dir, |_| {}).await?;
@@ -382,8 +286,6 @@ pub async fn graph() -> Result<Value> {
     Ok(graph)
 }
 
-/// The process layer of a served profile: every plugin outside the Agent
-/// instances, and the services they provide.
 pub fn process_layer(mut snapshot: RuntimeDiagnostics) -> RuntimeDiagnostics {
     let parents: BTreeMap<_, _> = snapshot
         .plugins
@@ -413,7 +315,6 @@ pub fn process_layer(mut snapshot: RuntimeDiagnostics) -> RuntimeDiagnostics {
     snapshot
 }
 
-/// Writes the process graph of the product profile.
 pub fn write(out: &Path, graph: Value) -> Result<()> {
     let out = out.join("app-server");
     std::fs::create_dir_all(&out)?;

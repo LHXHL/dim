@@ -1,17 +1,3 @@
-//! The `/runtime` panel: the two plugin runtimes RuntimeManager supplies
-//! (`runtime.list`) with the source, `auto` and version in effect, what each
-//! is doing and why, and below them the plugins that wait for it
-//! (`plugin.list`).
-//!
-//! ```text
-//! ╭─ Plugin runtimes ─────────────────────────────────╮
-//! │ › node      download  auto on   24.21.0   ready   │
-//! │   python    system    auto on   3.12.15   off     │
-//! │                                                   │
-//! │   3 plugins wait for node: goal, workflow, … │
-//! ╰─ Enter install or apply · s source · a auto ──────╯
-//! ```
-
 use std::time::{Duration, Instant};
 
 use crate::model::session::{PluginItem, RuntimeAction, RuntimeItem, RuntimesError};
@@ -25,23 +11,16 @@ use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::fg;
 
 const HINT: &str = "Enter install or apply · s source · a auto · r retry · Esc close";
-/// The same keys for a daemon that does not report `auto`, which leaves `a`
-/// nothing to toggle.
 const HINT_NO_AUTO: &str = "Enter install or apply · s source · r retry · Esc close";
 const ACQUIRING_HINT: &str = "Esc close · the acquisition keeps running if you close this";
 const FAILED_HINT: &str = "Enter retry · s switch {name} to {source} · Esc close";
-/// How often the rows are read again while one is starting.
 const POLL: Duration = Duration::from_secs(1);
-/// The row names PluginManager's rows wait for, as `plugin.list` reports
-/// them (RuntimeManager §5).
 const RUNTIME_ROWS: [(&str, &str); 2] = [("session-node", "node"), ("py", "python")];
 
-/// The runtime the plugin row waits for, from the rows `plugin.list` names.
 pub fn waited_runtime(item: &PluginItem) -> Option<&'static str> {
     item.waiting_for.iter().find_map(|wait| runtime_row(wait))
 }
 
-/// The runtime whose row `wait` names, from the rows `plugin.list` reports.
 pub fn runtime_row(wait: &str) -> Option<&'static str> {
     RUNTIME_ROWS
         .iter()
@@ -51,24 +30,14 @@ pub fn runtime_row(wait: &str) -> Option<&'static str> {
 
 pub struct RuntimePanel {
     items: Vec<RuntimeItem>,
-    /// The plugins `plugin.list` reports; those Pending on a runtime are
-    /// named below the rows.
     plugins: Vec<PluginItem>,
     selected: usize,
-    /// The runtime a panel opened by `/plugins` selects once the rows
-    /// arrive.
     choosing: Option<String>,
     loading: bool,
     error: Option<String>,
-    /// A change is in flight: keys other than moving and closing wait.
     busy: bool,
-    /// The last change's error.
     message: Option<String>,
-    /// When this panel saw a row enter `acquiring`, so the elapsed seconds
-    /// start from a moment it saw; a row already acquiring when the panel
-    /// opened has none.
     since: Vec<(String, Instant)>,
-    /// The last re-read while a runtime was starting.
     polled: Instant,
 }
 
@@ -88,15 +57,12 @@ impl RuntimePanel {
         }
     }
 
-    /// A panel opened on the runtime `name`.
     pub fn on(name: &str) -> Self {
         let mut panel = Self::new();
         panel.choosing = Some(name.to_owned());
         panel
     }
 
-    /// The rows `runtime.list` and `plugin.list` returned, and what the
-    /// change that asked for them came to.
     pub fn set(
         &mut self,
         result: Option<Result<(), String>>,
@@ -133,8 +99,6 @@ impl RuntimePanel {
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
     }
 
-    /// Records when a row enters `acquiring`; a row already acquiring when
-    /// the panel opened claims no start.
     fn observe(&mut self, items: &[RuntimeItem]) {
         let now = Instant::now();
         for item in items.iter().filter(|item| item.status == "acquiring") {
@@ -159,9 +123,6 @@ impl RuntimePanel {
         });
     }
 
-    /// Whether the rows must be read again: while one is acquiring or
-    /// starting, once a second, since the daemon reports no change by
-    /// itself.
     pub fn tick(&mut self, now: Instant) -> bool {
         if !self
             .items
@@ -219,8 +180,6 @@ impl RuntimePanel {
         }
     }
 
-    /// The toggle `a` asks for: the `auto` the rows report, which a daemon
-    /// that does not report it leaves unknown.
     fn auto(&self) -> Option<RuntimeAction> {
         let item = self.items.get(self.selected)?;
         Some(RuntimeAction::Configure {
@@ -241,7 +200,6 @@ impl RuntimePanel {
         }
     }
 
-    /// `width` columns including borders; `rows` is the panel's row budget.
     pub fn render(&self, width: usize, rows: usize, p: &Palette) -> Vec<String> {
         let inner = width.saturating_sub(4).max(1);
         let mut content = Vec::new();
@@ -306,8 +264,6 @@ impl RuntimePanel {
         )
     }
 
-    /// The keys the selected row offers: a failed one retries and names the
-    /// source `s` switches to; an acquiring one says the work goes on.
     fn hint(&self) -> String {
         match self.items.get(self.selected) {
             Some(item) if item.status == "acquiring" => t(ACQUIRING_HINT).to_owned(),
@@ -323,7 +279,6 @@ impl RuntimePanel {
         }
     }
 
-    /// The plugins Pending on a runtime, one line per runtime.
     fn waits(&self) -> Vec<String> {
         let mut lines = Vec::new();
         for item in &self.items {
@@ -356,8 +311,6 @@ impl RuntimePanel {
         lines
     }
 
-    /// A runtime's row: its source, the version in effect and what it is
-    /// doing, with how long an acquisition this panel saw has run.
     fn row(&self, item: &RuntimeItem) -> Row {
         let word = match item.status.as_str() {
             "off" => t("off"),
@@ -403,8 +356,6 @@ impl RuntimePanel {
     }
 }
 
-/// One line per source: the reason a failed acquisition reports, which lists
-/// every source and its error.
 fn failure(item: &RuntimeItem) -> Vec<String> {
     if item.status != "failed" {
         return Vec::new();
@@ -476,9 +427,6 @@ mod tests {
         KeyEvent::new(code, Modifiers::NONE)
     }
 
-    /// Each row names its source, whether it is turned on at startup, the
-    /// version in effect and what it is doing, and `down` says why; the
-    /// panel fits any width and height it is given.
     #[test]
     fn rows_show_the_source_auto_version_and_status_at_any_width() {
         let mut panel = RuntimePanel::new();
@@ -522,8 +470,6 @@ mod tests {
         );
     }
 
-    /// Below the rows, the plugins Pending on a runtime are named, one line
-    /// per runtime, singular when there is one.
     #[test]
     fn the_plugins_that_wait_for_a_runtime_are_named_below_the_rows() {
         let mut panel = RuntimePanel::new();
@@ -549,9 +495,6 @@ mod tests {
         assert!(!text.contains("other"), "{text}");
     }
 
-    /// Enter applies the configuration as it stands, `s` switches the source
-    /// and `a` toggles the `auto` the row reports; a panel opened by
-    /// `/plugins` selects the runtime it names.
     #[test]
     fn keys_apply_switch_and_toggle_the_selected_runtime() {
         let mut panel = RuntimePanel::on("python");
@@ -606,8 +549,6 @@ mod tests {
         assert!(matches!(panel.handle_key(key(KeyCode::Esc)), Effect::Close));
     }
 
-    /// `acquiring` counts the seconds from the moment this panel saw the
-    /// row start, and the rows are read again while it runs.
     #[test]
     fn an_acquiring_row_counts_from_the_start_the_panel_saw() {
         let mut panel = RuntimePanel::new();
@@ -626,8 +567,6 @@ mod tests {
         assert!(!panel.tick(Instant::now() + POLL), "nothing is starting");
     }
 
-    /// A failed acquisition prints one line per source and offers the other
-    /// source; `r` retries as `Enter` does.
     #[test]
     fn a_failed_row_lists_each_source_and_offers_the_other_one() {
         let mut panel = RuntimePanel::new();
@@ -651,8 +590,6 @@ mod tests {
         );
     }
 
-    /// A daemon that does not serve `runtime.list` says so and names its
-    /// version instead of showing an empty list.
     #[test]
     fn a_daemon_without_runtimes_says_so() {
         let mut panel = RuntimePanel::new();

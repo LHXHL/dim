@@ -118,19 +118,8 @@ fn chatgpt_no_surviving_reasoning_levels_keeps_reasoning_undeclared() {
     }
 }
 
-/// The picker and the implicit default must stay inside what the model's
-/// actual request path accepts (#2189): the aimux Responses model rejects
-/// `none` and `minimal` for the minor-versioned gpt-6 slugs with an
-/// unsupported warning that fails the turn, so the projection must not offer
-/// them. Levels keep the order the catalog declares them in, so the same
-/// filtering applies to any selection or default, which only ever names a
-/// declared level. Levels the request path does not constrain (pre-gpt-6
-/// slugs) pass through unchanged.
 #[test]
 fn chatgpt_reasoning_levels_stay_within_the_request_paths_acceptance() {
-    // `gpt-6.2-sol`'s request path accepts low/medium/high/xhigh/max: `none`
-    // and `minimal` must never be offered, and a rejected declared default
-    // must not survive either.
     let model = remote_model(json!({
         "slug":"gpt-6.2-sol","display_name":"Sol","visibility":"list",
         "supported_reasoning_levels":[
@@ -153,11 +142,6 @@ fn chatgpt_reasoning_levels_stay_within_the_request_paths_acceptance() {
         ["low", "medium", "high", "xhigh", "max"],
         "only levels the request path accepts, in catalog order"
     );
-    // Every offered level is one the request path itself accepts for the
-    // slug, so a level the route rejects is never published (#2189). The
-    // published offer may still be narrower than the table, since the
-    // projection keeps only levels inside what the wire accepts and the
-    // endpoint declares both.
     let accepted = dim_agent_aimux::accepted_reasoning_efforts("gpt-6.2-sol")
         .expect("the request path constrains the slug");
     for effort in &offered {
@@ -171,8 +155,6 @@ fn chatgpt_reasoning_levels_stay_within_the_request_paths_acceptance() {
         "a default the request path rejects cannot become the implicit default"
     );
 
-    // `gpt-6-sol`'s request path accepts `none`; the explicit major-only
-    // spelling keeps it.
     let model = remote_model(json!({
         "slug":"gpt-6-sol","display_name":"Sol","visibility":"list",
         "supported_reasoning_levels":[
@@ -197,8 +179,6 @@ fn chatgpt_reasoning_levels_stay_within_the_request_paths_acceptance() {
     }
     assert_eq!(reasoning.effort.as_deref(), Some("high"));
 
-    // A slug the request path does not constrain is not filtered: every
-    // declared level it accepts is offered as before.
     let model = remote_model(json!({
         "slug":"gpt-fixture","display_name":"Fixture","visibility":"list",
         "supported_reasoning_levels":[
@@ -496,7 +476,6 @@ async fn registration(migrate_legacy: bool) {
     serve.abort();
 }
 
-/// A signed-in store whose access token stays valid for the test run.
 fn signed_in_store(now: u64) -> Store {
     let profile = Uuid::new_v4();
     Store {

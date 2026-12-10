@@ -3,7 +3,7 @@
 
 Content is omitted unless a rule or the submitter keeps it, identifiers in
 what is kept are replaced, and no pack is written when a check fails. The
-contract is docs/eval/evidence-pack.md. The tool reads the JSONL written by
+contract is docs/requirements/eval-and-privacy.md §1. The tool reads the JSONL written by
 `dimcode export`, runs on the submitter's machine and connects to nothing.
 
     pack.py EXPORT --out DIR --dimcode /absolute/path/to/dimcode [--decisions FILE] [--confirm DIGEST]

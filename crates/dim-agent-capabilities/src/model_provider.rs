@@ -8,18 +8,18 @@ pub use recovery::{
 use crate::{
     context_preparation::ContextPreparation,
     host::*,
-    output::{Output, OutputGate, StartedCall, closure, consume_output},
-    steer::{REPLACED_BY_STEER, SteerMark},
+    output::{Output, StartedCall, closure, consume_output},
 };
 use dim_agent_runtime::{
-    AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, ModelProgress, Names,
-    QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect,
-    QuerySpec, QueryValue, StateCell, Timeline, TimelineQuery, TimelineQueryScope,
+    AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison,
+    QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec,
+    QueryValue, StateCell, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::FutureExt;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     num::NonZeroU64,
@@ -28,31 +28,14 @@ use std::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-/// The running request.
-struct Current {
-    request_id: String,
-    cancel: CancellationToken,
-    /// Decides a steer consumed while it runs against its received output.
-    gate: Arc<OutputGate>,
-}
-
 #[derive(Default)]
 struct ModelState {
-    current: Option<Current>,
-    /// A call handed over after a steer of its request was applied is
-    /// cancelled without running (ADR agent-029 decision 5).
-    steer: SteerMark,
-    /// Set by `stop/interrupt` until the interrupted turn ends or the next
-    /// one starts: requests that still arrive belong to the interrupted turn
-    /// and are cancelled. Folded from consumed events, so rebuilt on load.
+    current: Option<CancellationToken>,
     interrupted: Option<String>,
-    /// Why the current operation was cancelled by an interrupt.
     stop_reason: Option<String>,
     closed: bool,
 }
 
-/// The terminal fact's durable failure: the host facts, including the attempt
-/// count the recovery loop recorded, and this attempt's retry boundary.
 fn model_failure(
     facts: ModelFailureFacts,
     retried: bool,
@@ -76,31 +59,61 @@ fn model_failure(
     }
 }
 
-/// What one request's output leaves for its terminal fact.
 struct Terminal<'a> {
-    /// Calls a failed terminal closes in the same batch.
     started: &'a [StartedCall],
-    /// Whether a retry replaced an earlier attempt of this request.
     retried: bool,
-    /// The thinking block the final attempt left open, when it showed one.
     shown_thinking_part_id: Option<String>,
 }
 
-struct ModelProvider {
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProgress {
+    pub turn_id: Option<String>,
+    pub request_id: Option<String>,
+    pub text_part_id: Option<String>,
+    pub thinking_part_id: Option<String>,
+    pub thinking_started_at: Option<u64>,
+    pub text: String,
+    pub text_offset: u64,
+    pub thinking: String,
+    pub thinking_offset: u64,
+    pub tools: Vec<ToolProgress>,
+    pub retry: Option<RetryProgress>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryProgress {
+    pub attempt: u8,
+    pub max_attempts: u8,
+    pub retry_at_ms: u64,
+    pub kind: ModelFailureKind,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolProgress {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+pub struct ModelProvider {
     state: Mutex<ModelState>,
     tasks: TaskTracker,
     errors: Mutex<Vec<AgentError>>,
+    binding: Arc<crate::tool_binding::ToolBinding>,
     context: Arc<ContextPreparation>,
     host: Arc<ModelHost>,
     resolver: Option<Arc<ProviderConnectionResolver>>,
     files: Option<Arc<SessionFiles>>,
     timeline: Arc<Timeline>,
     lifecycle: Arc<BranchLifecycle>,
+    unloading: CancellationToken,
     progress: Arc<StateCell<ModelProgress>>,
 }
 impl ModelProvider {
-    /// Writes the request's terminal; an output that did not complete closes
-    /// its started calls in the same batch, before the terminal.
     fn complete(
         &self,
         turn_id: &str,
@@ -135,8 +148,8 @@ impl ModelProvider {
                     Box::new(facts)
                 });
                 tracing::error!(
-                    session_id = %self.lifecycle.session_id(),
-                    branch_id = %self.lifecycle.branch_id(),
+                    session_id = %self.lifecycle.identity().session_id,
+                    branch_id = %self.lifecycle.identity().branch_id,
                     turn_id = %turn_id,
                     request_id = %request_id,
                     provider_id = %provider_id,
@@ -175,7 +188,7 @@ impl ModelProvider {
             })
             .into(),
         );
-        self.timeline.append_batch_registered(events, |_| Ok(()))?;
+        self.timeline.append_batch(events)?;
         Ok(())
     }
     async fn rebuild(&self) -> dim_agent_runtime::Result<u64> {
@@ -246,12 +259,7 @@ impl ModelProvider {
         } else {
             None
         };
-        let steer = SteerMark::restore(&self.timeline, through).await?;
-        {
-            let mut state = self.state.lock().unwrap();
-            state.interrupted = interrupted;
-            state.steer = steer;
-        }
+        self.state.lock().unwrap().interrupted = interrupted;
 
         let equal = |path: &str, value: serde_json::Value| QueryFilter::Compare {
             left: QueryOperand::Field { path: path.into() },
@@ -483,23 +491,21 @@ impl ModelProvider {
         &self,
         call: ModelCallData,
         cancel: CancellationToken,
-        gate: Arc<OutputGate>,
         generation: CancellationToken,
     ) -> dim_agent_runtime::Result<()> {
         let span = tracing::info_span!(
             "model.invoke",
-            session_id = %self.lifecycle.session_id(),
-            branch_id = %self.lifecycle.branch_id(),
+            session_id = %self.lifecycle.identity().session_id,
+            branch_id = %self.lifecycle.identity().branch_id,
             turn_id = %call.turn_id,
             request_id = %call.request_id,
             outcome = tracing::field::Empty,
         );
-        let mut output = Output::new(
-            self.timeline.clone(),
-            gate.clone(),
-            self.progress.clone(),
-            call.clone(),
+        self.binding.constrain(
+            &call.request_id,
+            call.request.tools.as_deref().map(Vec::as_slice),
         );
+        let mut output = Output::new(self.timeline.clone(), self.progress.clone(), call.clone());
         let (result, fault) = if cancel.is_cancelled() {
             let reason = self
                 .state
@@ -558,17 +564,12 @@ impl ModelProvider {
                 }
             }
         };
-        // The final recheck, the terminal and releasing the request are one
-        // step under the state lock the steer handler takes: a steer consumed
-        // before it replaces a request without output, one consumed after it
-        // finds no running request (time-bus §4).
         let (outcome, submitted) = {
             let mut state = self.state.lock().unwrap();
             let result = match result {
                 Err(HostError::Cancelled(_)) if generation.is_cancelled() => {
                     Err(HostError::Cancelled(CAPABILITY_RELOADING.into()))
                 }
-                _ if gate.replaced() => Err(HostError::Cancelled(REPLACED_BY_STEER.into())),
                 Err(HostError::Cancelled(reason)) => Err(HostError::Cancelled(
                     state.stop_reason.clone().unwrap_or(reason),
                 )),
@@ -611,34 +612,58 @@ impl ModelProvider {
     }
 }
 
+#[rutis::service]
+impl ModelProvider {
+    pub fn progress(&self) -> ModelProgress {
+        self.progress.get()
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "rutis::service parses the raw callback type syntax"
+    )]
+    pub async fn observe(
+        &self,
+        listener: Arc<
+            dyn Fn(ModelProgress) -> BoxFuture<'static, std::result::Result<(), rutis::Error>>
+                + Send
+                + Sync,
+        >,
+        cancelled: CancelledFn,
+    ) {
+        observe_cell(&self.progress, &self.unloading, listener, cancelled).await;
+    }
+}
+
+#[cfg(feature = "testing")]
+pub fn set_progress_for_test(provider: &ModelProvider, progress: ModelProgress) {
+    provider.progress.set(progress);
+}
+
 pub struct ModelProviderPlugin {
-    progress: Key<StateCell<ModelProgress>>,
+    service: Key<ModelProvider>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
+    binding: Key<crate::tool_binding::ToolBinding>,
     context: Key<ContextPreparation>,
     host: Key<ModelHost>,
-    /// Each request's connection comes from the process
-    /// `ProviderConnectionResolver`; otherwise it is local.
     resolver: Option<Key<ProviderConnectionResolver>>,
-    /// Optional process service, read at load without gating standalone hosts.
     files: Option<Key<SessionFiles>>,
     lifecycle: Key<BranchLifecycle>,
 }
 impl ModelProviderPlugin {
-    /// Requests run on the local connection.
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Self::with(names, false)
     }
-    /// The network profile resolves each request's connection through the
-    /// process `ProviderConnectionResolver`.
     pub fn process(names: &Names<'_>) -> rutis::Result<Self> {
         Self::with(names, true)
     }
     fn with(names: &Names<'_>, resolves: bool) -> rutis::Result<Self> {
         Ok(Self {
-            progress: names.state_cell()?,
+            service: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
+            binding: names.key()?,
             context: rutis::host::Key::of()
                 .instance(names.instance(dim_agent_runtime::BRANCH_GROUP)?),
             host: names.key()?,
@@ -659,6 +684,7 @@ impl DynPlugin for ModelProviderPlugin {
         let mut keys = vec![
             self.timeline.erase(),
             self.dispatcher.erase(),
+            self.binding.erase(),
             self.context.erase(),
             self.host.erase(),
             self.lifecycle.erase(),
@@ -670,6 +696,7 @@ impl DynPlugin for ModelProviderPlugin {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
+            let binding = ctx.require_at(&self.binding)?;
             let context = ctx.require_at(&self.context)?;
             let host = ctx.require_at(&self.host)?;
             let resolver = match &self.resolver {
@@ -682,12 +709,14 @@ impl DynPlugin for ModelProviderPlugin {
                 state: Mutex::new(ModelState::default()),
                 tasks: TaskTracker::new(),
                 errors: Mutex::new(Vec::new()),
+                binding,
                 context,
                 host,
                 resolver,
                 files,
                 timeline,
                 lifecycle,
+                unloading: CancellationToken::new(),
                 progress: Arc::new(StateCell::new(ModelProgress::default())),
             });
             let owner = service.clone();
@@ -695,12 +724,13 @@ impl DynPlugin for ModelProviderPlugin {
                 {
                     let mut state = owner.state.lock().unwrap();
                     state.closed = true;
-                    if let Some(current) = &state.current {
-                        current.cancel.cancel();
+                    if let Some(cancel) = &state.current {
+                        cancel.cancel();
                     }
                 }
                 owner.tasks.close();
                 owner.tasks.wait().await;
+                owner.unloading.cancel();
                 AgentError::aggregate(owner.errors.lock().unwrap().clone()).map_err(Into::into)
             })?;
             let owner = service.clone();
@@ -711,16 +741,9 @@ impl DynPlugin for ModelProviderPlugin {
                 .consume(
                     ctx,
                     "ModelProvider".into(),
-                    [
-                        "model/call",
-                        "stop/interrupt",
-                        "step/model-start",
-                        "input/applied",
-                        "turn/start",
-                        "turn/end",
-                    ]
-                    .map(String::from)
-                    .to_vec(),
+                    ["model/call", "stop/interrupt", "turn/start", "turn/end"]
+                        .map(String::from)
+                        .to_vec(),
                     Arc::new(move || {
                         let read = read.clone();
                         Box::pin(async move { read.rebuild().await })
@@ -733,26 +756,9 @@ impl DynPlugin for ModelProviderPlugin {
                             if let EventKind::StopInterrupt(data) = &event.kind {
                                 let mut state = owner.state.lock().unwrap();
                                 state.interrupted = Some(data.reason.clone());
-                                if let Some(cancel) =
-                                    state.current.as_ref().map(|current| current.cancel.clone())
-                                {
+                                if let Some(cancel) = state.current.clone() {
                                     state.stop_reason = Some(data.reason.clone());
                                     cancel.cancel();
-                                }
-                                return Ok(());
-                            }
-                            if matches!(
-                                event.kind,
-                                EventKind::ModelStart(_) | EventKind::InputApplied(_)
-                            ) {
-                                let mut state = owner.state.lock().unwrap();
-                                state.steer.apply(&event);
-                                if let Some(current) = state.current.as_ref().filter(|current| {
-                                    state.interrupted.is_none()
-                                        && state.steer.steered(&current.request_id)
-                                }) && current.gate.replace()
-                                {
-                                    current.cancel.cancel();
                                 }
                                 return Ok(());
                             }
@@ -774,13 +780,7 @@ impl DynPlugin for ModelProviderPlugin {
                                     "concurrent model calls",
                                 ));
                             }
-                            let reason = state.interrupted.clone().or_else(|| {
-                                state
-                                    .steer
-                                    .steered(&call.request_id)
-                                    .then(|| REPLACED_BY_STEER.to_owned())
-                            });
-                            if let Some(reason) = reason {
+                            if let Some(reason) = state.interrupted.clone() {
                                 drop(state);
                                 return owner.complete(
                                     &call.turn_id,
@@ -798,26 +798,20 @@ impl DynPlugin for ModelProviderPlugin {
                             state.stop_reason = None;
                             let cancel = lifecycle.child_token();
                             let generation = lifecycle.clone();
-                            let gate = Arc::new(OutputGate::default());
-                            state.current = Some(Current {
-                                request_id: call.request_id.clone(),
-                                cancel: cancel.clone(),
-                                gate: gate.clone(),
-                            });
+                            state.current = Some(cancel.clone());
                             let call = call.clone();
                             let worker = owner.clone();
                             owner.tasks.spawn(async move {
-                                let result =
-                                    AssertUnwindSafe(worker.run(call, cancel, gate, generation))
-                                        .catch_unwind()
-                                        .await
-                                        .map_err(|panic| {
-                                            AgentError::fault("ModelProvider", panic_message(panic))
-                                        })
-                                        .and_then(|result| result);
+                                let result = AssertUnwindSafe(worker.run(call, cancel, generation))
+                                    .catch_unwind()
+                                    .await
+                                    .map_err(|panic| {
+                                        AgentError::fault("ModelProvider", panic_message(panic))
+                                    })
+                                    .and_then(|result| result);
                                 if let Err(error) = result {
                                     worker.errors.lock().unwrap().push(error.clone());
-                                    failures.fail(error);
+                                    failures.fail(error.into());
                                 }
                             });
                             Ok(())
@@ -825,7 +819,7 @@ impl DynPlugin for ModelProviderPlugin {
                     }),
                 )
                 .await?;
-            ctx.provide_at(self.progress.clone(), service.progress.clone())?;
+            ctx.provide_at(self.service.clone(), service)?;
             Ok(Effect::Done)
         })
     }

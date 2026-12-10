@@ -1,12 +1,6 @@
-//! Terminal capability and background detection (ports of
-//! `detectTerminalCapability` and `terminal-appearance.ts`). Both are decided
-//! once, before the first line is written: committed scrollback cannot be
-//! repainted.
-
 use super::palette::{Appearance, ColorMode};
 use std::collections::HashMap;
 
-/// OKLCH lightness above which a background takes the light palette.
 const LIGHT_THRESHOLD_L: f64 = 0.66;
 
 pub type Env = HashMap<String, String>;
@@ -27,7 +21,6 @@ const TRUECOLOR_PROGRAMS: [&str; 9] = [
     "windows_terminal",
 ];
 
-/// Colour depth from the environment.
 pub fn color_mode(env: &Env, is_tty: bool) -> ColorMode {
     if !is_tty {
         return ColorMode::TrueColor;
@@ -54,7 +47,6 @@ pub fn color_mode(env: &Env, is_tty: bool) -> ColorMode {
     ColorMode::Ansi16
 }
 
-/// `DIM_TERMINAL_APPEARANCE=light|dark`; anything else is ignored.
 pub fn appearance_from_override(env: &Env) -> Option<Appearance> {
     let value = env
         .get("DIM_TERMINAL_APPEARANCE")
@@ -68,8 +60,6 @@ pub fn appearance_from_override(env: &Env) -> Option<Appearance> {
     }
 }
 
-/// `COLORFGBG` is `fg;bg` (sometimes `fg;<extra>;bg`); only the trailing
-/// background index counts: 0-6 and 8 dark, 7 and 9-15 light.
 pub fn appearance_from_colorfgbg(env: &Env) -> Option<Appearance> {
     let raw = env.get("COLORFGBG")?;
     let last = raw.split(';').next_back()?.trim();
@@ -87,7 +77,6 @@ pub fn appearance_from_colorfgbg(env: &Env) -> Option<Appearance> {
     })
 }
 
-/// OKLCH lightness of an `#rrggbb` colour.
 pub fn background_lightness(hex: &str) -> f64 {
     let value = hex.trim_start_matches('#');
     let channel = |i: usize| {
@@ -113,9 +102,6 @@ pub fn appearance_for_background(hex: &str) -> Appearance {
     }
 }
 
-/// Parses one OSC 11 report body (`rgb:RRRR/GGGG/BBBB`, any hex width per
-/// channel, optional alpha) into `#rrggbb`. Each channel is scaled by its own
-/// width, so a 4-bit terminal does not read as near-black.
 pub fn parse_background_report(body: &str) -> Option<String> {
     let rest = body
         .strip_prefix("rgb:")
@@ -136,7 +122,6 @@ pub fn parse_background_report(body: &str) -> Option<String> {
     Some(out)
 }
 
-/// Resolution order: override, OSC 11 report, `COLORFGBG`, dark.
 pub fn resolve_appearance(
     env: &Env,
     osc11_background: Option<&str>,

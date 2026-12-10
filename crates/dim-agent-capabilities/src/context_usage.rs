@@ -4,9 +4,10 @@ use crate::{
     tool_registry::ToolRegistry,
 };
 use dim_agent_runtime::{
-    AgentError, BranchLifecycle, Dispatcher, Names, QueryFilter, QueryOperand, QueryOrder,
-    QueryOrderKey, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Result,
-    Timeline, TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
+    AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, Names, QueryFilter,
+    QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage, QueryPick, QuerySelect,
+    QuerySpec, QueryValue, Result, Timeline, TimelineQuery, TimelineQueryDirection,
+    TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::FutureExt;
@@ -163,9 +164,6 @@ struct CounterConfiguration {
     control_identity: Option<String>,
     #[serde(default)]
     configured_tools: Option<bool>,
-    /// Whether this counter folds provider response record bytes into its
-    /// message contribution. Absent and false for statistics written before
-    /// the split.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     replays_provider_output: bool,
     algorithm: String,
@@ -416,8 +414,6 @@ fn total(summary: &Summary, replays: bool) -> Result<Contribution> {
     }
 }
 
-/// The provider response record bytes of the active context: the cumulative
-/// gross replay bytes less the removed prefix plus the replacement.
 fn replay_bytes(summary: &Summary) -> Result<u64> {
     match &summary.compression {
         Some(compression) => summary
@@ -578,9 +574,6 @@ fn reading(
     })
 }
 
-/// The usage of the retained history under one counter: every entry's
-/// contribution and the replacement of the compaction in effect. The caller
-/// adds the configuration's fixed contribution and the request estimate.
 fn history_summary(
     history: &[crate::history::HistoryEntry],
     compaction: Option<&AgentEvent>,
@@ -1164,7 +1157,6 @@ impl ContextUsage {
         reading(through, &summary, None, 0.)
     }
 
-    /// The position of the last model request at or before `through`.
     async fn request_position(&self, through: u64) -> Result<Option<u64>> {
         let reply = self
             .timeline
@@ -1207,7 +1199,6 @@ impl ContextUsage {
         })
     }
 
-    /// The tools the last model request at or before `through` declared.
     async fn request_tools(&self, through: u64) -> Result<Option<Vec<ToolDefinition>>> {
         let reply = self
             .timeline
@@ -1264,14 +1255,15 @@ impl ContextUsage {
         let sources = self.registry.sources();
         let versions = fingerprint(
             &sources
+                .0
                 .iter()
-                .map(|source| (&source.key, &source.version))
+                .filter_map(|(key, status)| status.adopted.as_ref().map(|version| (key, version)))
                 .collect::<Vec<_>>(),
         )?;
         let (identity, cached_tools) = match self.request_position(through).await? {
             Some(sequence) => (format!("request:{sequence}"), None),
             None => {
-                let tools = self.registry.visible_definitions();
+                let tools = self.registry.visible_declarations();
                 let identity = format!("live:{}", fingerprint(&tools)?);
                 (identity, Some(tools))
             }
@@ -1370,41 +1362,32 @@ impl ContextUsage {
             tokio::select! {
                 changed = progress.changed() => changed.map_err(|_| ContextOpError::Read(AgentError::Closed("ContextUsage".into())))?,
                 _ = cancel.cancelled() => return Err(ContextOpError::Model(HostError::Cancelled("Usage read cancelled".into()))),
-                _ = self.cancel.cancelled() => return Err(ContextOpError::Read(AgentError::Closed("ContextUsage".into()))),
+                _ = self.cancel.cancelled() => {
+                    return Err(ContextOpError::Read(if self.branch.phase() >= BranchPhase::Closing {
+                        AgentError::Closed("ContextUsage".into())
+                    } else {
+                        AgentError::Reloading(CAPABILITY_RELOADING.into())
+                    }));
+                }
                 _ = self.branch.closing() => return Err(ContextOpError::Read(AgentError::Closed("ContextUsage".into()))),
             }
         }
     }
 
     async fn delivery(&self, sequence: u64) -> Result<()> {
-        let mut delivered = self.dispatcher.watch();
-        loop {
-            let progress = delivered.borrow_and_update().clone();
-            if let Some(error) = progress.failure {
-                return Err(error);
-            }
-            if progress.sequence >= sequence {
-                return Ok(());
-            }
-            tokio::select! {
-                changed = delivered.changed() => changed.map_err(|_| fault("usage delivery closed"))?,
-                _ = self.cancel.cancelled() => return Err(AgentError::Closed("ContextUsage".into())),
-                _ = self.branch.closing() => return Err(AgentError::Closed("ContextUsage".into())),
-            }
+        tokio::select! {
+            result = self.dispatcher.reached(sequence) => result.map_err(AgentError::from)?,
+            _ = self.cancel.cancelled() => return Err(AgentError::Closed("ContextUsage".into())),
+            _ = self.branch.closing() => return Err(AgentError::Closed("ContextUsage".into())),
         }
+        Ok(())
     }
 
     async fn publication(&self, sequence: u64) -> Result<()> {
-        let mut published = self.timeline.watch();
-        while published.borrow_and_update().0 < sequence {
-            if let Some(error) = self.timeline.failure() {
-                return Err(error);
-            }
-            tokio::select! {
-                changed = published.changed() => changed.map_err(|_| fault("publication channel closed"))?,
-                _ = self.cancel.cancelled() => return Err(AgentError::Closed("ContextUsage".into())),
-                _ = self.branch.closing() => return Err(AgentError::Closed("ContextUsage".into())),
-            }
+        tokio::select! {
+            result = self.timeline.published(sequence) => result.map_err(AgentError::from)?,
+            _ = self.cancel.cancelled() => return Err(AgentError::Closed("ContextUsage".into())),
+            _ = self.branch.closing() => return Err(AgentError::Closed("ContextUsage".into())),
         }
         Ok(())
     }
@@ -1441,7 +1424,7 @@ impl ContextUsage {
                 .expect("usage numeric key"),
             )));
         }
-        let written = self.timeline.append_batch_registered(drafts, |_| Ok(()))?;
+        let written = self.timeline.append_batch(drafts)?;
         let last = written.last().expect("numeric result");
         self.publication(last.sequence).await?;
         machine.result = last.sequence;
@@ -1557,21 +1540,21 @@ impl DynPlugin for ContextUsagePlugin {
             if owner.resolver.0.is_some() {
                 let initial = owner.timeline.sequence();
                 let notify = owner.clone();
-                owner.dispatcher.subscribe(
+                owner.dispatcher.listen(
                     ctx,
-                    "ContextUsage",
-                    &[
-                        "context/configured",
-                        "input/consumed",
-                        "step/model-output-end",
-                        "step/tool-result",
-                        "context/compaction",
-                        "model/usage",
-                        "context/prepare",
-                        "model/call",
-                        "turn/end",
+                    "ContextUsage".to_owned(),
+                    vec![
+                        "context/configured".to_owned(),
+                        "input/consumed".to_owned(),
+                        "step/model-output-end".to_owned(),
+                        "step/tool-result".to_owned(),
+                        "context/compaction".to_owned(),
+                        "model/usage".to_owned(),
+                        "context/prepare".to_owned(),
+                        "model/call".to_owned(),
+                        "turn/end".to_owned(),
                     ],
-                    move |event| {
+                    Arc::new(move |event| {
                         let owner = notify.clone();
                         Box::pin(async move {
                             owner.associate(&event);
@@ -1582,7 +1565,7 @@ impl DynPlugin for ContextUsagePlugin {
                             owner.wake.notify_one();
                             Ok(())
                         })
-                    },
+                    }),
                 )?;
                 let task = owner.clone();
                 owner.tasks.spawn(async move {
@@ -1610,7 +1593,7 @@ impl DynPlugin for ContextUsagePlugin {
                         task.errors.lock().unwrap().push(error.clone());
                         task.progress
                             .send_modify(|progress| progress.error = Some(error.clone()));
-                        task.dispatcher.fail(error);
+                        task.dispatcher.fail(error.into());
                     }
                 });
             }

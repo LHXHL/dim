@@ -1,4 +1,3 @@
-//! Offline, one-time import of the current native SQLite Session store.
 use super::{PostgresStorage, append_batch, db_error, insert_root, save_snapshot};
 use crate::storage::{
     STORE_FORMAT, SqliteStorage, SqliteTimelineStore, backup::lock_database, binding,
@@ -19,8 +18,6 @@ struct Table {
     values: fn(&Row<'_>) -> rusqlite::Result<Parameters>,
 }
 
-// The two formats share these record fields. Keep the mapping explicit, including
-// SQLite integers which become PostgreSQL booleans or protocol versions (int4).
 macro_rules! table {
     ($name:ident, $key:literal, $($field:ident : $ty:ty $(=> $convert:path)?),+) => {
         Table {
@@ -58,9 +55,6 @@ const TABLES: &[Table] = &[
 const CATALOG: Table = table!(session_catalog, "session_id",
     session_id: String, updated_at_ms: i64, preview: Option<String> => String::into_bytes, cwd: String);
 
-/// Computes the retry identity over the same pinned read snapshot the import uses.
-/// Native content and snapshots are included. Settings, providers, SQLite page layout
-/// and rebuildable search indexes have no bearing on the completed Session import.
 fn fingerprint(connection: &mut Connection) -> Result<String> {
     let mut hash = Sha256::new();
     let timelines = [
@@ -95,6 +89,11 @@ fn fingerprint(connection: &mut Connection) -> Result<String> {
                         hash.update((text.len() as u64).to_be_bytes());
                         hash.update(text);
                     }
+                    ValueRef::Blob(blob) => {
+                        hash.update([3]);
+                        hash.update((blob.len() as u64).to_be_bytes());
+                        hash.update(blob);
+                    }
                     _ => return Err(error("Unexpected SQLite field type in the Session import")),
                 }
             }
@@ -103,7 +102,6 @@ fn fingerprint(connection: &mut Connection) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-/// Copies one explicitly mapped record type in bounded pages from the immutable read snapshot.
 async fn copy_table(
     db: &Arc<SqliteStorage>,
     tx: &Transaction<'_>,
@@ -173,7 +171,6 @@ async fn copy_timeline(
             .or_insert_with(Vec::new)
             .push(branch);
     }
-    // A parent's branch/create facts insert each child's directory, including empty branches.
     let mut pending = by_parent.remove(&None).unwrap_or_default();
     while let Some(branch) = pending.pop() {
         let key = TimelineKey {
@@ -277,7 +274,6 @@ async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &Path) ->
     let mut tx = client.transaction().await.map_err(db_error)?;
     let mut version = pg.checked_format(&tx).await?;
     if version.is_none() {
-        // A pending local binding must name an identity that survives a failed transfer.
         pg.admit_format(&tx, version).await?;
         tx.commit().await.map_err(db_error)?;
         pg.initialized.get_or_init(|| ());
@@ -320,8 +316,6 @@ async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &Path) ->
             "PostgreSQL already contains Session data; import requires an empty store",
         ));
     }
-    // Under the target lock, an empty target without a receipt proves a previous
-    // import did not commit. Its pending state can now be cleared for retry.
     binding::clear_pending_import(path)?;
     let digest = db.run_read(fingerprint).await?;
     pg.admit_format(&tx, version).await?;
@@ -365,8 +359,6 @@ pub(crate) async fn import_postgres(database: &Path, pg: &PostgresStorage) -> Re
     Ok(count)
 }
 
-/// Copies or confirms the target snapshot while the caller holds the source lease.
-/// The caller must finish the local binding before reporting a successful cutover.
 pub(in crate::storage) async fn import_locked(path: &Path, pg: &PostgresStorage) -> Result<i64> {
     binding::check_import(path, pg.store_id())?;
     let (db, format) = SqliteStorage::open_read_only(path.to_path_buf())?;

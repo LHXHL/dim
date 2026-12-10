@@ -1,7 +1,3 @@
-//! A manual run (`schedule.run_now`) through a real App Server: the window
-//! launches a non-interactive Session, writes one input to its `main` branch,
-//! and settles `delivered` with the authority the Session received. Nothing
-//! follows the launched Session after the write (§3.2).
 use dim_agent_capabilities::{defaults, history::HistoryRenderer, host::*};
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_agent_scheduler::install;
@@ -17,7 +13,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Replies with queued tool batches, then with text; keeps every request.
 #[derive(Default)]
 struct Script {
     batches: Mutex<VecDeque<Vec<ToolCall>>>,
@@ -74,8 +69,6 @@ impl ModelDriver for Script {
     }
 }
 
-/// A selected model, as the App Server's profile needs before a Session runs.
-/// The scripted model answers every request, so the endpoint is never called.
 async fn select_model(client: &mut Client) {
     client
         .rpc(
@@ -184,8 +177,6 @@ async fn a_manual_run_launches_a_session_writes_one_input_and_settles_delivered(
     assert!(run["deadline_at"].is_string(), "{run}");
     assert_eq!(run["policy"]["preset"], "read-only", "{run}");
 
-    // The record is settled by the write; the launched Session consumes the
-    // input on its own, so the model sees it only once that turn runs.
     client
         .rpc(
             "session.idle",

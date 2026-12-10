@@ -1,7 +1,3 @@
-//! The `schedule` tool through a real App Server: a scripted model calls the
-//! tool from a Session, the process owner saves a `session` target at that
-//! branch, a due window writes one input there, and the declarations and
-//! refusals are as the design states (A.2, §5.1).
 use dim_agent_capabilities::{defaults, history::HistoryRenderer, host::*};
 use dim_agent_runtime::{AgentBuilder, AgentConfig, CollaborationRole, SessionConfig};
 use dim_agent_scheduler::install;
@@ -18,7 +14,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Replies with queued tool batches, then with text; keeps every request.
 #[derive(Default)]
 struct Script {
     batches: Mutex<VecDeque<Vec<ToolCall>>>,
@@ -58,9 +53,6 @@ impl Script {
             })
         })
     }
-    /// The user texts of the first request recorded after the first `count`
-    /// that carries `marker`. A run id is written by its own delivery only, so
-    /// that request is the delivered turn's.
     fn delivered_turn(&self, count: usize, marker: &str) -> Option<Vec<String>> {
         self.requests
             .lock()
@@ -96,8 +88,6 @@ impl ModelDriver for Script {
         _: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
         Box::pin(async move {
-            // Recorded and claimed in one step: a recorded request has already
-            // taken its batch, whatever else is pushed for later Sessions.
             let (id, batch) = {
                 let mut requests = self.requests.lock().unwrap();
                 requests.push(request);
@@ -151,8 +141,6 @@ async fn wait_for(description: &str, mut check: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("timed out waiting for {description}"));
 }
 
-/// A selected model, as the App Server's profile needs before a Session runs.
-/// The scripted model answers every request, so the endpoint is never called.
 async fn select_model(client: &mut Client) {
     client
         .rpc(
@@ -191,8 +179,6 @@ async fn create_session(client: &mut Client, home: &Path, interactive: bool) -> 
     created["sessionId"].as_str().unwrap().to_owned()
 }
 
-/// The protocol sentences §5.1 puts in the `schedule` declaration.
-/// The `dim-scheduler` guide entry's own sentence (design §5.2).
 const GUIDE_ENTRY: &str = "a scheduled job's saved prompt, delivered when the job runs";
 
 const PROTOCOL_SENTENCES: [&str; 4] = [
@@ -545,7 +531,6 @@ async fn the_schedule_tool_saves_jobs_for_interactive_sessions_only() {
     })
     .await;
 
-    // The tool cannot name a target, a model, an Agent or a policy.
     model.push(vec![call(
         "c3",
         json!({"action": "update", "job_id": job_id,
@@ -571,8 +556,6 @@ async fn the_schedule_tool_saves_jobs_for_interactive_sessions_only() {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 15: a Collaboration member Session is refused too, even
-/// when it is interactive and its model asks the tool directly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_schedule_tool_is_refused_in_a_member_session() {
     let home = tempfile::tempdir().unwrap();
@@ -635,8 +618,6 @@ async fn the_schedule_tool_is_refused_in_a_member_session() {
     server.join().await.unwrap();
 }
 
-/// The text one delivered input carries, read from its branch by the event id
-/// the delivery reports: the marker block and the prompt, in that order.
 async fn delivered_input(client: &mut Client, session_id: &str, input_id: &str) -> Option<String> {
     let mut after = 0;
     let mut through = None;
@@ -670,10 +651,6 @@ async fn delivered_input(client: &mut Client, session_id: &str, input_id: &str) 
     Some(text)
 }
 
-/// The `description` member of [`SchedulerTexts`] is what the `schedule`
-/// declaration carries: a profile that replaces the description changes the
-/// declaration and nothing else (design §5.1, model-prompts §8.1). The
-/// evaluation's two arms differ only through this member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_factory_description_replaces_the_declaration() {
     let home = tempfile::tempdir().unwrap();

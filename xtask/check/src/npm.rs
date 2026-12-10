@@ -1,17 +1,3 @@
-//! The committed `package-lock.json` files of the runtime's plugins.
-//!
-//! A plugin's tree is installed with `npm ci --ignore-scripts`, so the lock is
-//! what ships: it carries this npm's lockfile version, its root entry repeats
-//! the manifest it was resolved for as npm normalizes it, every exact pin
-//! matches the version npm resolves for it, and every entry has an `integrity`
-//! and no install script.
-//!
-//! A name may be declared in more than one member with a different spec. npm
-//! resolves one edge per name: `_loadDeps` and `#loadDepType` in
-//! `@npmcli/arborist/lib/node.js` load the members in a fixed order and let a
-//! later one replace an earlier one's edge, so the last member that declares a
-//! name — `devDependencies` counting only at the root — is the edge npm
-//! resolves for it.
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -19,22 +5,16 @@ use std::path::{Path, PathBuf};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const LOCKFILE_VERSION: u64 = 3;
-/// The manifest members npm resolves into the lock's root entry.
 const ROOT_MEMBERS: [&str; 4] = [
     "dependencies",
     "devDependencies",
     "optionalDependencies",
     "peerDependencies",
 ];
-/// The manifest fields the lock's root entry repeats.
 const ROOT_FIELDS: [&str; 2] = ["name", "version"];
-/// The members `_loadDeps` loads, in its order, minus `peerDependencies`: a
-/// peer loads first, so any of these replaces it for the same name.
 const EDGE_MEMBERS: [&str; 2] = ["dependencies", "optionalDependencies"];
-/// The same order for the root, where `_loadDeps` also loads `devDependencies`.
 const ROOT_EDGE_MEMBERS: [&str; 3] = ["dependencies", "optionalDependencies", "devDependencies"];
 
-/// Every plugin directory that has a lock, sorted.
 fn locks(root: &Path) -> Result<Vec<PathBuf>> {
     let directory = root.join("runtime/plugins");
     let mut found = Vec::new();
@@ -49,7 +29,6 @@ fn locks(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// The version a lock spec pins exactly, or `None` for a range npm resolves.
 fn exact(spec: &str) -> Option<&str> {
     let mut parts = spec.split('.');
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
@@ -63,11 +42,6 @@ fn exact(spec: &str) -> Option<&str> {
     }
 }
 
-/// The manifest as npm's `optionalDedupe` step leaves it: a name that
-/// `optionalDependencies` also declares leaves `dependencies`, because npm
-/// resolves the optional spec (`@npmcli/package-json/lib/normalize.js`;
-/// `@npmcli/arborist/lib/arborist/load-virtual.js` reads a lock root the same
-/// way, deleting every optional name from its `dependencies`).
 fn npm_normalized(manifest: &Value) -> Value {
     let mut normalized = manifest.clone();
     let optional: BTreeSet<String> = manifest
@@ -84,7 +58,6 @@ fn npm_normalized(manifest: &Value) -> Value {
     normalized
 }
 
-/// One member of a manifest or lock root, absent members as empty.
 fn members(entry: &Value, member: &str) -> BTreeMap<String, Value> {
     entry
         .get(member)
@@ -166,7 +139,6 @@ fn check_lock(lock_path: &Path, errors: &mut Vec<String>) {
             ));
         }
     }
-    // An exact pin must be the version npm installs for the edge it resolves.
     for (name, entry) in entries {
         let holder = if name.is_empty() {
             "the root"
@@ -196,9 +168,6 @@ fn check_lock(lock_path: &Path, errors: &mut Vec<String>) {
     }
 }
 
-/// The edge npm resolves for each name of `entry`: the spec of the last member
-/// in `order` that declares the name, because loading a member replaces the
-/// edge an earlier one made.
 fn effective_edges<'a>(entry: &'a Value, order: &[&str]) -> BTreeMap<String, &'a Value> {
     let mut edges = BTreeMap::new();
     for member in order {
@@ -214,9 +183,6 @@ fn effective_edges<'a>(entry: &'a Value, order: &[&str]) -> BTreeMap<String, &'a
     edges
 }
 
-/// The version npm installs for `dependency` of the entry at `holder`: the
-/// nearest `node_modules/<dependency>` from the holder's directory up to the
-/// root, the walk npm makes when it resolves a dependency.
 fn installed<'a>(
     entries: &'a serde_json::Map<String, Value>,
     holder: &str,
@@ -269,7 +235,6 @@ pub fn check(root: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// A plugin tree whose manifest and lock agree, under a fresh directory.
     fn agreeing(name: &str) -> PathBuf {
         let root =
             std::env::temp_dir().join(format!("dim-xtask-npm-{name}-{}", std::process::id()));
@@ -293,7 +258,6 @@ mod tests {
         root
     }
 
-    /// The lock file of the tree `root`, rewritten with `edit`.
     fn rewrite(root: &Path, edit: impl FnOnce(&mut Value)) {
         let path = root.join("runtime/plugins/example/package-lock.json");
         let mut lock: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -301,8 +265,6 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&lock).unwrap()).unwrap();
     }
 
-    /// A plugin tree with two copies of `b`: 2.0.0 at the top level and 1.0.0
-    /// nested under `a`, which pins the nested one.
     fn nested(name: &str) -> PathBuf {
         let root = agreeing(name);
         let plugin = root.join("runtime/plugins/example");
@@ -331,9 +293,6 @@ mod tests {
         error
     }
 
-    /// A plugin tree whose manifest declares `manifest` and whose lock root
-    /// repeats `root`, as npm writes it, with `installed` as its
-    /// `node_modules/` entries.
     fn overlapping(name: &str, manifest: &str, root: &str, installed: &[(&str, &str)]) -> PathBuf {
         let tree = agreeing(name);
         std::fs::write(tree.join("runtime/plugins/example/package.json"), manifest).unwrap();
@@ -351,7 +310,6 @@ mod tests {
         tree
     }
 
-    /// A plugin tree whose manifest and lock are `manifest` and `lock`.
     fn tree_with(name: &str, manifest: &str, lock: &str) -> PathBuf {
         let tree = agreeing(name);
         let plugin = tree.join("runtime/plugins/example");
@@ -453,13 +411,6 @@ mod tests {
             "{error}"
         );
     }
-
-    // npm 11.19.0 wrote these manifests and locks with `npm install
-    // --package-lock-only --ignore-scripts`, offline from local tarballs of
-    // `is-number` at 6.0.0 and 7.0.0 and of a `holder` that declares both, and
-    // `npm ci --ignore-scripts` accepted each lock. The drift case starts from
-    // npm's lock for the same manifest and moves the installed version to the
-    // pin npm did not take.
 
     #[test]
     fn a_dev_overlap_is_checked_against_the_dev_pin_npm_resolves() {

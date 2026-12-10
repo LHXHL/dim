@@ -12,7 +12,6 @@ impl Counter {
         self.0.fetch_add(1, Ordering::SeqCst) + 1
     }
 }
-/// Registers this crate's names: `counter` is a branch service.
 pub fn register_names(catalog: &mut names::ServiceCatalog) {
     names::register::<Counter>(catalog, Some(BRANCH_GROUP));
 }

@@ -43,7 +43,9 @@ impl DynPlugin for ToolMethodsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let tree = ctx.require_at(&self.tree)?;
-            ctx.require_at(&self.methods)?.register(
+            let methods = ctx.require_at(&self.methods)?;
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 "session.tool",
                 vec![MethodDecl::new(
@@ -145,8 +147,11 @@ impl DynPlugin for ToolMethodsPlugin {
                                     unreachable!("configured tool fields")
                                 };
                                 let mcp = rows.first().and_then(|row| {
-                                    let [names, servers, originals]: [_; 3] =
-                                        row.values.clone().try_into().expect("tool identity fields");
+                                    let [names, servers, originals]: [_; 3] = row
+                                        .values
+                                        .clone()
+                                        .try_into()
+                                        .expect("tool identity fields");
                                     let names = match names {
                                         QueryValue::Missing => return None,
                                         QueryValue::Elements { values } => values,
@@ -178,11 +183,9 @@ impl DynPlugin for ToolMethodsPlugin {
                                         }
                                         let server = servers.get(index).and_then(&text);
                                         let original = originals.get(index).and_then(&text);
-                                        return server
-                                            .zip(original)
-                                            .and_then(|(server, tool)| {
-                                                McpToolIdentity::new(server, tool)
-                                            });
+                                        return server.zip(original).and_then(|(server, tool)| {
+                                            McpToolIdentity::new(server, tool)
+                                        });
                                     }
                                     None
                                 });

@@ -1,6 +1,3 @@
-//! `session.keys`: the live keyed blocks of a branch segment (keyed-blocks
-//! §2 and §3), read over the v3 wire.
-
 use super::*;
 use dim_agent_capabilities::context_block;
 use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
@@ -16,8 +13,6 @@ const PARENT_KEY: &str = "page:parent";
 const EARLY_KEY: &str = "page:early";
 const REPLACED_KEY: &str = "page:replaced";
 const RETIRED_KEY: &str = "page:retired";
-/// Mirrors `connection::tree::{KEYS_PAGE, REPLY_FRAME_BYTES}`: the flow test
-/// cannot see the private constants.
 const KEYS_PAGE: usize = 256;
 const REPLY_FRAME_BYTES: usize = 16 * 1024 * 1024 - 64 * 1024;
 
@@ -36,8 +31,6 @@ fn message(blocks: Vec<InputBlock>, text: &str) -> InputMessageData {
     }
 }
 
-/// Commits the input without starting a turn: the read projects facts, so a
-/// flow test can write many inputs without running a model turn for each.
 fn appended(blocks: Vec<InputBlock>) -> InputMessageData {
     InputMessageData {
         blocks,
@@ -76,9 +69,6 @@ fn entry(key: &str, event: &dim_agent_types::AgentEvent, text: &str) -> Value {
     json!({"key":key,"sequence":event.sequence,"inputId":event.id,"text":text})
 }
 
-/// A branch with two keys set in one input, then one retired, then one set
-/// again: the reply is the newest live block per key, ascending by the
-/// carrying input's sequence and by block order inside one input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keys_reply_the_newest_live_block_of_each_key_in_sequence_order() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -185,9 +175,6 @@ async fn keys_reply_the_newest_live_block_of_each_key_in_sequence_order() {
     );
 }
 
-/// `input/deleted` on the input that wrote a key: its blocks never take
-/// effect, so the key falls back to the newest block that is still live
-/// (here the older objective) and a key with no earlier live block is absent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_input_leaves_the_key_at_its_earlier_live_block_or_absent() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -254,7 +241,10 @@ async fn a_deleted_input_leaves_the_key_at_its_earlier_live_block_or_absent() {
         )
         .await
         .unwrap();
-    let queue = session.service::<InputQueue>("main").unwrap();
+    let queue = session
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
     let outcome = queue
         .withdraw(InputWithdrawData {
             input_id: held.id.clone(),
@@ -293,8 +283,6 @@ async fn a_deleted_input_leaves_the_key_at_its_earlier_live_block_or_absent() {
     );
 }
 
-/// A fork's `main` and a child branch both exclude the parent's keys: the
-/// scan stops at `session/forked` and at `branch/start`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fork_and_a_child_branch_carry_no_parent_keys() {
     let store = super::deletion::Store::new();
@@ -393,9 +381,6 @@ async fn a_fork_and_a_child_branch_carry_no_parent_keys() {
     );
 }
 
-/// The scan advances by sequence across pages: keys set below the first page
-/// are found, a replace and a retire above it win, and the opening met on a
-/// later page stops the walk before the fork's copied facts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_scan_advances_pages_and_stops_at_the_opening() {
     let store = super::deletion::Store::new();
@@ -423,8 +408,6 @@ async fn the_scan_advances_pages_and_stops_at_the_opening() {
     let fork_id = forked["result"]["sessionId"].as_str().unwrap().to_owned();
     let fork = agent.get_session(&fork_id).unwrap();
 
-    // The early keys sit below the first page; each filler carries its own
-    // key, so an input the walk skips shows up as a missing key.
     let early = fork
         .input(
             appended(vec![
@@ -454,8 +437,6 @@ async fn the_scan_advances_pages_and_stops_at_the_opening() {
         )
         .await
         .unwrap();
-    // The read stops at the published head: let the Dispatcher reach the
-    // committed tail before reading.
     fork.idle("main").await.unwrap();
 
     let through = fork.sequence("main").unwrap();
@@ -500,8 +481,6 @@ async fn the_scan_advances_pages_and_stops_at_the_opening() {
     );
 }
 
-/// `through` pins the projection: a read before a later change returns the
-/// older value, and a position past the head is invalid input, never a clamp.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn through_pins_the_projection_and_a_future_position_is_invalid() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -575,7 +554,6 @@ async fn through_pins_the_projection_and_a_future_position_is_invalid() {
     );
 }
 
-/// The read is v3 only, like `session.history`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_v2_connection_cannot_read_keys() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -588,8 +566,6 @@ async fn a_v2_connection_cannot_read_keys() {
     assert_eq!(reply["error"]["data"]["appError"], "unknown_method");
 }
 
-/// An ended line is served from the tree at its fixed head: the same entries
-/// the open line folded, now read through `HistoryRead::Ended`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ended_line_is_served_at_its_fixed_head() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -667,8 +643,6 @@ async fn an_ended_line_is_served_at_its_fixed_head() {
     );
 }
 
-/// Every key retired answers like an empty branch, and a branch above the
-/// live-key cap fails `too_many_keys` instead of truncating live state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retired_branches_are_empty_and_above_the_cap_is_too_many_keys() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -724,9 +698,6 @@ async fn retired_branches_are_empty_and_above_the_cap_is_too_many_keys() {
     );
 }
 
-/// A reply above the reply-frame bound is the `keys_too_large` application
-/// error on a connection that keeps serving; a reply just under the bound is
-/// delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reply_above_the_frame_bound_fails_and_the_connection_survives() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -734,7 +705,6 @@ async fn a_reply_above_the_frame_bound_fails_and_the_connection_survives() {
     let id = create_session(&mut client, json!([])).await;
     let session = server.agent().unwrap().get_session(&id).unwrap();
 
-    // Neither input alone reaches the bound; together they do.
     let half = REPLY_FRAME_BYTES / 2 + 1024 * 1024;
     for (key, byte) in [("large:a", "a"), ("large:b", "b")] {
         let text = byte.repeat(half);
@@ -779,10 +749,6 @@ async fn a_reply_above_the_frame_bound_fails_and_the_connection_survives() {
     );
 }
 
-/// The read equals the model baseline at a quiescent point, by key: the same
-/// key, the same source input id and the same text bytes. This is the reason
-/// the projection is trustworthy: what a client folds from the branch's live
-/// keyed blocks is what the model is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_read_equals_the_model_baseline_at_a_quiescent_point() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -790,8 +756,6 @@ async fn the_read_equals_the_model_baseline_at_a_quiescent_point() {
     let id = create_session(&mut client, json!([])).await;
     let session = server.agent().unwrap().get_session(&id).unwrap();
 
-    // The keyed sequence of checkpoint_projection's replay test: set two
-    // keys, retire one, then replace the other. Every input is consumed.
     let inputs = [
         (
             vec![goal("<live>a</live>", "a"), goal("<live>b</live>", "b")],
@@ -877,11 +841,6 @@ async fn the_read_equals_the_model_baseline_at_a_quiescent_point() {
         baseline_map.keys().collect::<Vec<_>>(),
         "both sides report the same live keys"
     );
-    // The reply names the `input/message` event that carried the block; the
-    // renderer names the `input/consumed` event that placed it in the
-    // baseline (`render_input` receives the consumed event, history.rs:855,
-    // :1046). Both ids are the same input fact, one event apart in the
-    // Timeline.
     let consumed_event = |input_id: &str| {
         events
             .iter()
@@ -913,9 +872,6 @@ const GOAL_STATE: &str = "goal:state";
 const GOAL_STATE_TEXT: &str = "<dim-goal kind=\"state\" status=\"paused\" reason=\"user\" after=\"1\" branch=\"main\">\nThe goal for branch main is paused.\n</dim-goal>";
 const GOAL_CLEARED_TEXT: &str = "<dim-goal kind=\"state\" status=\"cleared\" after=\"2\" branch=\"main\">\nThe goal for branch main is not in effect.\n</dim-goal>";
 
-/// Goal contributes one key (Goal.md §2, keyed-blocks §2): the newest live
-/// `goal:state` record is the branch's entry, and a retired record removes it.
-/// A client reads the goal from the same projection as every other key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keys_carry_the_goal_state_record_and_its_retirement() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -933,8 +889,6 @@ async fn keys_carry_the_goal_state_record_and_its_retirement() {
         [entry(GOAL_STATE, &state, GOAL_STATE_TEXT)],
         "the live state record is the goal:state entry"
     );
-    // A read fixed before the record sees no entry: the projection is the
-    // facts up to the read's through.
     let before = read_keys(
         &mut client,
         &id,
@@ -944,7 +898,6 @@ async fn keys_carry_the_goal_state_record_and_its_retirement() {
     .await;
     assert!(entries(&before).is_empty(), "{before:#?}");
 
-    // Retiring the key removes the entry; history still carries the block.
     let cleared = session
         .input(
             appended(vec![retired(GOAL_CLEARED_TEXT, GOAL_STATE)]),
@@ -954,8 +907,6 @@ async fn keys_carry_the_goal_state_record_and_its_retirement() {
         .unwrap();
     let reply = read_keys(&mut client, &id, "main", json!({})).await;
     assert!(entries(&reply).is_empty(), "a retired record lists no key");
-    // A read fixed just before the retirement still lists the record: the
-    // entry ends because the key is retired, not because history changed.
     let cut = read_keys(
         &mut client,
         &id,

@@ -13,7 +13,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Model changed; reopen /effort to choose its reasoning effort." => {
             "모델이 변경되었습니다. /effort를 다시 열어 추론 강도를 선택하세요."
         }
-        // prompts.rs: exit confirmation
         "The agent is still running." => "에이전트 실행 중",
         "AskUser is waiting for an answer." => "AskUser 답변 대기 중",
         "A permission request is waiting." => "권한 요청 대기 중",
@@ -24,7 +23,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y exit · n stay · ←→ move · enter confirm" => {
             "y 종료 · n 취소 · ←→ 이동 · enter 확인"
         }
-        // upgrade_dialog.rs
         "Update available" => "업데이트 있음",
         "Version {latest} is available (you have {current})." => {
             "{latest} 버전 출시 (현재 {current})"
@@ -46,7 +44,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Skipped {version}." => "{version} 건너뜀.",
         "Close" => "닫기",
         "←→ move · Enter confirm · Esc close" => "←→ 이동 · Enter 확인 · Esc 닫기",
-        // prompts.rs: permission request
         "Permission required" => "권한 필요",
         "Allow once" => "한 번 허용",
         "Allow always" => "항상 허용",
@@ -79,7 +76,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Permission on branch {branch}" => "브랜치 {branch} 권한",
         "Sending answer…" => "답변 전송 중…",
         "Question not ready; press Enter to send again" => "질문 준비 안 됨, Enter로 재전송",
-        // prompts.rs: AskUser
         "Confirm" => "확인",
         "Enter save · Esc back" => "Enter 저장 · Esc 뒤로",
         "Enter submit · 1-9 edit · Tab/←→ back · / commands · Esc decline" => {
@@ -96,7 +92,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Type your own answer" => "직접 답변 입력",
         "Review your answers and press Enter to submit." => "답변 확인 후 Enter로 제출",
         "Not answered" => "답변 안 함",
-        // approvals_panel.rs
         "Tool Approvals" => "도구 승인",
         "Approval" => "승인",
         "Ask" => "확인",
@@ -122,7 +117,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Full access reduces confirmation prompts and can run sensitive actions, file changes, or external commands directly. Use it only when you trust the current task." => {
             "확인 단계를 줄이고 민감한 작업, 파일 변경, 외부 명령을 바로 실행 가능. 현재 작업을 신뢰할 때만 사용."
         }
-        // transcript/tool_group.rs: summary verbs
         "ran" => "실행함",
         "running" => "실행 중",
         "read" => "읽음",
@@ -143,7 +137,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Editing" => "편집 중",
         "Changed" => "변경함",
         "Changing" => "변경 중",
-        // transcript/tool_group.rs: counts
         "1 file" => "파일 1개",
         "{count} files" => "파일 {count}개",
         "… {count} more" => "… 외 {count}개",
@@ -165,7 +158,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         ", " => ", ",
         " · {count} failed" => " · {count}개 실패",
         " · {count} rejected" => " · {count}개 거부됨",
-        // transcript/tool_group.rs: call rows
         "Read" => "읽기",
         "List" => "목록",
         "Grep" => "검색",

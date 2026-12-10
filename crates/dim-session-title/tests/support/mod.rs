@@ -121,7 +121,6 @@ pub async fn import_image(client: &mut Client, session: &str, home: &std::path::
         .clone()
 }
 
-/// The `session.summaries` entry of `session`.
 pub async fn summary(client: &mut Client, session: &str) -> Value {
     let listed = client.rpc("session.summaries", json!({})).await.unwrap();
     listed
@@ -133,10 +132,6 @@ pub async fn summary(client: &mut Client, session: &str) -> Value {
         .clone()
 }
 
-/// Waits for the title notice that announces the revision `ready` accepts,
-/// then answers the summaries entry it announced. A notice is not replayed, so
-/// the entry is read before the first wait; messages the wait takes are put
-/// back for the tests that read them afterwards.
 pub async fn titled_by_notice(
     client: &mut Client,
     session: &str,

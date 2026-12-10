@@ -25,7 +25,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Model list refreshed" => "Daftar model disegarkan",
         "Model list refresh failed: {reason}" => "Gagal menyegarkan daftar model: {reason}",
         "Refreshing model list… · esc close" => "Menyegarkan daftar model… · Esc tutup",
-        // providers_panel.rs
         "Providers" => "Provider",
         "Enter open · Esc clear/close" => "Enter buka · Esc hapus/tutup",
         "↑↓/Tab move · Enter activate · Ctrl+R reread · Esc back" => {
@@ -56,7 +55,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "error" => "error",
         "not connected" => "tak terhubung",
         "Add custom provider" => "Tambah provider kustom",
-        // oauth_view.rs
         "Checking account…" => "Cek akun…",
         "Not signed in" => "Belum masuk",
         "Signed in as {account}" => "Masuk sebagai {account}",

@@ -1,5 +1,3 @@
-//! A Skill installation's selection, revisions and the files it owns under
-//! the user root ([docs/design/plugins/Skills.md]).
 use super::SkillsError;
 use sha2::{Digest, Sha256};
 use std::{
@@ -7,13 +5,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-/// The largest file a revision digests. A Skill bundles text; a larger file is
-/// refused instead of being read, so previewing a source cannot allocate it.
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const CHUNK_BYTES: usize = 64 * 1024;
 
-/// The directories and files of a Skill, in sorted order, with `.git`
-/// skipped. Symbolic links are never followed or installed.
 pub(crate) fn revision(skill_dir: &Path) -> Result<String, SkillsError> {
     let mut hasher = Sha256::new();
     walk(skill_dir, skill_dir, &mut hasher)?;
@@ -59,8 +53,6 @@ fn walk(root: &Path, dir: &Path, hasher: &mut Sha256) -> Result<(), SkillsError>
     Ok(())
 }
 
-/// Feeds `path` into `hasher` a chunk at a time, so memory does not follow the
-/// file's size.
 fn hash_file(path: &Path, hasher: &mut Sha256) -> Result<(), SkillsError> {
     let mut file = std::fs::File::open(path).map_err(|error| unusable(path, error))?;
     let mut buffer = vec![0u8; CHUNK_BYTES];
@@ -83,8 +75,6 @@ fn hash_file(path: &Path, hasher: &mut Sha256) -> Result<(), SkillsError> {
     }
 }
 
-/// The revision of one installation: its selected paths with their revisions,
-/// in install order.
 pub(crate) fn selection_revision(skills: &[(String, String)]) -> String {
     let mut hasher = Sha256::new();
     for (path, revision) in skills {
@@ -106,7 +96,6 @@ fn version(digest: impl AsRef<[u8]>) -> String {
     version
 }
 
-/// `[a-z0-9_-]{1,64}`: an installation id is also a directory name.
 pub(crate) fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
@@ -114,7 +103,6 @@ pub(crate) fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// A selection or record path: relative, no `.` or `..` component, not empty.
 pub fn selection_path(path: &str) -> Option<PathBuf> {
     let path = Path::new(path);
     if path.as_os_str().is_empty() || path.is_absolute() || path.has_root() {
@@ -130,8 +118,6 @@ pub fn selection_path(path: &str) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
-/// Copies one Skill directory tree, refusing anything that is not a directory
-/// or a regular file.
 pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<(), SkillsError> {
     std::fs::create_dir_all(to).map_err(|error| unusable(to, error))?;
     let mut names: Vec<_> = std::fs::read_dir(from)
@@ -157,15 +143,12 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<(), SkillsError> {
     Ok(())
 }
 
-/// The installation directory this operation created, and what it replaced.
 pub(crate) struct Placed {
     pub(crate) dest: PathBuf,
     old: Option<PathBuf>,
 }
 
 impl Placed {
-    /// Undoes the placement: the new directory is deleted and the replaced one
-    /// comes back.
     pub(crate) fn revert(self) {
         let _ = std::fs::remove_dir_all(&self.dest);
         if let Some(old) = self.old {
@@ -174,10 +157,6 @@ impl Placed {
     }
 }
 
-/// Copies `skills` (source directory and source-relative path) into
-/// `<operation_dir>/place` and renames it to `<user_root>/<id>`. With
-/// `replace`, the directory there is kept under `<operation_dir>/old` until the
-/// operation settles; the caller sets it only for a directory the record owns.
 pub(crate) fn place(
     user_root: &Path,
     id: &str,
@@ -218,7 +197,6 @@ pub(crate) fn place(
     Ok(Placed { dest, old })
 }
 
-/// Whether anything, of any kind, is at `<user_root>/<id>`.
 pub(crate) fn occupied(user_root: &Path, id: &str) -> Result<bool, SkillsError> {
     let dest = user_root.join(id);
     match std::fs::symlink_metadata(&dest) {
@@ -228,8 +206,6 @@ pub(crate) fn occupied(user_root: &Path, id: &str) -> Result<bool, SkillsError> 
     }
 }
 
-/// Deletes `<user_root>/<id>`, and nothing else. `Ok(false)` when it is not
-/// there.
 pub(crate) fn remove(user_root: &Path, id: &str) -> Result<bool, SkillsError> {
     if !valid_id(id) {
         return Err(SkillsError::RemoveFailed(format!(
@@ -259,8 +235,6 @@ pub(crate) fn remove(user_root: &Path, id: &str) -> Result<bool, SkillsError> {
     Ok(true)
 }
 
-/// Whether `path` is a directory that is not a symbolic link; `false` when it
-/// does not exist.
 fn real_dir(path: &Path) -> Result<bool, SkillsError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(meta.is_dir() && !meta.file_type().is_symlink()),

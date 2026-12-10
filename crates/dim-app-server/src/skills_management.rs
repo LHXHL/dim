@@ -1,5 +1,3 @@
-//! Skills management wire boundary; discovery, enablement and installations
-//! belong to SkillsCatalog.
 use crate::{
     methods::{ManagementMethods, SelectionScope},
     plugin_manager::{
@@ -7,14 +5,15 @@ use crate::{
         acquire::{self, Staging},
     },
     protocol::{canonical_cwd, optional_non_null},
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService},
+    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
 };
 use dim_agent_capabilities::skills::{
     InstallOutcome, RefreshTarget, Replace, SelectedSkill, SkillPreview, SkillStatus,
-    SkillsCatalogBinding, SkillsError, selection_path, valid_installation_id,
+    SkillsCatalog, SkillsError, SkillsFaceError, SkillsManagement, selection_path,
+    valid_installation_id,
 };
 use dim_agent_capabilities::{
     host_platform::HostPlatform,
@@ -34,19 +33,14 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Where an installation's source is read and prepared before it is renamed
-/// into the user skills root.
 const STAGING: &str = ".agents/.staging";
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SkillDocument {
     disabled_skill_ids: Vec<String>,
-    /// Skills roots registered by plugins, by plugin id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     plugin_skills: BTreeMap<String, PathBuf>,
-    /// Installations the user made from a local directory or a Git
-    /// repository, by installation id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     installations: BTreeMap<String, SkillInstallation>,
     #[serde(flatten)]
@@ -104,10 +98,8 @@ impl BusinessDocument for SkillDocument {
     }
 }
 
-/// Adapts the owner's business document to the reusable Skill catalog port.
-/// Settings announces its writes; the catalog listens to them itself.
 struct SkillStorage {
-    settings: Arc<SettingsService>,
+    settings: Arc<Settings>,
 }
 impl SkillSettings for SkillStorage {
     fn skills(
@@ -116,10 +108,12 @@ impl SkillSettings for SkillStorage {
     ) -> BoxFuture<'_, Result<SkillSettingsSnapshot, SkillSettingsError>> {
         Box::pin(async move {
             let snapshot = loop {
-                let mut current = self
-                    .settings
-                    .read::<SkillDocument>(SettingsScope::User, &cancel)
-                    .await?;
+                let mut current = crate::settings::read_typed::<SkillDocument>(
+                    &self.settings,
+                    SettingsScope::User,
+                    &cancel,
+                )
+                .await?;
                 let mut upgraded = false;
                 for record in current.document.installations.values_mut() {
                     if record.instance_id.is_nil() {
@@ -130,15 +124,14 @@ impl SkillSettings for SkillStorage {
                 if !upgraded {
                     break current;
                 }
-                match self
-                    .settings
-                    .update(
-                        SettingsScope::User,
-                        &current.revision,
-                        current.document,
-                        &cancel,
-                    )
-                    .await
+                match crate::settings::replace_typed(
+                    &self.settings,
+                    SettingsScope::User,
+                    &current.revision,
+                    current.document,
+                    &cancel,
+                )
+                .await
                 {
                     Ok(saved) => break saved,
                     Err(SettingsError::Conflict) => continue,
@@ -164,10 +157,12 @@ impl SkillSettings for SkillStorage {
             if id.trim().is_empty() {
                 return Err(SkillSettingsError::Invalid("empty Skill id".into()));
             }
-            let current = self
-                .settings
-                .read::<SkillDocument>(SettingsScope::User, &cancel)
-                .await?;
+            let current = crate::settings::read_typed::<SkillDocument>(
+                &self.settings,
+                SettingsScope::User,
+                &cancel,
+            )
+            .await?;
             if current.revision != expected {
                 return Err(SkillSettingsError::Conflict);
             }
@@ -180,11 +175,15 @@ impl SkillSettings for SkillStorage {
             } else {
                 document.disabled_skill_ids.push(id);
             }
-            Ok(self
-                .settings
-                .update(SettingsScope::User, &expected, document, &cancel)
-                .await?
-                .revision)
+            Ok(crate::settings::replace_typed(
+                &self.settings,
+                SettingsScope::User,
+                &expected,
+                document,
+                &cancel,
+            )
+            .await?
+            .revision)
         })
     }
     fn set_plugin(
@@ -214,10 +213,12 @@ impl SkillStorage {
         cancel: CancellationToken,
     ) -> Result<SettingsVersion, SkillSettingsError> {
         loop {
-            let current = self
-                .settings
-                .read::<SkillDocument>(SettingsScope::User, &cancel)
-                .await?;
+            let current = crate::settings::read_typed::<SkillDocument>(
+                &self.settings,
+                SettingsScope::User,
+                &cancel,
+            )
+            .await?;
             let mut document = current.document;
             let unchanged = match &root {
                 Some(root) => document.plugin_skills.get(&plugin) == Some(root),
@@ -230,10 +231,14 @@ impl SkillStorage {
                 Some(root) => document.plugin_skills.insert(plugin.clone(), root.clone()),
                 None => document.plugin_skills.remove(&plugin),
             };
-            match self
-                .settings
-                .update(SettingsScope::User, &current.revision, document, &cancel)
-                .await
+            match crate::settings::replace_typed(
+                &self.settings,
+                SettingsScope::User,
+                &current.revision,
+                document,
+                &cancel,
+            )
+            .await
             {
                 Ok(snapshot) => return Ok(snapshot.revision),
                 Err(SettingsError::Conflict) => continue,
@@ -249,10 +254,12 @@ impl SkillStorage {
         cancel: CancellationToken,
     ) -> Result<SettingsVersion, SkillSettingsError> {
         loop {
-            let current = self
-                .settings
-                .read::<SkillDocument>(SettingsScope::User, &cancel)
-                .await?;
+            let current = crate::settings::read_typed::<SkillDocument>(
+                &self.settings,
+                SettingsScope::User,
+                &cancel,
+            )
+            .await?;
             let mut document = current.document;
             let unchanged = match &installation {
                 Some(installation) => document.installations.get(&id) == Some(installation),
@@ -267,10 +274,14 @@ impl SkillStorage {
                     .insert(id.clone(), installation.clone()),
                 None => document.installations.remove(&id),
             };
-            match self
-                .settings
-                .update(SettingsScope::User, &current.revision, document, &cancel)
-                .await
+            match crate::settings::replace_typed(
+                &self.settings,
+                SettingsScope::User,
+                &current.revision,
+                document,
+                &cancel,
+            )
+            .await
             {
                 Ok(snapshot) => return Ok(snapshot.revision),
                 Err(SettingsError::Conflict) => continue,
@@ -305,15 +316,12 @@ pub struct SetSkillEnabled {
 #[serde(rename_all = "camelCase")]
 pub struct SkillEntry {
     pub id: String,
-    /// `user`, `project` or `plugin:<plugin id>`: where the Skill was found.
     pub source: String,
     pub name: String,
     pub description: String,
     pub file_path: String,
     pub allowed_tools: Vec<String>,
-    /// `disable-model-invocation: true`: the model may not invoke the Skill.
     pub model_invocable: bool,
-    /// `user-invocable: false`: the operator may not invoke the Skill.
     pub user_invocable: bool,
     pub enabled: bool,
     pub shadowed_by: Option<String>,
@@ -493,6 +501,13 @@ pub(crate) fn skills_error(error: SkillsError) -> RpcError {
     RpcError::app(-32000, kind, error.to_string())
 }
 
+pub(crate) fn skills_face_error(error: SkillsFaceError) -> RpcError {
+    if matches!(error, SkillsFaceError::Closed) {
+        return RpcError::reloading();
+    }
+    RpcError::app(-32000, error.code(), error.to_string())
+}
+
 fn issue(issue: dim_agent_capabilities::skills::SkillIssue) -> SkillIssue {
     use dim_agent_capabilities::skills::SkillIssue as Source;
     match issue {
@@ -530,10 +545,6 @@ fn acquire_error(error: PluginError) -> RpcError {
     }
 }
 
-/// Deletes the staging root an earlier process left behind: an operation's
-/// directory is removed when it settles, and this is the one ending that does
-/// not run. Every component from `home` down must be a real directory, so a
-/// link or a file in that chain is left alone.
 fn clean_staging(home: &Path) {
     let mut path = home.to_owned();
     for part in STAGING.split('/') {
@@ -546,17 +557,12 @@ fn clean_staging(home: &Path) {
     let _ = std::fs::remove_dir_all(&path);
 }
 
-/// A source read for one operation. A Git source is cloned into a staging
-/// directory, which is removed when this is dropped; a path source is read in
-/// place, and an operation directory is created only when the caller prepares
-/// files in one.
 struct Acquired {
     source: SkillInstallSource,
     root: PathBuf,
     staging: Option<Staging>,
 }
 impl Acquired {
-    /// `<home>/.agents/.staging/<random>`, created on first use.
     fn operation_dir(&mut self, home: &Path) -> Result<&Path, RpcError> {
         if self.staging.is_none() {
             self.staging = Some(Staging::in_root(&home.join(STAGING)).map_err(acquire_error)?);
@@ -616,7 +622,6 @@ async fn acquire(params: SourceParams, home: &Path) -> Result<Acquired, RpcError
     }
 }
 
-/// Reads an installation's recorded source again.
 fn recorded(source: &SkillInstallSource) -> SourceParams {
     match source {
         SkillInstallSource::Path { path } => SourceParams::Path { path: path.clone() },
@@ -629,9 +634,10 @@ fn recorded(source: &SkillInstallSource) -> SourceParams {
 
 pub struct SkillsCatalogPlugin {
     platform: Key<HostPlatform>,
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     methods: Key<ManagementMethods>,
     parts: Key<dim_agent_runtime::PartRegistry>,
+    instructions: Option<Key<dim_agent_capabilities::prompt_settings::PromptSettings>>,
 }
 impl SkillsCatalogPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -640,6 +646,10 @@ impl SkillsCatalogPlugin {
             settings: names.key()?,
             methods: names.key()?,
             parts: names.key()?,
+            instructions: names
+                .registered::<dim_agent_capabilities::prompt_settings::PromptSettings>()
+                .then(|| names.key::<dim_agent_capabilities::prompt_settings::PromptSettings>())
+                .transpose()?,
         })
     }
 }
@@ -669,22 +679,24 @@ impl DynPlugin for SkillsCatalogPlugin {
                     .home,
             );
             clean_staging(&home);
-            settings.register::<SkillDocument>(ctx)?;
+            crate::settings::register_typed::<SkillDocument>(&settings, ctx)?;
             let settings = Arc::new(SkillSettingsHost(Arc::new(SkillStorage { settings })));
             let catalog = dim_agent_capabilities::skills::SkillsCatalogPlugin::mount(
                 ctx,
-                (platform, settings),
+                platform,
+                settings,
+                self.instructions.clone(),
             )
             .await?;
-            ctx.provide_at(dim_agent_capabilities::skills::owner_key(), catalog.clone())?;
-            let binding = Arc::new(SkillsCatalogBinding::new(catalog.clone()));
-            ctx.provide_as::<SkillsCatalogBinding>(binding.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("skillsCatalog"),
-                binding,
+            let management = Arc::new(SkillsManagement::new(catalog.clone()));
+            ctx.provide_at(
+                dim_agent_capabilities::skills::management_key(),
+                management.clone(),
             )?;
+            ctx.provide_as::<SkillsCatalog>(catalog)?;
             dim_agent_capabilities::skills::register_parts(ctx, &parts)?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "skills",
                 [
@@ -715,7 +727,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                         params: value,
                         ..
                     } = call;
-                    let catalog = catalog.clone();
+                    let management = management.clone();
                     let home = home.clone();
                     Box::pin(async move {
                         match method.as_str() {
@@ -725,8 +737,10 @@ impl DynPlugin for SkillsCatalogPlugin {
                                     Some(cwd) => Some(canonical_cwd(&cwd).await?),
                                     None => None,
                                 };
-                                let view =
-                                    catalog.query(cwd.as_deref()).await.map_err(skills_error)?;
+                                let view = management
+                                    .query(cwd.as_deref())
+                                    .await
+                                    .map_err(skills_error)?;
                                 reply(SkillsCatalogResult {
                                     version: view.version,
                                     entries: view
@@ -764,7 +778,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                                     Some(cwd) => Some(canonical_cwd(&cwd).await?),
                                     None => None,
                                 };
-                                let (_, version) = catalog
+                                let (_, version) = management
                                     .set_enabled_if(
                                         &p.id,
                                         p.enabled,
@@ -781,7 +795,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                                     Some(cwd) => Some(canonical_cwd(&cwd).await?),
                                     None => None,
                                 };
-                                let (version, issues) = catalog
+                                let (version, issues) = management
                                     .refresh(RefreshTarget {
                                         user: true,
                                         project,
@@ -801,7 +815,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                                 };
                                 let acquired = acquire(p.source, &home).await?;
                                 let id = p.id.unwrap_or_else(|| acquired.source.default_id());
-                                let preview: SkillPreview = catalog
+                                let preview: SkillPreview = management
                                     .preview(&acquired.root, &id, cwd.as_deref())
                                     .await
                                     .map_err(skills_error)?;
@@ -855,7 +869,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                                     true => Replace::Recorded,
                                     false => Replace::Create,
                                 };
-                                let outcome = catalog
+                                let outcome = management
                                     .install(
                                         &id,
                                         acquired.source.clone(),
@@ -870,7 +884,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                             }
                             "skills.update" => {
                                 let p: InstallationParams = params(value)?;
-                                let record = catalog
+                                let record = management
                                     .matching_installation(&p.id, p.expected_instance_id.as_deref())
                                     .await
                                     .map_err(skills_error)?;
@@ -884,7 +898,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                                     })
                                     .collect();
                                 let operation_dir = acquired.operation_dir(&home)?.to_owned();
-                                let outcome = catalog
+                                let outcome = management
                                     .install(
                                         &p.id,
                                         acquired.source.clone(),
@@ -903,7 +917,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                             }
                             "skills.remove" => {
                                 let p: InstallationParams = params(value)?;
-                                let (_, version) = catalog
+                                let (_, version) = management
                                     .uninstall_if(&p.id, p.expected_instance_id.as_deref())
                                     .await
                                     .map_err(skills_error)?;
@@ -911,7 +925,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                             }
                             "skills.installations" => {
                                 let recorded =
-                                    catalog.installations().await.map_err(skills_error)?;
+                                    management.installations().await.map_err(skills_error)?;
                                 reply(InstallationsResult {
                                     installations: recorded
                                         .iter()

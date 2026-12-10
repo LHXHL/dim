@@ -1,5 +1,3 @@
-//! Pure model descriptor projection owned by the provider service.
-
 mod id;
 pub(crate) mod name_inputs;
 mod tokens;
@@ -36,7 +34,6 @@ fn bundled_record<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> T {
 }
 const REASONING_OFF: &str = include_str!("../resources/reasoning-off-overrides.json");
 
-/// Limits cross the JSON boundary into JavaScript clients without rounding.
 pub const MAX_MODEL_TOKENS: u64 = dim_agent_types::JS_MAX_SAFE_INTEGER;
 
 #[derive(Debug, thiserror::Error)]
@@ -51,7 +48,6 @@ pub enum ProjectionError {
     InvalidLimits,
 }
 
-/// The kind of provider record a projection stands for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModelSource {
     Builtin,
@@ -70,19 +66,6 @@ pub struct ModelEntry {
     pub model_guide_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<ModelMetadata>,
-    /// Set on a stored descriptor override whose pin set is complete (#2189):
-    /// every capability the user edited is named in the metadata's
-    /// `capability_override_fields`, so neither a read nor a row-replacing
-    /// write may infer further edits from it. Absent on a clone written
-    /// before this normalization existed, which the inference treats as a
-    /// legacy clone. Only overrides carry it; catalog rows and user models
-    /// never do — it is the server's own normalization record, so the inputs
-    /// that adopt a client descriptor clear it at the boundary instead of
-    /// storing or echoing what the client wrote. The flag sits beside the
-    /// descriptor rather than inside the metadata, which the stored record
-    /// validates field by field: a record an older release reads back ignores
-    /// the flag and the clone it marks reads as a legacy one, so a downgrade
-    /// degrades to the conservative inference instead of refusing the record.
     #[serde(default, skip_serializing_if = "omitted_when_false")]
     pub normalized_override: bool,
 }
@@ -96,11 +79,6 @@ impl ModelEntry {
             .as_u64()
     }
 
-    /// The entry as a catalog read serves it on `protocol`: its service-tier
-    /// declaration states a usable set, or no capability at all when the route
-    /// cannot send a tier or the model declares no limits and so has no
-    /// capability to adopt. Identification fills a declaration that lists no
-    /// options first, so this runs after a merge.
     pub(crate) fn resolve_service_tier(
         &mut self,
         protocol: Option<dim_agent_types::ModelProtocol>,
@@ -120,11 +98,6 @@ impl ModelEntry {
         });
     }
 
-    /// A model a client creates out of a served entry arrives as the read
-    /// stated it, which is the capability its route offered, not the
-    /// declaration the source made. The listing's own item is still in `raw`,
-    /// so the entry a record stores keeps what the source stated and a later
-    /// route can serve it.
     pub(crate) fn restore_service_tier(&mut self) {
         let Some(metadata) = self.metadata.as_mut() else {
             return;
@@ -135,8 +108,6 @@ impl ModelEntry {
     }
 }
 
-/// The editable surface excludes model identity, lookup diagnostics and raw
-/// provider fields. Resetting an override is a separate provider operation.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelEdit {
@@ -150,9 +121,6 @@ pub struct ModelEdit {
     pub modality_capabilities: Option<Vec<String>>,
     #[serde(default, deserialize_with = "crate::protocol::optional_non_null")]
     pub endpoint: Option<FieldUpdate<NewApiEndpoint>>,
-    /// The catalog model this entry's id stands for. The record holds it
-    /// beside the provider's other statements about its ids, not as a
-    /// descriptor override.
     #[serde(default, deserialize_with = "crate::protocol::optional_non_null")]
     pub alias: Option<FieldUpdate<String>>,
 }
@@ -208,8 +176,6 @@ pub struct ModelMetadata {
     pub match_score: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_match_reason: Option<String>,
-    /// How this entry was identified, and what supplied a limit it does not
-    /// declare. Absent when nothing named the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identification: Option<ModelIdentification>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -222,23 +188,17 @@ fn omitted_when_false(value: &bool) -> bool {
     !*value
 }
 
-/// The one model an id named, and the numbers something else supplied.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelIdentification {
-    /// The step that named the row, as `Rule`'s own word.
     pub rule: String,
-    /// Step 3's display name settled several canonical hits.
     pub narrowed_by_display_name: bool,
-    /// The rows a step still disagreed on, when it reported an ambiguity.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<CandidateId>,
-    /// The limits this entry did not declare and something else supplied.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filled: Vec<FilledLimit>,
 }
 
-/// One row an ambiguity named.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandidateId {
@@ -246,17 +206,13 @@ pub struct CandidateId {
     pub model_id: String,
 }
 
-/// A limit an entry did not declare, the entry that supplied it and how that
-/// entry was identified, so a filled value never reads as a declaration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FilledLimit {
-    /// `contextWindow` or `maxOutputTokens`.
     pub field: String,
     pub value: u64,
     pub provider_id: String,
     pub model_id: String,
-    /// How the supplying entry was identified.
     pub rule: String,
 }
 
@@ -276,21 +232,11 @@ pub struct RateLimit {
 #[derive(Clone, Debug, Default)]
 pub struct ProviderProjection {
     pub provider_id: String,
-    /// The kind of provider this projection reads for, not where any model in
-    /// `models` came from. Only `Custom` changes what the matcher reads: a
-    /// custom provider declares nothing, so step 1 never answers for it, while
-    /// any other provider declares its bundled rows and the models the user
-    /// added.
     pub source: Option<ModelSource>,
     pub models: Vec<ModelEntry>,
-    /// The models are the owner's admitted defaults and user rows, including a pinned old base.
     pub admitted_defaults: bool,
     pub context_window_override: Option<u64>,
-    /// The prefix this provider's listed ids carry, stripped once before an id
-    /// is broken into the tokens the steps compare.
     pub glued_prefix: Option<String>,
-    /// The provider's own statement that a listed id stands for another one,
-    /// keyed by the exact id the provider spells.
     pub model_aliases: std::collections::BTreeMap<String, String>,
 }
 #[derive(Clone, Debug, Deserialize)]
@@ -321,28 +267,12 @@ pub(crate) struct CatalogMetadata {
     role: Option<ProviderRole>,
     #[serde(default)]
     plan: bool,
-    /// The canonical namespace this provider's own models name, stated by its
-    /// sync policy so the rows of a vendor provider can be told apart.
     vendor_namespace: Option<String>,
     pub(crate) raw: Option<CatalogRawMetadata>,
-    /// Model ids this provider's bundled destination does not serve for chat.
-    /// The bundled catalog still discovers them; this statement is what its
-    /// chat selection refuses. It applies only while a builtin record points at
-    /// the bundled destination: a re-pointed record or a separately configured
-    /// Provider follows its own route.
     #[serde(default)]
     chat_unavailable: BTreeSet<String>,
 }
 
-/// Whether a provider serves its own vendor's models or resells other
-/// vendors'. A provider whose model list comes from the user or the endpoint
-/// has no bundled models and declares none.
-///
-/// The role is a provider-level fact, and a row is this vendor's declaration
-/// only when its canonical id names the provider's own namespace or the row
-/// states none. A row of a vendor provider whose canonical id names another
-/// vendor is a resale, and the matcher reads it only where it reads an
-/// aggregator row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderRole {
@@ -418,7 +348,6 @@ struct OffReasoning {
     off: Option<ReasoningOff>,
 }
 
-/// Shipped records are decoded on demand; supplied catalogs own their input.
 pub struct BundledCatalog {
     data: Option<&'static CatalogData>,
     providers: Vec<CatalogProvider>,
@@ -426,15 +355,11 @@ pub struct BundledCatalog {
     ids: id::IdIndex,
 }
 
-/// Whether a configured or bound base URL names the bundled route. A trailing
-/// slash is the spelling difference between the catalog and a stored value,
-/// not another route.
 fn same_destination(configured: &str, bundled: Option<&str>) -> bool {
     bundled.is_some_and(|bundled| configured.trim_end_matches('/') == bundled.trim_end_matches('/'))
 }
 
 impl BundledCatalog {
-    /// The catalog the bundled files describe, as every projection reads it.
     pub fn load() -> Result<Self, ProjectionError> {
         Ok(Self {
             data: Some(&DATA),
@@ -444,17 +369,8 @@ impl BundledCatalog {
         })
     }
 
-    /// The same catalog `load` builds, from a parsed catalog file. A caller
-    /// that states its own rows gets exactly the projection the shipped file
-    /// gets: a row keeps only the limits its `metadata.raw` declares (#522),
-    /// and the reasoning-off table is read from the bundled overrides.
-    ///
-    /// The input is the parsed file rather than `CatalogFile` because that
-    /// type is an implementation detail of this module; a `Value` is what the
-    /// file parses to, and what a caller outside the module can state.
     pub fn from_value(value: Value) -> Result<Self, ProjectionError> {
         let mut file: CatalogFile = serde_json::from_value(value)?;
-        // #522: a bundled entry keeps only the limits its metadata.raw declares.
         for provider in &mut file.providers {
             for model in &mut provider.models {
                 drop_undeclared_limits(model);
@@ -576,7 +492,6 @@ impl BundledCatalog {
         Some(provider)
     }
 
-    /// Provider settings without model descriptors.
     pub(crate) fn provider_header(&self, provider_id: &str) -> Option<CatalogProvider> {
         if let Some(data) = self.data {
             Some(bundled_record(data.provider_named(provider_id)?.bytes))
@@ -587,17 +502,10 @@ impl BundledCatalog {
         }
     }
 
-    /// Whether the bundled declarations for `provider_id` belong to that
-    /// provider's own vendor or to a reseller's mixture, as the catalog states
-    /// them. `None` when the provider is not bundled or lists no models.
     pub fn role(&self, provider_id: &str) -> Option<ProviderRole> {
         self.provider_header(provider_id)?.metadata.as_ref()?.role
     }
 
-    /// The model ids this provider's bundled route does not serve for chat,
-    /// as its provider metadata states them. Empty when it states none or when
-    /// `destination` is not the bundled route: a record pointed at another
-    /// destination follows that route's own catalog.
     pub(crate) fn chat_unavailable(
         &self,
         provider_id: &str,
@@ -615,15 +523,10 @@ impl BundledCatalog {
             .unwrap_or_default()
     }
 
-    /// Whether the bundled declarations for `provider_id` belong to a
-    /// subscription or coding plan rather than the vendor's API entry.
     pub fn is_plan(&self, provider_id: &str) -> Option<bool> {
         Some(self.provider_header(provider_id)?.metadata.as_ref()?.plan)
     }
 
-    /// The canonical namespace `provider_id`'s own models name, as the
-    /// provider's sync policy stated it. `None` when the provider is not
-    /// bundled or states none.
     pub fn vendor_namespace(&self, provider_id: &str) -> Option<String> {
         self.provider_header(provider_id)?
             .metadata?
@@ -700,11 +603,6 @@ impl BundledCatalog {
         Ok(entry)
     }
 
-    /// How an id was identified, as the entry carries it. `None` when no step
-    /// named a row; the candidates when a step refused the id. `declared` names
-    /// the limits the entry states itself: a merge adopts one minimum per limit
-    /// from a joining row, and a limit the entry declares is not one it
-    /// adopted, even when the two values are equal.
     fn identification_record(
         identified: &Result<Option<Lookup>, Vec<id::Candidate>>,
         declared: &[String],
@@ -732,10 +630,6 @@ impl BundledCatalog {
         }
     }
 
-    /// The limits `found` supplies `model` and the row that supplied each, so
-    /// a value the entry never stated never reads as one. `needs` selects the
-    /// limits the entry does not state, which are the only ones written and
-    /// listed.
     fn fill_from(found: &Lookup, model: &mut ModelEntry, needs: [bool; 2]) -> Vec<FilledLimit> {
         let mut filled = Vec::new();
         for (field, needs, value, own) in [
@@ -756,8 +650,6 @@ impl BundledCatalog {
                 continue;
             };
             *own = Some(value);
-            // A merge adopted the value from one of the joining rows, and that
-            // row is the supplier; a step that named one row is its own.
             let supplier = found
                 .suppliers
                 .iter()
@@ -776,8 +668,6 @@ impl BundledCatalog {
         filled
     }
 
-    /// Records the limits something else supplied in `model`'s identification,
-    /// so a value the entry never stated never reads as one.
     fn record_filled(model: &mut ModelEntry, filled: Vec<FilledLimit>) {
         if filled.is_empty() {
             return;
@@ -796,12 +686,7 @@ impl BundledCatalog {
         }
     }
 
-    /// A limit the row does not declare, supplied by the entry the id
-    /// identifies and recorded in `identification.filled` so it never reads as
-    /// the row's own declaration.
     fn fill_undeclared(&self, model: &mut ModelEntry, provider_id: &str) {
-        // The row's own provider writes a default pair rather than declaring a
-        // limit, so such a row counts as undeclared here.
         let placeholder = id::is_placeholder(provider_id, model);
         let needs = [
             model.capabilities.context_window.is_none() || placeholder,
@@ -810,8 +695,6 @@ impl BundledCatalog {
         if !needs[0] && !needs[1] {
             return;
         }
-        // The identified entry supplies the pair. The row itself answers step 1
-        // on its own provider, so the entry is looked up outside that list.
         let kind = entry_kind(model);
         let Some(found) = self.lookup(
             &ProviderProjection::default(),
@@ -824,24 +707,6 @@ impl BundledCatalog {
         Self::record_filled(model, filled);
     }
 
-    /// What a listing states about one of its own ids, read with the
-    /// projection the record serves: the identification the id earns, the row
-    /// it named, and each limit the entry does not state taken from that row.
-    ///
-    /// A limit the entry marks in `capabilityOverrideFields` is its own
-    /// statement, so neither the listing's own fill nor an override's value is
-    /// rewritten; the limits a listing fills by itself are unmarked and become
-    /// the identified row's.
-    ///
-    /// The entry's descriptor stays what its author wrote — its name,
-    /// reasoning, pricing and `metadataSource` — so this writes only the facts
-    /// identification owns. The one exception is a set the entry declares
-    /// nowhere: a record written before #1980 keeps the empty array the old
-    /// projection saved for a live descriptor, and the read resolves it from the
-    /// row or the entry's own `vision` flag, as a fresh projection does. The
-    /// identification is set on every read, so a statement that no longer names
-    /// anything leaves the entry unnamed instead of keeping what an earlier read
-    /// found.
     pub(crate) fn identify_entry(&self, provider: &ProviderProjection, entry: &mut ModelEntry) {
         let marked = entry
             .metadata
@@ -920,9 +785,6 @@ impl BundledCatalog {
                     model.metadata.get_or_insert_default().identification = identification;
                     self.fill_undeclared(&mut model, &provider_id);
                 } else {
-                    // Nothing named the model, so its descriptor is the only
-                    // statement of what it supports, and the two fields that
-                    // carry reasoning must not disagree.
                     if let Some(supported) = model
                         .metadata
                         .as_ref()
@@ -944,10 +806,6 @@ impl BundledCatalog {
                 let mut item = item.clone();
                 infer_capability_edits(base, &mut item);
                 let mut model = rebase_override(base, &item);
-                // The rebased entry's pins decide what identification may
-                // fill, so its record is recomputed here as the managed path
-                // does: the base row's fills are its own, and copying them
-                // would claim a fill the pin replaced.
                 self.identify_entry(provider, &mut model);
                 if provider.provider_id == "openai-codex"
                     && let Some(maximum) = base.codex_context_window_ceiling()
@@ -974,7 +832,6 @@ impl BundledCatalog {
         models
     }
 
-    /// Applies an editor patch to visible fields while retaining all hidden metadata.
     pub fn merge_visible_edit(&self, existing: &ModelEntry, edit: ModelEdit) -> ModelEntry {
         let mut model = existing.clone();
         if let Some(name) = edit.display_name {
@@ -1015,14 +872,10 @@ impl BundledCatalog {
                     if !marked {
                         metadata.capability_override_fields.push(field.into());
                     }
-                    // The edit declares this limit, so a record of an entry
-                    // that supplied it is stale and must not survive the edit.
                     if let Some(identification) = metadata.identification.as_mut() {
                         identification.filled.retain(|limit| limit.field != field);
                     }
                 }
-                // A limit this entry does not declare is dropped, so an
-                // override never captures a value inherited from a bundle.
                 None if !marked => *target = None,
                 None => {}
             }
@@ -1056,10 +909,6 @@ impl BundledCatalog {
         model
     }
 
-    /// Bundled metadata for a model served by a relay outside the catalog,
-    /// read with the projection of the record that serves it. `kind` is the
-    /// kind the listed id states, as `raw_kind` reads one, so a media id takes
-    /// no chat row and a chat id takes no media row.
     pub fn fallback(
         &self,
         provider: &ProviderProjection,
@@ -1117,10 +966,6 @@ impl BundledCatalog {
     }
 }
 
-/// The merged limits the projection actually adopted: a merge adopts one
-/// minimum per limit from a joining row, and `declared` names the limits the
-/// entry states itself. A declared limit is the entry's own number, so it has
-/// no `filled` record even when the adopted minimum equals it.
 fn adopted(suppliers: Vec<FilledLimit>, declared: &[String]) -> Vec<FilledLimit> {
     suppliers
         .into_iter()
@@ -1135,8 +980,6 @@ fn descriptor_entry(
 ) -> Result<ModelEntry, ProjectionError> {
     let capabilities = input.get("capabilities").and_then(Value::as_object);
     let (context, output) = declared_limits(input);
-    // A descriptor states its reasoning at the top level, and a stored entry
-    // sent back carries the same object under `metadata`.
     let reasoning_value = input.get("reasoning").or_else(|| {
         input
             .get("metadata")
@@ -1287,10 +1130,6 @@ fn merge_entry(mut current: ModelEntry, fallback: &ModelEntry, explicit: &[Strin
         };
         match (&mut cm.service_tier, &fm.service_tier) {
             (Some(tier), Some(fallback)) if tier.supported && tier.options.is_empty() => {
-                // A declaration that states no set of its own is unresolved, so
-                // the row fills both what it offers and its default. One that
-                // states its own set keeps that set, and names a default only
-                // when it named one itself.
                 tier.options = fallback.options.clone();
                 if tier.default.is_none() {
                     tier.default = fallback.default.clone();
@@ -1318,13 +1157,10 @@ fn merge_entry(mut current: ModelEntry, fallback: &ModelEntry, explicit: &[Strin
     current
 }
 
-/// One declared limit: a positive safe JSON integer.
 pub fn limit_valid(limit: u64) -> bool {
     (1..=MAX_MODEL_TOKENS).contains(&limit)
 }
 
-/// Every limit that is present is a positive safe JSON integer; an absent one
-/// is the undeclared value.
 pub fn limits_valid(capabilities: &CatalogCapabilities) -> bool {
     [capabilities.context_window, capabilities.max_output_tokens]
         .into_iter()
@@ -1332,15 +1168,6 @@ pub fn limits_valid(capabilities: &CatalogCapabilities) -> bool {
         .all(limit_valid)
 }
 
-/// The values that declare a model's two limits, in the order the projection
-/// reads them: the flat descriptor keys, the nested `limit`, `capabilities`,
-/// and the nested `top_provider` some listings use. The remote listing and the
-/// stored record's `raw` are read with this one function, so the projection
-/// and the upgrade agree on what a declaration is.
-///
-/// Besides the descriptor keys, the flat keys read are OpenRouter's
-/// `context_length` and `top_provider.max_completion_tokens`, vLLM's
-/// `max_model_len`, and LM Studio's `max_context_length`.
 pub(crate) fn declared_limit_values(input: &Map<String, Value>) -> (Vec<&Value>, Vec<&Value>) {
     fn values<'a>(
         input: &'a Map<String, Value>,
@@ -1388,7 +1215,6 @@ pub(crate) fn declared_limit_values(input: &Map<String, Value>) -> (Vec<&Value>,
     )
 }
 
-/// The first valid value among each limit's declaration sources.
 pub(crate) fn declared_limits(input: &Map<String, Value>) -> (Option<u64>, Option<u64>) {
     let (context, output) = declared_limit_values(input);
     (
@@ -1397,12 +1223,6 @@ pub(crate) fn declared_limits(input: &Map<String, Value>) -> (Option<u64>, Optio
     )
 }
 
-/// The input modalities a model descriptor declares, or `None` when it
-/// declares none. A listing that writes `modalities: []` has not said the model
-/// reads nothing: the empty array is the undeclared value, so the identified
-/// row and the descriptor's `vision` flag decide instead (#1980). The first
-/// non-empty array wins — the descriptor's own, then the nested `capabilities`
-/// one — so an empty top-level array never hides a nested declaration.
 pub fn declared_modalities(input: &Map<String, Value>) -> Option<Vec<String>> {
     [
         input.get("modalities"),
@@ -1417,12 +1237,6 @@ pub fn declared_modalities(input: &Map<String, Value>) -> Option<Vec<String>> {
     .find(|modalities| !modalities.is_empty())
 }
 
-/// The `vision` flag a model descriptor states, or `None` when it states none.
-/// The descriptor's own boolean wins; when its top level states no boolean —
-/// absent, `null` or any other value — the nested `capabilities` one applies.
-/// This is the descriptor's statement, not the flag it inherits from the row it
-/// identifies: an explicit denial keeps the row from lending it image input, and
-/// the boolean published on the entry is the one this reads (#1980).
 pub fn declared_vision(input: &Map<String, Value>) -> Option<bool> {
     input.get("vision").and_then(Value::as_bool).or_else(|| {
         input
@@ -1432,12 +1246,6 @@ pub fn declared_vision(input: &Map<String, Value>) -> Option<bool> {
     })
 }
 
-/// The input modalities an entry ends up declaring (#1980). A descriptor's
-/// non-empty array is its own statement and stays. A descriptor that states
-/// `vision: false` denies image input, so the identified row may not lend it
-/// one and the set is `["text"]`. Otherwise the row's set applies, and only a
-/// model no row declares takes the set its `vision` flag implies:
-/// `["text", "image"]` when it accepts images and `["text"]` otherwise.
 pub fn effective_modalities(
     declared: Option<Vec<String>>,
     bundled: &[String],
@@ -1459,11 +1267,6 @@ pub fn effective_modalities(
     }
 }
 
-/// A stored entry can declare no modalities: a record written before #1980
-/// keeps the empty array the old projection saved for a live descriptor, and no
-/// edit states an empty set on purpose. The read resolves it the way a fresh
-/// projection does — the identified row's non-empty set, else the entry's own
-/// `vision` flag (#1980).
 fn resolve_stored_modalities(entry: &mut ModelEntry, bundled: &[String]) {
     if entry.capabilities.modalities.is_empty() {
         entry.capabilities.modalities =
@@ -1471,31 +1274,6 @@ fn resolve_stored_modalities(entry: &mut ModelEntry, bundled: &[String]) {
     }
 }
 
-/// Marks the capability edits a legacy stored override cannot help but
-/// carry (#2189). An override written before capability edits were marked is
-/// a clone of the row it edited plus the user's values, with only its limits
-/// marked, so a capability the user chose reads exactly like one the clone
-/// captured. Where the override differs from the row it was taken from, the
-/// difference can only be the user's edit, and pinning it keeps an upgrade
-/// from silently discarding it: the row itself only moves when a refresh, a
-/// listing write or the reseed an upgrade admits replaces it, and each of
-/// those writes normalizes the stored overrides against the rows both sides
-/// of the replacement before the rows move — including the write whose
-/// replacement drops the row, which is the last chance to record the pins
-/// against it. A record whose rows were last replaced before this
-/// normalization existed may carry a clone the replaced rows left behind;
-/// its differences are pinned the same way, because the record cannot tell
-/// them from the user's edits.
-///
-/// The inference is sound only for a clone it has never normalized: an
-/// override that carries `normalizedOverride` already pins every edit, its
-/// unedited values are the row's own, and any later difference is the row
-/// having moved — inferring there would pin the stale capture as the user's
-/// edit, which is the freeze a listing gap otherwise causes (#2189). Such an
-/// override is returned untouched, so `base` — the entry the comparison is
-/// against, the row the record serves on a read or the row being replaced
-/// on a write — must be the row the clone was taken from, and callers run
-/// this once per read or write, before `rebase_override`.
 pub fn infer_capability_edits(base: &ModelEntry, pinned: &mut ModelEntry) {
     if pinned.normalized_override {
         return;
@@ -1545,15 +1323,6 @@ pub fn infer_capability_edits(base: &ModelEntry, pinned: &mut ModelEntry) {
     }
 }
 
-/// The override a record stores, rebased on the entry the current listing or
-/// catalog row serves (#2189). Everything the user never edited follows the
-/// base row, so a refresh that declares new capabilities serves them: the
-/// override was written as a clone of the row it edited, and its values are
-/// the old row's, not the user's. What the user edited is pinned, marked in
-/// `capabilityOverrideFields`; the display name is always the override's,
-/// because an unedited clone cannot be told from one the user typed. A pin
-/// that lives in the metadata survives a base row that declares none, since
-/// the mark itself is what keeps the pin across the next refresh.
 pub fn rebase_override(base: &ModelEntry, pinned: &ModelEntry) -> ModelEntry {
     let mut merged = base.clone();
     merged.display_name = pinned.display_name.clone();
@@ -1581,10 +1350,6 @@ pub fn rebase_override(base: &ModelEntry, pinned: &ModelEntry) -> ModelEntry {
     if marked("reasoning") {
         merged.capabilities.reasoning = pinned.capabilities.reasoning;
     }
-    // A pin that lives in the metadata survives a base row that declares
-    // none: the row offers nowhere to hang the marks, so they are written into
-    // a default metadata, or the clone the write stores reads as unmarked and
-    // the next rebase serves the row's values instead of the user's (#2189).
     if !marks.is_empty() {
         merged.metadata.get_or_insert_default();
     }
@@ -1618,8 +1383,6 @@ pub fn rebase_override(base: &ModelEntry, pinned: &ModelEntry) -> ModelEntry {
     merged
 }
 
-/// A field named in `capabilityOverrideFields` is a declaration and must be
-/// present; an unmarked absent field is the undeclared value.
 pub fn declarations_hold(entry: &ModelEntry) -> bool {
     let marked = entry
         .metadata
@@ -1632,7 +1395,6 @@ pub fn declarations_hold(entry: &ModelEntry) -> bool {
             || !marked.iter().any(|name| name == "maxOutputTokens"))
 }
 
-/// Records `field` as a declaration on `entry` unless it is marked already.
 pub fn declare(entry: &mut ModelEntry, field: &str) {
     let fields = &mut entry
         .metadata
@@ -1643,20 +1405,9 @@ pub fn declare(entry: &mut ModelEntry, field: &str) {
     }
 }
 
-/// The context window that the earlier formats' probe projection filled in,
-/// and that the legacy schema defaulted to, when no source declared one.
-const ASSUMED_CONTEXT_WINDOW: u64 = 128_000;
-/// The maximum output of the same assumed pair.
+const ASSUMED_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
 const ASSUMED_MAX_OUTPUT_TOKENS: u64 = 16_384;
 
-/// Declares the limits a stored or imported entry supplied, unless a value may
-/// be the assumed pair above. Each field is decided on its own: a limit
-/// `capabilityOverrideFields` marks, or `metadata.raw` declares, is a
-/// declaration and gains the mark; an unmarked limit equal to the assumed
-/// default is removed, because the probe filled each missing field with it and
-/// the entry cannot tell the assumption from a typed value; any other value
-/// can only have been typed or listed, so it is kept and marked. Returns
-/// whether the entry changed.
 pub fn declare_supplied_limits(entry: &mut ModelEntry) -> bool {
     let metadata = entry.metadata.as_ref();
     let marked = metadata
@@ -1669,7 +1420,7 @@ pub fn declare_supplied_limits(entry: &mut ModelEntry) -> bool {
         entry.capabilities.context_window,
         marked.iter().any(|name| name == "contextWindow"),
         declared_context.is_some(),
-        ASSUMED_CONTEXT_WINDOW,
+        ASSUMED_CONTEXT_WINDOW_TOKENS,
     );
     let output = supplied_limit(
         entry.capabilities.max_output_tokens,
@@ -1703,11 +1454,8 @@ pub fn declare_supplied_limits(entry: &mut ModelEntry) -> bool {
     changed
 }
 
-/// One field's decision for a supplied limit; `None` leaves it alone.
 enum SuppliedLimit {
-    /// Keep the value and mark it as a declaration.
     Mark,
-    /// Delete the value, because it may be the assumed default.
     Remove,
 }
 
@@ -1726,18 +1474,12 @@ fn supplied_limit(
     }
 }
 
-/// Deletes the limits of projection output that neither the mark nor
-/// `metadata.raw` declares: a listing, a bundle-derived entry or a descriptor
-/// override is re-derived from its source, so an unmarked limit there was the
-/// old assumed default whatever its value.
 pub fn drop_undeclared_limits(model: &mut ModelEntry) -> bool {
     let marked = model
         .metadata
         .as_ref()
         .map(|metadata| metadata.capability_override_fields.as_slice())
         .unwrap_or_default();
-    // A listed model keeps the item it came from in `raw`; a limit that item
-    // declares was a declaration even when the store does not mark it.
     let (declared_context, declared_output) = model
         .metadata
         .as_ref()
@@ -1789,15 +1531,6 @@ fn inherit_reasoning(current: &mut ModelReasoning, fallback: &ModelReasoning) {
     );
 }
 
-/// The efforts a descriptor declares, from the first shape it states: the
-/// `reasoning_options` entry of type `effort`, the `effort` of each
-/// `supported_reasoning_levels` item, or the flat `reasoning_levels` list.
-///
-/// Each shape is read at the descriptor's top level and under `raw`, where the
-/// projection keeps the listing item it came from. A stated shape whose values
-/// all drop is a declaration of an empty list — the model offers no effort
-/// choice — so it is returned as one and the identified row does not fill it.
-/// A descriptor that states none of the three returns `None`.
 fn declared_efforts(input: &Map<String, Value>) -> Option<Vec<String>> {
     let stated = |key: &str| {
         input
@@ -1824,7 +1557,6 @@ fn declared_efforts(input: &Map<String, Value>) -> Option<Vec<String>> {
     stated("reasoning_levels").map(|levels| effort_values(levels.iter()))
 }
 
-/// The stated strings, trimmed, non-empty and unique, in their stated order.
 fn effort_values<'a>(values: impl Iterator<Item = &'a Value>) -> Vec<String> {
     let mut seen = HashSet::new();
     values
@@ -1965,30 +1697,19 @@ fn apply_capabilities(c: &mut CatalogCapabilities, m: &Map<String, Value>) {
     }
 }
 
-/// The kind a stated `type` names, lowercased with `_` read as `-`. `model`
-/// names the object (`"object": "model"`) rather than a kind, so it reads as
-/// none, and so does an empty `type`. This and `raw_kind` are the one reader
-/// of a stated kind: `raw_kind` reads a raw model map, and a caller that has
-/// only the stated string normalises it here.
 pub fn kind_of(value: &str) -> Option<String> {
     let kind = value.trim().to_lowercase().replace('_', "-");
     (!kind.is_empty() && kind != "model").then_some(kind)
 }
 
-/// The kind a raw model map states in its `type`, read by `kind_of`. Every
-/// reader of a stated kind reads it here: the catalog's rows, an entry's own
-/// kind, and the kind a listed id carries.
 pub fn raw_kind(raw: &Map<String, Value>) -> Option<String> {
     kind_of(string(raw.get("type"))?)
 }
 
-/// The kind a model descriptor declares in its raw `type`.
 pub(crate) fn model_kind(metadata: &ModelMetadata) -> Option<String> {
     raw_kind(&metadata.raw)
 }
 
-/// The kind an entry states: the `type` in the raw provider fields its id came
-/// from, which a merge reads to decide which rows may join it.
 pub(crate) fn entry_kind(entry: &ModelEntry) -> Option<String> {
     entry.metadata.as_ref().and_then(model_kind)
 }

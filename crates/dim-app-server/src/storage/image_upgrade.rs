@@ -11,35 +11,13 @@ use std::{
     sync::Arc,
 };
 
-/// What the conversion rewrote, by the identity its derived rows are keyed
-/// by.
 #[derive(Default)]
 struct Changed {
-    /// Sessions holding a rewritten row: the conversion invalidated their
-    /// derived recovery snapshots. Sorted, so the rewrites are stable.
     sessions: BTreeSet<String>,
-    /// The rewritten rows whose text candidates must be derived again, by
-    /// Session, branch and sequence, each with its kind.
-    rows: BTreeMap<(String, String, u64), String>,
-    /// The content addresses the rewritten rows named before the rewrite, by
-    /// Session: the roots of what the rewrite may have replaced.
     replaced: BTreeMap<String, BTreeMap<String, &'static str>>,
 }
 
-/// What one image conversion did beyond rewriting the fact rows: how many
-/// indexed rows it derived text candidates for. A flow test bounds that by the
-/// rows it converts, never by the size of the store.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Converted {
-    /// Indexed rows whose candidates the conversion derived again.
-    pub(super) indexed: usize,
-}
-
-pub(super) fn upgrade(
-    connection: &Connection,
-    database: &Path,
-    progress: Option<&super::sqlite::UpgradeProgress>,
-) -> Result<Converted> {
+pub(super) fn upgrade(connection: &Connection, database: &Path) -> Result<()> {
     let mut directory = database.as_os_str().to_os_string();
     directory.push(".session-files");
     let mut importer = Importer {
@@ -50,23 +28,20 @@ pub(super) fn upgrade(
     };
     let mut changed = Changed::default();
     let mut cursor = 0i64;
-    let mut reader = codec::Reader::default();
+    let mut reader = codec::Reader::with_format(codec::CONTENT_BUDGET_BYTES, false, false);
     loop {
         let row = connection.query_row(
-            "SELECT e.rowid, e.session_id, e.branch_id, e.sequence, e.kind, e.body FROM timeline_events e JOIN agent_sessions s ON s.session_id=e.session_id WHERE e.rowid > ?1 ORDER BY e.rowid LIMIT 1",
+            "SELECT e.rowid, e.session_id, e.body FROM timeline_events e JOIN agent_sessions s ON s.session_id=e.session_id WHERE e.rowid > ?1 ORDER BY e.rowid LIMIT 1",
             [cursor],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
-                    super::timeline::read_sequence(row, 3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
                 ))
             },
         );
-        let (id, session, branch, sequence, kind, body) = match row {
+        let (id, session, body) = match row {
             Ok(row) => row,
             Err(rusqlite::Error::QueryReturnedNoRows) => break,
             Err(failure) => return Err(error(failure)),
@@ -104,8 +79,6 @@ pub(super) fn upgrade(
         if importer.changes == before_changes {
             continue;
         }
-        // Only a row this conversion rewrote can have orphaned the nodes it
-        // named, so only its addresses seed the removal below.
         let replaced = changed.replaced.entry(session.clone()).or_default();
         for (hash, kind) in before {
             super::reclaim::insert_expected(replaced, hash, kind)?;
@@ -127,8 +100,8 @@ pub(super) fn upgrade(
                 params![session,node.hash,node.kind,node.body]).map_err(error)?;
         }
         let mut wire = codec::encode(&record, lists.into_iter())?;
-        wire.externalize_arrays(connection, &session)?;
-        wire.externalize_response_output(connection, &session)?;
+        wire.externalize_arrays_with_format(connection, &session, false)?;
+        wire.externalize_response_output_with_format(connection, &session, false)?;
         let body = serde_json::to_string(&Row::Event {
             record: Box::new(wire),
         })
@@ -139,25 +112,15 @@ pub(super) fn upgrade(
                 params![body, id],
             )
             .map_err(error)?;
-        changed.sessions.insert(session.clone());
-        changed.rows.insert((session, branch, sequence), kind);
+        changed.sessions.insert(session);
     }
     if changed.sessions.is_empty() {
-        return Ok(Converted::default());
+        return Ok(());
     }
-    // The rewritten requests name new addresses; the rows holding the old ones
-    // hold the base64 bytes this conversion moved into files. Removing them in
-    // the transaction that committed the rewrites keeps the store from holding
-    // the payload beside the file it moved into: an interruption rolls both
-    // back, and a store that committed the conversion without this step is
-    // repaired by `dimcode daemon vacuum` instead.
     for (session, replaced) in &changed.replaced {
-        let rows = super::reclaim::replaced(connection, session, replaced)?;
-        super::reclaim::remove(connection, session, &rows)?;
+        let rows = super::reclaim::replaced_legacy(connection, session, replaced)?;
+        super::reclaim::remove_legacy(connection, session, &rows)?;
     }
-    // A snapshot's state may hold the inline image bytes its facts no longer
-    // do, so it cannot outlive the conversion. A Session the conversion did
-    // not touch keeps the fast path its snapshot grants.
     for session in &changed.sessions {
         connection
             .execute(
@@ -166,30 +129,7 @@ pub(super) fn upgrade(
             )
             .map_err(error)?;
     }
-    // An output row's candidates carry the tail of the deltas before it, and
-    // the tails table holds the newest tail only, so re-deriving deltas out of
-    // order would read a tail this upgrade never rebuilt. The conversion
-    // rewrites no delta — an output row holds no image to convert — so this
-    // states what conversion may touch: a rewritten output row falls back to
-    // the rebuild that derives every row in order.
-    if changed
-        .rows
-        .values()
-        .any(|kind| super::timeline::output_row(kind))
-    {
-        super::text::backfill(connection)?;
-        return Ok(Converted::default());
-    }
-    if let Some(progress) = progress {
-        progress.enter(super::sqlite::UpgradeStage::Index);
-    }
-    let mut indexed = 0;
-    for (session, branch, sequence) in changed.rows.keys() {
-        indexed += usize::from(super::text::rewrite_event(
-            connection, session, branch, *sequence,
-        )?);
-    }
-    Ok(Converted { indexed })
+    Ok(())
 }
 
 fn requires_conversion(value: &serde_json::Value) -> bool {

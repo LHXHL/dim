@@ -1,6 +1,3 @@
-//! Session ids on the wire (methods contract A.1): an empty id is invalid
-//! input where a Session method resolves its Session, while a non-empty id
-//! that names no Session stays `session_closed`.
 use super::*;
 use dim_agent_capabilities::{
     model_provider::ModelProviderPlugin, workspace_tools::WorkspaceToolsConfig,
@@ -49,8 +46,6 @@ async fn an_empty_session_id_is_invalid_params_and_an_unknown_one_stays_closed()
         std::future::pending::<()>().await;
     });
     let mut client = Client::new_version(&server, false, 3).await;
-    // A built-in, a contributed method with more params, and one that never
-    // acquires the Session: all resolve it through the same authorization.
     for (method, params) in [
         ("session.mcp", json!({"sessionId":""})),
         (

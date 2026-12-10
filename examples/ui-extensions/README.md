@@ -31,12 +31,12 @@ After editing any file, run `plugin.reload {"name":"conversation-inspector"}`.
 The host publishes a fresh resource snapshot; no build or daemon restart is
 needed. Disable or remove it through the existing plugin commands.
 
-See the [client UI contract](../../docs/design/client-ui-extensions.md) for the
+See [clients and interaction requirements](../../docs/requirements/clients-and-interaction.md#2-web-workspace-timeline-ui-and-client-ui-extensions) for the
 available capabilities and `import type { PanelModule } from 'dimcode/ui'` for
 TypeScript declarations. The example does not publish backend files. Backend
 parts can use `uiResources.publishFile({path, mediaType})` with a canonical
 absolute host path inside an already authorized FileStorage root. The returned
 `{sessionId, id}` may be returned by a declared Session method and converted by
 `context.services.resources.url(reference)`. Relative `pluginFiles` paths cannot
-be passed directly. See the [resource contract](../../docs/design/client-ui-extensions.md#62-session-文件资源)
+be passed directly. See [clients and interaction requirements](../../docs/requirements/clients-and-interaction.md#2-web-workspace-timeline-ui-and-client-ui-extensions)
 for ownership, path sources and withdrawal.

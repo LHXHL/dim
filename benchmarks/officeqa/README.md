@@ -1,7 +1,7 @@
 # OfficeQA Pro
 
 L2 的第二个语料：Databricks OfficeQA Pro 的 133 道 hard 题。设计与取舍见
-[trigger-policy § L2 — OfficeQA Pro](../../docs/eval/trigger-policy.md#l2--officeqa-pro)，
+[eval-and-privacy.md §3](../../docs/requirements/eval-and-privacy.md#3-evaluation-trigger-policy-and-judgment-boundaries)，
 这里只写怎么做。
 
 | 路径 | 内容 |

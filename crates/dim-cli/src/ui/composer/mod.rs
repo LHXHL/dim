@@ -1,13 +1,3 @@
-//! The composer: the editable draft of the scrollback interface (design §6.7).
-//!
-//! Editing, wrapping, undo and kill/yank come from the vendored
-//! `xai-ratatui-textarea`; this layer adds the dim contract on top: Enter
-//! submits and Shift+Enter/Ctrl+J insert a newline, long pastes become atomic
-//! tokens, Up/Down move by drawn row and fall through to the input history,
-//! a `/` draft opens the command palette, `$` typed into an empty draft opens
-//! the Skills picker, and `@` opens the file picker. Files dropped or pasted as
-//! paths become `[name]` tokens, and `!` / `!!` in an empty draft enter shell mode.
-
 pub mod history;
 pub mod mentions;
 pub mod palette;
@@ -27,41 +17,28 @@ use crate::ui::terminal::{KeyCode, KeyEvent, Modifiers, to_crossterm};
 use crate::ui::theme::Palette;
 use palette::PaletteState;
 
-/// Most rows the input shows before it scrolls.
 pub const MAX_INPUT_ROWS: usize = 7;
 const MULTILINE_PASTE_MIN_LINES: usize = 4;
 const MULTILINE_PASTE_MIN_CHARS: usize = 201;
 const LONG_TEXT_PASTE_MIN_CHARS: usize = 5000;
 const TOKEN_KIND: ElementKind = ElementKind(1);
+const COMMAND_TRIGGER: ElementKind = ElementKind(2);
 
 #[derive(Debug, Clone)]
 struct Token {
     id: ElementId,
-    /// The marker the draft draws for the token.
     label: String,
-    /// The token's text in the buffer: what the cursor moves over and what
-    /// select-and-copy takes. An image's marker is never this text.
     buffer: String,
-    /// What the token submits and the input history keeps: a file's link, a
-    /// paste's text, or nothing for a clipboard image.
     content: String,
-    /// A clipboard image, sent as its own content block.
     block: Option<dim_agent_types::ContentBlock>,
-    /// A local file or directory, dropped, pasted or mentioned with `@`:
-    /// sent as a link to its path, or an image the model accepts as the
-    /// image itself.
     file: Option<std::path::PathBuf>,
     target_image: Option<bool>,
-    /// What an image's sent form changed, after its marker's index.
     details: String,
 }
 
-/// Shell mode: the draft is a command to run, not a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shell {
-    /// `!`: the result is sent to the model as context.
     Recorded,
-    /// `!!`: the result stays in the terminal.
     Private,
 }
 
@@ -73,7 +50,6 @@ impl Shell {
         }
     }
 
-    /// The mode and command of a history entry such as `!!git status`.
     pub fn split(entry: &str) -> (Option<Self>, &str) {
         if let Some(rest) = entry.strip_prefix("!!") {
             (Some(Self::Private), rest)
@@ -85,31 +61,19 @@ impl Shell {
     }
 }
 
-/// An Enter that opens a new line in the draft rather than submitting it:
-/// `Shift+Enter` and `Alt+Enter`. Every other Enter goes on to submit, however
-/// else it is modified.
 fn newline_key(key: &KeyEvent) -> bool {
     key.code == KeyCode::Enter
         && (key.mods.contains(Modifiers::SHIFT) || key.mods.contains(Modifiers::ALT))
 }
 
-/// What a key did.
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
-    /// Consumed (or ignored) with no effect on the app.
     Handled,
-    /// The draft was submitted; the string is the expanded content.
     Submit(String),
-    /// A draft holding inserted files or a paste to store: `text` is what
-    /// the input history keeps.
     SubmitDraft { text: String, parts: Vec<DraftPart> },
-    /// A shell-mode draft was submitted: the command to run.
     Shell { command: String, shell: Shell },
-    /// A palette row (or a typed `/name`) was chosen.
     Command { name: String, args: String },
-    /// The draft cannot be sent as it is; it stays for editing.
     Rejected(String),
-    /// Not a composer key.
     Pass,
 }
 
@@ -135,19 +99,13 @@ pub struct Composer {
     shell: Option<Shell>,
     saved_shell: Option<Shell>,
     palette: PaletteState,
-    dollar_palette: bool,
-    /// The command list a panel opened from the palette returns to: its
-    /// query and the row Enter took.
+    skill_query_start: Option<usize>,
     palette_return: Option<(String, usize)>,
     context: crate::ui::commands::Context,
     skills: Vec<palette::Skill>,
-    /// Whether the model takes images; unknown counts as yes.
     accepts_images: bool,
-    /// The files `@` searches, once the working directory is known.
     mentions: Option<mentions::Mentions>,
     remote: Option<mentions::Remote>,
-    /// Whether the picker names its root in the title, for a screen that
-    /// shows no other directory the files come from.
     names_root: bool,
     picker: mentions::Picker,
 }
@@ -165,7 +123,7 @@ impl Composer {
             shell: None,
             saved_shell: None,
             palette: PaletteState::default(),
-            dollar_palette: false,
+            skill_query_start: None,
             palette_return: None,
             context: crate::ui::commands::Context::default(),
             skills: Vec::new(),
@@ -186,22 +144,16 @@ impl Composer {
         }
     }
 
-    /// The directory `@` mentions are relative to.
     pub fn set_root(&mut self, root: std::path::PathBuf) {
         if self.mentions.as_ref().is_none_or(|m| m.root() != root) {
             self.mentions = Some(mentions::Mentions::new(root));
         }
     }
 
-    /// Whether the picker's title names the directory it lists. A screen
-    /// whose border already names that directory leaves it off; one whose
-    /// border names another workspace says which files the draft reads.
     pub fn name_root(&mut self, named: bool) {
         self.names_root = named;
     }
 
-    /// Whether the current model takes image input: an image file the
-    /// draft names is then sent as the image, otherwise as its path.
     pub fn set_accepts_images(&mut self, accepts: bool) {
         if self.accepts_images == accepts {
             return;
@@ -210,12 +162,10 @@ impl Composer {
         self.renumber();
     }
 
-    /// What the palette weighs availability against.
     pub fn set_context(&mut self, context: crate::ui::commands::Context) {
         self.context = context;
     }
 
-    /// Whether [`take_draft`] would return a draft.
     pub(super) fn has_draft(&self) -> bool {
         !self.is_empty() || self.shell.is_some() || self.skill_draft || self.history_index.is_some()
     }
@@ -241,7 +191,7 @@ impl Composer {
     }
 
     pub(super) fn put_draft(&mut self, draft: SavedDraft) {
-        self.dollar_palette = false;
+        self.skill_query_start = None;
         self.history_index = draft.recalled.map(|entry| {
             self.history
                 .iter()
@@ -259,17 +209,22 @@ impl Composer {
         self.renumber();
     }
 
-    /// Replaces the draft (for example with a message taken back from the
-    /// queue); the cursor goes to the end.
     pub fn set_draft(&mut self, text: &str) {
         self.clear();
         self.area.set_text(text);
         self.area.set_cursor(text.len());
     }
 
-    /// Appends withdrawn operator content, excluding appended runtime blocks
-    /// (`dim_agent_types::markup::runtime_context`). Adjacent text blocks are
-    /// separated by newlines; images stay atomic.
+    pub(super) fn set_command_draft(&mut self, text: &str) {
+        self.set_draft(text);
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('/') {
+            let start = text.len() - trimmed.len();
+            self.area
+                .restore_element(start..start + 1, COMMAND_TRIGGER, Some(Line::raw("/")));
+        }
+    }
+
     pub fn restore(&mut self, input: dim_agent_types::UserInput) {
         self.shell = None;
         self.area.set_cursor(self.area.text().len());
@@ -365,17 +320,6 @@ impl Composer {
         self.renumber();
     }
 
-    /// Inserts withdrawn operator content at byte `at`, in front of the draft
-    /// from there on, and returns the offset just past what it inserted.
-    ///
-    /// The blocks inside the message are laid out exactly as [`Self::restore`]
-    /// lays them out: a newline only between two adjacent text blocks, and an
-    /// image inline where it stands. The separators sit around the message as a
-    /// whole, so one message never splits into lines of its own parts: a
-    /// newline before it when the draft holds text at `at` that does not end a
-    /// line, and the newline before the typed draft after it. Runtime blocks
-    /// are left out as [`Self::restore`] leaves them, so a message of only
-    /// those inserts nothing and adds no separator.
     pub fn restore_at(&mut self, at: usize, input: dim_agent_types::UserInput) -> usize {
         self.shell = None;
         let mut at = at.min(self.area.text().len());
@@ -430,10 +374,6 @@ impl Composer {
         at
     }
 
-    /// The offset the message's first row goes in at: one newline before the
-    /// message when the draft already holds text at `at` that does not end a
-    /// line. `inserted` records that the message put something there, so one
-    /// made of only runtime blocks separates nothing.
     fn open_message(&mut self, at: usize, inserted: &mut bool) -> usize {
         if *inserted {
             return at;
@@ -446,12 +386,6 @@ impl Composer {
         at + 1
     }
 
-    /// Appends `text` to the draft as a Markdown quote and a blank line,
-    /// keeping what is already there; the cursor goes to the end. The
-    /// format is the one the Web composer writes (member-conversation
-    /// design, cases in `web/src/features/chat/quote-cases.json`). A
-    /// shell draft takes no quote: it would run as part of the command.
-    /// Returns whether the draft changed.
     pub fn quote(&mut self, text: &str) -> bool {
         let text = text.replace("\r\n", "\n");
         let text = text.trim_suffix('\n');
@@ -479,13 +413,10 @@ impl Composer {
         true
     }
 
-    /// Skills the palette offers as `/skill:<name>` tokens.
     pub fn set_skills(&mut self, skills: Vec<palette::Skill>) {
         self.skills = skills;
     }
 
-    /// The draft as the buffer holds it: a token's marker is not this text
-    /// when it differs from what the token stands for.
     pub fn text(&self) -> &str {
         self.area.text()
     }
@@ -507,13 +438,12 @@ impl Composer {
         self.shell = None;
         self.saved_shell = None;
         self.palette = PaletteState::default();
-        self.dollar_palette = false;
+        self.skill_query_start = None;
         self.palette_return = None;
         self.picker = mentions::Picker::default();
         self.state = TextAreaState::default();
     }
 
-    /// Replaces the history (after a session or directory change).
     pub fn push_history(&mut self, entry: &str) {
         if entry.is_empty() {
             return;
@@ -525,29 +455,41 @@ impl Composer {
     }
 
     fn palette_query(&self) -> Option<&str> {
+        self.skill_query()
+            .or_else(|| self.slash_palette_open().then(|| self.area.text()))
+    }
+
+    fn skill_query(&self) -> Option<&str> {
+        let start = self.skill_query_start?;
+        let query = self.area.text().get(start..self.area.cursor())?;
+        (query.starts_with('$') && !query.contains(char::is_whitespace)).then_some(query)
+    }
+
+    pub(super) fn command_entry(&self) -> bool {
         let text = self.area.text();
-        (self.shell.is_none()
-            && (text.starts_with('/') || (self.dollar_palette && text.starts_with('$')))
-            && !text.contains(char::is_whitespace))
-        .then_some(text)
+        self.shell.is_none()
+            && self.area.elements().first().is_some_and(|element| {
+                element.kind == COMMAND_TRIGGER
+                    && element.range.start == text.len() - text.trim_start().len()
+            })
+    }
+
+    pub(super) fn slash_palette_open(&self) -> bool {
+        let text = self.area.text();
+        self.command_entry() && !text.contains(char::is_whitespace)
     }
 
     pub fn palette_open(&self) -> bool {
         self.palette_query().is_some()
     }
 
-    /// The command list a panel opened from here returns to, taken once.
     pub(crate) fn take_palette_return(&mut self) -> Option<(String, usize)> {
         self.palette_return.take()
     }
 
-    /// Puts the command list back as a panel found it: the query it held and
-    /// the row it selected.
     pub(crate) fn restore_palette(&mut self, query: &str, selected: usize) {
-        self.clear();
         let text = format!("/{query}");
-        self.area.set_text(&text);
-        self.area.set_cursor(text.len());
+        self.set_command_draft(&text);
         self.palette.set_query(&text);
         self.palette.selected = selected;
     }
@@ -572,11 +514,24 @@ impl Composer {
         if let Some(outcome) = self.mention_key(key) {
             return outcome;
         }
+        if key.code == KeyCode::Char('$') && plain && self.shell.is_none() {
+            let start = self
+                .area
+                .selection_range()
+                .map_or_else(|| self.area.cursor(), |range| range.start);
+            if start == 0 || self.area.text()[..start].ends_with(char::is_whitespace) {
+                self.area.insert_str_replacing_selection("$");
+                self.prune_tokens();
+                self.skill_query_start = Some(start);
+                self.palette = PaletteState::default();
+                return Outcome::Handled;
+            }
+        }
         if self.area.text().is_empty() {
             match key.code {
-                KeyCode::Char('$') if plain && self.shell.is_none() => {
-                    self.dollar_palette = true;
-                    self.area.insert_str("$");
+                KeyCode::Char('/') if plain && self.shell.is_none() => {
+                    self.area
+                        .insert_element("/", COMMAND_TRIGGER, Some(Line::raw("/")));
                     return Outcome::Handled;
                 }
                 KeyCode::Char('!') if plain && self.shell != Some(Shell::Private) => {
@@ -617,8 +572,14 @@ impl Composer {
         }
         match to_crossterm(key) {
             Some(event) => {
+                let cursor = self.area.cursor();
+                let len = self.area.text().len();
                 self.area.input(event);
-                self.dollar_palette &= self.area.text().starts_with('$');
+                if self.skill_query().is_none()
+                    || (self.area.text().len() == len && self.area.cursor() != cursor)
+                {
+                    self.skill_query_start = None;
+                }
                 self.prune_tokens();
                 Outcome::Handled
             }
@@ -627,6 +588,7 @@ impl Composer {
     }
 
     fn insert_newline(&mut self) {
+        self.skill_query_start = None;
         self.area.insert_str("\n");
     }
 
@@ -638,6 +600,7 @@ impl Composer {
         }
         self.palette.set_query(&query);
         let rows = self.palette_rows();
+        let ctrl_only = key.mods.contains(Modifiers::CTRL) && key.mods.0 == Modifiers::CTRL.0;
         match key.code {
             KeyCode::Up if key.mods.0 == 0 => {
                 self.palette.step(-1, &rows);
@@ -647,13 +610,21 @@ impl Composer {
                 self.palette.step(1, &rows);
                 Some(Outcome::Handled)
             }
+            KeyCode::Char('p') if ctrl_only => {
+                self.palette.step(-1, &rows);
+                Some(Outcome::Handled)
+            }
+            KeyCode::Char('n') if ctrl_only => {
+                self.palette.step(1, &rows);
+                Some(Outcome::Handled)
+            }
             KeyCode::Esc => {
-                if filter.is_empty() {
+                if trigger == "$" {
+                    self.skill_query_start = None;
+                } else if filter.is_empty() {
                     self.clear();
                 } else {
-                    self.area.set_text(trigger);
-                    self.area.set_cursor(1);
-                    self.palette.set_query(trigger);
+                    self.restore_palette("", 0);
                 }
                 Some(Outcome::Handled)
             }
@@ -689,8 +660,6 @@ impl Composer {
         }
     }
 
-    /// Whether the draft names a hidden command exactly, which Enter runs
-    /// without the menu listing it.
     fn exact_hidden(&self, query: &str) -> bool {
         crate::ui::commands::COMMANDS.iter().any(|command| {
             command.slash
@@ -699,8 +668,6 @@ impl Composer {
         })
     }
 
-    /// The command a palette row's Enter runs, clearing the draft as the draft
-    /// it names would; `None` for the rows Enter fills into the draft instead.
     fn row_command(
         row: &crate::ui::rows::Row,
         query: &str,
@@ -718,9 +685,6 @@ impl Composer {
         Some(command)
     }
 
-    /// Fills the draft with the selected row: a command's name, its name and a
-    /// space when it takes an argument, or a Skill's reference. It never runs
-    /// the row; Tab uses it for every kind.
     fn complete_row(&mut self, row: &crate::ui::rows::Row) -> Outcome {
         let filled = match &row.kind {
             crate::ui::rows::Kind::Command(command)
@@ -730,16 +694,31 @@ impl Composer {
             }
             crate::ui::rows::Kind::Command(command) => format!("/{}", command.name),
             crate::ui::rows::Kind::Skill { reference } => {
-                self.clear();
-                self.prepend_skill(reference);
+                if let Some(query) = self.skill_query() {
+                    let end = self.area.cursor();
+                    let start = end - query.len();
+                    self.skill_query_start = None;
+                    self.area
+                        .replace_range_with_element(start..end, reference, TOKEN_KIND, None);
+                    let cursor = self.area.cursor();
+                    match self.area.text()[cursor..].chars().next() {
+                        Some(ch) if ch.is_whitespace() => {
+                            self.area.set_cursor(cursor + ch.len_utf8());
+                        }
+                        _ => self.area.insert_str(" "),
+                    }
+                    self.skill_draft = true;
+                } else {
+                    self.clear();
+                    self.prepend_skill(reference);
+                }
                 return Outcome::Handled;
             }
             crate::ui::rows::Kind::Heading | crate::ui::rows::Kind::Item => {
                 return Outcome::Handled;
             }
         };
-        self.clear();
-        self.area.insert_str(&filled);
+        self.set_command_draft(&filled);
         Outcome::Handled
     }
 
@@ -751,7 +730,6 @@ impl Composer {
         self.area.set_cursor(self.area.text().len());
     }
 
-    /// The `@` mention being typed, unless Esc closed it.
     fn mention(&self) -> Option<mentions::Trigger> {
         if self.shell.is_some()
             || self.palette_open()
@@ -763,20 +741,16 @@ impl Composer {
         (self.picker.dismissed.as_ref() != Some(&trigger)).then_some(trigger)
     }
 
-    /// Whether the file picker owns Up, Down, Enter, Tab and Esc.
     pub fn mention_open(&self) -> bool {
         self.mention().is_some()
     }
 
-    /// True when the picker needs a frame: more files were found.
     pub fn mention_tick(&mut self) -> bool {
         self.mention_open()
             && (self.remote.as_mut().is_some_and(|m| m.changed())
                 || self.mentions.as_mut().is_some_and(|m| m.changed()))
     }
 
-    /// Whether the `@` index still owes a walk: true before the first draft
-    /// starts one, while it runs, and false once one has finished.
     pub fn mention_searching(&self) -> bool {
         self.remote.as_ref().is_some_and(|m| m.searching())
             || self.mentions.as_ref().is_some_and(|m| m.searching())
@@ -835,8 +809,6 @@ impl Composer {
         }
     }
 
-    /// A directory is typed in to look inside it; a file becomes an atomic
-    /// `@path` token followed by a space.
     fn accept_mention(&mut self, trigger: &mentions::Trigger, candidate: mentions::Candidate) {
         let range = trigger.start..self.area.cursor();
         let label = format!("@{}", candidate.text);
@@ -877,7 +849,6 @@ impl Composer {
         self.renumber();
     }
 
-    /// The file picker panel while an `@` mention is typed.
     pub fn mention_panel(&mut self, width: usize, p: &Palette) -> Option<Vec<String>> {
         let trigger = self.mention()?;
         let candidates = self.mention_candidates(&trigger.query);
@@ -900,21 +871,6 @@ impl Composer {
         ))
     }
 
-    /// Whether `handle_key` here ends in `submit()`. The palette's Enter does,
-    /// since the draft is then the command it runs: the command the draft names
-    /// exactly, the selected command row, or the draft itself when no row is
-    /// selected. The file picker's Enter does once no file matches; with a
-    /// match it inserts the file instead. Any other Enter submits unless it is
-    /// a newline.
-    /// Whether Enter here acts on the draft as a submit does: it sends the
-    /// draft, or runs the command the draft names, clearing the draft either
-    /// way. The palette decides by the same helpers `handle_key` uses: the
-    /// command the draft names exactly, then the selected row, then the draft
-    /// itself when no row is selected. The file picker's Enter fills the file
-    /// in while one matches, and otherwise submits the draft. Every other Enter
-    /// submits unless it opens a new line. The interface asks this before it
-    /// lets a key reach the composer, so a key that would cost the draft is the
-    /// one it refuses.
     pub fn submits(&mut self, key: &KeyEvent) -> bool {
         if key.code != KeyCode::Enter {
             return false;
@@ -941,13 +897,8 @@ impl Composer {
         !newline_key(key)
     }
 
-    /// What Enter makes of the draft; the invocation's first message
-    /// submits the same way without a key.
     pub(crate) fn submit(&mut self) -> Outcome {
         let expanded = self.expanded_text();
-        // An image submits no text of its own, so an image-only message draft
-        // is not empty. A shell command is text only, so there an image is
-        // not a command.
         let image_only =
             self.shell.is_none() && self.tokens.iter().any(|token| self.is_image(token));
         if expanded.trim().is_empty() && !image_only {
@@ -960,7 +911,9 @@ impl Composer {
                 shell,
             };
         }
-        if let Some(rest) = expanded.trim().strip_prefix('/') {
+        if self.command_entry()
+            && let Some(rest) = expanded.trim().strip_prefix('/')
+        {
             let (name, args) = match rest.split_once(char::is_whitespace) {
                 Some((name, args)) => (name, args.trim()),
                 None => (rest, ""),
@@ -1013,8 +966,6 @@ impl Composer {
         Outcome::Submit(expanded)
     }
 
-    /// The draft in order: typed text, pastes and inserted blocks. A file
-    /// is its link, or the image itself when the model takes images.
     fn parts(&self) -> Result<Vec<DraftPart>, String> {
         let text = self.area.text();
         let mut elements: Vec<_> = self.area.elements().to_vec();
@@ -1113,8 +1064,6 @@ impl Composer {
         Ok(parts)
     }
 
-    /// Decides what a group of pasted paths becomes without reading image
-    /// bytes: absolute paths, token names, and the 20-image count.
     pub fn plan_files(&self, paths: &[std::path::PathBuf]) -> Result<Vec<PlannedFile>, String> {
         let mut images = self.image_count();
         let mut plan = Vec::new();
@@ -1145,8 +1094,6 @@ impl Composer {
         Ok(plan)
     }
 
-    /// Inserts a planned group with the image blocks read for it. The group
-    /// is taken whole or not at all.
     pub fn insert_files(
         &mut self,
         plan: Vec<PlannedFile>,
@@ -1164,8 +1111,6 @@ impl Composer {
         }
     }
 
-    /// Inserts an image the clipboard held: a token with no text and no
-    /// path, which is why it shows a marker of its own.
     pub fn attach_image(&mut self, image: crate::images::Attached) -> Result<(), String> {
         if self.image_count() >= MAX_IMAGES {
             return Err(t("A submission accepts at most 20 images").to_owned());
@@ -1191,13 +1136,10 @@ impl Composer {
             .count()
     }
 
-    /// The draft with every surviving token replaced by its content: what
-    /// the message carries and what the input history keeps.
     pub fn expanded_text(&self) -> String {
         self.joined(|token| &token.content)
     }
 
-    /// The draft as it is drawn: every surviving token by its marker.
     #[cfg(test)]
     pub fn display_text(&self) -> String {
         self.joined(|token| &token.label)
@@ -1233,10 +1175,6 @@ impl Composer {
         }
     }
 
-    /// Up at the start of the draft walks older entries; on a multi-line draft
-    /// the first Up on the top row moves the cursor there. Down while browsing
-    /// at the end (or at the start of a single line) walks back toward the
-    /// saved draft.
     fn browse_history(&mut self, up: bool) -> bool {
         if self.history.is_empty() && (up || self.history_index.is_none()) {
             return false;
@@ -1287,7 +1225,7 @@ impl Composer {
         {
             let (shell, entry) = Shell::split(&entry);
             self.shell = shell;
-            self.dollar_palette = false;
+            self.skill_query_start = None;
             self.area.set_text(entry);
             self.area.set_cursor(cursor.min(entry.len()));
             self.tokens.clear();
@@ -1299,6 +1237,7 @@ impl Composer {
         if text.is_empty() {
             return;
         }
+        self.skill_query_start = None;
         let chars = text.chars().count();
         let lines = text
             .replace("\r\n", "\n")
@@ -1326,9 +1265,6 @@ impl Composer {
         self.insert_token(label, content, None, None, String::new());
     }
 
-    /// Inserts an atomic token, keeping a space between it and the text
-    /// around it. The buffer holds `buffer`; what the draft draws comes from
-    /// `renumber`.
     fn insert_token(
         &mut self,
         buffer: String,
@@ -1368,8 +1304,6 @@ impl Composer {
         self.renumber();
     }
 
-    /// Whether the token is sent as an image block: the decision `parts`
-    /// makes when the draft goes.
     fn is_image(&self, token: &Token) -> bool {
         if let Some(image) = token.target_image {
             return self.accepts_images && image;
@@ -1382,9 +1316,6 @@ impl Composer {
         }
     }
 
-    /// Numbers the draft's images 1..n in content order — the numbers the
-    /// message shows — and names every other token, so adding or removing an
-    /// image renumbers the rest.
     fn renumber(&mut self) {
         let mut elements: Vec<_> = self.area.elements().to_vec();
         elements.sort_by_key(|element| element.range.start);
@@ -1426,9 +1357,6 @@ impl Composer {
         }
     }
 
-    /// Place the cursor at `cell` and clear the selection. Both `cell` and the
-    /// rendered textarea `area` use screen columns and rows counted from the
-    /// top of the unclipped dock. Clicks outside `area` are ignored.
     pub fn click(&mut self, cell: Position, area: Rect) {
         if let Some(offset) = self
             .area
@@ -1436,11 +1364,10 @@ impl Composer {
         {
             self.area.clear_selection();
             self.area.set_cursor(offset);
+            self.skill_query_start = None;
         }
     }
 
-    /// Rows of the input at `text_width` columns (without prompt/border),
-    /// bounded by `max_rows`, and the cursor (column, row) inside them.
     pub fn render_rows(
         &mut self,
         text_width: u16,
@@ -1498,10 +1425,6 @@ impl Composer {
         (rows, cursor)
     }
 
-    /// Makes every `/skill:<name>` token in the draft one highlighted unit, as
-    /// the transcript draws it: the textarea maps each token's bytes onto the
-    /// cells it paints, so a wrapped, scrolled or tabbed draft keeps them on
-    /// the right characters.
     fn highlight_tokens(&self, area: Rect, buffer: &mut Buffer) {
         for token in dim_agent_types::skill_token::tokens(self.area.text()) {
             for span in self
@@ -1517,10 +1440,8 @@ impl Composer {
         }
     }
 
-    /// The argument still to type after a command that takes one, as
-    /// `/branch ` leaves it: `<prompt>`.
     fn argument_hint(&self) -> Option<&'static str> {
-        if self.shell.is_some() {
+        if !self.command_entry() {
             return None;
         }
         let name = self.area.text().strip_prefix('/')?.strip_suffix(' ')?;
@@ -1530,7 +1451,6 @@ impl Composer {
             .argument
     }
 
-    /// The fullscreen palette and its query cursor within the row budget.
     pub fn palette_overlay(
         &mut self,
         width: usize,
@@ -1562,8 +1482,6 @@ impl Composer {
     }
 }
 
-/// Control characters other than tab and newline are dropped; carriage
-/// returns become newlines.
 fn sanitize(text: &str) -> String {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -1590,21 +1508,13 @@ fn preview(text: &str) -> String {
     }
 }
 
-/// One path a paste will attach, decided without reading image bytes.
 #[derive(Clone)]
 pub struct PlannedFile {
-    /// The token's name: the file name, or the whole path when it has none.
     pub name: String,
-    /// The absolute path the token submits.
     pub path: std::path::PathBuf,
-    /// Whether the model takes images, so the file's bytes must be read.
     pub read: bool,
 }
 
-/// Reads the planned image entries. A path that turned out not to be an
-/// image comes back as `None`; the first refusal names its file. This is the
-/// blocking part of an attach, so a caller with a thread of its own runs it
-/// there.
 pub fn read_planned(plan: &[PlannedFile]) -> Result<Vec<Option<crate::images::Attached>>, String> {
     let mut images = Vec::with_capacity(plan.len());
     for planned in plan {
@@ -1623,10 +1533,6 @@ pub fn read_planned(plan: &[PlannedFile]) -> Result<Vec<Option<crate::images::At
     Ok(images)
 }
 
-/// What a marker adds to its plain form: both sizes when the sent size
-/// differs from the original, both media types when the encoding changed the
-/// type, the first-frame note of an animation, and a re-encode that kept both
-/// the size and the type.
 fn image_details(image: &crate::images::Attached) -> String {
     let mut details = String::new();
     if image.resized() {
@@ -1648,8 +1554,6 @@ fn image_details(image: &crate::images::Attached) -> String {
     details
 }
 
-/// A token's text as the draft draws it: the accent the input uses for what
-/// is not typed text.
 fn token_line(text: &str) -> Line<'static> {
     Line::from(Span::styled(
         text.to_owned(),
@@ -1666,7 +1570,6 @@ mod tests {
         KeyEvent::new(code, Modifiers::NONE)
     }
 
-    /// Attaches a group the way an interface does, reading on this thread.
     fn attach(c: &mut Composer, paths: &[std::path::PathBuf]) -> Result<(), String> {
         let plan = c.plan_files(paths)?;
         let images = read_planned(&plan)?;
@@ -1684,7 +1587,6 @@ mod tests {
         crate::images::from_pixels(image::DynamicImage::new_rgb8(12, 8)).unwrap()
     }
 
-    /// A two-frame GIF: the sent form is its first frame.
     fn animated_gif() -> Vec<u8> {
         let mut gif = Vec::new();
         {
@@ -1707,10 +1609,6 @@ mod tests {
         gif
     }
 
-    /// One message's parts stay on one line the way `restore` lays them out:
-    /// a newline only between two adjacent text blocks, and an image inline
-    /// where it stands. The two paths cannot drift: a send-now recall and an
-    /// Esc recall of the same message must read the same.
     #[test]
     fn restore_at_lays_out_a_message_as_restore_does() {
         let dir = tempfile::tempdir().unwrap();
@@ -1798,7 +1696,6 @@ mod tests {
         }
     }
 
-    /// The transcript row a message made of these parts shows.
     fn transcript(parts: &[DraftPart]) -> String {
         let content: Vec<serde_json::Value> = parts
             .iter()
@@ -1827,8 +1724,6 @@ mod tests {
         row.display.clone().unwrap_or_else(|| row.text.clone())
     }
 
-    /// The leading token of every image marker, without the details an
-    /// attach may add after it.
     fn markers(text: &str) -> Vec<String> {
         text.match_indices("[Image #")
             .map(|(start, _)| {
@@ -2005,7 +1900,6 @@ mod tests {
         std::fs::write(path, png.into_inner()).unwrap();
     }
 
-    /// Deterministic RGB noise of `width`×`height` pixels.
     fn noise_rgb(width: u32, height: u32) -> Vec<u8> {
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut step = || {
@@ -2022,8 +1916,6 @@ mod tests {
         pixels
     }
 
-    /// Deterministic noise: a PNG within the edge limit whose base64 is over
-    /// the byte limit, so it is sent as a JPEG at the same size.
     fn noise_png(width: u32, height: u32) -> Vec<u8> {
         let mut bytes = Vec::new();
         image::ImageEncoder::write_image(
@@ -2051,8 +1943,6 @@ mod tests {
         bytes
     }
 
-    /// `noise_jpeg`, with a minimal EXIF APP1 segment whose one IFD0 entry is
-    /// the orientation: `3` turns the image 180° and `6` 90° clockwise.
     fn oriented_jpeg(width: u32, height: u32, orientation: u16) -> Vec<u8> {
         let mut bytes = noise_jpeg(width, height, 90);
         let mut exif = vec![0xFF, 0xE1, 0x00, 0x22];
@@ -2142,8 +2032,6 @@ mod tests {
         );
     }
 
-    /// A PNG within the edge limit whose base64 is over the byte limit is
-    /// re-encoded as JPEG at the same size: the marker names both types.
     #[test]
     fn a_reencoded_image_shows_both_media_types_in_its_marker() {
         let image = crate::images::from_bytes(noise_png(1500, 1500)).unwrap();
@@ -2153,8 +2041,6 @@ mod tests {
         assert_eq!(c.display_text(), "[Image #1 · image/png → image/jpeg]");
     }
 
-    /// A JPEG within both limits whose EXIF orientation turns it upright is
-    /// sent re-encoded at the same size and media type: the marker says so.
     #[test]
     fn an_exif_rotation_reencoded_at_the_same_size_says_reencoded() {
         for orientation in [3, 6] {
@@ -2169,8 +2055,6 @@ mod tests {
         }
     }
 
-    /// A JPEG within the edge limit whose base64 is over the byte limit fits
-    /// once it is re-encoded at quality 85, again at the same size and type.
     #[test]
     fn a_jpeg_that_fits_only_after_the_reencode_says_reencoded() {
         use dim_agent_capabilities::images::{MAX_BASE64_BYTES, base64_len};
@@ -2207,8 +2091,6 @@ mod tests {
         ));
     }
 
-    /// A bitmap that fits is re-encoded but not resized: its marker stays the
-    /// plain form rather than naming one size twice.
     #[test]
     fn a_small_clipboard_bitmap_keeps_its_plain_marker() {
         let image = crate::images::from_pixels(image::DynamicImage::new_rgb8(12, 8)).unwrap();
@@ -2235,8 +2117,6 @@ mod tests {
         assert_eq!(c.text(), "look");
     }
 
-    /// `/branch` opens a line from text: a clipboard image keeps the draft
-    /// and is named, rather than dropped on the way.
     #[test]
     fn an_inline_branch_keeps_a_draft_holding_an_image() {
         let dir = tempfile::tempdir().unwrap();
@@ -2253,8 +2133,6 @@ mod tests {
         assert_eq!(c.display_text(), "/branch look at [Image #1]");
     }
 
-    /// A path pasted first and a clipboard image attached second read the
-    /// same in the draft as in the message they are sent as.
     #[test]
     fn a_draft_and_its_message_show_the_same_image_markers() {
         let dir = tempfile::tempdir().unwrap();
@@ -2277,8 +2155,6 @@ mod tests {
         assert_eq!(markers(&draft), markers(&row));
     }
 
-    /// An image chosen with `@` is an image block too, so it reads the same
-    /// as a clipboard image.
     #[test]
     fn a_mentioned_image_shows_the_image_marker() {
         let dir = tempfile::tempdir().unwrap();
@@ -2296,8 +2172,6 @@ mod tests {
         assert_eq!(parts[0], DraftPart::Text("look at ".into()));
     }
 
-    /// Removing an image renumbers the rest from 1, and adding another one
-    /// cannot repeat a number inside a marker.
     #[test]
     fn images_renumber_when_one_is_removed() {
         let mut c = Composer::new(Vec::new());
@@ -2313,8 +2187,6 @@ mod tests {
         assert!(!c.display_text().contains("#2 #2"));
     }
 
-    /// The leading token is the same in the draft and the transcript under
-    /// an interface language that translates the details after it.
     #[test]
     fn the_image_marker_is_not_translated() {
         let previous = crate::ui::i18n::active();
@@ -2333,8 +2205,6 @@ mod tests {
         assert_eq!(row, "[Image #1]");
     }
 
-    /// A sent image leaves nothing of its marker in the input history: a
-    /// draft recalled with Up sends its text and no literal marker.
     #[test]
     fn an_image_marker_never_enters_the_input_history() {
         let mut c = Composer::new(Vec::new());
@@ -2359,8 +2229,6 @@ mod tests {
         );
     }
 
-    /// An image-only send records no empty input-history entry, so the first
-    /// Up after it recalls the entry before it.
     #[test]
     fn an_image_only_send_leaves_the_first_up_working() {
         let mut c = Composer::new(vec!["previous".into()]);
@@ -2374,8 +2242,6 @@ mod tests {
         assert_eq!(c.text(), "previous");
     }
 
-    /// A shell command is text: Enter on a draft holding only an image runs
-    /// no command and records none, and the draft stays.
     #[test]
     fn a_shell_draft_holding_only_an_image_does_nothing() {
         let mut c = Composer::new(vec!["!ls".into()]);
@@ -2561,6 +2427,38 @@ mod tests {
             );
             assert!(c.is_empty());
         }
+
+        for draft in ["keys", "keys "] {
+            let mut c = Composer::new(Vec::new());
+            typed(&mut c, draft);
+            c.handle_key(key(KeyCode::Home));
+            typed(&mut c, "/");
+            assert!(!c.palette_open());
+            c.handle_key(key(KeyCode::Esc));
+            assert_eq!(c.text(), format!("/{draft}"));
+            assert!(matches!(
+                c.handle_key(key(KeyCode::Enter)),
+                Outcome::Submit(text) if text == format!("/{draft}")
+            ));
+        }
+    }
+
+    #[test]
+    fn ctrl_p_and_ctrl_n_step_the_palette_without_closing_it() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/");
+        let rows = c.palette_rows();
+        assert!(rows.len() > 2, "the palette lists several commands");
+        let start = c.palette.current(&rows);
+        let ctrl = |code| KeyEvent::new(code, Modifiers::CTRL);
+        c.handle_key(ctrl(KeyCode::Char('n')));
+        assert!(c.palette_open());
+        assert_eq!(c.text(), "/", "Ctrl+N does not type into the query");
+        assert!(c.palette.current(&rows) > start, "Ctrl+N moves down");
+        c.handle_key(ctrl(KeyCode::Char('p')));
+        assert!(c.palette_open());
+        assert_eq!(c.text(), "/", "Ctrl+P does not type into the query");
+        assert_eq!(c.palette.current(&rows), start, "Ctrl+P moves back up");
     }
 
     #[test]
@@ -2595,8 +2493,6 @@ mod tests {
         }
     }
 
-    /// Tab fills the draft and stops there for every kind of row; only Enter
-    /// runs a command.
     #[test]
     fn tab_completes_each_row_kind_without_running_it() {
         for (query, filled) in [
@@ -2630,8 +2526,6 @@ mod tests {
         assert_eq!(c.text(), "/zzz", "a row that does not exist fills nothing");
     }
 
-    /// Pressing Tab again on the completed name repeats the completion; it
-    /// never dispatches the command, so it cannot exit the interface.
     #[test]
     fn repeated_tab_never_dispatches_the_completed_command() {
         let mut c = Composer::new(Vec::new());
@@ -2833,9 +2727,6 @@ mod tests {
         );
     }
 
-    /// Typing the prefix by hand still draws what was typed: only a reference
-    /// the palette filled is a named unit, so no character the operator typed
-    /// is ever drawn as something else.
     #[test]
     fn a_typed_token_draws_as_typed() {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
@@ -2847,8 +2738,6 @@ mod tests {
         assert_eq!(bold, "/skill:status/skill:commit");
     }
 
-    /// A Skill whose name is also a command keeps the canonical token, so the
-    /// draft never reads as the command the operator did not run.
     #[test]
     fn a_skill_named_like_a_command_keeps_its_token() {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
@@ -2859,9 +2748,6 @@ mod tests {
             display_name: None,
             display_description: None,
         }]);
-        // A Skill sharing a command's name is reached through the `skill:`
-        // namespace, which narrows the menu to Skills; the row the command also
-        // matches comes first and would fill the command instead.
         typed(&mut c, "/skill:mode");
         assert_eq!(c.handle_key(key(KeyCode::Tab)), Outcome::Handled);
         let (rows, _) = c.render_rows(60, MAX_INPUT_ROWS, &theme.palette);
@@ -2893,8 +2779,6 @@ mod tests {
         typed(&mut c, "hi");
         assert_eq!(c.text(), "/skill:status hi");
 
-        // Backspace erases the typed characters one at a time, then crosses the
-        // reference as one unit rather than a character at a time.
         c.handle_key(key(KeyCode::Backspace));
         c.handle_key(key(KeyCode::Backspace));
         assert_eq!(c.text(), "/skill:status ");
@@ -2926,7 +2810,6 @@ mod tests {
         assert_eq!(bold, "/skill:status", "{rows:?}");
     }
 
-    /// The characters the input rows draw, and the ones among them drawn bold.
     fn drawn_token(rows: &[String]) -> (String, String) {
         let mut visible = String::new();
         let mut bold = String::new();

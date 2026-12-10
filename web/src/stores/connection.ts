@@ -1,18 +1,17 @@
-import { ref, shallowRef } from "vue"
-import { defineStore } from "pinia"
+import { ref, shallowRef } from "@vue/reactivity"
+import { defineStore } from "#workspace-store"
 import { RpcClient, type ConnectionPhase } from "../rpc/client"
 import type { HelloResult } from "../rpc/protocol"
 import { useChatStore } from "./chat"
 import { useSessionsStore } from "./sessions"
 import { useToastStore } from "./toast"
 import { useExtensionsStore } from "./extensions"
-import { translate } from "../i18n"
+import { translate } from "#workspace-i18n"
 
 /** The one App Server connection of this tab and its handshake state. */
 export const useConnectionStore = defineStore("connection", () => {
   const phase = ref<ConnectionPhase>("connecting")
   const hello = shallowRef<HelloResult>()
-  const everConnected = ref(false)
 
   const client = new RpcClient({
     phase(next) {
@@ -21,7 +20,6 @@ export const useConnectionStore = defineStore("connection", () => {
     },
     async ready(result, reconnected) {
       hello.value = result
-      everConnected.value = true
       void useExtensionsStore().refresh()
       if (reconnected) await useChatStore().resync()
       void useSessionsStore().refresh()
@@ -42,5 +40,5 @@ export const useConnectionStore = defineStore("connection", () => {
     return hello.value?.features.includes(method) ?? false
   }
 
-  return { phase, hello, everConnected, client, supports }
+  return { phase, hello, client, supports }
 })

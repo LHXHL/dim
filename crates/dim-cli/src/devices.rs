@@ -13,9 +13,7 @@ use dim_client::Client;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
-/// How many non-active stored Sessions the picker adds under the active ones.
 const RECENT_LIMIT: usize = 20;
-/// The catalog's own maximum page size.
 const CATALOG_LIMIT: usize = 200;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -146,8 +144,6 @@ struct CatalogPage {
     sessions: Vec<RecentSession>,
 }
 
-/// One row of the computer picker, after the active and recent lists were
-/// merged: the Session, its last activity when known, and whether it is open.
 pub(crate) struct OverviewSession {
     pub session_id: String,
     pub title: Option<String>,
@@ -159,7 +155,6 @@ pub(crate) struct OverviewSession {
 
 pub(crate) struct Overview {
     pub sessions: Vec<OverviewSession>,
-    /// The Recent read failed; the active rows above are still usable.
     pub recent_error: Option<String>,
 }
 
@@ -421,8 +416,6 @@ fn merge_overview(
             .then_with(|| left.session_id.cmp(&right.session_id)),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
-        // The active reply already orders these by workspace and Session id;
-        // a stable sort keeps that order after the timed rows.
         (None, None) => std::cmp::Ordering::Equal,
     });
     Overview {

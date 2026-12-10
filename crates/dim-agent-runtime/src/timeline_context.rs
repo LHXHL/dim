@@ -3,7 +3,8 @@ use crate::core::TailLock;
 use crate::lifecycle::{CloseOnce, guarded};
 use crate::*;
 use dim_agent_types::{
-    AgentEvent, EventKind, InputMessageData, InterruptScope, StopInterruptData, TimelinePosition,
+    AgentEvent, BranchEndData, EventKind, InputMessageData, InterruptScope, StopInterruptData,
+    TimelinePosition,
 };
 use rutis::Ctx;
 use rutis::host::{CtxHost, FiberView};
@@ -18,59 +19,36 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Runtime owner of one loaded branch: its rutis subtree, the Timeline that
-/// holds its durable facts, the Dispatcher that drives its capabilities, and
-/// the branch lifecycle. Business state in memory belongs to the capabilities
-/// of the subtree, which rebuild it from the Timeline; this owner only finds
-/// them per call and never caches their instances or aggregates their state.
-///
-/// Obtained only from [`TimelineFactory::build`] and held by the branch tree.
-/// A caller outside the tree names the line and calls one of the operations of
-/// its data face, [`TimelineContext`].
 pub struct BranchRuntime {
     id: String,
     ctx: Ctx,
     view: FiberView,
     children: Vec<FiberView>,
-    /// Loader row ids the branch profile requires.
     required: Arc<[String]>,
-    /// The required views its scope handed and the required parts its
-    /// mounter mounted before it published.
     awaited: Vec<FiberView>,
     copies: crate::parts::Copies,
     scope: BranchScope,
     timeline: Timeline,
     dispatcher: Dispatcher,
+    progress: crate::core::DispatchProgress,
     lifecycle: BranchLifecycle,
     opening: BranchOpening,
-    /// Signals a possible change of [`BranchStatus`]; the status itself is
-    /// read from its owners on query.
     changed: watch::Sender<()>,
-    /// A failure recorded by the branch's owner outside dispatch.
     failure: Mutex<Option<String>>,
     stop: CancellationToken,
     tasks: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
-    /// The sequence of the line's committed `branch/end`, 0 before it.
     ended: Arc<AtomicU64>,
-    /// Serializes stop and close.
     control: AsyncMutex<()>,
     close: CloseOnce,
     stop_operation: Mutex<Option<StopOperation>>,
-    /// Where the facade reads which group a name is in.
     catalog: Arc<rutis_loader::ServiceCatalog>,
-    /// The names the assembly marked internal.
     faces: Arc<Faces>,
 }
-/// How often a wait looks for a reloading Loop's successor.
 const LOOP_RETURN_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// The latest stop and the sequence of its interrupt (0 until written).
 type StopOperation = (Arc<CloseOnce<u64>>, Arc<AtomicU64>);
 
 impl BranchRuntime {
-    /// Dispatches the opening through `through`, seals registration and waits
-    /// for capability receipts and their committed fence. First activations,
-    /// dispatch advancement and receipt completion renew the inactivity limit.
     pub async fn finish_opening(
         &self,
         through: u64,
@@ -81,7 +59,7 @@ impl BranchRuntime {
         progress
             .wait(
                 async {
-                    let mut dispatch = self.dispatcher.watch();
+                    let mut dispatch = self.progress.watch();
                     loop {
                         let state = dispatch.borrow_and_update().clone();
                         if let Some(error) = state.failure {
@@ -133,7 +111,6 @@ impl BranchRuntime {
             })
     }
 
-    /// Starts dispatch once every capability of the subtree is Active.
     #[expect(
         clippy::too_many_arguments,
         reason = "one parameter per handle a branch's BranchRuntime is built from"
@@ -149,6 +126,7 @@ impl BranchRuntime {
         scope: BranchScope,
         timeline: Timeline,
         dispatcher: Dispatcher,
+        progress: crate::core::DispatchProgress,
         ended: Arc<AtomicU64>,
         lifecycle: BranchLifecycle,
         opening: BranchOpening,
@@ -169,6 +147,7 @@ impl BranchRuntime {
             scope,
             timeline,
             dispatcher,
+            progress,
             lifecycle,
             opening,
             changed: watch::channel(()).0,
@@ -181,58 +160,103 @@ impl BranchRuntime {
             stop_operation: Mutex::new(None),
         });
         let dispatcher = this.dispatcher.clone();
+        let progress = this.progress.clone();
         let timeline = this.timeline.clone();
         let ctx = this.ctx.clone();
         let stop = this.stop.clone();
         let driver = tokio::spawn(async move {
             dispatcher.run(timeline, ctx, stop).await;
-            if let Some(error) = dispatcher.failure() {
+            if let Some(error) = progress.failure() {
                 faults.report(error);
             }
         });
         let weak = Arc::downgrade(&this);
         let stop = this.stop.clone();
-        let mut dispatcher = this.dispatcher.watch();
+        let mut progress = this.progress.watch();
         let monitor = tokio::spawn(async move {
-            let mut phase: Option<watch::Receiver<LoopSnapshot>> = None;
+            let mut observer: Option<(
+                CancellationToken,
+                BoxFuture<'static, ()>,
+                watch::Receiver<Option<LoopSnapshot>>,
+            )> = None;
+            let mut last_snapshot: Option<LoopSnapshot> = None;
+            let mut backoff = false;
             let mut signal = true;
-            let mut sequence = dispatcher.borrow().sequence;
+            let mut sequence = progress.borrow().sequence;
             loop {
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
-                let dispatched = dispatcher.borrow().sequence;
+                let dispatched = progress.borrow().sequence;
                 if dispatched > sequence {
                     sequence = dispatched;
                     if inner.lifecycle.phase() == BranchPhase::Loading
                         && let Err(error) = inner.ctx.emit(OpeningAdvanced::Plugin(inner.view.id))
                     {
-                        inner.dispatcher.fail(error.into());
+                        inner.progress.fail(error.into());
                     }
                 }
-                let had = phase.is_some();
-                if phase.as_ref().is_none_or(|rx| rx.has_changed().is_err()) {
-                    phase = inner
-                        .ctx
-                        .get_at::<dyn LoopState>(&inner.scope.key::<dyn LoopState>())
-                        .map(|state| state.watch());
+                let had = observer.is_some();
+                if observer.is_none() && !backoff {
+                    let observe_stop = stop.child_token();
+                    let (tx, rx) = watch::channel(None);
+                    if let Some(future) = crate::route::observe_loop(
+                        &inner.ctx,
+                        inner.scope.instance,
+                        observe_stop.clone(),
+                        tx,
+                    ) {
+                        observer = Some((observe_stop, future, rx));
+                    }
                 }
-                if signal || had != phase.is_some() {
+                backoff = false;
+                let current = if observer.is_none() {
+                    inner.loop_snapshot().ok()
+                } else {
+                    None
+                };
+                if signal
+                    || had != observer.is_some()
+                    || (observer.is_none() && current != last_snapshot)
+                {
+                    if observer.is_none() {
+                        last_snapshot = current;
+                    }
                     inner.changed.send_replace(());
                 }
                 drop(inner);
-                signal = match phase.as_mut() {
-                    Some(rx) => {
+                signal = match observer.as_mut() {
+                    Some((observe_stop, future, rx)) => {
                         tokio::select! {
-                            _ = stop.cancelled() => return,
-                            _ = rx.changed() => true,
-                            _ = dispatcher.changed() => true,
+                            biased;
+                            _ = stop.cancelled() => {
+                                observe_stop.cancel();
+                                return;
+                            }
+                            result = rx.changed() => match result {
+                                Ok(()) => {
+                                    let _ = rx.borrow_and_update();
+                                    true
+                                }
+                                Err(_) => {
+                                    observe_stop.cancel();
+                                    observer = None;
+                                    backoff = true;
+                                    true
+                                }
+                            },
+                            _ = future.as_mut() => {
+                                observer = None;
+                                backoff = true;
+                                true
+                            }
+                            _ = progress.changed() => true,
                         }
                     }
                     None => {
                         tokio::select! {
                             _ = stop.cancelled() => return,
-                            _ = dispatcher.changed() => true,
+                            _ = progress.changed() => true,
                             _ = tokio::time::sleep(LOOP_RETURN_POLL) => false,
                         }
                     }
@@ -242,28 +266,17 @@ impl BranchRuntime {
         *this.tasks.lock().unwrap() = Some((driver, monitor));
         this
     }
-    /// Marks the branch Active once its owner finished starting it: after
-    /// dispatch began and the branch was published. Background work its
-    /// capabilities spawned in `apply` begins now.
     pub fn activate(&self) {
         if !self.close.started() {
             self.lifecycle.advance(BranchPhase::Active);
         }
     }
-    /// The facade handed to callers inside the tree.
-    pub fn branch(self: &Arc<Self>) -> Branch {
-        Branch(self.clone())
-    }
-    /// The line's data face, which [`TimelineFactory::build`] provides in the
-    /// branch scope.
     pub fn face(self: &Arc<Self>) -> TimelineContext {
         TimelineContext { line: self.clone() }
     }
     pub fn id(&self) -> &str {
         &self.id
     }
-    /// The branch's Timeline, including writes: for the branch tree, which
-    /// records branch lifecycle facts on it.
     pub fn timeline(&self) -> &Timeline {
         &self.timeline
     }
@@ -274,35 +287,42 @@ impl BranchRuntime {
     pub fn is_closing(&self) -> bool {
         self.close.started()
     }
-    /// Records the sequence of this line's committed `branch/end`: input is
-    /// refused from this call on.
-    pub fn mark_ended(&self, sequence: u64) {
-        self.ended.store(sequence, Ordering::Release);
+    /// Writes this line's `branch/end` and marks the line ended in the same
+    /// commit, so every input is ordered either before the end or refused
+    /// with `BranchEnded`.
+    ///
+    /// Fails with `BranchEnded` when the line has already ended.
+    pub fn end(&self, data: BranchEndData) -> Result<Arc<AgentEvent>> {
+        let mut events = self.timeline.append_batch_registered(
+            vec![EventKind::BranchEnd(data).into()],
+            |events| {
+                if self.ended() {
+                    return Err(AgentError::BranchEnded(self.id.clone()));
+                }
+                self.ended.store(events[0].sequence, Ordering::Release);
+                Ok(())
+            },
+        )?;
+        Ok(events.pop().expect("single-event batch returned one event"))
     }
-    /// Whether this line's `branch/end` has committed.
     pub fn ended(&self) -> bool {
         self.end_event().is_some()
     }
-    /// The sequence of this line's committed `branch/end`, `None` before it.
     pub fn end_event(&self) -> Option<u64> {
         match self.ended.load(Ordering::Acquire) {
             0 => None,
             sequence => Some(sequence),
         }
     }
-    /// True once the close has settled: its Timeline is closed, so nothing is
-    /// committed to it any more, and its subtree is released.
     pub(crate) fn is_closed(&self) -> bool {
         self.lifecycle.phase() == BranchPhase::Closed
     }
-    /// Read on query: execution from Loop, failure from dispatch or the
-    /// owner, closure from the branch lifecycle. Reloading while Loop is
-    /// being replaced.
     pub(crate) fn state(&self) -> Result<BranchStatus> {
         let failure = self
             .dispatcher
-            .failure()
-            .map(|error| error.to_string())
+            .dispatch()
+            .failure
+            .map(|error| crate::AgentError::from(error).to_string())
             .or_else(|| self.failure.lock().unwrap().clone());
         let lifecycle = self.lifecycle.phase();
         if lifecycle == BranchPhase::Closed {
@@ -312,8 +332,8 @@ impl BranchRuntime {
                 ..BranchStatus::default()
             });
         }
-        let snapshot = match self.loop_state() {
-            Ok(state) => state.state(),
+        let snapshot = match self.loop_snapshot() {
+            Ok(snapshot) => snapshot,
             Err(_) if lifecycle == BranchPhase::Closing => LoopSnapshot::default(),
             Err(error) => return Err(error),
         };
@@ -325,18 +345,50 @@ impl BranchRuntime {
             failure,
         })
     }
-    /// Changes when [`Self::state`] may read differently.
     pub(crate) fn watch(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
     }
+    pub fn dispatch(&self) -> crate::core::DispatchSnapshot {
+        self.progress.snapshot()
+    }
+
+    #[cfg(feature = "testing")]
     pub(crate) fn dispatch_watch(&self) -> watch::Receiver<crate::core::DispatchState> {
-        self.dispatcher.watch()
+        self.progress.watch()
     }
-    fn loop_state(&self) -> Result<Arc<dyn LoopState>> {
-        self.port::<dyn LoopState>("Loop")
+
+    pub(crate) async fn reached(
+        &self,
+        sequence: u64,
+    ) -> std::result::Result<(), crate::SessionFault> {
+        let mut state = self.progress.watch();
+        loop {
+            {
+                let current = state.borrow_and_update();
+                if let Some(failure) = &current.failure {
+                    return Err(failure.clone().into());
+                }
+                if current.sequence >= sequence {
+                    return Ok(());
+                }
+            }
+            if state.changed().await.is_err() {
+                return Err(crate::AgentError::Closed("branch dispatch".into()).into());
+            }
+        }
     }
-    /// Capability ports are looked up per call: a reloading capability is absent.
-    /// A branch service a facade reads: a name of the branch group.
+    fn loop_snapshot(&self) -> Result<LoopSnapshot> {
+        let value = crate::route::read_face(
+            &self.ctx,
+            self.scope.instance,
+            "agentLoop",
+            "state",
+            Vec::new(),
+        )?
+        .ok_or_else(|| AgentError::Reloading("agentLoop".into()))?;
+        serde_json::from_value(value)
+            .map_err(|error| AgentError::fault("agentLoop.state", error.to_string()))
+    }
     pub(crate) fn public<T: ?Sized + Send + Sync + 'static>(&self) -> Result<Arc<T>> {
         crate::names::in_group::<T>(&self.catalog, crate::BRANCH_GROUP)?;
         self.port::<T>(std::any::type_name::<T>())
@@ -346,7 +398,6 @@ impl BranchRuntime {
             .get_at::<T>(&self.scope.key::<T>())
             .ok_or_else(|| AgentError::Reloading(name.into()))
     }
-    /// The branch scope and the capabilities it installed.
     pub(crate) fn diagnostics(&self) -> rutis::host::diagnostics::RuntimeDiagnostics {
         let scope = self.view.id;
         let mut snapshot = self.ctx.diagnostics();
@@ -354,33 +405,24 @@ impl BranchRuntime {
         crate::assembly::retain_scope(&mut snapshot, scope, |plugin| rows.contains(&plugin));
         snapshot
     }
-    /// This branch's scope view.
     pub(crate) fn scope_view(&self) -> &FiberView {
         &self.view
     }
-    /// The branch instance's context, for reads of its data faces by id
-    /// ([`crate::route::SessionScope`]).
     pub(crate) fn ctx(&self) -> &Ctx {
         &self.ctx
     }
-    /// The catalog this branch's group names come from.
     pub(crate) fn catalog(&self) -> &rutis_loader::ServiceCatalog {
         &self.catalog
     }
-    /// The names the assembly marked internal.
     pub(crate) fn faces(&self) -> &Faces {
         &self.faces
     }
-    /// The branch group instance this line runs in.
     pub(crate) fn scope_instance(&self) -> rutis::host::InstanceId {
         self.scope.instance
     }
-    /// The loader row ids this branch's profile requires.
     pub(crate) fn required_rows(&self) -> &[String] {
         &self.required
     }
-    /// The required views its scope handed and the parts its mounter mounted
-    /// when it opened.
     pub(crate) fn awaited(&self) -> &[FiberView] {
         &self.awaited
     }
@@ -388,28 +430,8 @@ impl BranchRuntime {
         self.ctx
             .get_at::<StateCell<S>>(&self.scope.key::<StateCell<S>>())
     }
-    pub(crate) async fn configure(&self, update: ConfigureUpdate) -> Result<ConfigureOutcome> {
-        if self.close.started() {
-            return Err(AgentError::Closed(self.id().into()));
-        }
-        let control = self
-            .ctx
-            .get_at::<dyn ConfigureControl>(&self.scope.key::<dyn ConfigureControl>())
-            .ok_or_else(|| AgentError::Build("ConfigureControl is not installed".into()))?;
-        control.configure(update).await
-    }
-    /// Validates input from outside the branch and appends it. Whether it
-    /// starts a turn is Loop's decision when the input is dispatched. An
-    /// input whose submission id the branch already holds writes nothing and
-    /// returns the committed input.
-    pub(crate) async fn input(&self, data: InputMessageData) -> Result<Arc<AgentEvent>> {
-        self.input_commit(data).await.map(|(event, _)| event)
-    }
-    /// The checks every externally committed input passes before it reaches
-    /// the Timeline: the Dispatcher and the Session generation are healthy,
-    /// and the input carries well-formed blocks.
     fn check_input(&self, data: &InputMessageData) -> Result<()> {
-        if let Some(error) = self.dispatcher.failure() {
+        if let Some(error) = self.progress.failure() {
             return Err(error);
         }
         if self.close.started() {
@@ -419,18 +441,12 @@ impl BranchRuntime {
         data.validate()
             .map_err(|reason| AgentError::InvalidInput(reason.into()))
     }
-    /// The admission every input append runs under the Timeline's commit
-    /// lock: a branch that has ended refuses new input.
     fn admit_input(&self) -> Result<()> {
         if self.ended() {
             return Err(AgentError::BranchEnded(self.id.clone()));
         }
         Ok(())
     }
-    /// [`Self::input`], also saying whether this call wrote the input. The
-    /// answer comes from the append that decides the duplicate under the
-    /// commit lock, so of two concurrent duplicates exactly one is
-    /// [`InputCommit::Written`].
     pub(crate) async fn input_commit(
         &self,
         data: InputMessageData,
@@ -451,11 +467,6 @@ impl BranchRuntime {
             )),
         }
     }
-    /// [`Self::input`] only while the branch's last assigned sequence is still
-    /// `head`. `None` means a fact committed behind `head`: nothing was
-    /// written, no sequence was assigned and the caller decides again, even
-    /// for a submission id already committed; otherwise it answers as
-    /// [`Self::input`] does.
     pub(crate) async fn input_if_head(
         &self,
         data: InputMessageData,
@@ -474,18 +485,11 @@ impl BranchRuntime {
             crate::core::Appended::Moved => Ok(None),
         }
     }
-    /// Validates a batch of input from outside the branch and appends it as
-    /// one atomic commit. Every input is checked as [`Self::input`] checks
-    /// one, and the whole batch is admitted once. A batch is never empty and
-    /// every input carries a submission id; the ids are distinct. When every
-    /// id is already committed the batch writes nothing and returns those
-    /// inputs in the given order; when only some are, it fails with
-    /// [`AgentError::PartialSubmission`] and writes nothing either.
     pub(crate) async fn inputs(
         &self,
         inputs: Vec<InputMessageData>,
     ) -> Result<Vec<Arc<AgentEvent>>> {
-        if let Some(error) = self.dispatcher.failure() {
+        if let Some(error) = self.progress.failure() {
             return Err(error);
         }
         if self.close.started() {
@@ -522,7 +526,6 @@ impl BranchRuntime {
             }
         }
     }
-    /// The committed input with submission id `id`, once it is published.
     pub(crate) async fn lookup(&self, id: &str) -> Result<Option<Arc<AgentEvent>>> {
         check_submission_id(Some(id))?;
         let Some(input) = self
@@ -532,15 +535,12 @@ impl BranchRuntime {
         else {
             return Ok(None);
         };
-        let _ = self
-            .timeline
-            .watch()
-            .wait_for(|&(published, closed)| published >= input.sequence || closed)
-            .await;
+        let _ = self.timeline.published(input.sequence).await;
         if self.timeline.sequence() < input.sequence {
             return Err(self
                 .timeline
                 .failure()
+                .map(AgentError::from)
                 .unwrap_or_else(|| AgentError::Closed(self.id().into())));
         }
         let reply = self
@@ -580,7 +580,6 @@ impl BranchRuntime {
                 AgentError::Storage(format!("committed input {} is missing", input.sequence))
             })
     }
-    /// Returns an already committed submission, including one awaiting publication.
     async fn committed_input(&self, sequence: u64) -> Result<Arc<AgentEvent>> {
         let reply = self
             .timeline
@@ -615,28 +614,19 @@ impl BranchRuntime {
             .ok_or_else(|| AgentError::Storage(format!("committed input {sequence} is missing")))
     }
 
-    /// Waits until dispatch has consumed through `through`. Loop and every
-    /// consumer reload as a restart, so a dispatcher that is merely replaced
-    /// keeps this waiting; a dispatcher that failed answers its failure.
-    ///
-    /// A line that starts closing keeps dispatching through its close drain,
-    /// so the wait goes on while it closes: it succeeds once the drain reaches
-    /// `through`, and fails terminally only once the close has finished short
-    /// of it, so it never holds the close open ([ADR 027][027], [rule 8]).
-    ///
-    /// [027]: ../../../docs/adr/027-cross-scope-access-by-id.md
-    /// [rule 8]: ../../../docs/architecture/rust-agent/principles.md
     pub(crate) async fn wait_dispatched(&self, through: u64) -> Result<()> {
-        let mut dispatch = self.dispatcher.watch();
+        let mut dispatch = self.progress.watch();
         let mut closed = self.close.wait();
         let short = || {
             self.dispatcher
-                .failure()
-                .or_else(|| self.timeline.failure())
+                .dispatch()
+                .failure
+                .map(crate::AgentError::from)
+                .or_else(|| self.timeline.failure().map(AgentError::from))
                 .unwrap_or_else(|| AgentError::Closed(self.id.clone()))
         };
         loop {
-            if let Some(error) = self.dispatcher.failure() {
+            if let Some(error) = self.progress.failure() {
                 return Err(error);
             }
             if self.dispatcher.sequence() >= through {
@@ -645,10 +635,7 @@ impl BranchRuntime {
             #[cfg(feature = "testing")]
             crate::testing::dispatch_wait(&self.timeline.key().session_id, &self.id).await;
             if self.close.finished() {
-                // The close is final, and so is what dispatch reached: read it
-                // once more after observing the close, so a drain that reached
-                // `through` just before the close finished answers success.
-                if let Some(error) = self.dispatcher.failure() {
+                if let Some(error) = self.progress.failure() {
                     return Err(error);
                 }
                 return match self.dispatcher.sequence() >= through {
@@ -659,51 +646,37 @@ impl BranchRuntime {
             tokio::select! {
                 result = dispatch.changed() => {
                     if result.is_err() {
-                        // The dispatcher went with the line: what it reached is
-                        // the answer.
                         return match self.dispatcher.sequence() >= through {
                             true => Ok(()),
                             false => Err(short()),
                         };
                     }
                 }
-                // The close finished: the loop reads what dispatch reached.
                 _ = &mut closed => {}
             }
         }
     }
-    /// Waits until the Timeline published `sequence`. A Timeline that closed
-    /// before it answers its failure, or `Closed`.
     pub(crate) async fn wait_published(&self, sequence: u64) -> Result<()> {
-        let mut log = self.timeline.watch();
-        loop {
-            let (published, closed) = *log.borrow_and_update();
-            if published >= sequence {
-                return Ok(());
-            }
-            if closed {
-                return Err(self
-                    .timeline
-                    .failure()
-                    .unwrap_or_else(|| AgentError::Closed(self.id.clone())));
-            }
-            log.changed()
-                .await
-                .map_err(|_| AgentError::Closed(self.id.clone()))?;
-        }
+        self.timeline
+            .published(sequence)
+            .await
+            .map_err(AgentError::from)
     }
-    /// Waits until Loop has dispatched the Timeline tail and has no unclosed
-    /// turn; returns that dispatched sequence.
     pub(crate) async fn idle(&self) -> Result<u64> {
-        let mut dispatch = self.dispatcher.watch();
-        let mut log = self.timeline.watch();
-        let mut phase = self.loop_watch().await?;
+        let mut dispatch = self.progress.watch();
+        let mut log = crate::Publication(self.timeline.clone()).watch();
+        let mut changed = self.changed.subscribe();
+        let mut watch_changed = true;
         loop {
-            if let Some(error) = self.dispatcher.failure() {
+            let _ = dispatch.borrow_and_update();
+            let _ = log.borrow_and_update();
+            let _ = changed.borrow_and_update();
+            if let Some(error) = self.progress.failure() {
                 return Err(error);
             }
             let dispatched = self.dispatcher.sequence();
-            if phase.borrow().phase == LoopPhase::Idle
+            let phase = self.loop_snapshot_settled().await?;
+            if phase.phase == LoopPhase::Idle
                 && !self.timeline.has_pending()
                 && dispatched >= self.timeline.sequence()
             {
@@ -712,9 +685,17 @@ impl BranchRuntime {
             tokio::select! {
                 _ = dispatch.changed() => {},
                 _ = log.changed() => {},
-                changed = phase.changed() => if changed.is_err() {
-                    phase = self.loop_watch().await?;
-                },
+                result = async {
+                    if watch_changed {
+                        changed.changed().await
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    if result.is_err() {
+                        watch_changed = false;
+                    }
+                }
             }
         }
     }
@@ -731,8 +712,8 @@ impl BranchRuntime {
                     interrupt == 0
                         || self.dispatcher.sequence() < interrupt
                         || self
-                            .loop_state()
-                            .is_ok_and(|state| state.state().phase != LoopPhase::Running)
+                            .loop_snapshot()
+                            .is_ok_and(|snapshot| snapshot.phase != LoopPhase::Running)
                 } =>
             {
                 (operation.clone(), written.clone())
@@ -758,7 +739,7 @@ impl BranchRuntime {
             if let Err(error @ AgentError::Fault { .. }) = &result
                 && !this.close.started()
             {
-                this.dispatcher.fail(error.clone());
+                this.progress.fail(error.clone());
             }
             result
         })
@@ -775,19 +756,19 @@ impl BranchRuntime {
         scope: InterruptScope,
         written: Option<&AtomicU64>,
     ) -> Result<u64> {
-        if let Some(error) = self.dispatcher.failure() {
+        if let Some(error) = self.progress.failure() {
             return Err(error);
         }
-        let interrupt = self.timeline.append_registered(
-            EventKind::StopInterrupt(StopInterruptData { reason, scope }).into(),
-            |event| {
+        let interrupt = self.timeline.append_batch_registered(
+            vec![EventKind::StopInterrupt(StopInterruptData { reason, scope }).into()],
+            |events| {
                 if let Some(written) = written {
-                    written.store(event.sequence, Ordering::Release);
+                    written.store(events[0].sequence, Ordering::Release);
                 }
                 Ok(())
             },
         )?;
-        Ok(interrupt.sequence)
+        Ok(interrupt[0].sequence)
     }
     async fn stop_inner(
         &self,
@@ -798,21 +779,22 @@ impl BranchRuntime {
         let interrupt = self.commit_interrupt(reason, scope, written)?;
         self.await_settled(interrupt).await
     }
-    /// Waits until dispatch passed `interrupt` and the turn it ended settled.
-    /// The interrupt is committed before this, so a running tool sees the stop
-    /// (and can write its own terminal result) while this waits ([#2027]).
     async fn await_settled(&self, interrupt: u64) -> Result<u64> {
-        let mut dispatch = self.dispatcher.watch();
-        let mut phase = self.loop_watch().await?;
+        let mut dispatch = self.progress.watch();
+        let mut changed = self.changed.subscribe();
+        let mut watch_changed = true;
         let mut settled_through = None;
         loop {
-            if let Some(error) = self.dispatcher.failure() {
+            let _ = dispatch.borrow_and_update();
+            let _ = changed.borrow_and_update();
+            if let Some(error) = self.progress.failure() {
                 return Err(error);
             }
             let dispatched = self.dispatcher.sequence();
+            let snapshot = self.loop_snapshot_settled().await?;
             if settled_through.is_none()
                 && dispatched >= interrupt
-                && phase.borrow().phase != LoopPhase::Stopping
+                && snapshot.phase != LoopPhase::Stopping
             {
                 settled_through = Some(self.timeline.committed());
             }
@@ -821,44 +803,45 @@ impl BranchRuntime {
             }
             tokio::select! {
                 _ = dispatch.changed() => {},
-                changed = phase.changed() => if changed.is_err() {
-                    phase = self.loop_watch().await?;
-                },
+                result = async {
+                    if watch_changed {
+                        changed.changed().await
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    if result.is_err() {
+                        watch_changed = false;
+                    }
+                }
             }
         }
     }
-    /// Loop's state channel. A reloading Loop is a restart of Loop: its
-    /// successor takes over from the committed history, the interrupt
-    /// included, so this waits for it. When the branch is closing and Loop
-    /// is gone, returns the recorded Dispatcher fault, or Closed if none exists.
-    async fn loop_watch(&self) -> Result<watch::Receiver<LoopSnapshot>> {
+    async fn loop_snapshot_settled(&self) -> Result<LoopSnapshot> {
         loop {
-            match self.loop_state() {
-                Ok(state) => return Ok(state.watch()),
+            match self.loop_snapshot() {
+                Ok(snapshot) => return Ok(snapshot),
                 Err(_) if self.close.started() => {
                     return Err(self
                         .dispatcher
-                        .failure()
+                        .dispatch()
+                        .failure
+                        .map(AgentError::from)
                         .unwrap_or_else(|| AgentError::Closed(self.id().into())));
                 }
                 Err(AgentError::Reloading(_)) => {}
                 Err(error) => return Err(error),
             }
-            if let Some(error) = self.dispatcher.failure() {
+            if let Some(error) = self.progress.failure() {
                 return Err(error);
             }
             tokio::time::sleep(LOOP_RETURN_POLL).await;
         }
     }
-    /// Waits until dispatch reached everything committed. Closing a line
-    /// settles its queued inputs from facts appended while `branch/end`,
-    /// `turn/end` and the close's own interrupt dispatch; `await_settled`
-    /// may capture its committed cutoff before that settlement batch lands,
-    /// so the close drains once more before the driver stops.
     async fn drain_dispatched(&self) {
-        let mut dispatch = self.dispatcher.watch();
+        let mut dispatch = self.progress.watch();
         loop {
-            if self.dispatcher.failure().is_some() {
+            if self.progress.failure().is_some() {
                 return;
             }
             if self.dispatcher.sequence() >= self.timeline.committed() {
@@ -869,11 +852,8 @@ impl BranchRuntime {
             }
         }
     }
-    /// Whether this line has work going on: a turn running, or accepted work
-    /// dispatch has not reached yet. A line that is closing or failed has
-    /// none: nothing runs on it, and its own close settles what it holds.
     pub(crate) fn is_running(&self) -> bool {
-        if self.is_closing() || self.dispatcher.failure().is_some() {
+        if self.is_closing() || self.progress.failure().is_some() {
             return false;
         }
         !self.turn_idle()
@@ -882,36 +862,26 @@ impl BranchRuntime {
                 .open_tail()
                 .is_some_and(|tail| !self.dispatched(tail))
     }
-    /// Loop is idle at `tail`: not closing or failed, dispatch has reached it
-    /// and Loop is between turns.
     fn idle_at(&self, tail: u64) -> bool {
         !self.is_closing()
-            && self.dispatcher.failure().is_none()
+            && self.progress.failure().is_none()
             && self.dispatched(tail)
             && self.turn_idle()
     }
-    /// Loop is between turns; `false` while it runs one, and while Loop is
-    /// being replaced.
     fn turn_idle(&self) -> bool {
-        self.loop_state()
-            .is_ok_and(|state| state.state().phase == LoopPhase::Idle)
+        self.loop_snapshot()
+            .is_ok_and(|snapshot| snapshot.phase == LoopPhase::Idle)
     }
-    /// Dispatch has reached `tail`.
     fn dispatched(&self, tail: u64) -> bool {
         self.dispatcher.sequence() == tail
     }
-    /// Holds the commit lock and returns it when Loop is idle, nothing is
-    /// pending and dispatch has reached the tail; `None` otherwise, without
-    /// freezing or rejecting appends. Detached work is judged by Session holds.
     pub(crate) fn lock_idle(&self) -> Option<TailLock<'_>> {
         let tail = self.timeline.lock_tail()?;
         self.idle_at(tail.sequence()).then_some(tail)
     }
-    /// Releases the instance after an idle check: no stop is recorded.
     pub fn unload(self: &Arc<Self>) -> BoxFuture<'static, Result<()>> {
         self.finish(true)
     }
-    /// Ends the branch: interrupts it, settles, then unloads its subtree.
     pub fn close(self: &Arc<Self>) -> BoxFuture<'static, Result<()>> {
         self.finish(false)
     }
@@ -940,7 +910,7 @@ impl BranchRuntime {
                 .await
             };
             let stopped = match stopped {
-                Err(AgentError::Closed(_)) if this.loop_state().is_err() => Ok(0),
+                Err(AgentError::Closed(_)) if this.loop_snapshot().is_err() => Ok(0),
                 stopped => stopped,
             };
             errors.extend(stopped.err());
@@ -980,21 +950,10 @@ impl BranchRuntime {
     }
 }
 
-/// The data face of one line ([ADR 027](../../../docs/adr/027-cross-scope-access-by-id.md)
-/// D1): what a caller that names `(Session, line)` reaches, with every
-/// operation answering data. The runtime owner behind it ([`BranchRuntime`])
-/// stays with the branch tree, which opens, publishes and closes the line.
-///
-/// `TimelineFactory::build` provides it in the branch scope, and the catalog
-/// shares the name across languages, so the same operations serve a Session
-/// part (`sessionScope.lineCall`) and a process caller (`sessions.call`).
 pub struct TimelineContext {
     line: Arc<BranchRuntime>,
 }
 
-/// One input write as the append under the commit lock decided it: a line
-/// holds a submission id once, so only the call that wrote it answers
-/// `written`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InputWrite {
@@ -1002,29 +961,20 @@ pub struct InputWrite {
     pub written: bool,
 }
 
-// The operations spell out `std::result::Result` for rutis' export generator,
-// which resolves an alias's item type where the alias is defined
-// (arcships/rutis#463).
 #[rutis::service]
 impl TimelineContext {
-    /// This line's identity as data, for parts in other languages.
     pub fn identity(&self) -> TimelineIdentity {
         TimelineIdentity {
             session_id: self.session_id(),
             branch_id: self.branch_id(),
         }
     }
-    /// The Session this line belongs to.
     pub fn session_id(&self) -> String {
         self.line.timeline.key().session_id.clone()
     }
-    /// This line's id, which is its branch id.
     pub fn branch_id(&self) -> String {
         self.line.id.clone()
     }
-    /// Commits validated input ([`Timeline::input_checked`]), and says whether
-    /// this call wrote it. Whether it starts a turn is Loop's decision when
-    /// the input is dispatched.
     pub async fn input(
         &self,
         data: InputMessageData,
@@ -1040,9 +990,6 @@ impl TimelineContext {
             }),
         }
     }
-    /// [`Self::input`] only while the line's last assigned sequence is still
-    /// `head`: a fact behind `head` writes nothing and answers `null`, even
-    /// for a submission id already committed.
     pub async fn input_if_head(
         &self,
         data: InputMessageData,
@@ -1050,55 +997,38 @@ impl TimelineContext {
     ) -> std::result::Result<Option<Arc<AgentEvent>>, AgentError> {
         self.line.input_if_head(data, head).await
     }
-    /// Commits a batch of input as one atomic commit; see
-    /// [`BranchRuntime::inputs`] for the contract.
     pub async fn inputs(
         &self,
         inputs: Vec<InputMessageData>,
     ) -> std::result::Result<Vec<Arc<AgentEvent>>, AgentError> {
         self.line.inputs(inputs).await
     }
-    /// The published input with submission id `id`; `null` when the line
-    /// holds none.
     pub async fn lookup(
         &self,
         id: String,
     ) -> std::result::Result<Option<Arc<AgentEvent>>, AgentError> {
         self.line.lookup(&id).await
     }
-    /// Commits a turn interrupt and answers its sequence without waiting for
-    /// dispatch or settlement.
     pub fn interrupt(&self, reason: String) -> std::result::Result<u64, AgentError> {
         self.line.interrupt(reason)
     }
-    /// Stops the line and answers its confirmed dispatched sequence.
     pub async fn stop(&self, reason: String) -> std::result::Result<u64, AgentError> {
         self.line.stop(reason).await
     }
-    /// Waits until dispatch has consumed the line's tail with no unclosed
-    /// turn, and answers that dispatched sequence.
     pub async fn idle(&self) -> std::result::Result<u64, AgentError> {
         self.line.idle().await
     }
-    /// The line's status as it stands: execution from Loop, failure from
-    /// dispatch or the owner, closure from the branch lifecycle.
     pub fn state(&self) -> std::result::Result<BranchStatus, AgentError> {
         self.line.state()
     }
-    /// Waits until dispatch has consumed through `through`; a capability that
-    /// reloads is a restart, so this waits for its successor.
     pub async fn wait_dispatched(&self, through: u64) -> std::result::Result<(), AgentError> {
         self.line.wait_dispatched(through).await
     }
-    /// Waits until the Timeline published `sequence`; a Timeline that closed
-    /// answers its failure, or `Closed`.
     pub async fn wait_published(&self, sequence: u64) -> std::result::Result<(), AgentError> {
         self.line.wait_published(sequence).await
     }
 }
 
-/// A submission id is optional, but one that is present must not be empty:
-/// an empty id would make every later empty-id input a duplicate of the first.
 fn check_submission_id(id: Option<&str>) -> Result<()> {
     if id.is_some_and(str::is_empty) {
         return Err(AgentError::InvalidInput(

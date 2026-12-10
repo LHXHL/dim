@@ -1,10 +1,3 @@
-//! Source-agnostic import of foreign conversations as native Session history.
-//!
-//! A caller parses its own source format into an [`ImportedSession`] and passes it to this
-//! crate. Parsing stays with the caller; this crate owns what a Session made of a transcript
-//! contains, which records it refuses, and — through the plugin face — the write itself.
-//! Design: `docs/design/plugins/SessionImport.md`.
-
 use dim_agent_types::{
     AgentEvent, CompactionDiagnosticsRecord, CompactionReason, CompactionStrategyRecord,
     CompactionTrigger, ContentBlock, ContextCompactData, ContextCompactionData,
@@ -21,15 +14,12 @@ pub use face::{FaceError, SessionImport};
 use serde_json::json;
 use std::collections::BTreeMap;
 
-/// The transcript format this crate accepts.
 pub const TRANSCRIPT_VERSION: u32 = 1;
 
-/// A record belongs to the Session's context unless the caller says otherwise.
 fn in_context_default() -> bool {
     true
 }
 
-/// One conversation a caller wants written as a native Session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportedSession {
@@ -41,36 +31,25 @@ pub struct ImportedSession {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// The facts this source writes to mark its history. Absent: the module's own names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Provenance>,
     pub records: Vec<Record>,
 }
 
-/// The source's own provenance strings. A source that predates this contract keeps the names it
-/// already writes; a new source takes the defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Provenance {
-    /// The extension fact that opens the imported history, as `domain/name`.
     pub event: String,
-    /// That fact's payload.
     pub data: serde_json::Value,
-    /// The tag every imported fact carries.
     pub tag: String,
-    /// The tag prefix that names one record, `{prefix}:{sourceId}`.
     pub record_tag: String,
-    /// The compaction strategy the imported context baseline is recorded under.
     pub strategy: String,
-    /// The source named in compaction diagnostics. Defaults to the transcript's `source`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_source: Option<String>,
-    /// How the baseline sentence names the source, as in "Imported history from {label} Session".
     pub label: String,
 }
 
 impl Provenance {
-    /// What a source that names nothing gets: the module's own names.
     pub fn for_source(source: &str, source_id: &str) -> Self {
         Self {
             event: "import/imported".into(),
@@ -89,24 +68,19 @@ impl Provenance {
     }
 }
 
-/// One original message, in the parts the native format stores.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Record {
     pub role: Role,
     pub at: u64,
     pub source_id: String,
-    /// Whether the imported effective context keeps this record.
     #[serde(default = "in_context_default")]
     pub in_context: bool,
     pub parts: Vec<MessagePart>,
-    /// The record's original message content, when the source had one. The imported context
-    /// baseline keeps it verbatim; a source that only produces parts leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<MessageContent>,
 }
 
-/// The speaker a record belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -116,7 +90,6 @@ pub enum Role {
 }
 
 impl Role {
-    /// The native role this record's facts carry.
     const fn native(self) -> NativeRole {
         match self {
             Self::User => NativeRole::User,
@@ -126,7 +99,6 @@ impl Role {
     }
 }
 
-/// What a transcript would become, before anything is written.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionPlan {
@@ -134,8 +106,6 @@ pub struct SessionPlan {
     pub refusals: Vec<Refusal>,
 }
 
-// Existing Rust adapters read transcript fields directly on the plan. Keep that access while
-// the wire face carries the canonical transcript as a single `session`.
 impl std::ops::Deref for SessionPlan {
     type Target = ImportedSession;
 
@@ -144,7 +114,6 @@ impl std::ops::Deref for SessionPlan {
     }
 }
 
-/// A record the native format cannot represent. A Session with any refusal is not written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Refusal {
@@ -152,41 +121,26 @@ pub struct Refusal {
     pub kind: RefusalKind,
 }
 
-/// Why a record is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefusalKind {
-    /// A tool result has no matching call in its history or continuation context.
     UnpairedToolResult,
-    /// A call id appears twice, so a result cannot be attributed.
     DuplicateCallId,
-    /// A tool call has no matching result in its history or continuation context.
     UnfinishedToolCall,
     Unrepresentable,
     OversizedRecord,
 }
 
-/// A transcript this crate will not read at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportError {
-    UnsupportedVersion {
-        found: u32,
-    },
-    EmptyIdentity {
-        field: &'static str,
-    },
-    /// The transcript preview refused these records, so nothing is written.
-    Refused {
-        refusals: Vec<Refusal>,
-    },
-    /// A session-wide fact (provenance or the effective context) exceeds the store limit.
+    UnsupportedVersion { found: u32 },
+    EmptyIdentity { field: &'static str },
+    Refused { refusals: Vec<Refusal> },
     OversizedHistory,
     Encoding(String),
-    /// The provenance domain or name is not a valid extension key.
     Provenance(String),
 }
 
-/// The Session a transcript would produce, and the records it refuses.
 pub fn preview(session: &ImportedSession) -> Result<SessionPlan, ImportError> {
     let refusals = match facts(session) {
         Ok(_) => Vec::new(),
@@ -199,23 +153,16 @@ pub fn preview(session: &ImportedSession) -> Result<SessionPlan, ImportError> {
     })
 }
 
-/// One native fact and the batch it commits in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fact {
     pub event: AgentEvent,
-    /// The sequence of the last fact in this fact's atomic batch.
     pub batch_end: u64,
 }
 
-/// The native facts a transcript becomes, in order, with nothing written yet.
-///
-/// The sequence is the one Migration produces today: provenance, then each record's facts, then one
-/// compaction over the imported records. Turn boundaries are not part of it.
 pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
     facts_at(session, unix_millis())
 }
 
-/// Convert at the time the source adapter used for undated records.
 pub fn facts_at(session: &ImportedSession, now: u64) -> Result<Vec<Fact>, ImportError> {
     if session.version != TRANSCRIPT_VERSION {
         return Err(ImportError::UnsupportedVersion {
@@ -259,8 +206,6 @@ pub fn facts_at(session: &ImportedSession, now: u64) -> Result<Vec<Fact>, Import
     for (index, record) in session.records.iter().enumerate() {
         let first = events.len();
         let mut refuse = |record, kind| refusals.push(Refusal { record, kind });
-        // The optional original representation is only a choice of encoding. The facts and
-        // the effective context must describe the same message.
         let same_content = match &record.content {
             None => true,
             Some(MessageContent::Parts(parts)) => *parts == record.parts,
@@ -387,8 +332,6 @@ pub fn facts_at(session: &ImportedSession, now: u64) -> Result<Vec<Fact>, Import
                                 tags.clone(),
                             );
                         }
-                        // Images and archived non-context parts have no streamed step.
-                        // ModelContent still carries the original parts.
                         MessagePart::ToolResult { .. } if record.in_context => {
                             refuse(index, RefusalKind::Unrepresentable)
                         }
@@ -586,7 +529,6 @@ pub fn facts_at(session: &ImportedSession, now: u64) -> Result<Vec<Fact>, Import
     Ok(events)
 }
 
-/// The native offline writer's limit applies to each serialized event, including the baseline.
 fn oversized(fact: &Fact) -> Result<bool, ImportError> {
     let bytes =
         serde_json::to_vec(&fact.event).map_err(|e| ImportError::Encoding(e.to_string()))?;
@@ -597,7 +539,6 @@ fn push(events: &mut Vec<Fact>, kind: EventKind, create_at: u64, tags: Vec<Strin
     push_with_id(events, kind, create_at, tags, None)
 }
 
-/// A fact whose id the caller fixes, because another fact refers to it.
 fn push_with_id(
     events: &mut Vec<Fact>,
     kind: EventKind,
@@ -621,7 +562,6 @@ fn push_with_id(
     id
 }
 
-/// The facts a record produced commit together, as one atomic batch.
 fn close_batch(events: &mut [Fact], first: usize) {
     let Some(last) = events[first..].last().map(|fact| fact.event.sequence) else {
         return;

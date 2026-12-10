@@ -43,6 +43,13 @@ export type AttentionPage = {
   nextCursor?: AttentionCursor
 }
 
+export type BranchSummary = {
+  defaultBranchId: string
+  branchCount: number
+  openBranchCount: number
+  hasBranches: boolean
+}
+
 /** `session.summaries`: SessionInfo flattened with the summary fields. */
 export type SessionSummary = SessionTitle & Partial<SessionAttention> & {
   sessionId: string
@@ -61,6 +68,7 @@ export type SessionSummary = SessionTitle & Partial<SessionAttention> & {
   closed?: boolean
   /** The canonical source workspace of the managed worktree this Session was created in; absent outside one. */
   sourceCwd?: string
+  branches?: BranchSummary
 }
 
 export type CreateResult = { sessionId: string; model: ModelId; sequence: number }
@@ -137,7 +145,7 @@ export type RestoredBlock = RestoredImage | { at: number; attachment: Attachment
  * Local files and pasted text held until the message is accepted, plus the
  * stored files a withdrawn queue message carried, which retain their identities.
  */
-export type DraftAttachments = { images: File[]; pastes: string[]; restored?: RestoredBlock[]; onProgress?: (percent: number) => void }
+export type DraftAttachments = { images: File[]; files?: File[]; pastes: string[]; restored?: RestoredBlock[]; onProgress?: (percent: number) => void }
 
 /** `session.submit.mode`: held for the next turn, or steered into the running one. */
 export type SubmitMode = "queue" | "steer"
@@ -212,7 +220,8 @@ export type ApprovalToolMeta = { name: string; risk?: PermissionRisk; mcp?: McpT
 export type ConfiguredTool = { name: string; source: string; mcp?: McpToolIdentity }
 
 export type EventContent =
-  | { kind: "input"; text?: string; user?: UserInput; content: OperatorBlock[]; skills?: string[]; hooks?: number; blocks: RawBlock[] }
+  | { kind: "delegation-changed"; delivered: boolean }
+  | { kind: "input"; text?: string; user?: UserInput; mode?: SubmitMode | "append"; content: OperatorBlock[]; skills?: string[]; hooks?: number; blocks: RawBlock[] }
   | { kind: "source-input"; text: string; mode?: string; blocks: RawBlock[] }
   | { kind: "input-consumed"; inputId: string }
   | { kind: "input-applied"; inputId: string }
@@ -221,10 +230,12 @@ export type EventContent =
   | { kind: "branch-start" }
   | { kind: "session-forked" }
   | { kind: "branch-create"; branchId: string; at: number | undefined; prompt: string; title?: string; source: BranchSource }
+  | { kind: "branch-default"; branchId: string }
   | { kind: "branch-create-failed"; branchId: string; status: "failed" | "cancelled"; error: string }
   | { kind: "branch-end"; source: BranchSource; ancestor?: string }
   | { kind: "branch-ended"; branchId: string; source: BranchSource; ancestor?: string }
-  | { kind: "turn-end"; outcome: "completed" | "failed" | "cancelled"; error?: string }
+  | { kind: "turn-start"; turnId: string }
+  | { kind: "turn-end"; turnId?: string; outcome: "completed" | "failed" | "cancelled"; error?: string }
   | { kind: "model-start"; requestId: string }
   | { kind: "thinking"; requestId: string; delta: string }
   | { kind: "text"; requestId: string; delta: string }
@@ -259,7 +270,7 @@ export type ModelFailure = {
   retryAfterMs?: number
   /** A retry replaced an earlier attempt of this request; absent otherwise. */
   retried?: boolean
-  /** The thinking block the final attempt left open, when it showed one; written only with `retried`. */
+  /** The thinking block the final attempt left open, when it streamed one; written only with `retried`. */
   thinkingPartId?: string
 }
 
@@ -286,7 +297,17 @@ export type BranchCreateResult = {
 }
 
 
-/** Model output of a request not written to the Timeline yet; each notice replaces the last. */
+/**
+ * Model output of a request not written to the Timeline yet.
+ *
+ * Continuation frames for an open thinking block omit the cumulative text
+ * (`thinking: ""`) and carry `thinkingDelta` plus `thinkingBaseLength`
+ * (Unicode scalar values from block start, `thinkingOffset + prevThinkingScalars`).
+ * Clients retain `[0, thinkingBaseLength)` of the open block and append `thinkingDelta`.
+ * First frames, attaches/reconnects, `thinkingOffset` handoffs, `thinkingPartId` switches,
+ * non-prefix replacements, and retry/clear resets send a full `thinking` snapshot without
+ * `thinkingDelta` or `thinkingBaseLength`.
+ */
 export type ModelProgress = {
   sessionId: string
   branchId: string
@@ -299,6 +320,10 @@ export type ModelProgress = {
   thinking: string
   /** Unicode scalar values of the request's `step/thinking` deltas before `thinking`. */
   thinkingOffset: number
+  /** Appended thinking suffix on continuation frames; absent on snapshot frames. */
+  thinkingDelta?: string
+  /** Unicode scalar position in the open thinking block where `thinkingDelta` begins (`thinkingOffset + prevThinkingScalars`). */
+  thinkingBaseLength?: number
   /** Unix milliseconds at which the open thinking block started; absent when no block is open. */
   thinkingStartedAt?: number
   /** The retry this request is waiting to make, while it sleeps. */

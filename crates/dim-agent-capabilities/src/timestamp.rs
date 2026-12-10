@@ -1,14 +1,3 @@
-//! The UTC RFC 3339 form Dim persists and sends.
-//!
-//! chrono's serializer wrote 0, 3, 6 or 9 fractional digits. Jiff's default
-//! serializer trims trailing zeros inside a group, so boundaries that already
-//! carried chrono bytes use this module instead.
-//!
-//! Jiff cannot represent a leap second. [`parse`] normalizes it to the
-//! following second, the instant chrono's millisecond conversion named;
-//! [`parse_civil`] keeps jiff's clamped wall-clock fields for callers that
-//! read calendar fields.
-
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Deserializer, Serializer};
 
@@ -21,7 +10,6 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Timesta
     parse(&text).map_err(serde::de::Error::custom)
 }
 
-/// The UTC RFC 3339 form with 0, 3, 6 or 9 fractional digits.
 pub fn format(instant: Timestamp) -> String {
     let nanos = instant.subsec_nanosecond();
     let format = if nanos == 0 {
@@ -36,7 +24,6 @@ pub fn format(instant: Timestamp) -> String {
     instant.strftime(format).to_string()
 }
 
-/// Parses an RFC 3339 instant, moving a leap second to the following second.
 pub fn parse(text: &str) -> Result<Timestamp, String> {
     if let Some(adjusted) = leap_second_to_59(text) {
         let instant = adjusted
@@ -49,12 +36,10 @@ pub fn parse(text: &str) -> Result<Timestamp, String> {
     text.parse::<Timestamp>().map_err(|error| error.to_string())
 }
 
-/// Parses an RFC 3339 instant with jiff's wall-clock handling of a leap second.
 pub fn parse_civil(text: &str) -> Result<Timestamp, String> {
     text.parse::<Timestamp>().map_err(|error| error.to_string())
 }
 
-/// Whole milliseconds since the Unix epoch, rounding toward negative infinity.
 pub fn millis(instant: Timestamp) -> i64 {
     i64::try_from(instant.as_nanosecond().div_euclid(1_000_000)).unwrap_or_else(|_| {
         if instant.as_nanosecond().is_negative() {
@@ -65,7 +50,6 @@ pub fn millis(instant: Timestamp) -> i64 {
     })
 }
 
-/// The canonical millisecond form of the leap second that precedes `instant`.
 pub fn leap_second_form(instant: Timestamp) -> Option<String> {
     let previous = instant.checked_sub(SignedDuration::from_secs(1)).ok()?;
     let text = previous.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();

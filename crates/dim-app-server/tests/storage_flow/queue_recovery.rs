@@ -52,7 +52,11 @@ async fn queue_resume_finishes_multiple_source_pages_without_republishing_an_old
         )
         .await
         .unwrap();
-        let mut inventory = session.on::<InputSnapshot>("main").unwrap().unwrap();
+        let mut inventory = session
+            .line("main")
+            .map(|owner| owner.on::<InputSnapshot>())
+            .unwrap()
+            .unwrap();
         assert_eq!(inventory.borrow().queued, 300);
         let idle = settled("recovery results are dispatched", session.idle("main"));
         tokio::pin!(idle);
@@ -106,7 +110,8 @@ async fn current_inputs_restore_and_are_removed_when_a_turn_consumes_them() {
         .unwrap();
     assert_eq!(
         session
-            .get::<InputSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<InputSnapshot>())
             .unwrap()
             .unwrap()
             .queued,
@@ -127,7 +132,8 @@ async fn current_inputs_restore_and_are_removed_when_a_turn_consumes_them() {
     .unwrap();
     assert_eq!(
         session
-            .get::<InputSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<InputSnapshot>())
             .unwrap()
             .unwrap()
             .queued,
@@ -142,7 +148,8 @@ async fn current_inputs_restore_and_are_removed_when_a_turn_consumes_them() {
         .unwrap();
     assert_eq!(
         session
-            .get::<InputSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<InputSnapshot>())
             .unwrap()
             .unwrap()
             .queued,
@@ -286,7 +293,8 @@ async fn obsolete_queue_nodes_do_not_override_current_business_facts() {
             .unwrap();
         assert_eq!(
             restored
-                .get::<InputSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<InputSnapshot>())
                 .unwrap()
                 .unwrap()
                 .queued,
@@ -468,7 +476,8 @@ async fn obsolete_queue_result_versions_do_not_control_recovery() {
         .unwrap();
     assert_eq!(
         restored
-            .get::<InputSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<InputSnapshot>())
             .unwrap()
             .unwrap()
             .queued,

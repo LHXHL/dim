@@ -1,31 +1,3 @@
-//! The write path of the fullscreen interface.
-//!
-//! The transcript is a virtual list over the committed blocks the App keeps
-//! as sources ([`Document`]): only each block's height is kept for the
-//! current width, and rows are rendered for the blocks near the viewport and
-//! dropped again once it moves away. Every frame paints the visible slice
-//! above the dock (queue, composer, panels) pinned to the bottom of
-//! the screen, with a scrollbar in the last column once the transcript is
-//! taller than its viewport. A shorter transcript starts at the top and
-//! grows down towards the dock. While the view follows new output it never
-//! moves back up: when the live tail shrinks (a running thought folding into
-//! one row) the rows above stay where they are and blank rows below take the
-//! difference until new output fills them. Rows are diffed against what was
-//! painted last, so a frame with nothing new writes nothing.
-//!
-//! ```text
-//!  ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓     █  Tab: the picked
-//!  ┃ › a user message                            ┃     ▅  message, boxed on
-//!  ┗━e edit · b branch · f fork━━━━━━━━━━━━━━━━━┛     █  its blank rows
-//!  answer rows (the live tail scrolls with them)       █  scrollbar thumb
-//!  ╭───────────────────────────── provider / model ─╮      in eighths
-//!  │ composer                                       │      dock: never
-//!  ╰─ status ────────────────── ~/project (branch) ─╯      scrolls
-//! ```
-//!
-//! An overlay (the command palette, a picker) is centred over the
-//! transcript, which is dimmed behind it.
-
 use std::collections::HashMap;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -45,63 +17,35 @@ const END_SYNC: &[u8] = b"\x1b[?2026l";
 const CURSOR_SHOW: &[u8] = b"\x1b[?25h";
 const CURSOR_HIDE: &[u8] = b"\x1b[?25l";
 const ERASE_LINE: &[u8] = b"\x1b[2K";
-/// Transcript rows the dock leaves visible when space permits.
 pub const MIN_VIEW_ROWS: usize = 3;
-/// Rows one wheel notch scrolls.
-const WHEEL_ROWS: isize = 3;
-/// Reports closer than this come from a trackpad's burst, not a notch.
-const WHEEL_BURST: Duration = Duration::from_millis(6);
-/// Burst gaps in a row that mark the device as a trackpad; a busy frame can
-/// deliver two notches back to back, never this many.
-const WHEEL_BURST_RUN: usize = 4;
-/// A pause this long starts a new wheel streak at the base speed.
+const WHEEL_NOTCH_ROWS: isize = 3;
+const WHEEL_BURST_WINDOW: Duration = Duration::from_millis(6);
+const WHEEL_TRACKPAD_BURST_RUN: usize = 4;
 const WHEEL_STREAK_GAP: Duration = Duration::from_millis(150);
-/// Most a fast streak multiplies a mouse notch and a trackpad report by.
-const WHEEL_MAX_NOTCH: f64 = 3.0;
-/// Presses closer than this on the same spot count as one multi-click.
+const WHEEL_MAX_NOTCH_MULTIPLIER: f64 = 3.0;
+const WHEEL_MAX_TRACKPAD_MULTIPLIER: f64 = 6.0;
+const WHEEL_STREAK_SAMPLE_COUNT: usize = 3;
 const MULTI_CLICK: Duration = Duration::from_millis(400);
-/// Characters that end a double-clicked word besides whitespace: tmux's
-/// default `word-separators`.
 const WORD_SEPARATORS: &str = "!\"#$%&'()*+,-./:;<=>?@[\\]^`{|}~";
-const WHEEL_MAX_FINE: f64 = 6.0;
-/// Lower eighth blocks, index = eighths filled from the bottom.
 const EIGHTHS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
-/// The keys a picked message takes, the full hint first.
 const PICK_HINTS: [&str; 2] = ["e edit · b branch · f fork", "e edit"];
 
-/// The committed transcript as the App keeps it: blocks, oldest first,
-/// that can be laid out for any width.
 pub trait Document {
-    /// Blocks dropped from the front so far; block `index` here has the
-    /// stable id `dropped() + index`.
+    fn overlay_item(&self, _row: usize) -> Option<(std::ops::Range<usize>, String)> {
+        None
+    }
     fn dropped(&self) -> usize;
     fn len(&self) -> usize;
-    /// Block `index` laid out for a screen `cols` wide, one string per row.
     fn rows(&self, index: usize, cols: usize) -> Vec<String>;
-    /// About how many rows block `index` takes at `cols`, without the costly
-    /// layout: the viewport lays out exactly only the blocks it reaches.
     fn estimate(&self, index: usize, cols: usize) -> usize;
-    /// The text of block `index` when it is a user message.
     fn message(&self, index: usize) -> Option<&str>;
-    /// Where a line or fork opened from user message `index` cuts the shown
-    /// line (timeline UI §4.1).
     fn cut(&self, index: usize) -> Option<u64>;
-    /// The member cards of block `index` a pick can stop on, by delegation.
     fn cards(&self, index: usize) -> Vec<String>;
-    /// Rows `[start, end)` of block `index` at `cols` that card `card` takes.
     fn card_rows(&self, index: usize, cols: usize, card: &str) -> Option<(usize, usize)>;
-    /// The member card that row `row` of block `index` at `cols` opens.
     fn card_at(&self, index: usize, cols: usize, row: usize) -> Option<String>;
-    /// A stable node key only when this exact click-coordinate row is a
-    /// foldable header. `block` is a stable committed id, or `None` for live.
     fn disclosure(&self, _block: Option<usize>, _cols: usize, _row: usize) -> Option<String> {
         None
     }
-    /// An identity and owning header row (in the same `block` coordinates)
-    /// only for actual rows of an expanded collapsible body (thought or tool
-    /// node). The key includes the view, Session, branch, gesture and target
-    /// identity, and changes when that target is replaced or its expansion is
-    /// reset.
     fn collapsible_body(
         &self,
         _block: Option<usize>,
@@ -110,62 +54,34 @@ pub trait Document {
     ) -> Option<(String, usize)> {
         None
     }
-    /// Whether a leading `│` in these row coordinates is a detail gutter rather than content.
     fn has_detail_rail(&self, _block: Option<usize>, _row: usize) -> bool {
         false
     }
-    /// Whether a panel thought identity is current; body rows must still be expanded.
     fn panel_thought(&self, _key: &str, _body: bool) -> bool {
         false
     }
-    /// Foldable header rows of committed block `index`, in display order,
-    /// using the same row coordinates as `disclosure` and `MouseOutcome::Click`.
     fn tool_rows(&self, _index: usize, _cols: usize) -> Vec<usize> {
         Vec::new()
     }
-    /// How many times blocks were rewritten in place (a streamed code block
-    /// grows line by line, a delegation card changes), and the stable ids
-    /// rewritten after rewrite `since`; `None` when those are no longer
-    /// known.
     fn rewritten(&self, since: u64) -> (u64, Option<Vec<usize>>);
 }
 
-/// What a mouse report did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum MouseOutcome {
     Ignored,
     Redraw,
     Earlier,
-    /// A selection ended: its text, ready for the clipboard.
     Copy(String),
-    /// The wheel turned over an overlay: the list in it moves (+ down).
     Overlay(isize),
-    /// A click landed on a link: its target, to open.
+    OverlayPick { row: usize, id: String },
     Open(String),
     Activity(ActivityChip),
-    /// A click landed on the composer's model label.
     Models,
-    Composer {
-        cell: Position,
-        area: Rect,
-    },
-    /// A click landed on a branch panel thought header or expanded body.
-    Thought {
-        key: String,
-        body: bool,
-    },
-    /// A click landed elsewhere in the transcript: on row `row` of block
-    /// `block` (stable id), or on row `row` of the live tail when `None`.
-    Click {
-        block: Option<usize>,
-        row: usize,
-    },
+    Composer { cell: Position, area: Rect },
+    Thought { key: String, body: bool },
+    Click { block: Option<usize>, row: usize },
 }
 
-/// Where a scrolled view's top row is: `offset` rows into block `block`
-/// (stable id; one past the newest block is the live tail). A block keeps
-/// the view in place while heights above it change from estimates to exact
-/// rows, and across a relayout.
 #[derive(Debug, Clone, Copy)]
 struct Anchor {
     block: usize,
@@ -235,61 +151,52 @@ enum FocusStop {
     Tool(usize),
 }
 
-/// Turns wheel reports into rows. A mouse wheel reports once per notch, three
-/// rows each; trackpads (iTerm2, Ghostty, kitty on macOS, libinput) send
-/// dense bursts and scroll a row per report once one is seen. A fast streak
-/// speeds up, as the TS interface does: the reports of one burst count as a
-/// single sample, and the multiplier grows with the rate of the last three.
 #[derive(Debug, Default)]
 struct Wheel {
     last: Option<Instant>,
-    run: usize,
-    fine: bool,
-    /// The last sample of the streak, and the gaps before the last three.
-    sample: Option<Instant>,
-    gaps: std::collections::VecDeque<f64>,
+    burst_run: usize,
+    trackpad_mode: bool,
+    last_sample: Option<Instant>,
+    gap_samples_ms: std::collections::VecDeque<f64>,
 }
 
 impl Wheel {
     fn rows(&mut self, now: Instant) -> isize {
         let burst = self
             .last
-            .is_some_and(|last| now.duration_since(last) < WHEEL_BURST);
-        self.run = if burst { self.run + 1 } else { 0 };
-        self.fine |= self.run >= WHEEL_BURST_RUN;
+            .is_some_and(|last| now.duration_since(last) < WHEEL_BURST_WINDOW);
+        self.burst_run = if burst { self.burst_run + 1 } else { 0 };
+        self.trackpad_mode |= self.burst_run >= WHEEL_TRACKPAD_BURST_RUN;
         self.last = Some(now);
-        let (base, max) = if self.fine {
-            (1, WHEEL_MAX_FINE)
+        let (base, max) = if self.trackpad_mode {
+            (1, WHEEL_MAX_TRACKPAD_MULTIPLIER)
         } else {
-            (WHEEL_ROWS, WHEEL_MAX_NOTCH)
+            (WHEEL_NOTCH_ROWS, WHEEL_MAX_NOTCH_MULTIPLIER)
         };
         if burst {
             return base;
         }
-        let gap = self.sample.map(|at| now.duration_since(at));
-        self.sample = Some(now);
+        let gap = self.last_sample.map(|at| now.duration_since(at));
+        self.last_sample = Some(now);
         match gap {
             Some(gap) if gap <= WHEEL_STREAK_GAP => {
-                if self.gaps.len() == 3 {
-                    self.gaps.pop_front();
+                if self.gap_samples_ms.len() == WHEEL_STREAK_SAMPLE_COUNT {
+                    self.gap_samples_ms.pop_front();
                 }
-                self.gaps.push_back(gap.as_secs_f64() * 1000.0);
+                self.gap_samples_ms.push_back(gap.as_secs_f64() * 1000.0);
             }
             _ => {
-                self.gaps.clear();
+                self.gap_samples_ms.clear();
                 return base;
             }
         }
-        let average = self.gaps.iter().sum::<f64>() / self.gaps.len() as f64;
+        let average = self.gap_samples_ms.iter().sum::<f64>() / self.gap_samples_ms.len() as f64;
         let rate = 100.0 / average.max(1.0);
         let factor = (1.0 + 0.8 * ((rate / 3.0).exp() - 1.0)).min(max);
         (base as f64 * factor).round() as isize
     }
 }
 
-/// A text selection: `(row, column)`, absolute transcript row or panel screen
-/// row, display column. It shows once the pointer leaves the pressed
-/// cell and stays after the release until the next press or Esc.
 #[derive(Debug, Clone, Copy)]
 struct Selection {
     anchor: (usize, usize),
@@ -307,8 +214,6 @@ impl Selection {
         }
     }
 
-    /// The columns `[start, end)` selected on `row`, if any. `inset` is that
-    /// row's chrome ([`FullScreen::text_inset`]); text before it is not selected.
     fn columns(&self, row: usize, inset: usize) -> Option<(usize, usize)> {
         let ((r0, c0), (r1, c1)) = self.ordered();
         if row < r0 || row > r1 {
@@ -322,64 +227,37 @@ impl Selection {
 
 pub struct FullScreen {
     size: (u16, u16),
-    /// Columns the blocks are laid out for; changes only with `relayout`,
-    /// so a resize drag does not measure the transcript on every step.
     layout_cols: usize,
-    /// `Document::dropped` when the heights were last synced.
     base: usize,
-    /// `Document::rewritten` when the heights were last synced.
     rewrites: u64,
-    /// Rows of each block at `layout_cols`: exact where `measured`, else
-    /// the document's estimate.
     heights: Vec<usize>,
     measured: Vec<bool>,
-    /// First row of each block; one more entry holds the total.
     starts: Vec<usize>,
-    /// Rendered rows of the blocks near the viewport, by block id.
     cache: HashMap<usize, Vec<String>>,
-    /// The live tail of the last frame (streaming answer, running tools).
     tail: Vec<String>,
     activity_chips: Vec<(usize, std::ops::Range<usize>, ActivityChip)>,
     thought_rows: HashMap<usize, PanelThought>,
     model_label: Option<(usize, std::ops::Range<usize>)>,
     composer: Option<(Rect, usize)>,
-    /// Where the last press landed and the row it showed: a click counts
-    /// only while that row still shows the same text at the release, so
-    /// output that moves the transcript in between cannot redirect it.
     press: Option<Press>,
     pointer: Option<(usize, usize)>,
     hovered: Option<Disclosure>,
     clicked: Option<Disclosure>,
-    /// The last press: when, where, the row it showed and how many presses
-    /// in a row landed there (a double click selects a word, a triple
-    /// click the row).
     clicks: Option<Clicks>,
     pending: Option<PendingClick>,
-    /// The top of the view while the reader has scrolled away from the
-    /// bottom; `None` follows new output.
     pinned: Option<Anchor>,
-    /// The lowest bottom row the followed view has reached: it does not
-    /// move back up when the transcript gets shorter, and a dock that gets
-    /// shorter (a panel closing) brings the rows above back down to it.
     floor: usize,
-    /// Transcript viewport height of the last frame.
     view_rows: usize,
     wheel: Wheel,
-    /// The last frame had an overlay: the wheel belongs to it.
-    overlay_open: bool,
+    overlay_area: Option<Rect>,
+    overlay_press: Option<(usize, String)>,
     selection: Option<Selection>,
-    /// While the scrollbar thumb is dragged: the viewport row it was grabbed
-    /// on and the top row the view had then.
     thumb_drag: Option<(usize, usize)>,
-    /// Block id of the user message or member card picked with Tab.
     focus: Option<usize>,
-    /// The picked member card in that block, by delegation id.
     focus_card: Option<String>,
     focus_tool: Option<(usize, String)>,
-    /// Top, height and scrollbar colours of an undecorated committed viewport.
     painted_view: Option<(usize, usize, String, String)>,
     painted_live_view: Option<(usize, usize)>,
-    /// Rows as last painted; `None` entries are unknown (repaint).
     painted: Vec<Option<PaintedRow>>,
     cursor_visible: Option<bool>,
     cursor_at: Option<(u16, u16)>,
@@ -387,7 +265,6 @@ pub struct FullScreen {
 }
 
 impl FullScreen {
-    /// `synchronized`: emit DEC 2026 around frames (false inside tmux).
     pub fn new(size: (u16, u16), synchronized: bool) -> Self {
         Self {
             size,
@@ -413,7 +290,8 @@ impl FullScreen {
             floor: 0,
             view_rows: 0,
             wheel: Wheel::default(),
-            overlay_open: false,
+            overlay_area: None,
+            overlay_press: None,
             selection: None,
             thumb_drag: None,
             focus: None,
@@ -428,7 +306,6 @@ impl FullScreen {
         }
     }
 
-    /// Cancels gestures and stale task hits immediately, before deferred reflow.
     pub fn resize(&mut self, size: (u16, u16)) -> bool {
         if size == self.size {
             return false;
@@ -447,17 +324,10 @@ impl FullScreen {
         true
     }
 
-    /// The width the transcript is laid out for.
     pub fn layout_cols(&self) -> u16 {
         self.layout_cols as u16
     }
 
-    /// Lays the transcript out again for `cols` columns (a settled resize,
-    /// a theme change, tool details toggled) and repaints everything on the
-    /// next frame. A scrolled view keeps its top block; rows into it scale
-    /// with the width. A followed view starts over from the bottom: the
-    /// floor held the old layout's top, and a transcript that got shorter
-    /// (every group collapsed) would otherwise show only its last row.
     pub fn relayout(&mut self, cols: u16) {
         self.cancel_click();
         let cols = (cols as usize).max(1);
@@ -478,7 +348,6 @@ impl FullScreen {
         self.invalidate();
     }
 
-    /// Forgets what is on screen: the next frame paints every row.
     pub fn invalidate(&mut self) {
         self.painted_view = None;
         self.painted_live_view = None;
@@ -487,14 +356,12 @@ impl FullScreen {
         self.cursor_visible = None;
     }
 
-    /// Bytes that hand the screen back: the cursor is shown again.
     pub fn leave(&mut self) -> Vec<u8> {
         self.cancel_click();
         self.cursor_visible = Some(true);
         CURSOR_SHOW.to_vec()
     }
 
-    /// Scrolls the transcript by `rows` (negative is up, towards older rows).
     pub fn scroll(&mut self, rows: isize) {
         self.cancel_click();
         let max_top = self.max_top();
@@ -502,7 +369,6 @@ impl FullScreen {
         self.pin(next);
     }
 
-    /// One page of the transcript, keeping two rows of context.
     pub fn at_top(&self) -> bool {
         self.top() == 0
     }
@@ -512,28 +378,22 @@ impl FullScreen {
         self.scroll(if down { step } else { -step });
     }
 
-    /// Holds the view at the top of the transcript.
     pub fn scroll_to_top(&mut self) {
         self.cancel_click();
         self.pin(0);
     }
 
-    /// Follows new output again, from the bottom of the transcript.
     pub fn follow(&mut self) {
         self.cancel_click();
         self.pinned = None;
         self.floor = 0;
     }
 
-    /// Holds the view where it is, even at the bottom: a group opened by a
-    /// click grows below its header instead of pushing it up.
     pub fn hold(&mut self) {
         self.floor = 0;
         self.pinned = Some(self.anchor_at(self.top()));
     }
 
-    /// Holds the view on a body collapse, re-anchoring to the owning header
-    /// when the current top row sits inside the rows being collapsed.
     fn hold_header(&mut self, block: Option<usize>, header_row: usize) {
         let anchor = self.anchor_at(self.top());
         let target_block = block.unwrap_or(self.base + self.heights.len());
@@ -550,14 +410,11 @@ impl FullScreen {
         );
     }
 
-    /// Holds the view with row `top` first; the bottom row follows.
     fn pin(&mut self, top: usize) {
         self.floor = 0;
         self.pinned = (top < self.max_top()).then(|| self.anchor_at(top));
     }
 
-    /// Row `top` as an anchor: its block (the live tail past the last one)
-    /// and the rows into it.
     fn anchor_at(&self, top: usize) -> Anchor {
         let blocks = self.heights.len();
         if top >= self.starts[blocks] {
@@ -573,13 +430,10 @@ impl FullScreen {
         }
     }
 
-    /// True while a user message, member card or tool header is picked.
     pub fn focused(&self) -> bool {
         self.focus.is_some()
     }
 
-    /// Picks the message or card before the picked one (the newest when
-    /// none is), on Tab. Stays on the oldest.
     pub fn focus_older(&mut self, doc: &dyn Document) {
         let from = match self.focus {
             Some(id) => {
@@ -610,8 +464,6 @@ impl FullScreen {
         }
     }
 
-    /// Picks the message or card after the picked one; past the newest the
-    /// pick ends and the view follows the bottom again (Shift+Tab).
     pub fn focus_newer(&mut self, doc: &dyn Document) {
         let Some(id) = self.focus else { return };
         let index = id.saturating_sub(doc.dropped());
@@ -637,8 +489,6 @@ impl FullScreen {
         self.follow();
     }
 
-    /// Ends the pick, leaving the view where it is.
-    /// The selection kept after a drag is on screen.
     pub fn selecting(&self) -> bool {
         self.selection.is_some_and(|s| s.dragged)
     }
@@ -648,10 +498,9 @@ impl FullScreen {
         self.selection = None;
     }
 
-    /// Cancels a deferred body click or an unreleased body or composer press.
-    /// Call when disabling mouse input or changing the active view.
     pub fn cancel_click(&mut self) {
         self.pending = None;
+        self.overlay_press = None;
         if self.press.as_ref().is_some_and(|press| {
             press.body.is_some()
                 || matches!(
@@ -663,19 +512,16 @@ impl FullScreen {
         }
     }
 
-    /// Time until a deferred body click is due; never waits itself.
     pub fn click_wait(&self, now: Instant) -> Option<Duration> {
         self.pending
             .as_ref()
             .map(|click| click.deadline.saturating_duration_since(now))
     }
 
-    /// Confirms one still-expanded transcript or panel body and holds its view.
-    /// Drain terminal input first so a queued second press cancels the click.
     pub fn pending_click(&mut self, doc: &dyn Document, now: Instant) -> Option<MouseOutcome> {
         self.sync(doc);
         let deadline = self.pending.as_ref()?.deadline;
-        if self.overlay_open || self.selecting() || self.press.is_some() {
+        if self.overlay_area.is_some() || self.selecting() || self.press.is_some() {
             self.cancel_click();
             return None;
         }
@@ -724,13 +570,10 @@ impl FullScreen {
         }
     }
 
-    /// The picked committed tool header in `MouseOutcome::Click` coordinates.
-    /// Keyboard traversal currently visits committed blocks only.
     pub fn focused_tool(&self) -> Option<(Option<usize>, usize)> {
         self.focus_tool.as_ref().map(|(row, _)| (self.focus, *row))
     }
 
-    /// Picks the user message drawn as block `id`, as Tab would.
     pub fn pick_block(&mut self, id: usize, doc: &dyn Document) {
         let Some(index) = id.checked_sub(doc.dropped()).filter(|i| *i < doc.len()) else {
             return;
@@ -744,7 +587,6 @@ impl FullScreen {
         self.reveal_focus(doc);
     }
 
-    /// Shows the previous screenful with two rows of context at the join.
     pub fn show_before_block(&mut self, id: usize, doc: &dyn Document) {
         self.sync(doc);
         if let Some(start) = id
@@ -759,10 +601,6 @@ impl FullScreen {
         }
     }
 
-    /// Scrolls so block `id` starts at the top when that block is taller than
-    /// the viewport, and leaves the view alone otherwise. A followed viewport
-    /// shows the end of a tall block and cuts the rows it opens with, which
-    /// for a report is the heading that says what it is.
     pub fn show_tall_block(&mut self, id: usize, doc: &dyn Document) {
         self.sync(doc);
         let Some(index) = id
@@ -777,7 +615,6 @@ impl FullScreen {
         }
     }
 
-    /// The picked message's text.
     pub fn focused_text(&self, doc: &dyn Document) -> Option<String> {
         if self.focus_card.is_some() || self.focus_tool.is_some() {
             return None;
@@ -789,7 +626,6 @@ impl FullScreen {
             .map(str::to_owned)
     }
 
-    /// Where a line or fork opened from the picked message cuts.
     pub fn focused_cut(&self, doc: &dyn Document) -> Option<u64> {
         if self.focus_card.is_some() || self.focus_tool.is_some() {
             return None;
@@ -798,14 +634,10 @@ impl FullScreen {
         (index < doc.len()).then(|| doc.cut(index)).flatten()
     }
 
-    /// The picked member card's delegation, or the line a picked marker
-    /// opened.
     pub fn focused_card(&self) -> Option<&str> {
         self.focus_card.as_deref()
     }
 
-    /// The member card a click on row `row` of block `block` (stable id)
-    /// opens.
     pub fn card_at(&self, doc: &dyn Document, block: usize, row: usize) -> Option<String> {
         let index = block
             .checked_sub(doc.dropped())
@@ -813,9 +645,6 @@ impl FullScreen {
         doc.card_at(index, self.layout_cols, row)
     }
 
-    /// Scrolls so the picked message's box or member card is on screen, its
-    /// top at the top of the viewport when it was not: a card inside a tall
-    /// tool group is revealed itself, not the group's first row.
     fn reveal_focus(&mut self, doc: &dyn Document) {
         self.sync(doc);
         let Some(index) = self.focus.and_then(|id| id.checked_sub(self.base)) else {
@@ -878,9 +707,6 @@ impl FullScreen {
         Some((index, self.row(index)?, self.spot(index)))
     }
 
-    /// A press on the scrollbar grabs the thumb where it is; on the track
-    /// beside it the thumb centres on the press first. The drag starts from
-    /// that row and view.
     fn grab_thumb(&mut self, column: usize, row: usize) -> bool {
         let content = self.content_rows();
         let Some(thumb) = Thumb::new(self.view_rows, content) else {
@@ -898,11 +724,6 @@ impl FullScreen {
         true
     }
 
-    /// Moves the view of a drag that started on row `from` at top row `top`
-    /// as far as the thumb moves with the pointer, now on row `row`. The
-    /// starting row keeps the starting view, so a drag along it never
-    /// scrolls; the first and the last transcript row snap to the top and
-    /// the bottom, and so does the dock below them.
     fn drag_thumb(&mut self, row: usize, (from, top): (usize, usize)) {
         let content = self.content_rows();
         let Some(thumb) = Thumb::new(self.view_rows, content) else {
@@ -949,7 +770,7 @@ impl FullScreen {
     }
 
     fn hover(&mut self, doc: &dyn Document) -> bool {
-        let next = if self.overlay_open || self.selecting() {
+        let next = if self.overlay_area.is_some() || self.selecting() {
             None
         } else {
             self.pointer_index().and_then(|index| {
@@ -965,7 +786,6 @@ impl FullScreen {
         changed
     }
 
-    /// Wheel scrolling and drag selection inside the transcript viewport.
     pub fn mouse(&mut self, event: MouseEvent, doc: &dyn Document) -> MouseOutcome {
         self.sync(doc);
         if matches!(
@@ -991,14 +811,27 @@ impl FullScreen {
                         MouseOutcome::Ignored
                     };
                 }
-                // Motion or a press without a release first: the terminal
-                // lost it (the button came up outside the window).
                 _ => self.thumb_drag = None,
             }
         }
         let hovered = self.hover(doc);
-        if self.overlay_open {
+        if self.overlay_area.is_some() {
             match event.kind {
+                MouseKind::Press => {
+                    self.overlay_press = self.overlay_item(column, row, doc);
+                    return MouseOutcome::Ignored;
+                }
+                MouseKind::Release => {
+                    let pressed = self.overlay_press.take();
+                    return match pressed {
+                        Some((at, id))
+                            if self.overlay_item(column, row, doc) == Some((at, id.clone())) =>
+                        {
+                            MouseOutcome::OverlayPick { row: at, id }
+                        }
+                        _ => MouseOutcome::Ignored,
+                    };
+                }
                 MouseKind::WheelUp => {
                     self.press = None;
                     return MouseOutcome::Overlay(-1);
@@ -1263,8 +1096,26 @@ impl FullScreen {
         }
     }
 
-    /// Renders `frame` over the transcript in `doc` for a terminal of
-    /// `size`; returns the bytes to write (empty when nothing changed).
+    fn overlay_item(
+        &self,
+        column: usize,
+        row: usize,
+        doc: &dyn Document,
+    ) -> Option<(usize, String)> {
+        let area = self.overlay_area?;
+        if column <= usize::from(area.x) || column + 1 >= usize::from(area.right()) {
+            return None;
+        }
+        let row = row.checked_sub(usize::from(area.y))?;
+        (row < usize::from(area.height))
+            .then(|| {
+                doc.overlay_item(row)
+                    .filter(|(cells, _)| cells.contains(&(column - usize::from(area.x))))
+                    .map(|(_, id)| (row, id))
+            })
+            .flatten()
+    }
+
     pub fn render(
         &mut self,
         frame: &Frame,
@@ -1307,6 +1158,22 @@ impl FullScreen {
             let (x, y) = overlay_origin(panel, cols, rows, self.view_rows);
             (panel, x, y)
         });
+        let overlay_area = overlay.map(|(panel, x, y)| {
+            Rect::new(
+                x as u16,
+                y as u16,
+                panel.rows.first().map_or(0, |row| clip(row, usize::MAX).1) as u16,
+                panel.rows.len() as u16,
+            )
+        });
+        if self.overlay_area != overlay_area
+            || self.overlay_press.as_ref().is_some_and(|(row, id)| {
+                doc.overlay_item(*row).as_ref().map(|(_, id)| id) != Some(id)
+            })
+        {
+            self.overlay_press = None;
+        }
+        self.overlay_area = overlay_area;
         self.activity_chips = frame
             .activity_chips
             .iter()
@@ -1370,9 +1237,8 @@ impl FullScreen {
         }
 
         let dim = frame.overlay.is_some();
-        self.overlay_open = dim;
         if dim {
-            self.cancel_click();
+            self.pending = None;
             self.press = None;
             self.thumb_drag = None;
             self.clicks = None;
@@ -1592,7 +1458,6 @@ impl FullScreen {
         self.paint(first, screen, cursor, live_bar, shift)
     }
 
-    /// Writes the rows that changed and moves the cursor.
     fn paint(
         &mut self,
         first: usize,
@@ -1703,8 +1568,6 @@ impl FullScreen {
         out
     }
 
-    /// Brings the heights in line with `doc`: blocks dropped at the front
-    /// leave, new blocks at the back get estimates.
     fn sync(&mut self, doc: &dyn Document) {
         let dropped = doc.dropped();
         if self
@@ -1790,7 +1653,6 @@ impl FullScreen {
         }
     }
 
-    /// Recomputes the first row of each block from the heights.
     fn restart(&mut self) {
         self.painted_view = None;
         self.starts.clear();
@@ -1809,10 +1671,6 @@ impl FullScreen {
             .collect()
     }
 
-    /// Lays out the blocks within a screen of the viewport exactly, keeping
-    /// their rows, and forgets the rows of blocks further away. Exact heights
-    /// move the rows of an anchored view, so this repeats until the blocks
-    /// around the settled viewport are all measured.
     fn load(&mut self, doc: &dyn Document) {
         let view = self.view_rows.max(1);
         let width = content_width(self.layout_cols);
@@ -1845,7 +1703,6 @@ impl FullScreen {
         }
     }
 
-    /// Indexes of the blocks with rows in `[from, to)`.
     fn blocks_between(&self, from: usize, to: usize) -> std::ops::Range<usize> {
         let total = self.heights.len();
         let first = self
@@ -1864,9 +1721,6 @@ impl FullScreen {
         self.content_rows().saturating_sub(self.view_rows)
     }
 
-    /// The transcript row shown on viewport row `y`, none past its ends. A
-    /// transcript shorter than the viewport sits at its bottom, against the
-    /// composer, so the thread grows upwards.
     fn at(&self, y: usize) -> Option<usize> {
         let top = self.top();
         let pad = match top {
@@ -1891,7 +1745,6 @@ impl FullScreen {
         (start + anchor.offset).min(max_top)
     }
 
-    /// Row `index` of the transcript, when its block is loaded.
     fn row(&self, index: usize) -> Option<&str> {
         let blocks = self.starts.last().copied().unwrap_or(0);
         if index >= blocks {
@@ -1904,7 +1757,6 @@ impl FullScreen {
             .map(String::as_str)
     }
 
-    /// Where transcript row `index` is, as a click reports it.
     fn spot(&self, index: usize) -> MouseOutcome {
         let blocks = self.starts.last().copied().unwrap_or(0);
         if index >= blocks {
@@ -1920,9 +1772,6 @@ impl FullScreen {
         }
     }
 
-    /// Rows `[top border, bottom border]` of the picked message's box: its
-    /// block's leading blank row, its rows, and the next block's leading
-    /// blank row.
     fn focus_rows(&self) -> Option<(usize, usize)> {
         if self.focus_card.is_some() || self.focus_tool.is_some() {
             return None;
@@ -1933,7 +1782,6 @@ impl FullScreen {
         Some((start, end.min(self.content_rows())))
     }
 
-    /// Rows `[start, end)` of the picked member card.
     fn card_focus_rows(&self, doc: &dyn Document) -> Option<(usize, usize)> {
         let card = self.focus_card.as_deref()?;
         let index = self.focus?.checked_sub(self.base)?;
@@ -1942,7 +1790,6 @@ impl FullScreen {
         Some((start + first, start + last))
     }
 
-    /// Columns of chrome before the copyable text of a transcript row.
     fn text_inset(&self, index: usize, plain: &str, doc: &dyn Document) -> usize {
         use unicode_segmentation::UnicodeSegmentation;
         let Some(content) = plain.strip_prefix(' ') else {
@@ -2007,8 +1854,6 @@ impl FullScreen {
     }
 }
 
-/// The link under display column `column` of `row`: the OSC 8 target there,
-/// else a bare `http(s)://` URL in the visible text.
 fn link_at(row: &str, column: usize) -> Option<String> {
     use unicode_segmentation::UnicodeSegmentation;
     let mut target: Option<&str> = None;
@@ -2016,7 +1861,6 @@ fn link_at(row: &str, column: usize) -> Option<String> {
     let mut rest = row;
     while !rest.is_empty() {
         if let Some(body) = rest.strip_prefix("\x1b]8;") {
-            // OSC 8: params `;` target, ended by BEL or ST.
             let (end, skip) = match (body.find('\x07'), body.find("\x1b\\")) {
                 (Some(b), Some(s)) if s < b => (s, 2),
                 (Some(b), _) => (b, 1),
@@ -2048,8 +1892,6 @@ fn link_at(row: &str, column: usize) -> Option<String> {
     None
 }
 
-/// The `http(s)://` word under display column `column` of plain `text`,
-/// without the punctuation that usually follows a URL in prose.
 fn bare_url(text: &str, column: usize) -> Option<String> {
     let mut at = 0;
     for word in text.split(' ') {
@@ -2066,13 +1908,10 @@ fn bare_url(text: &str, column: usize) -> Option<String> {
     None
 }
 
-/// Transcript rows are laid out one column short of the screen: the last
-/// column belongs to the scrollbar.
 fn content_width(cols: usize) -> usize {
     cols.saturating_sub(1).max(1)
 }
 
-/// `row` cut into screen rows of at most `width` columns.
 fn wrap_row(row: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = row;
@@ -2096,10 +1935,6 @@ fn wrap_row(row: &str, width: usize) -> Vec<String> {
     }
 }
 
-/// The display columns `[start, end)` of the word under `column` of plain
-/// `text`: a run of characters other than whitespace and
-/// [`WORD_SEPARATORS`], or the single separator there; `None` on whitespace
-/// and past the text.
 fn word_at(text: &str, column: usize) -> Option<(usize, usize)> {
     use unicode_segmentation::UnicodeSegmentation;
     let mut spans = Vec::new();
@@ -2131,7 +1966,6 @@ fn word_at(text: &str, column: usize) -> Option<(usize, usize)> {
     Some((spans[first].0, spans[last - 1].1))
 }
 
-/// The display columns `[start, end)` of plain `text`.
 fn columns_of(text: &str, start: usize, end: usize) -> String {
     use unicode_segmentation::UnicodeSegmentation;
     let mut out = String::new();
@@ -2149,9 +1983,6 @@ fn columns_of(text: &str, start: usize, end: usize) -> String {
     out
 }
 
-/// `row` with the graphemes overlapping display columns `[start, end)` in
-/// one reverse-video band, padded to `end` within `width`; the rest keeps
-/// its styling. A wide character cut by either edge is taken whole.
 fn highlight(row: &str, (start, end): (usize, usize), width: usize) -> String {
     use unicode_segmentation::UnicodeSegmentation;
     const BAND: &str = "\x1b[0;7m";
@@ -2216,9 +2047,6 @@ fn highlight(row: &str, (start, end): (usize, usize), width: usize) -> String {
     out
 }
 
-/// Row `offset` of the picked message's box, `last` being its bottom
-/// border. The box spans the composer's columns; its left border takes the
-/// message's gutter mark, so the text does not move.
 fn focus_row(row: &str, offset: usize, last: usize, cols: usize, p: &Palette) -> String {
     let outer = cols.saturating_sub(3).max(4);
     let inner = outer - 2;
@@ -2251,8 +2079,6 @@ fn focus_row(row: &str, offset: usize, last: usize, cols: usize, p: &Palette) ->
     )
 }
 
-/// A row of the picked member card: an accent bar in its margin column,
-/// the row itself unchanged.
 fn card_focus_row(row: &str, width: usize, p: &Palette) -> String {
     let rest = row.trim_prefix(' ');
     format!(
@@ -2282,8 +2108,6 @@ fn header_feedback(row: &str, style: Paint<'_>) -> String {
     paint(&text, style)
 }
 
-/// What a pick can stop on in block `index`: a user message, member cards
-/// and foldable tool headers.
 fn stops(doc: &dyn Document, index: usize, cols: usize) -> Vec<FocusStop> {
     if doc.message(index).is_some() {
         vec![FocusStop::Message]
@@ -2305,10 +2129,6 @@ fn stops(doc: &dyn Document, index: usize, cols: usize) -> Vec<FocusStop> {
     }
 }
 
-/// Where an overlay's top-left cell goes: centred across the screen, and
-/// in the transcript viewport when it fits there.
-/// `row` with the faint attribute held through every SGR it sets: behind an
-/// overlay the transcript keeps its colours, darkened.
 fn faint(row: &str) -> String {
     let mut out = String::from("\x1b[2m");
     let mut rest = row;
@@ -2358,8 +2178,6 @@ enum PaintedRow {
     },
 }
 
-/// `base` with `row` laid over it from column `x`; what shows of `base`
-/// around it is plain, dimmed text.
 fn composite(base: &str, row: &str, x: usize, cols: usize) -> PaintedRow {
     let plain = strip_escapes(base);
     let width = clip(row, usize::MAX).1;
@@ -2376,9 +2194,6 @@ fn composite(base: &str, row: &str, x: usize, cols: usize) -> PaintedRow {
     }
 }
 
-/// Exactly the cells `[start, end)` of plain `text`: a wide character cut
-/// by either edge, and cells past the end, become blanks. An empty range
-/// (an overlay as wide as the screen leaves nothing right of it) is "".
 fn cells(text: &str, start: usize, end: usize) -> String {
     use unicode_segmentation::UnicodeSegmentation;
     if start >= end {
@@ -2404,9 +2219,6 @@ fn cells(text: &str, start: usize, end: usize) -> String {
     out
 }
 
-/// The scrollbar thumb of a viewport of `view` rows over `content` rows, in
-/// eighths of a row: its length and how far its start can travel down the
-/// track. `None` when everything fits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Thumb {
     size: usize,
@@ -2426,13 +2238,10 @@ impl Thumb {
         })
     }
 
-    /// The eighth the thumb starts at for a view whose top row is `top`.
     fn start(self, top: usize, view: usize, content: usize) -> usize {
         self.room * top / (content - view)
     }
 
-    /// The top row that draws the thumb starting at eighth `start`, rounded
-    /// to the nearest.
     fn top_at(self, start: usize, view: usize, content: usize) -> usize {
         match self.room {
             0 => 0,
@@ -2441,9 +2250,6 @@ impl Thumb {
     }
 }
 
-/// The scrollbar column for a viewport of `view` rows over `content` rows
-/// starting at `top`, one cell per row, in eighths of a row; `None` when
-/// everything fits.
 fn scrollbar(view: usize, content: usize, top: usize, palette: &Palette) -> Option<Vec<String>> {
     let bar = Thumb::new(view, content)?;
     let track = &palette.scroll_track;
@@ -2530,7 +2336,6 @@ fn plain_row_patch<'a>(old: &str, new: &'a str) -> Option<(u16, &'a str, usize)>
     (text.len() + blanks <= new.len()).then_some((col as u16, text, blanks))
 }
 
-/// CUP with 0-based (column, row).
 fn push_move(out: &mut Vec<u8>, column: u16, row: u16) {
     let _ = write!(out, "\x1b[{};{}H", row + 1, column + 1);
 }
@@ -2544,7 +2349,6 @@ mod tests {
 
     const SIZE: (u16, u16) = (30, 8);
 
-    /// Blocks as the App commits them: a blank row, then the text rows.
     struct Doc {
         blocks: Vec<(bool, Vec<String>)>,
         dropped: usize,
@@ -2553,7 +2357,6 @@ mod tests {
         bodies: HashMap<(Option<usize>, usize), String>,
         panel: HashMap<String, bool>,
         cards: Vec<(usize, String, usize, usize)>,
-        /// Blocks laid out so far.
         laid: std::cell::Cell<usize>,
     }
 
@@ -2610,7 +2413,6 @@ mod tests {
                 .chain(self.blocks[index].1.iter().cloned())
                 .collect()
         }
-        /// A blank row and one more: short of every taller block.
         fn estimate(&self, _index: usize, _cols: usize) -> usize {
             2
         }
@@ -3245,11 +3047,6 @@ mod tests {
         doc.blocks[0].1[1] = " │ alpha │ beta".into();
         draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
         let at = |kind, column, row| MouseEvent { kind, column, row };
-        // The gesture sequence of the multi-click test above: a click, a
-        // press inside its window and release (the double click, selecting
-        // the word), then a third pair (the triple click). The line-wide
-        // selection starts at the copyable inset — dropping the rail — and
-        // keeps every character inside the text, a literal `│` with it.
         screen.mouse(at(MouseKind::Press, 6, 3), &doc);
         screen.mouse(at(MouseKind::Release, 6, 3), &doc);
         assert!(screen.click_wait(Instant::now()).is_some());
@@ -3767,7 +3564,7 @@ mod tests {
         draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
         assert!(emu.row(1).starts_with("row 0"), "{:?}", emu.rows_text());
         for _ in 0..10 {
-            screen.scroll(WHEEL_ROWS);
+            screen.scroll(WHEEL_NOTCH_ROWS);
             draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
         }
         assert!(emu.row(1).starts_with("row 10"), "{:?}", emu.rows_text());
@@ -4026,20 +3823,17 @@ mod tests {
         let mut wheel = Wheel::default();
         let t = Instant::now();
         let at = |ms: u64| t + Duration::from_millis(ms);
-        assert_eq!(wheel.rows(at(0)), WHEEL_ROWS);
-        assert_eq!(wheel.rows(at(1)), WHEEL_ROWS);
-        assert_eq!(wheel.rows(at(200)), WHEEL_ROWS);
+        assert_eq!(wheel.rows(at(0)), WHEEL_NOTCH_ROWS);
+        assert_eq!(wheel.rows(at(1)), WHEEL_NOTCH_ROWS);
+        assert_eq!(wheel.rows(at(200)), WHEEL_NOTCH_ROWS);
         let spin: Vec<isize> = (1..=4).map(|i| wheel.rows(at(200 + 20 * i))).collect();
         assert_eq!(spin, [9, 9, 9, 9]);
-        assert_eq!(wheel.rows(at(1_000)), WHEEL_ROWS);
+        assert_eq!(wheel.rows(at(1_000)), WHEEL_NOTCH_ROWS);
         let rows: Vec<isize> = (0..6).map(|i| wheel.rows(at(2_000 + 2 * i))).collect();
         assert_eq!(rows, [3, 3, 3, 3, 1, 1]);
         assert_eq!(wheel.rows(at(3_000)), 1);
     }
 
-    /// A panel opening in the dock pushes the followed transcript up; when
-    /// it closes, the transcript comes back down onto the composer. A
-    /// transcript shorter than the view stays on the dock as well.
     #[test]
     fn a_dock_that_grows_or_shrinks_keeps_the_transcript_on_it() {
         let tall = ["panel", "panel", "> x", "status"];
@@ -4060,9 +3854,6 @@ mod tests {
         }
     }
 
-    /// Tool details collapsed: the transcript gets much shorter and the
-    /// followed view must lay out from the bottom again, not keep the
-    /// floor the tall layout reached (which left one row over blank space).
     #[test]
     fn a_relayout_that_shortens_the_transcript_fills_the_view_again() {
         let (mut screen, mut emu) = setup();
@@ -4215,7 +4006,6 @@ mod tests {
         draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
         let bar = SIZE.0 - 1;
         let at = |kind, column, row| MouseEvent { kind, column, row };
-        // 20 rows in a 6-row view: the followed thumb ends on row 5.
         assert!(emu.row(5).ends_with('█'));
         assert_eq!(
             screen.mouse(at(MouseKind::Press, bar, 5), &doc),
@@ -4226,12 +4016,10 @@ mod tests {
         draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
         assert_eq!(screen.top(), 0);
         assert!(emu.row(1).starts_with("row 0"), "{:?}", emu.rows_text());
-        // Off the column the drag still follows the pointer's row.
         screen.mouse(at(MouseKind::Drag, 10, 3), &doc);
         draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
         assert_eq!(screen.top(), 7, "{:?}", emu.rows_text());
         assert!(!screen.selecting());
-        // Over the dock it stops at the bottom and follows new output again.
         screen.mouse(at(MouseKind::Drag, bar, 7), &doc);
         assert!(screen.pinned.is_none());
         screen.mouse(at(MouseKind::Release, bar, 7), &doc);
@@ -4258,14 +4046,12 @@ mod tests {
         screen.mouse(at(MouseKind::Release, bar, 0), &doc);
         screen.mouse(at(MouseKind::Press, bar, 1), &doc);
         assert_eq!(screen.top(), 0, "a press on the thumb holds it");
-        // The button came up outside the window: no release, only motion.
         screen.mouse(at(MouseKind::Move, 5, 1), &doc);
         assert_eq!(
             screen.mouse(at(MouseKind::Drag, bar, 5), &doc),
             MouseOutcome::Ignored
         );
         assert_eq!(screen.top(), 0);
-        // A transcript that fits has no scrollbar to grab.
         let mut short = Doc::new();
         short.say(&["only"]);
         let (mut screen, mut emu) = setup();
@@ -4287,8 +4073,6 @@ mod tests {
         assert_eq!(screen.top(), 1000);
         let bar = SIZE.0 - 1;
         let at = |kind, column, row| MouseEvent { kind, column, row };
-        // 2,000 rows: a one-row thumb covers the lower half of row 2 and the
-        // upper half of row 3 (the same glyph, colours swapped).
         let thumb_on = |emu: &Emu, row: usize| emu.row(row).ends_with('▄');
         assert!(thumb_on(&emu, 2) && thumb_on(&emu, 3) && !thumb_on(&emu, 4));
         screen.mouse(at(MouseKind::Press, bar, 2), &doc);

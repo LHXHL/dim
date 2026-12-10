@@ -1,7 +1,3 @@
-//! Questions through the public RPC interface (design Appendix D): Rpc
-//! routes `session.question.respond` to the Session it names, the answer
-//! arrives as the batch's `step/tool-result`, a fork cannot cut a pending
-//! question, and an answer names its call by request as well as call id.
 use super::deletion::Store;
 use super::*;
 use dim_agent_capabilities::host::{ModelChunk, ModelConnection, ModelDriver, ModelStream};
@@ -37,7 +33,6 @@ async fn submit(client: &mut Client, sid: &str, text: &str) {
             .await,
     );
 }
-/// The next `session.event` step named `name`, as its notice params.
 async fn step(client: &mut Client, name: &str) -> Value {
     loop {
         let notice = client.notice("session.event").await;
@@ -50,8 +45,6 @@ async fn step(client: &mut Client, name: &str) -> Value {
 fn respond(sid: &str, request: &str, call: &str, answers: Value) -> Value {
     json!({"sessionId":sid,"branchId":"main","requestId":request,"callId":call,"answers":answers})
 }
-/// The `request_id` of a `step/tool-call` notice: with the call id, the name
-/// a client answers the call by.
 fn request(asked: &Value) -> String {
     asked["event"]["data"]["request_id"]
         .as_str()
@@ -63,8 +56,6 @@ fn app_error(reply: &Value) -> &str {
         .as_str()
         .unwrap_or_else(|| panic!("expected an error reply: {reply}"))
 }
-/// Waits until the handler registered `call` of `request`: an empty answer
-/// list is refused as invalid only while the call waits.
 async fn waiting(client: &mut Client, sid: &str, request: &str, call: &str) {
     for _ in 0..500 {
         let reply = client
@@ -258,10 +249,6 @@ async fn an_unattached_client_discovers_and_clears_question_attention() {
     server.join().await.unwrap();
 }
 
-/// Acceptance 1, 4 and 8 on the wire: the method is listed for the Session,
-/// rejected answers keep the call waiting, the first answer is the call's
-/// result and a second finds nothing; the batch's `step/tool-result` carries
-/// the answer and a fork at the pending call is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_answers_a_waiting_question_through_rpc() {
     let store = Store::new();
@@ -518,9 +505,6 @@ async fn a_client_answers_a_waiting_question_through_rpc() {
     server.join().await.unwrap();
 }
 
-/// Echoes like the mock model, but names every tool call it proposes `c1`,
-/// as a provider whose call ids restart in each response; keeps every
-/// request.
 #[derive(Default)]
 struct ReusedCallIds(std::sync::Mutex<Vec<Arc<ModelRequest>>>);
 impl ModelDriver for ReusedCallIds {
@@ -552,10 +536,6 @@ impl ModelDriver for ReusedCallIds {
     }
 }
 
-/// §4.3 and acceptance 10 on the wire: the model reuses `c1` in a later
-/// turn. Client B's late answer and late decline to turn 1's call return
-/// `question_not_pending`, turn 2's call still takes client A's answer, and
-/// the model reads that answer as turn 2's result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_answer_from_another_client_never_reaches_a_reused_call_id() {
     use dim_agent_capabilities::{

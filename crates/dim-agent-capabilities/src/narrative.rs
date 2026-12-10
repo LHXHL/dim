@@ -1,14 +1,3 @@
-//! The narrative projection: one line's history told as an account of what
-//! happened. Design: `docs/design/plugins/Recall.md` §3 (projection), §4
-//! (handles), §5.2–§5.3 (query and paging) and §6 (full views). `recall` reads
-//! the caller's own line through it; Collaboration's `agent read` reads a
-//! team member's line through it (§3.8).
-//!
-//! A read folds the published history once into *things*: one origin event and
-//! the later events a join id attaches to it. It tells the kinds §3.2 names and
-//! nothing else, and counts with the rules context assembly uses: an input
-//! counts once it is consumed, a reply counts when its output completed or as
-//! the partial text it left, and a tool result is told as its `content`.
 use crate::{context_policy::check_cancel, host::HostError, timeline_tree::TimelineTree};
 use dim_agent_runtime::{
     QueryEvent, QueryFilter, QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage,
@@ -24,24 +13,18 @@ use tokio_util::sync::CancellationToken;
 
 mod search;
 
-/// Entries a page of the turn index, a search or one turn holds (§5.3).
 const PAGE_ENTRIES: usize = 20;
-/// Characters a page of one thing in full holds (§5.3).
 const PAGE_CHARACTERS: usize = 8_000;
-/// Characters a variable part of a line keeps, its `…` included (§3.4).
-const PART: usize = 120;
-/// Longest `about` a query accepts (§5.2).
-const ABOUT: usize = 200;
-/// Events one read asks for. The answer, not this page, ends the read.
+const PART_MAX_CHARS: usize = 120;
+const ABOUT_MAX_CHARS: usize = 200;
 const PAGE_EVENTS: usize = 128;
 
-/// The schema properties of a [`Query`], the same for every reader (§5.2).
 pub fn query_properties() -> JsonObject {
     let Value::Object(properties) = json!({
         "about": {
             "type": "string",
             "minLength": 1,
-            "maxLength": ABOUT,
+            "maxLength": ABOUT_MAX_CHARS,
             "description": "Words to look for; all must appear, in any order, ignoring case."
         },
         "tool": {
@@ -62,12 +45,9 @@ pub fn query_properties() -> JsonObject {
     properties
 }
 
-/// The grammatical person the account is told in (§3.8).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Person {
-    /// To the line's own model: its replies and calls are "you".
     Second,
-    /// To another agent: the line's replies and calls have no subject.
     Third,
 }
 
@@ -84,14 +64,12 @@ impl Person {
             Self::Third => "started calling",
         }
     }
-    /// What an input read after its turn's first model step says it was.
     fn working(self) -> &'static str {
         match self {
             Self::Second => "(while you were working)",
             Self::Third => "(while working)",
         }
     }
-    /// The marker of a block whose version is the current one (§3.5).
     fn current_version(self) -> &'static str {
         match self {
             Self::Second => " (current version in your context)",
@@ -100,9 +78,6 @@ impl Person {
     }
 }
 
-/// Reads `branch_id` of `tree` at its current head and answers `query` (§5.2).
-/// `turn` is the reader's own turn in progress on that line; a reader of
-/// another agent's line has none.
 pub async fn read(
     tree: &TimelineTree,
     branch_id: &str,
@@ -142,14 +117,10 @@ pub async fn read(
     }
 }
 
-/// What a thing is (§3.2), with what its later events fold into it.
 enum Kind<'a> {
     Input {
         input: &'a InputMessageData,
-        /// Per block: the latest block of its key, a retiring one aside (§3.5).
         live: Vec<bool>,
-        /// A model step of the input's turn had started when it was consumed;
-        /// a steer that wakes an idle line is consumed before any (§3.4).
         working: bool,
     },
     Reply {
@@ -171,18 +142,14 @@ enum Kind<'a> {
 }
 
 enum ReplyState {
-    /// The pinned history ends inside this output.
     Writing,
     Completed,
-    /// The output ended failed or cancelled, with the reason it carries.
     CutOff(String),
 }
 
-/// One tool call and the events that joined it, folded into the ending of §3.4.
 #[derive(Default)]
 struct Call {
     name: String,
-    /// The complete arguments, when `step/tool-use` arrived.
     input: Option<JsonObject>,
     approval: Option<Approval>,
     result: Option<Outcome>,
@@ -199,9 +166,7 @@ struct Outcome {
     time: u64,
     text: String,
     error: bool,
-    /// A result that closed a call never dispatched (`call_event_id` absent).
     never_dispatched: bool,
-    /// What the tool declared it did beside its text, shortened (§3.4).
     effects: Vec<ToolEffect>,
 }
 
@@ -216,18 +181,13 @@ struct SubAgent {
     text: String,
 }
 
-/// One origin event and the events joined to it.
 struct Thing<'a> {
-    /// Index of the origin event in the pinned history; its id is the handle.
     origin: usize,
-    /// Position the thing is ordered and attributed by: the origin event, or
-    /// for an input the `input/consumed` that made it count.
     anchor: usize,
     kind: Kind<'a>,
 }
 
 struct Turn<'a> {
-    /// Index of `turn/start`.
     start: usize,
     id: &'a str,
     turn_id: &'a str,
@@ -251,23 +211,19 @@ impl OutcomeText {
     }
 }
 
-/// A level-1 entry: a turn, or a thing outside any turn.
 #[derive(Clone, Copy)]
 enum Entry {
     Turn(usize),
     Thing(usize),
 }
 
-/// A rendered line of a page, before its date line.
 struct Line<'a> {
     time: u64,
     id: &'a str,
     text: String,
 }
 
-/// A read's query (§5.2), parsed from a tool call's arguments.
 pub struct Query {
-    /// The reading tool's name, which starts every refusal.
     reader: &'static str,
     about: Option<String>,
     tool: Option<String>,
@@ -277,7 +233,6 @@ pub struct Query {
 }
 
 impl Query {
-    /// Parses the query fields of `input`, refusing any other field.
     pub fn parse(reader: &'static str, input: &JsonObject) -> Result<Self, String> {
         let mut query = Self {
             reader,
@@ -305,7 +260,7 @@ impl Query {
         };
         for (field, value) in input {
             match field.as_str() {
-                "about" => query.about = Some(string(field, value, Some(ABOUT))?),
+                "about" => query.about = Some(string(field, value, Some(ABOUT_MAX_CHARS))?),
                 "tool" => query.tool = Some(string(field, value, None)?),
                 "before" => query.before = Some(string(field, value, None)?),
                 "open" => query.open = Some(string(field, value, None)?),
@@ -336,7 +291,6 @@ impl Query {
         Ok(query)
     }
 
-    /// The `about` words, lowercased; every one must appear (§5.2).
     fn words(&self) -> Vec<String> {
         self.about
             .as_deref()
@@ -345,37 +299,24 @@ impl Query {
     }
 }
 
-/// The pinned history of one branch folded into the narrative of §3. The flow
-/// tests reach it as [`testing::Narrative`](testing).
 struct Narrative<'a> {
     events: &'a [Arc<AgentEvent>],
     things: Vec<Thing<'a>>,
-    /// The turn each thing belongs to; `None` for a thing between turns.
     owners: Vec<Option<usize>>,
     turns: Vec<Turn<'a>>,
-    /// Level-1 entries, earliest first.
     top: Vec<Entry>,
     ids: HashMap<&'a str, Entry>,
-    /// The events this narrative tells; only the flow tests read it.
     told: Told<'a>,
-    /// Position of this branch's own `branch/start`; the end of the history
-    /// when the pinned list holds none.
     own_start: usize,
-    /// The first event folded as the whole history folds it. Earlier events
-    /// are only the joins of a later one: a page read backwards cuts the
-    /// oldest turn, and nothing before its end is told.
     floor: usize,
     person: Person,
 }
 
-/// The events a narrative tells: each thing's origin and its joined events.
-/// Feature `testing` only; a production fold pays nothing to build it.
 #[cfg(feature = "testing")]
 type Told<'a> = HashSet<&'a str>;
 #[cfg(not(feature = "testing"))]
 type Told<'a> = std::marker::PhantomData<&'a ()>;
 
-/// Records one told event. Without `testing` there is no set to record in.
 fn tell<'a>(told: &mut Told<'a>, id: &'a str) {
     #[cfg(feature = "testing")]
     told.insert(id);
@@ -384,7 +325,6 @@ fn tell<'a>(told: &mut Told<'a>, id: &'a str) {
 }
 
 impl<'a> Narrative<'a> {
-    /// Folds a pinned branch history into things and turns.
     #[cfg(feature = "testing")]
     fn new(events: &'a [Arc<AgentEvent>]) -> Self {
         Self::fold(events, 0, events.len(), Person::Second)
@@ -397,14 +337,10 @@ impl<'a> Narrative<'a> {
             .unwrap_or(own_start);
         let last_block = last_blocks(events);
         let mut things: Vec<Thing<'a>> = Vec::new();
-        // The turn each thing is told inside, pushed beside it.
         let mut owners: Vec<Option<usize>> = Vec::new();
         let mut turns: Vec<Turn<'a>> = Vec::new();
         let mut told = Told::default();
-        // The turn the fold is inside; its end is not written yet.
         let mut open_turn: Option<usize> = None;
-        // A model step of the open turn has arrived, so an input consumed now
-        // was read while the line was working (§3.4).
         let mut working = false;
         let mut inputs: HashMap<&'a str, (usize, &'a InputMessageData)> = HashMap::new();
         let mut replies: HashMap<&'a str, usize> = HashMap::new();
@@ -616,8 +552,6 @@ impl<'a> Narrative<'a> {
                     }
                 }
                 EventKind::CollaborationRequest(data) => {
-                    // The request returns at once and the member settles later:
-                    // only `collaboration/result` gives the call its ending.
                     if let Some(position) = calls
                         .get(&(data.request_id.as_str(), data.call_id.as_str()))
                         .copied()
@@ -685,7 +619,6 @@ impl<'a> Narrative<'a> {
                     }
                 }
                 EventKind::BranchStart(data) => {
-                    // A fork point cuts the turn it forks away from (§3.6).
                     open_turn = None;
                     if index == own_start
                         && let Some(parent) = &data.parent
@@ -718,8 +651,6 @@ impl<'a> Narrative<'a> {
         {
             *current = true;
         }
-        // A request whose folded text is empty (only calls, or only thinking)
-        // is no reply line; its calls are told on their own (§3.2).
         let (things, owners): (Vec<Thing<'a>>, Vec<Option<usize>>) = things
             .into_iter()
             .zip(owners)
@@ -774,7 +705,6 @@ impl<'a> Narrative<'a> {
         }
     }
 
-    /// The tool's answer for the folded history.
     fn answer(&self, calling_turn: &str, arguments: &Query) -> ToolResult {
         if let Some(open) = &arguments.open {
             let Some(entry) = self.ids.get(open.as_str()).copied() else {
@@ -801,7 +731,6 @@ impl<'a> Narrative<'a> {
         }
     }
 
-    /// The told entries older than `before`, latest first.
     fn entries(&self, before: Option<usize>) -> impl Iterator<Item = Entry> + '_ {
         self.top
             .iter()
@@ -813,8 +742,6 @@ impl<'a> Narrative<'a> {
             })
     }
 
-    /// The things of turns whose body matches `tool` and every `word`,
-    /// latest first.
     fn matches<'s>(
         &'s self,
         tool: Option<&'s str>,
@@ -839,7 +766,6 @@ impl<'a> Narrative<'a> {
             })
     }
 
-    /// The turn index, latest first (§3.6).
     fn index(&self, before: Option<usize>, calling_turn: &str) -> ToolResult {
         let entries: Vec<Entry> = self.entries(before).collect();
         let more = entries.len() > PAGE_ENTRIES;
@@ -862,7 +788,6 @@ impl<'a> Narrative<'a> {
         page("turns", output, &ids_of(&lines), next)
     }
 
-    /// The matching lines of every turn, latest first (§3.6).
     fn search(&self, arguments: &Query, before: Option<usize>) -> ToolResult {
         let words = arguments.words();
         let matching: Vec<usize> = self
@@ -891,7 +816,6 @@ impl<'a> Narrative<'a> {
         page("search", output, &ids_of(&lines), next)
     }
 
-    /// One turn, line by line, from entry `offset` (§3.6).
     fn turn_page(&self, index: usize, offset: usize) -> ToolResult {
         let turn = &self.turns[index];
         let lines: Vec<Line<'a>> = self
@@ -920,7 +844,6 @@ impl<'a> Narrative<'a> {
         page("turn", output, &ids_of(shown), next)
     }
 
-    /// One thing in full, from character `offset` (§6).
     fn thing_page(&self, index: usize, offset: usize) -> ToolResult {
         let thing = &self.things[index];
         let id = self.events[thing.origin].id.as_str();
@@ -1009,12 +932,9 @@ impl<'a> Narrative<'a> {
         }
     }
 
-    /// The turn's line in the index (§3.6).
     fn turn_line(&self, index: usize, calling_turn: &str) -> String {
         let turn = &self.turns[index];
         let mut parts = Vec::new();
-        // The inputs that opened the turn: the ones it consumed before its
-        // first model request, so a steer read later does not open it (§3.6).
         let opening: Vec<(&InputMessageData, &[bool])> = self
             .things
             .iter()
@@ -1037,9 +957,6 @@ impl<'a> Narrative<'a> {
                     .iter()
                     .find(|(input, _)| line_write(input).is_some())
             })
-            // An Append input joins the request but does not open the turn
-            // (`AgentLoop::driven`), so it is no title: the driving input is
-            // the first that is not one.
             .or_else(|| {
                 opening
                     .iter()
@@ -1062,7 +979,6 @@ impl<'a> Narrative<'a> {
         parts.join(" — ")
     }
 
-    /// The tools a turn called, each with its count, in call order.
     fn tool_summary(&self, index: usize) -> String {
         let mut tools: Vec<(&str, usize)> = Vec::new();
         for (thing, owner) in self.things.iter().zip(&self.owners) {
@@ -1099,15 +1015,12 @@ impl<'a> Narrative<'a> {
         }
     }
 
-    /// The full text of one thing (§6), paged by characters.
     fn full(&self, thing: &Thing<'a>) -> String {
         let event = &self.events[thing.origin];
         let heading = heading(thing, event.id.as_str(), event.create_at, self.person);
         format!("{heading}\n{}", self.body(thing))
     }
 
-    /// The part of a full view below its heading: what `about` searches, so
-    /// searching and opening one thing cannot disagree (§2).
     fn body(&self, thing: &Thing<'a>) -> String {
         let time = self.events[thing.origin].create_at;
         match &thing.kind {
@@ -1151,7 +1064,6 @@ impl<'a> Narrative<'a> {
     }
 }
 
-/// The first line of a thing's full view: its time, id and what it is (§6).
 fn heading(thing: &Thing<'_>, id: &str, time: u64, person: Person) -> String {
     let clock = clock(time);
     match &thing.kind {
@@ -1231,9 +1143,6 @@ fn call_at<'t>(things: &'t mut [Thing<'_>], position: usize) -> Option<&'t mut C
     }
 }
 
-/// The last consumed block of each key, by the event and block position that
-/// block is at. Context assembly replays a block only at its `input/consumed`,
-/// so a pending or withdrawn input carries no live version (§3.5).
 fn last_blocks(events: &[Arc<AgentEvent>]) -> HashMap<&str, (usize, usize)> {
     let mut inputs: HashMap<&str, (usize, &InputMessageData)> = HashMap::new();
     let mut last = HashMap::new();
@@ -1259,8 +1168,6 @@ fn last_blocks(events: &[Arc<AgentEvent>]) -> HashMap<&str, (usize, usize)> {
     last
 }
 
-/// Which of an input's blocks are still live: the latest block of its key in
-/// the pinned history, a retiring one aside (§3.5).
 fn live_blocks(
     input: &InputMessageData,
     origin: usize,
@@ -1284,7 +1191,6 @@ fn live_blocks(
         .collect()
 }
 
-/// The text a list of message parts says, thinking left out.
 fn content_text(parts: &[MessagePart]) -> String {
     parts
         .iter()
@@ -1312,8 +1218,6 @@ fn user_full(user: &UserInput) -> String {
         .join("\n")
 }
 
-/// The result text the model read: its `content`, blobs and images as
-/// `[file]` and `[image]`, and the context messages the tool added (§3.4).
 fn result_text(result: &ToolResult) -> String {
     let mut text = match &result.content {
         ToolContent::Text(text) => text.clone(),
@@ -1340,7 +1244,6 @@ fn result_text(result: &ToolResult) -> String {
     text
 }
 
-/// How a reply is labelled: cut to `PART` in a line, whole in a full view.
 fn reply_label(state: &ReplyState, person: Person, full: bool) -> String {
     match (state, person) {
         (ReplyState::Writing, Person::Second) => "you (still writing)".into(),
@@ -1382,8 +1285,6 @@ fn input_line(input: &InputMessageData, live: &[bool], working: bool, person: Pe
     }
 }
 
-/// Each block named in order by its opening tag and attributes, or `block`,
-/// with its liveness (§3.4).
 fn blocks_name(blocks: &[InputBlock], live: &[bool]) -> String {
     blocks
         .iter()
@@ -1405,24 +1306,21 @@ fn blocks_name(blocks: &[InputBlock], live: &[bool]) -> String {
         .join(", ")
 }
 
-/// What another line wrote to this one, when the input opens with one of the
-/// line markers (§3.4).
 enum LineWrite<'a> {
-    /// A message; `final_message` marks the one a line ends with.
     Message {
         from: &'a str,
         text: &'a str,
         final_message: bool,
     },
-    /// A line's turn ended without a message to this one.
-    Idle { branch: &'a str, status: &'a str },
-    /// A line was ended from outside its own line.
-    Ended { branch: &'a str },
+    Idle {
+        branch: &'a str,
+        status: &'a str,
+    },
+    Ended {
+        branch: &'a str,
+    },
 }
 
-/// The line write an input carries, read from the marker of its first block
-/// that is one. A roster update carries its ended notice in a later block, and
-/// that notice is what the input says.
 fn line_write(input: &InputMessageData) -> Option<LineWrite<'_>> {
     for block in &input.blocks {
         let InputBlock::Raw { text, .. } = block;
@@ -1450,8 +1348,6 @@ fn line_write(input: &InputMessageData) -> Option<LineWrite<'_>> {
     None
 }
 
-/// How one line write reads in a line (§3.4). `working` is whether the input
-/// was read after its turn's first model step, whatever mode it arrived in.
 fn write_line(write: &LineWrite<'_>, working: bool, person: Person) -> String {
     match write {
         LineWrite::Message {
@@ -1495,13 +1391,10 @@ fn write_line(write: &LineWrite<'_>, working: bool, person: Person) -> String {
     }
 }
 
-/// The first line of a block's body (§3.4).
 fn body_line(text: &str) -> &str {
     body(text).lines().next().unwrap_or_default()
 }
 
-/// A block's body: after its opening tag and without its own closing tag, or
-/// its text when it opens with no tag (§3.4).
 fn body(text: &str) -> &str {
     match tag(text) {
         Some(head) => {
@@ -1516,13 +1409,10 @@ fn body(text: &str) -> &str {
     }
 }
 
-/// A block's body as one line: each run of whitespace, line breaks included,
-/// becomes one space, and nothing else is added (§3.4).
 fn flat_body(text: &str) -> String {
     body(text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The value of one attribute of an opening tag, when it has one.
 fn attribute<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     let spelled = format!("{name}=\"");
     let at = head.find(&spelled)?;
@@ -1531,7 +1421,6 @@ fn attribute<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
-/// The opening tag of a block's text, when it opens with one.
 fn tag(text: &str) -> Option<&str> {
     let rest = text.strip_prefix('<')?;
     let end = rest.find('>')?;
@@ -1539,9 +1428,6 @@ fn tag(text: &str) -> Option<&str> {
     (!head.is_empty() && !head.starts_with('/')).then_some(head)
 }
 
-/// An input with blocks only, told by its blocks and the first block's body
-/// as one line, or by its blocks alone when that body is empty (§3.4); a turn
-/// it opens is titled the same (§3.6).
 fn blocks_line(blocks: &[InputBlock], live: &[bool]) -> String {
     let names = part(&blocks_name(blocks, live));
     let Some(InputBlock::Raw { text, .. }) = blocks.first() else {
@@ -1583,7 +1469,6 @@ fn call_heading(call: &Call, person: Person) -> String {
     }
 }
 
-/// The folded ending of a call (§3.4), the first that applies.
 fn ending(call: &Call, origin: u64, full: bool) -> String {
     if matches!(call.approval, Some(Approval::Denied)) {
         return "denied by the user".into();
@@ -1635,8 +1520,6 @@ fn ending(call: &Call, origin: u64, full: bool) -> String {
     "no result yet".into()
 }
 
-/// The refusal of a handle that is not on the line read: one from a line the
-/// reader no longer reads restarts from the latest page (§3.8).
 fn unknown(id: &str) -> ToolResult {
     ToolResult::error(format!(
         "No turn or line has id {}. Read without open or before for the latest turns.",
@@ -1644,7 +1527,6 @@ fn unknown(id: &str) -> ToolResult {
     ))
 }
 
-/// A declared effect as the full view of its call tells it (§3.4).
 fn effect_line(effect: &ToolEffect) -> String {
     match effect {
         ToolEffect::FileWritten { path } => format!("wrote {path}"),
@@ -1668,8 +1550,6 @@ fn status_text(status: ExecStatus) -> &'static str {
     }
 }
 
-/// One variable part of a line: cut to `PART` characters, quoted when it says
-/// spaces, or verbatim and whole in a full view.
 fn value(text: &str, full: bool) -> String {
     if full {
         return text.to_owned();
@@ -1682,7 +1562,6 @@ fn value(text: &str, full: bool) -> String {
     }
 }
 
-/// The time an ending carries when it arrives in a later minute than its call.
 fn when(time: u64, origin: u64) -> String {
     if time / 60_000 == origin / 60_000 {
         String::new()
@@ -1691,7 +1570,6 @@ fn when(time: u64, origin: u64) -> String {
     }
 }
 
-/// The scalar fields of an input as `key=value`, nested values as `{…}`.
 fn brief(input: &JsonObject) -> String {
     input
         .iter()
@@ -1716,19 +1594,16 @@ fn quote(text: &str) -> String {
     }
 }
 
-/// The first line of a text that says something, at most `PART` characters
-/// with its `…`.
 fn part(text: &str) -> String {
     let (first, _) = first_line(text);
-    if first.chars().count() <= PART {
+    if first.chars().count() <= PART_MAX_CHARS {
         return first;
     }
-    let mut cut: String = first.chars().take(PART - 1).collect();
+    let mut cut: String = first.chars().take(PART_MAX_CHARS - 1).collect();
     cut.push('…');
     cut
 }
 
-/// The first non-blank line of a text, and whether content follows it.
 fn first_line(text: &str) -> (String, bool) {
     let mut chosen: Option<&str> = None;
     let mut more = false;
@@ -1755,7 +1630,6 @@ fn filters(arguments: &Query) -> String {
     }
 }
 
-/// The short label a full view of a thing without a body puts above its line.
 fn line_heading<'a>(thing: &Thing<'a>) -> String {
     match &thing.kind {
         Kind::Interrupt => "interrupt".into(),
@@ -1789,24 +1663,19 @@ fn date(millis: u64) -> String {
     time(millis).strftime("%Y-%m-%d").to_string()
 }
 
-/// The projection behind `recall`, for flow tests that answer recorded
-/// histories. Feature `testing` only; production builds have none.
 #[cfg(feature = "testing")]
 pub mod testing {
     use super::Narrative as Fold;
     use dim_agent_types::{AgentEvent, JsonObject, ToolResult};
     use std::sync::Arc;
 
-    /// The pinned history of one branch folded into the narrative of §3.
     pub struct Narrative<'a>(Fold<'a>);
 
     impl<'a> Narrative<'a> {
-        /// Folds a pinned branch history into things and turns.
         pub fn new(events: &'a [Arc<AgentEvent>]) -> Self {
             Self(Fold::new(events))
         }
 
-        /// The tool's answer for `input`, called from `calling_turn`.
         pub fn answer(&self, calling_turn: &str, input: &JsonObject) -> ToolResult {
             match super::Query::parse(crate::recall::RECALL_TOOL, input) {
                 Ok(arguments) => self.0.answer(calling_turn, &arguments),
@@ -1814,9 +1683,6 @@ pub mod testing {
             }
         }
 
-        /// Whether this narrative tells the event: the origin of a thing, or
-        /// an event joined to one (§3.2). Every other event, of any kind, is
-        /// not told.
         pub fn tells(&self, event_id: &str) -> bool {
             self.0.told.contains(event_id)
         }

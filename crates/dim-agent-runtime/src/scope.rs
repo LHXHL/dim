@@ -3,46 +3,32 @@ use rutis::Ctx;
 use rutis::host::{CtxHost, InstanceId, Key};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-/// Explicit opt-in for services that are safe to obtain from a public Session handle.
-///
-/// A part's own dependencies do not require this marker; only the facades'
-/// reads do, and they read a name in the group the catalog registers it in.
-///
 /// ```compile_fail
 /// use dim_agent_runtime::{Session, Timeline};
 /// fn invalid(session: &Session) {
-///     let _ = session.service::<Timeline>("main");
+///     let _ = session.line("main").and_then(|owner| owner.service::<Timeline>());
 /// }
 /// ```
-///
 /// ```compile_fail
 /// use dim_agent_runtime::{Session, StateCell};
 /// fn invalid(session: &Session) {
-///     let _ = session.service::<StateCell<String>>("main");
+///     let _ = session.line("main").and_then(|owner| owner.service::<StateCell<String>>());
 /// }
 /// ```
-///
 /// ```compile_fail
 /// use dim_agent_runtime::{Session, TimelineLifecycle};
 /// fn invalid(session: &Session) {
 ///     let _ = session.session_service::<dyn TimelineLifecycle>();
 /// }
 /// ```
-///
 /// ```compile_fail
-/// use dim_agent_runtime::{Branch, Dispatcher};
-/// fn invalid(branch: &Branch) {
-///     let _ = branch.service::<Dispatcher>();
+/// use dim_agent_runtime::{Dispatcher, Session};
+/// fn invalid(session: &Session) {
+///     let _ = session.line("main").and_then(|owner| owner.service::<Dispatcher>());
 /// }
 /// ```
-///
-/// A branch facade reads history but cannot write arbitrary events:
-///
 /// ```compile_fail
 /// use dim_agent_runtime::Branch;
-/// fn invalid(branch: &Branch) {
-///     let _ = branch.timeline();
-/// }
 /// ```
 pub trait PublicService: Send + Sync + 'static {}
 
@@ -70,7 +56,6 @@ pub enum SessionInstanceError {
     Cleanup(String),
 }
 
-/// The loader anchored in this Session's subtree.
 pub struct SessionLoader {
     loader: rutis_loader::Loader,
     anchor: Ctx,
@@ -156,7 +141,6 @@ impl SessionLoader {
         Ok(())
     }
 }
-/// Identity of one Session subtree, which the runtime builds keys from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SessionScopeId {
     pub instance: InstanceId,
@@ -172,8 +156,6 @@ pub(crate) static SCOPES: OnceLock<
 > = OnceLock::new();
 
 impl SessionScope {
-    /// Registers this Session scope for callers that hold only the calling
-    /// row's `Ctx`, such as a process data face serving a Session plugin.
     pub(crate) fn register(scope: &Arc<Self>, instance: rutis::host::InstanceId) {
         SCOPES
             .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
@@ -182,7 +164,6 @@ impl SessionScope {
             .insert(instance, Arc::downgrade(scope));
     }
 
-    /// The Session scope owning `ctx`'s instance, if any.
     pub fn from_ctx(ctx: &Ctx) -> Option<Arc<Self>> {
         use rutis::host::CtxHost;
         let instance = ctx.instance();
@@ -198,14 +179,12 @@ impl SessionScope {
     }
 }
 
-/// Removes the registry entry of a dropped Session scope.
 pub(crate) fn unregister_session_scope(instance: InstanceId) {
     if let Some(scopes) = SCOPES.get() {
         scopes.lock().expect("session scopes").remove(&instance);
     }
 }
 
-/// Identity of one branch subtree nested in its Session subtree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct BranchScope {
     pub session: SessionScopeId,
@@ -217,4 +196,3 @@ impl BranchScope {
     }
 }
 impl PublicService for SessionConfig {}
-impl PublicService for dyn LoopState {}

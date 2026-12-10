@@ -8,11 +8,6 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use support::*;
 
-/// #1421: a launch-target job's Session is listable through the automation
-/// filter, carries the job's name as its manual title, and reports the
-/// `automation` origin on every read. SessionTitle is installed here, so the
-/// title is the one its own writer commits, after the Session is published
-/// (SessionTitle.md §3.4): the filter lists the row before its title exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_launch_target_fires_and_the_catalog_lists_its_session() {
     let store = Store::new();
@@ -108,8 +103,6 @@ async fn a_launch_target_fires_and_the_catalog_lists_its_session() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut last = None;
     let row = loop {
-        // The bound covers the read itself, so a catalog read that never
-        // answers fails here rather than hanging the case.
         let page = tokio::time::timeout_at(
             deadline,
             client.rpc(
@@ -162,8 +155,6 @@ async fn a_launch_target_fires_and_the_catalog_lists_its_session() {
         .await
         .unwrap();
     assert_eq!(attached["origin"], "automation");
-    // The launched Session's own branch took the delivery, so the job really
-    // ran in it rather than only recording an id.
     let session = agent.get_session(&launched).unwrap();
     let history = branch_events(&session, "main", ..).await.unwrap();
     assert!(
@@ -302,9 +293,6 @@ async fn a_scheduled_delivery_does_not_replace_the_first_operator_input_for_titl
     .unwrap();
     assert_eq!(run["state"], "delivered", "{run}");
 
-    // Answer every model request from here on: title questions with the
-    // title, anything else with a short answer. Every title question must be
-    // about the first operator input, never the scheduled run.
     let title_questions = Arc::new(std::sync::Mutex::new(Vec::new()));
     let answered = {
         let title_questions = title_questions.clone();
@@ -365,9 +353,6 @@ async fn a_scheduled_delivery_does_not_replace_the_first_operator_input_for_titl
             "a title question asks about the first operator input only"
         );
     }
-    // The scheduled run reached the Session's own branch: its input carries
-    // the `dim-scheduler` marker and the saved prompt, and the branch
-    // consumed it.
     let run_id = run["run_id"].as_str().unwrap().to_owned();
     let reached = tokio::time::timeout(Duration::from_secs(15), async {
         loop {

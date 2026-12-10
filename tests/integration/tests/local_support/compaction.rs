@@ -1,6 +1,3 @@
-//! Window facts and the strategy that takes the retention rule's cut, so an
-//! execution flow test can compact a real command's history and read the
-//! digest (ContextCompaction §5.10, acceptance 18).
 #![cfg_attr(
     not(unix),
     allow(
@@ -25,17 +22,11 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// `40,960` window tokens with `64` reserved for output, so `B` is `40,896`
-/// and the digest's bound is `0.05 × B`. The threshold is out of reach: only a
-/// test that asks compacts.
 #[derive(Default)]
 pub struct Window {
-    /// The request each strategy call was handed, when the test asks for
-    /// them.
     pub requests: Option<Arc<Mutex<Vec<Arc<ModelRequest>>>>>,
 }
 impl Window {
-    /// The window facts, and the requests its strategy is given.
     pub fn recording() -> (Self, Arc<Mutex<Vec<Arc<ModelRequest>>>>) {
         let requests = Arc::new(Mutex::new(Vec::new()));
         (
@@ -114,11 +105,13 @@ fn diagnostics() -> StrategyDiagnostics {
     }
 }
 
-/// The Loop's manual compaction, waited for, with the branch's events.
 pub async fn compact_now(session: &Session) -> (u64, Vec<Arc<AgentEvent>>) {
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     let events = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = branch_events(session, "main", ..).await.unwrap();
@@ -138,7 +131,6 @@ pub async fn compact_now(session: &Session) -> (u64, Vec<Arc<AgentEvent>>) {
     (command, events)
 }
 
-/// The text of one replacement message.
 pub fn message_text(message: &Message) -> &str {
     match &message.content {
         MessageContent::Text(text) => text,
@@ -146,8 +138,6 @@ pub fn message_text(message: &Message) -> &str {
     }
 }
 
-/// The digest entries of the completed compaction `command`, and its
-/// replacement messages.
 pub fn digest(events: &[Arc<AgentEvent>], command: u64) -> (Option<DigestEntries>, Vec<Message>) {
     let data = events
         .iter()

@@ -42,12 +42,9 @@ impl Part {
     }
 }
 
-/// One path a paste will attach, decided before its bytes are read.
 struct PlannedFile {
-    /// The token's name: the file name.
     label: String,
     path: PathBuf,
-    /// Whether the path names an image, so its bytes must be read.
     image: bool,
 }
 
@@ -320,8 +317,6 @@ impl Draft {
             .count()
     }
 
-    /// Decides what a group of pasted paths becomes without reading image
-    /// bytes: token labels and the 20-image count.
     fn plan_files(&self, paths: &[PathBuf]) -> Result<Vec<PlannedFile>> {
         let mut count = self.image_parts();
         let mut plan = Vec::with_capacity(paths.len());
@@ -349,8 +344,6 @@ impl Draft {
         Ok(plan)
     }
 
-    /// Reads a planned group: an image path is decoded and scaled here, so a
-    /// caller with a runtime runs this on a blocking task.
     fn read_planned(plan: Vec<PlannedFile>) -> Result<Vec<Part>> {
         let mut parts = Vec::with_capacity(plan.len());
         for planned in plan {
@@ -380,8 +373,6 @@ impl Draft {
         }
     }
 
-    /// Reads and inserts a pasted group; the image work runs on a blocking
-    /// task so a decode never holds the runtime.
     async fn files(&mut self, paths: &[PathBuf], replace: Range<usize>) -> Result<()> {
         let plan = self.plan_files(paths)?;
         let parts = if plan.iter().any(|planned| planned.image) {
@@ -954,10 +945,6 @@ impl Decoder {
     }
 }
 
-/// An image item's marker label: the name, both sizes when the sent size
-/// differs from the original, both media types when the encoding changed the
-/// type, the first-frame note of an animation, and a re-encode that kept both
-/// the size and the type.
 fn image_label(label: &str, image: &images::Attached) -> String {
     let mut label = label.to_owned();
     if image.resized() {

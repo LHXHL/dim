@@ -1,8 +1,3 @@
-//! Markdown for the transcript: the vendored `xai-grok-markdown` renderer
-//! (pulldown-cmark + syntect, output as ratatui `Line`s) styled with the
-//! scrollback palette, wrapped to the content width and converted to ANSI
-//! strings the way the rest of the write path expects them.
-
 use anstyle::{Color, RgbColor, Style};
 use ratatui::style::{Color as TuiColor, Modifier, Style as TuiStyle};
 use ratatui::text::Line;
@@ -15,25 +10,17 @@ use xai_grok_markdown::{
 use crate::ui::theme::ansi::{Spec, spec, tui_color};
 use crate::ui::theme::{CodePalette, Palette, Theme};
 
-/// Columns fenced code is drawn in from its fence.
 const CODE_INDENT: usize = 4;
 
 pub struct MarkdownRenderer {
     style: MarkdownStyle,
     syntect: std::rc::Rc<Syntect>,
-    /// The body text colour; code and table rows draw uncoloured text so it
-    /// is lifted off those rows after rendering (the renderer applies one
-    /// default colour to every text span).
     text_soft: TuiColor,
-    /// Colour of horizontal rules (the `faint` role).
     rule: TuiColor,
-    /// Sources handed to `render`, in call order, for tests pinning what the
-    /// write path chooses to render.
     #[cfg(test)]
     pub(crate) rendered: std::cell::RefCell<Vec<String>>,
 }
 
-/// `color` as a foreground style; `dim` is the faint attribute.
 fn fg(color: &str) -> Style {
     match spec(color) {
         Some(Spec::Rgb(r, g, b)) => Style::new().fg_color(Some(Color::Rgb(RgbColor(r, g, b)))),
@@ -43,10 +30,6 @@ fn fg(color: &str) -> Style {
     }
 }
 
-/// The role mapping onto the renderer's styles: a
-/// blue (keybinding hue) first-level heading, highlighted second-level ones,
-/// bold accent inline code, plain bullets, faint table rules with a divider
-/// under every row, accent underlined links.
 fn markdown_style(p: &Palette) -> MarkdownStyle {
     let heading_top = fg(&p.keybind).bold();
     let heading_accent = fg(&p.highlight).bold();
@@ -90,15 +73,11 @@ fn markdown_style(p: &Palette) -> MarkdownStyle {
     }
 }
 
-/// xterm's default colours for the 16 palette slots.
 const XTERM_SLOTS: [&str; 16] = [
     "#000000", "#cd0000", "#00cd00", "#cdcd00", "#0000ee", "#cd00cd", "#00cdcd", "#e5e5e5",
     "#7f7f7f", "#ff0000", "#00ff00", "#ffff00", "#5c5cff", "#ff00ff", "#00ffff", "#ffffff",
 ];
 
-/// A syntax colour as the highlighter takes it. Palette slots go in as
-/// xterm's colour for the slot, which the terminal-native syntax mode maps
-/// back to the slot's hue (greys to the default foreground).
 fn syntax_hex(color: &str) -> String {
     match spec(color) {
         Some(Spec::Slot(n)) if n < 16 => XTERM_SLOTS[n as usize].to_owned(),
@@ -107,7 +86,6 @@ fn syntax_hex(color: &str) -> String {
     }
 }
 
-/// A minimal TextMate theme carrying the syntax roles of the code palette.
 fn tm_theme(code: &CodePalette, text: &str) -> String {
     let text = &syntax_hex(text);
     let rule = |scope: &str, color: &str| {
@@ -178,9 +156,6 @@ impl MarkdownRenderer {
         }
     }
 
-    /// Renders `source` into rows of at most `content_width` cells, each
-    /// prefixed with the reserved gutter blanks. Trailing blank rows are
-    /// dropped (a committed chunk brings its own spacing).
     pub fn render(&self, source: &str, content_width: usize, gutter: usize) -> Vec<String> {
         #[cfg(test)]
         self.rendered.borrow_mut().push(source.to_owned());
@@ -299,22 +274,12 @@ impl MarkdownRenderer {
     }
 }
 
-/// How a fence marker line is treated once pulldown-cmark accepts it: the
-/// info string and the indentation CommonMark strips from the body.
-///
-/// Mirrors the subset of the CommonMark fence rule the streaming planner
-/// relies on: the opener has at most three leading spaces, a backtick fence's
-/// info string carries no backtick, and body lines drop up to the opener's
-/// indentation before the parser sees them.
 pub struct FenceOpen {
     pub info: String,
     strip: usize,
 }
 
 impl FenceOpen {
-    /// The opener of the fence `line` (a raw source line, without its
-    /// newline) starts, or `None` when the line is not a valid opener and
-    /// pulldown-cmark would read it as plain paragraph text.
     pub fn parse(line: &str) -> Option<Self> {
         let stripped = line.trim_start_matches(' ');
         let leading = line.len() - stripped.len();
@@ -341,111 +306,34 @@ impl FenceOpen {
     }
 }
 
-/// The rows of a code fence whose source arrives line by line.
-///
-/// A machine mirrors what one batch render of the closed fence produces,
-/// fed incrementally: `feed_line` takes each finished source line of the
-/// fence window exactly once, opener first; `drain_committed` yields the
-/// rows stable enough for scrollback (the last row of the youngest finished
-/// line and trailing blanks stay back, the way the batch render's trimming
-/// and the planner's open-fence rule hold them back); `tail` is what the
-/// live region draws underneath; `finish` is the rest of the rows once the
-/// fence's window ends.
-///
-/// Everything a machine emits is bounded by the rows themselves: it never
-/// needs the fence's source a second time, so implementations keep no copy
-/// of it.
 pub trait FenceMachine {
-    /// Feed one finished (newline-terminated) line of the fence window.
-    /// The first line fed is the opener.
     fn feed_line(&mut self, line: &str);
-    /// Returns the machine to where it stood before the youngest body line
-    /// fed: the width-independent highlight state rewinds, the line's rows
-    /// drop, and the line can be fed again. Everything older stays — the
-    /// machine never re-reads the source of lines whose rows already
-    /// committed, and a width change or a retracted tail re-feeds only the
-    /// lines the committed watermark does not cover.
     fn rewind(&mut self);
-    /// Lays future rows out at `width` instead: the source state is
-    /// width-independent, so after a rewind the same lines feed again and
-    /// wrap for the new width without re-reading committed source.
     fn resized(&mut self, width: usize);
-    /// Rows stable enough for scrollback, in order, each exactly once, and
-    /// how many of the fed lines they cover. Rows release whole lines at a
-    /// time so the caller can advance the committed-source watermark in
-    /// lockstep with the rows it writes: scrollback never holds a row whose
-    /// source is still unconsumed, and a resize replays the same split
-    /// without repeating or losing a row.
     fn drain_committed(&mut self) -> (Vec<String>, usize);
-    /// The rows the live region shows under the committed ones, ending with
-    /// the unfinished trailing line `partial` laid out the same way.
     fn tail(&mut self, partial: &str) -> Vec<String>;
-    /// Every row after the committed ones once the fence's window ends:
-    /// held-back rows, the body of `remainder` (everything not yet fed,
-    /// including the closing fence line and any trailing partial line) and
-    /// the closing rows, in the shape the batch render of the whole window
-    /// gives them.
     fn finish(&mut self, remainder: &str) -> Vec<String>;
 }
 
-/// Builds the machine of one fence window from its opener line (without the
-/// newline) at a content width, or `None` when the renderer draws this fence
-/// in a shape lines do not compose into (an opener pulldown-cmark would not
-/// accept): the planner falls back to rendering the window whole.
 pub type FenceFactory = dyn Fn(&str, usize) -> Option<Box<dyn FenceMachine>>;
 
-/// The ANSI rows of one open fence, committed line by line as they finish.
-///
-/// The batch path re-renders the fence's whole source on every frame, which
-/// costs O(lines^2) over a stream. This machine instead strips the body
-/// indentation the way pulldown-cmark does and feeds each finished source
-/// line once into syntect's resumable state (via [`FenceLines`]), reusing the
-/// same post-processing `render` applies to every code row, so a committed
-/// row is byte-identical to the row the batch render of the closed fence
-/// produces for it. The byte-identity tests at the bottom of this file pin
-/// that contract.
-///
-/// Row timing matches the open-fence commit rule of `stream.rs`: the last
-/// row of the youngest finished line (and trailing blank rows, which `render`
-/// trims away) stay uncommitted until another row lands behind them; they are
-/// what [`tail`](Self::tail) shows live. The opener line itself renders
-/// nothing in pretty mode, so it is fed and dropped.
 pub struct OpenFenceRows {
     lines: FenceLines,
     syntect: std::rc::Rc<Syntect>,
     width: usize,
     strip: usize,
-    /// The opener's marker run length and character, for recognizing the
-    /// closing fence among the remainder's lines.
     run: usize,
     marker: u8,
     text_soft: TuiColor,
-    /// The style the batch renderer gives untagged code (its foreground is
-    /// stripped below the same way, its DIM effect surviving).
     untagged: anstyle::Style,
-    /// Destinations of the rows' OSC 8 links, deduplicated in encounter
-    /// order the way `render`'s per-call table is.
     urls: Vec<String>,
-    /// How many link destinations the lines before the youngest fed one
-    /// registered: rewinding truncates `urls` back here, so a line fed again
-    /// does not register its links twice.
     urls_before_youngest: usize,
-    /// Rows assembled but not yet committed or drained, in order.
     pending: std::collections::VecDeque<String>,
-    /// How many rows of `pending` each fed line produced, oldest first. The
-    /// sum is always `pending.len()`; rows release whole lines at a time, so
-    /// the stream watermark can advance by exactly the lines whose rows went
-    /// out — scrollback then never holds a row whose source is unconsumed.
     line_rows: std::collections::VecDeque<usize>,
-    /// False until the opener line has been fed.
     opened: bool,
 }
 
 impl OpenFenceRows {
-    /// The machine of one fence window, or `None` when `opener` is not a
-    /// fence opener pulldown-cmark would accept (over-indented, or a
-    /// backtick fence whose info string carries a backtick): such a window
-    /// is paragraph text to the batch renderer, so lines cannot compose it.
     pub fn new(renderer: &MarkdownRenderer, opener: &str, width: usize) -> Option<Self> {
         let open = FenceOpen::parse(opener)?;
         let marker = if opener.trim_start_matches(' ').starts_with('`') {
@@ -478,8 +366,6 @@ impl OpenFenceRows {
         })
     }
 
-    /// `line` without the body indentation CommonMark strips (up to the
-    /// opener's own indentation, and only spaces).
     fn deindent<'b>(&self, line: &'b str) -> &'b str {
         let mut rest = line;
         for _ in 0..self.strip {
@@ -491,17 +377,12 @@ impl OpenFenceRows {
         rest
     }
 
-    /// Whether `line` (without its newline) closes the fence: only the
-    /// opener's marker, at least as many of it, then blanks.
     fn is_closer(&self, line: &str) -> bool {
         let stripped = line.trim_start_matches(' ');
         let count = stripped.bytes().take_while(|&b| b == self.marker).count();
         count >= self.run && stripped[count..].trim().is_empty()
     }
 
-    /// The post-processing `render` applies to one code row: plain-URL OSC 8
-    /// links, the default text colour lifted off, neutral gaps merged, then
-    /// hard-wrapped under the code indent.
     fn rows_of(&mut self, line: Line<'static>) -> Vec<String> {
         let mut cells = cells_of(&line);
         if !cells.is_empty() {
@@ -522,9 +403,6 @@ impl OpenFenceRows {
             }
         }
         merge_neutral_gaps(&mut cells);
-        // The batch render indents a code row by the fence opener's own
-        // indentation plus the code indent; the machine strips that much
-        // indentation off the body lines instead, so the two meet here.
         let indent = self.strip + CODE_INDENT;
         let body_width = self.width.saturating_sub(indent).max(1);
         let lead = " ".repeat(indent);
@@ -534,7 +412,6 @@ impl OpenFenceRows {
             .collect()
     }
 
-    /// The rows of the trailing partial line, laid out the same way.
     fn partial_rows(&mut self, partial: &str) -> Vec<String> {
         let expanded = crate::ui::text::expand_tabs(partial);
         let partial = self.deindent(&expanded);
@@ -558,8 +435,6 @@ impl OpenFenceRows {
         self.rows_of(assembled)
     }
 
-    /// Feeds one finished body line through the highlighter. Tabs expand as
-    /// in the batch input, then the body indentation comes off.
     fn feed_body_line(&mut self, line: &str) {
         let without_newline = line.strip_suffix('\n').unwrap_or(line);
         let expanded = crate::ui::text::expand_tabs(without_newline);
@@ -581,7 +456,6 @@ impl OpenFenceRows {
         }
     }
 
-    /// Feeds one finished line of the window. The opener produces no rows.
     fn feed_window_line(&mut self, line: &str) {
         if !self.opened {
             self.opened = true;
@@ -596,10 +470,6 @@ impl FenceMachine for OpenFenceRows {
         self.feed_window_line(line);
     }
 
-    /// Rewinds the highlight state, the link table and the rows of the
-    /// youngest body line fed, so it and anything after it can be fed again.
-    /// Lines whose rows already committed are never re-read: the rewind
-    /// stops at the youngest fed line, which the drain always holds back.
     fn rewind(&mut self) {
         self.lines.rewind();
         self.urls.truncate(self.urls_before_youngest);
@@ -613,13 +483,6 @@ impl FenceMachine for OpenFenceRows {
         self.width = width.max(1);
     }
 
-    /// The rows of every finished line but the youngest. Rows release
-    /// whole lines at a time and the youngest stays back until the next
-    /// line completes, so the stream watermark always ends one finished
-    /// line short of everything fed: the closing frame still meets the
-    /// machine (its lines commit through `finish`), scrollback never holds
-    /// a row whose source the watermark has not covered, and trailing blank
-    /// rows the batch render trims away stay live instead of committing.
     fn drain_committed(&mut self) -> (Vec<String>, usize) {
         if self.line_rows.len() <= 1 {
             return (Vec::new(), 0);
@@ -629,20 +492,12 @@ impl FenceMachine for OpenFenceRows {
         (self.pending.drain(..count).collect(), lines)
     }
 
-    /// The live rows after everything committed: the held-back row, trailing
-    /// blanks, and the unfinished trailing line laid out the same way.
     fn tail(&mut self, partial: &str) -> Vec<String> {
         let mut rows: Vec<String> = self.pending.iter().cloned().collect();
         rows.extend(self.partial_rows(partial));
         rows
     }
 
-    /// Every row after the committed ones once the window ends: the body
-    /// lines of `remainder` up to the closing fence fed through the
-    /// highlighter, then all held-back rows plus the trailing partial line.
-    /// The closing fence itself renders nothing in pretty mode. Row
-    /// composition is byte-identical to the batch render of the closed
-    /// fence's window.
     fn finish(&mut self, remainder: &str) -> Vec<String> {
         let mut rest = remainder;
         let mut closed = false;
@@ -656,15 +511,12 @@ impl FenceMachine for OpenFenceRows {
             self.feed_window_line(line);
             rest = tail;
         }
-        // Anything left without a newline is the fence's unfinished last
-        // line; after a closing fence the window is over and nothing follows.
         let partial = if closed { "" } else { rest };
         let mut out: Vec<String> = self.pending.drain(..).collect();
         self.line_rows.clear();
         if self.opened {
             out.extend(self.partial_rows(partial));
         }
-        // The batch render trims trailing blank rows of the block.
         while out.last().is_some_and(|row| row.trim().is_empty()) {
             out.pop();
         }
@@ -672,8 +524,6 @@ impl FenceMachine for OpenFenceRows {
     }
 }
 
-/// One cell of a wrapped line: a grapheme cluster, its style, its width and
-/// the index of the hyperlink target it belongs to.
 pub type Cell = (String, TuiStyle, usize, Option<usize>);
 
 fn cells_of(line: &Line<'_>) -> Vec<Cell> {
@@ -688,8 +538,6 @@ fn cells_of(line: &Line<'_>) -> Vec<Cell> {
     cells
 }
 
-/// Only these schemes become OSC 8 links; anything else keeps the visible
-/// ` (destination)` so it is not silently dropped.
 pub(crate) fn linkable(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
@@ -744,8 +592,6 @@ fn attach_links(
     }
 }
 
-/// A run of plain spaces between two cells of the same colour takes that
-/// colour, so `export const` reads as one styled run.
 fn merge_neutral_gaps(cells: &mut [Cell]) {
     for i in 1..cells.len().saturating_sub(1) {
         let blank = cells[i].0 == " " && cells[i].1.fg.is_none();
@@ -755,8 +601,6 @@ fn merge_neutral_gaps(cells: &mut [Cell]) {
     }
 }
 
-/// Hanging indent of a wrapped row: under a numbered list marker or a quote
-/// bar. A `-` item continues at its margin.
 fn hanging_indent(cells: &[Cell]) -> usize {
     let text: String = cells.iter().map(|c| c.0.as_str()).collect();
     let leading = text.len() - text.trim_start_matches(' ').len();
@@ -772,9 +616,6 @@ fn hanging_indent(cells: &[Cell]) -> usize {
     indent + number.unwrap_or(0)
 }
 
-/// Word wrap of one logical row (port of `wrapAnsiWords` + `layoutBlock`):
-/// runs of spaces are kept except at a break, a word longer than the row is
-/// cut by display width, and every row after the first starts with the hang.
 fn wrap_cells_row(cells: &[Cell], width: usize, code: bool) -> Vec<Vec<Cell>> {
     let total: usize = cells.iter().map(|c| c.2).sum();
     if total <= width {
@@ -920,9 +761,6 @@ fn sgr(style: &TuiStyle) -> Option<String> {
     (!codes.is_empty()).then(|| codes.join(";"))
 }
 
-/// One ANSI string for a row: every styled run is `SGR text SGR 0`, with the
-/// codes in the order the rest of the transcript uses (bold, dim, italic,
-/// underline, strikethrough, then colours), and link text wrapped in OSC 8.
 pub fn cells_to_ansi(cells: &[Cell], urls: &[String]) -> String {
     let mut out = String::new();
     let mut index = 0;
@@ -972,8 +810,6 @@ mod tests {
         MarkdownRenderer::new(&Theme::system(ColorMode::TrueColor, Appearance::Dark, None))
     }
 
-    /// The visible text of rows: CSI sequences and OSC strings (BEL- or
-    /// ST-terminated, as OSC 8 links use) are dropped.
     fn plain(rows: &[String]) -> Vec<String> {
         rows.iter()
             .map(|r| {
@@ -1085,9 +921,6 @@ mod tests {
         assert_eq!(rows, vec!["use code here"]);
     }
 
-    /// Link targets are positioned in the rendered line before the visible
-    /// ` (url)` suffixes are removed, so two links with leading text keep
-    /// their own OSC 8 spans.
     #[test]
     fn links_show_their_text_and_carry_the_url_as_an_osc8_link() {
         let raw = renderer().render("[site](https://example.com)", 40, 0);
@@ -1165,18 +998,11 @@ mod tests {
             }
         }
     }
-    /// The outcome of streaming `window` through an open-fence machine the
-    /// way the stream planner feeds it: finished body lines go through
-    /// `feed_line`, the tail (closing fence or an unfinished line) through
-    /// `finish`.
     fn machine_rows(renderer: &MarkdownRenderer, window: &str, width: usize) -> Vec<String> {
         use crate::ui::render::markdown::FenceMachine;
         let opener = window.split('\n').next().unwrap_or(window);
         let mut machine =
             OpenFenceRows::new(renderer, opener, width).expect("opener opens a machine");
-        // Finished lines are fed one at a time; the closer (or the end of
-        // the window) starts the remainder `finish` sees. The opener itself
-        // would read as a closer, so the scan starts after it.
         let mut rest = window;
         let mut remainder = window;
         let mut first = true;
@@ -1218,8 +1044,6 @@ mod tests {
 
     #[test]
     fn fence_machine_committed_prefix_matches_the_batch_rendering() {
-        // Rows committed mid-stream (drained before the fence closes) are a
-        // prefix of the final outcome, so scrollback never repeats a row.
         let renderer = renderer();
         let window = "```rust\nfn a() {}\nfn b() {}\nfn c() {}\n";
         let width = 40;
@@ -1242,8 +1066,6 @@ mod tests {
 
     #[test]
     fn fence_machine_tail_recovers_when_the_width_changes() {
-        // A rebuild (resize) replays the finished lines into a new machine;
-        // the outcome matches a batch render at the new width.
         let renderer = renderer();
         let window = "```rust\nfn alpha() {}\nfn beta() {}\n";
         use crate::ui::render::markdown::FenceMachine;

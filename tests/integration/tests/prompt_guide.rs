@@ -1,6 +1,3 @@
-//! #548: the input guide composed from the entries in force
-//! ([Prompt §3.3 and §3.4](../../../docs/design/plugins/Prompt.md#33-one-composition-two-paths)).
-
 use crate::local_support;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 
@@ -13,7 +10,7 @@ use dim_agent_capabilities::{
     host::*,
     host_platform::{HostPlatform, testing},
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, NoCommandRules},
+    permission::PermissionRules,
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     prompt_sources,
     tool_registry::{
@@ -38,21 +35,14 @@ use std::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-/// The frame's first paragraph: the guide opens with it.
 const FRAME_FIRST: &str = "# How to read your input";
-/// The frame's last paragraph: the guide ends with it.
 const FRAME_LAST: &str = "they do not renew any permission.";
 
-/// The channel rule in force: it states the one exception to "everything
-/// the runtime adds arrives in separate messages".
 const CHANNEL_RULE: &str = "The operator is the person running this session. The operator's words always arrive in their own user messages. Everything the runtime adds arrives in separate user messages, wrapped in the tags below. The one exception is an input a compaction shortened: it ends with an [input <id>], and the recall tool opens that id for the input's full text.";
 
-/// The entry the probe registers between adoptions.
 const PROBE_ENTRY: &str = r#"<dim-probe source="test">: an entry a contributor registered for this flow; the composition places it between the state and the rule entries."#;
 
-/// #552: TimelineTree writes `<dim-branch-line>` and registers its entry.
 const IDENTITY_ENTRY: &str = r#"<dim-branch-line branch="C" parent="P" source="tool">: which line of this session you are, placed by the runtime at the start of a line's own history. A later block of this name replaces the earlier one; a block carrying `default` is the note a move writes. Both are state about the line, not requests."#;
-/// #552: BranchLine writes `<dim-branch-lines>` and registers its entry.
 const ROSTER_ENTRY: &str = r#"<dim-branch-lines branch="O">: the lines you opened, under the key `branch:roster` and apart from your own identity under `branch:line`: the runtime lists the tool lines you opened that are still open, each with the first line of its purpose. A later block of this name replaces the earlier one; it is state about the lines, not a request."#;
 
 fn configuration(model: &str) -> ModelSelection {
@@ -73,8 +63,6 @@ fn configuration(model: &str) -> ModelSelection {
     }
 }
 
-/// The host bindings every assembly here shares, minus the tool host: the
-/// workspace tools provide it.
 fn mock_model_hosts(builder: &mut AgentBuilder) {
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
@@ -89,8 +77,6 @@ fn mock_model_hosts(builder: &mut AgentBuilder) {
         );
 }
 
-/// A host for `builder` whose root holds the platform the workspace tools
-/// read.
 async fn platform_host(builder: &AgentBuilder, dirs: &Dirs) -> MinimalHost {
     MinimalHost::start_with(builder, |root, _| {
         root.provide_as::<HostPlatform>(Arc::new(testing::platform_with(platform(&dirs.home))))?;
@@ -118,7 +104,6 @@ fn work_config(dirs: &Dirs) -> SessionConfig {
     }
 }
 
-/// The last model call on `branch`.
 async fn last_call(session: &Session, branch: &str) -> ModelCallData {
     chain_events(session, branch, ..)
         .await
@@ -132,7 +117,6 @@ async fn last_call(session: &Session, branch: &str) -> ModelCallData {
         .unwrap_or_else(|| panic!("no model call on {branch}"))
 }
 
-/// The last adopted configuration on `branch`.
 async fn last_configured(session: &Session, branch: &str) -> ContextConfiguredData {
     chain_events(session, branch, ..)
         .await
@@ -146,7 +130,6 @@ async fn last_configured(session: &Session, branch: &str) -> ContextConfiguredDa
         .unwrap_or_else(|| panic!("no adopted configuration on {branch}"))
 }
 
-/// Every adopted configuration on `branch`, oldest first.
 async fn configurations(session: &Session, branch: &str) -> Vec<ContextConfiguredData> {
     chain_events(session, branch, ..)
         .await
@@ -159,7 +142,6 @@ async fn configurations(session: &Session, branch: &str) -> Vec<ContextConfigure
         .collect()
 }
 
-/// `branch`'s adopted configurations once it has more than `count` of them.
 async fn wait_for_configurations(
     session: &Session,
     branch: &str,
@@ -178,18 +160,22 @@ async fn wait_for_configurations(
     .unwrap_or_else(|_| panic!("{branch} adopted no configuration beyond {count}"))
 }
 
-/// Settles the branch's adoption queue: an empty configure is ordered behind
-/// what the listener enqueued before it and publishes nothing itself.
+async fn configure_prompt(
+    session: &Session,
+    branch: &str,
+    request: dim_agent_capabilities::prompt::PromptConfigure,
+) -> std::result::Result<ConfigureOutcome, dim_agent_capabilities::prompt::PromptConfigureError> {
+    session
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(request)
+        .await
+}
+
 async fn drain_adoptions(session: &Session, branch: &str) {
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: None,
-                },
-                branch,
-            )
+        configure_prompt(session, branch, Default::default())
             .await
             .unwrap(),
         ConfigureOutcome::Unchanged,
@@ -197,7 +183,6 @@ async fn drain_adoptions(session: &Session, branch: &str) {
     );
 }
 
-/// The system text of the last request on `branch`.
 async fn last_system(session: &Session, branch: &str) -> String {
     let call = last_call(session, branch).await;
     system_text(
@@ -208,7 +193,6 @@ async fn last_system(session: &Session, branch: &str) -> String {
     )
 }
 
-/// The guide a system text carries: from the frame's first paragraph on.
 fn guide_of(system: &str) -> &str {
     let at = system
         .find(FRAME_FIRST)
@@ -231,18 +215,13 @@ fn assert_guide_shape(guide: &str, markers: &[&str]) {
     }
 }
 
-/// One composition: a request on the adopted path and a request on the
-/// host-prepared path carry the same frame and the same entries, because
-/// both call the same composition over the same loaded writers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn both_paths_carry_one_composition() {
     let dirs = Dirs::new();
 
-    // The adopted path: PromptSources supplies the prompt host, the Session
-    // adopts with it, and the System comes from `context/configured`.
     let mut builder = AgentBuilder::new(AgentConfig::default());
     mock_model_hosts(&mut builder);
-    builder.session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))));
+    builder.session_value(Arc::new(PermissionRules::empty()));
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     prompt_sources::install_with_clock(
         &mut builder,
@@ -261,16 +240,16 @@ async fn both_paths_carry_one_composition() {
         )
         .await
         .unwrap();
-    session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(configuration("configured")),
-            },
-            "main",
-        )
-        .await
-        .unwrap();
+    configure_prompt(
+        &session,
+        "main",
+        dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(configuration("configured")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     run(&session, "hello").await;
     let events = chain_events(&session, "main", ..).await.unwrap();
     let adopted_call = events
@@ -301,8 +280,6 @@ async fn both_paths_carry_one_composition() {
     let adopted = system_text(adopted_call.request.system.as_deref().unwrap());
     agent.close().await.unwrap();
 
-    // The host-prepared path: the Session never adopts, and Loop composes
-    // into the request it assembles.
     let mut builder = AgentBuilder::new(AgentConfig::default());
     mock_model_hosts(&mut builder);
     workspace(&mut builder, &dirs);
@@ -367,9 +344,6 @@ async fn both_paths_carry_one_composition() {
     );
 }
 
-/// The request built from an adopted configuration carries the System Prompt
-/// composed, with nothing added at the request, and the summarizer's request
-/// carries the same System.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_adopted_request_and_the_summarizers_request_carry_one_system() {
     let dirs = Dirs::new();
@@ -391,7 +365,7 @@ async fn an_adopted_request_and_the_summarizers_request_carry_one_system() {
                 Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
             }),
         );
-    builder.session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))));
+    builder.session_value(Arc::new(PermissionRules::empty()));
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     prompt_sources::install_with_clock(
         &mut builder,
@@ -410,16 +384,16 @@ async fn an_adopted_request_and_the_summarizers_request_carry_one_system() {
         )
         .await
         .unwrap();
-    session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(configuration("configured")),
-            },
-            "main",
-        )
-        .await
-        .unwrap();
+    configure_prompt(
+        &session,
+        "main",
+        dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(configuration("configured")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let text = "work: ".to_owned() + &"the quick brown fox jumps over the lazy dog. ".repeat(30);
     run(&session, &text).await;
 
@@ -441,8 +415,6 @@ async fn an_adopted_request_and_the_summarizers_request_carry_one_system() {
     ];
     assert_guide_shape(guide_of(&system), &markers);
 
-    // The summarizer's request is built from the adopted configuration, so it
-    // carries the same System.
     compaction_support::compact_now(&session).await;
     let summarizer = requests
         .lock()
@@ -460,7 +432,6 @@ async fn an_adopted_request_and_the_summarizers_request_carry_one_system() {
         &markers,
     );
 
-    // The request after the compaction carries the same System too.
     run(&session, &text).await;
     let after = last_call(&session, "main").await;
     assert_eq!(
@@ -470,11 +441,6 @@ async fn an_adopted_request_and_the_summarizers_request_carry_one_system() {
     agent.close().await.unwrap();
 }
 
-/// #661: on the adopted path an entry takes effect when its writer loads and
-/// ends when it unloads. Prompt adopts the guide at that point: one
-/// `context/configured` for each branch whose composition moved, its settings
-/// and source text unchanged, and nothing at all for a load that registers no
-/// entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_takes_effect_when_its_writer_loads_and_ends_when_it_unloads() {
     let target = PromptSourceTarget {
@@ -521,16 +487,17 @@ async fn an_entry_takes_effect_when_its_writer_loads_and_ends_when_it_unloads() 
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: vec![target.clone()],
-                    model: Some(configuration("one")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                reload: vec![target.clone()],
+                model: Some(configuration("one")),
+                sources: Vec::new(),
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "first").await;
@@ -549,7 +516,6 @@ async fn an_entry_takes_effect_when_its_writer_loads_and_ends_when_it_unloads() 
         "the adoption composes the System once"
     );
 
-    // Two turns with no writer loading share a prefix and publish nothing.
     run(&session, "second").await;
     assert_eq!(last_system(&session, "main").await, first);
     assert_eq!(
@@ -588,7 +554,6 @@ async fn an_entry_takes_effect_when_its_writer_loads_and_ends_when_it_unloads() 
         "the next request carries the System the load adopted"
     );
 
-    // A branch started after the load carries the entry.
     let at = session.sequence("main").unwrap();
     let child = session
         .branch(
@@ -626,8 +591,6 @@ async fn an_entry_takes_effect_when_its_writer_loads_and_ends_when_it_unloads() 
     run(&session, "fourth").await;
     assert_eq!(last_system(&session, "main").await, first);
 
-    // A load that registers no entry publishes nothing and moves no System:
-    // it moves no composition, so the listener enqueues nothing.
     let view = views.lock().unwrap().last().cloned().expect("a probe");
     view.restart().await.unwrap();
     drain_adoptions(&session, "main").await;
@@ -641,9 +604,6 @@ async fn an_entry_takes_effect_when_its_writer_loads_and_ends_when_it_unloads() 
     agent.close().await.unwrap();
 }
 
-/// #661: a branch-scoped entry changes one branch's composition. That branch
-/// adopts the guide, and the other open branch composes the same guide it
-/// adopted, publishes nothing and reads no context for the change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_branch_scoped_entry_publishes_only_on_its_branch() {
     let dirs = Dirs::new();
@@ -673,22 +633,20 @@ async fn a_branch_scoped_entry_publishes_only_on_its_branch() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "on main").await;
 
-    // The second line adopts a configuration of its own, composed for its own
-    // entries.
     let at = session.sequence("main").unwrap();
     let child = session
         .branch(
@@ -706,16 +664,16 @@ async fn a_branch_scoped_entry_publishes_only_on_its_branch() {
         .expect("the second line starts");
     session.idle(&child).await.unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("line")),
-                },
-                &child,
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            &child,
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("line")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     session
@@ -772,12 +730,6 @@ async fn a_branch_scoped_entry_publishes_only_on_its_branch() {
     agent.close().await.unwrap();
 }
 
-/// #661: an entry registered while its branch opens, after the open's own
-/// configuration composed and before its guide adoption reads, is adopted by
-/// that adoption: the branch reports itself open with the entry, and the
-/// request after the open carries it. The listener's baseline is a
-/// composition taken before the open too, so the item it enqueues settles on
-/// the System the open already published.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_registered_while_its_branch_opens_is_adopted() {
     let dirs = Dirs::new();
@@ -810,10 +762,7 @@ async fn an_entry_registered_while_its_branch_opens_is_adopted() {
     ));
     let agent = platform_host(&builder, &dirs).await;
 
-    // The open adoption composes the System, then waits for its publication.
-    // The entry registers inside that window, after the composition.
     store.hold_next_configuration_on("main");
-    // The pinned creation lives past the host's close: it borrows a clone.
     let opener = agent.agent().clone();
     let creation = opener.create_session(
         SessionConfig {
@@ -870,10 +819,6 @@ async fn an_entry_registered_while_its_branch_opens_is_adopted() {
     agent.close().await.unwrap();
 }
 
-/// #661: a fork inherits its parent's configuration, so the child's own
-/// branch-scoped entry reaches its System only through an adoption at its
-/// open. That adoption composes the child's entries and leaves the parent's
-/// System untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fork_composes_its_own_entries_at_its_open() {
     let dirs = Dirs::new();
@@ -896,16 +841,16 @@ async fn a_fork_composes_its_own_entries_at_its_open() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "on main").await;
@@ -914,9 +859,6 @@ async fn a_fork_composes_its_own_entries_at_its_open() {
     assert!(main_system.contains(&main_entry), "{main_system:?}");
     let main_configurations = configurations(&session, "main").await.len();
 
-    // The child loads its own copy of the writer, which registers for the
-    // child's branch. Its open adopts the guide over the configuration it
-    // inherited.
     let at = session.sequence("main").unwrap();
     let child = session
         .branch(
@@ -956,7 +898,6 @@ async fn a_fork_composes_its_own_entries_at_its_open() {
         "the adoption keeps the configuration the child inherited"
     );
 
-    // The parent's System and its adopted configurations are unchanged.
     assert_eq!(
         configurations(&session, "main").await.len(),
         main_configurations,
@@ -964,7 +905,6 @@ async fn a_fork_composes_its_own_entries_at_its_open() {
     );
     assert_eq!(last_system(&session, "main").await, main_system);
 
-    // A request on the child carries its own entry, once.
     session
         .submit("on the line".into(), InputMode::Queue, &child)
         .await
@@ -977,14 +917,6 @@ async fn a_fork_composes_its_own_entries_at_its_open() {
     agent.close().await.unwrap();
 }
 
-/// #661: the reconciliation is part of the open, so a fork's first request
-/// carries its own entry without anything waiting between the open and the
-/// turn. The branch's own initial prompt is its first turn, and it runs as
-/// soon as the branch reports itself open; an adoption the open merely
-/// queued would let that request assemble from the inherited System, which
-/// is the parent's. The flow holds the child's adoption read, so the open
-/// cannot report itself open before the reconciliation is published, and
-/// the ordering is pinned rather than raced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_fork_carries_its_own_entry_in_its_first_request() {
     let dirs = Dirs::new();
@@ -1008,16 +940,16 @@ async fn a_fork_carries_its_own_entry_in_its_first_request() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "on main").await;
@@ -1026,13 +958,6 @@ async fn a_fork_carries_its_own_entry_in_its_first_request() {
     assert!(main_system.contains(&main_entry), "{main_system:?}");
 
     let at = session.sequence("main").unwrap();
-    // A fork's open composes nothing on the child, so the child's first read
-    // is its guide adoption's. Holding that read parks the reconciliation: an
-    // open that queued the adoption instead of running it reports itself open
-    // while this read is held, and its initial prompt assembles from the
-    // inherited System; the open that adopts before it replies does not. The
-    // flow runs on one worker thread so the adoption's read is issued before
-    // the opening receipt's reconcile read, which otherwise races it.
     store.hold_read_of_the_next_branch(1);
     let released = tokio::spawn({
         let store = store.clone();
@@ -1055,8 +980,6 @@ async fn a_fork_carries_its_own_entry_in_its_first_request() {
         )
         .await
         .expect("the second line starts");
-    // No wait before the turn: the creation submits the branch's initial
-    // prompt itself once the branch is open.
     session.idle(&child).await.unwrap();
     released.await.unwrap();
     let child_entry = branch_probe_entry(&child);
@@ -1069,10 +992,6 @@ async fn a_fork_carries_its_own_entry_in_its_first_request() {
     agent.close().await.unwrap();
 }
 
-/// #661: a Session restored after a writer joined or left its set converges at
-/// the restore's open. The baseline is the entries in force at load, so the
-/// restored branch's adopted System would otherwise stay what the previous
-/// run left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restored_branch_converges_on_the_entries_its_writers_register() {
     let store = Arc::new(MemoryTimelineStore::default());
@@ -1084,16 +1003,16 @@ async fn a_restored_branch_converges_on_the_entries_its_writers_register() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "first").await;
@@ -1101,8 +1020,6 @@ async fn a_restored_branch_converges_on_the_entries_its_writers_register() {
     let id = session.id().to_owned();
     agent.close().await.unwrap();
 
-    // The writer joins the Session's set: the restored branch adopts the
-    // entry at its open.
     flag.store(true, Ordering::SeqCst);
     let agent = restore_guide_agent(store.clone(), flag.clone(), views.clone()).await;
     let session = agent
@@ -1117,7 +1034,6 @@ async fn a_restored_branch_converges_on_the_entries_its_writers_register() {
     assert!(last_system(&session, "main").await.contains(PROBE_ENTRY));
     agent.close().await.unwrap();
 
-    // The writer leaves it: the next restore drops the entry the same way.
     flag.store(false, Ordering::SeqCst);
     let agent = restore_guide_agent(store.clone(), flag.clone(), views.clone()).await;
     let session = agent.restore_session(id, Default::default()).await.unwrap();
@@ -1130,11 +1046,6 @@ async fn a_restored_branch_converges_on_the_entries_its_writers_register() {
     agent.close().await.unwrap();
 }
 
-/// #661: the same ordering holds on a restore. The restored branch's first
-/// request carries the entry its writers registered at load, with no wait
-/// between the restore and the turn: the open adopts the guide before it
-/// reports itself open, so the request never assembles from the persisted
-/// System.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restored_branch_carries_its_entries_in_its_first_request() {
     let store = Arc::new(MemoryTimelineStore::default());
@@ -1146,16 +1057,16 @@ async fn a_restored_branch_carries_its_entries_in_its_first_request() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "first").await;
@@ -1163,9 +1074,6 @@ async fn a_restored_branch_carries_its_entries_in_its_first_request() {
     let id = session.id().to_owned();
     agent.close().await.unwrap();
 
-    // The writer joins the set. The restored branch's open adopts the guide
-    // before it reports itself open, and the first request runs with no idle
-    // between it and the open.
     flag.store(true, Ordering::SeqCst);
     let agent = restore_guide_agent(store.clone(), flag, views).await;
     let session = agent.restore_session(id, Default::default()).await.unwrap();
@@ -1182,10 +1090,6 @@ async fn a_restored_branch_carries_its_entries_in_its_first_request() {
     agent.close().await.unwrap();
 }
 
-/// #661: a guide adoption that was reading when its branch started closing
-/// records nothing. Its writer withdraws as the branch shuts down, so the
-/// composition left behind is not one the branch ever ran with; the adopted
-/// System stays the one it did run with, entry included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closing_branch_does_not_adopt_its_withdrawn_guide() {
     let dirs = Dirs::new();
@@ -1209,16 +1113,16 @@ async fn a_closing_branch_does_not_adopt_its_withdrawn_guide() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "on main").await;
@@ -1238,18 +1142,17 @@ async fn a_closing_branch_does_not_adopt_its_withdrawn_guide() {
         .await
         .expect("the second line starts");
     session.idle(&child).await.unwrap();
-    // The child adopts a configuration of its own, composed for its entries.
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("line")),
-                },
-                &child,
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            &child,
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("line")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     let child_entry = branch_probe_entry(&child);
@@ -1274,8 +1177,6 @@ async fn a_closing_branch_does_not_adopt_its_withdrawn_guide() {
         .await
         .unwrap();
 
-    // Nothing is recorded after the stop: the last configuration is the one
-    // the branch ran with, and it carries the entry.
     let key = TimelineKey {
         session_id: session.id().into(),
         branch_id: child.clone(),
@@ -1309,9 +1210,6 @@ async fn a_closing_branch_does_not_adopt_its_withdrawn_guide() {
     agent.close().await.unwrap();
 }
 
-/// #661: the Session unload's shutdown records nothing either. A writer that
-/// withdraws in it leaves the persisted System as the branch ran with it, and
-/// the restored branch carries the entry its writer registers again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_withdrawing_as_the_session_unloads_is_not_recorded() {
     let dirs = Dirs::new();
@@ -1335,16 +1233,16 @@ async fn an_entry_withdrawing_as_the_session_unloads_is_not_recorded() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "on main").await;
@@ -1365,8 +1263,6 @@ async fn an_entry_withdrawing_as_the_session_unloads_is_not_recorded() {
     let reregistered = entry.replace("registered", "re-registered");
     *text.lock().unwrap() = Some(reregistered.clone());
 
-    // The persisted history records no configuration beyond the one the
-    // branch ran with.
     let key = TimelineKey {
         session_id: id.clone(),
         branch_id: "main".into(),
@@ -1384,7 +1280,6 @@ async fn an_entry_withdrawing_as_the_session_unloads_is_not_recorded() {
         "the unload records no guide adoption"
     );
 
-    // The restored branch carries the entry its writer registers again.
     let agent = branch_probe_agent(
         &dirs,
         Some(store.clone()),
@@ -1403,7 +1298,6 @@ async fn an_entry_withdrawing_as_the_session_unloads_is_not_recorded() {
     agent.close().await.unwrap();
 }
 
-/// #661: a writer's withdrawal and return each reconcile the adopted guide.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reloaded_writer_readopts_its_returned_entry() {
     let dirs = Dirs::new();
@@ -1428,16 +1322,16 @@ async fn a_reloaded_writer_readopts_its_returned_entry() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "on main").await;
@@ -1472,11 +1366,6 @@ async fn a_reloaded_writer_readopts_its_returned_entry() {
     agent.close().await.unwrap();
 }
 
-/// #661: a composition that moved and returned while the branch opened is
-/// adopted too. The open can compose the System from the middle of such a
-/// change while the composition it compares against reads as before, so the
-/// adoption after the open, which compares against the System the branch
-/// carries, is what converges it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_composition_that_moved_and_returned_while_its_branch_opens_is_adopted() {
     let flag = Arc::new(AtomicBool::new(true));
@@ -1527,12 +1416,7 @@ async fn a_composition_that_moved_and_returned_while_its_branch_opens_is_adopted
     ));
     let agent = MinimalHost::start(&builder).await.unwrap();
 
-    // The open loads first, composes after its load returns, and then waits
-    // for the publication. The entry withdraws inside the load and returns
-    // inside the publication, so the adoption sees the composition moved
-    // and came back.
     store.hold_next_configuration_on("main");
-    // The pinned creation lives past the host's close: it borrows a clone.
     let opener = agent.agent().clone();
     let creation = opener.create_session(SessionConfig::default(), Default::default());
     tokio::pin!(creation);
@@ -1564,12 +1448,6 @@ async fn a_composition_that_moved_and_returned_while_its_branch_opens_is_adopted
     agent.close().await.unwrap();
 }
 
-/// #661: an entry that withdraws and registers again around the open's own
-/// adoption is adopted too. The listener compares against the composition
-/// taken before the open, so it has to be listening while the adoption runs:
-/// started afterwards, it composes the composition the entry returned to,
-/// reads it as its baseline and enqueues nothing, and the branch keeps the
-/// intermediate System without a loaded writer's entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_that_returns_during_the_open_adoption_is_adopted() {
     let flag = Arc::new(AtomicBool::new(true));
@@ -1620,14 +1498,7 @@ async fn an_entry_that_returns_during_the_open_adoption_is_adopted() {
     ));
     let agent = MinimalHost::start(&builder).await.unwrap();
 
-    // The open loads and composes with the entry in force, and then waits
-    // for the publication. The entry withdraws while that publication is
-    // held, so the branch's own adoption composes the System without it;
-    // that adoption's publication is held in turn, and the entry returns
-    // before it is released, so the composition ends where the listener's
-    // baseline started.
     store.hold_next_configuration_on("main");
-    // The pinned creation lives past the host's close: it borrows a clone.
     let opener = agent.agent().clone();
     let creation = opener.create_session(SessionConfig::default(), Default::default());
     tokio::pin!(creation);
@@ -1662,9 +1533,6 @@ async fn an_entry_that_returns_during_the_open_adoption_is_adopted() {
     agent.close().await.unwrap();
 }
 
-/// The channel rule states the handle a compaction appends to an input it
-/// shortened: the one case the "separate user messages" sentence is not
-/// true of, and therefore part of the protocol.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_frame_states_the_compaction_handle() {
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -1691,8 +1559,6 @@ async fn the_frame_states_the_compaction_handle() {
     agent.close().await.unwrap();
 }
 
-/// A prompt host whose first load waits until the test opens it: the window
-/// in which the open adoption has not composed the System yet.
 struct GatedPrompts {
     entry: PromptEntry,
     started: Notify,
@@ -1712,7 +1578,6 @@ impl LoadPrompt for GatedPrompts {
     }
 }
 
-/// A minimal prompt host: one entry per source, replaced by the test.
 struct Prompts(Mutex<BTreeMap<String, PromptEntry>>);
 impl LoadPrompt for Prompts {
     fn load(
@@ -1725,8 +1590,6 @@ impl LoadPrompt for Prompts {
     }
 }
 
-/// The owner of the probe part: it mounts the probe and keeps its view so
-/// the test can reload one generation of it.
 struct GuideProbeOwner {
     flag: Arc<AtomicBool>,
     views: Arc<Mutex<Vec<FiberView>>>,
@@ -1750,8 +1613,6 @@ impl Plugin for GuideProbeOwner {
     }
 }
 
-/// A contributor whose registration depends on the test's flag: with it
-/// set, each generation registers an entry from its own `apply`.
 struct GuideProbe {
     flag: Arc<AtomicBool>,
     key: Key<GuideEntries>,
@@ -1783,14 +1644,12 @@ impl DynPlugin for GuideProbe {
     }
 }
 
-/// The entry a branch-scoped probe registers, for the branch that loads it.
 fn branch_probe_entry(branch: &str) -> String {
     format!(
         r#"<dim-probe branch="{branch}">: an entry a contributor registered for the branch that loaded it; the composition places it between the state and the rule entries."#
     )
 }
 
-/// The branch-scoped probe's own view, by branch.
 fn branch_view(views: &Mutex<Vec<(String, FiberView)>>, branch: &str) -> FiberView {
     views
         .lock()
@@ -1802,8 +1661,6 @@ fn branch_view(views: &Mutex<Vec<(String, FiberView)>>, branch: &str) -> FiberVi
         .expect("a branch probe view")
 }
 
-/// A gate on a probe generation's load: a reload that is armed holds the
-/// composition at "the writer is away" until the test opens it.
 #[derive(Default)]
 struct LoadGate {
     armed: AtomicBool,
@@ -1819,8 +1676,6 @@ impl LoadGate {
     }
 }
 
-/// The owner of the branch-scoped probe: a part of every branch, which
-/// registers its entry for the branch that loads it and records its view.
 struct BranchGuideProbeOwner {
     flag: Arc<AtomicBool>,
     text: Arc<Mutex<Option<String>>>,
@@ -1862,7 +1717,7 @@ impl DynPlugin for BranchGuideProbeOwner {
             let identity = ctx.require_at(&self.identity)?;
             let table = ctx.require_at(&self.key)?;
             self.tables.lock().unwrap().push(table.clone());
-            let branch = identity.branch_id().clone();
+            let branch = identity.identity().branch_id.clone();
             let view = mount_active(
                 ctx,
                 BranchGuideProbe {
@@ -1880,8 +1735,6 @@ impl DynPlugin for BranchGuideProbeOwner {
     }
 }
 
-/// A contributor whose registration depends on the test's flag: with it set,
-/// each generation registers an entry for the branch that loaded it.
 struct BranchGuideProbe {
     flag: Arc<AtomicBool>,
     text: Arc<Mutex<Option<String>>>,
@@ -1926,8 +1779,6 @@ impl DynPlugin for BranchGuideProbe {
     }
 }
 
-/// The agent the branch-probe flows run on: the workspace tools, a branch
-/// probe on every branch, and the store the flow hands it.
 async fn branch_probe_agent(
     dirs: &Dirs,
     store: Option<Arc<HoldingStore>>,
@@ -1960,8 +1811,6 @@ async fn branch_probe_agent(
     platform_host(&builder, dirs).await
 }
 
-/// The agent the restore flow runs on: one in-memory store across Agents, and
-/// the Session-scoped probe whose registration the flag controls.
 async fn restore_guide_agent(
     store: Arc<MemoryTimelineStore>,
     flag: Arc<AtomicBool>,
@@ -1985,9 +1834,6 @@ async fn restore_guide_agent(
     MinimalHost::start(&builder).await.unwrap()
 }
 
-/// F1: two branches each carry their own branch-scoped entry. Each line's
-/// guide holds the entry exactly once, and ending one line leaves the
-/// other's guide byte-identical.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_branch_keeps_its_own_entries() {
     let dirs = Dirs::new();
@@ -2008,8 +1854,6 @@ async fn each_branch_keeps_its_own_entries() {
         "main carries its own exec entry once: {main:?}"
     );
 
-    // Opening a second line loads that line's own writers, which register
-    // the same markers under that line's scope.
     let at = session.sequence("main").unwrap();
     let child = session
         .branch(
@@ -2041,7 +1885,6 @@ async fn each_branch_keeps_its_own_entries() {
         "the parent entry registers for the Session, so main carries it too: {main:?}"
     );
 
-    // Ending the line withdraws its entries and leaves main's unchanged.
     session
         .end_branch(
             &child,
@@ -2060,8 +1903,6 @@ async fn each_branch_keeps_its_own_entries() {
     agent.close().await.unwrap();
 }
 
-/// The provider source the probe registers: one `probe` tool per generation,
-/// so a reload of the probe is a tools-only adoption.
 struct ProbeSource {
     version: String,
 }
@@ -2094,10 +1935,6 @@ impl ToolHandler for ProbeCall {
     }
 }
 
-/// A contributor whose `apply`, with the flag set, registers a tool source
-/// and a guide entry: the tools-only adoption that loads it carries the
-/// entry. Without the flag it registers neither, so loading it out of turn
-/// never races the Session's opening.
 struct GuideToolProbe {
     flag: Arc<AtomicBool>,
     tools: Key<ToolRegistry>,
@@ -2126,7 +1963,8 @@ impl DynPlugin for GuideToolProbe {
                     text: PROBE_ENTRY.into(),
                 },
             )?;
-            tools.register_source(
+            ToolRegistry::register_source(
+                &tools,
                 ctx,
                 "probe",
                 Arc::new(ProbeSource {
@@ -2161,10 +1999,6 @@ impl Plugin for GuideToolProbeOwner {
     }
 }
 
-/// A tools-only adoption that changes the entries in force re-renders the
-/// guide and keeps the adopted source text: two requests between adoptions
-/// share a prefix, and the request after the adoption differs only by the
-/// entry that adoption carried.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tools_only_adoption_carries_the_entry_its_writer_registers() {
     let dirs = Dirs::new();
@@ -2192,16 +2026,16 @@ async fn a_tools_only_adoption_carries_the_entry_its_writer_registers() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "first").await;
@@ -2214,8 +2048,6 @@ async fn a_tools_only_adoption_carries_the_entry_its_writer_registers() {
     );
     assert!(!second.contains(PROBE_ENTRY), "{second:?}");
 
-    // The writer loads with a tool of its own: the tools-only adoption that
-    // loads it carries the entry it registered.
     flag.store(true, Ordering::SeqCst);
     let view = views.lock().unwrap().last().cloned().expect("a probe");
     view.restart().await.unwrap();
@@ -2261,8 +2093,6 @@ async fn a_tools_only_adoption_carries_the_entry_its_writer_registers() {
         "the request declares the tool the adoption carried"
     );
 
-    // The load registered a tool and an entry, so it may take a tool adoption
-    // and a guide adoption; both compose one System, so the prefix moves once.
     let published = configurations(&session, "main").await;
     assert!(
         published.len() <= 3,

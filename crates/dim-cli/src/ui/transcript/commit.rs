@@ -1,8 +1,3 @@
-//! Which settled rows have already been written into the terminal's
-//! scrollback. Scrollback is append-only from this side: a written row cannot
-//! be repainted, reordered or removed, so identity — not position — decides
-//! what is new (port of `planCommit`).
-
 #[derive(Debug, Default, Clone)]
 pub struct CommitState {
     committed: Vec<String>,
@@ -10,16 +5,11 @@ pub struct CommitState {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct CommitPlan {
-    /// Ids to write this frame, in order.
     pub fresh: Vec<String>,
-    /// The settled list diverged from what went out (a row arrived late and
-    /// sorted in ahead of committed ones). Written rows stay as they are and
-    /// only never-written rows go out, at the end.
     pub rewritten: bool,
 }
 
 impl CommitState {
-    /// Plans the commit for `settled` ids and records them as written.
     pub fn plan(&mut self, settled: &[String]) -> CommitPlan {
         let committed = &self.committed;
         let extends = committed.is_empty()

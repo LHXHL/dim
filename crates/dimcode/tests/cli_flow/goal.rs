@@ -1,5 +1,3 @@
-//! `/goal`: the goal of the shown line, folded from the branch's events and
-//! written through the methods Goal registers (cli-commands.md).
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -7,7 +5,6 @@ const USAGE: &str =
     "Usage: /goal [OBJECTIVE | set OBJECTIVE | edit OBJECTIVE | pause | resume | clear]";
 const NOT_AVAILABLE: &str = "Goal is not available on this daemon.";
 
-/// The Session's method table, as `session.methods` lists it.
 fn methods(goal: bool) -> Value {
     let mut methods = vec![json!({"name":"session.approval.respond","mutating":true})];
     for name in [
@@ -26,7 +23,6 @@ fn methods(goal: bool) -> Value {
     json!({"methods": methods})
 }
 
-/// A change input, as Goal writes it.
 fn change(sequence: u64, blocks: Vec<Value>) -> Value {
     json!({"id":format!("goal-{sequence}"),"sequence":sequence,"create_at":1,
         "type":"input","name":"message","data":{"blocks":blocks}})
@@ -36,13 +32,11 @@ fn set(sequence: u64, text: &str) -> Value {
     change(sequence, vec![state(sequence, "active", text)])
 }
 
-/// The fork's own opening: the facts before it are copied from the parent.
 fn forked(sequence: u64) -> Value {
     json!({"id":format!("forked-{sequence}"),"sequence":sequence,"create_at":1,
         "type":"session","name":"forked","data":{}})
 }
 
-/// A history page that fixes the head at `through` and holds `events`.
 fn page(through: u64, events: Vec<Value>) -> Value {
     json!({"events":events,"through":through,"nextAfter":through,"done":true})
 }
@@ -52,14 +46,12 @@ fn usage() -> Value {
         "estimatedInputTokens":1849.0,"baselineSource":"estimate"})
 }
 
-/// Fails `request` as a store that cannot be read does.
 fn failed(wire: &mut Wire, request: &Value) {
     wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
         "code":-32000,"message":"the store cannot be read",
         "data":{"appError":"internal"}}}));
 }
 
-/// A public event of `branch`, live.
 fn emit(wire: &mut Wire, branch: &str, sequence: u64, kind: &str, name: &str, data: Value) {
     wire.notice(
         "session.event",
@@ -69,8 +61,6 @@ fn emit(wire: &mut Wire, branch: &str, sequence: u64, kind: &str, name: &str, da
     );
 }
 
-/// Answers what the terminal UI reads while it starts and returns the
-/// request for `method`.
 fn until_request(wire: &mut Wire, method: &str) -> Value {
     loop {
         let request = wire.read_any();
@@ -593,8 +583,6 @@ fn tui_goal_acts_on_the_shown_line_and_a_new_line_has_none() {
     daemon.join().unwrap();
 }
 
-/// A read the command needs fails. `/goal OBJECTIVE` reports it and sends no
-/// goal method, instead of deciding from the fold it already has.
 #[test]
 fn tui_goal_reports_a_failed_read_and_sends_nothing() {
     let home = Home::new();
@@ -697,7 +685,6 @@ fn tui_goal_reads_owner_state_while_the_transcript_window_is_loading() {
     daemon.join().unwrap();
 }
 
-/// A JSON-RPC call over the real daemon's socket, skipping notices.
 fn rpc(wire: &mut BufReader<UnixStream>, id: &mut u64, method: &str, params: Value) -> Value {
     *id += 1;
     writeln!(
@@ -721,7 +708,6 @@ fn rpc(wire: &mut BufReader<UnixStream>, id: &mut u64, method: &str, params: Val
     }
 }
 
-/// Every message a chat request carries: its role and its content as sent.
 fn messages(request: &Value) -> Vec<(String, String)> {
     request["messages"]
         .as_array()
@@ -742,16 +728,12 @@ fn messages(request: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// Whether a message of `role` carries `needle`. The System prompt holds
-/// Goal's guide entry, which names every marker, so a marker the model is
-/// asked to act on is always a user or tool message.
 fn said(request: &Value, role: &str, needle: &str) -> bool {
     messages(request)
         .iter()
         .any(|(message_role, text)| message_role == role && text.contains(needle))
 }
 
-/// One SSE frame of the fixture model.
 fn frame(delta: Value, finish: Value) -> String {
     format!(
         "data: {}\n\n",
@@ -759,19 +741,14 @@ fn frame(delta: Value, finish: Value) -> String {
     )
 }
 
-/// The title prompt SessionTitle's model-facing request carries (its A2): a
-/// request with this system message is the product profile's automatic title
-/// call, not one of Goal's turns.
 const TITLE_PROMPT: &str = "Write a short title for this conversation: at most 8 words, in the language of the user's message, no quotes, no trailing punctuation. Reply with the title only.";
 
-/// Whether `request` is the product profile's automatic title call.
 fn title_request(request: &Value) -> bool {
     messages(request)
         .iter()
         .any(|(role, text)| role == "system" && text == TITLE_PROMPT)
 }
 
-/// The requests recorded so far that are not title calls, in arrival order.
 fn goal_requests(requests: &Arc<Mutex<Vec<Value>>>) -> Vec<Value> {
     requests
         .lock()
@@ -782,12 +759,6 @@ fn goal_requests(requests: &Arc<Mutex<Vec<Value>>>) -> Vec<Value> {
         .collect()
 }
 
-/// The fixture model's reply: a title call is answered on its own; otherwise a
-/// plain turn, then the `goal_update` call the continuation asks for, then the
-/// closing reply to that call's result. A later request is answered with plain
-/// text, so a stray continuation cannot keep the conversation going. `index`
-/// counts Goal's requests only, so the title call does not shift these
-/// decisions.
 fn model_reply(request: &Value, index: usize) -> String {
     let data = if title_request(request) {
         frame(json!({"content":"Native goal title"}), json!("stop"))
@@ -808,8 +779,6 @@ fn model_reply(request: &Value, index: usize) -> String {
     data + "data: [DONE]\n\n"
 }
 
-/// A scripted OpenAI-compatible endpoint on loopback: it records every chat
-/// request and answers each with [`model_reply`].
 fn model_endpoint() -> (String, Arc<Mutex<Vec<Value>>>, Arc<AtomicBool>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -868,11 +837,6 @@ fn model_endpoint() -> (String, Arc<Mutex<Vec<Value>>>, Arc<AtomicBool>) {
     (format!("http://{address}/v1"), requests, stop)
 }
 
-/// The base CLI's default profile serves Goal natively: with no Node or
-/// Python on `PATH`, no staged package and no runtime acquisition, the
-/// daemon lists `session.goal.*`, reads the `goal` Settings source, and a
-/// completed turn drives a continuation that reaches the model. The model
-/// then reports completion, and no further continuation follows.
 #[test]
 fn the_product_profile_installs_native_goal_without_a_foreign_runtime() {
     let home = Home::new();
@@ -1036,7 +1000,6 @@ fn the_product_profile_installs_native_goal_without_a_foreign_runtime() {
         assert!(names.contains(&name), "{name} is listed: {listed}");
     }
 
-    // The set's turn, the continuation's turn and that turn's tool result.
     let deadline = Instant::now() + PATIENCE;
     while goal_requests(&requests).len() < 3 {
         if Instant::now() >= deadline {
@@ -1168,20 +1131,16 @@ fn the_product_profile_installs_native_goal_without_a_foreign_runtime() {
     );
 }
 
-/// A `goal:state` record, as Goal writes it (Goal.md §2, A.5).
 fn state(sequence: u64, status: &str, text: &str) -> Value {
     state_on("main", sequence, status, text)
 }
 
-/// [`state`] for a branch of its own.
 fn state_on(branch: &str, sequence: u64, status: &str, text: &str) -> Value {
     json!({"type":"raw","key":"goal:state","text":format!(
         "<dim-goal kind=\"state\" status=\"{status}\" after=\"{sequence}\" branch=\"{branch}\">\n<objective>\n{text}\n</objective>\nGoal text.\n</dim-goal>"
     )})
 }
 
-/// D5/D6: a history written before the state record existed still reads by
-/// the old keys; a read needs no record and writes nothing.
 #[test]
 fn line_goal_reads_an_objective_absent_from_its_transcript() {
     let home = Home::new();

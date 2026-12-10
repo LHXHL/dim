@@ -1,7 +1,3 @@
-//! Projects `GET {issuer}/api/me/usage` into the account usage DTO. The
-//! service wraps its report as `{success, data}`; a bare report is read as it
-//! is. Absent server fields stay absent: no number is coerced to 0, and no raw
-//! body or credential is retained.
 use crate::http::{Body, safe_integer};
 use dim_app_server::managed_provider::{
     ManagedError,

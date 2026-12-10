@@ -1,12 +1,7 @@
-//! Active turn identity on `session.state` and `session.attach` (#2290): the
-//! raw frames a late client reads, the stopping window, branch end, and the
-//! frozen v1/v2 projections.
 use super::*;
 use dim_agent_runtime::{Session, SessionLines};
 use tokio::sync::Notify;
 
-/// `hold` waits for the flow's release and ignores cancellation, so a turn
-/// stays open through a stop or a branch end until the flow lets it settle.
 #[derive(Clone, Default)]
 struct HeldTool {
     entered: Arc<Notify>,
@@ -97,8 +92,6 @@ async fn switch(client: &mut Client, session: &str, branch: &str) {
     );
 }
 
-/// The line's next state notice reporting `running`, with earlier notices
-/// left for their own assertions.
 async fn running_notice(client: &mut Client, branch: &str, running: bool) -> Value {
     settled("the line's state notice", async {
         loop {
@@ -127,8 +120,6 @@ async fn stopping_notice(client: &mut Client, branch: &str) -> Value {
     .await
 }
 
-/// The first state notice of every line a fresh attachment has: one per
-/// branch, the reply's own read arriving beside the reply.
 async fn first_states(
     client: &mut Client,
     lines: usize,
@@ -147,8 +138,6 @@ async fn first_states(
     .await
 }
 
-/// The `data.turn_id` of the branch's next `turn/end`, as the raw frame
-/// carries it.
 async fn turn_end(client: &mut Client, branch: &str) -> String {
     settled("the turn's end", async {
         loop {
@@ -176,10 +165,6 @@ fn keys(params: &Value) -> Vec<&str> {
     keys
 }
 
-/// The default line is a non-root branch with a running turn: a client that
-/// attaches after `turn/start` reads the same identity in the reply and in
-/// the line's first state notice, the idle root carries none, and the turn's
-/// end names that identity exactly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attach_and_the_first_state_notice_name_the_active_turn() {
     let held = HeldTool::default();
@@ -239,9 +224,6 @@ async fn attach_and_the_first_state_notice_name_the_active_turn() {
     server.join().await.unwrap();
 }
 
-/// A line held in `stopping` reports the interrupted turn's identity in its
-/// state notice and in a new attachment, and ending the line leaves a state
-/// notice without one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stopping_line_keeps_its_turn_until_the_end_clears_it() {
     let held = HeldTool::default();
@@ -315,8 +297,6 @@ async fn a_stopping_line_keeps_its_turn_until_the_end_clears_it() {
     server.join().await.unwrap();
 }
 
-/// Two turns in a row, each after the line returned to idle, report their own
-/// identities: the second state notice names the second turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adjacent_turns_report_their_own_identities() {
     let held = HeldTool::default();
@@ -373,8 +353,6 @@ async fn adjacent_turns_report_their_own_identities() {
     server.join().await.unwrap();
 }
 
-/// The v1 and v2 projections keep the exact keys they had: an active turn
-/// adds nothing to either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frozen_state_projections_keep_their_keys_during_a_turn() {
     let held = HeldTool::default();

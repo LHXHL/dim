@@ -1,11 +1,9 @@
-//! Frozen version 1 event contract and borrowing output adapter.
 use crate::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub use crate::TurnEvent;
 
-/// The flat, summary-oriented diagnostics of the frozen contract.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompactionDiagnosticsRecord {
@@ -424,7 +422,6 @@ pub struct BranchCreateData {
     pub call_id: String,
 }
 
-/// Background task facts of the frozen TypeScript union; Rust never produces them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskStatus {
     #[serde(rename = "completed")]
@@ -487,7 +484,6 @@ pub enum BranchEvent {
     Start(BranchStartData),
 }
 
-/// Version 1 knows only child branches, which have a parent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BranchStartData {
@@ -525,7 +521,6 @@ pub struct AgentEvent {
     pub kind: EventKind,
 }
 
-/// Only the outbound boundary constructs this view; internal controls have no v1 view.
 #[derive(Debug, Clone, Copy)]
 pub struct EventRef<'a>(&'a crate::AgentEvent);
 impl<'a> EventRef<'a> {
@@ -559,7 +554,6 @@ impl<'a> EventRef<'a> {
                     | crate::EventKind::ContextCompaction(_)
                     | crate::EventKind::ProviderTool(_)
                     | crate::EventKind::Source(_)
-                    // Extension events reach only a dynamic protocol (ADR 001).
                     | crate::EventKind::Extension(_)
             )
             && match &event.kind {
@@ -626,8 +620,6 @@ impl<'a> From<&'a crate::ToolResult> for ToolResultRef<'a> {
         }
     }
 }
-/// A usage as v1 writes it: every field the frozen shape had before
-/// `reasoning_tokens`, which v1 does not carry.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UsageRef<'a> {
@@ -849,7 +841,6 @@ impl Serialize for KindRef<'_> {
     }
 }
 
-/// Holds the existing shared event across a connection queue without cloning its body.
 #[derive(Debug, Clone)]
 pub struct SharedEvent(Arc<crate::AgentEvent>);
 impl SharedEvent {

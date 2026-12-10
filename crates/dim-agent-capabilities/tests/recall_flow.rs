@@ -1,14 +1,3 @@
-//! Recall acceptance flows: §14 of `docs/design/plugins/Recall.md`.
-//!
-//! Test strategy: the flows the local-execution profile can produce on demand
-//! run end to end through a live Session and the `recall` tool's contract, so
-//! the registration, the pinned read through the Branch facade and the tool
-//! result are all exercised. The shapes it cannot produce on demand — a denied
-//! or background or sub-agent call, a Session fork, an interrupted output, a
-//! turn longer than a page — are recorded as the events their producers write,
-//! in the order the Loop writes them, and answered by the same projection the
-//! tool runs ([`Narrative`]). Each recorded history must be one context
-//! assembly projects, and every entry it places must be told (§14 flow 4).
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     adapters::EchoModel,
@@ -42,12 +31,6 @@ async fn agent_with(store: Arc<dyn TimelineStore>) -> MinimalHost {
     MinimalHost::start(&builder).await.unwrap()
 }
 
-/// The echo model, still answering a `tool:` command when a line write of
-/// another line ([timeline-branches §7.1, §12.1]) arrives in the same request.
-/// The echo model answers the request's last message, which such a write
-/// replaces when it is applied between the command and the model step; the
-/// command is then sent alone, as the model reads it when the write arrives a
-/// step later.
 struct LineModel;
 impl ModelDriver for LineModel {
     fn invoke(
@@ -105,7 +88,6 @@ async fn open(agent: &Agent) -> Session {
         .unwrap()
 }
 
-/// Runs one `recall` call on `branch` and reads the text the model got.
 async fn recall(session: &Session, branch: &str, arguments: Value) -> (String, bool) {
     let text = match &arguments {
         Value::Object(map) if map.is_empty() => format!("tool:{RECALL_TOOL}"),
@@ -143,9 +125,6 @@ async fn tool_results(session: &Session, branch: &str) -> Vec<ToolResult> {
         .collect()
 }
 
-/// Waits until `holds` reads true of the branch's events, waking on the
-/// branch's dispatch progress instead of polling, and fails with the event
-/// kinds seen last.
 async fn wait_for_events(
     session: &Session,
     branch: &str,
@@ -172,7 +151,6 @@ async fn wait_for_events(
     assert!(waited.is_ok(), "waiting until {what}: {seen}");
 }
 
-/// The id of the branch's newest `turn/start` line.
 fn last_turn(events: &[Arc<AgentEvent>]) -> String {
     events
         .iter()
@@ -208,7 +186,6 @@ fn line_of<'a>(text: &'a str, id: &str) -> &'a str {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// §14 1.
 async fn the_turn_index_lists_turns_latest_first_and_pages_back_to_nothing_earlier() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let agent = agent().await;
@@ -230,7 +207,6 @@ async fn the_turn_index_lists_turns_latest_first_and_pages_back_to_nothing_earli
         let (page, error) = recall(&session, "main", json!({})).await;
         assert!(!error, "{page}");
         let lines: Vec<_> = page.lines().collect();
-        // A date line, 20 entries and the last line.
         assert_eq!(lines.len(), 22, "{page}");
         assert!(lines[0].ends_with(" (UTC)"), "{page}");
         let calling = last_turn(&chain_events(&session, "main", ..).await.unwrap());
@@ -268,13 +244,10 @@ async fn the_turn_index_lists_turns_latest_first_and_pages_back_to_nothing_earli
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// §14 1.
 async fn a_turn_is_indexed_by_its_first_user_text_not_by_the_block_that_came_first() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let agent = agent().await;
         let session = open(&agent).await;
-        // A Prompt source writes a rule as an Append input between turns; it
-        // waits as pending until the next driven input consumes it (§3.6).
         session
             .input(
                 InputMessageData {
@@ -319,7 +292,6 @@ async fn a_turn_is_indexed_by_its_first_user_text_not_by_the_block_that_came_fir
         );
         assert!(!line.contains("dim-rule"), "{line}");
 
-        // The rule is still told as its own line inside the turn.
         let (page, error) = recall(&session, "main", json!({ "open": turn })).await;
         assert!(!error, "{page}");
         assert!(
@@ -334,7 +306,6 @@ async fn a_turn_is_indexed_by_its_first_user_text_not_by_the_block_that_came_fir
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// §14 2.
 async fn a_turn_tells_its_input_its_replies_its_calls_with_results_and_an_interrupt_in_order() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let agent = agent().await;
@@ -435,7 +406,6 @@ async fn a_turn_tells_its_input_its_replies_its_calls_with_results_and_an_interr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// §14 3.
 async fn one_thing_shows_its_full_input_and_result_paged_by_characters() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let agent = agent().await;
@@ -524,7 +494,6 @@ async fn one_thing_shows_its_full_input_and_result_paged_by_characters() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// §14 4.
 async fn only_the_kinds_of_the_allowlist_are_told_and_nothing_in_context_is_missed() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let agent = agent().await;
@@ -691,7 +660,6 @@ async fn only_the_kinds_of_the_allowlist_are_told_and_nothing_in_context_is_miss
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// §14 6.
 async fn search_finds_earlier_words_in_any_order_and_case_and_a_word_deep_in_a_result() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let agent = agent().await;
@@ -763,7 +731,6 @@ async fn search_finds_earlier_words_in_any_order_and_case_and_a_word_deep_in_a_r
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// §14 8.
 async fn a_child_branch_opens_inherited_ids_and_tells_its_fork_and_the_cut_parent_turn() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let agent = agent().await;
@@ -819,7 +786,6 @@ async fn a_child_branch_opens_inherited_ids_and_tells_its_fork_and_the_cut_paren
         assert!(error);
         assert_eq!(page, "No turn or line has id not-a-line. Read without open or before for the latest turns.");
 
-        // The opening input on the child is its identity block.
         let (page, error) = recall(&session, &child, json!({})).await;
         assert!(!error, "{page}");
         assert!(
@@ -827,9 +793,6 @@ async fn a_child_branch_opens_inherited_ids_and_tells_its_fork_and_the_cut_paren
             "{page}"
         );
 
-        // A message from main reaches the child as a line write. Which turn
-        // reads it depends on when it is applied, so a search tells its line
-        // wherever it falls (§3.6).
         session
             .submit(
                 format!(
@@ -847,7 +810,6 @@ async fn a_child_branch_opens_inherited_ids_and_tells_its_fork_and_the_cut_paren
         assert!(page.contains(" line main: \"status please\""), "{page}");
         assert_eq!(page.lines().last(), Some("No more."), "{page}");
 
-        // The child ends itself, and main hears its final message.
         session
             .submit(
                 r#"tool:branch {"action":"end","content":"the logs are clean"}"#.into(),
@@ -869,8 +831,6 @@ async fn a_child_branch_opens_inherited_ids_and_tells_its_fork_and_the_cut_paren
         )
         .await;
         session.idle("main").await.unwrap();
-        // Both writes land on main as its last turn is running or after it, so
-        // a search tells each line wherever it falls (§3.6).
         let (page, error) = recall(&session, "main", json!({ "about": "the logs are clean" })).await;
         assert!(!error, "{page}");
         let last = format!(" line {child}'s final message: \"the logs are clean\"");
@@ -893,7 +853,6 @@ async fn a_child_branch_opens_inherited_ids_and_tells_its_fork_and_the_cut_paren
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// §14 9.
 async fn a_recall_call_writes_only_the_events_any_tool_call_writes() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let agent = agent().await;
@@ -928,7 +887,6 @@ async fn a_recall_call_writes_only_the_events_any_tool_call_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// §14 10.
 async fn the_read_only_preset_runs_recall_without_an_approval_request() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let agent = agent().await;
@@ -964,15 +922,12 @@ async fn the_read_only_preset_runs_recall_without_an_approval_request() {
     .expect("permission flow");
 }
 
-/// 2026-10-17T00:00:00Z, the day the recorded histories below start on.
 const DAY: u64 = 1_792_195_200_000;
 
 fn at(hour: u64, minute: u64) -> u64 {
     DAY + hour * 3_600_000 + minute * 60_000
 }
 
-/// A history recorded as the events their producers write, for the shapes the
-/// local-execution profile cannot produce on demand.
 struct Recorded {
     events: Vec<Arc<AgentEvent>>,
     time: u64,
@@ -986,7 +941,6 @@ impl Recorded {
         }
     }
 
-    /// Puts the clock the events pushed next are written at.
     fn at(&mut self, hour: u64, minute: u64) {
         self.time = at(hour, minute);
     }
@@ -1006,8 +960,6 @@ impl Recorded {
 
     fn answer(&self, turn: &str, arguments: Value) -> (String, bool) {
         let narrative = self.narrative();
-        // A history the Loop could not have written proves nothing, and
-        // nothing context assembly places may go untold (§14 flow 4).
         let placed =
             project_history(&self.events, "main").expect("a history context assembly projects");
         for entry in placed {
@@ -1034,7 +986,6 @@ fn input_message(text: &str) -> EventKind {
     EventKind::InputMessage(InputMessageData::text(text, None))
 }
 
-/// A message one line sends another, as the branch tool writes it (branches §6).
 fn line_message(
     from: &str,
     to: &str,
@@ -1064,7 +1015,6 @@ fn line_message(
     })
 }
 
-/// A line's turn ending without a message to its parent (branches §12.1).
 fn line_idle(branch: &str, status: &str) -> EventKind {
     let body = format!(
         "Line {branch}'s turn ended ({status}) without a message to you, and {branch} is waiting. Read it if you need its state; message it with mode \"steer\" to give it more work, or leave it."
@@ -1083,8 +1033,6 @@ fn line_idle(branch: &str, status: &str) -> EventKind {
     })
 }
 
-/// The roster of open lines, with the ended notice in the same input when a
-/// line was ended from outside (branches §12.1).
 fn roster(open: &[(&str, &str)], ended: Option<&str>) -> EventKind {
     let key = Some("branch:line".to_owned());
     let block = if open.is_empty() {
@@ -1135,7 +1083,6 @@ fn roster(open: &[(&str, &str)], ended: Option<&str>) -> EventKind {
     })
 }
 
-/// A child's opening input: its identity block under `branch:line`.
 fn identity(line: &str, parent: &str) -> EventKind {
     let body = format!(
         "You are line {line} of this session. Line {parent} opened you at this point of its history to work in parallel with it.\n\nYour purpose, as {parent} wrote it:\ninvestigate the logs"
@@ -1154,7 +1101,6 @@ fn identity(line: &str, parent: &str) -> EventKind {
     })
 }
 
-/// The `branch/create` the tool writes on the line that opened a child.
 fn branch_create(turn: &str, request: &str, call: &str, branch: &str, prompt: &str) -> EventKind {
     EventKind::BranchCreate(BranchCreateData {
         at: BranchCreateAt::Create {},
@@ -1190,7 +1136,6 @@ fn branch_ended(branch: &str, source: BranchSource) -> EventKind {
     })
 }
 
-/// A turn opened by one input the line received.
 fn received_turn(recorded: &mut Recorded, turn: &str, write: EventKind, reply: &str) -> String {
     let input = recorded.push(write);
     recorded.push(turn_start(turn));
@@ -1202,7 +1147,6 @@ fn received_turn(recorded: &mut Recorded, turn: &str, write: EventKind, reply: &
     input
 }
 
-/// An input whose one keyed block says `body`, as a Prompt source writes one.
 fn keyed_input(text: &str, key: &str, body: &str) -> EventKind {
     EventKind::InputMessage(InputMessageData {
         blocks: vec![context_block::raw(
@@ -1217,8 +1161,6 @@ fn steer(text: &str) -> EventKind {
     EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Steer)))
 }
 
-/// A `dim-state` input Prompt writes as an Append when a turn's end changes
-/// context (`prompt.rs`, `context_changes`).
 fn state_change(source: &str, body: &str) -> EventKind {
     EventKind::InputMessage(InputMessageData {
         blocks: vec![context_block::raw(
@@ -1235,8 +1177,6 @@ fn state_change(source: &str, body: &str) -> EventKind {
     })
 }
 
-/// Goal's continuation input (`text::continuation` in the Goal crate): a queued
-/// `dim-goal` block with no user content and no line write.
 fn continuation() -> EventKind {
     EventKind::InputMessage(InputMessageData {
         submission_id: Some("goal:continuation".into()),
@@ -1348,7 +1288,6 @@ fn call_input(turn: &str, request: &str, call: &str, name: &str, input: Value) -
     })
 }
 
-/// One `step/tool-result`; `dispatched` is the `call_event_id` of the batch.
 fn results(
     turn: &str,
     request: &str,
@@ -1416,7 +1355,6 @@ fn compaction(through: u64) -> EventKind {
     })
 }
 
-/// A compaction that replaced nothing: it skipped (§3.2).
 fn skipped_compaction(through: u64) -> EventKind {
     EventKind::ContextCompaction(ContextCompactionData {
         turn_id: None,
@@ -1463,7 +1401,6 @@ fn output_tool_use() -> ModelOutputOutcome {
 }
 
 #[test]
-// §14 2.
 fn a_permission_change_and_an_interrupt_are_lines_of_their_own() {
     let mut recorded = Recorded::new();
     recorded.at(4, 0);
@@ -1498,7 +1435,6 @@ fn a_permission_change_and_an_interrupt_are_lines_of_their_own() {
 }
 
 #[test]
-// §14 7.
 fn every_call_ending_is_folded_onto_its_one_line() {
     let mut recorded = Recorded::new();
     recorded.at(14, 3);
@@ -1545,8 +1481,6 @@ fn every_call_ending_is_folded_onto_its_one_line() {
     let steered = recorded.push(steer("use the staging bucket"));
     recorded.push(consumed(&steered));
 
-    // The output ends before dispatch, so the result carries no
-    // `call_event_id`: the call was never run (§3.4).
     recorded.at(14, 6);
     recorded.push(model_start("t1", "r2"));
     let never_ran = recorded.push(call_start("t1", "r2", "c2", "echo"));
@@ -1671,8 +1605,6 @@ fn every_call_ending_is_folded_onto_its_one_line() {
         &[("c6", "it is fine", false)],
     ));
 
-    // A sub-agent the pinned history leaves working is told by its result
-    // until its `collaboration/result` arrives (§3.4).
     recorded.at(14, 13);
     recorded.push(model_start("t1", "r7"));
     let pending = recorded.push(call_start("t1", "r7", "c7", "agent"));
@@ -1732,8 +1664,6 @@ fn every_call_ending_is_folded_onto_its_one_line() {
         "{page}"
     );
 
-    // `about` searches what opening the call shows: a background task's result
-    // is found even though it arrived after the call's own result.
     let (found, error) = recorded.answer("t9", json!({"about": "all green"}));
     assert!(!error, "{found}");
     assert!(
@@ -1741,8 +1671,6 @@ fn every_call_ending_is_folded_onto_its_one_line() {
         "{found}"
     );
 
-    // A cancel of the approval says so, and a call the head ends inside has no
-    // result yet.
     let mut cancelled = Recorded::new();
     cancelled.at(9, 0);
     cancelled.push(input_message("go"));
@@ -1798,14 +1726,12 @@ fn every_call_ending_is_folded_onto_its_one_line() {
         "{page}"
     );
 
-    // The approval's reason is part of what the call shows, so it is found.
     let (found, error) = cancelled.answer("t1", json!({"about": "turn stopped"}));
     assert!(!error, "{found}");
     assert!(found.contains(&cancelled_call), "{found}");
 }
 
 #[test]
-// §14 2.
 fn a_line_starts_at_the_first_text_that_says_something() {
     let mut recorded = Recorded::new();
     recorded.at(12, 0);
@@ -1838,15 +1764,12 @@ fn a_line_starts_at_the_first_text_that_says_something() {
     let lines: Vec<_> = page.lines().collect();
     assert!(lines[2].ends_with(" you: Done, the tests pass."), "{page}");
     let call = line_of(&page, &edit);
-    // Every key survives: a multi-line value keeps its first line and `…`.
     assert!(call.contains("old=\"fn a()…\""), "{call}");
     assert!(call.contains("new=\"fn a() {}\""), "{call}");
     assert!(call.contains("→ ok: applied"), "{call}");
 }
 
 #[test]
-// §3.4: a call's declared effects are part of its full view and of what
-// `about` searches, and stay off its line.
 fn opening_a_call_shows_the_effects_it_declared() {
     let mut recorded = Recorded::new();
     recorded.at(9, 0);
@@ -1902,9 +1825,6 @@ fn opening_a_call_shows_the_effects_it_declared() {
 }
 
 #[test]
-// §3.4, §3.6: a block's body is what lies between its own opening and
-// closing tags; a tag inside the body stays, an empty body leaves the
-// blocks alone, and a block with no tag is told by its text.
 fn a_blocks_line_keeps_its_body_as_one_line_and_drops_only_its_own_closing_tag() {
     let mut recorded = Recorded::new();
     recorded.at(10, 0);
@@ -1962,7 +1882,6 @@ fn a_blocks_line_keeps_its_body_as_one_line_and_drops_only_its_own_closing_tag()
     }
 }
 
-/// A turn with one consumed input and one reply.
 fn simple_turn(recorded: &mut Recorded, turn: &str, text: &str, reply: &str) {
     let input = recorded.push(input_message(text));
     recorded.push(turn_start(turn));
@@ -1984,7 +1903,6 @@ fn bounded(page: &str) {
 }
 
 #[test]
-// §14 5.
 fn compactions_are_one_line_each_and_ids_taken_before_them_still_open() {
     let mut recorded = Recorded::new();
     recorded.push(branch_start(None));
@@ -2028,7 +1946,6 @@ fn compactions_are_one_line_each_and_ids_taken_before_them_still_open() {
         assert_eq!(lines.last().copied(), Some("Nothing earlier."));
     }
 
-    // The first turn, and an input from before the first compaction, still open.
     let (thing, error) = recorded.answer("t3", json!({ "open": first }));
     assert!(!error, "{thing}");
     assert!(thing.contains("user\n\nfirst task"), "{thing}");
@@ -2054,7 +1971,6 @@ fn compactions_are_one_line_each_and_ids_taken_before_them_still_open() {
 }
 
 #[test]
-// §14 8.
 fn a_copied_history_keeps_its_ids_and_tells_where_the_copy_starts() {
     let mut recorded = Recorded::new();
     recorded.push(branch_start(None));
@@ -2091,13 +2007,10 @@ fn a_copied_history_keeps_its_ids_and_tells_where_the_copy_starts() {
 }
 
 #[test]
-// §14 8.
 fn a_lines_roster_messages_and_notices_are_told_on_main() {
     let mut recorded = Recorded::new();
     recorded.push(branch_start(None));
     recorded.at(15, 0);
-    // t1: main opens two lines. The fold of each `branch/create` writes the
-    // roster, and main reads it at the turn's next step.
     let task = recorded.push(input_message("open two lines"));
     recorded.push(turn_start("t1"));
     recorded.push(consumed(&task));
@@ -2142,8 +2055,6 @@ fn a_lines_roster_messages_and_notices_are_told_on_main() {
     recorded.push(model_end("t1", "r2", output_completed()));
     recorded.push(turn_ends("t1", completed_turn()));
 
-    // D is ended from outside: its result is not told, and the roster with
-    // its notice wakes main as a steer.
     recorded.at(15, 10);
     let ended_d = recorded.push(branch_ended(
         "D",
@@ -2159,7 +2070,6 @@ fn a_lines_roster_messages_and_notices_are_told_on_main() {
     recorded.push(model_end("t2", "r3", output_completed()));
     recorded.push(turn_ends("t2", completed_turn()));
 
-    // C's idle notice wakes main, and main steers C to finish.
     recorded.at(15, 20);
     let idle = recorded.push(line_idle("C", "completed"));
     let last_turn = recorded.push(turn_start("t3"));
@@ -2181,8 +2091,6 @@ fn a_lines_roster_messages_and_notices_are_told_on_main() {
         Some("r4"),
         &[("c3", "Sent to C.", false)],
     ));
-    // C ends itself: its final message arrives while main is in the turn, then
-    // its result, then the roster of no open lines at the next step.
     recorded.at(15, 25);
     let last = recorded.push(line_message(
         "C",
@@ -2226,7 +2134,6 @@ fn a_lines_roster_messages_and_notices_are_told_on_main() {
         "branch/ended is not told"
     );
 
-    // The first roster is read inside the turn that called create.
     let (page, error) = recorded.answer("t3", json!({ "open": first }));
     assert!(!error, "{page}");
     assert!(
@@ -2235,12 +2142,10 @@ fn a_lines_roster_messages_and_notices_are_told_on_main() {
     );
     assert!(page.contains("- C: watch the logs"), "{page}");
 
-    // The notice of the line ended from outside opens with its marker.
     let (page, error) = recorded.answer("t3", json!({ "open": outside }));
     assert!(!error, "{page}");
     assert!(page.contains("<dim-branch-ended branch=\"D\">"), "{page}");
 
-    // C's final message and the retiring roster are inside the last turn.
     let (page, error) = recorded.answer("t3", json!({ "open": last_turn }));
     assert!(!error, "{page}");
     assert!(
@@ -2258,7 +2163,6 @@ fn a_lines_roster_messages_and_notices_are_told_on_main() {
 }
 
 #[test]
-// §14 8.
 fn a_childs_identity_and_its_parents_messages_are_told_on_the_child() {
     let mut recorded = Recorded::new();
     recorded.push(branch_start(None));
@@ -2274,7 +2178,6 @@ fn a_childs_identity_and_its_parents_messages_are_told_on_the_child() {
     recorded.push(branch_start(Some("main")));
     let opening = received_turn(&mut recorded, "t2", identity("C", "main"), "on it");
 
-    // A steer that wakes the idle line opens its turn: no timing words.
     recorded.at(15, 20);
     received_turn(
         &mut recorded,
@@ -2283,8 +2186,6 @@ fn a_childs_identity_and_its_parents_messages_are_told_on_the_child() {
         "reporting",
     );
 
-    // A steer that opens the turn reads without timing words; one the line
-    // reads after its turn's first model step reads with them.
     recorded.at(15, 30);
     let opener = recorded.push(line_message(
         "main",
@@ -2315,7 +2216,6 @@ fn a_childs_identity_and_its_parents_messages_are_told_on_the_child() {
     recorded.push(consumed(&during));
     recorded.push(model_start("t4", "r5"));
     recorded.push(text_delta("t4", "r5", "both clean"));
-    // The line ends itself: the call is in t4 and `branch/end` follows it.
     recorded.push(call_start("t4", "r5", "c1", "branch"));
     recorded.push(call_input(
         "t4",
@@ -2366,7 +2266,6 @@ fn a_childs_identity_and_its_parents_messages_are_told_on_the_child() {
         "branch/end is not a told kind"
     );
 
-    // Inside the turn, the steer that replaced its model step carries them.
     let (page, error) = recorded.answer("t4", json!({ "open": turn }));
     assert!(!error, "{page}");
     assert!(
@@ -2384,12 +2283,9 @@ fn a_childs_identity_and_its_parents_messages_are_told_on_the_child() {
 }
 
 #[test]
-// §14 1.
 fn a_turn_opened_by_a_line_message_is_indexed_by_that_write_not_by_a_pending_block() {
     let mut recorded = Recorded::new();
     recorded.at(16, 0);
-    // A rule written between turns waits as an Append input; the message the
-    // line receives consumes it and opens the turn (§3.6).
     let rule = recorded.push(EventKind::InputMessage(InputMessageData {
         blocks: vec![context_block::raw(
             context_block::element(
@@ -2427,7 +2323,6 @@ fn a_turn_opened_by_a_line_message_is_indexed_by_that_write_not_by_a_pending_blo
     assert!(line.contains("turn: line main: \"start now\""), "{line}");
     assert!(!line.contains("dim-rule"), "{line}");
 
-    // The rule is still a line of the turn.
     let (page, error) = recorded.answer("t1", json!({ "open": turn }));
     assert!(!error, "{page}");
     assert!(
@@ -2442,13 +2337,9 @@ fn a_turn_opened_by_a_line_message_is_indexed_by_that_write_not_by_a_pending_blo
 }
 
 #[test]
-// §14 1.
 fn a_turn_a_continuation_opened_is_indexed_by_that_block_not_by_the_append_ahead_of_it() {
     let mut recorded = Recorded::new();
     recorded.at(18, 0);
-    // The previous turn's end changed context, so Prompt wrote a `dim-state`
-    // Append input, and Goal then queued its continuation. The turn consumes
-    // both, the Append first.
     let state = recorded.push(state_change("dim/skills/list", "- a: user a"));
     let continuation = recorded.push(continuation());
     let turn = recorded.push(turn_start("t1"));
@@ -2471,8 +2362,6 @@ fn a_turn_a_continuation_opened_is_indexed_by_that_block_not_by_the_append_ahead
     );
     assert!(!line.contains("dim-state"), "{line}");
 
-    // The state block is still a line of the turn; its body and closing tag
-    // share one line, and the line keeps only the body (§3.4).
     let (page, error) = recorded.answer("t1", json!({ "open": turn }));
     assert!(!error, "{page}");
     assert!(
@@ -2493,7 +2382,6 @@ fn a_turn_a_continuation_opened_is_indexed_by_that_block_not_by_the_append_ahead
 }
 
 #[test]
-// §14 1.
 fn a_steer_read_during_the_turn_does_not_title_it() {
     let mut recorded = Recorded::new();
     recorded.at(18, 30);
@@ -2506,8 +2394,6 @@ fn a_steer_read_during_the_turn_does_not_title_it() {
     recorded.push(text_delta("t1", "r1", "working"));
     recorded.push(model_end("t1", "r1", output_completed()));
 
-    // The user steers after the first model step: the input joins the turn
-    // but does not open it (§3.6).
     let steered = recorded.push(steer("also check the logs"));
     recorded.push(consumed(&steered));
     recorded.push(model_start("t1", "r2"));
@@ -2524,7 +2410,6 @@ fn a_steer_read_during_the_turn_does_not_title_it() {
     );
     assert!(!line.contains("user"), "{line}");
 
-    // The steer is still told as the user speaking while the model worked.
     let (page, error) = recorded.answer("t1", json!({ "open": turn }));
     assert!(!error, "{page}");
     assert!(
@@ -2534,12 +2419,9 @@ fn a_steer_read_during_the_turn_does_not_title_it() {
 }
 
 #[test]
-// §14 1.
 fn a_turn_that_ended_before_it_started_is_listed_and_opens_empty() {
     let mut recorded = Recorded::new();
     recorded.at(17, 0);
-    // A reload lands between `turn/start` and `start_request`, and the
-    // rebuilt Loop ends the turn it never filled.
     let empty = recorded.push(turn_start("t1"));
     recorded.push(turn_ends(
         "t1",
@@ -2562,15 +2444,12 @@ fn a_turn_that_ended_before_it_started_is_listed_and_opens_empty() {
     assert!(!error, "{page}");
     assert_eq!(page, "Nothing in this turn.");
 
-    // Only the first page of an empty turn is a page; a later offset is past
-    // its end.
     let (page, error) = recorded.answer("t2", json!({ "open": empty, "offset": 1 }));
     assert!(error, "{page}");
     assert_eq!(page, format!("Turn {empty} has 0 lines."));
 }
 
 #[test]
-// §14 9.
 fn every_line_stays_bounded_whatever_the_arguments_and_the_blocks() {
     let mut recorded = Recorded::new();
     let long_name = "n".repeat(1_000);
@@ -2682,7 +2561,6 @@ fn every_line_stays_bounded_whatever_the_arguments_and_the_blocks() {
 }
 
 #[test]
-// §14 11.
 fn a_turn_longer_than_a_page_continues_from_its_offset_to_its_end() {
     let mut recorded = Recorded::new();
     recorded.at(8, 0);
@@ -2745,7 +2623,6 @@ fn a_turn_longer_than_a_page_continues_from_its_offset_to_its_end() {
 }
 
 #[test]
-// §14 12.
 fn an_interrupted_output_is_told_with_exactly_its_committed_text() {
     let mut recorded = Recorded::new();
     recorded.at(7, 0);
@@ -2768,7 +2645,6 @@ fn an_interrupted_output_is_told_with_exactly_its_committed_text() {
     ));
     recorded.push(model_end("t1", "r1", output_cancelled()));
     recorded.at(7, 5);
-    // A steer that arrives between the turn's steps is read while it works.
     let next = recorded.push(steer("again"));
     recorded.push(consumed(&next));
     recorded.at(7, 6);
@@ -2813,7 +2689,6 @@ fn an_interrupted_output_is_told_with_exactly_its_committed_text() {
 }
 
 #[test]
-// §14 4.
 fn an_input_that_never_counted_and_thinking_are_not_told() {
     let mut recorded = Recorded::new();
     recorded.at(6, 0);
@@ -2858,7 +2733,6 @@ fn an_input_that_never_counted_and_thinking_are_not_told() {
 }
 
 #[test]
-// §14 4.
 fn a_live_keyed_block_is_marked_current_and_an_earlier_version_is_not() {
     let mut recorded = Recorded::new();
     recorded.at(6, 0);
@@ -2879,7 +2753,6 @@ fn a_live_keyed_block_is_marked_current_and_an_earlier_version_is_not() {
     recorded.push(model_end("t2", "r2", output_completed()));
     recorded.push(turn_ends("t2", completed_turn()));
 
-    // A queued block context assembly never replayed is no version at all.
     recorded.at(6, 20);
     let pending = recorded.push(keyed_input("third", "rule", "pending rule"));
 
@@ -2890,7 +2763,6 @@ fn a_live_keyed_block_is_marked_current_and_an_earlier_version_is_not() {
     assert!(!page.contains(&pending), "{page}");
     assert!(!page.contains("pending rule"), "{page}");
 
-    // The version the newer block replaced is shown, without a marker.
     let (page, error) = recorded.answer("t2", json!({ "open": first }));
     assert!(!error, "{page}");
     let line = line_of(&page, &older);
@@ -2912,7 +2784,6 @@ fn a_live_keyed_block_is_marked_current_and_an_earlier_version_is_not() {
 }
 
 #[test]
-// §14 8.
 fn a_grandchild_branch_keeps_the_middle_branch_turn_its_own() {
     let mut recorded = Recorded::new();
     recorded.push(branch_start(None));
@@ -2924,7 +2795,6 @@ fn a_grandchild_branch_keeps_the_middle_branch_turn_its_own() {
     recorded.push(text_delta("t1", "r1", "root answer"));
     recorded.push(model_end("t1", "r1", output_completed()));
 
-    // The first child forks away before its parent's turn ends.
     recorded.at(11, 10);
     recorded.push(branch_start(Some("main")));
     let middle_input = recorded.push(input_message("middle task"));
@@ -2934,7 +2804,6 @@ fn a_grandchild_branch_keeps_the_middle_branch_turn_its_own() {
     recorded.push(text_delta("t2", "r2", "middle answer"));
     recorded.push(model_end("t2", "r2", output_completed()));
 
-    // The grandchild forks away before the middle branch's turn ends.
     recorded.at(11, 20);
     recorded.push(branch_start(Some("b")));
     simple_turn(&mut recorded, "t3", "own task", "own answer");
@@ -2970,7 +2839,6 @@ fn a_grandchild_branch_keeps_the_middle_branch_turn_its_own() {
 }
 
 #[test]
-// §14 13.
 fn the_arguments_and_the_paginations_say_how_to_fix_the_call() {
     let mut recorded = Recorded::new();
     recorded.at(5, 0);
@@ -3037,8 +2905,6 @@ fn the_arguments_and_the_paginations_say_how_to_fix_the_call() {
     assert!(error, "{page}");
     assert!(page.ends_with(" characters."), "{page}");
 
-    // `before` continues after an index line, a line between turns and a
-    // search line.
     let (page, error) = recorded.answer("t2", json!({}));
     assert!(!error, "{page}");
     let lines: Vec<_> = page.lines().collect();
@@ -3074,31 +2940,18 @@ fn the_arguments_and_the_paginations_say_how_to_fix_the_call() {
     assert_eq!(page.lines().last(), Some("No more."));
 }
 
-/// A memory store that counts the events a query page returns, records the ids
-/// of one read's pages and can write a fact between two of them.
 #[derive(Default)]
 struct PageReads {
     memory: MemoryTimelineStore,
-    /// The events and pages the backwards, kind-filtered reads decoded, which
-    /// are the recall call's own; the preparation folds through the same read
-    /// but is not what these assert.
     events: std::sync::atomic::AtomicUsize,
     pages: std::sync::atomic::AtomicUsize,
-    /// The Session and branch a first page writes to, armed by the test
-    /// before the call whose selection must not move.
     inject: std::sync::Mutex<Option<(Session, String)>>,
-    /// The id that page wrote.
     injected: std::sync::Mutex<Option<String>>,
-    /// The kinds the first page named.
     active: std::sync::atomic::AtomicBool,
     call: std::sync::Mutex<Option<String>>,
     cuts: std::sync::Mutex<Vec<u64>>,
-    /// The branch the pinned call reads. Pages of another branch are another
-    /// reader's, such as a line's BranchLine reading its parent's activity
-    /// through the same query.
     read_branch: std::sync::Mutex<Option<String>>,
     read_inherited: std::sync::atomic::AtomicBool,
-    /// The ids the pages returned in read order, while the pinned call runs.
     read: std::sync::Mutex<Option<Vec<String>>>,
 }
 
@@ -3238,7 +3091,6 @@ impl PageReads {
     fn decoded(&self) -> usize {
         self.events.load(std::sync::atomic::Ordering::SeqCst)
     }
-    /// Writes once to `branch` of `session` after the next first page.
     fn pin_head(&self, session: &Session, branch: &str) {
         self.read_inherited.store(
             session
@@ -3261,9 +3113,6 @@ impl PageReads {
     }
 }
 
-/// Runs one `recall` call and checks that its answer is the answer folding
-/// the whole pinned history gives for the same arguments; returns the events
-/// its pages decoded.
 async fn recall_is_the_whole_fold(
     session: &Session,
     reads: &PageReads,
@@ -3313,7 +3162,6 @@ async fn assert_one_cut(_session: &Session, reads: &PageReads, _branch: &str) {
     );
 }
 
-/// The `before=` id a page ends with.
 fn before_of(page: &str) -> String {
     let at = page.find("before=").expect("a page handle") + "before=".len();
     page[at..]
@@ -3324,7 +3172,6 @@ fn before_of(page: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// §5.3 pages and §3.1 the pinned read.
 async fn a_long_history_is_answered_from_bounded_pages_read_backwards() {
     tokio::time::timeout(Duration::from_secs(180), async {
         let reads = Arc::new(PageReads::default());
@@ -3391,8 +3238,6 @@ async fn a_long_history_is_answered_from_bounded_pages_read_backwards() {
             history.len()
         );
 
-        // A search and a turn that only the oldest pages hold still answer
-        // exactly as folding the whole pinned history does.
         let (deep, _) =
             recall_is_the_whole_fold(&session, &reads, "main", json!({ "about": "task 0" })).await;
         assert!(deep.contains("task 0"), "{deep}");
@@ -3431,7 +3276,6 @@ async fn a_long_history_is_answered_from_bounded_pages_read_backwards() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// §3.1 pages through the inherited prefix and §3.6 the cut parent turn.
 async fn a_child_branch_pages_through_its_inherited_prefix() {
     tokio::time::timeout(Duration::from_secs(180), async {
         let reads = Arc::new(PageReads::default());

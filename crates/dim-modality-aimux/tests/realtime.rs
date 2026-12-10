@@ -1,6 +1,3 @@
-//! The realtime relay against a local WebSocket stub: the URL and headers it
-//! connects with, the frames it writes, the events it forwards, and the ends
-//! it reports.
 use dim_agent_capabilities::host::{
     HttpModelConnection, ModalityConnection, ModelConnection, ModelNetwork, RealtimeDeclaration,
     ResolvedModelConnection,
@@ -24,8 +21,6 @@ use tokio_util::sync::CancellationToken;
 const KEY: &str = "sk-realtime-secret-key";
 const MODEL: &str = "stepaudio-2.5-realtime";
 
-/// A connection that points at `address`, as Provider resolves one for a
-/// catalog entry that declares the openai-realtime transport.
 fn connection(address: SocketAddr) -> ModalityConnection {
     let mut headers = HashMap::new();
     headers.insert("x-extra".to_owned(), "kept".to_owned());
@@ -52,8 +47,6 @@ fn connection(address: SocketAddr) -> ModalityConnection {
     }
 }
 
-/// The handshake callback the stub accepts with: tungstenite's `Callback`
-/// hands back an `ErrorResponse` of its own size, which is not ours to box.
 #[expect(
     clippy::result_large_err,
     reason = "tungstenite's `Callback` hands back its own `ErrorResponse`, which is not ours to box"
@@ -103,7 +96,6 @@ fn unauthorized(
         .unwrap())
 }
 
-/// The next event the relay reports, or a failure naming what arrived.
 async fn next_event(events: &mut mpsc::Receiver<RealtimeEvent>) -> RealtimeEvent {
     tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
         .await
@@ -135,9 +127,7 @@ async fn the_relay_connects_with_the_declared_path_and_relays_frames() {
             .send(Message::Text(r#"{"type":"session.created"}"#.into()))
             .await
             .unwrap();
-        // The provider ends the session.
         socket.close(None).await.unwrap();
-        // The relay's own close frame.
         while let Some(message) = socket.next().await {
             if matches!(message, Ok(Message::Close(_)) | Err(_)) {
                 break;
@@ -288,7 +278,6 @@ async fn a_provider_socket_failure_reports_an_error_end() {
         tokio_tungstenite::accept_hdr_async(stream, accepted)
             .await
             .unwrap();
-        // The provider's socket dies without a close frame.
     });
 
     let adapter = MediaAdapter::new();

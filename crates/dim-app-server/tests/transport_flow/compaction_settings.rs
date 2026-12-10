@@ -1,18 +1,9 @@
-//! The persisted compaction window end to end (#2235 PR 1b), against the App
-//! Server binary the way the host assembles it: the model stacks read the
-//! `compaction` settings source on every preparation, so a write compacts a
-//! governed session's next turns; a session whose startup adopted an explicit
-//! `--autocompact` window keeps it; and the model-config profile reads the
-//! same source.
-
 use super::*;
 use axum::{Json, Router, extract::State, routing::post};
 use std::process::Stdio;
 
 const SUMMARIZER: &str = "You summarize a coding session";
 
-/// An OpenAI-compatible provider: the summarizer gets a fixed summary, every
-/// other request a short answer.
 #[derive(Default)]
 struct Provider {
     requests: std::sync::Mutex<Vec<Value>>,
@@ -57,8 +48,6 @@ struct Server {
     socket: std::path::PathBuf,
 }
 
-/// The product binary on a private home, the compaction cell wired by the
-/// host process the way `dim-app-server` serves it.
 async fn launch_binary(directory: &std::path::Path) -> Server {
     let socket = directory.join("ipc/server.sock");
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
@@ -78,7 +67,6 @@ async fn launch_binary(directory: &std::path::Path) -> Server {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    // The pipe must drain: a full stderr blocks the child.
     let errors = child.stderr.take().unwrap();
     tokio::spawn(async move {
         let mut lines = BufReader::new(errors).lines();
@@ -120,17 +108,12 @@ fn startup(base: &str, window: Value) -> Value {
         "contextWindow":512000,"maxOutputTokens":4096,"autoCompactWindow":window})
 }
 
-/// The startup input a `--model`/`--effort` launch carries: no compaction
-/// window, so the session is governed by the persisted setting (#2235 PR 1b
-/// B2: the exemption must not key on `metadata.startup.is_some()`).
 fn startup_without_window(base: &str) -> Value {
     let mut input = startup(base, Value::Null);
     input.as_object_mut().unwrap().remove("autoCompactWindow");
     input
 }
 
-/// `tokens` estimated tokens of user content, by the fixture's four bytes a
-/// token.
 fn big(index: usize, tokens: f64) -> String {
     format!("turn-{index} {}", "x".repeat((tokens * 4.) as usize))
 }
@@ -216,7 +199,6 @@ async fn write_compaction(client: &mut Client, document: Value) {
     assert_ok(&updated);
 }
 
-/// Feeds `size`-token turns until one compacts, returning how many were fed.
 async fn feed_until_compacted(
     client: &mut Client,
     sid: &str,
@@ -249,14 +231,7 @@ async fn the_persisted_window_compacts_the_next_turns_and_explicit_windows_exemp
         let mut server = launch_binary(directory).await;
         let mut client = connect(&server).await;
 
-        // Turn sizing follows the measured values: a tenth of the room the
-        // physical threshold leaves over the fixed request, so the governed
-        // session stays physical-safe for the turns it takes the shaped 15%
-        // threshold to fill.
         let plain = create(&mut client, directory, startup_without_window(&base)).await;
-        // A fixed 8k-token turn: the physical threshold of the 512k window is
-        // nowhere near, while the shaped 15% window's threshold is crossed
-        // after the fixed overhead plus a couple of them.
         let size = 8_000.;
         for index in 0..3 {
             turn(&mut client, &plain, &big(index, size)).await;
@@ -273,11 +248,6 @@ async fn the_persisted_window_compacts_the_next_turns_and_explicit_windows_exemp
             "the compaction ran the summarizer"
         );
 
-        // Exact startup windows exempt their sessions: fed the same turns
-        // past the input the governed session compacted at, they stay under
-        // their own shaping — explicit tokens (the "launched auto, resumed
-        // with 128k" adoption shape: an integer window), an explicit
-        // percentage, and the explicit auto.
         for (window, name) in [
             (json!(128_000u64), "tokens"),
             (json!("90%"), "percent"),
@@ -294,8 +264,6 @@ async fn the_persisted_window_compacts_the_next_turns_and_explicit_windows_exemp
             );
         }
 
-        // Launched explicit-auto, resumed with a 128k window: both adoptions
-        // are explicit, so the session never reads the persisted document.
         let exempt = create(&mut client, directory, startup(&base, json!("auto"))).await;
         let mut fed = 0;
         for _ in 0..fired_at.div_ceil(2) {
@@ -326,9 +294,6 @@ async fn the_persisted_window_compacts_the_next_turns_and_explicit_windows_exemp
     .unwrap();
 }
 
-/// The model-config profile reads the same source through its own resolver
-/// (#2235 PR 1b): a window for the catalog model compacts the session's next
-/// turns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_model_config_profile_compacts_on_the_persisted_window() {
     tokio::time::timeout(Duration::from_secs(240), async {
@@ -365,7 +330,6 @@ async fn the_model_config_profile_compacts_on_the_persisted_window() {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        // The pipe must drain: a full stderr blocks the child.
         let errors = spawned.stderr.take().unwrap();
         tokio::spawn(async move {
             let mut lines = BufReader::new(errors).lines();

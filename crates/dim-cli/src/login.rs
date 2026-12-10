@@ -13,11 +13,8 @@ pub(crate) const CHATGPT_PROVIDER_ID: &str = "openai-chatgpt";
 pub(crate) const CHATGPT_NAMESPACE: &str = "account.chatgpt";
 pub(crate) const CHATGPT_USAGE: &str = "https://chatgpt.com/settings/usage";
 
-/// What an account command reports when the build has no Dim account
-/// provider.
 pub const ACCOUNT_UNAVAILABLE: &str = "This build has no Dim account provider, so the Dim account is unavailable; configure an API-key provider instead.";
 
-/// `provider.management`'s `account` descriptor, reduced to sign-in needs.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Account {
@@ -61,7 +58,6 @@ enum State {
     Expired,
 }
 
-/// One Provider the daemon describes an account for.
 struct Described {
     provider_id: String,
     display_name: String,
@@ -69,8 +65,6 @@ struct Described {
     login_methods: Vec<String>,
 }
 
-/// The params a namespace's account calls take. The managed account
-/// namespace targets one provider; a native OAuth namespace has one account.
 pub(crate) fn target(namespace: &str, provider_id: &str) -> Value {
     if namespace == ACCOUNT_NAMESPACE {
         json!({"providerId": provider_id})
@@ -79,27 +73,20 @@ pub(crate) fn target(namespace: &str, provider_id: &str) -> Value {
     }
 }
 
-/// The params a sign-in with `attempt_id` takes in `namespace`.
 pub(crate) fn attempt(namespace: &str, provider_id: &str, attempt_id: &str) -> Value {
     let mut params = target(namespace, provider_id);
     params["attemptId"] = json!(attempt_id);
     params
 }
 
-/// The namespace's browser sign-in begin method.
 pub(crate) fn browser_begin(namespace: &str) -> String {
     format!("{namespace}.login.browser.begin")
 }
 
-/// The namespace's device sign-in begin method.
 pub(crate) fn device_begin(namespace: &str) -> String {
     format!("{namespace}.login.begin")
 }
 
-/// The Dim account directory of the entry the CLI was started from: the npm
-/// launcher names its package in `DIMCODE_NPM_PACKAGE`, a standalone binary
-/// goes by its command name. `dimagent` signs in at dimagent.com; `dimcode`
-/// and anything else at dimagent.cn.
 pub fn account_directory() -> &'static str {
     let entry = std::env::var("DIMCODE_NPM_PACKAGE").ok().or_else(|| {
         std::env::args_os()
@@ -113,7 +100,6 @@ pub fn account_directory() -> &'static str {
     }
 }
 
-/// The accounts the daemon describes, in its own order.
 async fn described(client: &mut Client) -> Result<Vec<Described>> {
     Ok(listed(client)
         .await?
@@ -129,7 +115,6 @@ async fn described(client: &mut Client) -> Result<Vec<Described>> {
         .collect())
 }
 
-/// Account providers enumerated through the paged management overview.
 async fn listed(client: &mut Client) -> Result<Vec<Listed>> {
     if !client.supports(&["provider.management.list"]) {
         return Err("This daemon cannot describe account providers".into());
@@ -150,7 +135,6 @@ async fn listed(client: &mut Client) -> Result<Vec<Listed>> {
     }
 }
 
-/// The described account `provider_id` names, or why this daemon has none.
 async fn described_account(client: &mut Client, provider_id: &str) -> Result<Described> {
     let page: Management = client
         .typed(
@@ -407,7 +391,6 @@ pub(crate) struct ChatGptProfile {
     pub signed_in: bool,
 }
 
-/// `dimcode account PROVIDER`: the non-secret identity the account reports.
 pub async fn account(client: &mut Client, provider_id: &str) -> Result<i32> {
     let provider = described_account(client, provider_id).await?;
     let method = format!("{}.status", provider.namespace);
@@ -479,7 +462,6 @@ pub(crate) fn logout_guidance(namespace: &str, reply: &Value) -> Option<String> 
     }
 }
 
-/// `dimcode logout PROVIDER`: sign the described account out.
 pub async fn logout(client: &mut Client, provider_id: &str) -> Result<i32> {
     let provider = described_account(client, provider_id).await?;
     let method = format!("{}.logout", provider.namespace);

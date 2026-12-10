@@ -1,37 +1,3 @@
-//! Sign-in by browser or device code (port of `oauthView` / `oauthRows`):
-//! the `/login` panel for Dim, and a described account's step of `/connect`.
-//!
-//! Dim's panel opens on a menu that depends on the account the host reports:
-//!
-//! ```text
-//! signed out                      signed in
-//! ╭──────────────────────────╮    ╭──────────────────────────────────────╮
-//! │ DimAgent OAuth           │    │ DimAgent OAuth                       │
-//! │                          │    │                                      │
-//! │   Not signed in          │    │   golden · a@b.com                   │
-//! │                          │    │   Internal · ¥0.10/month · active …  │
-//! │ › Login with DimAgent    │    │                                      │
-//! │   Enterprise login       │    │   Credits  25,000 / 300,000  8% …    │
-//! │   Device login           │    │   ███░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  │
-//! │                          │    │                                      │
-//! │ ↑↓ move · enter · esc    │    │   Web search  211 / 1,500  14% …     │
-//! ╰──────────────────────────╯    │   █████░░░░░░░░░░░░░░░░░░░░░░░░░░░░  │
-//!                                 │                                      │
-//!                                 │ › Open models                        │
-//!                                 │   Refresh model list                 │
-//!                                 │   View plan                          │
-//!                                 │   Sign out                           │
-//!                                 │                                      │
-//!                                 │ ↑↓ move · enter · ctrl+r · esc       │
-//!                                 ╰──────────────────────────────────────╯
-//! ```
-//!
-//! Each entry goes straight into its flow; the flow shows only its own
-//! rows, and `Esc` after an error or a cancel returns to the menu. Signed
-//! in, the account's usage is asked for once and again on `Ctrl+R`. A
-//! described account shows its sign-in or sign-out actions. The legacy Codex
-//! panel offers the switch to ChatGPT.
-
 use crate::model::session::{
     ACCOUNT_NAMESPACE, Account as AccountInfo, AccountDescriptor, AccountTarget, OauthEvent,
     OauthStart, Usage,
@@ -49,9 +15,7 @@ use crate::ui::theme::ansi::fg;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    /// Nothing started: the Dim entry rows, or a described account's state.
     Idle,
-    /// The enterprise email prompt.
     Email,
     Starting,
     AwaitingCallback,
@@ -82,18 +46,13 @@ enum Focus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
-    /// A muted line of status.
     Section,
-    /// A line drawn as given (already coloured).
     Styled,
     Action(Focus),
 }
 
-/// One usage bar: its label, used and total, whether the plan grants it
-/// without limit, and when it resets or expires.
 type Meter = (String, Option<(u64, u64)>, bool, Option<String>);
 
-/// What the host reported about Dim's account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Account {
     SignedOut,
@@ -103,12 +62,9 @@ enum Account {
 
 pub struct OauthView {
     provider_id: String,
-    /// The namespace the sign-in and sign-out methods belong to.
     namespace: String,
-    /// The Dim account's panel: its account menu, usage and plan.
     dim: bool,
     name: String,
-    /// The described account is signed in: it offers sign-out, not sign-in.
     signed_in: bool,
     migrate_legacy: bool,
     chatgpt_profiles: Vec<crate::login::ChatGptProfile>,
@@ -117,12 +73,8 @@ pub struct OauthView {
     phase: Phase,
     focus: Focus,
     attempt: u64,
-    /// Line editors, like the composer's; the hardware cursor sits in the
-    /// focused one.
     email: LineInput,
-    /// Dim's account, once the host reports it.
     account: Option<Account>,
-    /// The account's usage: unasked, loading, or the host's answer.
     usage: Option<Result<Usage, String>>,
     usage_loading: bool,
     callback: LineInput,
@@ -133,8 +85,6 @@ pub struct OauthView {
 }
 
 impl OauthView {
-    /// The Dim account's panel (`/login`), for the described account whose
-    /// namespace is `account`.
     pub fn dim(provider_id: &str, name: &str, attempt: u64) -> Self {
         Self::new(
             provider_id,
@@ -147,8 +97,6 @@ impl OauthView {
         )
     }
 
-    /// A provider's described account: one sign-in flow, chosen by its
-    /// methods, and sign-out when it is signed in.
     pub fn described(
         provider_id: &str,
         account: &AccountDescriptor,
@@ -255,7 +203,6 @@ impl OauthView {
         Effect::None
     }
 
-    /// Opens automatic sign-in for accounts without an introductory screen.
     pub fn auto_start(&mut self) -> Effect {
         if self.dim
             || self.signed_in
@@ -268,8 +215,6 @@ impl OauthView {
         }
     }
 
-    /// The account state the host reported for `/login`: on open, and
-    /// again after a sign-out from the panel. The menu follows it.
     pub fn set_account(&mut self, account: Result<Option<AccountInfo>, String>) {
         let account = match account {
             Ok(Some(info)) => Account::SignedIn(info),
@@ -288,13 +233,11 @@ impl OauthView {
         self.account = Some(account);
     }
 
-    /// The usage the host reported for the signed-in account.
     pub fn set_usage(&mut self, usage: Result<Usage, String>) {
         self.usage_loading = false;
         self.usage = Some(usage);
     }
 
-    /// The signed-in account's plan page.
     fn plan_url(&self) -> Option<String> {
         if self.chatgpt_panel() {
             return Some(crate::login::CHATGPT_USAGE.into());
@@ -350,9 +293,6 @@ impl OauthView {
         })
     }
 
-    /// The panel's rows at `width` columns; `p` colours the usage bars
-    /// (without it the status rows are left out, which the focus order
-    /// does not need).
     fn rows(&self, width: usize, p: Option<&Palette>) -> Vec<(Row, String)> {
         let mut rows: Vec<(Row, String)> = Vec::new();
         let dim = self.dim;
@@ -515,8 +455,6 @@ impl OauthView {
         rows
     }
 
-    /// The plan line, then one bar per credit bucket, token window and
-    /// feature meter, as the old TypeScript panel drew them.
     fn usage_rows(&self, width: usize, p: &Palette) -> Vec<(Row, String)> {
         let mut rows = Vec::new();
         let usage = match (&self.usage, self.usage_loading) {
@@ -710,12 +648,10 @@ impl OauthView {
         self.focus_order().contains(&Focus::Link)
     }
 
-    /// This is the Dim account's panel, not one described account's step.
     pub fn dim_panel(&self) -> bool {
         self.dim
     }
 
-    /// The provider id this panel's account belongs to.
     pub fn provider_id(&self) -> &str {
         &self.provider_id
     }
@@ -890,7 +826,6 @@ impl OauthView {
         }
     }
 
-    /// The field the keyboard edits in this phase, if any.
     fn editing(&mut self) -> Option<&mut LineInput> {
         match (self.phase, self.focus) {
             (Phase::Email, Focus::Email) => Some(&mut self.email),
@@ -899,7 +834,6 @@ impl OauthView {
         }
     }
 
-    /// A paste goes into the focused field.
     pub fn paste(&mut self, text: &str) {
         if let Some(field) = self.editing() {
             field.paste(text);
@@ -914,8 +848,6 @@ impl OauthView {
         height.saturating_sub(reserved).max(1)
     }
 
-    /// The focused field's caret: its row among the rows drawn and its
-    /// column after the border, the marker and the label.
     pub fn cursor(&self, width: usize, height: usize) -> Option<(usize, usize)> {
         let (phase, focus) = (self.phase, self.focus);
         let field = match (phase, focus) {
@@ -1176,8 +1108,6 @@ impl OauthView {
     }
 }
 
-/// The callback must carry exactly the attempt's `state` and come from the
-/// listener's origin.
 fn state_matches(callback: &str, authorization_url: &str, origin: &str) -> bool {
     fn query(url: &str) -> Vec<(String, String)> {
         let Some((_, q)) = url.split_once('?') else {
@@ -1208,7 +1138,6 @@ fn state_matches(callback: &str, authorization_url: &str, origin: &str) -> bool 
         && got == want
 }
 
-/// `name · email`, whichever the account carries, else its subject.
 fn identity_line(info: &AccountInfo) -> String {
     let parts: Vec<&str> = [info.name.as_deref(), info.email.as_deref()]
         .into_iter()
@@ -1221,7 +1150,6 @@ fn identity_line(info: &AccountInfo) -> String {
     }
 }
 
-/// `web_search` reads `Web search`.
 fn feature_label(key: &str) -> String {
     let mut label = key.replace('_', " ");
     if let Some(first) = label.get(..1).map(str::to_ascii_uppercase) {
@@ -1230,7 +1158,6 @@ fn feature_label(key: &str) -> String {
     label
 }
 
-/// The day of an ISO 8601 timestamp; other text as it is.
 fn short_date(text: &str) -> &str {
     match text.get(..10) {
         Some(day) if text.len() > 10 && day.as_bytes()[4] == b'-' => day,
@@ -1238,7 +1165,6 @@ fn short_date(text: &str) -> &str {
     }
 }
 
-/// `25000` reads `25,000`.
 pub(crate) fn count(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
@@ -1251,8 +1177,6 @@ pub(crate) fn count(n: u64) -> String {
     out
 }
 
-/// Whether a pasted callback URL belongs to the attempt that issued
-/// `authorization_url`: same redirect origin and the attempt's `state`.
 pub fn callback_matches(callback: &str, authorization_url: &str) -> bool {
     let redirect = authorization_url
         .split_once('?')
@@ -1523,8 +1447,6 @@ mod tests {
         }
     }
 
-    /// The signed-out menu offers the three ways in, each entering its
-    /// own flow without a mode switch inside it.
     #[test]
     fn dim_menu_entries_go_straight_into_their_flows() {
         let mut view = OauthView::dim(DIM_OAUTH_ID, "DimAgent", 0);
@@ -1561,8 +1483,6 @@ mod tests {
         assert!(!labels(&view).iter().any(|l| l.contains("mode")));
     }
 
-    /// Signed in, the menu offers the models and a sign-out; the host's
-    /// next account report turns it back into the sign-in menu.
     #[test]
     fn signed_in_menu_offers_models_and_sign_out() {
         let mut view = OauthView::dim(DIM_OAUTH_ID, "DimAgent", 0);
@@ -1604,8 +1524,6 @@ mod tests {
         ));
     }
 
-    /// Usage draws the plan, one bar per meter, and asks again on Ctrl+R;
-    /// a plugin without usage leaves one line saying so.
     #[test]
     fn usage_rows_show_plan_credits_windows_and_features() {
         use crate::model::session::{UsageCredits, UsageFeature, UsagePlan, UsageWindow};

@@ -1,6 +1,3 @@
-//! The adapter against a scripted transport: the exact request each operation
-//! sends, the files it writes, and what a failure may say.
-
 use aimux_provider_utils::{Fetch, FetchError, FetchFunction, FetchRequest, FetchResponse};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -20,7 +17,6 @@ use tokio_util::sync::CancellationToken;
 
 const CREDENTIAL: &str = "test-credential";
 
-/// One request the adapter sent.
 #[derive(Clone, Debug)]
 struct Recorded {
     method: Method,
@@ -41,7 +37,6 @@ impl Recorded {
     }
 }
 
-/// A reply a responder produces.
 struct Reply {
     status: StatusCode,
     body: Vec<u8>,
@@ -61,7 +56,6 @@ fn ok_bytes(body: impl Into<Vec<u8>>) -> Reply {
     }
 }
 
-/// A 401 whose body names the credential and a URL, as a provider's does.
 fn unauthorized() -> Reply {
     Reply {
         status: StatusCode::UNAUTHORIZED,
@@ -111,7 +105,6 @@ where
     }
 }
 
-/// An adapter whose transport answers `respond`, with every request recorded.
 fn scripted(
     respond: impl Fn(&Recorded) -> Reply + Send + Sync + 'static,
 ) -> (Arc<MediaAdapter>, Arc<Mutex<Vec<Recorded>>>) {
@@ -144,7 +137,6 @@ fn connection(base_url: &str, model: &str) -> ModalityConnection {
     }
 }
 
-/// The same connection with a request timeout, as a provider record sets one.
 fn connection_with_timeout(base_url: &str, model: &str, timeout_ms: u64) -> ModalityConnection {
     let mut connection = connection(base_url, model);
     if let ModelConnection::Http(http) = &mut connection.resolved.connection {
@@ -153,8 +145,6 @@ fn connection_with_timeout(base_url: &str, model: &str, timeout_ms: u64) -> Moda
     connection
 }
 
-/// Removes a test's temporary directory when its runtime drops the task that
-/// holds this guard.
 struct CleanupDir(PathBuf);
 impl Drop for CleanupDir {
     fn drop(&mut self) {
@@ -209,12 +199,8 @@ fn job(
     }
 }
 
-/// The 8-byte signature and IHDR length of a PNG, which is all the media-type
-/// sniffing reads.
 const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
 
-/// An MP3 with an ID3 tag, the bytes OpenAI returns when it silently falls
-/// back to mp3.
 const MP3_HEADER: &[u8] = b"ID3\x04\x00\x00\x00\x00\x00\x00";
 
 fn base64(bytes: &[u8]) -> String {
@@ -222,7 +208,6 @@ fn base64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// Runs a blocking operation end to end through the adapter.
 async fn run(
     adapter: &Arc<MediaAdapter>,
     job: Job,
@@ -375,8 +360,6 @@ async fn speech_pins_the_response_format_and_the_voice() {
     assert_eq!(output.files[0].media_type, "audio/mpeg");
 }
 
-/// The provider's bytes name the file, not the request: OpenAI answers mp3 when
-/// it cannot produce the requested format, and that is not an error.
 #[tokio::test]
 async fn speech_is_named_by_its_bytes_not_the_requested_format() {
     let dir = work_dir("speech-fallback");
@@ -451,8 +434,6 @@ async fn transcription_pins_the_file_field_and_the_data() {
     assert_eq!(data["language"], Value::Null);
 }
 
-/// A 401 is stored in a record: the message may carry neither the response
-/// body nor the credential, and no URL.
 #[tokio::test]
 async fn a_provider_failure_carries_no_body_no_credential_and_no_url() {
     let dir = work_dir("redaction");
@@ -515,8 +496,6 @@ async fn operations_follow_the_binding_table() {
             ("speech".to_owned(), "transcribe".to_owned()),
         ]
     );
-    // The relay speaks the transport a catalog entry declares, so it serves
-    // a session for any provider; its schema refuses every parameter (D7).
     let voice = adapter
         .operations(&openai, None)
         .into_iter()
@@ -527,8 +506,6 @@ async fn operations_follow_the_binding_table() {
         voice.params_schema,
         json!({"type": "object", "maxProperties": 0})
     );
-    // xAI's package refuses image models, so Grok Imagine reports no image
-    // operation.
     let xai = ModelId {
         provider_id: "xai".into(),
         model_id: "grok-imagine-video".into(),
@@ -547,7 +524,6 @@ async fn operations_follow_the_binding_table() {
             "speech.transcribe"
         ]
     );
-    // A package that ignores an edit's input files serves generation alone.
     for (provider_id, model_id) in [
         ("stability-ai", "inpaint"),
         ("recraft", "recraftv3"),
@@ -568,7 +544,6 @@ async fn operations_follow_the_binding_table() {
             "{provider_id}"
         );
     }
-    // A package that reports no file input for a model drops edit for it.
     let dall_e = ModelId {
         provider_id: "openai".into(),
         model_id: "dall-e-3".into(),
@@ -584,7 +559,6 @@ async fn operations_follow_the_binding_table() {
         !names.contains(&"image.edit".to_owned()),
         "dall-e-3 takes no file input: {names:?}"
     );
-    // One that reads the files keeps both statements.
     let flux = ModelId {
         provider_id: "black-forest-labs".into(),
         model_id: "flux-2-pro".into(),
@@ -598,8 +572,6 @@ async fn operations_follow_the_binding_table() {
         names,
         vec!["realtime.voice", "image.generate", "image.edit"]
     );
-    // A created provider's UUID matches no vendor row: a model that routes
-    // to a protocol family no media binding serves answers realtime alone.
     let created = ModelId {
         provider_id: "6f1c2f9e-0000-4000-8000-000000000000".into(),
         model_id: "anything".into(),
@@ -618,8 +590,6 @@ async fn operations_follow_the_binding_table() {
 async fn an_unmapped_provider_is_unavailable() {
     let dir = work_dir("unmapped");
     let (adapter, _requests) = scripted(|_| ok_json(json!({})));
-    // A created provider's UUID matches no vendor row, and a route outside
-    // the OpenAI-compatible family carries no media binding either.
     let mut connection = connection("https://api.example.test/v1", "anything");
     connection.protocol = ModelProtocol::Gemini;
     if let ModelConnection::Http(http) = &mut connection.resolved.connection {
@@ -677,11 +647,6 @@ async fn the_dim_account_relay_does_not_retry_a_timed_out_post() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// The Dim account relay speaks the OpenAI Image API on its `/v1` base with
-/// the account's bearer, for a model id only the relay knows (#1887). The
-/// relay id matches no vendor row, so its listing is the family's — the
-/// video, speech and transcription statements appear beside the images —
-/// while the image exchange itself stays on the OpenAI package.
 #[tokio::test]
 async fn the_dim_account_relay_serves_its_image_models_over_the_openai_image_api() {
     let relay = ModelId {
@@ -757,7 +722,6 @@ async fn the_dim_account_relay_serves_its_image_models_over_the_openai_image_api
     assert_eq!(body["prompt"], "a red circle");
 }
 
-/// One (row, operation) pair with the exact request it must send.
 struct Case {
     provider: &'static str,
     base: &'static str,
@@ -769,11 +733,6 @@ struct Case {
     url: &'static str,
 }
 
-/// Every row of the binding table and every operation it serves, with the
-/// catalog's `defaultBaseUrl` and the exact URL the package appends.
-///
-/// `google` is listed with no base URL: the bundled catalog carries none, so
-/// the package's own default applies.
 const CASES: &[Case] = &[
     Case {
         provider: "openai",
@@ -1187,9 +1146,6 @@ const CASES: &[Case] = &[
     },
 ];
 
-/// The auth header and value one row sends. The package names it: Google and
-/// Hume take a key header, fal and Deepgram take a scheme word, Replicate's
-/// prediction endpoint takes `Token` where its model endpoint takes `Bearer`.
 fn expected_credential(case: &Case) -> (&'static str, &'static str) {
     match case.provider {
         "google" => ("x-goog-api-key", CREDENTIAL),
@@ -1205,10 +1161,6 @@ fn expected_credential(case: &Case) -> (&'static str, &'static str) {
     }
 }
 
-/// Every (row, operation) pair sends its exact URL and credential header.
-///
-/// Every reply is a 401, so each pair stops after its first request and the
-/// recorded request is the one `submit` (or `wait`) opened with.
 #[tokio::test]
 async fn every_row_operation_sends_its_url_and_credential() {
     let dir = work_dir("table");
@@ -1278,8 +1230,6 @@ async fn every_row_operation_sends_its_url_and_credential() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// One video: `submit` stores the operation, `wait` polls until it settles and
-/// streams the result to a file.
 #[tokio::test]
 async fn video_stores_the_operation_and_downloads_the_result() {
     let dir = work_dir("video");
@@ -1357,7 +1307,6 @@ async fn video_stores_the_operation_and_downloads_the_result() {
     assert_eq!(start[0].url, "https://api.x.ai/v1/videos/generations");
     assert_eq!(*polls.lock().unwrap(), 2, "two status polls");
 
-    // The download is a different origin: the credential must not travel.
     let downloaded = downloaded.lock().unwrap();
     assert_eq!(downloaded.len(), 1);
     for (name, value) in &downloaded[0] {
@@ -1375,8 +1324,6 @@ async fn video_stores_the_operation_and_downloads_the_result() {
     }
 }
 
-/// A status request that never answers fails at the job's hour bound, not at
-/// the connection's much longer request timeout.
 #[tokio::test]
 async fn a_stalled_status_request_fails_at_the_job_hour() {
     let server = stalled_video_server().await;
@@ -1407,7 +1354,6 @@ async fn a_stalled_status_request_fails_at_the_job_hour() {
         .remote_handle
         .expect("video returns a handle");
 
-    // The stored handle is two seconds short of its hour.
     let started_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -1438,7 +1384,6 @@ async fn a_stalled_status_request_fails_at_the_job_hour() {
     );
 }
 
-/// A provider whose start answers at once and whose status never does.
 struct StalledVideo {
     base: String,
 }
@@ -1470,15 +1415,11 @@ async fn stalled_video_server() -> StalledVideo {
     }
 }
 
-/// A credentialed download that meets a cross-origin redirect stops at it:
-/// the provider's own header must not cross, and reqwest strips only
-/// `Authorization`.
 #[tokio::test]
 async fn a_credentialed_download_stops_at_a_cross_origin_redirect() {
     use axum::Router;
     use axum::routing::get;
 
-    // Origin B is the redirect's target: it must never see the connection.
     let seen_b = Arc::new(Mutex::new(Vec::new()));
     let recorder_b = seen_b.clone();
     let b_app = Router::new().route(
@@ -1497,7 +1438,6 @@ async fn a_credentialed_download_stops_at_a_cross_origin_redirect() {
         axum::serve(b_listener, b_app).await.unwrap();
     });
 
-    // Origin A serves the video URL; it redirects to B.
     let seen_a = Arc::new(Mutex::new(Vec::new()));
     let recorder_a = seen_a.clone();
     let target = format!("{b_base}/collect");
@@ -1523,8 +1463,6 @@ async fn a_credentialed_download_stops_at_a_cross_origin_redirect() {
         axum::serve(a_listener, a_app).await.unwrap();
     });
 
-    // The connection shares A's origin, so the download carries its headers;
-    // a custom provider header is the one reqwest would let cross a redirect.
     let connect = || {
         let mut connection = connection(&format!("{a_base}/v1"), "grok-imagine-video");
         if let ModelConnection::Http(http) = &mut connection.resolved.connection {
@@ -1570,7 +1508,6 @@ async fn a_credentialed_download_stops_at_a_cross_origin_redirect() {
             CancellationToken::new(),
         )
         .await;
-    // The redirect target is the property under test: it must never be asked.
     let seen_b = seen_b.lock().unwrap();
     assert!(
         seen_b.is_empty(),
@@ -1580,7 +1517,6 @@ async fn a_credentialed_download_stops_at_a_cross_origin_redirect() {
     let error = outcome.unwrap_err();
     assert_eq!(error.message, "The video download answered HTTP 302 Found");
 
-    // A was asked with the connection's headers; the redirect never reached B.
     let seen_a = seen_a.lock().unwrap();
     assert_eq!(seen_a.len(), 1);
     assert!(
@@ -1593,7 +1529,6 @@ async fn a_credentialed_download_stops_at_a_cross_origin_redirect() {
     );
 }
 
-/// The headers of one request as (name, value) pairs.
 fn header_pairs(headers: &axum::http::HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
@@ -1606,7 +1541,6 @@ fn header_pairs(headers: &axum::http::HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A tiny HTTP server for one video, recording the headers it was asked with.
 async fn video_server(body: Vec<u8>) -> (String, Arc<Mutex<Vec<Vec<(String, String)>>>>) {
     use axum::Router;
     use axum::routing::get;
@@ -1641,9 +1575,6 @@ async fn video_server(body: Vec<u8>) -> (String, Arc<Mutex<Vec<Vec<(String, Stri
     (format!("http://{address}/video.mp4"), seen)
 }
 
-/// A `providerOptions.openai.responseFormat` outside the schema fails before
-/// anything is sent: the transcription options are parsed against the
-/// provider's own schema (arcships/aimux#328, RFC-0046 R1).
 #[tokio::test]
 async fn transcription_rejects_a_response_format_the_schema_does_not_declare() {
     let dir = work_dir("transcription-format");
@@ -1678,9 +1609,6 @@ async fn transcription_rejects_a_response_format_the_schema_does_not_declare() {
     );
 }
 
-/// A generation that broke after it was sent is not replayed: a synchronous
-/// image exchange that the server accepted is billed once, whatever happens
-/// to its body (arcships/aimux#527).
 #[tokio::test]
 async fn an_image_generation_that_broke_after_sending_is_not_replayed() {
     use futures_util::StreamExt;
@@ -1743,9 +1671,6 @@ async fn an_image_generation_that_broke_after_sending_is_not_replayed() {
 
 #[tokio::test]
 async fn a_compatible_family_provider_serves_the_media_operations() {
-    // A created provider whose models route to openai-compatible resolves to
-    // the protocol family: every media operation is listed, and the edit
-    // survives because the openai-compatible package reads an edit's files.
     let created = ModelId {
         provider_id: "6f1c2f9e-0000-4000-8000-000000000000".into(),
         model_id: "custom-media".into(),
@@ -1776,8 +1701,6 @@ async fn a_compatible_family_video_runs_on_the_openai_compatible_package() {
     let reply_url = url.clone();
     let (adapter, requests) = scripted(move |request| {
         if request.method == Method::POST {
-            // The package starts a video with one multipart POST to /videos,
-            // and the gateway answers the provider's job id.
             return ok_json(json!({"id": "vid1"}));
         }
         ok_json(json!({"id": "vid1", "status": "completed", "url": reply_url}))
@@ -1921,8 +1844,6 @@ async fn the_dim_account_relay_splits_video_from_image_by_family() {
         }
         ok_json(json!({"id": "vid1", "status": "completed", "url": reply_url}))
     });
-    // The image model's resolution never moved: generation and edit stay on
-    // the OpenAI package's paths with the relay's bearer.
     let generated = run(
         &adapter,
         job(
@@ -1941,9 +1862,6 @@ async fn the_dim_account_relay_splits_video_from_image_by_family() {
     .unwrap();
     assert_eq!(generated.files.len(), 1);
 
-    // The relay id matches no vendor row for video, so the model resolves to
-    // the family's openai-compatible binding: a multipart start on /videos,
-    // a poll by id and the gateway's own content download.
     let task = job(
         "dimcode-api-oauth",
         "arcship-video",
@@ -2013,10 +1931,6 @@ async fn the_dim_account_relay_splits_video_from_image_by_family() {
 
 #[tokio::test]
 async fn a_compatible_family_image_forwards_the_output_format_to_the_wire() {
-    // The family binding builds the openai-compatible package, which forwards
-    // the caller's provider options to the endpoint under the binding's own
-    // namespace: the format a job asks for reaches the request body under the
-    // documented wire spelling, because the package never rewrites the key.
     let dir = work_dir("family-image-format");
     let png = [PNG_HEADER, b"format-bytes"].concat();
     let reply = png.clone();
@@ -2061,13 +1975,6 @@ async fn a_compatible_family_image_forwards_the_output_format_to_the_wire() {
 
 #[tokio::test]
 async fn a_compatible_family_image_asks_for_inline_bytes_and_reads_them() {
-    // The compatible package reads data[].b64_json alone, so the family
-    // binding asks its gateway for that shape: without the field the mock
-    // answers the API's default data[].url, which the package cannot read;
-    // with it the gateway answers inline bytes. The relay never resolves
-    // here — `the_dim_account_relay_image_binding_still_serves_seedream`
-    // pins its own openai package — and the Seedream word family is refused
-    // before either path.
     let dir = work_dir("family-image-inline");
     let png = [PNG_HEADER, b"inline-bytes"].concat();
     let reply = png.clone();
@@ -2109,18 +2016,12 @@ async fn a_compatible_family_image_asks_for_inline_bytes_and_reads_them() {
 
 #[tokio::test]
 async fn a_callers_response_format_wins_over_the_compatible_default() {
-    // A job that names its own response_format passes the binding check with
-    // the inline format alone: any other value, on either the top-level or
-    // the namespaced spelling, is refused by submit itself as invalid input
-    // before the job exists, and no request leaves. The control job asks for
-    // nothing, and without the default it would send no field at all.
     let dir = work_dir("family-image-caller-format");
     let (adapter, requests) = scripted(move |_| {
         ok_json(json!({"created": 1, "data": [{"b64_json": base64(PNG_HEADER)}]}))
     });
     let provider = "aihubmix";
 
-    // The control job that asks for nothing runs and carries the default.
     run(
         &adapter,
         job(
@@ -2138,7 +2039,6 @@ async fn a_callers_response_format_wins_over_the_compatible_default() {
     .await
     .unwrap();
 
-    // An explicit url is refused at submit, on every spelling and every id.
     for (model_id, provider_options) in [
         ("qwen-image", json!({"response_format": "url"})),
         ("gpt-image-2", json!({"response_format": "url"})),
@@ -2194,11 +2094,6 @@ async fn a_callers_response_format_wins_over_the_compatible_default() {
 
 #[tokio::test]
 async fn an_explicit_inline_response_format_reads_the_url_answering_gateway() {
-    // The one explicit value the binding accepts on a plain compatible
-    // route: the caller asks for inline bytes itself, and the mock is the
-    // gateway that answers URLs by default but honors the field — the
-    // default the binding would have sent anyway is the caller's own on the
-    // wire, and the image reads back.
     let dir = work_dir("family-image-caller-inline");
     let png = [PNG_HEADER, b"caller-inline-bytes"].concat();
     let reply = png.clone();
@@ -2249,11 +2144,6 @@ async fn an_explicit_inline_response_format_reads_the_url_answering_gateway() {
 
 #[tokio::test]
 async fn an_inline_answering_model_id_sends_no_response_format_through_the_family() {
-    // gpt-image- and chatgpt-image- ids answer inline bytes without being
-    // asked (the OpenAI package's rule), so the compatible fallback omits
-    // the field for them alone; any other model still asks. The mock is the
-    // gateway those ids sit behind: it answers inline bytes whatever the
-    // request says.
     let dir = work_dir("family-image-inline-ids");
     let png = [PNG_HEADER, b"inline-id-bytes"].concat();
     let reply = png.clone();
@@ -2304,13 +2194,6 @@ async fn an_inline_answering_model_id_sends_no_response_format_through_the_famil
 
 #[tokio::test]
 async fn a_strict_gpt_image_endpoint_never_sees_response_format() {
-    // The strict GPT Image request contract: the endpoint rejects a request
-    // carrying `response_format` at all, because the prefixed models answer
-    // inline bytes without being asked. Every one of the inline-answering
-    // ids — bare or behind the vendor namespace a gateway adds — omits the
-    // field, whether the job asks for nothing or names the inline format
-    // itself in either spelling: the explicit value is redundant, so it is
-    // dropped with the default rather than forwarded into a 400.
     let dir = work_dir("family-image-strict-gpt");
     let png = [PNG_HEADER, b"strict-gpt-bytes"].concat();
     let reply = png.clone();
@@ -2373,16 +2256,6 @@ async fn a_strict_gpt_image_endpoint_never_sees_response_format() {
 
 #[tokio::test]
 async fn a_created_providers_gpt_image_ids_carry_no_compatible_image_binding() {
-    // A created provider's UUID carries no verified response contract, so
-    // the image operations of an inline-answering id are refused on it:
-    // the binding strips `response_format` for these ids, and the mock is
-    // the gateway that answers data[].url by default when the field is
-    // absent — a shape the package never reads back, so a listed operation
-    // would bill a generation that produces no image. Neither image
-    // operation is listed, submit refuses both before the job exists —
-    // after which no wait can start, as with every image exclusion — and
-    // not one request leaves. A non-prefixed id on the same provider keeps
-    // the family fallback: the exclusion is the inline-answering ids.
     let created = "6f1c2f9e-0000-4000-8000-000000000000";
     let adapter = MediaAdapter::new();
     for model_id in [
@@ -2421,8 +2294,6 @@ async fn a_created_providers_gpt_image_ids_carry_no_compatible_image_binding() {
         if body.get("response_format").and_then(Value::as_str) == Some("b64_json") {
             ok_json(json!({"created": 1, "data": [{"b64_json": base64(PNG_HEADER)}]}))
         } else {
-            // The URL-default gateway: without the field the answer is a
-            // link, never inline bytes.
             ok_json(json!({"created": 1, "data": [{"url": "https://cdn.example.test/image.png"}]}))
         }
     });
@@ -2460,8 +2331,6 @@ async fn a_created_providers_gpt_image_ids_carry_no_compatible_image_binding() {
         "a refused combination sends no upstream request"
     );
 
-    // The control on the same URL-default gateway: the non-prefixed id
-    // still submits and asks for inline bytes, so its image reads back.
     let output = run(
         &scripted_adapter,
         job(
@@ -2494,9 +2363,6 @@ async fn a_created_providers_gpt_image_ids_carry_no_compatible_image_binding() {
 
 #[tokio::test]
 async fn the_dim_account_relay_listing_comes_from_the_compatible_family() {
-    // The relay id matches no vendor row, so its listing is the family's:
-    // image stays (with the OpenAI package serving it), and the video,
-    // speech and transcription statements the family serves appear beside it.
     let relay = ModelId {
         provider_id: "dimcode-api-oauth".into(),
         model_id: "arcship-image".into(),
@@ -2520,8 +2386,6 @@ async fn the_dim_account_relay_listing_comes_from_the_compatible_family() {
     );
 }
 
-/// The operation names one adapter listing carries, in `<category>.<operation>`
-/// form.
 fn operation_names(
     adapter: &MediaAdapter,
     model: &ModelId,
@@ -2536,11 +2400,6 @@ fn operation_names(
 
 #[tokio::test]
 async fn the_ark_video_word_family_carries_no_compatible_binding() {
-    // #1927 routes the Ark word family per provider: the Dim account
-    // relay declares the Ark route in the model name, so its seedance ids
-    // bind to the bytedance package and the submit starts the task protocol;
-    // a created provider carries no such declaration, so listing and submit
-    // refuse the same ids together.
     let adapter = MediaAdapter::new();
     for model_id in ["seedance-2.0", "doubao-seedance-1-0-pro-250528"] {
         let model = ModelId {
@@ -2653,10 +2512,6 @@ async fn the_ark_video_word_family_carries_no_compatible_binding() {
 
 #[tokio::test]
 async fn a_duration_beyond_the_ark_wire_type_is_refused_before_the_create_request() {
-    // Review 6170738534: the Ark body carries `durationSeconds` as an
-    // unsigned 32-bit value. The conversion itself refuses a larger value as
-    // invalid input rather than truncating it into a different duration; this
-    // reaches the adapter directly, past the schema the daemon applies first.
     let (adapter, requests) = scripted(|_| ok_json(json!({"id": "cgt-1"})));
     let dir = work_dir("ark-duration-wire");
     let task = job(
@@ -2692,9 +2547,6 @@ async fn a_duration_beyond_the_ark_wire_type_is_refused_before_the_create_reques
 
 #[tokio::test]
 async fn a_non_ark_compatible_video_model_still_runs_on_the_family() {
-    // minimax-h3 is the compatible family's own shape, so the exclusion does
-    // not reach it: video.generate stays listed and submit still starts the
-    // job, on the relay and on a created provider.
     let adapter = MediaAdapter::new();
     for provider_id in ["dimcode-api-oauth", "6f1c2f9e-0000-4000-8000-000000000000"] {
         let model = ModelId {
@@ -2740,11 +2592,6 @@ async fn a_non_ark_compatible_video_model_still_runs_on_the_family() {
 
 #[tokio::test]
 async fn a_bundled_provider_outside_the_whitelist_serves_no_media() {
-    // A rowless bundled provider id is no created provider: the fallback
-    // whitelist refuses every one of them — the media vendors the catalog
-    // carries without a row, and the gateways whose image API nothing in
-    // this build can read — so they report adapter rather than answering
-    // generic endpoints the vendor never documented.
     let adapter = MediaAdapter::new();
     for provider_id in [
         "adobe-firefly",
@@ -2788,8 +2635,6 @@ async fn a_bundled_provider_outside_the_whitelist_serves_no_media() {
             );
         }
     }
-    // The gateways with image entries the compatible package cannot read are
-    // the same refusal, whatever the model id spells.
     for provider_id in [
         "siliconflow",
         "siliconflow-com",
@@ -2857,10 +2702,6 @@ async fn a_bundled_provider_outside_the_whitelist_serves_no_media() {
 
 #[tokio::test]
 async fn the_whitelisted_providers_keep_the_family_fallback() {
-    // The fallback's only admissions: a created provider's canonical
-    // lowercase UUID, the Dim account relay, and the two aggregator gateways
-    // this build carries contract tests for. A UUID that is not canonical
-    // is no created provider either.
     let adapter = MediaAdapter::new();
     let created = "6f1c2f9e-0000-4000-8000-000000000000";
     for provider_id in [created, "aihubmix", "zenmux"] {
@@ -2887,9 +2728,6 @@ async fn the_whitelisted_providers_keep_the_family_fallback() {
         "the relay keeps its image fallback: {names:?}"
     );
 
-    // Uppercase letters in an otherwise-UUID id are no canonical created
-    // provider, and the workaround of a created provider's id colliding
-    // with a bundled one does not exist either.
     for provider_id in [
         "6F1C2F9E-0000-4000-8000-000000000000",
         "custom-provider",
@@ -2913,11 +2751,6 @@ async fn the_whitelisted_providers_keep_the_family_fallback() {
 
 #[tokio::test]
 async fn the_seedream_image_word_family_carries_no_compatible_binding() {
-    // The generic image fallback is the exclusion's only reach: a Seedream
-    // endpoint answers image URLs by default and the compatible package reads
-    // inline b64_json alone, so listing and submit refuse the model together
-    // on a created provider. The Dim account relay is not the generic
-    // fallback: its image generation stays on the OpenAI package.
     let adapter = MediaAdapter::new();
     let created = "6f1c2f9e-0000-4000-8000-000000000000";
     for model_id in ["seedream-5.0", "doubao-seedream-4-0-250828"] {
@@ -2998,11 +2831,6 @@ async fn the_seedream_image_word_family_carries_no_compatible_binding() {
 
 #[tokio::test]
 async fn the_ark_video_exclusion_reaches_the_video_wait_binding() {
-    // wait re-resolves the binding on the way to a video poll, through the
-    // same check submit applies: the Ark video exclusion is the one this
-    // exercises. The Seedream image exclusion has no public wait path —
-    // submit refuses the model before a job exists — so the video handle is
-    // the structure the wait path offers.
     let dir = work_dir("seedream-wait");
     let (adapter, requests) = scripted(|_| ok_json(json!({})));
     let video_job = job(
@@ -3042,9 +2870,6 @@ async fn the_ark_video_exclusion_reaches_the_video_wait_binding() {
 
 #[tokio::test]
 async fn the_dim_account_relay_image_binding_still_serves_seedream() {
-    // The relay resolves image generation to the OpenAI package, whose
-    // requests ask for inline bytes; a seedream model id does not leave that
-    // resolution, so the call pins the OpenAI image path as before.
     let dir = work_dir("relay-seedream");
     let (adapter, requests) =
         scripted(|_| ok_json(json!({"created": 1, "data": [{"b64_json": base64(PNG_HEADER)}]})));
@@ -3084,11 +2909,6 @@ async fn the_dim_account_relay_image_binding_still_serves_seedream() {
 
 #[tokio::test]
 async fn the_relay_keeps_serving_the_models_the_catalog_recognizes_as_media() {
-    // The catalog recognition answers operations alone; the binding answers
-    // availability. The relay's seedream image ids stay served on the OpenAI
-    // package — the seedream exclusion reaches the generic fallback alone —
-    // the Ark video ids the recognition pins are served on the relay's
-    // bytedance binding, and minimax-h3 stays served on the family.
     let adapter = MediaAdapter::new();
     for protocol in [Some(ModelProtocol::OpenaiCompatible), None] {
         for model_id in ["seedream-5.0", "doubao-seedream-4-0-250828"] {
@@ -3137,11 +2957,6 @@ async fn the_relay_keeps_serving_the_models_the_catalog_recognizes_as_media() {
 
 #[tokio::test]
 async fn the_minimax_rows_bind_the_native_h3_models_to_their_own_packages() {
-    // #1928: the four MiniMax catalog providers are vendor rows whose aimux
-    // overlay serves the native H3 ids alone. The binding is the row's
-    // package and options namespace, and the row's credential travels the
-    // `x-api-key` header the catalog declares, which the provider
-    // construction bridges onto the package's Bearer scheme.
     use dim_modality_aimux::vendor::{Operation, Package, binding};
     let rows = [
         ("minimax", "minimax"),
@@ -3184,7 +2999,6 @@ async fn the_minimax_rows_bind_the_native_h3_models_to_their_own_packages() {
             assert_eq!(resolved.options, "minimax");
             assert_eq!(resolved.credential_header, Some("x-api-key"));
         }
-        // The rows declare no speech or transcription at all.
         for operation in [Operation::Speech, Operation::Transcription] {
             assert!(
                 binding(
@@ -3198,7 +3012,6 @@ async fn the_minimax_rows_bind_the_native_h3_models_to_their_own_packages() {
             );
         }
     }
-    // A provider id that is not in the catalog has no row.
     assert!(
         dim_modality_aimux::vendor::vendor("minimax-fr").is_none(),
         "minimax-fr is no vendor row"
@@ -3207,13 +3020,6 @@ async fn the_minimax_rows_bind_the_native_h3_models_to_their_own_packages() {
 
 #[tokio::test]
 async fn the_minimax_rows_refuse_the_legacy_image_and_video_ids() {
-    // #1928: minimax's legacy image-01 and video-01 are catalog entries the
-    // aimux overlay would fall back to the OpenAI-compatible base preset —
-    // which executes them with real credentials — so the row narrows its
-    // availability to the six native ids and refuses these two. Without the
-    // narrowing the row's binding would list them as available, which is
-    // the failure this test pins; on a build before the rows existed the
-    // same assertions pass vacuously because the fallback refused them.
     use dim_modality_aimux::vendor::{Operation, binding};
     let adapter = MediaAdapter::new();
     for provider_id in [
@@ -3263,8 +3069,6 @@ async fn the_minimax_rows_refuse_the_legacy_image_and_video_ids() {
 
 #[tokio::test]
 async fn the_minimax_rows_refuse_the_legacy_ids_on_submit_and_wait_with_no_outbound() {
-    // The narrowing is one decision operations, submit and wait all read
-    // (#1928): a legacy id's submission never reaches the network.
     let (adapter, requests) = scripted(|_| ok_json(json!({})));
     let dir = work_dir("minimax-legacy-refused");
     for (model_id, category, operation) in [
@@ -3292,8 +3096,6 @@ async fn the_minimax_rows_refuse_the_legacy_ids_on_submit_and_wait_with_no_outbo
             AdapterErrorCode::Unavailable,
             "minimax/{model_id} submit is refused: {error}"
         );
-        // A wait that resolves the record's own model (the recovery path)
-        // reads the same narrowing: the legacy id is refused there too.
         let handle = serde_json::to_string(&json!({
             "operation": {"id": "mm-refused"},
             "job": {
@@ -3332,9 +3134,6 @@ async fn the_minimax_rows_refuse_the_legacy_ids_on_submit_and_wait_with_no_outbo
 
 #[tokio::test]
 async fn the_bytedance_row_binds_its_models_to_the_ark_package() {
-    // #1927: the official bytedance catalog provider is a vendor row: the
-    // Ark package serves every media id it carries, image and video alike,
-    // under the `bytedance` providerOptions namespace.
     use dim_modality_aimux::vendor::{Operation, Package, binding};
     for model_id in [
         "doubao-seedance-1-0-pro-250528",
@@ -3373,10 +3172,6 @@ async fn the_bytedance_row_binds_its_models_to_the_ark_package() {
 
 #[tokio::test]
 async fn the_ark_and_seedream_refusals_stay_pinned_on_the_gateways_and_created_providers() {
-    // #1927 narrows the exclusions rather than deleting them: aihubmix,
-    // zenmux and a created provider keep refusing the Ark video and
-    // Seedream image word families, and only the Dim account relay's
-    // seedance video ids open to the bytedance package.
     let adapter = MediaAdapter::new();
     let uuid = "6f1c2f9e-0000-4000-8000-000000000000";
     for provider_id in ["aihubmix", "zenmux", uuid] {
@@ -3422,7 +3217,6 @@ async fn the_ark_and_seedream_refusals_stay_pinned_on_the_gateways_and_created_p
         "the relay's seedance-2.0 opens to the Ark route"
     );
 
-    // A refused submission sends nothing upstream.
     let (scripted_adapter, requests) = scripted(|_| ok_json(json!({})));
     let dir = work_dir("ark-refusal-pinned");
     for (provider_id, model_id, category, operation) in [
@@ -3462,11 +3256,6 @@ async fn the_ark_and_seedream_refusals_stay_pinned_on_the_gateways_and_created_p
 
 #[tokio::test]
 async fn the_minimax_credential_bridges_from_x_api_key_to_the_bearer_scheme() {
-    // #1928: MiniMax's catalog rows authenticate with `x-api-key` while the
-    // package sends a Bearer token. The connection parser leaves the value
-    // in the custom header, and the provider construction moves it across —
-    // same source, same request — so the wire carries one credential
-    // spelling: the Bearer token, with no `x-api-key` header left over.
     let (adapter, requests) = scripted(|_| {
         ok_json(json!({"task_id": "mm-task-1", "base_resp": {"status_code": 0, "status_msg": ""}}))
     });
@@ -3515,9 +3304,6 @@ async fn the_minimax_credential_bridges_from_x_api_key_to_the_bearer_scheme() {
 
 #[tokio::test]
 async fn the_minimax_credential_stays_out_of_an_upstream_error() {
-    // A provider answers a 401 in its own words, and those words may echo
-    // the credential it rejected; the adapter's error is the one place the
-    // daemon surfaces that failure, so it must never carry the value.
     let (adapter, _requests) = scripted(|_| unauthorized());
     let mut connection = connection("https://api.minimax.io/v1", "MiniMax-H3");
     if let ModelConnection::Http(http) = &mut connection.resolved.connection {
@@ -3558,11 +3344,6 @@ async fn the_minimax_credential_stays_out_of_an_upstream_error() {
 
 #[tokio::test]
 async fn the_video_schema_follows_the_route_the_model_resolves_to() {
-    // #1927: the schema the daemon validates a submission against is the
-    // route's own. The Ark route enumerates its resolution tiers and admits
-    // the `adaptive` ratio; each MiniMax H3 tier reads its own resolution
-    // set and duration floor with no fps or seed at all; the compatible
-    // family keeps the pixel spellings.
     let adapter = MediaAdapter::new();
     let schema_of = |provider_id: &str, model_id: &str| {
         adapter
@@ -3579,11 +3360,6 @@ async fn the_video_schema_follows_the_route_the_model_resolves_to() {
             .params_schema
     };
 
-    // The bytedance row and the relay's seedance ids share the Ark schema,
-    // but each model states its own duration range (Ark's video-generation
-    // documentation: 2-12 for 1.0 pro, 4-15 for the 2.0 series, 4-30 for the
-    // 2.5 series). The relay aliases name those families and carry no
-    // duration contract of their own.
     for (provider_id, model_id, minimum, maximum) in [
         ("bytedance", "doubao-seedance-1-0-pro-250528", 2, 12),
         ("bytedance", "doubao-seedance-2-0-260128", 4, 15),
@@ -3612,8 +3388,6 @@ async fn the_video_schema_follows_the_route_the_model_resolves_to() {
         );
     }
 
-    // An id outside the documented families names no model-specific range;
-    // its bounds are the wire type's alone.
     let opaque = schema_of("bytedance", "ep-20261203120000-abc123");
     assert_eq!(
         opaque["properties"]["durationSeconds"],
@@ -3621,8 +3395,6 @@ async fn the_video_schema_follows_the_route_the_model_resolves_to() {
         "an undocumented Ark endpoint id is bounded only by the wire type: {opaque}"
     );
 
-    // MiniMax-H3 alone reads the 2K tier; H3-Max's duration floor is five
-    // seconds where the other three take four.
     let h3 = schema_of("minimax", "MiniMax-H3");
     assert_eq!(
         h3["properties"]["resolution"]["enum"],
@@ -3659,7 +3431,6 @@ async fn the_video_schema_follows_the_route_the_model_resolves_to() {
         );
     }
 
-    // The compatible family keeps the pixel spellings.
     let generic = schema_of("dimcode-api-oauth", "minimax-h3");
     assert_eq!(
         generic["properties"]["resolution"]["pattern"], "^[0-9]+x[0-9]+$",
@@ -3673,9 +3444,6 @@ async fn the_video_schema_follows_the_route_the_model_resolves_to() {
 
 #[tokio::test]
 async fn the_image_schema_follows_the_route_the_model_resolves_to() {
-    // #1927/#1928: the Seedream and MiniMax H3 image routes state only what
-    // their packages accept and honor; the relay's OpenAI image binding and
-    // the other vendor routes keep the generic image shapes.
     let adapter = MediaAdapter::new();
     let schema_of = |provider_id: &str, model_id: &str, operation: &str| {
         adapter
@@ -3702,8 +3470,6 @@ async fn the_image_schema_follows_the_route_the_model_resolves_to() {
         keys
     };
 
-    // Seedream: one image per call, a prompt for generation and reference
-    // editing alike, no mask, and no aspect ratio the package ignores.
     for operation in ["generate", "edit"] {
         let schema = schema_of("bytedance", "doubao-seedream-4-0-250828", operation);
         assert_eq!(
@@ -3740,9 +3506,6 @@ async fn the_image_schema_follows_the_route_the_model_resolves_to() {
         );
     }
 
-    // MiniMax H3: one image per call and no seed or mask the package drops;
-    // `auto` travels through provider options because the adapter's top-level
-    // ratio parser reads `X:Y` only.
     let minimax = schema_of("minimax", "MiniMax-H3-Image", "generate");
     assert_eq!(
         keys(&minimax),
@@ -3765,7 +3528,6 @@ async fn the_image_schema_follows_the_route_the_model_resolves_to() {
         "MiniMax H3 names no seed or mask the package drops: {minimax}"
     );
 
-    // The relay's OpenAI image binding keeps the generic shapes.
     let relay_generate = schema_of("dimcode-api-oauth", "seedream-5.0", "generate");
     assert_eq!(
         relay_generate["properties"]["n"],

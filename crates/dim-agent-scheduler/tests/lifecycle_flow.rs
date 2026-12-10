@@ -1,7 +1,3 @@
-//! Run lifecycle details through a real App Server: a launch window is
-//! `delivered` once its input is written and is not tracked afterwards, a
-//! past `at` job records `missed`, DST gaps skip and repeated times fire
-//! once, and a launch Session runs until its stop time.
 use crate::support;
 use rutis::Ctx;
 use serde_json::{Value, json};
@@ -308,10 +304,6 @@ async fn launch_windows_are_not_capped_by_the_legacy_concurrency_field() {
     }
 }
 
-/// A launch delivery is `delivered` once its input is written, even while the
-/// launched Session still holds the turn: the record states what the window
-/// did, not how the Session went on (§2.2, §3.2). A restart leaves it as
-/// written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delivered_launch_is_not_tracked_and_an_unload_leaves_it_as_written() {
     let home = home();
@@ -363,10 +355,6 @@ async fn a_delivered_launch_is_not_tracked_and_an_unload_leaves_it_as_written() 
     server.join().await.unwrap();
 }
 
-/// A launch whose input reply is lost still settles from the identity the
-/// launch persisted: the lookup reaches the launched Session, its `accepted`
-/// answer settles the record `delivered`, the input is not sent again, and
-/// nothing launches a second time (A.5, A.6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_launch_with_a_lost_input_reply_settles_from_its_persisted_session() {
     let home = home();
@@ -382,7 +370,6 @@ async fn a_launch_with_a_lost_input_reply_settles_from_its_persisted_session() {
         .await
         .unwrap();
     let job_id = saved["job"]["id"].as_str().unwrap().to_owned();
-    // The write reaches the target and is accepted; only its reply is lost.
     holds(home.path()).lose_next_input_reply();
     let accepted: Value = client
         .typed("schedule.run_now", json!({"job_id": job_id}))
@@ -441,9 +428,6 @@ async fn an_at_job_saved_after_its_instant_records_missed_and_disables() {
         .unwrap();
     let job_id = saved["job"]["id"].as_str().unwrap().to_owned();
 
-    // The first timer pass records the past window `missed`; the one after it
-    // finds the delivery terminal and disables the job. Two crossed ticks are
-    // those two passes, rather than a poll for a real second.
     step(home.path(), 2).await;
     let disabled: Value = client.typed("schedule.list", json!({})).await.unwrap();
     assert_eq!(disabled["jobs"][0]["enabled"], false, "{disabled}");
@@ -518,8 +502,6 @@ async fn deleting_a_job_retires_its_history_and_launched_sessions() {
         .unwrap();
     let run = settled(&mut client, &job_id, accepted["run_id"].as_str().unwrap()).await;
     let launched = run["session_id"].as_str().unwrap().to_owned();
-    // A launch record's stop time bounds when its Session may be deleted
-    // (A.7): move it into the past, as time would.
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
@@ -537,9 +519,6 @@ async fn deleting_a_job_retires_its_history_and_launched_sessions() {
     let listed = client.rpc("session.summaries", json!({})).await.unwrap();
     assert!(listed.to_string().contains(&launched), "{listed}");
 
-    // The delete spawns the retention pass that deletes the launched Session
-    // and then its record; the count names that pass, and both facts are read
-    // once after it.
     let before = signals(home.path()).retention();
     client
         .typed::<Value>("schedule.delete", json!({"job_id": job_id}))
@@ -560,7 +539,6 @@ async fn deleting_a_job_retires_its_history_and_launched_sessions() {
     server.join().await.unwrap();
 }
 
-/// The instant a delivery record carries.
 fn instant(stamped: &Value) -> jiff::Timestamp {
     stamped
         .as_str()
@@ -569,8 +547,6 @@ fn instant(stamped: &Value) -> jiff::Timestamp {
         .unwrap()
 }
 
-/// Whether the stop timer's own interrupt is on the branch: the reason
-/// `stop_at` sends, distinct from the one a closing branch writes.
 fn stopped_at_its_stop_time(history: &[Value]) -> bool {
     history.iter().any(|event| {
         event["type"] == "stop"
@@ -579,7 +555,6 @@ fn stopped_at_its_stop_time(history: &[Value]) -> bool {
     })
 }
 
-/// Every event of a Session's `main` branch, in order.
 async fn branch_events(client: &mut dim_client::Client, session_id: &str) -> Vec<Value> {
     let mut events = Vec::new();
     let mut after = 0;
@@ -601,13 +576,6 @@ async fn branch_events(client: &mut dim_client::Client, session_id: &str) -> Vec
     }
 }
 
-/// Holds `scheduler/runs.json` at its transaction: the returned sender
-/// releases it, and the task is the holder.
-///
-/// The closure signals that it has entered, which is after `transact` took the
-/// file lease and read the file, and then blocks until the test releases it. A
-/// call that writes the same file therefore waits on the lease, which is what
-/// makes that wait observable.
 async fn hold_runs_file(
     server: &dim_app_server::RunningServer,
 ) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
@@ -659,10 +627,6 @@ async fn hold_runs_file(
     (release, task)
 }
 
-/// A launch's stop time is counted from the instant its record is written, not
-/// from before the wait for the runs file's lease: a hold on `runs.json` that
-/// outlasts `max_run_minutes` leaves the run its whole budget and does not stop
-/// the launched Session as already expired (§3.2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_launch_counts_its_stop_time_from_when_its_record_is_written() {
     let home = home();
@@ -684,9 +648,6 @@ async fn a_launch_counts_its_stop_time_from_when_its_record_is_written() {
         .send("schedule.run_now", json!({"job_id": job_id}))
         .await
         .unwrap();
-    // The launch is waiting on the lease: the hold above is the only thing that
-    // has the file. This check can only miss the bug, by advancing before the
-    // launch has read the time, and can never fail a correct build.
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(1), client.response(id))
             .await
@@ -694,11 +655,7 @@ async fn a_launch_counts_its_stop_time_from_when_its_record_is_written() {
         "the launch waits for the runs file"
     );
 
-    // The hold outlasts the whole run budget. A record stamped before the wait
-    // carries a stop time the advance below has already passed.
     clock(home.path()).advance(jiff::SignedDuration::from_secs(6 * 60));
-    // A record is stamped to the millisecond, so the instant the advance
-    // reached is read as a stamp and parsed the way a record's is.
     let reached = clock(home.path())
         .now()
         .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -724,9 +681,6 @@ async fn a_launch_counts_its_stop_time_from_when_its_record_is_written() {
         "the stop time is the record's own instant plus the budget: {run}"
     );
 
-    // The stop time is in the future, so the stop timer waits for it. Were the
-    // record stamped before the wait its stop time would already have passed,
-    // and the launched Session would be stopped at once.
     assert!(
         !stopped_at_its_stop_time(&branch_events(&mut client, &session_id).await),
         "a launch whose record was written after the wait is not stopped at once"
@@ -737,9 +691,6 @@ async fn a_launch_counts_its_stop_time_from_when_its_record_is_written() {
     server.join().await.unwrap();
 }
 
-/// The stop timer ends the launched Session at its stop time and leaves the
-/// delivery `delivered` (§3.2): a stop bounds the launched work, it is not a
-/// run outcome. A restart resumes the timer from the record's `deadline_at`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_launch_session_is_stopped_at_its_stop_time() {
     let home = home();
@@ -770,8 +721,6 @@ async fn a_launch_session_is_stopped_at_its_stop_time() {
         "a launch records its stop time: {delivered}"
     );
 
-    // Move the stop time an hour out, as a restart that resumes the timer long
-    // before it would meet it; the advance below is what reaches it.
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
@@ -790,8 +739,6 @@ async fn a_launch_session_is_stopped_at_its_stop_time() {
     let mut client = connect(&server).await;
     stop_time(home.path(), parks).await;
 
-    // The held turn ends at the stop time; the held model reply is what the
-    // launched Session was waiting on.
     let stopped = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         loop {
             let idle = client
@@ -927,8 +874,6 @@ async fn management_saves_take_a_launch_target_with_an_agent_and_a_policy() {
     server.join().await.unwrap();
 }
 
-/// The `next_window` `schedule.list` reports for a New York cron job whose
-/// last recorded window is `after`.
 async fn next_cron_window(cron: &str, after: &str) -> Value {
     let home = home();
     let server = start(home.path(), Arc::new(Script::default())).await;
@@ -963,14 +908,274 @@ async fn next_cron_window(cron: &str, after: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cron_windows_skip_a_dst_gap_and_fire_a_repeated_time_once() {
-    // 2030-03-10 02:30 does not exist in New York; the next 02:30 is a day later.
     assert_eq!(
         next_cron_window("30 2 * * *", "2030-03-09T07:30:00.000Z").await,
         "2030-03-11T06:30:00.000Z"
     );
-    // 2030-11-03 01:30 happens twice; it fires at the first (EDT, 05:30Z) only.
     assert_eq!(
         next_cron_window("30 1 * * *", "2030-11-03T05:30:00.000Z").await,
         "2030-11-04T06:30:00.000Z"
+    );
+}
+
+async fn shutdown_when_idle(client: &mut dim_client::Client) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match client.rpc("daemon.shutdown", json!({"ifIdle": true})).await {
+                Ok(_) => break,
+                Err(error) if dim_client::app_error(&error) == Some("daemon_busy") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("unexpected shutdown refusal: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("idle shutdown succeeds once delivery holds release");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_delivery_record_write_releases_its_admission_hold() {
+    let home = home();
+    let retained = signals(home.path()).retention();
+    let server = start(home.path(), Arc::new(Script::default())).await;
+    let mut client = connect(&server).await;
+    let saved: Value = client
+        .typed(
+            "schedule.save",
+            json!({"job": {
+                "name": "overflow",
+                "schedule": {"at": "2030-01-01T00:00:00Z"},
+                "prompt": "Fail before recording.",
+                "target": {"kind": "launch", "cwd": home.path(), "max_run_minutes": u32::MAX}
+            }}),
+        )
+        .await
+        .unwrap();
+    let job_id = saved["job"]["id"].as_str().unwrap();
+    let error = client
+        .rpc("schedule.run_now", json!({"job_id": job_id}))
+        .await
+        .unwrap_err();
+    assert!(format!("{error}").contains("max_run_minutes"), "{error}");
+    retention(home.path(), retained).await;
+    shutdown_when_idle(&mut client).await;
+    assert_eq!(
+        server.join().await.unwrap(),
+        dim_app_server::ShutdownReason::Graceful
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsettled_delivery_keeps_one_admission_hold_across_row_reload() {
+    let home = home();
+    let server = start(home.path(), Arc::new(Script::default())).await;
+    let mut client = connect(&server).await;
+    let saved: Value = client
+        .typed(
+            "schedule.save",
+            json!({"job": {
+                "name": "reload-hold",
+                "schedule": {"at": "2030-01-01T00:00:00Z"},
+                "prompt": "Survive scheduler reload.",
+                "target": {"kind": "launch", "cwd": home.path(), "max_run_minutes": 5}
+            }}),
+        )
+        .await
+        .unwrap();
+    let job_id = saved["job"]["id"].as_str().unwrap().to_owned();
+
+    holds(home.path()).lose_next_input_reply();
+    holds(home.path()).reloading_lookups(2);
+    let accepted: Value = client
+        .typed("schedule.run_now", json!({"job_id": job_id}))
+        .await
+        .unwrap();
+    let run_id = accepted["run_id"].as_str().unwrap().to_owned();
+
+    async fn wait_attempts(
+        client: &mut dim_client::Client,
+        job_id: &str,
+        run_id: &str,
+        expected: u64,
+    ) -> Value {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let history: Value = client
+                    .typed("schedule.history", json!({"job_id": job_id, "limit": 50}))
+                    .await
+                    .unwrap();
+                if let Some(run) = history["runs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|run| run["run_id"] == run_id)
+                    && run["attempts"] == json!(expected)
+                {
+                    return run.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("lookup attempt recorded")
+    }
+
+    let after_first = wait_attempts(&mut client, &job_id, &run_id, 1).await;
+    assert_eq!(after_first["state"], "delivering", "{after_first}");
+    let session_id = after_first["session_id"].as_str().unwrap().to_owned();
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+
+    let busy = client
+        .rpc("daemon.shutdown", json!({"ifIdle": true}))
+        .await
+        .unwrap_err();
+    assert_eq!(dim_client::app_error(&busy), Some("daemon_busy"), "{busy}");
+
+    client
+        .rpc("plugin.disable", json!({"name": "Scheduler"}))
+        .await
+        .unwrap();
+    let busy_while_off = client
+        .rpc("daemon.shutdown", json!({"ifIdle": true}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        dim_client::app_error(&busy_while_off),
+        Some("daemon_busy"),
+        "{busy_while_off}"
+    );
+    client
+        .rpc("plugin.enable", json!({"name": "Scheduler"}))
+        .await
+        .unwrap();
+
+    let after_reload = wait_attempts(&mut client, &job_id, &run_id, 2).await;
+    assert_eq!(after_reload["state"], "delivering", "{after_reload}");
+    let busy_after_reload = client
+        .rpc("daemon.shutdown", json!({"ifIdle": true}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        dim_client::app_error(&busy_after_reload),
+        Some("daemon_busy"),
+        "{busy_after_reload}"
+    );
+
+    let retained = signals(home.path()).retention();
+    client
+        .rpc("plugin.disable", json!({"name": "Scheduler"}))
+        .await
+        .unwrap();
+    client
+        .rpc("plugin.enable", json!({"name": "Scheduler"}))
+        .await
+        .unwrap();
+    let done = settled(&mut client, &job_id, &run_id).await;
+    assert_eq!(done["state"], "delivered", "{done}");
+    retention(home.path(), retained + 1).await;
+
+    shutdown_when_idle(&mut client).await;
+    assert_eq!(
+        server.join().await.unwrap(),
+        dim_app_server::ShutdownReason::Graceful
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_blocked_record_write_keeps_admission_until_settled() {
+    let home = home();
+    let retained = signals(home.path()).retention();
+    let server = start(home.path(), Arc::new(Script::default())).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path(), true).await;
+    let saved: Value = client
+        .typed(
+            "schedule.save",
+            json!({"job": {
+                "name": "cancelled-record",
+                "schedule": {"at": "2030-01-01T00:00:00Z"},
+                "prompt": "Finish recording even after caller cancellation.",
+                "target": {"kind": "session", "session_id": session, "branch_id": "main"}
+            }}),
+        )
+        .await
+        .unwrap();
+    let job_id = saved["job"]["id"].as_str().unwrap().to_owned();
+    let jobs = server
+        .service::<dim_agent_scheduler::ScheduleJobs>()
+        .expect("Scheduler provides scheduleJobs");
+    let activity = server
+        .service::<dim_app_server::ProcessActivity>()
+        .expect("App Server provides processActivity");
+
+    let (release, held) = hold_runs_file(&server).await;
+    let caller = {
+        let jobs = jobs.clone();
+        let job_id = job_id.clone();
+        tokio::spawn(async move {
+            jobs.run_now(dim_agent_scheduler::JobRequest { job_id })
+                .await
+        })
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while activity.holds() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("blocked record write acquires install-layer admission hold");
+
+    caller.abort();
+    let _ = caller.await;
+
+    let busy = client
+        .rpc("daemon.shutdown", json!({"ifIdle": true}))
+        .await
+        .unwrap_err();
+    assert_eq!(dim_client::app_error(&busy), Some("daemon_busy"), "{busy}");
+
+    release.send(()).unwrap();
+    held.await.unwrap();
+
+    let done = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let history: Value = client
+                .typed("schedule.history", json!({"job_id": job_id, "limit": 10}))
+                .await
+                .unwrap();
+            if let Some(run) = history["runs"]
+                .as_array()
+                .and_then(|runs| runs.first())
+                .filter(|run| run["state"] == "delivered")
+            {
+                return run.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("record task settles delivery after caller cancellation");
+    assert_eq!(done["state"], "delivered", "{done}");
+    retention(home.path(), retained + 1).await;
+
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+    shutdown_when_idle(&mut client).await;
+    assert_eq!(
+        server.join().await.unwrap(),
+        dim_app_server::ShutdownReason::Graceful
     );
 }

@@ -77,30 +77,17 @@ fn rising_chain(
     }
 }
 
-/// Share of the shaping budget a compaction keeps verbatim, the keyed baseline
-/// included; provisional (#128, #428).
 const RETAINED_SHARE: f64 = 0.25;
 
-/// Share of the shaping budget the running turn's pinned inputs may take
-/// (ContextCompaction §5.9); provisional (#428).
 const PINNED_SHARE: f64 = 0.1;
 
-/// Share of the shaping budget the whole context after a compaction is held
-/// to at most (ContextCompaction §5.3); provisional (#428).
 const BOUND_SHARE: f64 = 0.5;
 
-/// Share of the shaping budget the digest part may take (ContextCompaction
-/// §5.10); provisional (#428).
 const DIGEST_SHARE: f64 = 0.05;
 
-/// Facts one page of the compaction-reuse read keeps.
-const REUSE_PAGE: u64 = 64;
-
-/// Turn starts one page of a cut order keeps.
-const CUT_PAGE: u64 = 64;
-
-/// Events one page of a cut window keeps.
-const WINDOW_PAGE: u64 = 256;
+const REUSE_PAGE_FACTS: NonZeroU64 = NonZeroU64::new(64).unwrap();
+const CUT_PAGE_EVENTS: NonZeroU64 = NonZeroU64::new(64).unwrap();
+const WINDOW_PAGE_EVENTS: NonZeroU64 = NonZeroU64::new(256).unwrap();
 
 pub(crate) struct ContextPolicy {
     pub timeline: Arc<Timeline>,
@@ -109,8 +96,6 @@ pub(crate) struct ContextPolicy {
     pub history: Arc<HistoryRenderer>,
 }
 
-/// The caller of a compaction step and its reason; the ids and `through`
-/// are written into both facts.
 pub(crate) struct CompactionStep {
     pub turn_id: Option<String>,
     pub request_id: Option<String>,
@@ -120,18 +105,18 @@ pub(crate) struct CompactionStep {
     pub provider_budget: Option<ProviderOutputBudgetFacts>,
 }
 
-/// A request's context at a fixed boundary, projected under the compaction
-/// in effect for it.
-/// The context a policy preparation consumes. The full history is retained
-/// only for compaction snapshots; streamed preparations omit it.
+enum PolicyOrigin {
+    Full(Box<ContextHistory>),
+    Streamed {
+        compaction_cut: Option<TimelinePosition>,
+    },
+}
+
 pub(crate) struct PolicyContext {
     configuration: Option<ContextConfiguredData>,
     compaction: Option<ContextCompactionData>,
-    full: Option<ContextHistory>,
-    /// Root first: how positions compare across branches.
+    origin: PolicyOrigin,
     branches: Vec<String>,
-    /// The position of the in-effect cut, when the stream resolved it.
-    compaction_cut: Option<TimelinePosition>,
 }
 
 impl PolicyContext {
@@ -147,9 +132,8 @@ impl PolicyContext {
         Self {
             configuration,
             compaction,
-            full: Some(context),
+            origin: PolicyOrigin::Full(Box::new(context)),
             branches,
-            compaction_cut: None,
         }
     }
 
@@ -164,9 +148,10 @@ impl PolicyContext {
         Self {
             configuration: streamed.configuration.clone(),
             compaction,
-            full: None,
+            origin: PolicyOrigin::Streamed {
+                compaction_cut: streamed.compaction_cut.clone(),
+            },
             branches: streamed.branches.clone(),
-            compaction_cut: streamed.compaction_cut.clone(),
         }
     }
 
@@ -186,7 +171,6 @@ impl PolicyContext {
         crate::history::projected_messages(self.compaction(), history)
     }
 
-    /// The index of the first entry at or after a chain position.
     pub fn position_entry(&self, history: &[HistoryEntry], position: &TimelinePosition) -> usize {
         let rank = |branch: &str| self.branches.iter().position(|name| name == branch);
         let at = (rank(&position.branch_id), position.sequence);
@@ -196,13 +180,14 @@ impl PolicyContext {
             .unwrap_or(history.len())
     }
 
-    /// The index of the first entry a cut keeps, when the context places the
-    /// cut itself: it is an entry, or the compaction in effect's cut.
     pub fn retained_entry(&self, history: &[HistoryEntry], cut: &str) -> Option<usize> {
         if let Some(index) = history.iter().position(|entry| entry.event_id == cut) {
             return Some(index);
         }
-        let position = self.compaction_cut.as_ref().filter(|_| {
+        let PolicyOrigin::Streamed { compaction_cut } = &self.origin else {
+            return None;
+        };
+        let position = compaction_cut.as_ref().filter(|_| {
             self.compaction.as_ref().is_some_and(|data| {
                 matches!(&data.outcome,
                     ContextCompactionResult::Completed { retain_from, .. } if retain_from == cut)
@@ -212,29 +197,25 @@ impl PolicyContext {
     }
 
     pub fn full(&self) -> Option<&ContextHistory> {
-        self.full.as_ref()
+        match &self.origin {
+            PolicyOrigin::Full(context) => Some(context.as_ref()),
+            PolicyOrigin::Streamed { .. } => None,
+        }
     }
 }
 
-/// One event a compaction step may cut at, with where it sits.
 struct OrderEvent {
     id: String,
     position: TimelinePosition,
     turn_start: bool,
-    /// The branch's last event at its bound: the cut that replaces everything.
     boundary: bool,
 }
 
-/// The events a compaction step chooses its cuts from: every turn start after
-/// the retention rule's window and the branch's last event, in chain order.
 struct CutOrder {
-    /// Root first: how positions compare across branches.
     branches: Vec<String>,
     events: Vec<OrderEvent>,
 }
 
-/// The events a chosen cut needs: where the cut sits, the turn's input window
-/// before it, and the tool results of the compaction in effect after it.
 struct CutWindow {
     cut_position: Option<TimelinePosition>,
     events: Vec<Arc<AgentEvent>>,
@@ -242,23 +223,17 @@ struct CutWindow {
 }
 
 pub(crate) struct View {
-    /// The request as built from the Timeline, with the history prefix.
     request: Arc<ModelRequest>,
     prefix_len: usize,
     context: PolicyContext,
-    /// The entries from the cut in effect on.
     history: Vec<HistoryEntry>,
-    /// The sequence the preparation reads to.
     through: u64,
     checkpoint: Option<CompactionCheckpoint>,
-    /// `request` projected under `checkpoint`.
     pub prepared: Arc<ModelRequest>,
     adopted: Option<(u64, String)>,
     reused_compaction: Option<ContextCompactionData>,
 }
 
-/// The committed result of a step and, when it completed, the request
-/// projected on it, or why the committed result cannot be adopted.
 pub(crate) struct Compacted {
     pub fact: Arc<AgentEvent>,
     pub request: Option<Result<(Arc<ModelRequest>, f64), HostError>>,
@@ -269,24 +244,17 @@ pub(crate) struct PreparedRequest {
     pub estimate: Option<crate::context_usage::PreparedEstimate>,
 }
 
-/// A completed strategy result composed on the view: its cut, the running
-/// turn's pins, the projected request and the tokens it counts.
 struct Composed {
     retain_from: String,
     replacement: Vec<Message>,
     parts: Option<ReplacementParts>,
-    /// The digest's entries as data, when the replacement carries a digest
-    /// message (§5.10).
     digest: Option<DigestEntries>,
-    /// The `input/message` id of each pinned message, in order (§5.9).
     ids: Option<Vec<String>>,
     baseline: Arc<[ContextBaselineEntry]>,
-    /// The index in the view's history of the first kept entry.
     kept: usize,
     tokens: f64,
 }
 
-/// What one strategy pass produced, composed or not.
 enum StepOutcome {
     Completed {
         composed: Composed,
@@ -307,19 +275,13 @@ enum StepOutcome {
     },
 }
 
-/// One pass of a compaction: the view it composes on, the turn it pins, and
-/// the entries and cuts it may keep. A re-plan passes the entries from the
-/// first result's cut on and starts its kept entries at that result's.
 struct Pass<'a> {
     view: &'a View,
     model: &'a dyn ContextModel,
-    /// The running turn and the pins it already carries (§5.9).
     turn: Option<(&'a str, Option<&'a CarriedPins>)>,
     recovery: bool,
-    /// The shaping budget the step's pinned inputs and digest scale with.
     budget: f64,
     history: &'a [HistoryEntry],
-    /// The index in the view's history where `history` starts.
     offset: usize,
     cuts: &'a [CompactionCut],
 }
@@ -403,9 +365,6 @@ fn checkpoint(data: &ContextCompactionData) -> Option<CompactionCheckpoint> {
     }
 }
 
-/// The request a preparation at this boundary would start from: the latest
-/// adopted configuration and system with the projected messages. Tools are
-/// declared but not bound; nothing executes them.
 pub(crate) fn configured_request(
     context: &PolicyContext,
     history: &[HistoryEntry],
@@ -435,8 +394,6 @@ pub(crate) fn configured_request(
 }
 
 impl ContextPolicy {
-    /// The policy exists when both hosts are bound; one without the other
-    /// is an assembly defect.
     pub fn bind(
         timeline: &Arc<Timeline>,
         model: &ContextModelHost,
@@ -455,10 +412,6 @@ impl ContextPolicy {
         }
     }
 
-    /// Projects `request` under the compaction in effect: the context's own,
-    /// or a later one of the same source that a retry reuses (`reusable`).
-    /// A reused cut the context's order does not carry is placed by one
-    /// by-id read: the order holds the anchors, not every turn start.
     pub async fn view(
         &self,
         request: Arc<ModelRequest>,
@@ -526,7 +479,6 @@ impl ContextPolicy {
         })
     }
 
-    /// Where the event `cut` sits in the branch chain, read by its id.
     async fn cut_position(
         &self,
         cut: &str,
@@ -554,8 +506,6 @@ impl ContextPolicy {
         }))
     }
 
-    /// The index of the first entry a cut keeps, resolving a cut the history
-    /// and the compaction in effect do not place with one by-id read.
     async fn kept_entry(&self, view: &View, cut: &str) -> Result<usize, HostError> {
         if let Some(kept) = view.context.retained_entry(&view.history, cut) {
             return Ok(kept);
@@ -566,9 +516,6 @@ impl ContextPolicy {
         Ok(view.context.position_entry(&view.history, &position))
     }
 
-    /// The events a compaction step chooses its cuts from: every turn start
-    /// after the retention rule's window and the branch's last event at the
-    /// preparation's bound, in chain order.
     async fn cut_order(
         &self,
         view: &View,
@@ -605,7 +552,7 @@ impl ContextPolicy {
                         fields: vec!["id".into(), "position".into()],
                     },
                     QueryPage {
-                        limit: NonZeroU64::new(CUT_PAGE).unwrap(),
+                        limit: CUT_PAGE_EVENTS,
                         after,
                     },
                 ))
@@ -716,9 +663,6 @@ impl ContextPolicy {
         }))
     }
 
-    /// Whether at least `RETAINED_SHARE × B` of new history has accumulated
-    /// since the branch's latest compaction attempt, of any trigger and any
-    /// outcome (ContextCompaction §5.6).
     async fn regrown(&self, view: &View, model: &dyn ContextModel) -> Result<bool, HostError> {
         let start = self.latest_start(view.through).await?;
         Ok(regrown(
@@ -728,10 +672,6 @@ impl ContextPolicy {
         ))
     }
 
-    /// The events a chosen cut needs: where the cut sits, the running turn's
-    /// inputs before it, and the tool results since the compaction in effect's
-    /// cut. One by-id read for the cut, one page for that compaction, then a
-    /// page range for the turn's window and one for the tool results.
     async fn cut_window(
         &self,
         view: &View,
@@ -860,7 +800,7 @@ impl ContextPolicy {
                 &["turn/start", "input/message", "input/consumed"],
                 QuerySelect::Events,
                 QueryPage {
-                    limit: NonZeroU64::new(WINDOW_PAGE).unwrap(),
+                    limit: WINDOW_PAGE_EVENTS,
                     after: None,
                 },
             );
@@ -891,7 +831,7 @@ impl ContextPolicy {
             &["step/tool-result"],
             QuerySelect::Events,
             QueryPage {
-                limit: NonZeroU64::new(WINDOW_PAGE).unwrap(),
+                limit: WINDOW_PAGE_EVENTS,
                 after: None,
             },
         );
@@ -929,8 +869,6 @@ impl ContextPolicy {
         })
     }
 
-    /// Adds the `input/message` of every input the window consumed that was
-    /// written before the window started, so a pin names what the model saw.
     async fn supply_inputs(
         &self,
         events: &mut Vec<(TimelinePosition, Arc<AgentEvent>)>,
@@ -1071,8 +1009,7 @@ impl ContextPolicy {
                             order_by: vec![],
                         },
                         page: Some(QueryPage {
-                            limit: NonZeroU64::new(REUSE_PAGE)
-                                .expect("a page keeps at least one event"),
+                            limit: REUSE_PAGE_FACTS,
                             after,
                         }),
                     })
@@ -1333,11 +1270,6 @@ impl ContextPolicy {
         Ok(prepared)
     }
 
-    /// The one compaction path, for the automatic trigger in preparation and
-    /// the Loop's manual step: the start, one strategy call, validation of
-    /// any strategy's result, the result, then the optional snapshot.
-    /// A cancellation before the strategy returns commits `cancelled` with
-    /// `cancelled()`'s reason; a result the strategy returned is kept.
     pub async fn compact_step(
         &self,
         step: CompactionStep,
@@ -1353,8 +1285,6 @@ impl ContextPolicy {
         let carried = turn_id.and_then(|turn| carried_pins(view, turn));
         let turn = turn_id.map(|turn| (turn, carried.as_ref()));
         let manual = step.trigger == CompactionTrigger::Manual;
-        // Manual steps and budget recovery shape with the physical budget;
-        // the automatic trigger shapes with the compaction budget (#2235).
         let budget = crate::summary_strategy::shaping_budget(
             step.trigger,
             step.provider_budget.as_ref(),
@@ -1513,11 +1443,6 @@ impl ContextPolicy {
                 composed,
                 diagnostics,
             } => {
-                // A summary that overshoots its planned size is kept, so the
-                // result can land above the bound with a removable tail left
-                // (§5.2, §5.3). The limit is then recomputed from the
-                // replacement's actual size, and a later cut re-runs the
-                // strategy once as a rolling continuation of this one.
                 let redo = (composed.tokens > BOUND_SHARE * budget)
                     .then(|| {
                         replanned(
@@ -1628,12 +1553,6 @@ impl ContextPolicy {
         self.commit(step, view, model, start, outcome).await
     }
 
-    /// Whether the entries a compaction at `cut` removes — less the pinned
-    /// inputs the replacement carries instead of dropping them, plus the
-    /// previous replacement's strategy part, which the next summary reads and
-    /// replaces, accounting for the keyed baseline replayed at each cut —
-    /// exceed the strategy's planned replacement size
-    /// (ContextCompaction §5.3, step 2).
     fn shrinks(
         &self,
         view: &View,
@@ -1683,8 +1602,6 @@ impl ContextPolicy {
         dropped - pinned + previous - replayed > self.strategy.replacement_size(model, budget)
     }
 
-    /// Appends the result of a compaction step, then re-reads the committed
-    /// fact for the request it projects and saves the optional snapshot.
     async fn commit(
         &self,
         step: CompactionStep,
@@ -1765,10 +1682,6 @@ impl ContextPolicy {
         })
     }
 
-    /// One strategy pass on `pass`'s view, composed for the record: a
-    /// completed result is validated and pinned, a skipped or failed one
-    /// keeps its own diagnostics, and a cancellation writes the caller's
-    /// reason.
     async fn pass(
         &self,
         pass: &Pass<'_>,
@@ -1840,8 +1753,6 @@ impl ContextPolicy {
         }
     }
 
-    /// Checks the final request against the input budget. Compatible preparation
-    /// evidence supplies its estimate; otherwise the actual request is counted.
     pub async fn validate(
         &self,
         request: Arc<ModelRequest>,
@@ -1886,7 +1797,6 @@ impl ContextPolicy {
 }
 
 impl View {
-    /// The request with `history[..kept]` replaced and its token estimate.
     fn compacted(
         &self,
         model: &dyn ContextModel,
@@ -1918,8 +1828,6 @@ impl View {
     }
 }
 
-/// The replay rule applied to a request: the replacement, the keyed
-/// baseline, the kept entries, then what preparation appended.
 fn project(
     request: &Arc<ModelRequest>,
     prefix_len: usize,
@@ -1951,33 +1859,20 @@ fn project(
     Arc::new(result)
 }
 
-/// One input the running turn consumed, as the model saw it: its
-/// `input/message` id when the record that carried it names it, and the
-/// messages the renderer placed for it (ContextCompaction §5.9).
 #[derive(Clone)]
 struct Pin {
     id: Option<String>,
     messages: Vec<Message>,
 }
 
-/// The running turn's pinned messages and, per message, the `input/message`
-/// id it came from; absent ids mean the arriving record could not name them
-/// (ContextCompaction §5.9).
 #[derive(Default)]
 struct Pinned {
     messages: Vec<Message>,
     ids: Option<Vec<String>>,
 }
 
-/// The pins of the compaction in effect, when it ran in the turn still
-/// running: its replacement's pinned part, the ids its record names, and the
-/// event index the turn's new inputs are read from — its cut, so nothing
-/// before it is read again. An input consumed at the cut itself was kept by
-/// that compaction's tail, so a later cut may still replace it and pin it
-/// (ContextCompaction §5.3, §5.9).
 struct CarriedPins {
     pins: Vec<Pin>,
-    /// The event id of the in-effect compaction's cut.
     from: String,
 }
 
@@ -2001,9 +1896,6 @@ impl CarriedPins {
     }
 }
 
-/// Pins grouped from stored messages and their per-message ids: consecutive
-/// messages with the same id are one input; without ids each message stands
-/// alone, and a truncation of it has no handle to name.
 fn group_pins(messages: &[Message], ids: Option<&[String]>) -> Vec<Pin> {
     let mut pins: Vec<Pin> = Vec::new();
     for (index, message) in messages.iter().enumerate() {
@@ -2019,16 +1911,6 @@ fn group_pins(messages: &[Message], ids: Option<&[String]>) -> Vec<Pin> {
     pins
 }
 
-/// The digest for a cut (ContextCompaction §5.10): the entries of the
-/// compaction in effect rolled forward from its record, then the declarations
-/// of the `step/tool-result` events between that record's cut and this one,
-/// one entry per path or command with its latest outcome. Beyond
-/// `DIGEST_SHARE` of the input budget the least recently declared entries are
-/// dropped, and `dropped` stays set once anything was; with every entry
-/// dropped the note alone is the digest, written even when it alone is over
-/// the bound so that later digests keep it. None when the cut has no event in
-/// the view, or when the record's cut is one the view can place neither among
-/// its events nor as the compaction it applies.
 fn digest_entries(
     view: &View,
     window: &CutWindow,
@@ -2056,9 +1938,6 @@ fn digest_entries(
             }
             None => (Vec::new(), false),
         };
-        // The window places the cut and every tool result by chain position: it
-        // merges ancestor and current-branch results, so raw sequences do not
-        // order them. A result at or after the cut is not part of it.
         let rank = |branch: &str| view.context.branches.iter().position(|name| name == branch);
         let cut = window
             .cut_position
@@ -2116,7 +1995,6 @@ fn digest_entries(
     }
 }
 
-/// An entry's key: its kind together with its path or shortened command.
 fn digest_key(effect: &ToolEffect) -> (u8, &str) {
     match effect {
         ToolEffect::FileWritten { path } => (0, path),
@@ -2124,10 +2002,6 @@ fn digest_key(effect: &ToolEffect) -> (u8, &str) {
     }
 }
 
-/// The pins of the latest completed compaction in the view, when it ran in
-/// the turn still running; otherwise the turn's pins start at its own
-/// `turn/start` (ContextCompaction §5.9). A snapshot is only a cache, so
-/// this lookup does not depend on one.
 fn carried_pins(view: &View, turn_id: &str) -> Option<CarriedPins> {
     let data = view
         .reused_compaction
@@ -2152,15 +2026,6 @@ fn carried_pins(view: &View, turn_id: &str) -> Option<CarriedPins> {
     ))
 }
 
-/// The running turn's inputs the cut replaces, as the model saw them
-/// (ContextCompaction §5.9): the pins the compaction in effect already
-/// carries, then the inputs the turn consumed at or after that compaction's
-/// cut and before `retain_from`, in event order. Without one, they are every
-/// input the turn consumed since its `turn/start`. The user content and every
-/// keyless raw block of each input, as the renderer places it; keyed blocks
-/// are excluded, because the keyed baseline replays them. The messages take
-/// at most `PINNED_SHARE` of the input budget, beyond which each input keeps
-/// its head and tail with a marker naming its `input/message` event id.
 fn pinned_inputs(
     view: &View,
     window: Option<&CutWindow>,
@@ -2277,8 +2142,6 @@ fn pinned_inputs(
     }
 }
 
-/// The text of one input's messages, without the handle a previous
-/// truncation appended: the truncation here adds its own.
 fn pin_text(messages: &[Message]) -> String {
     let text = messages
         .iter()
@@ -2303,9 +2166,6 @@ fn pin_text(messages: &[Message]) -> String {
     }
 }
 
-/// One input's head and tail within `share`, with a marker naming the
-/// `input/message` event id Recall opens when the input has one; a share too
-/// small for the marker keeps the marker alone.
 fn truncate_pin(id: Option<&str>, text: &str, share: f64, model: &dyn ContextModel) -> Message {
     let build = |keep: usize| {
         let body = truncate_middle(text, keep);
@@ -2339,18 +2199,6 @@ fn truncate_pin(id: Option<&str>, text: &str, share: f64, model: &dyn ContextMod
     build(low)
 }
 
-/// Whether at least `RETAINED_SHARE × B` of new history has accumulated
-/// since the branch's latest compaction attempt, of any trigger and any
-/// outcome (ContextCompaction §5.6): the entries placed by events after that
-/// attempt's start `through`, counted with `count_tokens` each and summed. A
-/// branch with no start has all its history new. Automatic compaction runs
-/// only when this holds; budget recovery is exempt.
-///
-/// `through` is a sequence of the branch that wrote the start, so it is
-/// mapped through `positions` to that branch's last event at or before it,
-/// and an entry is new when its own event follows that one in the context's
-/// order: a child branch's smaller local sequences are still new after an
-/// inherited attempt.
 fn regrown(view: &View, start: Option<(&TimelinePosition, u64)>, model: &dyn ContextModel) -> bool {
     let Some((at, through)) = start else {
         return true;
@@ -2376,21 +2224,14 @@ fn regrown(view: &View, start: Option<(&TimelinePosition, u64)>, model: &dyn Con
     new >= regrowth_gate(model)
 }
 
-/// The physical input budget `context_window − output_tokens`: what cannot
-/// safely shrink — request validation, overflow recovery and manual cut
-/// points (#2235).
 fn input_budget(model: &dyn ContextModel) -> f64 {
     (model.context_window() - model.output_tokens()).max(0.)
 }
 
-/// The new history a threshold compaction must accumulate: `RETAINED_SHARE`
-/// of the shaping budget, so a narrow window compacts again only after that
-/// much new history, never every turn (#2235).
 fn regrowth_gate(model: &dyn ContextModel) -> f64 {
     RETAINED_SHARE * model.compaction_budget()
 }
 
-/// The tokens `history[index..]` counts for every index.
 fn tail_tokens(history: &[HistoryEntry], empty: f64, model: &dyn ContextModel) -> Vec<f64> {
     let mut tail = vec![0.; history.len() + 1];
     for (index, entry) in history.iter().enumerate().rev() {
@@ -2400,12 +2241,6 @@ fn tail_tokens(history: &[HistoryEntry], empty: f64, model: &dyn ContextModel) -
     tail
 }
 
-/// The history entry after which a turn start can be the first cut the
-/// retention rule keeps: the last entry whose retained tail still exceeds
-/// `RETAINED_SHARE` of the input budget. The rule keeps the first cut whose
-/// tail fits `min(RETAINED_SHARE × B, BOUND_SHARE × B − resident)`; a cut
-/// keeping fewer entries keeps a larger tail too, so no cut before this
-/// position can be kept (ContextCompaction §5.3).
 fn cut_window<'a>(
     history: &'a [HistoryEntry],
     model: &dyn ContextModel,
@@ -2419,17 +2254,11 @@ fn cut_window<'a>(
     history.get(last)
 }
 
-/// The retention rule of one compaction step (ContextCompaction §5.3): the
-/// request frame and the running turn's pins are fixed for the step, so the
-/// rule measures them once and answers each cut with its resident parts.
 struct Retention<'a> {
     view: &'a View,
     model: &'a dyn ContextModel,
-    /// The running turn and the pins it already carries (§5.9).
     turn: Option<(&'a str, Option<&'a CarriedPins>)>,
     manual: bool,
-    /// The order the step's cuts come from: its turn starts are the manual
-    /// limit's candidate.
     order: &'a CutOrder,
     empty: f64,
     frame: f64,
@@ -2444,8 +2273,6 @@ impl<'a> Retention<'a> {
         order: &'a CutOrder,
     ) -> Self {
         let empty = model.count_tokens(&ModelRequest::new("", "", Vec::new()));
-        // The frame is the same at every cut: the system prompt, the tool
-        // declarations and the preparation's appended messages.
         let mut frame = (*view.request).clone();
         frame.messages = view
             .request
@@ -2464,10 +2291,6 @@ impl<'a> Retention<'a> {
         }
     }
 
-    /// The tokens a compaction at `cut` cannot shrink: the frame, the keyed
-    /// baseline at the cut, the pinned inputs at the cut's own size, the
-    /// digest at its bound (its entries depend on the cut being chosen,
-    /// §5.10) and the strategy's replacement.
     fn resident(
         &self,
         history: &[HistoryEntry],
@@ -2500,19 +2323,12 @@ impl<'a> Retention<'a> {
         self.frame + baseline + pins + DIGEST_SHARE * budget + replacement_size
     }
 
-    /// The tokens `messages` count, beyond the empty list's own bytes.
     fn tokens(&self, messages: &[Message]) -> f64 {
         self.model
             .count_tokens(&ModelRequest::new("", "", messages.to_vec()))
             - self.empty
     }
 
-    /// The index in `cuts` of the earliest cut whose kept tail fits
-    /// `min(RETAINED_SHARE × B, BOUND_SHARE × B − resident)` at the step's
-    /// shaping budget; for a manual step, the latest turn's start when it
-    /// keeps less. The cut that replaces everything fits whenever the
-    /// resident parts fit half the budget, so the compaction reaches the
-    /// bound by keeping no tail (§5.3). None when no cut qualifies.
     fn limit(
         &self,
         history: &[HistoryEntry],
@@ -2536,10 +2352,6 @@ impl<'a> Retention<'a> {
     }
 }
 
-/// A re-plan of a completed compaction that overshoots the bound: the
-/// entries from the first result's cut on, its legal cuts marked against a
-/// limit recomputed from the replacement's actual size, that limit's index
-/// and the pins the first result already carries (ContextCompaction §5.3).
 struct Replan {
     history: Vec<HistoryEntry>,
     cuts: Vec<CompactionCut>,
@@ -2547,9 +2359,6 @@ struct Replan {
     carried: CarriedPins,
 }
 
-/// The re-plan of `first`, or None when its overshoot is not curable by a
-/// later cut: no cut fits the bound at the replacement's actual size, or the
-/// limit it allows is not later than the first result's cut.
 fn replanned(
     view: &View,
     model: &dyn ContextModel,
@@ -2598,9 +2407,6 @@ fn replanned(
     })
 }
 
-/// The resident parts of a completed compaction, measured on the result
-/// (ContextCompaction §5.3 step 5): the frame, the keyed baseline, and the
-/// replacement's summary, digest and pinned inputs at their actual sizes.
 fn resident_parts(
     view: &View,
     model: &dyn ContextModel,
@@ -2665,12 +2471,6 @@ fn resident_parts(
     ]
 }
 
-/// The mark of a completed compaction whose request exceeds `bound`: the
-/// named parts, largest first, until their sizes cover the excess
-/// (ContextCompaction §5.3 step 5). The excess is measured from the total
-/// the record reports, so a result whose resident parts fit but whose kept
-/// tail, or a summary beyond its planned size, leaves it above the bound is
-/// marked too; there the largest parts still cover the excess.
 fn insufficient_space(
     parts: Vec<(InsufficientSpacePartName, f64)>,
     total: f64,
@@ -2693,8 +2493,6 @@ fn insufficient_space(
     Some(InsufficientSpace { parts: marked })
 }
 
-/// A terminal recovery error naming the resident parts or uncuttable
-/// entries that still exceed the input budget (ContextCompaction §5.3).
 fn recovery_overflow(
     outcome: &ContextCompactionResult,
     model: &dyn ContextModel,
@@ -2734,10 +2532,6 @@ fn recovery_overflow(
     HostError::failed(message)
 }
 
-/// Every event boundary that replaces at least one entry without separating
-/// a tool call from its results or context: turn starts, the events that
-/// place entries and the boundary's own last event (replacing everything),
-/// in order. None is marked within the retention limit yet.
 fn legal_cuts(order: &CutOrder, history: &[HistoryEntry]) -> Vec<CompactionCut> {
     let rank = |branch: &str| order.branches.iter().position(|name| name == branch);
     let position = |branch: &str, sequence: u64| (rank(branch).unwrap_or(usize::MAX), sequence);
@@ -2778,8 +2572,6 @@ fn legal_cuts(order: &CutOrder, history: &[HistoryEntry]) -> Vec<CompactionCut> 
     cuts
 }
 
-/// No kept entry closes a replaced tool call, and the first kept entry is
-/// not the context of a replaced result.
 fn separates_nothing(history: &[HistoryEntry], kept: usize) -> bool {
     let replaced: std::collections::HashSet<_> = history[..kept]
         .iter()

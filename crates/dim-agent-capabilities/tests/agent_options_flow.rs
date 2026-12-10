@@ -53,9 +53,6 @@ fn builder(store: &Arc<MemoryTimelineStore>, seen: Arc<AtomicU32>) -> AgentBuild
     builder
 }
 
-/// A store two Agents can share. `release_session` drops the admission state
-/// the product store keys by Session id, so a creation that releases a Session
-/// it never admitted is visible as lost state.
 #[derive(Default)]
 struct Shared {
     memory: MemoryTimelineStore,
@@ -122,15 +119,12 @@ impl TimelineStore for Shared {
     }
 }
 
-/// A host on this store, without the extension probe.
 async fn store_host(store: &Arc<Shared>) -> MinimalHost {
     let mut builder = installed();
     builder.timeline_store(TimelineStoreBinding::new(store.clone()));
     MinimalHost::start(&builder).await.unwrap()
 }
 
-/// The prepare step of a host that commits the Session's rows in the store, so
-/// a creation that reaches it is visible there.
 fn preparing(
     store: &Arc<Shared>,
     entered: Arc<AtomicBool>,
@@ -143,8 +137,6 @@ fn preparing(
     }
 }
 
-/// The rows the store keeps for one Session: its configuration and its branch
-/// directory. `None` once neither is stored.
 async fn stored_rows(store: &Shared, id: &str) -> Option<(serde_json::Value, serde_json::Value)> {
     let config = store
         .session_config(id)
@@ -160,8 +152,6 @@ async fn stored_rows(store: &Shared, id: &str) -> Option<(serde_json::Value, ser
     ))
 }
 
-/// The error of a rejected creation; a `Session` is not `Debug`, so `unwrap_err`
-/// does not apply.
 fn rejected<T>(created: Result<T>) -> AgentError {
     match created {
         Ok(_) => panic!("the creation was accepted"),

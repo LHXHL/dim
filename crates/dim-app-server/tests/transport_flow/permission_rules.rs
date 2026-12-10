@@ -1,9 +1,6 @@
 use super::*;
 use dim_agent_runtime::testing::{branch_events, chain_events};
 
-/// The command rules of the product profile: written through the
-/// `permission` management methods, read by Permission on the next call of an
-/// already open Session; a workspace file grants nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn command_rules_written_by_the_client_apply_to_the_next_call() {
     use dim_agent_capabilities::{

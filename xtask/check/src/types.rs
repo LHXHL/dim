@@ -1,9 +1,3 @@
-//! `types` writes the TypeScript declarations of the services marked
-//! `#[rutis::service]` that `dim-app-server` serves (rutis usage §3.4) to
-//! `npm/branch-services.d.ts`, and the addresses a plugin of any language uses
-//! to call a Session's or a line's data face by id
-//! ([#2127](https://github.com/arcships/dim/issues/2127)); `check` fails when
-//! that file is stale.
 use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -12,12 +6,9 @@ fn file(root: &Path) -> PathBuf {
     root.join("npm/branch-services.d.ts")
 }
 
-/// The two data operations' requests, narrowed to what a route resolves: the
-/// `service` is a data face of the target scope, `method` one of its methods,
-/// and `args` the method's parameters, so a typo fails `tsc`
-/// ([#2127](https://github.com/arcships/dim/issues/2127)).
 fn calls(root: &Path, services: &str) -> Result<String> {
     let unroutable = unroutable(root)?;
+    let exported = exported_services(services);
     let declared: Vec<&str> = services
         .lines()
         .filter_map(|line| {
@@ -29,12 +20,14 @@ fn calls(root: &Path, services: &str) -> Result<String> {
     let mut session = Vec::new();
     let mut line = Vec::new();
     for (name, group) in registered(root)? {
-        // The Session's own scope resolves a line and the Session's faces; it
-        // is not one of the faces a routed call resolves.
         if unroutable.contains(&name) || name == "sessionScope" {
             continue;
         }
-        let Some(ty) = declared.iter().find(|ty| catalog_name(ty) == name).copied() else {
+        let Some(ty) = exported
+            .get(name.as_str())
+            .copied()
+            .or_else(|| declared.iter().find(|ty| catalog_name(ty) == name).copied())
+        else {
             continue;
         };
         match group.as_str() {
@@ -48,16 +41,10 @@ fn calls(root: &Path, services: &str) -> Result<String> {
     line.sort();
     line.dedup();
     let refused = lifecycle(root)?;
-    // The list and the signatures must name the same operations: a signature
-    // that cannot cross languages but is missing fails, and so does a listed
-    // operation whose signature can.
     let groups = registered(root)?;
     let derived: Vec<(String, String)> = derived_lifecycle(root)?
         .into_iter()
-        // Only a service a route resolves, and only an operation the file
-        // declares, is part of that surface.
         .filter(|(service, method)| {
-            // Only a Session or branch face crosses through a route at all.
             let in_scope = groups
                 .iter()
                 .any(|(name, group)| name == service && (group == "session" || group == "branch"));
@@ -111,13 +98,36 @@ fn calls(root: &Path, services: &str) -> Result<String> {
     text += "\n/** A call through Agents: a Session's face, or one of its lines' faces. A Session\n * face takes no `lineId`. */\nexport type SessionsCall =\n  | Call<LineFaces, { sessionId: string; lineId: string }>\n  | Call<SessionFaces, { sessionId: string; lineId?: never }>\n";
     text += "\n/** The reply of one call: the target method's own return type. */\nexport type ReplyOf<C> = C extends { service: infer S; method: infer M }\n  ? S extends keyof (LineFaces & SessionFaces)\n    ? M extends keyof (LineFaces & SessionFaces)[S]\n      ? Awaited<\n          (LineFaces & SessionFaces)[S][M] extends (...args: never[]) => infer R ? R : never\n        >\n      : never\n    : never\n  : never\n";
     text += "\n/** What a routed call answers: a method that replies nothing reaches the caller as `null`, while a direct call to it returns `undefined`. */\nexport type RoutedReply<C> = ReplyOf<C> extends void ? null : ReplyOf<C>\n";
-    text += "\n/** A Session's own faces, typed per operation: `service` and `method` choose the reply. */\nexport interface SessionScope {\n  call<C extends SessionCall>(call: C): Promise<RoutedReply<C>>\n  lineCall<C extends LineCall>(call: C): Promise<RoutedReply<C>>\n}\n";
+    text += "\n/** A Session's own faces, typed per operation: `service` and `method` choose the reply. */\nexport interface SessionScope {\n  call<C extends SessionCall>(call: C): Promise<RoutedReply<C>>\n  lineCall<C extends LineCall>(call: C): Promise<RoutedReply<C>>\n  keep<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>): Promise<T>\n  keep(work: () => void | Promise<void>): Promise<null>\n}\n";
+    text += "\nexport interface ProcessActivity {\n  keep<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>): Promise<T>\n  keep(work: () => void | Promise<void>): Promise<null>\n}\n";
+    text += "\nexport interface CodeModeSlots {\n  run<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>, cancelled: () => void | Promise<void>): Promise<T>\n  run(work: () => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<null>\n}\n";
+    text += "\nexport interface ManagementMethods {\n  register<T extends import('./plugin.js').MethodReply<unknown>>(namespace: string, declarations: MethodDecl[], call: (call: ForeignMethodCall) => Promise<T & import('./plugin.js').CheckedData<T>> | (T & import('./plugin.js').CheckedData<T>)): Promise<void>\n  progress<T>(callId: string, data: T & import('./plugin.js').CheckedData<T>): Promise<void>\n}\n";
+    text += "\nexport interface SessionMethods {\n  register<T extends import('./plugin.js').SessionMethodReply<unknown>>(namespace: string, declarations: MethodDecl[], call: (call: import('./plugin.js').SessionMethodCall) => Promise<T & import('./plugin.js').CheckedData<T>> | (T & import('./plugin.js').CheckedData<T>)): Promise<void>\n  progress<T>(callId: string, data: T & import('./plugin.js').CheckedData<T>): Promise<void>\n}\n";
+    text += "\nexport interface Sessions {\n  call<C extends SessionsCall>(request: C): Promise<SessionsReply<RoutedReply<C>>>\n}\n";
     Ok(text)
 }
 
-/// The catalog name and group of every service the workspaces' crates
-/// register, read from the registration calls themselves: a name is in a group
-/// because some `register`/`register_shared_instance` call puts it there.
+fn exported_services(services: &str) -> std::collections::BTreeMap<&str, &str> {
+    let mut map = std::collections::BTreeMap::new();
+    let Some(start) = services.find("export interface Services {") else {
+        return map;
+    };
+    for line in services[start..].lines().skip(1) {
+        let line = line.trim();
+        if line == "}" {
+            break;
+        }
+        if let Some((name, ty)) = line.split_once(':') {
+            let name = name.trim();
+            let ty = ty.trim();
+            if !name.is_empty() && !ty.is_empty() {
+                map.insert(name, ty);
+            }
+        }
+    }
+    map
+}
+
 fn registered(root: &Path) -> Result<Vec<(String, String)>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(root.join("crates"))? {
@@ -183,8 +193,6 @@ fn expressions(block: &syn::Block, found: &mut Vec<(String, String)>) {
     }
 }
 
-/// One `register`/`register_shared_instance` call, with the group its
-/// arguments name.
 fn call(expression: &syn::Expr, found: &mut Vec<(String, String)>) {
     if let syn::Expr::MethodCall(method) = expression {
         if method.method == "register_shared_instance" {
@@ -231,7 +239,6 @@ fn call(expression: &syn::Expr, found: &mut Vec<(String, String)>) {
     }
 }
 
-/// The role a group argument names: `session`, `branch`, or their constants.
 fn group_of(expression: &syn::Expr) -> Option<&'static str> {
     match expression {
         syn::Expr::Path(path) => {
@@ -250,13 +257,10 @@ fn group_of(expression: &syn::Expr) -> Option<&'static str> {
     }
 }
 
-/// The Rust type a registration is for: `register::<T>`'s argument, or a
-/// string name.
 fn type_argument(arguments: &syn::PathArguments) -> Option<String> {
     Some(catalog_name(&rust_type_argument(arguments)?))
 }
 
-/// The Rust type a turbofish names, as written.
 fn rust_type_argument(arguments: &syn::PathArguments) -> Option<String> {
     let syn::PathArguments::AngleBracketed(arguments) = arguments else {
         return None;
@@ -278,7 +282,6 @@ fn rust_type_argument(arguments: &syn::PathArguments) -> Option<String> {
     })
 }
 
-/// A name argument as written: `"name"` or `name_of::<T>()`.
 fn name_of(expression: &syn::Expr) -> Option<String> {
     match expression {
         syn::Expr::Lit(syn::ExprLit {
@@ -313,9 +316,6 @@ fn name_of(expression: &syn::Expr) -> Option<String> {
     }
 }
 
-/// The operations routing does not resolve, read from the runtime's own list:
-/// a call that needs a cancellation or a caller-side cleanup keeps its lifetime
-/// only when it is made directly.
 fn lifecycle(root: &Path) -> Result<Vec<(String, String)>> {
     let path = root.join("crates/dim-agent-runtime/src/route.rs");
     let ast = syn::parse_file(&std::fs::read_to_string(&path)?)?;
@@ -365,17 +365,6 @@ fn lifecycle(root: &Path) -> Result<Vec<(String, String)>> {
     Ok(found)
 }
 
-/// The operations a catalog's own method signatures say a routed call cannot
-/// carry: a parameter that is the calling row, a cancellation, or a callback.
-/// Read from the `#[rutis::service]` blocks themselves, so a new operation of
-/// that kind cannot slip past the list the runtime refuses.
-///
-/// What it recognizes: a `Ctx` or a reference to one, the `CancelledFn` and
-/// `CancellationToken` aliases, and `Fn(..)` as a trait object, behind `Arc`, or
-/// as `impl Fn`, and a bare `fn(..)` pointer. What it still misses: any other
-/// alias of those types; an operation written that way is a review-time
-/// guarantee, and the two-way comparison reports it as a listed operation whose
-/// signature looks routable.
 fn derived_lifecycle(root: &Path) -> Result<Vec<(String, String)>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(root.join("crates"))? {
@@ -404,7 +393,7 @@ fn service_blocks(items: &[syn::Item], found: &mut Vec<(String, String)>) {
                 }
             }
             syn::Item::Impl(block) if block.attrs.iter().any(is_service) => {
-                let service = type_name(&block.self_ty);
+                let service = service_name(block);
                 for item in &block.items {
                     let syn::ImplItem::Fn(function) = item else {
                         continue;
@@ -423,10 +412,7 @@ fn service_blocks(items: &[syn::Item], found: &mut Vec<(String, String)>) {
                         carries_lifecycle(&typed.ty)
                     });
                     if carried {
-                        found.push((
-                            catalog_name(&service),
-                            camel(&function.sig.ident.to_string()),
-                        ));
+                        found.push((service.clone(), camel(&function.sig.ident.to_string())));
                     }
                 }
             }
@@ -435,8 +421,6 @@ fn service_blocks(items: &[syn::Item], found: &mut Vec<(String, String)>) {
     }
 }
 
-/// Whether a parameter type is one a routed call cannot carry: the calling
-/// row, a cancellation, or a callback.
 fn carries_lifecycle(ty: &syn::Type) -> bool {
     match ty {
         syn::Type::Reference(reference) => carries_lifecycle(&reference.elem),
@@ -470,16 +454,18 @@ fn carries_lifecycle(ty: &syn::Type) -> bool {
     }
 }
 
-/// Whether the file declares `method` on `service`'s interface.
 fn declares_method(services: &str, service: &str, method: &str) -> bool {
-    let typed = services
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("export interface ")
-                .or_else(|| line.strip_prefix("export type "))
-                .and_then(|rest| rest.split([' ', '<', '{', '=']).next())
-        })
-        .find(|ty| catalog_name(ty) == service);
+    let exported = exported_services(services);
+    let typed = exported.get(service).copied().or_else(|| {
+        services
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("export interface ")
+                    .or_else(|| line.strip_prefix("export type "))
+                    .and_then(|rest| rest.split([' ', '<', '{', '=']).next())
+            })
+            .find(|ty| catalog_name(ty) == service)
+    });
     let Some(typed) = typed else {
         return false;
     };
@@ -493,8 +479,27 @@ fn declares_method(services: &str, service: &str, method: &str) -> bool {
         .any(|line| line.trim_start().starts_with(&format!("{method}(")))
 }
 
-/// `#[service]`, `#[service(skip)]` or their `rutis::` spellings.
-fn is_service(attr: &syn::Attribute) -> bool {
+pub(crate) fn service_name(block: &syn::ItemImpl) -> String {
+    for attr in &block.attrs {
+        if !is_service(attr) {
+            continue;
+        }
+        let mut explicit = None;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("name") {
+                let value: syn::LitStr = meta.value()?.parse()?;
+                explicit = Some(value.value());
+            }
+            Ok(())
+        });
+        if let Some(name) = explicit {
+            return name;
+        }
+    }
+    catalog_name(&type_name(&block.self_ty))
+}
+
+pub(crate) fn is_service(attr: &syn::Attribute) -> bool {
     let path = attr.path();
     let segments: Vec<String> = path
         .segments
@@ -510,8 +515,7 @@ fn skip_argument(attr: &syn::Attribute) -> bool {
         .is_ok_and(|argument| argument == "skip")
 }
 
-/// The last path segment of a type.
-fn type_name(ty: &syn::Type) -> String {
+pub(crate) fn type_name(ty: &syn::Type) -> String {
     match ty {
         syn::Type::Path(path) => path
             .path
@@ -523,7 +527,6 @@ fn type_name(ty: &syn::Type) -> String {
     }
 }
 
-/// The name a method crosses as: `publish_file` is `publishFile`.
 fn camel(ident: &str) -> String {
     let mut camel = String::new();
     for (index, part) in ident.split('_').enumerate() {
@@ -540,9 +543,6 @@ fn camel(ident: &str) -> String {
     camel
 }
 
-/// The names routing does not resolve, read from the runtime that refuses
-/// them: its registration points, plus the two lifecycle services. A missing
-/// list is an error, never an empty one.
 fn unroutable(root: &Path) -> Result<Vec<String>> {
     let path = root.join("crates/dim-agent-runtime/src/route.rs");
     let source = std::fs::read_to_string(&path)?;
@@ -582,9 +582,6 @@ fn unroutable(root: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// The names an assembly marks internal, read from the calls that mark them and
-/// from the product's table of `(name, reason)` pairs: a route refuses them, so
-/// the generated requests do not offer them.
 fn internal(root: &Path) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(root.join("crates"))? {
@@ -624,8 +621,6 @@ fn marks(items: &[syn::Item], names: &mut Vec<String>) {
     }
 }
 
-/// The product's table of internal names: `for (name, reason) in [("a", "r"), …]`
-/// feeding `internal_name(name, reason)`.
 fn internal_table(items: &[syn::Item], names: &mut Vec<String>) {
     for item in items {
         match item {
@@ -665,8 +660,6 @@ fn tables_in(block: &syn::Block, names: &mut Vec<String>) {
     }
 }
 
-/// Whether a loop body hands its pair to `internal_name`, as the product's
-/// face table does; any other table of pairs is unrelated data.
 fn feeds_internal_name(block: &syn::Block) -> bool {
     fn mentions(expression: &syn::Expr) -> bool {
         match expression {
@@ -730,9 +723,6 @@ fn marks_in(block: &syn::Block, names: &mut Vec<String>) {
     }
 }
 
-/// The catalog name of a Rust type: its type name with the leading word
-/// lowercased, as `#[rutis::service]` names a type (`InputQueue` is
-/// `inputQueue`).
 fn catalog_name(type_name: &str) -> String {
     let ident = type_name
         .trim_start_matches("dyn ")
@@ -766,10 +756,16 @@ fn declarations(root: &Path) -> Result<String> {
             "dim_agent_capabilities::file_storage::Name",
             "import('./plugin.js').FsEntryName",
         )
+        .declared(
+            "dim_agent_capabilities::skills::SkillIssue",
+            "import('./plugin.js').SkillIssue",
+        )
+        .declared(
+            "dim_agent_capabilities::hooks::HookSourceSnapshot",
+            "import('./plugin.js').HookSourceSnapshot",
+        )
         .declared("serde_json::Value", "import('./plugin.js').BridgeJsonValue")
         .declared("dim_app_server::protocol::SessionIds", "string[]")
-        // The generator reads neither `optional_non_null` decoding nor a
-        // flattened `Option` group, so these keep hand-written shapes (#2606).
         .declared("dim_app_server::protocol::Workspaces", "string | string[]")
         .declared(
             "dim_app_server::protocol::Catalog",
@@ -823,26 +819,101 @@ fn declarations(root: &Path) -> Result<String> {
             "dim_agent_types::TimelinePosition",
             "{ branch_id: string; sequence: number | bigint }",
         )
-        .declarations(root.join("crates/dim-app-server"))?;
+        .declared("dim_agent_types::Usage", "import('./plugin.js').ProviderUsage")
+        .declared(
+            "dim_agent_capabilities::provider_service::CompactPercent",
+            "string",
+        )
+        .declared(
+            "dim_agent_capabilities::input_queue::CheckCancelled",
+            "() => Promise<void>",
+        )
+        .declared(
+            "dim_agent_capabilities::tool_registry::ToolCancelled",
+            "Promise<void>",
+        )
+        .declared(
+            "dim_agent_types::RecoverySnapshot",
+            "import('./plugin.js').TimelineRecoverySnapshot",
+        )
+        .declared(
+            "dim_agent_scheduler::document::AtSchedule",
+            "{ at: string }",
+        )
+        .declared(
+            "dim_agent_scheduler::runs::SessionOrigin",
+            "\"launch\" | \"reuse\"",
+        )
+        .declared(
+            "dim_agent_types::goal::GoalRead",
+            "import('./plugin.js').GoalRead",
+        )
+        .declarations(root.join("xtask"))?;
     let services = present_or_absent(services)?;
+    let services = partial_fields(services)?;
     let calls = calls(root, &services)?;
-    let mut text = replaced(services);
+    let mut text = replaced(services)?;
     if !text.ends_with('\n') {
         text.push('\n');
     }
     Ok(text + "\n" + &calls)
 }
 
-/// The members the wire carries as present or absent and never as `null`:
-/// their serde form refuses an explicit null
-/// (`dim_agent_types::optional_non_null`). `rutis-types` writes every
-/// `Option<T>` as `T | null` and ignores `deserialize_with`, so their
-/// declarations are narrowed to the wire's form here.
-const PRESENT_OR_ABSENT: &[(&str, &str)] = &[("TimelineInfo", "title"), ("BranchOptions", "title")];
+const PRESENT_OR_ABSENT: &[(&str, &str)] = &[
+    ("TimelineInfo", "title"),
+    ("BranchOptions", "title"),
+    ("LaunchRequest", "reasoningEffort"),
+    ("LaunchModelRequest", "reasoningEffort"),
+];
 
-/// Writes the [`PRESENT_OR_ABSENT`] members as `T` rather than `T | null`. A
-/// listed member the declarations no longer carry fails: a renamed or retyped
-/// field must not leave a stale `| null` behind.
+const PARTIAL_FIELDS: &[(&str, &str)] = &[("LaunchRequest", "policy")];
+
+fn partial_fields(services: String) -> Result<String> {
+    let mut text = String::with_capacity(services.len());
+    let mut owner = String::new();
+    let mut widened = vec![false; PARTIAL_FIELDS.len()];
+    for line in services.lines() {
+        if let Some(rest) = line.strip_prefix("export type ") {
+            owner = rest
+                .split([' ', '<', '{', '='])
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+        } else if line == "}" {
+            owner.clear();
+        }
+        let member = PARTIAL_FIELDS
+            .iter()
+            .enumerate()
+            .find_map(|(index, (declaring, field))| {
+                let prefix = format!("  {field}?: ");
+                let rest = line.strip_prefix(prefix.as_str())?;
+                if *declaring != owner {
+                    return None;
+                }
+                let ty = rest.strip_suffix(" | null")?;
+                widened[index] = true;
+                Some(format!("{prefix}Partial<{ty}> | null"))
+            });
+        text += member.as_deref().unwrap_or(line);
+        text.push('\n');
+    }
+    let missing: Vec<String> = PARTIAL_FIELDS
+        .iter()
+        .zip(&widened)
+        .filter(|(_, done)| !**done)
+        .map(|((declaring, field), _)| format!("{declaring}.{field}"))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "the service declarations no longer carry [{}] as a nullable defaulted input; update PARTIAL_FIELDS",
+            missing.join(", ")
+        )
+        .into());
+    }
+    Ok(text)
+}
+
 fn present_or_absent(services: String) -> Result<String> {
     let mut text = String::with_capacity(services.len());
     let mut owner = String::new();
@@ -890,15 +961,22 @@ fn present_or_absent(services: String) -> Result<String> {
     Ok(text)
 }
 
-/// Drops the generated `LineCall`/`SessionCall` declarations, which the
-/// narrowed ones replace.
-fn replaced(services: String) -> String {
+fn replaced(services: String) -> Result<String> {
     let mut text = String::new();
     let mut skipping = false;
+    let mut interface = "";
+    let mut rewrote_sessions_reply = false;
+    let mut dropped_sessions_call = false;
+    let mut rewrote_tool_register = false;
     for line in services.lines() {
         if line.starts_with("export type LineCall = {")
             || line.starts_with("export type SessionCall = {")
+            || line.starts_with("export type SessionsReply<T> = {")
         {
+            if line.starts_with("export type SessionsReply<T> = {") {
+                rewrote_sessions_reply = true;
+                text += "export type SessionsReply<T> = { ok: true; value: T } | { ok: false; error: SessionsFailure }\n";
+            }
             skipping = true;
             continue;
         }
@@ -906,6 +984,21 @@ fn replaced(services: String) -> String {
             if line == "}" {
                 skipping = false;
             }
+            continue;
+        }
+        if let Some(name) = line
+            .strip_prefix("export interface ")
+            .and_then(|rest| rest.strip_suffix(" {"))
+        {
+            interface = name;
+        } else if !interface.is_empty() && line == "}" {
+            interface = "";
+        } else if interface == "Sessions" && line.trim_start().starts_with("call(") {
+            dropped_sessions_call = true;
+            continue;
+        } else if interface == "ToolRegistry" && line.trim_start().starts_with("register(") {
+            rewrote_tool_register = true;
+            text += "  register(declaration: import('./plugin.js').ToolDefinition, execute: import('./plugin.js').ToolExecute, options?: ToolRegistrationOptions | null): Promise<void>\n";
             continue;
         }
         if line == "/** A call to one of the caller's own Session's lines. */"
@@ -916,7 +1009,283 @@ fn replaced(services: String) -> String {
         text += line;
         text.push('\n');
     }
-    text
+    let mut missing = Vec::new();
+    if !rewrote_sessions_reply {
+        missing.push("SessionsReply<T>");
+    }
+    if !dropped_sessions_call {
+        missing.push("Sessions.call");
+    }
+    if !rewrote_tool_register {
+        missing.push("ToolRegistry.register");
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "the service declarations no longer match expected rewrites [{}]; update replaced()",
+            missing.join(", ")
+        )
+        .into());
+    }
+    Ok(text)
+}
+
+const NON_SDK_SERVICE_CRATES: &[&str] = &["dim-import", "dim-terminal-transport"];
+
+fn plugin_sdk_file(root: &Path) -> PathBuf {
+    root.join("npm/plugin.d.ts")
+}
+
+fn exported_interface_names(source: &str) -> std::collections::BTreeSet<String> {
+    source
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("export interface ")
+                .and_then(|rest| rest.split([' ', '<', '{']).next())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+fn handwritten_shadowing_names(source: &str) -> std::collections::BTreeSet<String> {
+    let mut names = exported_interface_names(source);
+    for line in source.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("export type ") else {
+            continue;
+        };
+        if rest.starts_with('{') {
+            continue;
+        }
+        let Some((lhs, rhs)) = rest.split_once('=') else {
+            continue;
+        };
+        let Some(name) = lhs.trim().split([' ', '<']).next() else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let target = rhs
+            .trim()
+            .strip_prefix("import('./branch-services.js').")
+            .or_else(|| rhs.trim().strip_prefix("import(\"./branch-services.js\")."))
+            .and_then(|after| after.trim_end_matches(';').split(['<', ' ']).next());
+        if target != Some(name) {
+            names.insert(name.to_owned());
+        }
+    }
+    names
+}
+
+fn plugin_reexported_from_branch_services(source: &str) -> std::collections::BTreeSet<String> {
+    let mut exported = std::collections::BTreeSet::new();
+    let mut current: Option<Vec<String>> = None;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("export type {") {
+            let mut names = Vec::new();
+            if let Some((body, after)) = rest.split_once('}') {
+                collect_export_list(body, &mut names);
+                if after.contains("'./branch-services.js'")
+                    || after.contains("\"./branch-services.js\"")
+                {
+                    exported.extend(names);
+                }
+            } else {
+                collect_export_list(rest, &mut names);
+                current = Some(names);
+            }
+            continue;
+        }
+        if let Some(mut names) = current.take() {
+            if let Some((body, after)) = trimmed.split_once('}') {
+                collect_export_list(body, &mut names);
+                if after.contains("'./branch-services.js'")
+                    || after.contains("\"./branch-services.js\"")
+                {
+                    exported.extend(names);
+                }
+            } else {
+                collect_export_list(trimmed, &mut names);
+                current = Some(names);
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("export type ")
+            && let Some((lhs, rhs)) = rest.split_once('=')
+            && let Some(exported_name) = lhs.trim().split([' ', '<']).next()
+            && let Some(target) = rhs
+                .trim()
+                .strip_prefix("import('./branch-services.js').")
+                .or_else(|| rhs.trim().strip_prefix("import(\"./branch-services.js\")."))
+            && let Some(name) = target
+                .trim_end_matches(';')
+                .split(['<', ' ', '&', '|'])
+                .next()
+            && !name.is_empty()
+            && exported_name == name
+        {
+            exported.insert(name.to_owned());
+        }
+    }
+    exported
+}
+
+fn collect_export_list(fragment: &str, out: &mut Vec<String>) {
+    for part in fragment.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.split_once(" as ") {
+            Some((lhs, rhs)) => {
+                let lhs = lhs.trim();
+                let rhs = rhs.trim();
+                if !lhs.is_empty() && lhs == rhs {
+                    out.push(lhs.to_owned());
+                }
+            }
+            None => out.push(part.to_owned()),
+        }
+    }
+}
+
+fn check_plugin_sdk(branch_services: &str, plugin_sdk: &str) -> Result<()> {
+    let generated_interfaces = exported_interface_names(branch_services);
+    let handwritten = handwritten_shadowing_names(plugin_sdk);
+    let duplicates: Vec<&str> = generated_interfaces
+        .intersection(&handwritten)
+        .map(String::as_str)
+        .collect();
+    if !duplicates.is_empty() {
+        return Err(format!(
+            "npm/plugin.d.ts duplicates generated service interfaces from npm/branch-services.d.ts; re-export them instead: [{}]",
+            duplicates.join(", ")
+        )
+        .into());
+    }
+    let reexported = plugin_reexported_from_branch_services(plugin_sdk);
+    let mut missing: Vec<&str> = exported_services(branch_services)
+        .values()
+        .copied()
+        .filter(|ty| !reexported.contains(*ty))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    if !missing.is_empty() {
+        return Err(format!(
+            "npm/plugin.d.ts does not re-export generated Services interfaces from npm/branch-services.d.ts: [{}]",
+            missing.join(", ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn check_service_crates(root: &Path, branch_services: &str) -> Result<()> {
+    let generated = exported_interface_names(branch_services);
+    let mut by_crate: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    let crates_dir = root.join("crates");
+    if !crates_dir.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(&crates_dir)? {
+        let path = entry?.path();
+        let Some(krate) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let src = path.join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        sources(&mut files, &src)?;
+        for file in files {
+            let rel = file
+                .strip_prefix(root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if crate::access::is_test_file(&rel) {
+                continue;
+            }
+            let ast = syn::parse_file(&std::fs::read_to_string(&file)?)?;
+            collect_crate_services(&ast.items, krate, &mut by_crate);
+        }
+    }
+    let excluded: std::collections::BTreeSet<&str> =
+        NON_SDK_SERVICE_CRATES.iter().copied().collect();
+    let mut missing = Vec::new();
+    let mut stale_excluded = Vec::new();
+    for (krate, types) in &by_crate {
+        if excluded.contains(krate.as_str()) {
+            let leaked: Vec<&str> = types
+                .iter()
+                .filter(|ty| generated.contains(*ty))
+                .map(String::as_str)
+                .collect();
+            if !leaked.is_empty() {
+                stale_excluded.push(format!("{krate} ([{}])", leaked.join(", ")));
+            }
+            continue;
+        }
+        let absent: Vec<&str> = types
+            .iter()
+            .filter(|ty| !generated.contains(*ty))
+            .map(String::as_str)
+            .collect();
+        if !absent.is_empty() {
+            missing.push(format!("{krate}: [{}]", absent.join(", ")));
+        }
+    }
+    for &krate in NON_SDK_SERVICE_CRATES {
+        if !by_crate.contains_key(krate) {
+            stale_excluded.push(format!("{krate} (no #[rutis::service] found)"));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "crates with #[rutis::service] missing from npm/branch-services.d.ts (add to xtask/Cargo.toml or NON_SDK_SERVICE_CRATES): {}",
+            missing.join("; ")
+        )
+        .into());
+    }
+    if !stale_excluded.is_empty() {
+        return Err(format!(
+            "NON_SDK_SERVICE_CRATES has stale entries: {}",
+            stale_excluded.join("; ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn collect_crate_services(
+    items: &[syn::Item],
+    krate: &str,
+    by_crate: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) {
+    for item in items {
+        match item {
+            syn::Item::Mod(module) if !crate::access::is_cfg_test(&module.attrs) => {
+                if let Some((_, items)) = &module.content {
+                    collect_crate_services(items, krate, by_crate);
+                }
+            }
+            syn::Item::Impl(block)
+                if !crate::access::is_cfg_test(&block.attrs)
+                    && block.attrs.iter().any(is_service) =>
+            {
+                let ty = type_name(&block.self_ty);
+                if !ty.is_empty() {
+                    by_crate.entry(krate.to_owned()).or_default().insert(ty);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 pub fn write(root: &Path) -> Result<()> {
@@ -934,6 +1303,9 @@ pub fn check(root: &Path) -> Result<()> {
         )
         .into());
     }
+    check_service_crates(root, &written)?;
+    let plugin_sdk = std::fs::read_to_string(plugin_sdk_file(root))?;
+    check_plugin_sdk(&written, &plugin_sdk)?;
     println!("service declarations passed");
     Ok(())
 }
@@ -1005,5 +1377,149 @@ mod derivation_tests {
             .map(|(service, method)| format!("{service}.{method}"))
             .collect();
         assert_eq!(extra, vec!["example.get".to_owned()]);
+    }
+
+    #[test]
+    fn check_plugin_sdk_rejects_duplicate_and_missing_service_interfaces() {
+        let generated = r#"
+export interface Foo {
+  ping(): Promise<void>
+}
+
+export interface Bar {
+  pong(): Promise<void>
+}
+
+export interface Services {
+  foo: Foo
+  bar: Bar
+}
+"#;
+        let clean = "export type { Foo, Bar } from './branch-services.js';\n";
+        assert!(check_plugin_sdk(generated, clean).is_ok());
+
+        let direct_alias = "export type { Foo } from './branch-services.js';\nexport type Bar = import('./branch-services.js').Bar;\n";
+        assert!(check_plugin_sdk(generated, direct_alias).is_ok());
+
+        let renamed_alias = "export type { Foo } from './branch-services.js';\nexport type BarAlias = import('./branch-services.js').Bar;\n";
+        let renamed_error = check_plugin_sdk(generated, renamed_alias)
+            .unwrap_err()
+            .to_string();
+        assert!(renamed_error.contains("Bar"), "{renamed_error}");
+
+        let renamed_export = "export type { Foo, Bar as BarAlias } from './branch-services.js';\n";
+        let renamed_export_error = check_plugin_sdk(generated, renamed_export)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            renamed_export_error.contains("Bar"),
+            "{renamed_export_error}"
+        );
+
+        let duplicated_interface = "export interface Foo { ping(): Promise<void>; }\nexport type { Bar } from './branch-services.js';\n";
+        let duplicate_error = check_plugin_sdk(generated, duplicated_interface)
+            .unwrap_err()
+            .to_string();
+        assert!(duplicate_error.contains("Foo"), "{duplicate_error}");
+
+        let duplicated_type = "export type Foo = { ping(): Promise<void> };\nexport type { Bar } from './branch-services.js';\n";
+        let duplicate_type_error = check_plugin_sdk(generated, duplicated_type)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            duplicate_type_error.contains("Foo"),
+            "{duplicate_type_error}"
+        );
+
+        let missing = "export type { Foo } from './branch-services.js';\n";
+        let missing_error = check_plugin_sdk(generated, missing)
+            .unwrap_err()
+            .to_string();
+        assert!(missing_error.contains("Bar"), "{missing_error}");
+    }
+
+    #[test]
+    fn partial_fields_and_replaced_preserve_typed_sessions_and_tool_registry() {
+        let input = r#"
+export type LaunchRequest = {
+  policy?: import('./plugin.js').PermissionPolicy | null
+}
+
+export type SessionsReply<T> = {
+  ok: boolean
+}
+
+export interface ToolRegistry {
+  /** @throws {ToolErrorThrown} */
+  register(declaration: ToolDefinition, execute: (arg0: ForeignToolCall, arg1: Promise<void>) => import('./plugin.js').ToolResult, options?: ToolRegistrationOptions | null): Promise<void>
+  declarations(): Promise<Declarations>
+}
+
+export interface Sessions {
+  launch(request: LaunchRequest): Promise<SessionsReply<LaunchReply>>
+  call(request: CallRequest): Promise<SessionsReply<unknown>>
+}
+"#;
+        let widened = partial_fields(input.to_owned()).unwrap();
+        assert!(
+            widened.contains("policy?: Partial<import('./plugin.js').PermissionPolicy> | null"),
+            "{widened}"
+        );
+        let rewritten = replaced(widened).unwrap();
+        assert!(
+            rewritten.contains(
+                "export type SessionsReply<T> = { ok: true; value: T } | { ok: false; error: SessionsFailure }"
+            ),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(
+                "register(declaration: import('./plugin.js').ToolDefinition, execute: import('./plugin.js').ToolExecute, options?: ToolRegistrationOptions | null): Promise<void>"
+            ),
+            "{rewritten}"
+        );
+        assert!(
+            !rewritten.contains("call(request: CallRequest)"),
+            "{rewritten}"
+        );
+
+        let missing = replaced("export interface Sessions {}\n".to_owned())
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("SessionsReply<T>"), "{missing}");
+        assert!(missing.contains("Sessions.call"), "{missing}");
+        assert!(missing.contains("ToolRegistry.register"), "{missing}");
+    }
+
+    #[test]
+    fn check_service_crates_flags_unlisted_service_crate() {
+        let root = std::env::temp_dir().join(format!("dim-service-crates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (krate, ty) in [
+            ("dim-import", "SessionImport"),
+            ("dim-terminal-transport", "TerminalTransport"),
+            ("new-face", "NewFace"),
+        ] {
+            let dir = root.join("crates").join(krate).join("src");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("lib.rs"),
+                format!(
+                    "pub struct {ty}; #[rutis::service] impl {ty} {{ pub fn ping(&self) {{}} }}"
+                ),
+            )
+            .unwrap();
+        }
+        let err = check_service_crates(&root, "").unwrap_err().to_string();
+        assert!(err.contains("new-face"), "{err}");
+        assert!(err.contains("NewFace"), "{err}");
+        assert!(
+            check_service_crates(
+                &root,
+                "export interface NewFace {\n  ping(): Promise<void>\n}\n"
+            )
+            .is_ok()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

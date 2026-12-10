@@ -87,11 +87,11 @@ impl DynPlugin for ExternalWorkPlugin {
             let once = AtomicBool::new(false);
             let probe = self.probe.clone();
             let handle = ctx.handle().clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "ExternalWork",
-                &["input/message", "stop/interrupt"],
-                move |event| {
+                "ExternalWork".to_owned(),
+                vec!["input/message".to_owned(), "stop/interrupt".to_owned()],
+                Arc::new(move |event| {
                     match &event.kind {
                         EventKind::InputMessage(_) if !once.swap(true, Ordering::AcqRel) => {
                             let probe = probe.clone();
@@ -110,7 +110,7 @@ impl DynPlugin for ExternalWorkPlugin {
                         _ => {}
                     }
                     Box::pin(async { Ok(()) })
-                },
+                }),
             )?;
             ctx.provide_at(self.registered.clone(), Arc::new(Registered))?;
             Ok(Effect::Done)
@@ -142,10 +142,15 @@ impl DynPlugin for LaterSubscriber {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let seen = self.seen.clone();
-            dispatcher.subscribe(ctx, "LaterSubscriber", &["stop/interrupt"], move |event| {
-                seen.send_replace(Some(event.sequence));
-                Box::pin(async { Ok(()) })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "LaterSubscriber".to_owned(),
+                vec!["stop/interrupt".to_owned()],
+                Arc::new(move |event| {
+                    seen.send_replace(Some(event.sequence));
+                    Box::pin(async { Ok(()) })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -256,7 +261,8 @@ impl DynPlugin for OversizedInterrupt {
                 cleaned.store(true, Ordering::Release);
                 Ok(())
             })?;
-            timeline.before(
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
                 ctx,
                 "OversizedInterrupt",
                 &["stop/interrupt"],

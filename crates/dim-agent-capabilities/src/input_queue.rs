@@ -1,10 +1,9 @@
-mod face;
 mod pending;
 mod recovery;
 pub(crate) use recovery::settle_stored_line;
 
 use crate::{
-    host::{HostFuture, SessionFiles},
+    host::{CancelledFn, HostError, SessionFiles, cancelled_on},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     timeline_tree::TimelineTree,
 };
@@ -13,7 +12,7 @@ use dim_agent_runtime::{
     StateCell, Timeline,
 };
 use dim_agent_types::*;
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
 use rutis::{Ctx, Error};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,31 +21,19 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// What InputQueue writes for an input it decided on.
 #[derive(Debug, Clone)]
 enum Decision {
     Apply(String, InputMode),
     Delete(String, Option<InputMessageData>),
 }
-/// InputQueue's answer to one `input/withdraw`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum Withdrawal {
-    /// The input was held: `input/deleted` at this sequence, never applied.
     Deleted { sequence: u64 },
-    /// Unknown, already applied or already deleted: nothing was written.
     NotHeld,
 }
 
 type WithdrawalAnswer = (Withdrawal, Option<Arc<AgentEvent>>);
-/// A committed withdrawal, and what a Steer candidate wrote beside it.
-///
-/// The withdrawal's own fields stay at the top level, as [`Withdrawal`]
-/// answers them, so a caller that reads `status` reads the same reply with or
-/// without a candidate. Only a candidate that wrote a replacement adds
-/// `replacement` and `warnings`; a plain withdrawal, and a candidate the
-/// queue did not hold, write exactly what a plain withdrawal wrote before the
-/// checks moved into the owner.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WithdrawalOutcome {
@@ -54,37 +41,69 @@ pub struct WithdrawalOutcome {
     pub withdrawal: Withdrawal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement: Option<Arc<AgentEvent>>,
-    /// What the submit checks raised for the replacement this call wrote.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<SubmitWarning>,
 }
 
-/// One committed input until Loop consumes it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InputUpdateRequest {
+    pub input_id: String,
+    pub user: UserInput,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum InputUpdate {
+    #[serde(rename_all = "camelCase")]
+    Updated {
+        input_id: String,
+        sequence: u64,
+    },
+    NotHeld,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputUpdateOutcome {
+    #[serde(flatten)]
+    pub update: InputUpdate,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<SubmitWarning>,
+}
+
 struct Entry {
     id: String,
+    sequence: u64,
     kind: EntryKind,
 }
 enum EntryKind {
-    /// An input this queue releases by its mode.
     Input { mode: InputMode, released: bool },
-    /// Held for the turn it names, never released or counted.
     Handover { turn_id: String },
 }
-/// What InputQueue derives from the events it consumes.
+#[derive(Default)]
+enum TurnSlot {
+    #[default]
+    Idle,
+    Starting,
+    Open(String),
+}
+
+impl TurnSlot {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    fn is_open_id(&self, turn_id: &str) -> bool {
+        matches!(self, Self::Open(open) if open == turn_id)
+    }
+}
+
 #[derive(Default)]
 struct QueueState {
     entries: Vec<Entry>,
     queued: usize,
-    /// The open turn's id, between a dispatched `turn/start` and its
-    /// `turn/end`.
-    turn: Option<String>,
-    /// An input released while no turn ran is about to start one: until
-    /// its `turn/start`, queue inputs wait as if the turn ran. A
-    /// `stop/interrupt` ends the wait, since inputs applied before it no
-    /// longer start a turn.
-    starting: bool,
-    /// This line consumed `branch/end`: nothing more is released, and the
-    /// entries left once no turn runs settle as `input/deleted`.
+    turn: TurnSlot,
     ending: bool,
 }
 impl QueueState {
@@ -93,6 +112,7 @@ impl QueueState {
             EventKind::InputMessage(data) => {
                 let mut decisions = self.input(
                     &event.id,
+                    event.sequence,
                     data.effective_mode(),
                     data.handover
                         .as_ref()
@@ -102,8 +122,7 @@ impl QueueState {
                 decisions
             }
             EventKind::TurnStart(data) => {
-                self.turn = Some(data.turn_id.clone());
-                self.starting = false;
+                self.turn = TurnSlot::Open(data.turn_id.clone());
                 Vec::new()
             }
             EventKind::BranchEnd(_) => {
@@ -111,16 +130,15 @@ impl QueueState {
                 self.settle()
             }
             EventKind::StopInterrupt(_) => {
-                self.starting = false;
+                if matches!(self.turn, TurnSlot::Starting) {
+                    self.turn = TurnSlot::Idle;
+                }
                 self.settle()
             }
             EventKind::TurnEnd(data) => {
-                self.turn = None;
                 let mut decisions = self.end_turn(&data.turn_id);
                 if self.ending {
-                    // No turn starts on an ending line, so the input this turn
-                    // released settles with everything still held.
-                    self.starting = false;
+                    self.turn = TurnSlot::Idle;
                     decisions.extend(self.settle());
                 }
                 decisions
@@ -140,13 +158,20 @@ impl QueueState {
             _ => Vec::new(),
         }
     }
-    fn input(&mut self, id: &str, mode: InputMode, handover: Option<&str>) -> Vec<Decision> {
+    fn input(
+        &mut self,
+        id: &str,
+        sequence: u64,
+        mode: InputMode,
+        handover: Option<&str>,
+    ) -> Vec<Decision> {
         if let Some(turn_id) = handover {
-            if self.turn.as_deref() != Some(turn_id) {
+            if !self.turn.is_open_id(turn_id) {
                 return vec![Decision::Delete(id.to_owned(), None)];
             }
             self.entries.push(Entry {
                 id: id.to_owned(),
+                sequence,
                 kind: EntryKind::Handover {
                     turn_id: turn_id.to_owned(),
                 },
@@ -156,6 +181,7 @@ impl QueueState {
         self.queued += 1;
         self.entries.push(Entry {
             id: id.to_owned(),
+            sequence,
             kind: EntryKind::Input {
                 mode,
                 released: false,
@@ -174,14 +200,12 @@ impl QueueState {
             ) && entry.id != id
         });
         match mode {
-            InputMode::Queue if self.turn.is_some() || self.starting || held_queue => Vec::new(),
+            InputMode::Queue if !self.turn.is_idle() || held_queue => Vec::new(),
             _ => self.release(id),
         }
     }
-    /// Settles every entry this queue still holds once the line is ending and
-    /// no turn runs or is about to start.
     fn settle(&mut self) -> Vec<Decision> {
-        if !self.ending || self.turn.is_some() || self.starting {
+        if !self.ending || !self.turn.is_idle() {
             return Vec::new();
         }
         self.queued = 0;
@@ -191,7 +215,7 @@ impl QueueState {
             .collect()
     }
     fn end_turn(&mut self, turn: &str) -> Vec<Decision> {
-        self.turn = None;
+        self.turn = TurnSlot::Idle;
         let mut decisions = Vec::new();
         self.entries.retain(|entry| {
             let ended = matches!(&entry.kind, EntryKind::Handover { turn_id } if turn_id == turn);
@@ -226,8 +250,6 @@ impl QueueState {
             None => Vec::new(),
         }
     }
-    /// Releases one input. One that drives a turn while none runs makes a
-    /// turn about to start.
     fn release(&mut self, id: &str) -> Vec<Decision> {
         let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) else {
             return Vec::new();
@@ -237,13 +259,39 @@ impl QueueState {
         };
         *released = true;
         let mode = *mode;
-        if self.turn.is_none() && mode != InputMode::Append {
-            self.starting = true;
+        if self.turn.is_idle() && mode != InputMode::Append {
+            self.turn = TurnSlot::Starting;
         }
         vec![Decision::Apply(entry.id.clone(), mode)]
     }
+    fn held_queue_suffix(&self, id: &str) -> Option<Vec<(String, u64)>> {
+        let index = self.entries.iter().position(|entry| {
+            entry.id == id
+                && matches!(
+                    entry.kind,
+                    EntryKind::Input {
+                        mode: InputMode::Queue,
+                        released: false,
+                    }
+                )
+        })?;
+        Some(
+            self.entries[index..]
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry.kind,
+                        EntryKind::Input {
+                            mode: InputMode::Queue,
+                            released: false,
+                        }
+                    )
+                })
+                .map(|entry| (entry.id.clone(), entry.sequence))
+                .collect(),
+        )
+    }
 }
-/// What one `inputQueue.pending` call asks.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PendingRequest {
@@ -252,42 +300,23 @@ pub struct PendingRequest {
     pub published_cutoff: Option<u64>,
 }
 
-/// Whether the queue still held the input at the cutoff.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingReply {
     pub pending: bool,
 }
 
-/// Consumes `input/message` and decides by its mode when Loop may consume
-/// it, writing `input/applied` with the mode then: steer and append inputs
-/// at once; a queue input when no turn runs or is about to start,
-/// otherwise after the turn ends, one per turn. A handover input is never
-/// released: it waits for the turn it names and is deleted when that turn
-/// ends, or on arrival when no such turn is open. Knows of turns only
-/// through `turn/start`, `turn/end` and `stop/interrupt`; Loop decides how
-/// to consume what is applied. Consumes `input/withdraw` in order and
-/// writes `input/deleted` for an input it still holds unapplied.
-///
-/// Consumes `branch/end` too: once the line is ending it releases no input
-/// except the one the last turn end settles, and it writes one atomic
-/// `input/deleted` batch for everything it still holds once no turn runs or
-/// is about to start. That batch is the close settlement.
 pub struct InputQueue {
     state: Mutex<QueueState>,
     observable: Arc<StateCell<InputSnapshot>>,
     pending_snapshot: Mutex<Option<(u64, usize)>>,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
-    /// Answers to `input/withdraw` commands by their sequence, until the
-    /// withdrawal that wrote each one collects it.
     answers: Mutex<HashMap<u64, Option<(u64, WithdrawalAnswer)>>>,
     answered: tokio::sync::Notify,
-    /// Ends waits when this generation unloads.
+    update_gate: tokio::sync::Mutex<()>,
     lifecycle: CancellationToken,
-    /// This Session's scope: a Steer candidate runs the Session's submit
-    /// checks by name, the same ones a submission meets.
-    scope: Arc<dim_agent_runtime::SessionScope>,
+    checks: Arc<SubmitChecks>,
 }
 
 struct WithdrawalWaiter<'a> {
@@ -303,12 +332,12 @@ impl Drop for WithdrawalWaiter<'_> {
 
 #[rutis::service]
 impl InputQueue {
-    /// Withdraws a held input, optionally replacing it with a Steer candidate.
-    /// The candidate runs the Session's submit checks here, through
-    /// `submitChecksFace` by name: a part that reaches this operation directly
-    /// gets the same checks a submission does, so no caller can skip them.
     pub async fn withdraw(&self, command: InputWithdrawData) -> Result<WithdrawalOutcome> {
         self.withdraw_outcome(command).await
+    }
+
+    pub async fn update(&self, request: InputUpdateRequest) -> Result<InputUpdateOutcome> {
+        self.update_outcome(request).await
     }
 
     fn publish(&self, through: u64, queued: usize) {
@@ -366,11 +395,6 @@ impl InputQueue {
         }
         Ok(())
     }
-    /// Whether `input_id` is still pending: held by this queue and neither
-    /// consumed nor deleted (session-access §2). An id this queue does not
-    /// hold is not pending. The answer is this queue's state at
-    /// `publishedCutoff`, or at the published head this call captures, after
-    /// dispatch has consumed through that head.
     pub async fn pending(&self, request: PendingRequest) -> Result<PendingReply> {
         if request.input_id.is_empty() {
             return Err(AgentError::InvalidInput("inputId must not be empty".into()));
@@ -389,92 +413,231 @@ impl InputQueue {
         Ok(PendingReply { pending })
     }
 
-    /// Waits until dispatch consumed through `through`; a close or failure
-    /// answers what dispatch reached, as the holder's own read does.
     async fn wait_dispatched(&self, through: u64) -> Result<()> {
-        let mut dispatch = self.dispatcher.watch();
         let short = || {
             self.dispatcher
-                .failure()
-                .or_else(|| self.timeline.failure())
+                .dispatch()
+                .failure
+                .map(AgentError::from)
+                .or_else(|| self.timeline.failure().map(AgentError::from))
                 .unwrap_or_else(|| AgentError::Closed("InputQueue".into()))
         };
-        loop {
-            if let Some(error) = self.dispatcher.failure() {
-                return Err(error);
-            }
-            if self.dispatcher.sequence() >= through {
-                return Ok(());
-            }
-            tokio::select! {
-                _ = self.lifecycle.cancelled() => {
-                    return match self.dispatcher.sequence() >= through {
-                        true => Ok(()),
-                        false => Err(self.dispatcher.failure().or_else(|| self.timeline.failure()).unwrap_or_else(|| AgentError::Closed("InputQueue".into()))),
-                    };
-                }
-                result = dispatch.changed() => {
-                    if result.is_err() {
-                        return match self.dispatcher.sequence() >= through {
-                            true => Ok(()),
-                            false => Err(short()),
-                        };
-                    }
-                }
-            }
+        tokio::select! {
+            result = self.dispatcher.reached(through) => match result {
+                Ok(()) => Ok(()),
+                Err(fault) => Err(AgentError::from(fault)),
+            },
+            _ = self.lifecycle.cancelled() => match self.dispatcher.sequence() >= through {
+                true => Ok(()),
+                false => Err(short()),
+            },
         }
     }
 
-    /// Withdraws an input by its `input_id` and replies with this queue's
-    /// decision for the command. Only an accepted withdrawal adopts its
-    /// optional Steer candidate, atomically with the deletion.
-    /// A Steer result is committed; callers confirm publication before exposing a receipt.
-    /// Plain withdrawals wait for publication here.
-    ///
-    /// A Steer candidate runs the Session's submit checks here, through
-    /// `submitChecksFace` by name: a part that reaches this operation directly
-    /// gets the same checks a submission does, so no caller can skip them.
+    async fn run_submit_checks(
+        &self,
+        entry: SubmitEntry,
+        mode: InputMode,
+        user: &mut Option<UserInput>,
+    ) -> Result<Vec<SubmitWarning>> {
+        let check = SubmitCheckRequest {
+            entry,
+            branch_id: self.timeline.branch_id(),
+            user: user.clone(),
+            mode,
+        };
+        let answer = self
+            .checks
+            .check(check, cancelled_on(&self.lifecycle))
+            .await
+            .map_err(|error| match error {
+                SubmitCheckError::Blocked { message } => AgentError::InputBlocked(message),
+                SubmitCheckError::Interrupted { message } => AgentError::Cancelled(message),
+                SubmitCheckError::Closed { message } => AgentError::Reloading(message),
+            })?;
+        *user = answer.user;
+        Ok(answer.warnings)
+    }
+
+    async fn update_outcome(&self, request: InputUpdateRequest) -> Result<InputUpdateOutcome> {
+        if request.input_id.is_empty() {
+            return Err(AgentError::InvalidInput("inputId must not be empty".into()));
+        }
+        if !request.user.has_operator_content() {
+            return Err(AgentError::InvalidInput(
+                "user input content must not be empty".into(),
+            ));
+        }
+        let candidate = InputMessageData {
+            user: Some(request.user),
+            mode: Some(InputMode::Queue),
+            ..Default::default()
+        };
+        candidate
+            .validate()
+            .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
+        let mut updated_user = candidate.user;
+
+        let _guard = tokio::select! {
+            biased;
+            _ = self.lifecycle.cancelled() => return Err(AgentError::Closed("InputQueue".into())),
+            guard = self.update_gate.lock() => guard,
+        };
+
+        self.wait_dispatched(self.timeline.sequence()).await?;
+        let target_sequence = {
+            let state = self.state.lock().unwrap();
+            let Some(suffix) = state.held_queue_suffix(&request.input_id) else {
+                return Ok(InputUpdateOutcome {
+                    update: InputUpdate::NotHeld,
+                    warnings: Vec::new(),
+                });
+            };
+            suffix[0].1
+        };
+        let target_original = self
+            .load_original(&request.input_id, target_sequence)
+            .await?;
+        if !target_original
+            .user
+            .as_ref()
+            .is_some_and(UserInput::has_operator_content)
+        {
+            return Err(AgentError::InvalidInput(
+                "cannot update a non-operator input".into(),
+            ));
+        }
+        let mut loaded = HashMap::from([(request.input_id.clone(), target_original)]);
+
+        let warnings = self
+            .run_submit_checks(SubmitEntry::Submit, InputMode::Queue, &mut updated_user)
+            .await?;
+
+        let (new_id, new_sequence, last_sequence) = loop {
+            self.wait_dispatched(self.timeline.sequence()).await?;
+            let missing: Vec<(String, u64)> = {
+                let state = self.state.lock().unwrap();
+                let Some(suffix) = state.held_queue_suffix(&request.input_id) else {
+                    return Ok(InputUpdateOutcome {
+                        update: InputUpdate::NotHeld,
+                        warnings: Vec::new(),
+                    });
+                };
+                suffix
+                    .into_iter()
+                    .filter(|(id, _)| !loaded.contains_key(id))
+                    .collect()
+            };
+            for (id, sequence) in missing {
+                let original = self.load_original(&id, sequence).await?;
+                loaded.insert(id, original);
+            }
+
+            let mut state = self.state.lock().unwrap();
+            let Some(suffix) = state.held_queue_suffix(&request.input_id) else {
+                return Ok(InputUpdateOutcome {
+                    update: InputUpdate::NotHeld,
+                    warnings: Vec::new(),
+                });
+            };
+            if suffix.iter().any(|(id, _)| !loaded.contains_key(id)) {
+                continue;
+            }
+
+            let mut deleted_ids = Vec::with_capacity(suffix.len());
+            let mut drafts = Vec::with_capacity(suffix.len() * 2);
+            for (index, (id, _)) in suffix.into_iter().enumerate() {
+                let original = loaded.get(&id).expect("loaded held input");
+                if index == 0 {
+                    deleted_ids.push(id);
+                    drafts.push(
+                        EventKind::InputMessage(InputMessageData {
+                            submission_id: None,
+                            user: updated_user.clone(),
+                            blocks: original.blocks.clone(),
+                            mode: Some(InputMode::Queue),
+                            web_search: original.web_search,
+                            handover: None,
+                        })
+                        .into(),
+                    );
+                } else if original
+                    .user
+                    .as_ref()
+                    .is_some_and(UserInput::has_operator_content)
+                {
+                    deleted_ids.push(id);
+                    drafts.push(
+                        EventKind::InputMessage(InputMessageData {
+                            submission_id: None,
+                            user: original.user.clone(),
+                            blocks: original.blocks.clone(),
+                            mode: Some(InputMode::Queue),
+                            web_search: original.web_search,
+                            handover: None,
+                        })
+                        .into(),
+                    );
+                }
+            }
+            for input_id in &deleted_ids {
+                drafts.push(
+                    EventKind::InputDeleted(InputDeletedData {
+                        input_id: input_id.clone(),
+                    })
+                    .into(),
+                );
+            }
+            let events = self.timeline.append_batch(drafts)?;
+            let removed: std::collections::HashSet<&str> =
+                deleted_ids.iter().map(String::as_str).collect();
+            state
+                .entries
+                .retain(|entry| !removed.contains(entry.id.as_str()));
+            state.queued -= deleted_ids.len();
+            let replacement = &events[0];
+            let last = events.last().expect("nonempty update batch").sequence;
+            break (replacement.id.clone(), replacement.sequence, last);
+        };
+
+        let unknown = || {
+            AgentError::PublicationUnknown(format!(
+                "update {last_sequence} was accepted, but its outcome was not published; check the input after recovery"
+            ))
+        };
+        tokio::select! {
+            result = self.timeline.published(last_sequence) => {
+                if result.is_err() {
+                    return Err(unknown());
+                }
+            }
+            _ = self.lifecycle.cancelled() => {
+                if self.timeline.sequence() < last_sequence {
+                    return Err(unknown());
+                }
+            }
+        }
+        let _ = self.wait_dispatched(last_sequence).await;
+        Ok(InputUpdateOutcome {
+            update: InputUpdate::Updated {
+                input_id: new_id,
+                sequence: new_sequence,
+            },
+            warnings,
+        })
+    }
+
     async fn withdraw_outcome(&self, mut request: InputWithdrawData) -> Result<WithdrawalOutcome> {
         let mut warnings = Vec::new();
         if let Some(steer) = request.steer.as_mut() {
             steer
                 .validate()
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
-            let check = SubmitCheckRequest {
-                entry: SubmitEntry::Steer,
-                branch_id: self.timeline.branch_id(),
-                user: steer.user.clone(),
-                mode: InputMode::Steer,
-            };
-            let reply = self
-                .scope
-                .call(dim_agent_runtime::SessionCall::new(
-                    "submitChecksFace",
-                    "check",
-                    vec![
-                        serde_json::to_value(&check)
-                            .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?,
-                    ],
-                ))
+            warnings = self
+                .run_submit_checks(SubmitEntry::Steer, InputMode::Steer, &mut steer.user)
                 .await?;
-            match serde_json::from_value(reply.unwrap_or_default())
-                .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?
-            {
-                SubmitDecision::Block { message } => {
-                    return Err(AgentError::InputBlocked(message));
-                }
-                SubmitDecision::Proceed {
-                    blocks,
-                    warnings: raised,
-                } => {
-                    append_blocks(&mut steer.user, blocks);
-                    warnings = raised;
-                }
-            }
         }
         let (withdrawal, replacement) = self.withdraw_commit(request).await?;
-        // The warnings describe the replacement this call wrote, so a reply
-        // that wrote none carries neither (A.4, Hooks A.6.2).
         let warnings = if replacement.is_some() {
             warnings
         } else {
@@ -491,35 +654,48 @@ impl InputQueue {
             .validate_external()
             .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
         let drafts = vec![EventKind::InputWithdraw(command).into()];
-        let mut waiter = None;
-        let appended = self.timeline.append_batch_registered(drafts, |events| {
-            self.answers
-                .lock()
-                .unwrap()
-                .insert(events[0].sequence, None);
-            waiter = Some(WithdrawalWaiter {
-                queue: self,
-                sequence: events[0].sequence,
-            });
-            Ok(())
-        });
-        let _waiter = waiter;
-        let events = appended?;
-        let sequence = events[0].sequence;
+        let sequence = {
+            // The answer slot is added under the lock the dispatch handler
+            // takes, so the handler finds it once the withdrawal publishes.
+            let mut answers = self.answers.lock().unwrap();
+            let events = self.timeline.append_batch(drafts)?;
+            answers.insert(events[0].sequence, None);
+            events[0].sequence
+        };
+        let _waiter = WithdrawalWaiter {
+            queue: self,
+            sequence,
+        };
         let unknown = || {
             AgentError::PublicationUnknown(format!(
                 "withdrawal {sequence} was accepted, but its outcome was not published; check the input after recovery"
             ))
         };
-        let mut publication = self.timeline.watch();
         loop {
             let answered = self.answered.notified();
-            {
+            tokio::pin!(answered);
+            answered.as_mut().enable();
+            let waiting_publish = {
                 let answers = self.answers.lock().unwrap();
-                if let Some(Some((published, answer))) = answers.get(&sequence)
-                    && (answer.1.is_some() || self.timeline.sequence() >= *published)
-                {
-                    return Ok(answer.clone());
+                match answers.get(&sequence) {
+                    Some(Some((published, answer)))
+                        if answer.1.is_some() || self.timeline.sequence() >= *published =>
+                    {
+                        return Ok(answer.clone());
+                    }
+                    Some(Some((published, answer))) => Some((*published, answer.clone())),
+                    _ => None,
+                }
+            };
+            if let Some((published, answer)) = waiting_publish {
+                tokio::select! {
+                    result = self.timeline.published(published) => match result {
+                        Ok(()) => return Ok(answer),
+                        Err(_) => return Err(unknown()),
+                    },
+                    _ = self.lifecycle.cancelled() => {
+                        return Err(unknown());
+                    }
                 }
             }
             if self.timeline.failure().is_some() {
@@ -527,8 +703,10 @@ impl InputQueue {
             }
             tokio::select! {
                 _ = answered => {}
-                result = publication.changed() => {
-                    result.map_err(|_| unknown())?;
+                result = self.timeline.published(u64::MAX) => {
+                    if result.is_err() {
+                        return Err(unknown());
+                    }
                 }
                 _ = self.lifecycle.cancelled() => {
                     return Err(unknown());
@@ -542,7 +720,7 @@ pub struct InputQueuePlugin {
     queue: Key<InputQueue>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
-    scope: Key<dim_agent_runtime::SessionScope>,
+    checks: Key<SubmitChecks>,
 }
 impl InputQueuePlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
@@ -551,7 +729,7 @@ impl InputQueuePlugin {
             queue: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
-            scope: names.key()?,
+            checks: names.key()?,
         })
     }
 }
@@ -563,23 +741,24 @@ impl DynPlugin for InputQueuePlugin {
         vec![
             self.timeline.erase(),
             self.dispatcher.erase(),
-            self.scope.erase(),
+            self.checks.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
-            let scope = ctx.require_at(&self.scope)?;
+            let checks = ctx.require_at(&self.checks)?;
             let queue = Arc::new(InputQueue {
                 state: Mutex::new(QueueState::default()),
                 observable: Arc::new(StateCell::new(InputSnapshot::default())),
                 pending_snapshot: Mutex::new(None),
-                scope,
+                checks,
                 timeline,
                 dispatcher: dispatcher.clone(),
                 answers: Mutex::new(HashMap::new()),
                 answered: tokio::sync::Notify::new(),
+                update_gate: tokio::sync::Mutex::new(()),
                 lifecycle: ctx.cancellation_token(),
             });
             let owner = queue.clone();
@@ -614,9 +793,6 @@ impl DynPlugin for InputQueuePlugin {
                 )
                 .await?;
             ctx.provide_at(self.state.clone(), queue.observable.clone())?;
-            // The same face in the instance this copy runs in: the exposer
-            // serves a service type there as its name, which a `lineCall`
-            // reaches.
             ctx.provide_at(
                 rutis::host::Key::<InputQueue>::of().instance(rutis::host::CtxHost::instance(ctx)),
                 queue.clone(),
@@ -627,19 +803,13 @@ impl DynPlugin for InputQueuePlugin {
     }
 }
 
-/// The Session method namespace InputQueue provides through `sessionMethods`.
 pub const INPUT_METHODS: &str = "session.input";
 
-/// The operator-input entry that asks the submit checks (Hooks A.6.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SubmitEntry {
-    /// Rpc `session.submit`.
     Submit,
-    /// Rpc `session.branch_create`, whose prompt becomes the branch's first
-    /// input.
     Branch,
-    /// `session.input.withdraw` with `steer`.
     Steer,
 }
 impl SubmitEntry {
@@ -652,177 +822,277 @@ impl SubmitEntry {
     }
 }
 
-/// The input an entry is about to write, as its checks see it (Hooks A.6.2).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubmitCheckRequest {
     pub entry: SubmitEntry,
     pub branch_id: String,
-    /// The operator's own content; `session.branch_create` passes the prompt.
     pub user: Option<UserInput>,
     pub mode: InputMode,
 }
 
-/// What one check decided for the input (Hooks A.6.2).
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SubmitCheckReply {
-    /// The input may be written; these contexts go after the operator's own
-    /// content, in name order. `warnings` are for the caller to show, never
-    /// for the model: work the check did not do, which is not a block.
     Proceed {
         blocks: Vec<String>,
         warnings: Vec<String>,
     },
-    /// The input must not be written; the message is the caller's error.
-    Block { message: String },
-}
-
-/// What the table decided for the input (Hooks A.6.2): every check that ran,
-/// combined in name order. A block ends the table's work and carries neither
-/// blocks nor warnings.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum SubmitDecision {
-    /// The input may be written.
-    Proceed {
-        blocks: Vec<String>,
-        warnings: Vec<SubmitWarning>,
+    Block {
+        message: String,
     },
-    /// The input must not be written; the message is the caller's error.
-    Block { message: String },
 }
 
-/// The check-only face of [`SubmitChecks`], the name `submitChecksFace` a
-/// branch resolves: it exposes `check` and no `register`, so reaching it by
-/// name cannot add a check. The registry itself stays a Session part's own
-/// table.
-#[derive(Clone)]
-pub struct SubmitChecksFace(Arc<SubmitChecks>);
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitCheckAnswer {
+    pub user: Option<UserInput>,
+    pub warnings: Vec<SubmitWarning>,
+}
 
-#[rutis::service(name = "submitChecksFace")]
-impl SubmitChecksFace {
-    /// Runs every registered check for `request` and answers its decision.
-    ///
-    /// The token the checks receive is cancelled when this future is dropped,
-    /// so a check ends with the call that asked for it. A caller that
-    /// disconnects cancels nothing (session-boundary A.1) and the check runs to
-    /// completion; an interruption of the entry's own call drops this call and
-    /// ends the check, and nothing is written (Hooks A.6.2).
-    pub async fn check(
-        &self,
-        request: SubmitCheckRequest,
-    ) -> std::result::Result<SubmitDecision, AgentError> {
-        let cancel = CancellationToken::new();
-        let _finish = cancel.clone().drop_guard();
-        self.0
-            .check(&request, &cancel)
-            .await
-            .map_err(|_| AgentError::Cancelled("checks were interrupted".into()))
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SubmitCheckError {
+    #[error("{message}")]
+    Blocked { message: String },
+    #[error("{message}")]
+    Interrupted { message: String },
+    #[error("{message}")]
+    Closed { message: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SubmitCheckRegistrationError {
+    #[error("submit check {name} is registered already")]
+    Duplicate { name: String },
+    #[error("{message}")]
+    Invalid { message: String },
+    #[error("{message}")]
+    Closed { message: String },
+}
+
+#[derive(Clone)]
+pub struct CheckCancelled {
+    token: CancellationToken,
+}
+
+impl CheckCancelled {
+    pub fn new(token: CancellationToken) -> Self {
+        Self { token }
+    }
+
+    pub fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+
+    pub async fn cancelled(&self) {
+        self.token.cancelled().await;
     }
 }
 
-/// A check of operator input, registered with [`SubmitChecks`] by the part
-/// that answers it. An error is no opinion and counts as proceed.
-pub trait CheckSubmission: Send + Sync + 'static {
-    fn check(
+impl serde::Serialize for CheckCancelled {
+    fn serialize<S: serde::Serializer>(
         &self,
-        request: SubmitCheckRequest,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, SubmitCheckReply>;
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let token = self.token.clone();
+        let dynamic =
+            rutis_bridge::session::Dynamic(rutis_bridge::session::Value::callback(move |_| {
+                let token = token.clone();
+                Ok(rutis_bridge::session::Value::future(async move {
+                    token.cancelled().await;
+                    Ok(rutis_bridge::session::Value::Undefined)
+                }))
+            }));
+        dynamic.serialize(serializer)
+    }
 }
 
-/// The entry's own call was interrupted; the input must not be written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CheckInterrupted;
+type CheckCallback = Arc<
+    dyn Fn(
+            SubmitCheckRequest,
+            CheckCancelled,
+        ) -> BoxFuture<'static, std::result::Result<SubmitCheckReply, HostError>>
+        + Send
+        + Sync,
+>;
 
-/// The Session table of submit checks (Hooks A.6.2), provided by InputQueue's
-/// Session part. Session parts register checks with it while they run, and
-/// the operator-input entries call them before writing anything. No check is
-/// registered unless a part registers one, and then the entries write
-/// unchecked.
 #[derive(Clone, Default)]
 pub struct SubmitChecks {
-    checks: Arc<Registrations<Arc<dyn CheckSubmission>>>,
+    checks: Arc<Registrations<CheckCallback>>,
+    closed: CancellationToken,
 }
+
 impl SubmitChecks {
-    /// Registers `check` under `name` on behalf of the part that owns `ctx`,
-    /// until that part unloads. A second check of the same name fails.
+    fn with_closing(closed: CancellationToken) -> Self {
+        Self {
+            checks: Arc::default(),
+            closed,
+        }
+    }
+}
+
+#[rutis::service]
+impl SubmitChecks {
     pub fn register(
         &self,
         ctx: &Ctx,
-        name: &str,
-        check: Arc<dyn CheckSubmission>,
-    ) -> std::result::Result<(), Error> {
-        self.checks.register(ctx, name, check).map(|_| ())
+        name: String,
+        check: impl Fn(
+            SubmitCheckRequest,
+            CheckCancelled,
+        ) -> BoxFuture<'static, std::result::Result<SubmitCheckReply, HostError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> std::result::Result<(), SubmitCheckRegistrationError> {
+        if self.closed.is_cancelled() {
+            return Err(SubmitCheckRegistrationError::Closed {
+                message: "submit checks are closed".into(),
+            });
+        }
+        if name.is_empty() {
+            return Err(SubmitCheckRegistrationError::Invalid {
+                message: "submit check name must not be empty".into(),
+            });
+        }
+        self.checks
+            .register(ctx, name.clone(), Arc::new(check))
+            .map(|_| ())
+            .map_err(|error| match error.kind() {
+                Some(ErrorKind::PluginFailed(_)) => {
+                    SubmitCheckRegistrationError::Duplicate { name }
+                }
+                _ => SubmitCheckRegistrationError::Closed {
+                    message: error.to_string(),
+                },
+            })
     }
 
-    /// Calls each registered check in name order. The first block in name
-    /// order is the answer; otherwise every check's blocks and warnings are
-    /// returned in name order. `Err` means the entry's own call was
-    /// interrupted while a check ran, and nothing may be written.
     pub async fn check(
         &self,
-        request: &SubmitCheckRequest,
-        cancel: &CancellationToken,
-    ) -> std::result::Result<SubmitDecision, CheckInterrupted> {
-        let mut blocks = Vec::new();
-        let mut warnings = Vec::new();
-        for registration in self.checks.all() {
-            if cancel.is_cancelled() {
-                return Err(CheckInterrupted);
-            }
-            match registration
-                .value
-                .check(request.clone(), cancel.clone())
+        request: SubmitCheckRequest,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<SubmitCheckAnswer, SubmitCheckError> {
+        if self.closed.is_cancelled() {
+            return Err(SubmitCheckError::Closed {
+                message: "submit checks are closed".into(),
+            });
+        }
+        let mut wait = cancelled();
+        let already_cancelled =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(wait.as_mut().poll(cx).is_ready()))
+                .await;
+        if already_cancelled {
+            return Err(SubmitCheckError::Interrupted {
+                message: "submit checks were interrupted".into(),
+            });
+        }
+        let cancel = self.closed.child_token();
+        let _finish = cancel.clone().drop_guard();
+        let run = async {
+            let mut blocks = Vec::new();
+            let mut warnings = Vec::new();
+            for registration in self.checks.all() {
+                if self.closed.is_cancelled() {
+                    return Err(SubmitCheckError::Closed {
+                        message: "submit checks are closed".into(),
+                    });
+                }
+                if cancel.is_cancelled() {
+                    return Err(SubmitCheckError::Interrupted {
+                        message: "submit checks were interrupted".into(),
+                    });
+                }
+                match (registration.value)(
+                    request.clone(),
+                    CheckCancelled::new(cancel.child_token()),
+                )
                 .await
-            {
-                Ok(SubmitCheckReply::Proceed {
-                    blocks: added,
-                    warnings: raised,
-                }) => {
-                    for block in added {
-                        // A context lands after the operator's own content, so
-                        // index 1 is the first place one may go; anything else
-                        // would be read as the operator's words (A.6.2).
-                        if !markup::runtime_context(1, &block) {
-                            tracing::warn!(
-                                check = %registration.name,
-                                "submit check context dropped: it is not a runtime marker element"
-                            );
-                            continue;
+                {
+                    Ok(SubmitCheckReply::Proceed {
+                        blocks: added,
+                        warnings: raised,
+                    }) => {
+                        for block in added {
+                            if !markup::runtime_context(1, &block) {
+                                tracing::warn!(
+                                    check = %registration.name,
+                                    "submit check context dropped: it is not a runtime marker element"
+                                );
+                                continue;
+                            }
+                            blocks.push(block);
                         }
-                        blocks.push(block);
+                        warnings.extend(raised.into_iter().map(|message| SubmitWarning {
+                            check: registration.name.clone(),
+                            message,
+                        }));
                     }
-                    warnings.extend(raised.into_iter().map(|message| SubmitWarning {
-                        check: registration.name.clone(),
-                        message,
-                    }));
+                    Ok(SubmitCheckReply::Block { message }) => {
+                        if self.closed.is_cancelled() {
+                            return Err(SubmitCheckError::Closed {
+                                message: "submit checks are closed".into(),
+                            });
+                        }
+                        if cancel.is_cancelled() {
+                            return Err(SubmitCheckError::Interrupted {
+                                message: "submit checks were interrupted".into(),
+                            });
+                        }
+                        return Err(SubmitCheckError::Blocked { message });
+                    }
+                    Err(_) if self.closed.is_cancelled() => {
+                        return Err(SubmitCheckError::Closed {
+                            message: "submit checks are closed".into(),
+                        });
+                    }
+                    Err(_) if cancel.is_cancelled() => {
+                        return Err(SubmitCheckError::Interrupted {
+                            message: "submit checks were interrupted".into(),
+                        });
+                    }
+                    Err(_) => {}
                 }
-                Ok(SubmitCheckReply::Block { message }) => {
-                    return Ok(SubmitDecision::Block { message });
-                }
-                Err(_) if cancel.is_cancelled() => return Err(CheckInterrupted),
-                Err(_) => {}
             }
+            if self.closed.is_cancelled() {
+                return Err(SubmitCheckError::Closed {
+                    message: "submit checks are closed".into(),
+                });
+            }
+            if cancel.is_cancelled() {
+                return Err(SubmitCheckError::Interrupted {
+                    message: "submit checks were interrupted".into(),
+                });
+            }
+            let mut user = request.user;
+            match request.entry {
+                SubmitEntry::Branch => {
+                    if !blocks.is_empty() {
+                        tracing::warn!(
+                            contexts = blocks.len(),
+                            "submit check contexts dropped: a branch's first input is its prompt"
+                        );
+                    }
+                }
+                SubmitEntry::Submit | SubmitEntry::Steer => place_blocks(&mut user, blocks),
+            }
+            Ok(SubmitCheckAnswer { user, warnings })
+        };
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = &mut wait => {
+                cancel.cancel();
+                run.await
+            }
+            result = &mut run => result,
         }
-        if cancel.is_cancelled() {
-            return Err(CheckInterrupted);
-        }
-        Ok(SubmitDecision::Proceed { blocks, warnings })
     }
 }
 
-/// Appends the checks' contexts after the operator's own content (Hooks
-/// A.6.2); an input without operator content takes none. A context placed
-/// there would be the input's first block, which every reader takes for the
-/// operator's words.
-///
-/// Each block must be one runtime marker element
-/// (`dim_agent_types::markup::runtime_context`), which is the producer's
-/// precondition: a block that is not one is dropped with a diagnostic instead
-/// of appended, because both readers would take it for the operator's words.
-pub fn append_blocks(user: &mut Option<UserInput>, blocks: Vec<String>) {
+fn place_blocks(user: &mut Option<UserInput>, blocks: Vec<String>) {
     let Some(user) = user.as_mut().filter(|user| user.has_operator_content()) else {
         if !blocks.is_empty() {
             tracing::warn!("submit check contexts dropped: the input has no operator content");
@@ -830,9 +1100,6 @@ pub fn append_blocks(user: &mut Option<UserInput>, blocks: Vec<String>) {
         return;
     };
     for text in blocks {
-        // The submit-check table decides this drop for every in-tree entry;
-        // the gate here guards a caller that appends blocks without going
-        // through the table.
         if !markup::runtime_context(user.content.len(), &text) {
             tracing::warn!("submit check context dropped: it is not a runtime marker element");
             continue;
@@ -843,25 +1110,30 @@ pub fn append_blocks(user: &mut Option<UserInput>, blocks: Vec<String>) {
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateParams {
+    #[serde(rename = "sessionId")]
+    _session_id: String,
+    branch_id: String,
+    input_id: String,
+    user: UserInput,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WithdrawParams {
-    /// Read by Rpc to route the call; the provider already serves this Session.
     #[serde(rename = "sessionId")]
     _session_id: String,
     branch_id: String,
     input_id: String,
     #[serde(default)]
     reason: Option<String>,
-    /// Replacement content adopted only when withdrawal is accepted.
     #[serde(default)]
     steer: Option<UserInput>,
     #[serde(default, deserialize_with = "crate::host::optional_non_null")]
     steer_sequence: Option<u64>,
 }
 
-/// Serves `session.input.withdraw` for every branch of its Session through
-/// the branch's InputQueue, so Rpc names no owning service.
 pub struct InputMethodsPlugin {
-    session: rutis::host::InstanceId,
     tree: Key<TimelineTree>,
     scope: Key<SessionScope>,
     methods: Key<SessionMethods>,
@@ -871,7 +1143,6 @@ pub struct InputMethodsPlugin {
 impl InputMethodsPlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
         Ok(Self {
-            session: names.instance(dim_agent_runtime::SESSION_GROUP)?,
             tree: names.key()?,
             scope: names.key()?,
             methods: names.key()?,
@@ -896,29 +1167,23 @@ impl DynPlugin for InputMethodsPlugin {
             let scope = ctx.require_at(&self.scope)?;
             let methods = ctx.require_at(&self.methods)?;
             let files = self.files.as_ref().and_then(|key| ctx.get_at(key));
-            let checks = Arc::new(SubmitChecks::default());
-            ctx.provide_at(self.checks.clone(), checks.clone())?;
-            // The check-only face a branch resolves by name, over this
-            // generation's table: the generation that provided the table owns
-            // the face, so a reload cannot leave branches reading an unloaded
-            // generation's checks.
-            ctx.provide_at(
-                rutis::host::Key::<SubmitChecksFace>::of().instance(self.session),
-                Arc::new(SubmitChecksFace(checks.clone())),
-            )?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key_in("submitChecks", self.session),
-                checks.clone(),
-            )?;
-            methods.register(
+            let checks = Arc::new(SubmitChecks::with_closing(ctx.cancellation_token()));
+            ctx.provide_at(self.checks.clone(), checks)?;
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 INPUT_METHODS,
                 vec![
                     MethodDecl::new("session.input.withdraw", true, Interruption::Report),
+                    MethodDecl::new("session.input.update", true, Interruption::Report),
                     MethodDecl::new("session.input.pending", false, Interruption::Report),
                 ],
                 Arc::new(move |call, cancel, _| {
-                    let MethodCall { method, params: value, .. } = call;
+                    let MethodCall {
+                        method,
+                        params: value,
+                        ..
+                    } = call;
                     let tree = tree.clone();
                     let scope = scope.clone();
                     let files = files.clone();
@@ -926,9 +1191,52 @@ impl DynPlugin for InputMethodsPlugin {
                         if method == "session.input.pending" {
                             return pending::read(&tree, value, &cancel).await;
                         }
+                        if method == "session.input.update" {
+                            let p: UpdateParams = params(value)?;
+                            SessionFiles::validate_uploads(
+                                files.as_deref(),
+                                &scope.session_id(),
+                                &p.user.content,
+                                &cancel,
+                            )
+                            .await?;
+                            SessionFiles::validate_images(
+                                files.as_deref(),
+                                &scope.session_id(),
+                                &p.user.content,
+                                &cancel,
+                            )
+                            .await?;
+                            let update = scope.line_call(LineCall::new(
+                                p.branch_id,
+                                "inputQueue",
+                                "update",
+                                vec![
+                                    serde_json::to_value(InputUpdateRequest {
+                                        input_id: p.input_id,
+                                        user: p.user,
+                                    })
+                                    .expect("an update request is data"),
+                                ],
+                            ));
+                            let outcome: InputUpdateOutcome = serde_json::from_value(
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+                                    reply = update => reply?,
+                                }
+                                .unwrap_or_default(),
+                            )
+                            .map_err(|error| RpcError::app(-32603, "update", error.to_string()))?;
+                            return reply(outcome);
+                        }
                         let p: WithdrawParams = params(value)?;
                         let (user, web_search) = match (p.steer, p.steer_sequence) {
-                            (Some(_), Some(_)) => return Err(RpcError::invalid("steer and steerSequence are mutually exclusive")),
+                            (Some(_), Some(_)) => {
+                                return Err(RpcError::invalid(
+                                    "steer and steerSequence are mutually exclusive",
+                                ));
+                            }
                             (None, Some(sequence)) => {
                                 let original = tokio::select! {
                                     biased;
@@ -943,8 +1251,12 @@ impl DynPlugin for InputMethodsPlugin {
                         };
                         if let Some(user) = &user {
                             SessionFiles::validate_uploads(
-                                files.as_deref(), &scope.session_id(), &user.content, &cancel,
-                            ).await?;
+                                files.as_deref(),
+                                &scope.session_id(),
+                                &user.content,
+                                &cancel,
+                            )
+                            .await?;
                         }
                         let steer = user.map(|user| InputMessageData {
                             user: Some(user),
@@ -952,15 +1264,6 @@ impl DynPlugin for InputMethodsPlugin {
                             web_search,
                             ..Default::default()
                         });
-                        // The owner runs the submit checks for a Steer
-                        // candidate through `submitChecksFace`, so the RPC and
-                        // a part that reaches the operation directly meet one
-                        // set of checks. An interruption of this entry's own
-                        // call drops the withdrawal here, and with it the check
-                        // the owner asked for, so an interrupted entry leaves
-                        // the input held and the replacement unwritten
-                        // (Hooks A.6.2); a caller that merely disconnects
-                        // cancels nothing (session-boundary A.1).
                         let withdrawal = scope.line_call(LineCall::new(
                             p.branch_id.clone(),
                             "inputQueue",
@@ -986,9 +1289,6 @@ impl DynPlugin for InputMethodsPlugin {
                         let replacement = outcome.replacement;
                         let mut result = match outcome.withdrawal {
                             Withdrawal::Deleted { sequence } => {
-                                // A deletion the owner confirmed needs no
-                                // second check; one that carried a replacement
-                                // waits for the replacement's publication.
                                 if replacement.is_some() {
                                     let line = p.branch_id.clone();
                                     let confirmed = scope.line_call(LineCall::new(
@@ -999,14 +1299,11 @@ impl DynPlugin for InputMethodsPlugin {
                                     ));
                                     tokio::select! {
                                         result = confirmed => {
-                                            if result.is_err() { /* answered below */ }
+                                            let _ = result;
                                         }
                                         _ = cancel.cancelled() =>
                                             return Err(RpcError::interrupted()),
                                     }
-                                    // The write committed; a read that cannot
-                                    // say where publication stands leaves the
-                                    // caller the same answer as a late one.
                                     let unknown = |reason: String| {
                                         RpcError::app(
                                             -32000,
@@ -1043,9 +1340,6 @@ impl DynPlugin for InputMethodsPlugin {
                         };
                         if let Some(event) = replacement {
                             result["steer"] = serde_json::json!({"inputId": event.id, "sequence": event.sequence});
-                            // A warning describes the replacement this call
-                            // wrote; a withdrawal that wrote none carries
-                            // neither.
                             if !outcome.warnings.is_empty() {
                                 result["warnings"] = serde_json::json!(outcome.warnings);
                             }
@@ -1069,8 +1363,7 @@ mod tests {
     use std::sync::Mutex;
     use tokio::sync::Notify;
 
-    /// How a [`TestCheck`] answers; `Gate` records that it is running, then
-    /// waits for the token it was handed and reports that the token fired.
+    #[derive(Clone)]
     enum Answer {
         Proceed(Vec<String>),
         ProceedWith {
@@ -1081,83 +1374,68 @@ mod tests {
         Fail,
         Gate {
             entered: Arc<Notify>,
-            /// Set once the check saw its own token cancelled.
             cancelled: Arc<Mutex<bool>>,
         },
     }
 
-    /// One check: it records every call in its label, in call order, then
-    /// answers as told.
-    struct TestCheck {
-        label: &'static str,
-        log: Arc<Mutex<Vec<&'static str>>>,
-        answer: Answer,
-    }
-    impl CheckSubmission for TestCheck {
-        fn check(
-            &self,
-            _: SubmitCheckRequest,
-            cancel: CancellationToken,
-        ) -> HostFuture<'_, SubmitCheckReply> {
-            self.log.lock().unwrap().push(self.label);
-            match &self.answer {
-                Answer::Proceed(blocks) => {
-                    let blocks = blocks.clone();
-                    Box::pin(async move {
-                        Ok(SubmitCheckReply::Proceed {
-                            blocks,
-                            warnings: Vec::new(),
-                        })
-                    })
-                }
-                Answer::ProceedWith { blocks, warnings } => {
-                    let (blocks, warnings) = (blocks.clone(), warnings.clone());
-                    Box::pin(async move { Ok(SubmitCheckReply::Proceed { blocks, warnings }) })
-                }
-                Answer::Block(message) => {
-                    let message = message.clone();
-                    Box::pin(async move { Ok(SubmitCheckReply::Block { message }) })
-                }
-                Answer::Fail => Box::pin(async move { Err(HostError::failed("the check failed")) }),
-                Answer::Gate { entered, cancelled } => {
-                    let (entered, cancelled) = (entered.clone(), cancelled.clone());
-                    Box::pin(async move {
-                        entered.notify_one();
-                        cancel.cancelled().await;
-                        *cancelled.lock().unwrap() = true;
-                        Err(HostError::failed("cancelled while running"))
-                    })
-                }
-            }
-        }
-    }
-
-    fn request() -> SubmitCheckRequest {
+    fn request(user: Option<UserInput>) -> SubmitCheckRequest {
         SubmitCheckRequest {
             entry: SubmitEntry::Submit,
             branch_id: "main".into(),
-            user: None,
+            user,
             mode: InputMode::Queue,
         }
+    }
+
+    fn operator(text: &str) -> Option<UserInput> {
+        Some(UserInput {
+            content: vec![ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+        })
+    }
+
+    fn placed(text: &str, blocks: &[&str]) -> Option<UserInput> {
+        let mut user = operator(text).expect("operator content");
+        for block in marked(blocks) {
+            user.content.push(ContentBlock::Text { text: block });
+        }
+        Some(user)
     }
 
     fn check(
         log: &Arc<Mutex<Vec<&'static str>>>,
         label: &'static str,
         answer: Answer,
-    ) -> Arc<dyn CheckSubmission> {
-        Arc::new(TestCheck {
-            label,
-            log: log.clone(),
-            answer,
+    ) -> CheckCallback {
+        let log = log.clone();
+        Arc::new(move |_: SubmitCheckRequest, cancel: CheckCancelled| {
+            log.lock().unwrap().push(label);
+            let answer = answer.clone();
+            Box::pin(async move {
+                match answer {
+                    Answer::Proceed(blocks) => Ok(SubmitCheckReply::Proceed {
+                        blocks,
+                        warnings: Vec::new(),
+                    }),
+                    Answer::ProceedWith { blocks, warnings } => {
+                        Ok(SubmitCheckReply::Proceed { blocks, warnings })
+                    }
+                    Answer::Block(message) => Ok(SubmitCheckReply::Block { message }),
+                    Answer::Fail => Err(HostError::failed("the check failed")),
+                    Answer::Gate { entered, cancelled } => {
+                        entered.notify_one();
+                        cancel.cancelled().await;
+                        *cancelled.lock().unwrap() = true;
+                        Err(HostError::failed("cancelled while running"))
+                    }
+                }
+            })
         })
     }
-    /// A check that proceeds with one runtime marker context per text, as a
-    /// producer builds them (A.6.2).
     fn proceed(blocks: &[&str]) -> Answer {
         Answer::Proceed(blocks.iter().map(|block| marker(block)).collect())
     }
-    /// The same, with the check's own work that failed reported as warnings.
     fn proceed_with(blocks: &[&str], warnings: &[&str]) -> Answer {
         Answer::ProceedWith {
             blocks: blocks.iter().map(|block| marker(block)).collect(),
@@ -1167,20 +1445,16 @@ mod tests {
                 .collect(),
         }
     }
-    /// One context block, as a producer returns it: a single runtime marker
-    /// element (A.6.2).
     fn marker(text: &str) -> String {
         format!("<dim-hooks kind=\"prompt-submit\">{text}</dim-hooks>")
     }
-    /// The contexts of `blocks`, in the form a producer returns them.
     fn marked(blocks: &[&str]) -> Vec<String> {
         blocks.iter().map(|block| marker(block)).collect()
     }
 
-    /// A part that registers its checks on apply, as an owner does.
     struct ChecksPart {
         checks: Arc<SubmitChecks>,
-        entries: Vec<(&'static str, Arc<dyn CheckSubmission>)>,
+        entries: Vec<(&'static str, CheckCallback)>,
     }
     impl Plugin for ChecksPart {
         type Deps = ();
@@ -1189,7 +1463,11 @@ mod tests {
         }
         async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
             for (name, check) in &self.entries {
-                self.checks.register(ctx, name, check.clone())?;
+                let check = check.clone();
+                self.checks
+                    .register(ctx, (*name).to_owned(), move |request, cancelled| {
+                        check(request, cancelled)
+                    })?;
             }
             Ok(())
         }
@@ -1198,7 +1476,7 @@ mod tests {
     async fn mount(
         root: &Ctx,
         checks: &Arc<SubmitChecks>,
-        entries: Vec<(&'static str, Arc<dyn CheckSubmission>)>,
+        entries: Vec<(&'static str, CheckCallback)>,
     ) -> FiberView {
         let part = root.plugin(ChecksPart {
             checks: checks.clone(),
@@ -1209,8 +1487,6 @@ mod tests {
         part
     }
 
-    /// A.6.2: the checks run in name order; the first block answers and the
-    /// checks after it are not called.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn checks_run_in_name_order_and_the_first_block_answers() {
         let root = Ctx::root().unwrap();
@@ -1230,8 +1506,13 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Block {
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Err(SubmitCheckError::Blocked {
                 message: "no prompts".into()
             })
         );
@@ -1240,8 +1521,6 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: without a block every check's contexts come back, in name
-    /// order, and every check is called.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn proceeding_checks_add_their_blocks_in_name_order() {
         let root = Ctx::root().unwrap();
@@ -1258,9 +1537,14 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: marked(&["1", "2", "3"]),
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &["1", "2", "3"]),
                 warnings: Vec::new(),
             })
         );
@@ -1269,8 +1553,6 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: each warning names the check that raised it, and the table keeps
-    /// them in name order beside the contexts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn warnings_name_their_check_in_name_order() {
         let root = Ctx::root().unwrap();
@@ -1292,9 +1574,14 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: marked(&["1"]),
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &["1"]),
                 warnings: vec![
                     SubmitWarning {
                         check: "alpha".into(),
@@ -1311,9 +1598,6 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: a block that is not one runtime marker element is dropped here,
-    /// where the registration name is known, and is not a warning: it is a
-    /// producer defect, not work the check did not do.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_block_that_is_not_a_marker_is_dropped_and_is_no_warning() {
         let root = Ctx::root().unwrap();
@@ -1336,9 +1620,14 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: marked(&["kept"]),
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &["kept"]),
                 warnings: Vec::new(),
             })
         );
@@ -1346,8 +1635,6 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: a check that fails is no opinion; the other checks still run
-    /// and the entry proceeds.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_check_that_fails_counts_as_proceed() {
         let root = Ctx::root().unwrap();
@@ -1363,9 +1650,14 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: marked(&["b"]),
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &["b"]),
                 warnings: Vec::new(),
             })
         );
@@ -1374,7 +1666,6 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: a call already interrupted runs no check and reports it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_interrupted_call_runs_no_check() {
         let root = Ctx::root().unwrap();
@@ -1388,18 +1679,17 @@ mod tests {
         .await;
         let cancel = CancellationToken::new();
         cancel.cancel();
-        assert_eq!(
-            checks.check(&request(), &cancel).await,
-            Err(CheckInterrupted)
-        );
+        assert!(matches!(
+            checks
+                .check(request(operator("hi")), cancelled_on(&cancel))
+                .await,
+            Err(SubmitCheckError::Interrupted { .. })
+        ));
         assert!(log.lock().unwrap().is_empty());
         part.shutdown().await.unwrap();
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: interrupting the call while a check runs reaches the check
-    /// through its token, stops it and reports the interruption instead of a
-    /// proceed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_interrupted_call_stops_a_running_check() {
         let root = Ctx::root().unwrap();
@@ -1427,14 +1717,21 @@ mod tests {
         let running = tokio::spawn({
             let checks = checks.clone();
             let cancel = cancel.clone();
-            async move { checks.check(&request(), &cancel).await }
+            async move {
+                checks
+                    .check(request(operator("hi")), cancelled_on(&cancel))
+                    .await
+            }
         });
         entered.notified().await;
         cancel.cancel();
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), running)
             .await
             .expect("the interrupted call did not return");
-        assert_eq!(outcome.unwrap(), Err(CheckInterrupted));
+        assert!(matches!(
+            outcome.unwrap(),
+            Err(SubmitCheckError::Interrupted { .. })
+        ));
         assert!(
             *cancelled.lock().unwrap(),
             "the check did not see its token cancelled"
@@ -1443,13 +1740,11 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: a name belongs to one check; a second registration of the same
-    /// name fails, and the name is free once that part unloads.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_second_check_under_a_name_fails_until_its_part_unloads() {
         struct DuplicatePart {
             checks: Arc<SubmitChecks>,
-            second: Arc<Mutex<Option<bool>>>,
+            second: Arc<Mutex<Option<SubmitCheckRegistrationError>>>,
         }
         impl Plugin for DuplicatePart {
             type Deps = ();
@@ -1457,14 +1752,18 @@ mod tests {
                 "DuplicateChecks"
             }
             async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
-                let check: Arc<dyn CheckSubmission> = Arc::new(TestCheck {
-                    label: "dup",
-                    log: Arc::new(Mutex::new(Vec::new())),
-                    answer: proceed(&[]),
-                });
-                self.checks.register(ctx, "dup", check.clone())?;
-                *self.second.lock().unwrap() =
-                    Some(self.checks.register(ctx, "dup", check).is_err());
+                let first = check(&Arc::new(Mutex::new(Vec::new())), "dup", proceed(&[]));
+                let second = first.clone();
+                self.checks
+                    .register(ctx, "dup".to_owned(), move |request, cancelled| {
+                        first(request, cancelled)
+                    })?;
+                *self.second.lock().unwrap() = self
+                    .checks
+                    .register(ctx, "dup".to_owned(), move |request, cancelled| {
+                        second(request, cancelled)
+                    })
+                    .err();
                 Ok(())
             }
         }
@@ -1478,12 +1777,11 @@ mod tests {
         (&part).await.unwrap();
         assert_eq!(
             *second.lock().unwrap(),
-            Some(true),
+            Some(SubmitCheckRegistrationError::Duplicate { name: "dup".into() }),
             "a second duplicate name registered"
         );
         part.shutdown().await.unwrap();
 
-        // The unloaded part's registration is withdrawn, so the name is free.
         let log = Arc::new(Mutex::new(Vec::new()));
         let again = mount(
             &root,
@@ -1492,9 +1790,14 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: Vec::new(),
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &[]),
                 warnings: Vec::new(),
             })
         );
@@ -1503,8 +1806,6 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: unloading the registering part withdraws its checks; the entry
-    /// then writes unchecked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unloaded_part_withdraws_its_checks() {
         let root = Ctx::root().unwrap();
@@ -1520,16 +1821,26 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Block {
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Err(SubmitCheckError::Blocked {
                 message: "no prompts".into()
             })
         );
         part.shutdown().await.unwrap();
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: Vec::new(),
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &[]),
                 warnings: Vec::new(),
             })
         );

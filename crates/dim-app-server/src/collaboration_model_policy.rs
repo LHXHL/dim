@@ -1,10 +1,7 @@
-//! The user's subagent model policy (`docs/design/subagent-model-policy.md`):
-//! the `collaboration` Settings source Collaboration reads for each new member,
-//! and its process management owner.
 use crate::{
     methods::ManagementMethods,
     protocol::Empty,
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService},
+    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
@@ -16,14 +13,10 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
 
-/// Which model a new native Collaboration member uses. The document is the
-/// policy itself; user scope only, so no project file can set it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum ModelPolicy {
-    /// The requested profile's model, or the existing default.
     Agent {},
-    /// The model selection adopted by the requesting branch.
     Inherit {},
     Fixed {
         #[serde(deserialize_with = "closed_model")]
@@ -48,7 +41,6 @@ impl BusinessDocument for ModelPolicy {
     }
 }
 
-/// `ModelId` accepts unknown fields elsewhere; this closed source does not.
 fn closed_model<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ModelId, D::Error> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -92,10 +84,8 @@ fn error(error: SettingsError) -> RpcError {
     RpcError::app(-32000, kind, error.to_string())
 }
 
-/// Process owner of the `collaboration` source and its management methods,
-/// apart from Collaboration so it reloads without unloading Rpc.
 pub struct CollaborationModelPolicyPlugin {
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     methods: Key<ManagementMethods>,
 }
 impl CollaborationModelPolicyPlugin {
@@ -117,8 +107,9 @@ impl DynPlugin for CollaborationModelPolicyPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
-            settings.register::<ModelPolicy>(ctx)?;
-            methods.register(
+            crate::settings::register_typed::<ModelPolicy>(&settings, ctx)?;
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "collaboration",
                 [
@@ -145,10 +136,13 @@ impl DynPlugin for CollaborationModelPolicyPlugin {
                         match method.as_str() {
                             "collaboration.model_policy" => {
                                 let _: Empty = params(value)?;
-                                let snapshot = settings
-                                    .read::<ModelPolicy>(SettingsScope::User, &stopping)
-                                    .await
-                                    .map_err(error)?;
+                                let snapshot = crate::settings::read_typed::<ModelPolicy>(
+                                    &settings,
+                                    SettingsScope::User,
+                                    &stopping,
+                                )
+                                .await
+                                .map_err(error)?;
                                 reply(PolicyView {
                                     revision: snapshot.revision,
                                     policy: snapshot.document,
@@ -159,15 +153,15 @@ impl DynPlugin for CollaborationModelPolicyPlugin {
                                 if let Err(SettingsError::Invalid(reason)) = p.policy.validate() {
                                     return Err(RpcError::invalid(reason));
                                 }
-                                let snapshot = settings
-                                    .update(
-                                        SettingsScope::User,
-                                        &p.expected_revision,
-                                        p.policy,
-                                        &stopping,
-                                    )
-                                    .await
-                                    .map_err(error)?;
+                                let snapshot = crate::settings::replace_typed(
+                                    &settings,
+                                    SettingsScope::User,
+                                    &p.expected_revision,
+                                    p.policy,
+                                    &stopping,
+                                )
+                                .await
+                                .map_err(error)?;
                                 reply(Revision {
                                     revision: snapshot.revision,
                                 })

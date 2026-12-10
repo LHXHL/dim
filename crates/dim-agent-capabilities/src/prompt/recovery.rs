@@ -150,9 +150,6 @@ fn rank(position: &TimelinePosition, segments: &[(String, u64)]) -> Result<(usiz
     Ok((index, position.sequence))
 }
 
-/// Restricts `query` to rows strictly after `at` in prefix order: on `at`'s
-/// branch above its sequence, or on any segment after `at`'s segment. The
-/// mirror of `at_source`.
 fn after_source(
     timeline: &Timeline,
     query: &mut TimelineQuery,
@@ -163,7 +160,6 @@ fn after_source(
     if let Some((own, _)) = segments.last()
         && *own == at.branch_id
     {
-        // S is on this line's own branch, so everything after it is too.
         query.query.filter = Some(QueryFilter::And {
             conditions: vec![
                 query.query.filter.take().expect("source kind filter"),
@@ -217,16 +213,6 @@ fn after_source(
     Ok(())
 }
 
-/// The earliest change after the prefix's last request start that this line did
-/// not receive, or `None` when it received them all.
-///
-/// A request consumes every pending input when it starts, so every change at or
-/// before **S**, the last `turn/start`, was delivered. Only a change another
-/// line wrote after **S** can be undelivered, and the earliest such change is
-/// **E**. The changes after S are read and judged one page at a time, with one
-/// `consumed` call over that page's union of inputs, stopping at the first page
-/// that holds an undelivered change; each consumption query names at most
-/// `CONSUMPTION_IDS` ids.
 async fn earliest_undelivered(
     timeline: &Timeline,
     through: u64,
@@ -243,14 +229,11 @@ async fn earliest_undelivered(
     last_start.query.pick = Some(QueryPick::Last);
     last_start.page.as_mut().unwrap().limit = NonZeroU64::MIN;
     let Some(row) = last(timeline, last_start).await? else {
-        // Nothing has started a request, so nothing is consumed: every inherited
-        // change is undelivered, and the first one is the answer.
         return first_undelivered(timeline, through, None).await;
     };
     let [position] = <[_; 1]>::try_from(row).expect("request start position");
     let start: TimelinePosition = decode(position)?;
     if start.branch_id == timeline.branch_id() {
-        // Every inherited change precedes a request on the line itself.
         return Ok(None);
     }
     first_undelivered(timeline, through, Some(start)).await
@@ -278,9 +261,6 @@ async fn first_undelivered(
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("prompt changes after a request start")
         };
-        // Judge this page before reading the next one: a change is delivered
-        // when every input it names was consumed, and the first page that holds
-        // an undelivered one holds E.
         let mut changes = Vec::new();
         for row in rows {
             let [position, source_timeline, inputs] =
@@ -500,21 +480,8 @@ async fn scope_edges(
     ))
 }
 
-/// The most input ids one consumption query names.
-///
-/// The store turns each id into its own comparison inside a single expression,
-/// and SQLite bounds how deep an expression may nest, so a filter naming an
-/// unbounded list fails to prepare. A change can name many inputs and callers
-/// can pass many changes, so the list is split before it reaches the store.
 const CONSUMPTION_IDS: usize = 128;
 
-/// The `input/message` ids of `inputs` consumed in the chain up to `through`.
-///
-/// A change names the inputs written with it, and a block delivers the change
-/// to the request that consumes the block. A line that inherits the change
-/// through its prefix has delivered it only once every one of those inputs was
-/// consumed there. The ids are known before this runs, so the query names them
-/// and reads no other consumption.
 async fn consumed(
     timeline: &Timeline,
     inputs: &[String],
@@ -549,10 +516,6 @@ async fn consumed(
                     value: Value::String(input),
                 } = row.values.into_iter().next().expect("one consumption id")
                 else {
-                    // `InputConsumedData.input_id` is a required string, so an
-                    // event of this kind that decodes carries one. The
-                    // projection reads the stored body without decoding it, so a
-                    // row holding none names no input and delivers no change.
                     continue;
                 };
                 consumed.insert(input);
@@ -564,13 +527,6 @@ async fn consumed(
     Ok(consumed)
 }
 
-/// Whether `change` has been delivered to a line whose own branch is `branch`.
-///
-/// A change that names no input is either the reading line's own or delivered
-/// by the prefix's configuration, so it applies where it is found. One that
-/// names inputs and was written by another line applies only once every one of
-/// them was consumed in the prefix: an input never consumed leaves it
-/// undelivered, and so does one of them.
 pub(super) async fn delivered(
     timeline: &Timeline,
     branch: &str,
@@ -584,13 +540,6 @@ pub(super) async fn delivered(
     Ok(change.inputs.iter().all(|input| consumed.contains(input)))
 }
 
-/// The boundary a stored checkpoint row names, resolved from its own schema.
-///
-/// `SCHEMA` writes `changed_through`; `prompt-state/v1` wrote only
-/// `source_through`, so its boundary is the last change at or before that
-/// position. The candidate loop needs the boundary before it knows which row it
-/// will take, so the schema is resolved here and the result is reused for the
-/// row that is selected.
 async fn boundary_of(timeline: &Timeline, through: u64, row: &[QueryValue]) -> Result<Boundary> {
     let schema: String = decode(row[1].clone())?;
     match schema.as_str() {
@@ -628,15 +577,11 @@ async fn boundary_of(timeline: &Timeline, through: u64, row: &[QueryValue]) -> R
     }
 }
 
-/// A checkpoint row's boundary, whatever schema wrote it.
 struct Boundary {
     changed: Option<TimelinePosition>,
 }
 
 impl Projection {
-    /// Applies one source fact. `delivered` says whether a `prompt/changed`
-    /// reached this line: the caller answers it because the consumption query
-    /// it needs cannot run with the projection locked.
     fn apply(&mut self, id: &str, kind: &EventKind, position: TimelinePosition, delivered: bool) {
         let EventKind::PromptChanged(data) = kind else {
             if let EventKind::ContextConfigured(data) = kind {
@@ -645,11 +590,6 @@ impl Projection {
             self.snapshot.apply_kind(kind);
             return;
         };
-        // A change splits by delivery: a System entry is delivered by the
-        // prefix's configuration, so it takes effect where the fact is found;
-        // only the entries that render as blocks wait for their inputs. Only
-        // the changes that pass go into the snapshot - re-applying the whole
-        // event would put a gate-dropped entry back.
         let mut applied = Vec::new();
         for (index, change) in data.changes.iter().enumerate() {
             if !delivered && !self.system_change(change) {
@@ -679,15 +619,11 @@ impl Projection {
                 _ => {}
             }
         }
-        // A change is a consumed source whether or not it delivered entries:
-        // the suffix replay must not read it again.
         self.changed_through = Some(position);
         if !applied.is_empty() {
             self.snapshot
                 .changed(&data.timeline, &data.revision, &applied);
         } else {
-            // The boundary still moves: the revision names the change the
-            // state was read at, whether or not it delivered entries.
             self.snapshot.revision = Some(PromptReference {
                 timeline: data.timeline.clone(),
                 revision: data.revision.clone(),
@@ -695,9 +631,6 @@ impl Projection {
         }
     }
 
-    /// Whether `change` takes effect through the System prompt: a System entry
-    /// is already in the prefix's configuration, so it is delivered without an
-    /// input block.
     fn system_change(&self, change: &PromptChange) -> bool {
         match change {
             PromptChange::Set { entry } => entry.delivery == PromptDelivery::System,
@@ -770,19 +703,7 @@ impl Projection {
             )
             .into(),
         );
-        let expected: Vec<_> = drafts.iter().map(|draft| draft.kind.clone()).collect();
-        let events = owner.timeline.append_batch_registered(drafts, |events| {
-            if events
-                .iter()
-                .zip(&expected)
-                .any(|(event, expected)| event.kind != *expected)
-            {
-                return Err(AgentError::InvalidInput(
-                    "before changed Prompt retirement inputs or saved references".into(),
-                ));
-            }
-            Ok(())
-        })?;
+        let events = owner.timeline.append_batch(drafts)?;
         self.written_result = events.last().expect("prompt result").sequence;
         Ok(())
     }
@@ -853,7 +774,7 @@ impl Projection {
             },
             EventKind::BranchStart(_) => {
                 self.reset = Some(TimelinePosition {
-                    branch_id: owner.branch_phase.branch_id().clone(),
+                    branch_id: owner.branch_phase.identity().branch_id,
                     sequence,
                 });
                 for (scope, changed) in &mut self.scope_reads {
@@ -879,7 +800,7 @@ impl Projection {
                     id,
                     kind,
                     TimelinePosition {
-                        branch_id: owner.branch_phase.branch_id().clone(),
+                        branch_id: owner.branch_phase.identity().branch_id,
                         sequence,
                     },
                     true,
@@ -892,7 +813,7 @@ impl Projection {
                 id,
                 kind,
                 TimelinePosition {
-                    branch_id: owner.branch_phase.branch_id().clone(),
+                    branch_id: owner.branch_phase.identity().branch_id,
                     sequence,
                 },
                 delivered,
@@ -916,7 +837,7 @@ impl Projection {
             return Ok(());
         }
         let scope = PromptScope::Turn {
-            timeline: owner.branch_phase.branch_id().clone(),
+            timeline: owner.branch_phase.identity().branch_id,
             id: turn_id.into(),
         };
         if let Some(changed) = self.scope_reads.get_mut(&scope) {
@@ -935,7 +856,7 @@ impl Projection {
         } else {
             self.snapshot.turns.remove(turn_id);
             self.expire(&PromptScope::Turn {
-                timeline: owner.branch_phase.branch_id().clone(),
+                timeline: owner.branch_phase.identity().branch_id,
                 id: turn_id.into(),
             })
         };
@@ -974,23 +895,6 @@ impl Projection {
                 "data.source_through",
             ],
         );
-        // A line starts from the newest checkpoint positioned before its first
-        // undelivered change. A request consumes every pending input when it
-        // starts, so every change at or before the prefix's last `turn/start`
-        // was delivered; only a change another line wrote after it can be
-        // undelivered, and the earliest of those is `E`. The row taken is the
-        // newest one positioned before `E`, or the newest when there is no `E`.
-        // Its boundary then precedes every undelivered change, so all the
-        // changes it covers were delivered and nothing needs rejecting.
-        //
-        // Cost: one read for the last request start, then one page of changes
-        // after it and one `consumed` call over that page's inputs per page,
-        // stopping at the page that holds E; each consumption query names at
-        // most `CONSUMPTION_IDS` ids. So it grows with the inherited changes
-        // after the last request start that name inputs, one page at a time,
-        // and it stops at E. Ordinary chat has no such change after that start,
-        // so there it is still one read. Finally at most two candidate reads,
-        // the line's own row and then the chain's.
         let undelivered = earliest_undelivered(timeline, through).await?;
         let mut scope = TimelineQueryScope::Branch;
         let saved_row = loop {
@@ -999,14 +903,9 @@ impl Projection {
             at_source(timeline, &mut query, through, undelivered.as_ref())?;
             let Some(row) = last(timeline, query).await? else {
                 if scope == TimelineQueryScope::Branch && !timeline.ancestors().is_empty() {
-                    // The line has no checkpoint of its own: the chain's are
-                    // its candidates.
                     scope = TimelineQueryScope::Chain;
                     continue;
                 }
-                // Nothing predates the first undelivered change. The gated
-                // replay from nothing is right in both directions, a `Set` and
-                // a `Revoke` alike, so restore initializes.
                 break None;
             };
             let boundary = boundary_of(timeline, through, &row).await?;
@@ -1026,9 +925,6 @@ impl Projection {
             let position: TimelinePosition = decode(position)?;
             state.snapshot.revision = decode(revision)?;
             state.snapshot.system_revision = decode(system_revision)?;
-            // `boundary_of` resolved this from the row's schema before the row
-            // could be accepted; deriving it again here would ask the chain the
-            // same question twice for every restore.
             state.changed_through = boundary;
             let segments = timeline.segments(through)?;
             if state.snapshot.revision.is_some() != state.changed_through.is_some() {
@@ -1079,8 +975,6 @@ impl Projection {
                     let source: TimelinePosition = decode(values.next().expect("source position"))?;
                     let source_timeline = values.next().expect("change timeline");
                     let inputs = values.next().expect("change delivery inputs");
-                    // A change written before the field existed names no
-                    // input: it applies where it is found.
                     let inputs = match inputs {
                         QueryValue::Missing => Vec::new(),
                         inputs => decode(inputs)?,
@@ -1163,7 +1057,7 @@ impl Projection {
             };
             if rows.first().is_none_or(|row| row.values[0] != latest[0]) {
                 return Err(AgentError::InvalidInput(
-                    "Prompt references require explicit migration: stop the daemon, then run dimcode --migrate-prompt-references --database DB --session SESSION --branch BRANCH (docs/design/prompt-state-read.md)".into(),
+                    "Prompt references require explicit migration: stop the daemon, then run dimcode --migrate-prompt-references --database DB --session SESSION --branch BRANCH".into(),
                 ));
             }
         }
@@ -1381,10 +1275,6 @@ impl Prompt {
 }
 
 impl Prompt {
-    /// Waits until the result written at `sequence` is published. A line that
-    /// starts closing while the read waits stops waiting: its own facts still
-    /// answer at the tree, so the owner reports cancellation instead of
-    /// waiting for a publication the close itself may be holding back.
     async fn await_written(&self, sequence: u64) -> Result<u64> {
         tokio::select! {
             result = self.publisher.await_published(sequence) => result,
@@ -1395,14 +1285,6 @@ impl Prompt {
         }
     }
 
-    /// Brings the projection to `through` and answers the cutoff it reached:
-    /// `through` itself while the line is active, or the published head when
-    /// the line is closing. A closing line may already have committed an
-    /// interrupt whose publication is pending, and no read may pass the
-    /// published head; answering at that head keeps the returned cutoff and the
-    /// configuration the same pinned read. A close that starts while the
-    /// projection advances ends the waits below, and the caller settles the
-    /// line from its own facts.
     pub(super) async fn advance(&self, through: u64) -> Result<u64> {
         if self.branch_phase.phase() != BranchPhase::Active {
             let through = self.timeline.sequence().min(through);
@@ -1412,11 +1294,6 @@ impl Prompt {
         self.advance_while_active(through).await
     }
 
-    /// [`Self::advance`] for the configuration read, which must not write: a
-    /// line that is not active answers cancellation at the same phase check
-    /// that would choose recovery, so the read never replays sources or
-    /// appends a checkpoint while its line is closing. The caller answers the
-    /// line from the tree at its published cutoff instead.
     pub(super) async fn advance_active(&self, through: u64) -> Result<u64> {
         if self.branch_phase.phase() != BranchPhase::Active {
             return Err(AgentError::Cancelled("prompt adoption".into()));
@@ -1424,40 +1301,30 @@ impl Prompt {
         self.advance_while_active(through).await
     }
 
-    /// Advances an active projection to `through`, waits for the written result
-    /// to publish, and reports it.
     async fn advance_while_active(&self, through: u64) -> Result<u64> {
-        let mut progress = self.dispatcher.watch();
-        while self.dispatcher.sequence() < through {
-            #[cfg(feature = "testing")]
-            super::testing::read_waiting(
-                &self.branch_phase.session_id(),
-                &self.branch_phase.branch_id(),
-            );
-            if let Some(error) = self.dispatcher.failure() {
-                return Err(error);
-            }
-            let progress = tokio::select! {
-                changed = progress.changed() => changed.map_err(|_| AgentError::Closed("Prompt".into())),
-                _ = self.lifecycle.cancelled() => Err(AgentError::Closed("Prompt".into())),
-                _ = self.branch_phase.closing() => Err(AgentError::Cancelled("prompt adoption".into())),
-            };
-            if let Err(error) = progress {
-                return Err(self
-                    .timeline
-                    .failure()
-                    .or_else(|| self.dispatcher.failure())
-                    .unwrap_or(error));
-            }
-        }
-        if let Some(error) = self.dispatcher.failure() {
-            return Err(error);
+        #[cfg(feature = "testing")]
+        super::testing::read_waiting(
+            &self.branch_phase.identity().session_id,
+            &self.branch_phase.identity().branch_id,
+        );
+        let progress = tokio::select! {
+            result = self.dispatcher.reached(through) => result.map_err(AgentError::from),
+            _ = self.lifecycle.cancelled() => Err(AgentError::Closed("Prompt".into())),
+            _ = self.branch_phase.closing() => Err(AgentError::Cancelled("prompt adoption".into())),
+        };
+        if let Err(error) = progress {
+            return Err(self
+                .timeline
+                .failure()
+                .map(AgentError::from)
+                .or_else(|| self.dispatcher.dispatch().failure.map(AgentError::from))
+                .unwrap_or(error));
         }
         let written = self.projection.lock().unwrap().written_result;
         #[cfg(feature = "testing")]
         super::testing::read_publishing(
-            &self.branch_phase.session_id(),
-            &self.branch_phase.branch_id(),
+            &self.branch_phase.identity().session_id,
+            &self.branch_phase.identity().branch_id,
         );
         self.await_written(written).await?;
         self.projection.lock().unwrap().publish(self, written);
@@ -1528,7 +1395,7 @@ impl Prompt {
                         EventKind::PromptChanged(data) => {
                             delivered(
                                 &self.timeline,
-                                &self.branch_phase.branch_id(),
+                                &self.branch_phase.identity().branch_id,
                                 data,
                                 through,
                             )
@@ -1553,8 +1420,8 @@ impl Prompt {
         let written = self.projection.lock().unwrap().written_result;
         #[cfg(feature = "testing")]
         super::testing::read_publishing(
-            &self.branch_phase.session_id(),
-            &self.branch_phase.branch_id(),
+            &self.branch_phase.identity().session_id,
+            &self.branch_phase.identity().branch_id,
         );
         self.await_written(written).await?;
         self.projection.lock().unwrap().publish(self, written);
@@ -1584,22 +1451,11 @@ pub(super) async fn migrate(timeline: &Timeline) -> Result<bool> {
             .expect("private recovery key"),
     )
     .into();
-    let events = timeline.append_batch_registered(vec![draft], |events| {
-        if !matches!(&events[0].kind, EventKind::Extension(actual) if actual.key() == KEY && actual.data() == &data) {
-            return Err(AgentError::InvalidInput("before changed migrated prompt references".into()));
-        }
-        Ok(())
-    })?;
+    let events = timeline.append_batch(vec![draft])?;
     let sequence = events[0].sequence;
-    let mut published = timeline.watch();
-    while published.borrow_and_update().0 < sequence {
-        if let Some(error) = timeline.failure() {
-            return Err(error);
-        }
-        published
-            .changed()
-            .await
-            .map_err(|_| AgentError::Closed("Prompt migration publication".into()))?;
-    }
+    timeline
+        .published(sequence)
+        .await
+        .map_err(AgentError::from)?;
     Ok(true)
 }

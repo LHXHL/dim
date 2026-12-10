@@ -1,6 +1,6 @@
-import { ref, watch } from "vue"
-import { defineStore } from "pinia"
-import { setAppLocale } from "../i18n"
+import { ref, watch } from "@vue/reactivity"
+import { defineStore } from "#workspace-store"
+import { setAppLocale } from "#workspace-i18n"
 
 type Theme = "light" | "dark" | "system"
 type Language = "" | "en" | "zh-CN"
@@ -23,10 +23,20 @@ export const useAppearanceStore = defineStore("appearance", () => {
 
   const resolvedTheme = ref<"light" | "dark">("light")
   const systemDark = matchMedia("(prefers-color-scheme: dark)")
+  let themeFrame = 0
   function apply(): void {
-    resolvedTheme.value = theme.value === "dark" || (theme.value === "system" && systemDark.matches) ? "dark" : "light"
-    document.documentElement.classList.toggle("dark", resolvedTheme.value === "dark")
-    document.documentElement.style.setProperty("--ui-font-size", String(fontSize.value))
+    const dark = theme.value === "dark" || (theme.value === "system" && systemDark.matches)
+    const root = document.documentElement
+    if (root.classList.contains("dark") !== dark) {
+      root.classList.add("theme-switching")
+      root.classList.toggle("dark", dark)
+      cancelAnimationFrame(themeFrame)
+      themeFrame = requestAnimationFrame(() => {
+        themeFrame = requestAnimationFrame(() => root.classList.remove("theme-switching"))
+      })
+    }
+    resolvedTheme.value = dark ? "dark" : "light"
+    root.style.setProperty("--ui-font-size", String(fontSize.value))
   }
   apply()
   systemDark.addEventListener("change", apply)
@@ -35,7 +45,7 @@ export const useAppearanceStore = defineStore("appearance", () => {
     error.value = ""
     try { localStorage.setItem(key, JSON.stringify({ theme: theme.value, fontSize: fontSize.value, language: language.value })) }
     catch { error.value = "Browser storage is unavailable. Appearance changes will not survive a reload." }
-  }, { flush: "sync" })
+  })
 
   async function selectLanguage(value: Language): Promise<void> {
     try {

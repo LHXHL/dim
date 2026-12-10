@@ -1,12 +1,3 @@
-//! Report delivery and its retry queue.
-//!
-//! A run that ends `completed` or `failed` reports its final result as one
-//! Steer input to the run's report target. The terminal write stamps
-//! `report.state = pending` and the stable submission id, so a retried
-//! delivery is deduplicated by the Session input queue. A status read never
-//! triggers delivery: the owner's timer retries on the contract's backoff and
-//! the startup scan picks up whatever a previous process left pending.
-
 use crate::run_archive::{
     ArchiveError, ReportRecord, ReportState, RunArchive, RunRecord, RunState, now,
 };
@@ -20,15 +11,17 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
-/// The final-result preview a report carries.
 pub const REPORT_PREVIEW_BYTES: usize = 4 * 1024;
-/// How many activity states a report lists before it summarizes the rest.
 pub const REPORT_ACTIVITY_LINES: usize = 20;
-/// The retry delays of one undelivered report, in seconds; the last one
-/// repeats.
-const BACKOFF_SECONDS: [u64; 6] = [5, 15, 60, 300, 900, 1800];
+const RETRY_BACKOFF: [Duration; 6] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+    Duration::from_secs(300),
+    Duration::from_secs(900),
+    Duration::from_secs(1800),
+];
 
-/// How one delivery attempt ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Delivery {
     Delivered,
@@ -36,7 +29,6 @@ pub enum Delivery {
     Retry,
 }
 
-/// The pending reports of this process and when each is next due.
 pub struct Reports {
     pending: Mutex<BTreeMap<String, Attempt>>,
     notify: Notify,
@@ -57,7 +49,6 @@ impl Default for Reports {
 }
 
 impl Reports {
-    /// Arms the first attempt of one run.
     pub fn schedule(&self, run_id: &str) {
         self.pending.lock().expect("workflow reports").insert(
             run_id.to_string(),
@@ -66,26 +57,22 @@ impl Reports {
                 due: Instant::now(),
             },
         );
-        // One consumer: a wake that arrives before it waits is kept as a
-        // permit instead of being dropped.
         self.notify.notify_one();
     }
 
-    /// Arms the next attempt of one run after a failed delivery.
     pub fn retry_later(&self, run_id: &str, tries: u32) {
-        let index = (tries.max(1) as usize - 1).min(BACKOFF_SECONDS.len() - 1);
-        let delay = BACKOFF_SECONDS[index];
+        let index = (tries.max(1) as usize - 1).min(RETRY_BACKOFF.len() - 1);
+        let delay = RETRY_BACKOFF[index];
         self.pending.lock().expect("workflow reports").insert(
             run_id.to_string(),
             Attempt {
                 tries,
-                due: Instant::now() + Duration::from_secs(delay),
+                due: Instant::now() + delay,
             },
         );
         self.notify.notify_one();
     }
 
-    /// Forgets one run: its report was delivered or is undeliverable.
     pub fn clear(&self, run_id: &str) {
         self.pending
             .lock()
@@ -93,7 +80,6 @@ impl Reports {
             .remove(run_id);
     }
 
-    /// Waits for the next due report and answers it with its try count.
     pub async fn next(&self) -> Option<(String, u32)> {
         loop {
             let wait = {
@@ -122,9 +108,6 @@ impl Reports {
     }
 }
 
-/// Stamps the terminal run write with a pending report.
-///
-/// Only `completed` and `failed` runs report, and only when they name a target.
 pub struct ReportSink;
 
 impl RunObserver for ReportSink {
@@ -136,7 +119,6 @@ impl RunObserver for ReportSink {
     }
 }
 
-/// The report record a run that reports carries before its first delivery.
 pub(crate) fn pending_report(run_id: &str) -> ReportRecord {
     ReportRecord {
         state: ReportState::Pending,
@@ -148,7 +130,6 @@ fn report_submission(run_id: &str) -> String {
     format!("workflow:{run_id}")
 }
 
-/// Attempts one delivery of a run's report.
 pub async fn deliver(shared: &Shared, run_id: &str) -> Delivery {
     let run = match read_for_delivery(&shared.archive, run_id) {
         Ok(run) => run,
@@ -193,11 +174,6 @@ pub async fn deliver(shared: &Shared, run_id: &str) -> Delivery {
     }
 }
 
-/// The record one delivery attempt is for.
-///
-/// A run whose record is gone has nothing to deliver; a record that cannot be
-/// read now may be readable on the next attempt, so the pending report is kept
-/// for the backoff instead of being discarded.
 fn read_for_delivery(archive: &RunArchive, run_id: &str) -> Result<RunRecord, Delivery> {
     match archive.read_run(run_id) {
         Ok(run) => Ok(run),
@@ -209,11 +185,6 @@ fn read_for_delivery(archive: &RunArchive, run_id: &str) -> Result<RunRecord, De
     }
 }
 
-/// The text the report target receives.
-///
-/// It is the `<dim-workflow kind="report">` input the Session guide explains:
-/// the run's outcome, each stage's state, a bounded preview of the final result
-/// and, on the last line, what to do next.
 pub fn report_text(shared: &Shared, run: &RunRecord) -> String {
     let mut body = format!(
         "Workflow \"{}\" {}: {}",
@@ -272,7 +243,6 @@ pub fn report_text(shared: &Shared, run: &RunRecord) -> String {
     )
 }
 
-/// Records how one delivery ended on the current record.
 async fn settle(shared: &Shared, run: &RunRecord, state: ReportState) -> Delivery {
     let settled = shared.archive.with_run_lock(&run.run_id, || {
         let mut current = shared.archive.read_run(&run.run_id).ok()?;
@@ -329,9 +299,6 @@ mod tests {
 
     const SCRIPT: &str = "export const meta = {\"schema\":\"dim.workflow/script/v1\",\"name\":\"review-changes\",\"description\":\"Review\"};\nreturn 1;";
 
-    /// A producer that inserts the only due report while the consumer is
-    /// between observing the empty queue and registering its waiter still
-    /// wakes it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_wake_that_races_the_empty_check_is_not_lost() {
         let reports = Arc::new(Reports::default());
@@ -363,8 +330,6 @@ mod tests {
         producer.join().unwrap();
     }
 
-    /// A record that cannot be opened keeps the pending report for the backoff
-    /// instead of discarding it; a missing run has nothing to deliver.
     #[test]
     fn an_unreadable_record_retries_instead_of_dropping_its_report() {
         let product = tempfile::tempdir().unwrap();

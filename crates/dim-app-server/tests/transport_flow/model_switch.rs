@@ -1,11 +1,3 @@
-//! #1038: a Session that ran a Claude model with signed thinking moves to a
-//! Chat model, and back.
-//!
-//! The App Server runs with a development model profile, so both providers
-//! point at local stubs and every turn's wire body is inspectable. Only the
-//! protocol that produced the thinking receives its continuation data;
-//! another protocol gets the part as it would without data. The stored block
-//! stays in the Session and is replayed when the Session returns to Anthropic.
 use super::*;
 use axum::{Json, Router, extract::State, routing::post};
 use std::{path::Path, process::Stdio, sync::Mutex as StdMutex};
@@ -15,13 +7,11 @@ const SIGNATURE: &str = "claude-signature";
 const FIRST: &str = "first answer";
 const SECOND: &str = "second answer";
 
-/// A stub that records every request body it receives.
 #[derive(Default)]
 struct Capture {
     requests: StdMutex<Vec<Value>>,
 }
 
-/// The fake Anthropic provider: streams a signed thinking block, then text.
 async fn messages(
     State(capture): State<Arc<Capture>>,
     Json(body): Json<Value>,
@@ -76,7 +66,6 @@ async fn messages(
     )
 }
 
-/// The fake Chat provider: records the request and streams a short reply.
 async fn completions(
     State(capture): State<Arc<Capture>>,
     Json(body): Json<Value>,
@@ -97,7 +86,6 @@ struct Server {
     socket: std::path::PathBuf,
 }
 
-/// Runs the binary with `configuration` as its development model profile.
 async fn launch(directory: &Path, configuration: &Path) -> Server {
     let socket = directory.join("ipc/server.sock");
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
@@ -142,7 +130,6 @@ async fn connect(server: &Server) -> Client {
     client
 }
 
-/// A temporary directory under `/tmp`, as the other binary flows use.
 fn directory(name: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let directory = std::path::PathBuf::from("/tmp")
@@ -156,7 +143,6 @@ fn directory(name: &str) -> std::path::PathBuf {
     directory
 }
 
-/// Submits one turn and requires that it completed.
 async fn turn(client: &mut Client, session: &Value, text: &str) {
     assert_ok(
         &client
@@ -244,7 +230,6 @@ async fn a_session_moves_from_claude_thinking_to_chat_and_back() {
         assert_ok(&created);
         let session = created["result"]["sessionId"].clone();
 
-        // Turn 1 runs on Anthropic with thinking on and stores the signed block.
         turn(&mut client, &session, "hello").await;
         {
             let requests = claude.requests.lock().unwrap();
@@ -253,8 +238,6 @@ async fn a_session_moves_from_claude_thinking_to_chat_and_back() {
             assert_eq!(requests[0]["thinking"]["budget_tokens"], 1024);
         }
 
-        // Turn 2 runs on the Chat model: the earlier answer is kept, and
-        // the signature does not reach that protocol.
         assert_ok(
             &client
                 .rpc(
@@ -277,11 +260,6 @@ async fn a_session_moves_from_claude_thinking_to_chat_and_back() {
                 !sent.to_string().contains(SIGNATURE),
                 "the signature reached the Chat model: {sent}"
             );
-            // The stored thinking has no data for Chat, so it follows the
-            // no-metadata path there: the text is replayed as the Chat
-            // protocol's own `reasoning_content`, exactly as a thinking part
-            // stored by a Chat model is (see the Chat replay test in
-            // `crates/dim-agent-aimux/src/request/tests.rs`).
             let replay = sent["messages"]
                 .as_array()
                 .unwrap()
@@ -291,8 +269,6 @@ async fn a_session_moves_from_claude_thinking_to_chat_and_back() {
             assert_eq!(replay["reasoning_content"], THINKING, "{sent}");
         }
 
-        // Turn 3 is Anthropic again: the drop was per request, and the stored
-        // block comes back with the signature it was stored with.
         assert_ok(
             &client
                 .rpc(

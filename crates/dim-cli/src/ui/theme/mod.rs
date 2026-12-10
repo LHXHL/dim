@@ -1,6 +1,3 @@
-//! Colour roles of the terminal interface, named themes with contrast floors
-//! against the real background, and default theme detection.
-
 pub mod ansi;
 pub mod contrast;
 pub mod detect;
@@ -13,9 +10,6 @@ use contrast::{
 };
 pub use palette::{Appearance, CodePalette, ColorMode, Palette};
 
-/// Background assumed for a light terminal that did not report one: an
-/// off-white nearer the foreground than paper, so the floor errs toward
-/// too dark.
 const ASSUMED_LIGHT_BACKGROUND: &str = "#f5f5f5";
 
 #[derive(Debug, Clone)]
@@ -27,11 +21,6 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// The `system` theme, in the terminal's own colours.
-    /// A dark terminal needs no contrast floors: its scheme already pairs
-    /// its palette with its background. A light terminal's hex ramp is held
-    /// to the floors against the reported background (an off-white when the
-    /// terminal did not answer, so the floor errs toward too dark).
     pub fn system(mode: ColorMode, appearance: Appearance, background: Option<&str>) -> Self {
         let mut palette = palette::terminal_palette(mode, appearance);
         let mut code = palette::terminal_code_palette(mode, appearance);
@@ -49,9 +38,6 @@ impl Theme {
         }
     }
 
-    /// A registry theme on a terminal of `mode`. `background` is what the
-    /// terminal reported, else the theme's own window colour; an unknown id
-    /// (or `system`) gives the system theme.
     pub fn named(
         id: &str,
         mode: ColorMode,
@@ -119,8 +105,6 @@ impl Theme {
         }
     }
 
-    /// Detects the default theme id and palette from terminal capabilities
-    /// and background. Apple Terminal without a background signal uses System.
     pub fn detect(env: &detect::Env, is_tty: bool, osc11: Option<&str>) -> (&'static str, Self) {
         let mode = detect::color_mode(env, is_tty);
         let (appearance, background) = detect::resolve_appearance(env, osc11);

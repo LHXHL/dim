@@ -1,23 +1,15 @@
-//! The helper's command line: `--input <abs> --artifacts <abs>
-//! --output-mode text|layout`. Unknown, duplicate or relative arguments are
-//! `invalid_input`; nothing else is accepted.
 use crate::contract::{HelperError, OutputMode};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// The parsed arguments of one helper call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelperArguments {
-    /// The one input file, absolute.
     pub input: PathBuf,
-    /// The directory the artifacts are written into, absolute.
     pub artifacts: PathBuf,
-    /// What to extract.
     pub output_mode: OutputMode,
 }
 
 impl HelperArguments {
-    /// Parses the arguments after the subcommand.
     pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Self, HelperError> {
         let mut input: Option<PathBuf> = None;
         let mut artifacts: Option<PathBuf> = None;
@@ -75,7 +67,6 @@ impl HelperArguments {
     }
 }
 
-/// The value of `flag`; a repeated flag or a missing value is `invalid_input`.
 fn value(
     arguments: &mut impl Iterator<Item = OsString>,
     flag: &str,

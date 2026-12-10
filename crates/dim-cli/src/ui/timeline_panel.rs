@@ -1,6 +1,3 @@
-//! `/timeline`: the user messages of the shown line, a jump to any of them,
-//! and the actions a picked message offers (timeline UI §4.6).
-
 use crate::model::view::{RowKind, ViewRow, ViewSnapshot};
 use crate::sanitize::safe;
 use crate::ui::i18n::t;
@@ -14,7 +11,6 @@ use crate::ui::theme::ansi::fg;
 
 const HINT: &str = "Enter actions · Esc close";
 
-/// What a key on a timeline row asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineAction {
     Jump,
@@ -24,8 +20,6 @@ pub enum TimelineAction {
     Fork,
 }
 
-/// The user messages of `rows`, oldest first: `(row index, its reply's
-/// first text)`. Line-opened markers are not messages.
 pub fn messages(rows: &[std::sync::Arc<ViewRow>]) -> Vec<(usize, Option<&str>)> {
     let mut out: Vec<(usize, Option<&str>)> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
@@ -45,7 +39,6 @@ pub fn messages(rows: &[std::sync::Arc<ViewRow>]) -> Vec<(usize, Option<&str>)> 
     out
 }
 
-/// One line of `text`, whitespace collapsed.
 fn preview(text: &str) -> String {
     safe(&text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
@@ -64,7 +57,6 @@ impl TimelinePanel {
             session_id: snapshot.session_id.clone(),
             projection_id: snapshot.projection_id,
             focus: snapshot.focus.clone(),
-            // Letters act on the selected message, so typing does not filter.
             list: ListPanel::new(
                 "Timeline",
                 t(HINT),
@@ -80,7 +72,6 @@ impl TimelinePanel {
         panel
     }
 
-    /// Whether the panel still describes the shown line.
     pub fn current(&self, snapshot: &ViewSnapshot) -> bool {
         self.session_id == snapshot.session_id
             && self.projection_id == snapshot.projection_id
@@ -114,6 +105,25 @@ impl TimelinePanel {
         if self.list.selected_id() != selected {
             self.actions = None;
         }
+    }
+
+    pub fn mouse_item(&self, row: usize) -> Option<(std::ops::Range<usize>, String)> {
+        if self.actions.is_some() {
+            return None;
+        }
+        self.list.mouse_item(row).map(|(cells, id)| {
+            (
+                cells,
+                format!(
+                    "{}/{}/{}/{}",
+                    self.session_id, self.projection_id, self.focus, id
+                ),
+            )
+        })
+    }
+
+    pub fn select_mouse_item(&mut self, row: usize) -> bool {
+        self.actions.is_none() && self.list.select_mouse_item(row)
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Effect {

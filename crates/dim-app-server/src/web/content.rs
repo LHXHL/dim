@@ -527,8 +527,6 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
                 continue;
             }
         }
-        // The text branch can be reached with the current byte `<` when no `>` follows or the
-        // candidate tag name is invalid; skip that one byte so a literal `<` makes progress.
         let from = if bytes[i] == b'<' { i + 1 } else { i };
         let next_tag = html[from..].find('<').map(|rel| from + rel).unwrap_or(len);
         let text_slice = &html[i..next_tag];

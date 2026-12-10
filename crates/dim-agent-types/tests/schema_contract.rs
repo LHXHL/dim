@@ -1,5 +1,3 @@
-//! The canonical form `JsonSchema` stores for the JSON Schema input an MCP
-//! server may send: `type` arrays and boolean subschemas.
 use dim_agent_types::JsonSchema;
 use serde_json::{Value, json};
 

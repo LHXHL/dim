@@ -5,7 +5,6 @@ use crate::{
 use dim_agent_types::{BranchCreateAt, EventKind, ROOT_BRANCH_ID, RecoverySnapshot};
 use std::{collections::BTreeMap, sync::RwLock};
 
-/// In-memory storage for standalone Agents, tests and development profiles.
 #[derive(Default)]
 pub struct MemoryTimelineStore(RwLock<BTreeMap<String, MemorySession>>);
 struct MemorySession {
@@ -14,7 +13,6 @@ struct MemorySession {
 }
 struct MemoryBranch {
     info: BranchRecord,
-    /// In sequence order without gaps, so `events[n - 1]` holds sequence `n`.
     events: Vec<StoredEvent>,
     snapshots: BTreeMap<(String, u64), RecoverySnapshot>,
 }

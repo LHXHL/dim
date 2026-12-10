@@ -1,6 +1,3 @@
-//! Connection-bound notifications (methods contract A.2): `callChannel`
-//! `notify` and `closed` as the Rust binding delivers them, through both
-//! method tables, with ordering, refusal and lifetime.
 use super::*;
 use dim_agent_capabilities::methods::{
     Caller, Interruption, MethodCall, MethodDecl, RpcError, SessionMethods,
@@ -10,23 +7,14 @@ use dim_app_server::methods::ManagementMethods;
 use rutis::host::{BoxFuture, DynPlugin, Effect, Key, TypeKey};
 use serde_json::Map;
 
-/// What the provider of a test records between calls.
 struct ChannelState {
-    /// The caller of the last call that kept one.
     caller: std::sync::Mutex<Option<Caller>>,
-    /// A held caller's `closed` resolved.
     closed: Arc<tokio::sync::Notify>,
-    /// Releases `channel.stream`'s task, which notifies after the reply.
     release: Arc<tokio::sync::Notify>,
-    /// `channel.fill` finished: the first code the full allowance returned
-    /// and the code of one more notification after it.
     filled: std::sync::Mutex<Option<(&'static str, &'static str)>>,
-    /// `channel.hold` calls that reached their wait, and the gate that
-    /// lets them reply.
     holding: AtomicUsize,
     holding_changed: Arc<tokio::sync::Notify>,
     release_held: Arc<tokio::sync::Semaphore>,
-    /// The Session provider generations mounted so far, the newest last.
     views: std::sync::Mutex<Vec<rutis::host::FiberView>>,
 }
 impl Default for ChannelState {
@@ -57,7 +45,6 @@ impl ChannelState {
             Err(error) => json!({"code": error.code()}),
         }
     }
-    /// Restarts the Session provider's generation of the newest Session.
     async fn restart(&self) {
         let view = self
             .views
@@ -70,8 +57,6 @@ impl ChannelState {
     }
 }
 
-/// A declaration with the notifications it declares; a notification belongs
-/// to the provider generation, so each name is declared once.
 fn notification(name: &str, notifications: &[&str]) -> MethodDecl {
     MethodDecl {
         notifications: notifications.iter().map(|name| (*name).into()).collect(),
@@ -79,11 +64,6 @@ fn notification(name: &str, notifications: &[&str]) -> MethodDecl {
     }
 }
 
-/// The handler both test providers serve: `stream` sends one notification
-/// inside the call and one from a task after it, `start` keeps the caller,
-/// `fill` holds more notifications than the connection's held allowance,
-/// `hold` holds a fixed number until the test releases it, and `attempt`
-/// sends through the kept one.
 async fn serve(call: MethodCall, state: Arc<ChannelState>) -> Result<Value, RpcError> {
     let caller = call
         .origin
@@ -176,7 +156,6 @@ fn map(value: Value) -> Map<String, Value> {
     }
 }
 
-/// Processes the management namespace `channel`.
 struct ChannelMethods {
     table: Key<ManagementMethods>,
     state: Arc<ChannelState>,
@@ -191,7 +170,9 @@ impl DynPlugin for ChannelMethods {
     fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let state = self.state.clone();
-            ctx.require_at(&self.table)?.register(
+            let methods = ctx.require_at(&self.table)?;
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "channel",
                 vec![
@@ -214,8 +195,6 @@ impl DynPlugin for ChannelMethods {
     }
 }
 
-/// Mounts the Session namespace's provider as a child, so the test can
-/// reload its generation while the Session lives.
 struct ChannelSessionOwner {
     methods: Key<SessionMethods>,
     state: Arc<ChannelState>,
@@ -244,7 +223,6 @@ impl DynPlugin for ChannelSessionOwner {
     }
 }
 
-/// Serves the Session namespace `session.channel`.
 struct ChannelSession {
     methods: Arc<SessionMethods>,
     state: Arc<ChannelState>,
@@ -259,7 +237,8 @@ impl DynPlugin for ChannelSession {
     fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let state = self.state.clone();
-            self.methods.register(
+            SessionMethods::register_handler(
+                &self.methods,
                 ctx,
                 "session.channel",
                 vec![
@@ -304,7 +283,6 @@ fn channel_plugin(
     }
 }
 
-/// Launches with the channel providers and returns one v3 client.
 async fn launch_channel() -> (RunningServer, Client, Arc<ChannelState>) {
     let state = Arc::new(ChannelState::default());
     let (server, _) = launch_with(
@@ -317,9 +295,6 @@ async fn launch_channel() -> (RunningServer, Client, Arc<ChannelState>) {
     (server, client, state)
 }
 
-/// A.2: a notification sent while the call runs is held and written right
-/// after its reply; one sent later follows in order. Only the calling
-/// connection receives them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn notifications_follow_the_reply_in_order_on_the_calling_connection_only() {
     let (server, mut client, state) = launch_channel().await;
@@ -346,8 +321,6 @@ async fn notifications_follow_the_reply_in_order_on_the_calling_connection_only(
     server.join().await.unwrap();
 }
 
-/// A.2: a name the provider generation did not declare is `Undeclared` and
-/// nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undeclared_notification_name_writes_nothing() {
     let (server, mut client, _) = launch_channel().await;
@@ -366,8 +339,6 @@ async fn an_undeclared_notification_name_writes_nothing() {
     server.join().await.unwrap();
 }
 
-/// A.2 acceptance 6: a caller's disconnect resolves `closed()` and later
-/// `notify` calls answer `Gone`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disconnect_resolves_closed_and_later_notifications_answer_gone() {
     let (server, mut client, state) = launch_channel().await;
@@ -385,8 +356,6 @@ async fn a_disconnect_resolves_closed_and_later_notifications_answer_gone() {
     server.join().await.unwrap();
 }
 
-/// A.2: an Rpc reload resolves `closed()` and later `notify` calls answer
-/// `Gone` (conflict table, "Rpc reload with calls in flight").
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_rpc_reload_resolves_closed_and_later_notifications_answer_gone() {
     let (server, mut client, state) = launch_channel().await;
@@ -404,8 +373,6 @@ async fn an_rpc_reload_resolves_closed_and_later_notifications_answer_gone() {
     server.join().await.unwrap();
 }
 
-/// A.2: an encoded notification over the frame limit is `TooLarge`; nothing
-/// is written and the connection stays open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_oversized_notification_is_refused_and_the_connection_stays_open() {
     let (server, mut client, _) = launch_channel().await;
@@ -427,9 +394,6 @@ async fn an_oversized_notification_is_refused_and_the_connection_stays_open() {
     server.join().await.unwrap();
 }
 
-/// A.2: a method a Session namespace serves gets the same caller and
-/// delivers the same way, to the calling connection only: another client of
-/// the same Session receives nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_namespace_method_delivers_connection_bound_notifications() {
     let (server, mut client, state) = launch_channel().await;
@@ -471,10 +435,6 @@ async fn a_session_namespace_method_delivers_connection_bound_notifications() {
     server.join().await.unwrap();
 }
 
-/// A.2: the notifications one call holds are bounded by the connection's
-/// reliable allowance. A call that holds past it is a slow consumer: the
-/// connection closes, the reply is not written, and later notifications on
-/// the same caller answer `gone`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_holding_past_the_allowance_closes_the_connection_as_a_slow_consumer() {
     let (server, mut client, state) = launch_channel().await;
@@ -512,8 +472,6 @@ async fn a_call_holding_past_the_allowance_closes_the_connection_as_a_slow_consu
     server.join().await.unwrap();
 }
 
-/// A.2: a retained native caller answers `gone` once its provider generation
-/// unloads, as the foreign binding's index entry does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_native_caller_after_its_generation_unloads_answers_gone() {
     let (server, mut client, state) = launch_channel().await;
@@ -537,8 +495,6 @@ async fn a_native_caller_after_its_generation_unloads_answers_gone() {
     server.join().await.unwrap();
 }
 
-/// A.2: a closed connection does not hide a name the loaded generation did
-/// not declare: `undeclared` is decided before the connection's state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_connection_does_not_hide_an_undeclared_name() {
     let (server, mut client, state) = launch_channel().await;
@@ -564,10 +520,6 @@ async fn a_closed_connection_does_not_hide_an_undeclared_name() {
     server.join().await.unwrap();
 }
 
-/// A.2: the notifications a call holds have their own allowance, so two
-/// unfinished calls holding 512 each never take a reply's room. Both replies
-/// arrive, each call's notifications follow its reply in order, and the
-/// connection stays open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_notifications_do_not_take_the_replys_room() {
     let (server, mut client, state) = launch_channel().await;
@@ -577,9 +529,6 @@ async fn held_notifications_do_not_take_the_replys_room() {
     let b = client
         .send("channel.hold", json!({"count": 512, "tag": "b"}))
         .await;
-    // Both calls hold their frames before either reply is written. The waiter
-    // is enabled before the count is read, so a hold that lands between the
-    // read and the await cannot be missed: `notify_waiters` stores no permit.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let notified = state.holding_changed.notified();

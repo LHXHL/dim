@@ -47,29 +47,30 @@ impl DynPlugin for PanicFlowProbe {
         let counter = self.delivered.clone();
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher_key)?;
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "test.counting-subscriber",
-                &["input/message"],
-                move |_| {
+                "test.counting-subscriber".to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(move |_| {
                     let counter = counter.clone();
                     Box::pin(async move {
                         counter.fetch_add(1, Ordering::SeqCst);
                         Ok(())
                     })
-                },
+                }),
             )?;
-            dispatcher.subscribe(ctx, "test.panic-subscriber", &["input/message"], |_| {
-                Box::pin(async { panic!("subscription handler exploded") })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.panic-subscriber".to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(|_| Box::pin(async { panic!("subscription handler exploded") })),
+            )?;
             assert!(self.dispatcher.set(dispatcher).is_ok());
             Ok(Effect::Done)
         })
     }
 }
 
-/// Both listeners must be registered in one `apply`; independent plugins have
-/// no initialization order without an injects dependency.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handler_panic_is_attributed_and_freezes_the_dispatch_cursor() {
     let delivered = Arc::new(AtomicUsize::new(0));
@@ -144,14 +145,22 @@ impl DynPlugin for DomainProbe {
         let seen = self.seen.clone();
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
-            let rejected = dispatcher.subscribe(ctx, "test.bad-wildcard", &["input*"], |_| {
-                Box::pin(async { Ok(()) })
-            });
+            let rejected = dispatcher.listen(
+                ctx,
+                "test.bad-wildcard".to_owned(),
+                vec!["input*".to_owned()],
+                Arc::new(|_| Box::pin(async { Ok(()) })),
+            );
             assert!(matches!(rejected, Err(AgentError::InvalidInput(_))));
-            dispatcher.subscribe(ctx, "test.input-domain", &["input/*"], move |event| {
-                seen.lock().unwrap().push(event.kind.key().to_owned());
-                Box::pin(async { Ok(()) })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.input-domain".to_owned(),
+                vec!["input/*".to_owned()],
+                Arc::new(move |event| {
+                    seen.lock().unwrap().push(event.kind.key().to_owned());
+                    Box::pin(async { Ok(()) })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -184,30 +193,34 @@ async fn domain_wildcard_subscribes_to_every_key_in_that_domain() {
     soon(agent.close()).await.unwrap();
 }
 
-/// Reads Loop's published state while handling each event after Loop did.
 struct PhaseProbe {
     seen: Arc<std::sync::Mutex<Vec<(String, LoopPhase)>>>,
     dispatcher: Key<Dispatcher>,
-    state: Key<StateCell<LoopSnapshot>>,
+    agent_loop: Key<dim_agent_capabilities::agent_loop::AgentLoop>,
 }
 impl DynPlugin for PhaseProbe {
     fn name(&self) -> &str {
         "test.phase-probe"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.dispatcher.erase(), self.state.erase()]
+        vec![self.dispatcher.erase(), self.agent_loop.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         let seen = self.seen.clone();
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
-            let state = ctx.require_at(&self.state)?;
-            dispatcher.subscribe(ctx, "test.phase-probe", &["*"], move |event| {
-                seen.lock()
-                    .unwrap()
-                    .push((event.kind.key().to_owned(), state.get().phase));
-                Box::pin(async { Ok(()) })
-            })?;
+            let agent_loop = ctx.require_at(&self.agent_loop)?;
+            dispatcher.listen(
+                ctx,
+                "test.phase-probe".to_owned(),
+                vec!["*".to_owned()],
+                Arc::new(move |event| {
+                    seen.lock()
+                        .unwrap()
+                        .push((event.kind.key().to_owned(), agent_loop.state().phase));
+                    Box::pin(async { Ok(()) })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -226,7 +239,7 @@ async fn loop_publishes_running_only_once_turn_start_is_dispatched() {
             Ok(Box::new(PhaseProbe {
                 seen: recorded.clone(),
                 dispatcher: names.key()?,
-                state: names.state_cell()?,
+                agent_loop: names.key()?,
             }))
         },
     ));

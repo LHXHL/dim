@@ -16,13 +16,17 @@ export default definePlugin({
         if (call.method === 'hooksprobe.register') {
           const params = call.params
           if (params === null || typeof params !== 'object' || Array.isArray(params) || typeof params.dir !== 'string' || params.document === undefined) throw new Error('expected dir and document')
-          const reply = await hooks.register({ plugin: 'foreign-kit', dir: params.dir, document: params.document })
-          if (reply !== null) throw new Error('register must return null')
+          await hooks.register({ plugin: 'foreign-kit', dir: params.dir, document: params.document })
         } else if (call.method === 'hooksprobe.withdraw') {
-          const reply = await hooks.withdraw({ plugin: 'foreign-kit' })
-          if (reply !== null) throw new Error('withdraw must return null')
+          await hooks.withdraw({ plugin: 'foreign-kit' })
         }
-        return { kind: 'value', value: { plugins: await hooks.plugins({}), refusal: hooks.refusal({ plugin: 'foreign-kit' }) } }
+        const cwd = call.params && typeof call.params === 'object' && !Array.isArray(call.params) && typeof call.params.cwd === 'string' ? call.params.cwd : undefined
+        const value: Record<string, import('../../npm/plugin.js').BridgeJsonValue> = {
+          plugins: await hooks.plugins(),
+          refusal: await hooks.refusal({ plugin: 'foreign-kit' }),
+        }
+        if (cwd !== undefined) value.sources = await hooks.sources({ cwd })
+        return { kind: 'value', value }
       },
     )
   },

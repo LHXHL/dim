@@ -1,62 +1,36 @@
-//! The command palette registry: the actions the native interface runs,
-//! listed in a curated order. A slash command is also typed as
-//! `/name`; the other entries are actions reached only by their keys.
-
 #[derive(Debug)]
 pub struct Command {
-    /// The id `run_command` dispatches on; the typed name of a slash command.
     pub name: &'static str,
     pub description: &'static str,
     pub aliases: &'static [&'static str],
-    /// Typed as `/name`; otherwise reached only by its key.
     pub slash: bool,
-    /// The key that runs it, as the palette shows it.
     pub key: Option<&'static str>,
-    /// The argument a slash command takes inline (`<prompt>`): choosing it
-    /// fills the composer instead of running it.
     pub argument: Option<&'static str>,
-    /// Whether submitting the command with no argument runs it. It matters
-    /// only when `argument` is `Some`: every other command takes no argument,
-    /// so a bare submission always runs. `/loop` alone lists the line's loops
-    /// on its own, so its argument is optional; `/rename` and `/branch` need
-    /// theirs and keep the refusal.
     pub argument_optional: bool,
-    /// Dispatch requires the exact name or alias; other matches only complete.
     pub requires_exact_name: bool,
     pub needs: Needs,
 }
 
-/// When an action can run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Needs {
     Nothing,
     Session,
-    /// A run in progress.
     Run,
-    /// A queued message.
     Queue,
-    /// The fullscreen interface; unavailable elsewhere.
     Fullscreen,
 }
 
-/// What the interface is doing, as the palette weighs availability.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Context {
     pub session: bool,
     pub running: bool,
     pub queued: bool,
-    /// Whether fullscreen actions are available to the command dispatcher.
     pub fullscreen: bool,
-    /// The Dim account is signed in: `/login` opens the account rather
-    /// than a sign-in.
     pub signed_in: bool,
-    /// The session's model advertises priority/default service tiers:
-    /// `/fast` is listed.
     pub service_tiers: bool,
 }
 
 impl Command {
-    /// What the row says the command does, in the current state.
     pub fn describe(&self, context: Context) -> &'static str {
         if self.name == "login" && context.signed_in {
             "DimAgent account · usage · sign out"
@@ -65,7 +39,6 @@ impl Command {
         }
     }
 
-    /// Whether the menu offers this command in the current context.
     pub fn listed(&self, context: Context) -> bool {
         if !self.slash {
             return false;

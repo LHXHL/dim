@@ -1,4 +1,3 @@
-//! Host-owned loopback callback I/O; OAuth state and credentials stay with its caller.
 use crate::Result;
 use std::{
     net::{Ipv4Addr, Ipv6Addr},

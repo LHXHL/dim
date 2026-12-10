@@ -2,7 +2,7 @@ use crate::task_store;
 use dim_agent_capabilities::{
     prompt_guide::GuideEntries,
     timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
-    wait::{Wait, WaitBranchPlugin, WaitResult},
+    wait::{Wait, WaitBranchPlugin, WaitCallRequest, WaitResult},
     workspace_tools::background::WAKE_TASK_TAG,
 };
 use dim_agent_runtime::{testing::MinimalHost, *};
@@ -26,21 +26,56 @@ enum Action {
     TakeB,
 }
 
-struct IdleLoop(tokio::sync::watch::Sender<LoopSnapshot>);
-impl LoopState for IdleLoop {
-    fn state(&self) -> LoopSnapshot {
+pub(crate) struct IdleLoopFace {
+    unloading: tokio_util::sync::CancellationToken,
+}
+
+#[rutis::service(name = "agentLoop")]
+impl IdleLoopFace {
+    pub fn state(&self) -> LoopSnapshot {
         LoopSnapshot::default()
     }
-    fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-        self.0.subscribe()
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "rutis::service parses the raw callback type syntax"
+    )]
+    pub async fn observe(
+        &self,
+        listener: Arc<
+            dyn Fn(LoopSnapshot) -> BoxFuture<'static, std::result::Result<(), rutis::Error>>
+                + Send
+                + Sync,
+        >,
+        cancelled: Arc<
+            dyn Fn() -> BoxFuture<'static, std::result::Result<(), rutis::Error>> + Send + Sync,
+        >,
+    ) {
+        let cancel = cancelled();
+        tokio::pin!(cancel);
+        tokio::select! {
+            biased;
+            _ = self.unloading.cancelled() => return,
+            _ = &mut cancel => return,
+            result = listener(LoopSnapshot::default()) => {
+                if result.is_err() {
+                    return;
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = self.unloading.cancelled() => {}
+            _ = &mut cancel => {}
+        }
     }
 }
 
 type ProbedBranch = Arc<Mutex<Option<(Arc<Timeline>, Ctx)>>>;
 
 struct Probe {
-    idle: Key<dyn LoopState>,
     timeline: Key<Timeline>,
+    branch: rutis::host::InstanceId,
     seen: ProbedBranch,
 }
 
@@ -54,10 +89,10 @@ impl DynPlugin for Probe {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             ctx.provide_at(
-                self.idle.clone(),
-                Arc::new(IdleLoop(
-                    tokio::sync::watch::channel(LoopSnapshot::default()).0,
-                )) as Arc<dyn LoopState>,
+                Key::<IdleLoopFace>::of().instance(self.branch),
+                Arc::new(IdleLoopFace {
+                    unloading: ctx.cancellation_token(),
+                }),
             )?;
             *self.seen.lock().unwrap() = Some((ctx.require_at(&self.timeline)?, ctx.clone()));
             Ok(Effect::Done)
@@ -65,13 +100,10 @@ impl DynPlugin for Probe {
     }
 }
 
-/// The input id a trace action appends, so a later `Consume` or `Delete`
-/// names it.
 fn input_id(position: usize) -> String {
     format!("input-{position}")
 }
 
-/// The task a notice carries; a steer carries none.
 fn task(action: Action) -> Option<&'static str> {
     match action {
         Action::TaskA => Some("a"),
@@ -80,19 +112,12 @@ fn task(action: Action) -> Option<&'static str> {
     }
 }
 
-/// What the recorded actions leave on the branch: the arrivals still released
-/// and unread, in release order, and those the model read in this turn.
 #[derive(Default)]
 struct Record {
     live: Vec<usize>,
     read: Vec<usize>,
 }
 
-/// Replays the record the actions leave. `Start` opens the turn and `End`
-/// closes and clears it; `Reload` clears the arrivals but keeps the turn. An
-/// input released during an open turn arrives, and `Consume` or `Delete`
-/// retires the latest arrival still on record, as the test writer's own action
-/// does; only `Consume` records its task as read.
 fn replay(history: &[Action]) -> Record {
     let mut record = Record::default();
     let mut open = false;
@@ -130,8 +155,6 @@ enum Reason {
     Timeout,
 }
 
-/// How many calls returned each reason, so the run shows every trace family
-/// reached the branch it exercises.
 #[derive(Default)]
 struct Cover {
     steer: usize,
@@ -155,14 +178,10 @@ impl Cover {
 #[derive(Clone, Copy, Debug)]
 struct Expected {
     reason: Reason,
-    /// The history position the call spends, if it takes an arrival.
     position: Option<usize>,
-    /// The task the result names, if it names one.
     task: Option<&'static str>,
 }
 
-/// The result the contract requires after `history`, given the positions
-/// earlier calls returned.
 fn expected(history: &[Action], taken: &[usize], task_id: Option<&str>) -> Expected {
     let record = replay(history);
     let available: Vec<usize> = record
@@ -210,7 +229,6 @@ fn expected(history: &[Action], taken: &[usize], task_id: Option<&str>) -> Expec
     }
 }
 
-/// The single task id a result names.
 fn one(task_ids: &[String], history: &[Action]) -> Option<String> {
     assert_eq!(
         task_ids.len(),
@@ -229,13 +247,13 @@ async fn compare(
 ) {
     let expected = expected(history, taken, task_id);
     let result = session
-        .service::<Wait>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Wait>())
         .unwrap()
-        .wait(
-            task_id.map(str::to_owned),
-            0,
-            Arc::new(|| Box::pin(std::future::pending())),
-        )
+        .wait(WaitCallRequest {
+            task_id: task_id.map(str::to_owned),
+            timeout_ms: 0,
+        })
         .await
         .unwrap();
     let (reason, named) = match &result {
@@ -289,8 +307,8 @@ async fn wait_timeline_traces_match_the_notification_contract() {
             "test.wait-protocol",
             move |names| {
                 Ok(Box::new(Probe {
-                    idle: names.key()?,
                     timeline: names.key()?,
+                    branch: names.instance(BRANCH_GROUP)?,
                     seen: capture.clone(),
                 }))
             },

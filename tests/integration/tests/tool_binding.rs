@@ -1,6 +1,3 @@
-//! ToolBinding with a dynamic tool source (`tool-contributions.md` §7.7):
-//! adoption, request snapshots, version pinning and release.
-
 use crate::local_support;
 
 use dim_agent_capabilities::{
@@ -29,7 +26,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Calls and handler drops, by source version.
 #[derive(Default)]
 struct Log {
     calls: Mutex<Vec<String>>,
@@ -140,7 +136,6 @@ struct SourcePlugin {
     tools: Key<ToolRegistry>,
     source: Arc<TestSource>,
 }
-/// Registers `source` as the Session tool source `name` of every Session.
 fn add_source(builder: &mut AgentBuilder, source: Arc<TestSource>, name: &'static str) {
     names::register::<TestSource>(builder.catalog_mut(), Some(SESSION_GROUP));
     builder.require_feature(
@@ -170,7 +165,7 @@ impl DynPlugin for SourcePlugin {
                 emitter: Some((ctx.clone(), self.session)),
             });
             ctx.provide_at(self.key.clone(), source.clone())?;
-            tools.register_source(ctx, self.name, source)?;
+            ToolRegistry::register_source(&tools, ctx, self.name, source)?;
             Ok(Effect::Done)
         })
     }
@@ -206,7 +201,6 @@ async fn env(source: Arc<TestSource>, store: Option<Arc<MemoryTimelineStore>>) -
     env_named(source, store, "mcp").await
 }
 
-/// `env` with the test source registered under `name`.
 async fn env_named(
     source: Arc<TestSource>,
     store: Option<Arc<MemoryTimelineStore>>,
@@ -259,7 +253,6 @@ impl Env {
             .await
             .unwrap()
     }
-    /// Runs one turn on `branch` whose model makes `calls`, then replies.
     async fn turn(&self, session: &Session, branch: &str, calls: &[&'static str]) {
         for name in calls {
             self.model.push(Step::Tool(name, serde_json::json!({})));
@@ -273,7 +266,6 @@ impl Env {
     }
 }
 
-/// Waits until `branch` adopted exactly these source versions.
 async fn adopted(session: &Session, branch: &str, sources: &[(&str, &str)]) {
     let expected: Vec<ToolSourceVersion> = sources
         .iter()
@@ -346,8 +338,6 @@ impl Plugin for EnableContributor {
         Ok(())
     }
 }
-/// A minimal host for `builder` whose loader runs [`EnableContributor`] as
-/// a row the test adds ([`enable`]) and removes ([`disable`]).
 async fn contributing(builder: &AgentBuilder) -> MinimalHost {
     let catalog = builder.catalog().clone();
     MinimalHost::start_with(builder, move |_, modules| {
@@ -357,7 +347,6 @@ async fn contributing(builder: &AgentBuilder) -> MinimalHost {
     .await
     .unwrap()
 }
-/// Adds the [`EnableContributor`] row and waits until it is Active.
 async fn enable(host: &MinimalHost) {
     let row = serde_json::json!({ "id": "EnableContributor", "name": "EnableContributor" });
     host.set_rows(vec![row]).await.unwrap();
@@ -370,14 +359,12 @@ async fn enable(host: &MinimalHost) {
         .expect("the EnableContributor row is placed");
     plugin_state(&enabled, rutis::host::FiberState::Active).await;
 }
-/// Removes the [`EnableContributor`] row.
 async fn disable(host: &MinimalHost) {
     host.set_rows(vec![]).await.unwrap();
 }
 struct OptionalContributor {
     generations: Arc<AtomicUsize>,
     hold: Arc<Gate>,
-    /// Every generation's handler, to observe its release.
     provided: Arc<Mutex<Vec<std::sync::Weak<OptionalHandler>>>>,
     enabled: Key<ContributorEnabled>,
     tools: Key<ToolRegistry>,
@@ -429,7 +416,8 @@ impl DynPlugin for OptionalContributor {
                 hold: self.hold.clone(),
             });
             self.provided.lock().unwrap().push(Arc::downgrade(&handler));
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: definition(
@@ -444,8 +432,6 @@ impl DynPlugin for OptionalContributor {
         })
     }
 }
-/// Adds the `optional` tool, whose contributor runs while the process
-/// provides `ContributorEnabled`.
 fn add_optional(
     builder: &mut AgentBuilder,
     generations: Arc<AtomicUsize>,
@@ -826,9 +812,6 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
     assert_eq!(registry.state, rutis::host::FiberState::Active);
     assert_eq!(registry.generation, registry_generation);
 
-    // The provider's next generation is offered without a Session reload
-    // (#241); this configuration has no tool part, so the next request
-    // declares it with no adoption fact.
     let reloaded = session.sequence("main").unwrap();
     enable(&agent).await;
     plugin_state(&provider, rutis::host::FiberState::Active).await;
@@ -1134,21 +1117,21 @@ async fn a_name_freed_in_the_same_refresh_admits_the_rejected_set() {
         set("mcp:a", "a1", &["lookup"], &log, None),
         set("mcp:z", "z1", &["lookup"], &log, None),
     ]);
-    let mut rejected = session
-        .session_service::<ToolSourcesView>()
-        .unwrap()
-        .subscribe();
-    settled(
-        "the named source was rejected",
-        rejected.wait_for(|state| {
-            state
+    let view = session.session_service::<ToolSourcesView>().unwrap();
+    settled("the named source was rejected", async {
+        loop {
+            if view
+                .get()
                 .0
                 .get("mcp:a")
                 .is_some_and(|status| status.rejected.is_some())
-        }),
-    )
-    .await
-    .unwrap();
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     source.offer(vec![
         set("mcp:a", "a1", &["lookup"], &log, None),
         set("mcp:z", "z2", &["other"], &log, None),
@@ -1161,8 +1144,6 @@ async fn a_name_freed_in_the_same_refresh_admits_the_rejected_set() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_without_a_mount_list_declares_every_registered_tool() {
-    // BranchTool registers `branch`. A Session without a mount list declares
-    // it with the host tools; one whose list does not name it does not (#364).
     for (tools, expected) in [
         (None, vec!["gate", "branch", "lookup"]),
         (Some(vec!["gate".to_owned()]), vec!["gate", "lookup"]),
@@ -1247,14 +1228,15 @@ async fn a_model_update_and_a_tool_adoption_both_take_effect() {
     let env = env(source.clone(), None).await;
     let session = env.session().await;
     let source = session.session_service::<TestSource>().unwrap();
+    let prompt = session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap();
     let (configured, _) = tokio::join!(
-        session.configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(selection("second")),
-            },
-            "main",
-        ),
+        prompt.configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selection("second")),
+            ..Default::default()
+        }),
         async { source.offer(vec![set("mcp:a", "v1", &["lookup"], &log, None)]) },
     );
     assert_eq!(configured.unwrap(), ConfigureOutcome::Adopted);
@@ -1384,19 +1366,31 @@ async fn tool_updates_wait_for_branch_activation_and_do_not_run_after_failed_ass
             .unwrap()
             .unwrap();
         let before = timeline.sequence();
-        let mut published = timeline.watch();
-        let mut sources = registry.sources_state();
+        let seen = timeline.publication_state().published;
         source.offer(vec![set("mcp:a", "v2", &["lookup"], &log, None)]);
-        tokio::time::timeout(
-            FLOW_GUARD,
-            sources.wait_for(|state| state.0["mcp:a"].adopted.as_deref() == Some("v2")),
-        )
+        tokio::time::timeout(FLOW_GUARD, async {
+            loop {
+                if registry
+                    .sources()
+                    .0
+                    .get("mcp:a")
+                    .and_then(|status| status.adopted.as_deref())
+                    == Some("v2")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .unwrap()
         .unwrap();
-        let premature = tokio::time::timeout(Duration::from_millis(150), published.changed())
-            .await
-            .is_ok();
+        let premature = tokio::time::timeout(Duration::from_millis(150), async {
+            while timeline.publication_state().published == seen {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
         gate.release.notify_one();
         let created = tokio::time::timeout(FLOW_GUARD, creating)
             .await
@@ -1452,8 +1446,6 @@ async fn registered_sources_keep_their_names_apart_from_contributed_tools() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn contributed_tools_follow_their_provider_until_the_session_closes() {
-    /// Holds the branch's unload, so every Session capability stays loaded
-    /// while the Session is already closing.
     struct CloseGate(Arc<Gate>);
     impl Plugin for CloseGate {
         type Deps = ();
@@ -1506,7 +1498,6 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
                 .id,
         )
         .unwrap();
-    /// The version of `optional` the registry offers now.
     fn offered(state: &ToolSourcesState) -> Option<String> {
         state
             .0
@@ -1526,10 +1517,20 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
         .unwrap();
         offered(&state)
     }
-    let mut sources = session
-        .session_service::<ToolSourcesView>()
-        .unwrap()
-        .subscribe();
+    let view = session.session_service::<ToolSourcesView>().unwrap();
+    let (tx, mut sources) = tokio::sync::watch::channel(view.get());
+    let observer_ctx = rutis::Ctx::root().unwrap();
+    let observer = tokio::spawn(async move {
+        let _ = view
+            .observe(&observer_ctx, move |state| {
+                let tx = tx.clone();
+                Box::pin(async move {
+                    tx.send_replace(state);
+                    Ok(())
+                })
+            })
+            .await;
+    });
     let first = follow(&mut sources, |version| version.is_some()).await;
 
     disable(&agent).await;
@@ -1544,8 +1545,6 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
     tokio::time::timeout(FLOW_GUARD, gate.entered.notified())
         .await
         .unwrap();
-    // The loader unloads the row at once, and its reconcile returns once the
-    // held close has ended.
     let ((), ()) = tokio::join!(disable(&agent), async {
         plugin_state(&provider, rutis::host::FiberState::Pending).await;
         gate.release.notify_one();
@@ -1555,6 +1554,7 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
             .unwrap()
             .unwrap();
     });
+    let _ = observer.await;
     assert_eq!(
         offered(&sources.borrow()),
         second,
@@ -1563,7 +1563,6 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
     agent.close().await.unwrap();
 }
 
-/// The version of `key` in the newest tool part `branch` adopted.
 async fn adopted_version(session: &Session, branch: &str, key: &str) -> Option<String> {
     chain_events(session, branch, ..)
         .await
@@ -1583,7 +1582,6 @@ async fn adopted_version(session: &Session, branch: &str, key: &str) -> Option<S
         .flatten()
 }
 
-/// Hands out the Session's registry, to resolve versions as `bind` does.
 struct RegistryProbe {
     slot: Arc<Mutex<Option<Arc<ToolRegistry>>>>,
     registry: Key<ToolRegistry>,
@@ -1685,9 +1683,36 @@ async fn a_persisted_contributed_version_names_one_generation_across_restores() 
         .unwrap();
     assert_ne!(after, before);
     let registry = registry.lock().unwrap().clone().unwrap();
-    assert!(registry.source("#contributed:optional", &before).is_none());
-    let current = registry.source("#contributed:optional", &after).unwrap();
-    assert_eq!(current.tools[0].definition.name, "optional");
+    let declarations = registry.declarations();
+    let optional = declarations
+        .tools
+        .iter()
+        .find(|tool| tool.name == "optional")
+        .expect("optional tool declared")
+        .clone();
+    let root = rutis::Ctx::root().unwrap();
+    assert!(matches!(
+        registry.adopt(
+            &root,
+            vec![optional.clone()],
+            vec![ToolSourceVersion {
+                key: "#contributed:optional".into(),
+                version: before,
+            }],
+        ),
+        Err(dim_agent_capabilities::tool_registry::ToolError::Unavailable { .. })
+    ));
+    let adopted = registry
+        .adopt(
+            &root,
+            vec![optional],
+            vec![ToolSourceVersion {
+                key: "#contributed:optional".into(),
+                version: after,
+            }],
+        )
+        .expect("current contributed version can be adopted");
+    assert!(registry.release(adopted.adoption).released);
     assert_eq!(
         adopted_version(&restored, "main", "mcp:a").await.as_deref(),
         Some("v1")

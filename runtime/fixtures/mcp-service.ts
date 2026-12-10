@@ -16,13 +16,11 @@ export default definePlugin({
         if (call.method === 'mcpprobe.register') {
           const params = call.params
           if (params === null || typeof params !== 'object' || Array.isArray(params) || typeof params.dir !== 'string' || params.document === undefined) throw new Error('expected dir and document')
-          const result = await mcp.register({ plugin: 'foreign-kit', dir: params.dir, document: params.document })
-          if (result !== null) throw new Error('register must return null')
+          await mcp.register({ plugin: 'foreign-kit', dir: params.dir, document: params.document })
         } else if (call.method === 'mcpprobe.withdraw') {
-          const result = await mcp.withdraw({ plugin: 'foreign-kit' })
-          if (result !== null) throw new Error('withdraw must return null')
+          await mcp.withdraw({ plugin: 'foreign-kit' })
         }
-        return { kind: 'value', value: { plugins: await mcp.plugins({}), refusal: mcp.refusal({ plugin: 'foreign-kit' }) } }
+        return { kind: 'value', value: { plugins: await mcp.plugins(), refusal: await mcp.refusal({ plugin: 'foreign-kit' }) } }
       },
     )
   },

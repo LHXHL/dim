@@ -1,17 +1,9 @@
-//! The lines panel and the Session's default branch: the root and the default
-//! branch are marked, `p` continues on a line, and `x` ends neither the
-//! default branch nor a line it continues from (design §14).
 use super::*;
 
-/// A line's creation, as its parent's Timeline carries it.
-/// The requests every flow meets besides the ones it asserts, answered here so
-/// each flow reads only the requests it is about.
 fn next(wire: &mut Wire) -> Value {
     next_usage(wire, &mut |_| None)
 }
 
-/// The same requests, with the context reading answered when `usage` returns
-/// one and reported unknown otherwise.
 fn next_usage(wire: &mut Wire, usage: &mut impl FnMut(&Value) -> Option<Value>) -> Value {
     loop {
         let request = wire.read_any();
@@ -70,33 +62,23 @@ fn history(through: u64, events: Vec<Value>) -> Value {
     json!({"events":events,"through":through,"nextAfter":through,"done":true})
 }
 
-/// A user message `text` on the line, as its Timeline records it; the line
-/// draws it as a row once [`applied`] carries its id.
 fn said(sequence: u64, text: &str) -> Value {
     json!({"id":format!("input-{sequence}"),"sequence":sequence,"create_at":1,
         "type":"input","name":"message",
         "data":{"user":{"content":[{"type":"text","text":text}]},"mode":"append"}})
 }
 
-/// The line adopted the message `input_id` the event `sequence` names: the
-/// projection draws it as a transcript row from here.
 fn applied(sequence: u64, input_id: &str) -> Value {
     json!({"id":format!("applied-{sequence}"),"sequence":sequence,"create_at":1,
         "type":"input","name":"applied",
         "data":{"input_id":input_id,"mode":"append"}})
 }
 
-/// The model consumed the message `input_id`.
 fn consumed(sequence: u64, input_id: &str) -> Value {
     json!({"id":format!("consumed-{sequence}"),"sequence":sequence,"create_at":1,
         "type":"input","name":"consumed","data":{"input_id":input_id}})
 }
 
-/// The composer's top border as the interface last painted it since
-/// transcript offset `from`: that row carries the model label, and the
-/// transcript still holds the label an earlier frame drew. A panel's border
-/// names its title right after the corner; the composer's model label sits
-/// at the right end of its own.
 fn bar_since(terminal: &Terminal, from: usize) -> Option<String> {
     terminal.painted_rows(from).into_iter().rfind(|row| {
         let row = row.trim_start();
@@ -118,8 +100,6 @@ fn entry(branch: &str, parent: &str) -> Value {
     json!({"branchId":branch,"parentBranchId":parent,"branchPoint":2,"state":"open","head":8,"purpose":format!("{branch} work"),"cutMessages":0,"end":null})
 }
 
-/// The lines panel marks the root and the default branch; `p` continues on the
-/// selected line, and the next message with no line chosen reaches it.
 #[test]
 fn tui_lines_panel_marks_the_default_branch_and_p_moves_it() {
     let home = Home::new();
@@ -207,8 +187,6 @@ fn tui_lines_panel_marks_the_default_branch_and_p_moves_it() {
     daemon.join().unwrap();
 }
 
-/// `x` ends neither the default branch nor a line it continues from, so the
-/// end of a line above the role is refused with its own message.
 #[test]
 fn tui_x_is_refused_on_the_default_branch_and_on_a_line_it_continues_from() {
     let home = Home::new();
@@ -255,14 +233,11 @@ fn tui_x_is_refused_on_the_default_branch_and_on_a_line_it_continues_from() {
     let mut terminal = Terminal::resume_tui(command);
     terminal.until("test / model");
 
-    // The panel opens on the shown line, which is the default branch.
     terminal.write(b"/lines\r");
     terminal.until("Main line");
     terminal.write(b"x");
     terminal.until("the default branch and the lines it continues from stay open; continue on another line first");
 
-    // Reopened, the selection is the shown line again; one row up is the
-    // line it was opened from.
     terminal.write(b"/lines\r");
     terminal.write(b"\x1b[A");
     terminal.write(b"x");
@@ -272,8 +247,6 @@ fn tui_x_is_refused_on_the_default_branch_and_on_a_line_it_continues_from() {
     daemon.join().unwrap();
 }
 
-/// A refusal from `session.branch_set_default` is drawn in the panel that
-/// raised it, not only reported elsewhere.
 #[test]
 fn tui_a_refused_continue_is_shown_in_the_lines_panel() {
     let home = Home::new();
@@ -325,13 +298,6 @@ fn tui_a_refused_continue_is_shown_in_the_lines_panel() {
     daemon.join().unwrap();
 }
 
-/// The shown line resumes from the cursor its attach reply carries: a line's
-/// own sequence, and the root's `sequence` when the conversation is the root
-/// (design §14). Its model is that line's own, adopted at or below the cursor,
-/// read through `session.model.get`: the reply's model is the root's, and the
-/// production display transcript omits `context/configured`. The reply's cursor
-/// is authoritative: the directory only answers for a server that does not
-/// carry the field.
 #[test]
 fn tui_resumes_the_shown_line_from_the_attach_cursor() {
     for (line, cursor, listed, entries) in [
@@ -428,8 +394,6 @@ fn tui_resumes_the_shown_line_from_the_attach_cursor() {
     }
 }
 
-/// Another client's adoption on a line reaches the bar when the user continues
-/// there, and that line's own facts are read then (timeline UI §5, design §14).
 fn adopted(wire: &mut Wire, branch: &str, sequence: u64, model: &str, preferences: Value) {
     wire.notice(
         "session.event",
@@ -438,7 +402,6 @@ fn adopted(wire: &mut Wire, branch: &str, sequence: u64, model: &str, preference
     );
 }
 
-/// A context reading as `session.context.usage` reports one.
 fn reading(input: f64) -> Value {
     json!({"contextWindow":256000.0,"outputTokens":32000.0,"thresholdTokens":200000.0,
         "estimatedInputTokens":input,"baselineSource":"estimate"})
@@ -448,9 +411,6 @@ fn policy(preset: &str) -> Value {
     json!({"preset":preset,"allowedTools":[],"disallowedTools":[]})
 }
 
-/// `/resume` applies the launch preset to the line the attach reply names, the
-/// line the conversation is on, not to the root the interface is leaving and
-/// not to a line the directory reported before the attach (design §14).
 #[test]
 fn tui_resume_applies_the_preset_to_the_resumed_default_branch() {
     let home = Home::new();
@@ -473,8 +433,6 @@ fn tui_resume_applies_the_preset_to_the_resumed_default_branch() {
                 "preview":"on the line","model":{"providerId":"test","modelId":"model"},
                 "updatedAt":5}]}),
         );
-        // The directory's line and the attach reply's disagree: the reply is
-        // the one the write follows.
         let directory = || directory("main", &[("main", None), ("line-1", Some("main"))]);
         let mut opening_read = true;
         loop {
@@ -547,9 +505,6 @@ fn tui_resume_applies_the_preset_to_the_resumed_default_branch() {
     daemon.join().unwrap();
 }
 
-/// `p` continues on the moved line: its transcript, and its own model,
-/// permission and context in the top bar, with its configuration facts folding
-/// from then on even at a sequence below the root's (design §14, timeline UI §5).
 #[test]
 fn tui_p_shows_the_moved_lines_own_model_permission_and_usage() {
     let home = Home::new();
@@ -579,7 +534,6 @@ fn tui_p_shows_the_moved_lines_own_model_permission_and_usage() {
         let root = next(wire);
         assert_eq!(root["method"], "session.history");
         wire.reply(&root, history(8, vec![]));
-        // Each line reports its own context: the root's, then the line's.
         let mut usage = |request: &Value| {
             let branch = request["params"]["branchId"].as_str().unwrap_or_default();
             Some(reading(if branch == "line-1" { 64000. } else { 1800. }))
@@ -597,8 +551,6 @@ fn tui_p_shows_the_moved_lines_own_model_permission_and_usage() {
                             &request,
                             json!({"version":1,"policy":policy("workspace-write")}),
                         );
-                        // Another client adopts a model on the line while the
-                        // root is still the default branch.
                         adopted(
                             wire,
                             "line-1",
@@ -629,7 +581,6 @@ fn tui_p_shows_the_moved_lines_own_model_permission_and_usage() {
                 "session.submit" => {
                     assert_eq!(branch, "line-1");
                     wire.reply(&request, json!({"event":{}}));
-                    // A fact below the root's cursor is still the line's own.
                     adopted(
                         wire,
                         "line-1",
@@ -672,10 +623,6 @@ fn tui_p_shows_the_moved_lines_own_model_permission_and_usage() {
     daemon.join().unwrap();
 }
 
-/// A line whose configuration this client cannot read carries no model in the
-/// bar, and moving back to the root shows the root's own again (design §14):
-/// a server without `session.model.get`, and one that answers
-/// `configuration: null`, both leave the moved line without a model.
 #[test]
 fn tui_a_line_without_a_readable_configuration_carries_no_model_and_the_root_restores_its_own() {
     for offers in [false, true] {
@@ -779,11 +726,6 @@ fn tui_a_line_without_a_readable_configuration_carries_no_model_and_the_root_res
     }
 }
 
-/// A resumed Session whose conversation is on a line, with a server that
-/// cannot read that line's configuration, shows no model and reports the
-/// limitation once for the whole visit: not again when the window is ready,
-/// when the user opens the line, or when `/earlier` reads another page of it
-/// (design §14).
 #[test]
 fn tui_a_resumed_line_without_a_configuration_read_reports_it_once() {
     let home = Home::new();
@@ -801,8 +743,6 @@ fn tui_a_resumed_line_without_a_configuration_read_reports_it_once() {
             said(1, "older page"), applied(2, "input-1"), consumed(3, "input-1"),
             said(4, "resumed line"), applied(5, "input-4"), consumed(6, "input-4"),
         ];
-        // Answers the inventory reads that follow a window, through the line's
-        // turn read that finishes it.
         fn inventory(wire: &mut Wire) {
             loop {
                 let request = wire.read_any();
@@ -908,8 +848,6 @@ fn tui_a_resumed_line_without_a_configuration_read_reports_it_once() {
     terminal.write(b"\r");
     switch_seen.recv_timeout(PATIENCE).unwrap();
     terminal.until("Earlier messages · /earlier");
-    // A composer echo proves the interface applied what the reply queued
-    // before it, the limitation notice among it.
     terminal.write(b"probe");
     terminal.until("probe");
     terminal.write(b"\x7f\x7f\x7f\x7f\x7f");
@@ -929,14 +867,10 @@ fn tui_a_resumed_line_without_a_configuration_read_reports_it_once() {
         "the resume reports the limitation once"
     );
     window_done.recv_timeout(PATIENCE).unwrap();
-    // Opening the line for view reads its window again, and makes its earlier
-    // pages draw; both stay within the visit the limitation was reported for.
     terminal.write(b"/lines\r");
     terminal.until("Main line");
     terminal.write(b"\r");
     terminal.until("resumed line");
-    // `/earlier` is a no-op until a window's inventory finishes; the read
-    // starts as soon as it has, and the daemon names the page it asks for.
     terminal.write(b"/earlier\r");
     let mut attempts = 0;
     while earlier_seen
@@ -962,9 +896,6 @@ fn tui_a_resumed_line_without_a_configuration_read_reports_it_once() {
     daemon.join().unwrap();
 }
 
-/// Continuing on a line whose configuration this client cannot read reports
-/// the limitation once: the window that follows the move does not report it
-/// again (design §14).
 #[test]
 fn tui_continuing_on_a_line_without_a_configuration_read_reports_it_once() {
     let home = Home::new();
@@ -1046,10 +977,6 @@ fn tui_continuing_on_a_line_without_a_configuration_read_reports_it_once() {
     daemon.join().unwrap();
 }
 
-/// A policy read left before the conversation moved on does not become the new
-/// centre's policy: the reply belongs to the line and the move that started it
-/// (design §14). The new centre's read is released first, then the earlier
-/// line's, so only the guard can keep the older reply out of the display.
 #[test]
 fn tui_a_late_policy_reply_from_an_earlier_line_does_not_replace_the_centres() {
     let home = Home::new();
@@ -1146,8 +1073,6 @@ fn tui_a_late_policy_reply_from_an_earlier_line_does_not_replace_the_centres() {
     terminal.write(b"p");
     move_seen.recv_timeout(PATIENCE).unwrap();
 
-    // The panel stays open across the move; the root becomes the centre again
-    // and its policy is read anew.
     terminal.write(b"\x1b[A");
     terminal.write(b"p");
     back_seen.recv_timeout(PATIENCE).unwrap();
@@ -1171,9 +1096,6 @@ fn tui_a_late_policy_reply_from_an_earlier_line_does_not_replace_the_centres() {
     daemon.join().unwrap();
 }
 
-/// A move whose new centre's policy read is refused shows that line's policy as
-/// unavailable: the outgoing line's preset is not left in the status line or in
-/// the Permissions panel (design §14).
 #[test]
 fn tui_a_moved_line_with_a_refused_policy_read_shows_no_outgoing_preset() {
     let home = Home::new();
@@ -1245,11 +1167,8 @@ fn tui_a_moved_line_with_a_refused_policy_read_shows_no_outgoing_preset() {
     terminal.write(b"\x1b[B");
     terminal.write(b"p");
     move_seen.recv_timeout(PATIENCE).unwrap();
-    // The panel keeps its selection across the move; Esc returns the keyboard
-    // to the composer.
     terminal.leave_command_bar();
     terminal.until("permission: unavailable");
-    // A keystroke repaints every row from the state the failed read left.
     terminal.write(b"probe");
     terminal.until("probe");
     terminal.write(b"\x7f\x7f\x7f\x7f\x7f");
@@ -1275,9 +1194,6 @@ fn tui_a_moved_line_with_a_refused_policy_read_shows_no_outgoing_preset() {
     daemon.join().unwrap();
 }
 
-/// A send-now pressed before a queued move reaches the centre stops the line
-/// it was pressed on, and its draft goes back to the composer rather than to
-/// the line the centre moved to (design §14).
 #[test]
 fn tui_send_now_keeps_its_draft_when_a_queued_move_reaches_the_centre_first() {
     for fullscreen in [false, true] {
@@ -1387,8 +1303,6 @@ fn tui_send_now_keeps_its_draft_when_a_queued_move_reaches_the_centre_first() {
         terminal.write(b"\x1b[B");
         terminal.write(b"p");
         moved.recv_timeout(PATIENCE).unwrap();
-        // The panel can close before the move replies: Esc returns the keys to
-        // the composer while the move is still in flight.
         terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
         terminal.write(b"carry on");
         terminal.until("carry on");
@@ -1399,8 +1313,6 @@ fn tui_send_now_keeps_its_draft_when_a_queued_move_reaches_the_centre_first() {
             stopped["branchId"], "main",
             "the stop stays on the line the gesture started on"
         );
-        // The cancelled submit reports itself; the draft is restored rather
-        // than written into the line the centre moved to.
         terminal.until("The centre moved before the command ran");
         terminal.write(b"\r");
         let sent = submit_seen.recv_timeout(PATIENCE).unwrap();
@@ -1415,9 +1327,6 @@ fn tui_send_now_keeps_its_draft_when_a_queued_move_reaches_the_centre_first() {
     }
 }
 
-/// A draft submitted while a move is in flight is not written into the line
-/// the centre moved to: it is kept and reported, and a second Enter sends it
-/// to the line on screen (design §14).
 #[test]
 fn tui_a_draft_typed_before_a_queued_move_does_not_go_to_the_new_centre() {
     for fullscreen in [false, true] {
@@ -1528,8 +1437,6 @@ fn tui_a_draft_typed_before_a_queued_move_does_not_go_to_the_new_centre() {
         terminal.write(b"\r");
         release_move.send(()).unwrap();
         terminal.until_anywhere("⏵⏵ Full access");
-        // A command queued after the draft's submit lets the daemon report
-        // which submits the submit decision let out.
         terminal.write(b"\x1b[Z");
         let before = probe_seen.recv_timeout(PATIENCE).unwrap();
         assert_eq!(
@@ -1547,9 +1454,6 @@ fn tui_a_draft_typed_before_a_queued_move_does_not_go_to_the_new_centre() {
     }
 }
 
-/// `/resume` into a Session whose policy read is refused shows that Session's
-/// policy as unavailable: the outgoing Session's preset is not left in the
-/// status line, Settings or the Permissions panel (design §14).
 #[test]
 fn tui_resuming_into_a_refused_policy_read_shows_no_outgoing_preset() {
     let home = Home::new();
@@ -1610,8 +1514,6 @@ fn tui_resuming_into_a_refused_policy_read_shows_no_outgoing_preset() {
     terminal.until("second conversation");
     terminal.write(b"\r");
     terminal.until("permission: unavailable");
-    // A keystroke repaints the status line from the state the failed read
-    // left.
     terminal.write(b"probe");
     terminal.until("probe");
     terminal.write(b"\x7f\x7f\x7f\x7f\x7f");
@@ -1641,9 +1543,6 @@ fn tui_resuming_into_a_refused_policy_read_shows_no_outgoing_preset() {
     daemon.join().unwrap();
 }
 
-/// `/compact` typed before a queued move reaches the centre compacts nothing:
-/// the command carries the line it was typed on and is cancelled once that
-/// line has moved, instead of compacting the new centre (design §14).
 #[test]
 fn tui_compact_typed_before_a_queued_move_compacts_nothing() {
     for fullscreen in [false, true] {
@@ -1734,15 +1633,10 @@ fn tui_compact_typed_before_a_queued_move_compacts_nothing() {
         terminal.write(b"\x1b[B");
         terminal.write(b"p");
         moved.recv_timeout(PATIENCE).unwrap();
-        // The panel closes while the move is still in flight, so the command
-        // is typed and submitted before the centre changes.
         terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
         terminal.write(b"/compact");
         terminal.until("/compact");
         terminal.write(b"\r");
-        // The echo of a later key proves the interface handled Enter and sent
-        // the command while the centre was still the line it showed; the move
-        // replies only after that.
         terminal.write(b"probe");
         terminal.until("probe");
         release_move.send(()).unwrap();
@@ -1757,9 +1651,6 @@ fn tui_compact_typed_before_a_queued_move_compacts_nothing() {
     }
 }
 
-/// `/usage` typed before a queued move reaches the centre reports nothing: the
-/// command carries the default branch it was typed on and is cancelled once
-/// that line has moved, instead of reading the new centre's usage (design §14).
 #[test]
 fn tui_usage_typed_before_a_queued_move_reads_no_new_centre() {
     for fullscreen in [false, true] {
@@ -1845,15 +1736,10 @@ fn tui_usage_typed_before_a_queued_move_reads_no_new_centre() {
         terminal.write(b"\x1b[B");
         terminal.write(b"p");
         moved.recv_timeout(PATIENCE).unwrap();
-        // The panel closes while the move is still in flight, so the command
-        // is typed and submitted before the centre changes.
         terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
         terminal.write(b"/usage");
         terminal.until("/usage");
         terminal.write(b"\r");
-        // The echo of a later key proves the interface handled Enter and sent
-        // the command while the centre was still the line it showed; the move
-        // replies only after that.
         terminal.write(b"probe");
         terminal.until("probe");
         release_move.send(()).unwrap();
@@ -1869,9 +1755,6 @@ fn tui_usage_typed_before_a_queued_move_reads_no_new_centre() {
     }
 }
 
-/// `/earlier` typed before a queued move reaches the centre loads nothing from
-/// the new centre: the command carries the line it was typed on and is
-/// cancelled once that line has moved (design §14).
 #[test]
 fn tui_earlier_typed_before_a_queued_move_loads_no_new_centre() {
     for fullscreen in [false, true] {
@@ -1899,7 +1782,6 @@ fn tui_earlier_typed_before_a_queued_move_loads_no_new_centre() {
             );
             let root = next(wire);
             assert_eq!(root["method"], "session.history");
-            // The drawn top holds an older page, so both TUI modes ask for it.
             let mut page = history(8, vec![said(2, "root window")]);
             page["nextBefore"] = json!(2);
             wire.reply(&root, page);
@@ -1955,15 +1837,10 @@ fn tui_earlier_typed_before_a_queued_move_loads_no_new_centre() {
         terminal.write(b"\x1b[B");
         terminal.write(b"p");
         moved.recv_timeout(PATIENCE).unwrap();
-        // The panel closes while the move is still in flight, so the command
-        // is typed and submitted before the centre changes.
         terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
         terminal.write(b"/earlier");
         terminal.until("/earlier");
         terminal.write(b"\r");
-        // The echo of a later key proves the interface handled Enter and sent
-        // the command while the centre was still the line it showed; the move
-        // replies only after that.
         terminal.write(b"probe");
         terminal.until("probe");
         release_move.send(()).unwrap();
@@ -1978,9 +1855,6 @@ fn tui_earlier_typed_before_a_queued_move_loads_no_new_centre() {
     }
 }
 
-/// A permission change typed before a queued move reaches the centre changes
-/// nothing: the gesture names the default line it saw, and the change is
-/// cancelled once that line has moved (design §14).
 #[test]
 fn tui_a_permission_change_typed_before_a_queued_move_changes_nothing() {
     let home = Home::new();
@@ -2067,8 +1941,6 @@ fn tui_a_permission_change_typed_before_a_queued_move_changes_nothing() {
     terminal.write(b"\x1b[B");
     terminal.write(b"p");
     moved.recv_timeout(PATIENCE).unwrap();
-    // The panel closes before the move replies, so the keys that follow act on
-    // the view that still shows the outgoing default line.
     terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
     thread::sleep(Duration::from_millis(200));
     terminal.write(b"\x1b[Z");
@@ -2078,8 +1950,6 @@ fn tui_a_permission_change_typed_before_a_queued_move_changes_nothing() {
         updates.try_recv().is_err(),
         "the permission change typed on the outgoing default line writes nothing"
     );
-    // A second gesture names the line the centre moved to; its update is the
-    // only one the daemon sees.
     terminal.write(b"\x1b[Z");
     let written = updates.recv_timeout(PATIENCE).unwrap();
     assert_eq!(written["branchId"], "line-1");
@@ -2092,10 +1962,6 @@ fn tui_a_permission_change_typed_before_a_queued_move_changes_nothing() {
     daemon.join().unwrap();
 }
 
-/// A draft submitted before a Session handoff replies is not written into the
-/// Session that replaces it, even when both call their line `main`: it is
-/// kept, reported, and a second Enter sends it to the Session on screen
-/// (design §14).
 #[test]
 fn tui_a_draft_typed_before_a_session_handoff_does_not_go_to_the_new_session() {
     let home = Home::new();
@@ -2172,15 +2038,11 @@ fn tui_a_draft_typed_before_a_session_handoff_does_not_go_to_the_new_session() {
     terminal.until("second conversation");
     terminal.write(b"\r");
     attach_seen.recv_timeout(PATIENCE).unwrap();
-    // The new attachment has not replied, so the interface still shows the
-    // outgoing Session: this draft belongs to that Session's view.
     terminal.write(b"hello");
     terminal.until("hello");
     terminal.write(b"\r");
     release_attach.send(()).unwrap();
     terminal.until("The centre moved before the command ran");
-    // The permission read the probe starts flushes every command queued ahead
-    // of it; no submit may come out before that.
     terminal.write(b"\x1b[Z");
     let before = probed.recv_timeout(PATIENCE).unwrap();
     assert!(
@@ -2197,11 +2059,6 @@ fn tui_a_draft_typed_before_a_session_handoff_does_not_go_to_the_new_session() {
     daemon.join().unwrap();
 }
 
-/// An interrupt pressed while a Session handoff is still in flight does not
-/// stop the Session that replaces it: the gesture names the Session and line
-/// it saw, and a handoff cancels it instead (design §14). A held `session.fork`
-/// is the command in front of the handoff, so the interface still shows the
-/// outgoing Session and its run when Esc is pressed.
 #[test]
 fn tui_an_interrupt_typed_before_a_session_handoff_does_not_stop_the_new_session() {
     let home = Home::new();
@@ -2274,14 +2131,10 @@ fn tui_an_interrupt_typed_before_a_session_handoff_does_not_stop_the_new_session
     terminal.until("Fork the session");
     terminal.write(b"y");
     fork_seen.recv_timeout(PATIENCE).unwrap();
-    // The fork's reply is held, so the interface still shows the outgoing
-    // Session's running turn: this Esc belongs to it.
     terminal.write(b"\x1b[27u");
     terminal.until("Stopping");
     release_fork.send(()).unwrap();
     terminal.until("after the fork");
-    // The permission change the probe starts flushes every command queued
-    // ahead of it; the stop must have been decided by then.
     terminal.write(b"\x1b[Z");
     let changed = update_seen.recv_timeout(PATIENCE).unwrap();
     assert_eq!(changed["sessionId"], "forked");
@@ -2295,9 +2148,6 @@ fn tui_an_interrupt_typed_before_a_session_handoff_does_not_stop_the_new_session
     daemon.join().unwrap();
 }
 
-/// The `Ctrl+Enter` gesture is on the same boundary: a handoff while its stop
-/// is still queued cancels the stop without wedging the send key, and a later
-/// gesture reaches the Session on screen (design §14).
 #[test]
 fn tui_a_send_now_typed_before_a_session_handoff_does_not_stop_the_new_session() {
     let home = Home::new();
@@ -2381,8 +2231,6 @@ fn tui_a_send_now_typed_before_a_session_handoff_does_not_stop_the_new_session()
     terminal.until("Fork the session");
     terminal.write(b"y");
     fork_seen.recv_timeout(PATIENCE).unwrap();
-    // The fork's reply is held: the draft and the gesture that stops its run
-    // belong to the Session still on screen.
     terminal.write(b"carry on");
     terminal.until("carry on");
     terminal.write(b"\x1b[13;5u");
@@ -2391,8 +2239,6 @@ fn tui_a_send_now_typed_before_a_session_handoff_does_not_stop_the_new_session()
     let painted_from = terminal.transcript.len();
     release_fork.send(()).unwrap();
     terminal.until("after the fork");
-    // The permission change the probe starts flushes every command queued
-    // ahead of it; the send-now stop must have been decided by then.
     terminal.write(b"\x1b[Z");
     let changed = update_seen.recv_timeout(PATIENCE).unwrap();
     assert_eq!(changed["sessionId"], "forked");
@@ -2422,9 +2268,6 @@ fn tui_a_send_now_typed_before_a_session_handoff_does_not_stop_the_new_session()
     daemon.join().unwrap();
 }
 
-/// A message and a permission change typed on Home while a `/resume` is still
-/// attaching belong to Home: neither is submitted to nor written on the
-/// Session that attachment brings in (design §14).
 #[test]
 fn tui_a_home_send_and_permission_change_do_not_reach_the_resumed_session() {
     for fullscreen in [false, true] {
@@ -2504,18 +2347,12 @@ fn tui_a_home_send_and_permission_change_do_not_reach_the_resumed_session() {
         terminal.until("second conversation");
         terminal.write(b"\r");
         attach_seen.recv_timeout(PATIENCE).unwrap();
-        // The attachment has not replied, so the interface still shows Home:
-        // this message and Shift-Tab belong to it, not to the Session coming.
         terminal.write(b"hello\r");
         terminal.write(b"\x1b[Z");
-        // Typed after the gestures, so reading it proves the interface has
-        // taken both before the attachment is released.
         terminal.write(b"qzx");
         terminal.until("qzx");
         release_attach.send(()).unwrap();
         terminal.until("resumed conversation");
-        // The permission change the probe starts flushes every command queued
-        // ahead of it: the Home send and Shift-Tab must be decided by then.
         terminal.write(b"\x1b[Z");
         let changed = update_seen.recv_timeout(PATIENCE).unwrap();
         assert_eq!(changed["sessionId"], "other");
@@ -2528,8 +2365,6 @@ fn tui_a_home_send_and_permission_change_do_not_reach_the_resumed_session() {
             submit_seen.try_recv().is_err(),
             "a message typed on Home is not submitted to the resumed Session"
         );
-        // The two notices may have been painted in the frame that carried
-        // the resumed view, before the title echo this flow waited on.
         terminal.until_anywhere("the draft was kept");
         terminal.until_anywhere("nothing was changed");
         home.kill(&terminal);
@@ -2538,9 +2373,6 @@ fn tui_a_home_send_and_permission_change_do_not_reach_the_resumed_session() {
     }
 }
 
-/// A send left over from the Session `/new` left does not start a Session at
-/// Home, and is not submitted there: the command names the Session it was
-/// typed in, not Home (design §14).
 #[test]
 fn tui_a_stale_send_behind_new_does_not_start_a_session() {
     for fullscreen in [false, true] {
@@ -2626,14 +2458,10 @@ fn tui_a_stale_send_behind_new_does_not_start_a_session() {
         terminal.until("Fork the session");
         terminal.write(b"y");
         fork_seen.recv_timeout(PATIENCE).unwrap();
-        // The fork's reply is held, so the interface still shows the Session
-        // `/new` is about to leave: this draft belongs to that Session.
         terminal.write(b"/new\r");
         terminal.write(b"stale");
         terminal.until("stale");
         terminal.write(b"\r");
-        // Typed after the send, so reading it proves the interface has taken
-        // the send before the fork is released.
         terminal.write(b"qzx");
         terminal.until("qzx");
         release_fork.send(()).unwrap();
@@ -2653,9 +2481,6 @@ fn tui_a_stale_send_behind_new_does_not_start_a_session() {
     }
 }
 
-/// The invocation's first message on a resumed Session is submitted on the
-/// line the attach reply names, even when the first frame still shows the
-/// line the attachment invalidated and the reply has not arrived (design §14).
 #[test]
 fn tui_the_first_prompt_of_a_resumed_session_follows_the_line_its_attach_names() {
     for fullscreen in [false, true] {
@@ -2702,9 +2527,6 @@ fn tui_the_first_prompt_of_a_resumed_session_follows_the_line_its_attach_names()
         sized(&mut command, 120, 36);
         let mut terminal = Terminal::launch_tui(command);
         attach_seen.recv_timeout(PATIENCE).unwrap();
-        // The reply is held, so the first frame drains the invalidated
-        // projection: the invocation's first message reads that frame's line,
-        // not the line the attachment is about to name.
         terminal.until("Welcome to DIM");
         release_attach.send(()).unwrap();
         let sent = submit_seen.recv_timeout(PATIENCE).unwrap();
@@ -2720,11 +2542,6 @@ fn tui_the_first_prompt_of_a_resumed_session_follows_the_line_its_attach_names()
     }
 }
 
-/// A permission change typed on the Home screen `--resume` shows before its
-/// attachment replies is Home's: no line of the resumed Session is written
-/// (design §14). The `/compact` that follows the attachment arrives after
-/// that gesture is decided, and the gesture typed on the attached Session is
-/// the one whose write the daemon sees.
 #[test]
 fn tui_a_launch_home_permission_change_does_not_reach_the_resumed_session() {
     for fullscreen in [false, true] {
@@ -2800,15 +2617,11 @@ fn tui_a_launch_home_permission_change_does_not_reach_the_resumed_session() {
             sized(&mut command, 120, 36);
             let mut terminal = Terminal::launch_tui(command);
             attach_seen.recv_timeout(PATIENCE).unwrap();
-            // The screen is Home until the reply lands; the gesture read its
-            // text, so it is decided before the attachment is released.
             terminal.until("Welcome to DIM");
             terminal.write(b"\x1b[Z");
             terminal.write(b"qzx");
             terminal.until("qzx");
             release_attach.send(()).unwrap();
-            // The boundary row is out once the attachment's own projection is
-            // applied, so the commands below name the resumed Session.
             terminal.until("resumed session");
             terminal.write(b"/compact\r");
             compact_seen.recv_timeout(PATIENCE).unwrap();
@@ -2816,8 +2629,6 @@ fn tui_a_launch_home_permission_change_does_not_reach_the_resumed_session() {
                 update_seen.try_recv().is_err(),
                 "the launch Home gesture writes no resumed line"
             );
-            // A gesture typed after the attachment names its line: its write
-            // is the only one, against the version the opening read reported.
             terminal.write(b"\x1b[Z");
             let changed = update_seen.recv_timeout(PATIENCE).unwrap();
             assert_eq!(changed["sessionId"], "session");
@@ -2835,10 +2646,6 @@ fn tui_a_launch_home_permission_change_does_not_reach_the_resumed_session() {
     }
 }
 
-/// A shell command typed on a Session a `/resume` is about to leave does not
-/// run in the Session the attachment brings in: the command names the Session
-/// and line it was typed on, and the attachment has replaced both
-/// (design §14).
 #[test]
 fn tui_a_shell_command_typed_before_a_resume_does_not_run_in_the_new_session() {
     for fullscreen in [false, true] {
@@ -2929,15 +2736,10 @@ fn tui_a_shell_command_typed_before_a_resume_does_not_run_in_the_new_session() {
         terminal.until("second conversation");
         terminal.write(b"\r");
         attach_seen.recv_timeout(PATIENCE).unwrap();
-        // The attachment's reply is held, so the interface still shows the
-        // Session the shell command is typed on.
         terminal.write(b"!printf stale\r");
         terminal.until("Ctrl+C to interrupt");
         release_attach.send(()).unwrap();
         terminal.until("other conversation");
-        // `/compact` on the attached Session is the boundary after the stale
-        // command: the daemon reads it whether that command ran or not, so an
-        // empty `shell.run` here is the refusal, not a race.
         terminal.write(b"/compact\r");
         compact_seen.recv_timeout(PATIENCE).unwrap();
         assert!(
@@ -2950,9 +2752,6 @@ fn tui_a_shell_command_typed_before_a_resume_does_not_run_in_the_new_session() {
     }
 }
 
-/// A shell command left over from the Session `/new` left does not start a
-/// Session at Home: the command names the Session it was typed in, and the
-/// guard runs before Home can create one (design §14).
 #[test]
 fn tui_a_stale_shell_command_behind_new_does_not_start_a_session() {
     for fullscreen in [false, true] {
@@ -3028,14 +2827,10 @@ fn tui_a_stale_shell_command_behind_new_does_not_start_a_session() {
         terminal.until("second conversation");
         terminal.write(b"\r");
         attach_seen.recv_timeout(PATIENCE).unwrap();
-        // The attachment's reply is held, so the interface still shows the
-        // Session `/new` is about to leave: this shell command belongs to it.
         terminal.write(b"/new\r");
         terminal.write(b"!printf stale\r");
         terminal.until("Ctrl+C to interrupt");
         release_attach.send(()).unwrap();
-        // The refusal is a `ShellDone` the interface draws; an unfixed command
-        // instead reaches `session.create` and shows its error there.
         terminal.until("Shell: ");
         assert!(
             terminal
@@ -3054,9 +2849,6 @@ fn tui_a_stale_shell_command_behind_new_does_not_start_a_session() {
     }
 }
 
-/// A shell command typed on the Home screen `--resume` shows before its
-/// attachment replies is Home's: once the reply lands, it does not run on the
-/// resumed Session's default line (design §14).
 #[test]
 fn tui_a_launch_home_shell_command_does_not_run_in_the_resumed_session() {
     for fullscreen in [false, true] {
@@ -3127,16 +2919,10 @@ fn tui_a_launch_home_shell_command_does_not_run_in_the_resumed_session() {
         let mut terminal = Terminal::launch_tui(command);
         attach_seen.recv_timeout(PATIENCE).unwrap();
         terminal.until("Welcome to DIM");
-        // The screen is Home until the reply lands; this command is Home's.
         terminal.write(b"!printf stale\r");
         terminal.until("Ctrl+C to interrupt");
         release_attach.send(()).unwrap();
-        // The boundary row is drawn from the attachment's own projection. The
-        // stale command was queued before it, so `/compact` below is read only
-        // after that command was decided.
         terminal.until("resumed session");
-        // `/compact` is the boundary after the stale command, as in the
-        // `/resume` flow above.
         terminal.write(b"/compact\r");
         compact_seen.recv_timeout(PATIENCE).unwrap();
         assert!(

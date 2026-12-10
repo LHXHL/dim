@@ -13,14 +13,12 @@ use std::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// Terminal output for one CLI invocation; ordinary service calls remain headless.
 pub struct Terminal {
     interactive: bool,
     json: bool,
 }
 
 impl Terminal {
-    /// Enables the live view only when both output streams are terminals.
     pub fn new(json: bool) -> Self {
         Self {
             interactive: !json

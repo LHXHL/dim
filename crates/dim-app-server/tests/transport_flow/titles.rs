@@ -1,8 +1,3 @@
-//! SessionStore title metadata through its public flows (S5b,
-//! design/appserver/session-title-metadata.md §16): the `store`
-//! service as a Session part injects it, the way SessionTitle's row does,
-//! title notices on attached v3 clients and the v3 list fields, on
-//! disposable native stores.
 use super::deletion::{Store, session, turn};
 use super::*;
 use dim_agent_runtime::SessionLines;
@@ -14,8 +9,6 @@ use rutis::host::CtxHost;
 use rutis_bridge::session::{HostDispatch, Reply};
 use std::sync::OnceLock;
 
-/// `store` as a Session part injects it by name. `serve` takes no
-/// extra process rows, so the part is the test's consumer.
 #[derive(Clone, Default)]
 struct Metadata(Arc<OnceLock<Arc<dyn HostDispatch>>>);
 struct MetadataConsumer {
@@ -49,10 +42,6 @@ impl rutis::host::DynPlugin for MetadataConsumer {
     }
 }
 impl Metadata {
-    /// Starts a call: the reply future, or the bridge error of a malformed
-    /// call. The tests name the read `title` and pass request objects; the
-    /// generated `store` methods take positional arguments (#2564), so a
-    /// request object is spread into them here.
     fn start(&self, method: &str, request: Value) -> Reply {
         let (method, args) = match method {
             "title" => ("metadata", json!([request["sessionId"]])),
@@ -73,17 +62,12 @@ impl Metadata {
             .expect("a Session injected store")
             .invoke(method, args.into())
     }
-    /// The reply envelope. A call the bridge refuses before it starts (the
-    /// generated service once its caller context is closing) is a failed
-    /// envelope with the bridge's code.
     async fn call(&self, method: &str, request: Value) -> Value {
         match self.start(method, request) {
             Ok(reply) => envelope(reply).await,
             Err(error) => failure(&error),
         }
     }
-    /// Starts a call and awaits its envelope in a task of its own, as a
-    /// client awaits a reply.
     fn spawn(&self, method: &str, request: Value) -> tokio::task::JoinHandle<Value> {
         let start = self.start(method, request);
         tokio::spawn(async move {
@@ -101,10 +85,6 @@ impl Metadata {
             .await
     }
 }
-/// Awaits a started call's reply future: the envelope.
-/// The reply as the tests read it: `{ok:true,value}` with `setTitle`'s new
-/// revision as `{revision}`, or `{ok:false,error:{code,message}}` with the
-/// thrown `MetadataError`'s code.
 async fn envelope(reply: rutis_bridge::session::Value) -> Value {
     match reply {
         rutis_bridge::session::Value::Reference(reply) if reply.is_future() => {
@@ -119,8 +99,6 @@ async fn envelope(reply: rutis_bridge::session::Value) -> Value {
         reply => panic!("store replies asynchronously: {:?}", reply.json()),
     }
 }
-/// A failed envelope: the error's code and its message without the thrown
-/// error's type name.
 fn failure(error: &rutis_bridge::session::Error) -> Value {
     let message = error.to_string();
     let message = message.strip_prefix("MetadataError: ").unwrap_or(&message);
@@ -132,7 +110,6 @@ fn set_request(session: &str, expected: u64, title: Value) -> Value {
 fn ok(value: Value) -> Value {
     json!({"ok": true, "value": value})
 }
-/// The error code of a failed envelope.
 fn code(reply: &Value) -> &str {
     assert_eq!(reply["ok"], false, "{reply}");
     assert!(reply["error"]["message"].is_string(), "{reply}");
@@ -141,7 +118,6 @@ fn code(reply: &Value) -> &str {
 fn title(text: &str, source: &str) -> Value {
     json!({"text": text, "source": source})
 }
-/// The title fields of a v3 list entry and of a title notice's data.
 fn fields(title: Option<(&str, &str)>, revision: u64) -> Value {
     json!({
         "title": title.map(|(text, _)| text),
@@ -171,9 +147,6 @@ async fn attach(client: &mut Client, session: &str) {
             .await,
     );
 }
-/// The data of every title notice the client received for `session`, in
-/// arrival order. The idle reply waits for this subscription's delivery
-/// fence, which follows every notice emitted before the call.
 async fn title_notices(client: &mut Client, session: &str) -> Vec<Value> {
     assert_ok(
         &client
@@ -194,7 +167,6 @@ async fn title_notices(client: &mut Client, session: &str) -> Vec<Value> {
         })
         .collect()
 }
-/// The title fields of `session`'s entry in a list reply.
 fn listed(reply: &Value, session: &str) -> Value {
     let entry = reply["result"]
         .as_array()
@@ -213,9 +185,6 @@ async fn listed_everywhere(client: &mut Client, session: &str) -> Value {
     listed(&summaries, session)
 }
 
-/// §16 items 1, 3, 4, 7 and 11: revision-checked writes, one notice per
-/// commit in commit order on both transports, none for a conflict, an
-/// unknown Session or a malformed call, and the v3 summary fields.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn set_title_commits_revisions_and_announces_each_commit_once() {
     for _ in 0..3 {
@@ -308,8 +277,6 @@ async fn set_title_commits_revisions_and_announces_each_commit_once() {
     }
 }
 
-/// §16 item 2: concurrent writers. Every commit is announced once, in
-/// increasing revision order, and conflicts announce nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_title_writers_announce_every_commit_in_revision_order() {
     const WRITERS: u64 = 4;
@@ -364,9 +331,6 @@ async fn concurrent_title_writers_announce_every_commit_in_revision_order() {
     }
 }
 
-/// §16 items 5 and 6: a failed transaction reports `storage`, writes and
-/// announces nothing; a call whose reply is dropped while the write is in
-/// progress still commits and announces once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_writes_announce_nothing_and_dropped_calls_still_settle() {
     for _ in 0..3 {
@@ -495,10 +459,6 @@ async fn failed_writes_announce_nothing_and_dropped_calls_still_settle() {
     }
 }
 
-/// §16 item 12: unload. Writes admitted before SessionStore starts closing,
-/// one in its turn and one waiting for it, commit and reply before SQLite
-/// closes; a call after closing starts fails `storage` at once and writes
-/// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn closing_settles_admitted_title_writes_and_refuses_later_ones() {
     for _ in 0..3 {
@@ -563,9 +523,6 @@ async fn closing_settles_admitted_title_writes_and_refuses_later_ones() {
     }
 }
 
-/// §16 items 7 and 8: a fork starts untitled; a title survives a restart and
-/// is read and written while its Session is not loaded; a delete removes it
-/// with the Session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn titles_survive_restart_skip_forks_and_go_with_their_session() {
     let store = Store::new();
@@ -637,9 +594,6 @@ async fn titles_survive_restart_skip_forks_and_go_with_their_session() {
     server.join().await.unwrap();
 }
 
-/// §16 item 10: a TypeScript Session row running in Node injects
-/// `store` by name, reads and sets its Session's title, and the
-/// attached client receives the notice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_typescript_row_reads_and_sets_the_title_through_store() {

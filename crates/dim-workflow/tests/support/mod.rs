@@ -1,5 +1,3 @@
-//! A real App Server with the native Workflow owner and a scripted model.
-
 #![allow(
     dead_code,
     reason = "a shared fixture: each test binary uses a different part"
@@ -18,8 +16,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Answers every request with the same text, then ends the turn. A request
-/// whose rendered text contains the held marker waits until release.
 #[derive(Default)]
 pub struct Script {
     held: Mutex<Option<String>>,
@@ -115,8 +111,6 @@ pub async fn start_with(home: &Path, script: Arc<Script>) -> RunningServer {
     start_with_defaults(home, script, PermissionPolicy::default()).await
 }
 
-/// A Server whose host Session defaults carry `policy`, for the bound a
-/// management-started run inherits.
 pub async fn start_with_defaults(
     home: &Path,
     script: Arc<Script>,

@@ -1,11 +1,10 @@
-//! RFC-0023 recording of model wire exchanges, switched by the App Server's
-//! `model-log` Settings source. Dim calls providers directly, so it also binds
-//! the recorder to each request and closes the recording when the stream ends.
 use aimux_core::recording::{
     HttpExchange, JsonlRecorder, OutcomeRecord, OutcomeStatus, ProviderRecord, Recorder,
-    RecordingContext, RecordingError, ResponseRecord, ScopedStream, init_recording, recorder,
+    RecorderFetchObserver, RecordingError, ResponseRecord, init_recording, recorder,
 };
-use aimux_core::shared::SharedProviderOptions;
+use aimux_provider::options::CallOptions;
+use aimux_provider::shared::SharedProviderOptions;
+use aimux_provider_utils::{DiagnosticScope, FetchObserver, ScopedDiagnosticStream};
 use futures_util::Stream;
 use std::{future::Future, path::Path, sync::Arc};
 
@@ -41,7 +40,6 @@ fn redact_option_headers(value: &mut serde_json::Value) {
     }
 }
 
-/// The same redaction for the typed provider options of a call.
 fn redact_provider_options(options: &mut SharedProviderOptions) {
     for namespace in options.values_mut() {
         for (name, value) in namespace.iter_mut() {
@@ -59,13 +57,7 @@ fn redact_provider_options(options: &mut SharedProviderOptions) {
 }
 
 impl Recorder for StartupRecorder {
-    fn record_input(
-        &self,
-        call_id: &str,
-        options: &aimux_core::options::CallOptions,
-        provider: &str,
-        model_id: &str,
-    ) {
+    fn record_input(&self, call_id: &str, options: &CallOptions, provider: &str, model_id: &str) {
         let mut options = options.clone();
         if let Some(headers) = &mut options.headers {
             for value in headers.values_mut() {
@@ -118,39 +110,26 @@ impl Recorder for StartupRecorder {
     }
 }
 
-/// One request's recorder and correlation id. The request carries the context;
-/// this keeps what the stream's terminal needs.
 pub(crate) struct Capture {
     pub(crate) recorder: Arc<dyn Recorder>,
     pub(crate) call_id: String,
-    context: RecordingContext,
+    scope: DiagnosticScope,
 }
 
 impl Capture {
-    pub(crate) fn input(
-        &self,
-        options: &aimux_core::options::CallOptions,
-        provider: &str,
-        model_id: &str,
-    ) {
+    pub(crate) fn input(&self, options: &CallOptions, provider: &str, model_id: &str) {
         self.recorder
             .record_input(&self.call_id, options, provider, model_id);
     }
 
-    /// The provider call runs inside the recording scope, so the HTTP layer
-    /// records the exchange under this call id.
     pub(crate) fn scope<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
-        RecordingContext::scope(Some(self.context.clone()), future)
+        DiagnosticScope::scope(Some(self.scope.clone()), future)
     }
 
-    /// The stream is polled inside the recording scope for the same reason.
-    pub(crate) fn scope_stream<S: Stream + Unpin>(&self, stream: S) -> ScopedStream<S> {
-        RecordingContext::scope_stream(Some(self.context.clone()), stream)
+    pub(crate) fn scope_stream<S: Stream + Unpin>(&self, stream: S) -> ScopedDiagnosticStream<S> {
+        DiagnosticScope::scope_stream(Some(self.scope.clone()), stream)
     }
 
-    /// The terminal a request writes when it ends before its stream installs
-    /// the outcome wrapper: cancellation and provider errors before response
-    /// headers. Disarm it once the wrapper owns the stream.
     pub(crate) fn pending(&self) -> Pending {
         Pending {
             recorder: self.recorder.clone(),
@@ -203,23 +182,23 @@ impl Drop for Pending {
     }
 }
 
-/// Binds the request to the recorder that is on now, if any.
 pub(crate) fn capture(call_id: String, startup: bool) -> Option<Capture> {
     let mut recorder = recorder()?;
     if startup {
         recorder = Arc::new(StartupRecorder(recorder));
     }
-    let context = RecordingContext::new(call_id.clone(), recorder.clone());
+    let observer: Arc<dyn FetchObserver> = Arc::new(RecorderFetchObserver::for_call(
+        call_id.clone(),
+        recorder.clone(),
+    ));
+    let scope = DiagnosticScope::new(call_id.clone(), vec![observer]);
     Some(Capture {
         recorder,
         call_id,
-        context,
+        scope,
     })
 }
 
-/// Writes every request's wire exchanges under `directory`, or stops when
-/// `None`. Requests started afterwards carry the new state; one already in
-/// flight finishes with the recorder it started with.
 pub fn set_request_recording(directory: Option<&Path>) -> Result<(), RecordingError> {
     let recorder = match directory {
         Some(directory) => {
@@ -233,8 +212,6 @@ pub fn set_request_recording(directory: Option<&Path>) -> Result<(), RecordingEr
     Ok(())
 }
 
-/// Creates the directory and file private before the recorder appends. The
-/// recorder keeps an existing file's mode, so this must run first.
 #[cfg(unix)]
 fn secure(directory: &Path) -> Result<(), RecordingError> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};

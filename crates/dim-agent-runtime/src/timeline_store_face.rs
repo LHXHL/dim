@@ -3,23 +3,22 @@ use crate::{BoxFuture, PublishCallback, SessionConfig, StoredBranch, StoredEvent
 use dim_agent_types::RecoverySnapshot;
 use rutis::Disposer;
 use rutis::{Ctx, Event};
-use rutis_bridge::session::{Error, HostDispatch, Reply, Value};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Shared native and data binding for one Timeline backend.
-/// Clone this binding across Agents using the same provider runtime.
-/// Other runtimes may use read operations. Completion listeners must belong to
-/// the installed provider runtime; sharing this binding does not bridge runtime buses.
 #[derive(Clone)]
 pub struct TimelineStoreBinding(Arc<Binding>);
+struct Subscription {
+    listener: Disposer,
+    cleanup: Disposer,
+}
 struct Binding {
     backend: Arc<dyn TimelineStore>,
     ctx: OnceLock<Ctx>,
     channel: String,
-    subscriptions: Arc<Mutex<HashMap<String, Disposer>>>,
+    subscriptions: Arc<Mutex<HashMap<String, Subscription>>>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Completion {
@@ -50,9 +49,6 @@ impl Event for Completion {
     }
 }
 impl TimelineStoreBinding {
-    /// Creates the one binding shared by all consumers of this backend.
-    /// Providers must call [`Self::install`] before exposing or invoking its
-    /// `HostDispatch`; `AgentBuilder` installs it before providing Session services.
     pub fn new(backend: Arc<dyn TimelineStore>) -> Arc<Self> {
         Arc::new(Self(Arc::new(Binding {
             backend,
@@ -61,8 +57,6 @@ impl TimelineStoreBinding {
             subscriptions: Arc::default(),
         })))
     }
-    /// Installs the storage owner context once; Agent assembly only supplies a root
-    /// context when the owner has not already installed one.
     pub fn install(&self, ctx: &Ctx) {
         self.0.ctx.get_or_init(|| ctx.clone());
     }
@@ -202,22 +196,6 @@ impl TimelineStore for TimelineStoreBinding {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "method", content = "request", rename_all = "camelCase")]
-enum Request {
-    SessionConfig(TimelineSessionRequest),
-    CreateSession(Box<TimelineCreateRequest>),
-    ReleaseSession(TimelineSessionRequest),
-    RollbackSession(TimelineSessionRequest),
-    SaveSnapshot(SaveSnapshot),
-    Branches(TimelineSessionRequest),
-    Head(TimelineKey),
-    Query(Box<Query>),
-    Trace(TimelinePositionRequest),
-    BatchEnd(TimelinePositionRequest),
-    BatchEndAt(TimelinePositionRequest),
-    LatestSnapshot(Snapshot),
-}
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TimelineSessionRequest {
     pub session_id: String,
@@ -228,9 +206,9 @@ pub struct TimelineCreateRequest {
     pub session_id: String,
     pub config: SessionConfig,
 }
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SaveSnapshot {
+pub struct SaveSnapshot {
     session_id: String,
     branch_id: String,
     snapshot: RecoverySnapshot,
@@ -245,12 +223,12 @@ pub struct TimelineAppend {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Close {
+pub struct CloseCommits {
     subscription_id: String,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
+pub struct Query {
     scope: TimelineReadScope,
     query: QuerySpec,
     page: Option<QueryPage>,
@@ -264,215 +242,378 @@ pub struct TimelinePositionRequest {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Snapshot {
+pub struct Snapshot {
     session_id: String,
     branch_id: String,
     through: u64,
     interpreter: String,
 }
 
-impl HostDispatch for TimelineStoreBinding {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(json!({
-            "append":"sync", "commits":"async", "closeCommits":"async",
-            "createSession":"async", "releaseSession":"async", "rollbackSession":"async", "saveSnapshot":"async",
-            "sessionConfig":"async", "branches":"async", "head":"async",
-            "query":"async",
-            "trace":"async", "batchEnd":"async", "batchEndAt":"async",
-            "latestSnapshot":"async"
-        }))
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitNotice {
+    pub subscription_id: String,
+    pub batch_id: String,
+    pub branch_id: String,
+    pub through: u64,
+    pub failure: Option<StoreFault>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StoreFault {
+    Invalid(String),
+    Closed(String),
+    Cancelled(String),
+    Storage(String),
+}
+
+impl StoreFault {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Invalid(message)
+            | Self::Closed(message)
+            | Self::Cancelled(message)
+            | Self::Storage(message) => message,
+        }
     }
-    fn invoke(&self, method: &str, args: Value) -> Reply {
-        if method == "commits" {
-            let caller = rutis_bridge::session::caller_row()
-                .map(|row| row.ctx().clone())
-                .ok_or_else(|| Error::value("commits needs the calling row's context"))?;
-            let [request, listener]: [Value; 2] = args
-                .list()?
-                .try_into()
-                .map_err(|_| Error::value("commits expects a request and listener"))?;
-            let request = request.json()?;
-            if !request.is_object() {
-                return Err(Error::value("timelineStore request must be an object"));
-            }
-            let request: TimelineSessionRequest =
-                serde_json::from_value(request).map_err(|error| Error::value(error.to_string()))?;
-            let listener = listener.reference()?;
-            let owner = self.clone();
-            return Ok(Value::future(async move {
-                let id = uuid::Uuid::new_v4().to_string();
-                let subscription_id = id.clone();
-                let disposer = caller
-                    .listen::<Completion>()
-                    .name(owner.0.channel.clone())
-                    .on(move |completion, _| {
-                        let listener = listener.clone();
-                        let subscription_id = subscription_id.clone();
-                        let matches = completion.key.session_id == request.session_id;
-                        async move {
-                            if matches {
-                                let result = match &completion.result {
-                                    Ok(()) => json!("committed"),
-                                    Err(error) => json!(error),
-                                };
-                                let payload = json!({
-                                    "subscriptionId": subscription_id,
-                                    "batchId": completion.batch_id,
-                                    "branchId": completion.key.branch_id,
-                                    "through": completion.through,
-                                    "result": result,
-                                });
-                                if let Err(error) =
-                                    listener.call_async(Value::List(vec![payload.into()])).await
-                                {
-                                    tracing::warn!(%error, "Timeline completion listener failed");
-                                }
-                            }
-                            Ok(None)
-                        }
-                    })
-                    .map_err(|error| Error::value(error.to_string()))?;
-                owner
-                    .0
-                    .subscriptions
-                    .lock()
-                    .unwrap()
-                    .insert(id.clone(), disposer);
-                let subscriptions = Arc::downgrade(&owner.0.subscriptions);
-                let registered = id.clone();
-                if let Err(error) = caller.effect(move || async move {
-                    if let Some(subscriptions) = subscriptions.upgrade() {
-                        subscriptions.lock().unwrap().remove(&registered);
+}
+
+impl std::fmt::Display for StoreFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl From<CommitFailure> for StoreFault {
+    fn from(failure: CommitFailure) -> Self {
+        match failure.code.as_str() {
+            "invalid" => Self::Invalid(failure.message),
+            "closed" => Self::Closed(failure.message),
+            "cancelled" => Self::Cancelled(failure.message),
+            _ => Self::Storage(failure.message),
+        }
+    }
+}
+
+impl From<rutis_bridge::session::Error> for StoreFault {
+    fn from(error: rutis_bridge::session::Error) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
+impl From<rutis::Error> for StoreFault {
+    fn from(error: rutis::Error) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
+impl From<Arc<rutis::host::ErrorKind>> for StoreFault {
+    fn from(error: Arc<rutis::host::ErrorKind>) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
+impl From<AgentError> for StoreFault {
+    fn from(error: AgentError) -> Self {
+        let message = error.to_string();
+        match error {
+            AgentError::InvalidInput(_) => Self::Invalid(message),
+            AgentError::Closed(_) => Self::Closed(message),
+            AgentError::Cancelled(_) => Self::Cancelled(message),
+            _ => Self::Storage(message),
+        }
+    }
+}
+
+pub type CommitListener = Arc<
+    dyn Fn(CommitNotice) -> rutis::host::BoxFuture<'static, std::result::Result<(), rutis::Error>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitSubscription {
+    pub subscription_id: String,
+}
+
+#[derive(Clone)]
+pub struct TimelineStoreFace {
+    binding: TimelineStoreBinding,
+}
+
+impl TimelineStoreFace {
+    pub fn new(binding: TimelineStoreBinding) -> Self {
+        Self { binding }
+    }
+
+    async fn register_commits(
+        &self,
+        ctx: &Ctx,
+        request: TimelineSessionRequest,
+        listener: CommitListener,
+        register_cleanup: impl FnOnce(
+            rutis::host::BoxFuture<'static, rutis::Result<()>>,
+        ) -> rutis::Result<Disposer>,
+    ) -> std::result::Result<CommitSubscription, StoreFault> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let subscription_id = id.clone();
+        let channel = self.binding.0.channel.clone();
+        let disposer = ctx
+            .listen::<Completion>()
+            .name(channel)
+            .on(move |completion, _| {
+                let listener = listener.clone();
+                let subscription_id = subscription_id.clone();
+                let matches = completion.key.session_id == request.session_id;
+                async move {
+                    if matches {
+                        let notice = CommitNotice {
+                            subscription_id,
+                            batch_id: completion.batch_id.clone(),
+                            branch_id: completion.key.branch_id.clone(),
+                            through: completion.through,
+                            failure: completion.result.clone().err().map(StoreFault::from),
+                        };
+                        let _ = listener(notice).await;
                     }
-                    Ok(())
-                }) {
-                    let disposer = owner.0.subscriptions.lock().unwrap().remove(&id);
-                    if let Some(disposer) = disposer {
-                        let _ = disposer.dispose().await;
-                    }
-                    return Err(Error::value(error.to_string()));
+                    Ok(None)
                 }
-                Ok(json!({"subscriptionId":id}).into())
-            }));
-        }
-        let [request]: [serde_json::Value; 1] = serde_json::from_value(args.json()?)
-            .map_err(|error| Error::value(error.to_string()))?;
-        if !request.is_object() {
-            return Err(Error::value("timelineStore request must be an object"));
-        }
-        if method == "append" {
-            if rutis_bridge::session::caller().is_some() {
-                return Err(failure(AgentError::InvalidInput(
-                    "Timeline append must run beside its state owner".into(),
-                )));
+            })
+            .map_err(StoreFault::from)?;
+        let subscriptions = Arc::downgrade(&self.binding.0.subscriptions);
+        let registered = id.clone();
+        let registered_effect = {
+            let mut map = self.binding.0.subscriptions.lock().unwrap();
+            match register_cleanup(Box::pin(async move {
+                if let Some(subscriptions) = subscriptions.upgrade() {
+                    subscriptions.lock().unwrap().remove(&registered);
+                }
+                Ok(())
+            })) {
+                Ok(cleanup) => {
+                    map.insert(
+                        id.clone(),
+                        Subscription {
+                            listener: disposer,
+                            cleanup,
+                        },
+                    );
+                    Ok(())
+                }
+                Err(error) => Err((error, disposer)),
             }
-            let p: TimelineAppend =
-                serde_json::from_value(request).map_err(|error| Error::value(error.to_string()))?;
-            if p.events.is_empty() {
-                return Err(failure(AgentError::InvalidInput(
-                    "timeline batch must not be empty".into(),
-                )));
-            }
-            self.append_with_id(
+        };
+        if let Err((error, disposer)) = registered_effect {
+            let _ = disposer.dispose().await;
+            return Err(StoreFault::from(error));
+        }
+        Ok(CommitSubscription {
+            subscription_id: id,
+        })
+    }
+}
+
+#[rutis::service(name = "timelineStore")]
+impl TimelineStoreFace {
+    pub fn append(&self, request: TimelineAppend) -> std::result::Result<(), StoreFault> {
+        if rutis_bridge::session::caller().is_some() {
+            return Err(StoreFault::from(AgentError::InvalidInput(
+                "Timeline append must run beside its state owner".into(),
+            )));
+        }
+        if request.events.is_empty() {
+            return Err(StoreFault::from(AgentError::InvalidInput(
+                "timeline batch must not be empty".into(),
+            )));
+        }
+        self.binding
+            .append_with_id(
                 TimelineKey {
-                    session_id: p.session_id,
-                    branch_id: p.branch_id,
+                    session_id: request.session_id,
+                    branch_id: request.branch_id,
                 },
-                p.batch_id,
-                p.events,
+                request.batch_id,
+                request.events,
                 Box::new(|_| {}),
             )
-            .map_err(failure)?;
-            return Ok(json!({"accepted":true}).into());
+            .map_err(StoreFault::from)
+    }
+
+    pub async fn commits(
+        &self,
+        ctx: &Ctx,
+        request: TimelineSessionRequest,
+        listener: CommitListener,
+    ) -> std::result::Result<CommitSubscription, StoreFault> {
+        self.register_commits(ctx, request, listener, |cleanup| ctx.effect(|| cleanup))
+            .await
+    }
+
+    pub async fn close_commits(
+        &self,
+        request: CloseCommits,
+    ) -> std::result::Result<(), StoreFault> {
+        let subscription = self
+            .binding
+            .0
+            .subscriptions
+            .lock()
+            .unwrap()
+            .remove(&request.subscription_id);
+        if let Some(subscription) = subscription {
+            let listener = subscription.listener.dispose().await;
+            let cleanup = subscription.cleanup.dispose().await;
+            listener.map_err(StoreFault::from)?;
+            cleanup.map_err(StoreFault::from)?;
         }
-        if method == "closeCommits" {
-            let p: Close =
-                serde_json::from_value(request).map_err(|error| Error::value(error.to_string()))?;
-            let disposer = self
-                .0
-                .subscriptions
-                .lock()
-                .unwrap()
-                .remove(&p.subscription_id);
-            return Ok(Value::future(async move {
-                if let Some(disposer) = disposer {
-                    disposer
-                        .dispose()
-                        .await
-                        .map_err(|error| Error::value(error.to_string()))?;
-                }
-                Ok(json!({}).into())
-            }));
-        }
-        let request: Request = serde_json::from_value(json!({"method":method,"request":request}))
-            .map_err(|error| Error::value(error.to_string()))?;
-        let store = self.clone();
-        Ok(Value::future(async move {
-            let result: crate::Result<serde_json::Value> = async {
-                Ok(match request {
-                    Request::CreateSession(p) => {
-                        store.create_session(&p.session_id, &p.config).await?;
-                        json!({})
-                    }
-                    Request::ReleaseSession(p) => {
-                        store.release_session(&p.session_id).await?;
-                        json!({})
-                    }
-                    Request::RollbackSession(p) => {
-                        store.rollback_session(&p.session_id).await?;
-                        json!({})
-                    }
-                    Request::SaveSnapshot(p) => {
-                        store
-                            .save_snapshot(
-                                &TimelineKey {
-                                    session_id: p.session_id,
-                                    branch_id: p.branch_id,
-                                },
-                                p.snapshot,
-                            )
-                            .await?;
-                        json!({})
-                    }
-                    Request::SessionConfig(p) => {
-                        json!({"config":store.session_config(&p.session_id).await?})
-                    }
-                    Request::Branches(p) => {
-                        json!({"branches":store.branches(&p.session_id).await?})
-                    }
-                    Request::Head(key) => json!({"sequence":store.head(&key).await?}),
-                    Request::Query(p) => serde_json::to_value(
-                        store.query(&p.scope, &p.query, p.page.as_ref()).await?,
-                    )
-                    .map_err(|error| AgentError::Storage(error.to_string()))?,
-                    Request::Trace(p) => json!({"trace":store.trace(&TimelineKey {
-                        session_id:p.session_id, branch_id:p.branch_id
-                    }, p.sequence).await?}),
-                    Request::BatchEnd(p) => {
-                        store
-                            .batch_end(
-                                &TimelineKey {
-                                    session_id: p.session_id,
-                                    branch_id: p.branch_id,
-                                },
-                                p.sequence,
-                            )
-                            .await?;
-                        json!({})
-                    }
-                    Request::BatchEndAt(p) => json!({"sequence":store.batch_end_at(&TimelineKey {
-                        session_id:p.session_id, branch_id:p.branch_id
-                    }, p.sequence).await?}),
-                    Request::LatestSnapshot(p) => {
-                        json!({"snapshot":store.latest_snapshot(&TimelineKey {
-                        session_id:p.session_id, branch_id:p.branch_id
-                    }, p.through, &p.interpreter).await?})
-                    }
-                })
-            }
-            .await;
-            result.map(Value::from).map_err(failure)
-        }))
+        Ok(())
+    }
+
+    pub async fn create_session(
+        &self,
+        request: TimelineCreateRequest,
+    ) -> std::result::Result<(), StoreFault> {
+        self.binding
+            .create_session(&request.session_id, &request.config)
+            .await
+            .map_err(StoreFault::from)
+    }
+
+    pub async fn release_session(
+        &self,
+        request: TimelineSessionRequest,
+    ) -> std::result::Result<(), StoreFault> {
+        self.binding
+            .release_session(&request.session_id)
+            .await
+            .map_err(StoreFault::from)
+    }
+
+    pub async fn rollback_session(
+        &self,
+        request: TimelineSessionRequest,
+    ) -> std::result::Result<(), StoreFault> {
+        self.binding
+            .rollback_session(&request.session_id)
+            .await
+            .map_err(StoreFault::from)
+    }
+
+    pub async fn save_snapshot(
+        &self,
+        request: SaveSnapshot,
+    ) -> std::result::Result<(), StoreFault> {
+        self.binding
+            .save_snapshot(
+                &TimelineKey {
+                    session_id: request.session_id,
+                    branch_id: request.branch_id,
+                },
+                request.snapshot,
+            )
+            .await
+            .map_err(StoreFault::from)
+    }
+
+    pub async fn session_config(
+        &self,
+        request: TimelineSessionRequest,
+    ) -> std::result::Result<Option<SessionConfig>, StoreFault> {
+        self.binding
+            .session_config(&request.session_id)
+            .await
+            .map_err(StoreFault::from)
+    }
+
+    pub async fn branches(
+        &self,
+        request: TimelineSessionRequest,
+    ) -> std::result::Result<Vec<StoredBranch>, StoreFault> {
+        self.binding
+            .branches(&request.session_id)
+            .await
+            .map_err(StoreFault::from)
+    }
+
+    pub async fn head(&self, request: TimelineKey) -> std::result::Result<u64, StoreFault> {
+        self.binding.head(&request).await.map_err(StoreFault::from)
+    }
+
+    pub async fn query(
+        &self,
+        request: Query,
+    ) -> std::result::Result<crate::QueryResult, StoreFault> {
+        self.binding
+            .query(&request.scope, &request.query, request.page.as_ref())
+            .await
+            .map_err(StoreFault::from)
+    }
+
+    pub async fn trace(
+        &self,
+        request: TimelinePositionRequest,
+    ) -> std::result::Result<Option<TimelineTrace>, StoreFault> {
+        self.binding
+            .trace(
+                &TimelineKey {
+                    session_id: request.session_id,
+                    branch_id: request.branch_id,
+                },
+                request.sequence,
+            )
+            .await
+            .map_err(StoreFault::from)
+    }
+
+    pub async fn batch_end(
+        &self,
+        request: TimelinePositionRequest,
+    ) -> std::result::Result<(), StoreFault> {
+        self.binding
+            .batch_end(
+                &TimelineKey {
+                    session_id: request.session_id,
+                    branch_id: request.branch_id,
+                },
+                request.sequence,
+            )
+            .await
+            .map_err(StoreFault::from)
+    }
+
+    pub async fn batch_end_at(
+        &self,
+        request: TimelinePositionRequest,
+    ) -> std::result::Result<u64, StoreFault> {
+        self.binding
+            .batch_end_at(
+                &TimelineKey {
+                    session_id: request.session_id,
+                    branch_id: request.branch_id,
+                },
+                request.sequence,
+            )
+            .await
+            .map_err(StoreFault::from)
+    }
+
+    pub async fn latest_snapshot(
+        &self,
+        request: Snapshot,
+    ) -> std::result::Result<Option<RecoverySnapshot>, StoreFault> {
+        self.binding
+            .latest_snapshot(
+                &TimelineKey {
+                    session_id: request.session_id,
+                    branch_id: request.branch_id,
+                },
+                request.through,
+                &request.interpreter,
+            )
+            .await
+            .map_err(StoreFault::from)
     }
 }
 fn error_code(error: &AgentError) -> &'static str {
@@ -483,6 +624,171 @@ fn error_code(error: &AgentError) -> &'static str {
         _ => "storage",
     }
 }
-pub fn failure(error: AgentError) -> Error {
-    rutis_bridge::exports::failure("StoreError", error_code(&error), error.to_string(), None)
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemoryTimelineStore;
+    use dim_agent_types::{AgentEvent, EventKind, InputMessageData, InputMode};
+    use rutis::host::{CtxHost, DynPlugin, Effect, ErrorKind, TypeKey};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+
+    struct CaptureCtx(Mutex<Option<oneshot::Sender<Ctx>>>);
+    impl DynPlugin for CaptureCtx {
+        fn name(&self) -> &str {
+            "CaptureCtx"
+        }
+        fn injects(&self) -> Vec<TypeKey> {
+            Vec::new()
+        }
+        fn apply<'a>(&'a self, ctx: &'a Ctx) -> rutis::host::BoxFuture<'a, rutis::Result<Effect>> {
+            let tx = self.0.lock().unwrap().take();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                if let Some(tx) = tx {
+                    let _ = tx.send(ctx);
+                }
+                Ok(Effect::Done)
+            })
+        }
+    }
+
+    fn stored_event(sequence: u64, text: &str) -> StoredEvent {
+        StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: format!("ev-{sequence}"),
+                sequence,
+                create_at: 1,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Queue))),
+            }),
+            trace: None,
+            batch_end: sequence,
+        }
+    }
+
+    #[tokio::test]
+    async fn commits_rolls_back_listener_when_cleanup_effect_fails_and_cleans_on_close_or_unload() {
+        let root = Ctx::root().unwrap();
+        let binding = TimelineStoreBinding::new(Arc::new(MemoryTimelineStore::default()));
+        binding.install(&root);
+        let face = TimelineStoreFace::new((*binding).clone());
+        let session_id = "session-commits-rollback".to_string();
+        face.create_session(TimelineCreateRequest {
+            session_id: session_id.clone(),
+            config: SessionConfig::default(),
+        })
+        .await
+        .unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        let row = root.plugin(CaptureCtx(Mutex::new(Some(tx))));
+        let row_ctx = rx.await.unwrap();
+
+        let failed_calls = Arc::new(AtomicUsize::new(0));
+        let counter = failed_calls.clone();
+        let listener: CommitListener = Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        });
+        let error = face
+            .register_commits(
+                &row_ctx,
+                TimelineSessionRequest {
+                    session_id: session_id.clone(),
+                },
+                listener,
+                |_| Err(rutis::Error::from(ErrorKind::InactiveEffect)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreFault::Storage(_)),
+            "failed effect registration surfaces as StoreFault: {error:?}"
+        );
+        assert!(
+            binding.0.subscriptions.lock().unwrap().is_empty(),
+            "a failed effect registration leaves no subscription entry behind"
+        );
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_first = seen.clone();
+        let sub = face
+            .commits(
+                &row_ctx,
+                TimelineSessionRequest {
+                    session_id: session_id.clone(),
+                },
+                Arc::new(move |notice| {
+                    seen_first.lock().unwrap().push(notice.batch_id);
+                    Box::pin(async { Ok(()) })
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(binding.0.subscriptions.lock().unwrap().len(), 1);
+
+        face.append(TimelineAppend {
+            session_id: session_id.clone(),
+            branch_id: "main".into(),
+            batch_id: "batch-1".into(),
+            events: vec![stored_event(1, "one")],
+        })
+        .unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            failed_calls.load(Ordering::SeqCst),
+            0,
+            "the rolled-back listener must be disposed and receive no completions"
+        );
+        assert_eq!(*seen.lock().unwrap(), vec!["batch-1".to_string()]);
+
+        face.close_commits(CloseCommits {
+            subscription_id: sub.subscription_id,
+        })
+        .await
+        .unwrap();
+        assert!(binding.0.subscriptions.lock().unwrap().is_empty());
+
+        let (tx2, rx2) = oneshot::channel();
+        let row2 = root.plugin(CaptureCtx(Mutex::new(Some(tx2))));
+        let row2_ctx = rx2.await.unwrap();
+        let seen_unloaded = Arc::new(AtomicUsize::new(0));
+        let counter2 = seen_unloaded.clone();
+        face.commits(
+            &row2_ctx,
+            TimelineSessionRequest {
+                session_id: session_id.clone(),
+            },
+            Arc::new(move |_| {
+                counter2.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(binding.0.subscriptions.lock().unwrap().len(), 1);
+
+        row2.dispose().await.unwrap();
+        assert!(
+            binding.0.subscriptions.lock().unwrap().is_empty(),
+            "row unload removes the subscription entry"
+        );
+
+        face.append(TimelineAppend {
+            session_id: session_id.clone(),
+            branch_id: "main".into(),
+            batch_id: "batch-2".into(),
+            events: vec![stored_event(2, "two")],
+        })
+        .unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(seen_unloaded.load(Ordering::SeqCst), 0);
+
+        row.dispose().await.unwrap();
+        root.shutdown().await.unwrap();
+    }
 }

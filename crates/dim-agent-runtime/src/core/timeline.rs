@@ -1,3 +1,4 @@
+#[cfg(feature = "testing")]
 use super::keys::KeyFilter;
 use crate::{
     AgentError, BoxFuture, FaultReporter, QueryComparison, QueryFilter, QueryOperand, QueryOutput,
@@ -6,12 +7,13 @@ use crate::{
 };
 use dim_agent_types::{
     AgentEvent, EventDraft, EventKind, InputMessageData, ProjectionCheckpoint, RecoverySnapshot,
-    ResumePoint, TimelinePosition,
+    TimelinePosition,
 };
-use rutis::events::SyncCall;
-use rutis::host::{CtxHost, ErrorKind, InstanceId};
+use rutis::host::{CtxHost, InstanceId};
 use rutis::service;
-use rutis::{Ctx, Disposer, Event};
+use rutis::{Ctx, Event};
+#[cfg(feature = "testing")]
+use rutis::{Disposer, events::SyncCall, host::ErrorKind};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -27,13 +29,9 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 tokio::task_local! {
-    /// The child tool call whose task is producing events. `Timeline::append`
-    /// stamps an event without an explicit parent from this scope.
     static PARENT_CALL_ID: String;
 }
 
-/// Runs `future` with `parent_call_id` as the implicit parent of events it
-/// appends. A child batch or result that names its own parent keeps it.
 pub async fn with_parent_call_id<F>(parent_call_id: String, future: F) -> F::Output
 where
     F: std::future::Future,
@@ -41,19 +39,12 @@ where
     PARENT_CALL_ID.scope(parent_call_id, future).await
 }
 
-/// The child call whose task is running, for a background task that must
-/// carry the same parent after it leaves the current task.
 pub fn current_parent_call_id() -> Option<String> {
     PARENT_CALL_ID.try_with(Clone::clone).ok()
 }
 
-/// One draft offered to the branch's `before` middleware. Each wrapper records
-/// the step it applied, so steps follow the order the transforms took effect.
-/// The steps stay local: the event is dispatched only by its own branch's
-/// synchronous waterfall, in process, so listeners borrow this value.
 #[derive(Serialize, Deserialize)]
 struct BeforeCommit {
-    /// The branch's private name it is dispatched under (`before_name`).
     #[serde(skip)]
     name: String,
     draft: EventDraft,
@@ -80,13 +71,18 @@ pub struct TimelineTrace {
     pub steps: Vec<TraceStep>,
 }
 
-/// A checkpoint and the ordered events replayed after its saved projection state.
+/// A recovery snapshot and the event it is anchored to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnchoredSnapshot {
+    pub snapshot: RecoverySnapshot,
+    pub anchor: Arc<AgentEvent>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ContextHistory {
     pub checkpoint: Option<ProjectionCheckpoint>,
     pub ancestry: Vec<String>,
     pub events: Vec<Arc<AgentEvent>>,
-    /// Source addresses corresponding one-to-one with `events`.
     pub positions: Vec<TimelinePosition>,
 }
 
@@ -105,20 +101,14 @@ struct Inner {
     changed: watch::Sender<(u64, bool)>,
     faults: FaultReporter,
 }
-/// The committed input one submission id names.
 #[derive(Debug, Clone)]
 pub(crate) struct SubmissionInput {
     pub id: String,
     pub sequence: u64,
 }
-/// What [`Timeline::input_checked`] did.
 pub(crate) enum Appended {
     Written(Arc<AgentEvent>),
-    /// An input with the same submission id is already committed at this
-    /// sequence; nothing was written.
     Existing(u64),
-    /// A fact committed behind the caller's expected head; nothing was
-    /// written and no sequence was assigned.
     Moved,
 }
 pub(crate) enum AppendedBatch {
@@ -137,8 +127,6 @@ struct Data {
     reader_active: bool,
 }
 impl Data {
-    /// Whether the Timeline accepts appends: it is not closing or failed and
-    /// every allocated event is published.
     fn accepts_appends(&self) -> bool {
         !self.closing && self.failure.is_none() && self.allocated == self.published
     }
@@ -174,13 +162,8 @@ impl Data {
             .collect()
     }
 }
-/// The reply from one reply per segment: facts in chain order and then
-/// sequence, each with its position in the same order.
 #[service]
 impl Timeline {
-    /// A writable Timeline outside the branch tree, for tests that craft
-    /// histories: it bypasses the branch's own commit lock and sequence, so
-    /// it is not part of the normal API.
     #[cfg(feature = "testing")]
     pub fn new(
         ctx: Ctx,
@@ -198,30 +181,7 @@ impl Timeline {
             FaultReporter::default(),
         )
     }
-    /// Constructs a Timeline over validated, previously committed storage,
-    /// for a caller that holds the store exclusively: an offline tool, which
-    /// opens it with no daemon running. A live branch's Timeline comes from
-    /// its owner ([`TimelineFactory::build`](crate::TimelineFactory)), never
-    /// from here. Not exported to other languages.
-    #[service(skip)]
-    pub async fn restore(
-        ctx: Ctx,
-        key: TimelineKey,
-        ancestors: Vec<(String, u64)>,
-        store: Arc<dyn TimelineStore>,
-    ) -> Result<Self> {
-        let sequence = store.head(&key).await?;
-        Ok(Self::branch(
-            ctx.instance(),
-            ctx,
-            key,
-            ancestors,
-            store,
-            sequence,
-            FaultReporter::default(),
-        ))
-    }
-    /// The Timeline of the branch scope `instance`, restored at `sequence`.
+
     pub(crate) fn branch(
         instance: InstanceId,
         ctx: Ctx,
@@ -263,15 +223,10 @@ impl Timeline {
     pub(crate) fn restored_sequence(&self) -> u64 {
         self.0.restored_sequence
     }
-    /// Appends one event; it is published once its batch commits. Parts in
-    /// other languages write through it like native capabilities (ADR 001).
     pub fn append(&self, original: EventDraft) -> std::result::Result<Arc<AgentEvent>, AgentError> {
-        self.append_registered(original, |_| Ok(()))
+        let mut events = self.append_batch(vec![original])?;
+        Ok(events.pop().expect("single-event batch returned one event"))
     }
-    /// Appends one event stamped with the producer's `create_at`: the fact it
-    /// records began before the producer could commit it, as a thinking block
-    /// does with its first delta.
-    #[service(skip)]
     pub fn append_with_create_at(
         &self,
         original: EventDraft,
@@ -283,19 +238,34 @@ impl Timeline {
             })?;
         Ok(events.pop().expect("single-event batch returned one event"))
     }
-    /// Registers producer state before queueing; publication follows store commit.
-    #[service(skip)]
-    pub fn append_registered(
-        &self,
-        original: EventDraft,
-        register: impl FnOnce(&AgentEvent) -> Result<()>,
-    ) -> Result<Arc<AgentEvent>> {
-        let mut events =
-            self.append_batch_registered(vec![original], |events| register(&events[0]))?;
-        Ok(events.pop().expect("single-event batch returned one event"))
+    /// Writes a batch of events, all or none.
+    pub fn append_batch(&self, originals: Vec<EventDraft>) -> Result<Vec<Arc<AgentEvent>>> {
+        self.append_batch_registered(originals, |_| Ok(()))
     }
-    #[service(skip)]
-    pub fn append_batch_registered(
+    /// Writes a batch only while the last allocated sequence is still
+    /// `expected`.
+    ///
+    /// When another batch was written after `expected`, published or not, it
+    /// writes nothing and returns no events.
+    pub fn append_at(
+        &self,
+        expected: u64,
+        originals: Vec<EventDraft>,
+    ) -> Result<Option<Vec<Arc<AgentEvent>>>> {
+        let mut moved = false;
+        let written = self.append_batch_registered(originals, |_| {
+            if self.committed() != expected {
+                moved = true;
+                return Err(AgentError::Cancelled("timeline position moved".into()));
+            }
+            Ok(())
+        });
+        match written {
+            Err(_) if moved => Ok(None),
+            written => written.map(Some),
+        }
+    }
+    pub(crate) fn append_batch_registered(
         &self,
         originals: Vec<EventDraft>,
         register: impl FnOnce(&[Arc<AgentEvent>]) -> Result<()>,
@@ -319,11 +289,6 @@ impl Timeline {
         let _commit = self.0.commit.lock().unwrap();
         self.commit(originals, create_at, register)
     }
-    /// Appends an input once per submission id, including accepted inputs
-    /// awaiting publication. Concurrent attempts return the same input.
-    /// With `expected`, the append also requires the last assigned sequence
-    /// to still be that value: a fact behind it commits nothing and answers
-    /// [`Appended::Moved`].
     pub(crate) async fn input_checked(
         &self,
         data: InputMessageData,
@@ -364,8 +329,6 @@ impl Timeline {
             ));
         }
     }
-    /// Commits all inputs atomically, or returns the existing inputs in the same order.
-    /// Every submission id must be present and distinct. A partially committed batch fails.
     pub(crate) async fn inputs_checked(
         &self,
         inputs: Vec<InputMessageData>,
@@ -427,8 +390,6 @@ impl Timeline {
             return Ok(AppendedBatch::Written(events));
         }
     }
-    /// The committed input at `through` with submission id `id`.
-    /// More than one matching historical input is ambiguous.
     pub(crate) async fn submission(
         &self,
         id: &str,
@@ -439,8 +400,6 @@ impl Timeline {
             .await?;
         Ok(matched.remove(id))
     }
-    /// Looks up all committed inputs matching `ids` in `from..=through`.
-    /// Every id in `ids` must be distinct; more than one match for any id is ambiguous.
     async fn submissions_in(
         &self,
         ids: &[&str],
@@ -448,7 +407,15 @@ impl Timeline {
         through: u64,
         matched: &mut HashMap<String, SubmissionInput>,
     ) -> Result<()> {
-        const CHUNK: usize = 500;
+        const SUBMISSION_QUERY_CHUNK_IDS: usize = 500;
+        debug_assert_eq!(
+            ids.iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            ids.len(),
+            "submissions_in requires distinct submission ids"
+        );
         if ids.is_empty() || through == 0 || from.is_some_and(|start| start > through) {
             return Ok(());
         }
@@ -456,7 +423,7 @@ impl Timeline {
             branch_id: self.0.key.branch_id.clone(),
             sequence,
         });
-        for chunk in ids.chunks(CHUNK) {
+        for chunk in ids.chunks(SUBMISSION_QUERY_CHUNK_IDS) {
             let single = match chunk {
                 [id] => Some(*id),
                 _ => None,
@@ -485,8 +452,6 @@ impl Timeline {
                     "position.sequence".into(),
                 ]
             };
-            // For N distinct ids, N + 1 rows either exhausts all matches (<= N rows)
-            // or contains at least one duplicate id by the pigeonhole principle.
             let limit = NonZeroU64::new((chunk.len() + 1) as u64)
                 .expect("submission batch limit is nonzero");
             let reply = self
@@ -575,7 +540,6 @@ impl Timeline {
         }
         Ok(())
     }
-    /// Commits a batch; the caller holds the append guard and commit lock.
     fn commit(
         &self,
         originals: Vec<EventDraft>,
@@ -657,8 +621,6 @@ impl Timeline {
             });
             let trace = (!steps.is_empty()).then(|| {
                 let mut original = original.expect("trace steps require original draft");
-                // Trace drafts use the same v57 display blocks, including changes
-                // that a later middleware step removed from the committed input.
                 original.kind.commit_companion(&event.id);
                 for result in steps.iter_mut().filter_map(|step| step.result.as_mut()) {
                     result.kind.commit_companion(&event.id);
@@ -747,20 +709,19 @@ impl Timeline {
         }
         self.0.changed.send_replace((data.published, data.closed));
     }
-    /// Published sequence: what is durable and visible to the Dispatcher
-    /// and to readers outside the branch.
     pub fn sequence(&self) -> u64 {
         self.0.data.lock().unwrap().published
     }
-    /// Last sequence assigned on this bus, published or not. An event is a
-    /// fact once it has its sequence; the reads below cover it.
     pub fn committed(&self) -> u64 {
         self.0.data.lock().unwrap().allocated
     }
-    /// Pending events participate in idle/close accounting before publication.
     pub fn has_pending(&self) -> bool {
         let data = self.0.data.lock().unwrap();
         data.failure.is_none() && data.allocated > data.published
+    }
+    pub fn failure(&self) -> Option<crate::SessionFault> {
+        let data = self.0.data.lock().unwrap();
+        self.failure_in(&data).map(Into::into)
     }
     fn failure_in(&self, data: &Data) -> Option<AgentError> {
         data.failure
@@ -809,17 +770,9 @@ impl Timeline {
         }
         Ok(true)
     }
-    #[service(skip)]
-    pub fn failure(&self) -> Option<AgentError> {
-        let data = self.0.data.lock().unwrap();
-        self.failure_in(&data)
-    }
     fn through(&self, through: Option<u64>) -> Result<u64> {
         through.map_or_else(|| Ok(self.committed()), |through| self.bound(through))
     }
-    /// The last sequence a read may take: `through`, which may not pass the
-    /// sequence this branch has assigned.
-    #[service(skip)]
     pub fn bound(&self, through: u64) -> Result<u64> {
         let data = self.0.data.lock().unwrap();
         if through > data.allocated {
@@ -832,11 +785,6 @@ impl Timeline {
         }
         Ok(through)
     }
-    /// The event a context checkpoint is anchored at. It is one fact, so it is
-    /// read as one event and never as a range that reaches the cut: this
-    /// branch's hot window while it holds the event, otherwise a one-event
-    /// query of the store. A point read is not a range, so a row inside an
-    /// atomic batch is read like any other.
     async fn anchor(&self, branch: &str, sequence: u64) -> Result<Option<Arc<AgentEvent>>> {
         if branch == self.0.key.branch_id {
             let hot = self.0.data.lock().unwrap();
@@ -883,8 +831,6 @@ impl Timeline {
         Ok(events.into_iter().next().map(|row| row.event))
     }
 
-    /// Computes properties over one fixed branch or ancestry scope.
-    /// The optional start must name a position inside that scope.
     pub async fn query(&self, query: crate::TimelineQuery) -> Result<crate::TimelineQueryReply> {
         query.query.validate(query.page.as_ref())?;
         if query.through.is_none() && query.page.as_ref().is_some_and(|page| page.after.is_some()) {
@@ -967,16 +913,9 @@ impl Timeline {
             next: result.next,
         })
     }
-    /// Checks that `sequence` ends an atomic batch: a stored row's structure,
-    /// not event content, so the store answers it and it is not a query
-    /// (ADR 020 D4). The check stays out of the service surface because no
-    /// other language reads batch structure.
-    #[service(skip)]
     pub async fn batch_end(&self, sequence: u64) -> Result<()> {
         self.0.store.batch_end(&self.0.key, sequence).await
     }
-    /// Returns the containing batch's end, including the branch's committed tail.
-    #[service(skip)]
     pub async fn batch_end_at(&self, sequence: u64) -> Result<u64> {
         self.bound(sequence)?;
         if sequence == 0 {
@@ -990,9 +929,6 @@ impl Timeline {
         }
         self.0.store.batch_end_at(&self.0.key, sequence).await
     }
-    #[service(skip)]
-    /// The branch chain the context covers, root first: each ancestor to its
-    /// fixed cut and the local branch to `through`.
     pub fn segments(&self, through: u64) -> Result<Vec<(String, u64)>> {
         let through = self.through(Some(through))?;
         Ok(self
@@ -1005,128 +941,63 @@ impl Timeline {
             .collect())
     }
 
-    /// The latest interpreter-compatible checkpoint at `through`, if one is
-    /// valid for this branch and its fixed ancestor chain. The resume it names
-    /// is read with `from_event` and returned at the position that event
-    /// occupies; the recorded position is used when no event carries the id.
-    #[service(skip)]
-    pub async fn checkpoint(
+    /// The newest recovery snapshot saved by `interpreter` on `branch` at or
+    /// below `cut`, with the event it is anchored to.
+    ///
+    /// `branch` is this line or one of its ancestors, and `cut` lies within
+    /// that segment of this line's history. A snapshot whose anchor event is
+    /// missing or has another identity is not returned. Reading the
+    /// snapshot's state is the interpreter's job.
+    pub async fn snapshot(
         &self,
-        through: u64,
-        interpreter: &str,
-        decode: fn(&RecoverySnapshot, &AgentEvent) -> Option<ProjectionCheckpoint>,
-    ) -> Result<Option<ProjectionCheckpoint>> {
-        let through = self.through(Some(through))?;
-        let segments: Vec<_> = self
-            .0
-            .ancestors
-            .iter()
-            .cloned()
-            .chain(std::iter::once((self.0.key.branch_id.clone(), through)))
-            .collect();
-        for (index, (branch, cut)) in segments.iter().enumerate().rev() {
-            if *cut == 0 {
-                continue;
-            }
-            let key = TimelineKey {
-                session_id: self.0.key.session_id.clone(),
-                branch_id: branch.clone(),
-            };
-            let Some(snapshot) = self
-                .0
-                .store
-                .latest_snapshot(&key, *cut, interpreter)
-                .await?
-            else {
-                continue;
-            };
-            if snapshot.interpreter != interpreter
-                || snapshot.sequence == 0
-                || snapshot.sequence > *cut
-            {
-                continue;
-            }
-            let Some(anchor) = self.anchor(branch, snapshot.sequence).await? else {
-                continue;
-            };
-            if anchor.id != snapshot.event_id || anchor.sequence != snapshot.sequence {
-                continue;
-            }
-            let Some(mut checkpoint) = decode(&snapshot, &anchor) else {
-                continue;
-            };
-            if let Some(position) = self
-                .resume_position(&checkpoint.resume, through.min(self.sequence()))
-                .await?
-            {
-                checkpoint.resume.branch_id = position.branch_id;
-                checkpoint.resume.sequence = position.sequence;
-            }
-            let Some(resume_index) = segments[..=index]
+        branch: String,
+        cut: u64,
+        interpreter: String,
+    ) -> Result<Option<AnchoredSnapshot>> {
+        let limit = if branch == self.0.key.branch_id {
+            self.through(Some(cut))?
+        } else {
+            self.0
+                .ancestors
                 .iter()
-                .position(|(id, _)| *id == checkpoint.resume.branch_id)
-            else {
-                continue;
-            };
-            if checkpoint.resume.sequence == 0
-                || checkpoint.resume.sequence > segments[resume_index].1
-                || (resume_index == index && checkpoint.resume.sequence >= snapshot.sequence)
-            {
-                continue;
-            }
-            return Ok(Some(checkpoint));
-        }
-        Ok(None)
-    }
-    /// The stored position of the checkpoint's resume event, if it still exists.
-    #[service(skip)]
-    async fn resume_position(
-        &self,
-        resume: &ResumePoint,
-        through: u64,
-    ) -> Result<Option<TimelinePosition>> {
-        let reply = self
-            .query(TimelineQuery {
-                scope: TimelineQueryScope::Chain,
-                include_publishing: false,
-                from: None,
-                through: Some(through),
-                query: QuerySpec {
-                    filter: Some(QueryFilter::In {
-                        value: QueryOperand::Field { path: "id".into() },
-                        values: vec![resume.event_id.clone().into()],
-                    }),
-                    select: QuerySelect::Fields {
-                        fields: vec!["position".into()],
-                    },
-                    group_by: vec![],
-                    pick: None,
-                    order_by: vec![],
-                },
-                page: Some(QueryPage {
-                    limit: NonZeroU64::MIN,
-                    after: None,
-                }),
-            })
-            .await?;
-        let QueryOutput::Rows { rows } = reply.result else {
-            unreachable!("field selection returns rows")
+                .find(|(id, _)| *id == branch)
+                .map(|(_, cut)| *cut)
+                .ok_or_else(|| {
+                    AgentError::InvalidInput(format!("{branch} is not in this line's history"))
+                })?
         };
-        Ok(rows.into_iter().next().map(|row| {
-            let [QueryValue::Value { value }] = row.values.as_slice() else {
-                unreachable!("event has a position")
-            };
-            serde_json::from_value(value.clone()).expect("position follows the query contract")
-        }))
+        if cut == 0 || cut > limit {
+            return Ok(None);
+        }
+        let key = TimelineKey {
+            session_id: self.0.key.session_id.clone(),
+            branch_id: branch.clone(),
+        };
+        let Some(snapshot) = self
+            .0
+            .store
+            .latest_snapshot(&key, cut, &interpreter)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if snapshot.interpreter != interpreter || snapshot.sequence == 0 || snapshot.sequence > cut
+        {
+            return Ok(None);
+        }
+        let Some(anchor) = self.anchor(&branch, snapshot.sequence).await? else {
+            return Ok(None);
+        };
+        if anchor.id != snapshot.event_id || anchor.sequence != snapshot.sequence {
+            return Ok(None);
+        }
+        Ok(Some(AnchoredSnapshot { snapshot, anchor }))
     }
-    /// Waits for the anchor's durable publication, then writes only the cache.
-    /// The owner tracks this future along with its other preparation work.
-    #[service(skip)]
     pub async fn save_snapshot(&self, snapshot: RecoverySnapshot) -> Result<()> {
         self.through(Some(snapshot.sequence))?;
         let mut changed = self.watch();
         loop {
-            if let Some(error) = self.failure() {
+            if let Some(error) = self.failure().map(AgentError::from) {
                 return Err(error);
             }
             if self.sequence() >= snapshot.sequence {
@@ -1147,7 +1018,6 @@ impl Timeline {
             changed: self.0.changed.subscribe(),
         }
     }
-    /// Releases the Timeline's ownership after every handler has returned.
     pub(crate) fn dispatched(&self, sequence: u64) {
         let mut data = self.0.data.lock().unwrap();
         while data
@@ -1158,21 +1028,40 @@ impl Timeline {
             data.hot.pop_front();
         }
     }
-    #[service(skip)]
-    pub fn watch(&self) -> watch::Receiver<(u64, bool)> {
+    fn watch(&self) -> watch::Receiver<(u64, bool)> {
         self.0.changed.subscribe()
     }
-    /// The published tail when the Timeline accepts appends: it is not
-    /// closing or failed and every allocated event is published. A read that
-    /// holds no lock past it.
+    pub fn publication_state(&self) -> PublicationState {
+        let data = self.0.data.lock().unwrap();
+        PublicationState {
+            published: data.published,
+            closed: data.closed,
+        }
+    }
+    pub async fn published(&self, sequence: u64) -> std::result::Result<(), crate::SessionFault> {
+        let mut changed = self.watch();
+        loop {
+            {
+                let (published, closed) = *changed.borrow_and_update();
+                if published >= sequence {
+                    return Ok(());
+                }
+                if let Some(error) = self.failure() {
+                    return Err(error);
+                }
+                if closed {
+                    return Err(AgentError::Closed("timeline closed".into()).into());
+                }
+            }
+            if changed.changed().await.is_err() {
+                return Err(crate::AgentError::Closed("timeline publication".into()).into());
+            }
+        }
+    }
     pub(crate) fn open_tail(&self) -> Option<u64> {
         let data = self.0.data.lock().unwrap();
         data.accepts_appends().then_some(data.published)
     }
-    /// Freezes append immediately; completion waits for all accepted batches.
-    /// Holds the commit lock while nothing is pending, so no append can start
-    /// until the returned lock is dropped or frozen. Used by idle release,
-    /// which checks every branch before freezing any of them.
     pub(crate) fn lock_tail(&self) -> Option<TailLock<'_>> {
         let commit = self.0.commit.lock().unwrap();
         let data = self.0.data.lock().unwrap();
@@ -1187,14 +1076,10 @@ impl Timeline {
             _commit: commit,
         })
     }
-    /// Reopens append after idle release has stopped dispatch, for finalizers.
     pub(crate) fn thaw(&self) {
         let _commit = self.0.commit.lock().unwrap();
         self.0.data.lock().unwrap().closing = false;
     }
-    /// Closes this Timeline. Only its owner calls it: a branch's Timeline is
-    /// settled and closed by its TimelineTree (principles §2), so it is not a
-    /// public method and is not exported to other languages.
     pub(crate) fn close(&self) -> BoxFuture<'static, Result<()>> {
         let mut changed = self.watch();
         {
@@ -1210,7 +1095,7 @@ impl Timeline {
         let this = self.clone();
         Box::pin(async move {
             loop {
-                if let Some(error) = this.failure() {
+                if let Some(error) = this.failure().map(AgentError::from) {
                     return Err(error);
                 }
                 if changed.borrow().1 {
@@ -1222,55 +1107,100 @@ impl Timeline {
             }
         })
     }
-    /// Registers a trusted transform owned by `ctx`, which must be inside the
-    /// branch; it unloads with that plugin. `keys` follow the Dispatcher rules. Middleware registered earlier
-    /// wraps later ones, so later registrations transform first. The wrapper
-    /// always calls downstream: a handler cannot intercept the chain.
-    #[service(skip)]
-    pub fn before(
-        &self,
-        ctx: &Ctx,
-        name: impl Into<String>,
-        keys: &[&str],
-        handler: impl Fn(EventDraft) -> Result<EventDraft> + Send + Sync + 'static,
-    ) -> Result<Disposer> {
-        struct BeforeGuard(Arc<AtomicUsize>);
-        impl Drop for BeforeGuard {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicationState {
+    pub published: u64,
+    pub closed: bool,
+}
+
+/// Registers a transform that runs on each draft inside the commit lock.
+///
+/// Testing only: product code changes events before writing them, not here.
+/// A failing transform commits the original draft.
+#[cfg(feature = "testing")]
+pub fn before(
+    timeline: &Timeline,
+    ctx: &Ctx,
+    name: impl Into<String>,
+    keys: &[&str],
+    handler: impl Fn(EventDraft) -> Result<EventDraft> + Send + Sync + 'static,
+) -> Result<Disposer> {
+    struct BeforeGuard(Arc<AtomicUsize>);
+    impl Drop for BeforeGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
         }
-        let name = name.into();
-        let keys = KeyFilter::new(keys)?;
-        self.0.before_hooks.fetch_add(1, Ordering::AcqRel);
-        let guard = BeforeGuard(self.0.before_hooks.clone());
-        let middleware = move |offered: Arc<BeforeCommit>, next: SyncCall<'_, BeforeCommit>| {
-            let _keep = &guard;
-            let draft = next.next()?.ok_or_else(|| {
-                rutis::Error::from(ErrorKind::PluginFailed(
-                    "the before chain returned no draft".into(),
-                ))
-            })?;
-            let key = draft.kind.key();
-            if !keys.matches(key) {
-                return Ok(Some(draft));
-            }
-            let result = handler(draft.clone())?;
-            if result.kind.key() != key {
-                return Err(rutis::Error::from(ErrorKind::PluginFailed(
-                    format!("{name} changed the event kind").into(),
-                )));
-            }
-            offered.steps.lock().unwrap().push(TraceStep {
-                handler: name.clone(),
-                result: (result != draft).then(|| result.clone()),
-            });
-            Ok(Some(result))
-        };
-        Ok(ctx
-            .listen::<BeforeCommit>()
-            .name(self.0.before_name.clone())
-            .on_sync(middleware)?)
+    }
+    let name = name.into();
+    let keys = KeyFilter::new(keys)?;
+    timeline.0.before_hooks.fetch_add(1, Ordering::AcqRel);
+    let guard = BeforeGuard(timeline.0.before_hooks.clone());
+    let middleware = move |offered: Arc<BeforeCommit>, next: SyncCall<'_, BeforeCommit>| {
+        let _keep = &guard;
+        let draft = next.next()?.ok_or_else(|| {
+            rutis::Error::from(ErrorKind::PluginFailed(
+                "the before chain returned no draft".into(),
+            ))
+        })?;
+        let key = draft.kind.key();
+        if !keys.matches(key) {
+            return Ok(Some(draft));
+        }
+        let result = handler(draft.clone())?;
+        if result.kind.key() != key {
+            return Err(rutis::Error::from(ErrorKind::PluginFailed(
+                format!("{name} changed the event kind").into(),
+            )));
+        }
+        offered.steps.lock().unwrap().push(TraceStep {
+            handler: name.clone(),
+            result: (result != draft).then(|| result.clone()),
+        });
+        Ok(Some(result))
+    };
+    Ok(ctx
+        .listen::<BeforeCommit>()
+        .name(timeline.0.before_name.clone())
+        .on_sync(middleware)?)
+}
+
+#[derive(Clone)]
+pub struct Publication(pub(crate) Timeline);
+impl Publication {
+    pub fn sequence(&self) -> u64 {
+        self.0.sequence()
+    }
+    pub fn watch(&self) -> tokio::sync::watch::Receiver<(u64, bool)> {
+        self.0.watch()
+    }
+    pub fn failure(&self) -> Option<AgentError> {
+        self.0.failure().map(AgentError::from)
+    }
+    pub fn has_pending(&self) -> bool {
+        self.0.has_pending()
+    }
+}
+
+impl Timeline {
+    pub async fn restore(
+        ctx: Ctx,
+        key: TimelineKey,
+        ancestors: Vec<(String, u64)>,
+        store: Arc<dyn TimelineStore>,
+    ) -> Result<Self> {
+        let sequence = store.head(&key).await?;
+        Ok(Self::branch(
+            ctx.instance(),
+            ctx,
+            key,
+            ancestors,
+            store,
+            sequence,
+            FaultReporter::default(),
+        ))
     }
 }
 
@@ -1353,16 +1283,11 @@ impl TailLock<'_> {
     pub(crate) fn sequence(&self) -> u64 {
         self.sequence
     }
-    /// Stops accepting appends; the tail stays exactly at [`Self::sequence`].
     pub(crate) fn freeze(self) {
         self.timeline.0.data.lock().unwrap().closing = true;
     }
 }
 
-/// Closes a Timeline built directly with [`Timeline::restore`] or
-/// `Timeline::new`: the owner of a Timeline is what closes it, and a caller
-/// that constructed one itself is that owner. A free function rather than a
-/// method, so the bridge generator never exports it.
 pub fn close_timeline(timeline: &Timeline) -> BoxFuture<'static, Result<()>> {
     timeline.close()
 }

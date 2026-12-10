@@ -1,7 +1,3 @@
-//! The `/` command palette: filter, selection model and the bordered list
-//! panel it is drawn in (ports of `filterScrollbackCommands`,
-//! `createListPanelModel` and `ListPanel`).
-
 use crate::ui::commands::{COMMANDS, Command, Context};
 use crate::ui::i18n::t;
 use crate::ui::render::Overlay;
@@ -11,9 +7,7 @@ use crate::ui::text::truncate_cells;
 use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::{Paint, fg, paint};
 
-/// Rows visible in the inline palette (headings included).
 pub const PAGE_SIZE: usize = 6;
-/// Chrome around the rows: top border, title, footer, bottom border.
 pub const CHROME_ROWS: usize = 4;
 const HINT: &str = "type filter · enter select · esc back · closes at /";
 
@@ -22,13 +16,6 @@ fn skill_hint(state: &PaletteState, rows: &[Row]) -> Option<&'static str> {
         .then(|| t("Tab / Enter complete"))
 }
 
-/// Listed commands matching `query`, best first: the exact name, a name
-/// prefix, an alias prefix, a name part prefix (`reload-skills` for `sk`),
-/// a name containing it, a description word starting with it, then three
-/// or more of the query's letters in order through the name (`stg` for
-/// `settings`).
-/// Registry order breaks ties; a match inside a
-/// description word is noise and is left out.
 pub fn filter_commands(query: &str, context: Context) -> Vec<&'static Command> {
     let normalized = query.trim().to_lowercase();
     let normalized = normalized
@@ -44,7 +31,6 @@ pub fn filter_commands(query: &str, context: Context) -> Vec<&'static Command> {
     ranked.into_iter().map(|(_, command)| command).collect()
 }
 
-/// How well `command` matches the lowercase `query`; `None` for no match.
 fn rank(command: &Command, query: &str) -> Option<u8> {
     let name = command.name;
     let word_starts = |text: &str| {
@@ -83,7 +69,6 @@ fn rank(command: &Command, query: &str) -> Option<u8> {
     })
 }
 
-/// A skill offered next to the commands, as the `/skill:<name>` token.
 #[derive(Debug, Clone)]
 pub struct Skill {
     pub name: String,
@@ -92,18 +77,12 @@ pub struct Skill {
     pub display_description: Option<String>,
 }
 
-/// What a query means for the menu: the part that matches commands, the part
-/// that matches Skill names, and whether the `skill:` namespace confines the
-/// menu to Skills.
 pub struct Query<'a> {
     pub command: &'a str,
     pub skill: &'a str,
     pub skills_only: bool,
 }
 
-/// What `query` means for the menu, in the words of [`Query`]. `/skill:de`
-/// narrows the menu to the Skills whose names start with `de`; any other query
-/// matches commands and Skills as it always did.
 pub fn parse_query(query: &str) -> Query<'_> {
     let trimmed = query.strip_prefix('/').unwrap_or(query).trim_start();
     match query
@@ -178,8 +157,6 @@ fn filter_skills<'a>(skills: &'a [Skill], query: &str, names_only: bool) -> Vec<
     prefix
 }
 
-/// `/` lists commands and Skill references, while `$` lists only Skills by
-/// name. The `skill:` namespace also limits `/` to Skills.
 pub fn rows_for(query: &str, context: Context, skills: &[Skill]) -> Vec<Row> {
     let dollar = query.starts_with('$');
     let parsed = parse_query(query);
@@ -254,13 +231,10 @@ pub fn rows_for(query: &str, context: Context, skills: &[Skill]) -> Vec<Row> {
     first
 }
 
-/// Selection and window over the rows of one query.
 #[derive(Debug, Clone, Default)]
 pub struct PaletteState {
     pub query: String,
-    /// Index into the rows (never a heading).
     pub selected: usize,
-    /// First row of the visible window, kept between frames.
     window: std::cell::Cell<usize>,
 }
 
@@ -273,7 +247,6 @@ impl PaletteState {
         }
     }
 
-    /// The nearest selectable row from `index`, searching `direction` first.
     fn selectable(rows: &[Row], index: usize, direction: isize) -> usize {
         if rows.is_empty() {
             return 0;
@@ -305,8 +278,6 @@ impl PaletteState {
         self.selected = Self::selectable(rows, target, if delta < 0 { -1 } else { 1 });
     }
 
-    /// The first visible row of a `page`-row window; it moves only as far
-    /// as the selection needs.
     pub fn window_start(&self, rows: &[Row], page: usize) -> usize {
         let start = follow_window(self.window.get(), self.current(rows), page, rows.len());
         self.window.set(start);
@@ -314,7 +285,6 @@ impl PaletteState {
     }
 }
 
-/// The panel title: "Suggestions" only when both kinds are listed.
 fn panel_title(rows: &[Row]) -> &'static str {
     let skills = rows.iter().any(|r| matches!(r.kind, Kind::Skill { .. }));
     let commands = rows.iter().any(|r| matches!(r.kind, Kind::Command(_)));
@@ -325,8 +295,6 @@ fn panel_title(rows: &[Row]) -> &'static str {
     }
 }
 
-/// The bordered panel for the current query, within the available columns
-/// and rows, keeping the selected command visible.
 pub fn render(
     state: &PaletteState,
     rows: &[Row],
@@ -354,7 +322,7 @@ pub fn render(
             &position(state, rows),
             skill_hint(state, rows).unwrap_or_else(|| {
                 if state.query.starts_with('$') {
-                    t("Esc back")
+                    t("Esc close")
                 } else {
                     t(HINT)
                 }
@@ -366,8 +334,6 @@ pub fn render(
     bordered(&content, width, Some(page + chrome), &p.border, None, None)
 }
 
-/// The fullscreen palette and query cursor within `max_rows`, omitting
-/// query padding when needed to keep a command visible.
 pub fn render_overlay(
     state: &PaletteState,
     rows: &[Row],
@@ -404,8 +370,6 @@ pub fn render_overlay(
     let title = paint(
         if query_in_border {
             &query_line
-        } else if state.query.starts_with('$') {
-            t("Skills")
         } else {
             t("Command Palette")
         },
@@ -438,7 +402,6 @@ pub fn render_overlay(
     }
 }
 
-/// The visible window of `rows`, `page` rows at most.
 fn list(state: &PaletteState, rows: &[Row], inner: usize, page: usize, p: &Palette) -> Vec<String> {
     if rows.is_empty() {
         return vec![fg(&truncate_cells(t("No matches"), inner), &p.muted)];
@@ -454,7 +417,6 @@ fn list(state: &PaletteState, rows: &[Row], inner: usize, page: usize, p: &Palet
         .collect()
 }
 
-/// `place / total` over the selectable rows.
 fn position(state: &PaletteState, rows: &[Row]) -> String {
     let selectable_total = rows.iter().filter(|r| r.selectable()).count();
     if selectable_total == 0 {
@@ -487,7 +449,6 @@ mod tests {
         ..SCROLLBACK
     };
 
-    /// `/fast` is listed only while the model has service tiers to switch.
     #[test]
     fn fast_is_listed_only_with_service_tiers() {
         assert!(names("/fast", SCROLLBACK).contains(&"fast"));
@@ -499,7 +460,6 @@ mod tests {
         assert!(!names("/", none).contains(&"fast"));
     }
 
-    /// `/login` says what it opens: a sign-in, or the signed-in account.
     #[test]
     fn login_is_described_by_the_account_state() {
         let detail = |context| {
@@ -624,8 +584,6 @@ mod tests {
         assert_eq!(names("/tim", SCROLLBACK), ["timeline", "runtime"]);
     }
 
-    /// A non-ASCII description has no spaces between words, so a non-ASCII
-    /// query matches anywhere in it; the word-start rule cannot apply.
     #[test]
     fn a_non_ascii_query_matches_inside_a_description_without_spaces() {
         crate::ui::i18n::set(crate::ui::i18n::Locale::ZhCn);
@@ -877,7 +835,6 @@ mod tests {
         ]
     }
 
-    /// A shared name is listed twice, the command first.
     #[test]
     fn skills_share_the_list_after_commands() {
         let skills = sample_skills();

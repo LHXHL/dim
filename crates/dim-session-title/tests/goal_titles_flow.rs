@@ -1,6 +1,3 @@
-//! A Goal-first Session titles from its applied objective (#1265,
-//! SessionTitle.md A10). The fixtures use a scripted local model or an
-//! unreachable provider; no live provider is contacted.
 use crate::support;
 
 use axum::{Router, http::StatusCode, routing::post};
@@ -19,8 +16,6 @@ use tokio::sync::mpsc;
 
 const PROVIDER: &str = "018ec73f-0000-7000-8000-00000000000a";
 
-/// The root line's Timeline, captured at mount: a test writes the record shape
-/// Goal owns without Goal having to produce it.
 #[derive(Clone, Default)]
 struct Probe(Arc<Mutex<Option<Arc<Timeline>>>>);
 struct RecordPlugin {
@@ -51,7 +46,7 @@ impl rutis::host::DynPlugin for RecordPlugin {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
-            if lifecycle.branch_id() == "main" {
+            if lifecycle.identity().branch_id == "main" {
                 *self.probe.0.lock().unwrap() = Some(timeline);
             }
             Ok(rutis::host::Effect::Done)
@@ -76,8 +71,6 @@ fn builder(probe: &Probe) -> AgentBuilder {
     builder
 }
 
-/// A served product profile whose title requests answer through the returned
-/// channel: the local fixture stands in for the provider.
 async fn scripted() -> (String, mpsc::UnboundedReceiver<Request>) {
     let (sent, received) = mpsc::unbounded_channel::<Request>();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -89,8 +82,6 @@ async fn scripted() -> (String, mpsc::UnboundedReceiver<Request>) {
     (format!("http://{address}/v1"), received)
 }
 
-/// A local provider endpoint that fails every request, so the title falls
-/// back to the excerpt without contacting anything live.
 async fn failing() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -114,7 +105,6 @@ struct Flow {
 }
 
 impl Flow {
-    /// The caller keeps the returned server alive for the flow's lifetime.
     async fn start(store: &Store, base_url: &str, interactive: bool) -> (Self, RunningServer) {
         std::fs::write(
             store.0.join("plugins.json"),
@@ -149,17 +139,12 @@ impl Flow {
             )
             .await
             .unwrap();
-        // The explicit title model keeps the scripted provider in the request
-        // path: the adopted-model lookup may run before the goal's first turn
-        // writes `context/configured`.
         configure(
             &mut client,
             json!({"enabled":true,"maxLength":80,
                 "model":{"providerId":PROVIDER,"modelId":"main"}}),
         )
         .await;
-        // One automatic continuation per turn end, then Goal pauses: the flows
-        // need a bounded run, not Goal's default no-limit policy.
         let read = client
             .rpc("settings.read", json!({"source":"goal","scope":"user"}))
             .await
@@ -203,8 +188,6 @@ impl Flow {
         (Self { client, id, probe }, server)
     }
 
-    /// Writes one raw `goal:state` record through the Session's branch tree,
-    /// with whatever text the test needs, not the shape Goal itself writes.
     async fn record(&mut self, text: &str) {
         let tree = self
             .probe
@@ -231,8 +214,6 @@ impl Flow {
         .unwrap();
     }
 
-    /// Waits until the branch history holds an `input/applied` event, so the
-    /// record's application precedes the next turn's eligibility query.
     async fn applied(&mut self) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -358,8 +339,6 @@ async fn goal_first_session_titles_from_the_objective() {
 
     flow.goal("Ship the probe").await;
     let (request, release) = held(&mut requests).await;
-    // The source is the objective alone: not the record's policy text, not the
-    // trigger's instruction line.
     assert_eq!(request["messages"][1]["content"], "Ship the probe");
     release.send("Objective title".into()).unwrap();
 
@@ -404,8 +383,6 @@ async fn a_user_first_session_keeps_its_turn_title() {
     flow.titled("Turn title", "auto").await;
 
     flow.goal("A goal set after the title").await;
-    // Let the goal's own inputs apply and its turn settle, so a title attempt
-    // they triggered would already have reached the provider.
     flow.goal_paused().await;
     flow.idle().await;
     assert!(
@@ -467,8 +444,6 @@ async fn goal_objective_round_trips_every_escaped_character() {
     let store = Store::new();
     let (mut flow, _server) = Flow::start(&store, &base, true).await;
 
-    // Goal escapes `<`, `>`, `&` and `"` in the record it writes (Goal.md A.5);
-    // the title source must arrive decoded, an entity-like run included.
     let objective = r#"Ship <this> & "that" &amp; done"#;
     flow.goal(objective).await;
     let (request, release) = held(&mut requests).await;
@@ -484,11 +459,6 @@ async fn an_objective_without_the_decoder_opening_does_not_title() {
     let store = Store::new();
     let (mut flow, _server) = Flow::start(&store, &base, true).await;
 
-    // Goal writes the objective as a line of its own (Goal.md A.5). A record
-    // whose objective lacks that line break is not the shape this reader
-    // decodes, and eligibility requires what the decoder reads: selected but
-    // unreadable, the record would count a failed attempt and keep every later
-    // turn from ever titling.
     flow.record(
         "<dim-goal kind=\"state\" status=\"active\" branch=\"main\">\n\
          <objective>no line break</objective>\n</dim-goal>",

@@ -13,7 +13,7 @@ export const part = definePlugin({
     await ctx.use<SessionMethods>('sessionMethods').register(
       namespace,
       [{ name: `${namespace}.list`, mutating: false, interruption: 'report', progress: false }],
-      async () => ({ kind: 'value', value: { skills: skills.list({}) } }),
+      async () => ({ kind: 'value', value: { skills: await skills.list() } }),
     )
   },
 })

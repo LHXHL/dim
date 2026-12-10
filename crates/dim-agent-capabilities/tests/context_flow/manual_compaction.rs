@@ -1,5 +1,3 @@
-//! The Loop's compaction step and the record contract (ContextCompaction
-//! §5.3–§5.8, acceptance 3–6 and 8 at the capability level).
 use super::context_reads::{CountContextReads, TASK_READS};
 use super::*;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
@@ -13,18 +11,13 @@ use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Mode {
-    /// The legal cut within the retention limit, one summary message.
     #[default]
     Cut,
-    /// The same cut with a two-message replacement.
     TwoMessages,
-    /// A cut after the limit: inside the retained tail.
     InsideRetained,
-    /// The first call fails; later calls cut.
     FailFirst,
 }
 
-/// A test strategy that can hold its next call until released or cancelled.
 #[derive(Default)]
 struct Scripted {
     mode: Mode,
@@ -102,8 +95,6 @@ impl CompactionStrategy for Scripted {
     }
 }
 
-/// Emits one `echo` call for an input that asks for it, holding it until
-/// released when armed; echoes otherwise.
 #[derive(Default)]
 struct ToolOnRequest {
     hold: AtomicBool,
@@ -151,8 +142,6 @@ impl ModelDriver for ToolOnRequest {
     }
 }
 
-/// Provides the strategy from a child plugin; restarting it reloads the
-/// Loop and ContextPreparation of every branch.
 #[derive(Clone, Default)]
 struct StrategyReload(Arc<std::sync::Mutex<Vec<rutis::host::FiberView>>>);
 struct StrategyOwner {
@@ -199,7 +188,7 @@ fn builder_with_strategy(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(history))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(strategy.context)))))
@@ -243,7 +232,6 @@ fn builder_with_strategy(
     builder
 }
 
-/// A first turn long enough that replacing it shrinks the request.
 fn first() -> String {
     "first ".repeat(100)
 }
@@ -258,8 +246,6 @@ async fn turns(session: &Session, texts: &[&str]) {
     }
 }
 
-/// Waits until the branch history satisfies `done`, waking on the branch's
-/// next publication instead of polling.
 async fn until(
     session: &Session,
     done: impl Fn(&[Arc<AgentEvent>]) -> bool,
@@ -283,7 +269,6 @@ async fn until(
     .expect("the expected facts are committed")
 }
 
-/// The result of `command`: the one that carries its command id.
 fn result_for(events: &[Arc<AgentEvent>], command: u64) -> Option<&ContextCompactionData> {
     events.iter().find_map(|event| match &event.kind {
         EventKind::ContextCompaction(data) if data.command == Some(command) => Some(data),
@@ -291,7 +276,6 @@ fn result_for(events: &[Arc<AgentEvent>], command: u64) -> Option<&ContextCompac
     })
 }
 
-/// How many results carry `command`.
 fn results_of(events: &[Arc<AgentEvent>], command: u64) -> usize {
     events
         .iter()
@@ -302,7 +286,6 @@ fn results_of(events: &[Arc<AgentEvent>], command: u64) -> usize {
         .count()
 }
 
-/// Waits until the Loop has consumed the event at `sequence`.
 async fn consumed(session: &Session, sequence: u64) {
     let mut dispatch = session.dispatch_watch("main").unwrap();
     while dispatch.borrow().sequence < sequence {
@@ -320,11 +303,6 @@ fn starts_of(events: &[Arc<AgentEvent>]) -> Vec<Option<u64>> {
         .collect()
 }
 
-/// Manual cut points shape with the physical budget, not the compaction
-/// window (ContextCompaction §5.3, #2235): after two 1300-token turns inside
-/// a 1500-token compaction budget, the manual compaction keeps a tail only
-/// the 2032-token physical cap allows, not the 375 tokens automatic shaping
-/// at the compaction scale would cap it at.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manual_cut_points_keep_the_physical_scale_under_a_narrow_window() {
     let strategy = Arc::new(Scripted {
@@ -356,9 +334,12 @@ async fn manual_cut_points_keep_the_physical_scale_under_a_narrow_window() {
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     let result = result_for(&events, command).unwrap();
     let ContextCompactionResult::Completed { diagnostics, .. } = &result.outcome else {
@@ -381,10 +362,6 @@ async fn manual_cut_points_keep_the_physical_scale_under_a_narrow_window() {
     agent.close().await.unwrap();
 }
 
-/// Request validation compares with the physical input budget, not the
-/// compaction window (ContextCompaction §5.3, #2235): a request well above
-/// the 1500-token compaction budget but inside the 8128-token physical budget
-/// completes instead of exhausting the window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_above_the_compaction_window_validates_at_the_physical_scale() {
     let strategy = Arc::new(Scripted {
@@ -464,10 +441,12 @@ async fn steers_wait_for_compaction_and_explicit_interrupts_still_cancel() {
         assert_eq!(strategy.calls.load(Ordering::SeqCst), 0);
         strategy.hold.store(true, Ordering::SeqCst);
         if trigger == CompactionTrigger::Manual {
-            dim_agent_capabilities::agent_loop::compact(
-                &session.service::<AgentLoop>("main").unwrap(),
-            )
-            .unwrap();
+            session
+                .line("main")
+                .and_then(|owner| owner.service::<AgentLoop>())
+                .unwrap()
+                .compact()
+                .unwrap();
         } else {
             session
                 .submit(
@@ -631,8 +610,6 @@ async fn steers_wait_for_compaction_and_explicit_interrupts_still_cancel() {
     }
 }
 
-/// Every start has exactly one result with its `start` and the same ids,
-/// and no result names a start that does not exist (acceptance 8).
 pub(crate) fn assert_paired(events: &[Arc<AgentEvent>]) {
     for event in events {
         match &event.kind {
@@ -674,7 +651,6 @@ pub(crate) fn assert_paired(events: &[Arc<AgentEvent>]) {
     }
 }
 
-/// The messages a preparation at the head would start from.
 async fn projected(timeline_session: &Session, branch: &str) -> Vec<Message> {
     let through = timeline_session.sequence(branch).unwrap();
     let context = dim_agent_capabilities::history::HistoryRenderer::default()
@@ -691,8 +667,6 @@ async fn projected(timeline_session: &Session, branch: &str) -> Vec<Message> {
         .collect()
 }
 
-/// Acceptance 3: with no turn, `context/compact` is served at once and
-/// writes only the command, the start and the result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_manual_compaction_with_no_turn_writes_only_its_facts() {
     let strategy = Scripted::new(Mode::Cut);
@@ -709,9 +683,12 @@ async fn a_manual_compaction_with_no_turn_writes_only_its_facts() {
         .await
         .unwrap();
     turns(&session, &[first().as_str(), "second", "third"]).await;
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     let after: Vec<_> = events
         .iter()
@@ -777,16 +754,12 @@ async fn a_manual_compaction_with_no_turn_writes_only_its_facts() {
     agent.close().await.unwrap();
 }
 
-/// Counts renders across the one test that installs it.
 static RENDERS: AtomicUsize = AtomicUsize::new(0);
 
 fn counting_render(context: &ContextHistory) -> std::result::Result<Vec<HistoryEntry>, String> {
     RENDERS.fetch_add(1, Ordering::SeqCst);
     project_context_history(context)
 }
-
-/// A checkpointed context read plus its caller's use renders once: the render
-/// that validates the checkpoint is the render the step keeps.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_checkpointed_step_renders_its_context_once() {
@@ -807,9 +780,12 @@ async fn a_checkpointed_step_renders_its_context_once() {
         .await
         .unwrap();
     turns(&session, &[first().as_str(), "second", "third"]).await;
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     assert!(matches!(
         result_for(&events, command).unwrap().outcome,
@@ -821,8 +797,6 @@ async fn a_checkpointed_step_renders_its_context_once() {
         branch_id: "main".into(),
     };
     let default = HistoryRenderer::default();
-    // The step saves the snapshot after it publishes the fact, so wait for the
-    // save instead of reading the snapshot before it exists.
     let snapshot = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let snapshot = store
@@ -846,9 +820,12 @@ async fn a_checkpointed_step_renders_its_context_once() {
     let checkpoint = (default.decode_checkpoint)(&snapshot, anchor).unwrap();
     store.context_pages.lock().unwrap().clear();
     RENDERS.store(0, Ordering::SeqCst);
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     assert!(result_for(&events, command).is_some());
     assert!(
@@ -868,7 +845,6 @@ async fn a_checkpointed_step_renders_its_context_once() {
     agent.close().await.unwrap();
 }
 
-/// Answers every request with a short text.
 struct ShortReply;
 impl ModelDriver for ShortReply {
     fn invoke(
@@ -892,8 +868,6 @@ impl ModelDriver for ShortReply {
     }
 }
 
-/// A manual step on a short session compacts at the latest turn's start,
-/// or inside that turn when the token rule keeps less.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_manual_compaction_keeps_at_most_the_latest_turn() {
     for (model, latest) in [
@@ -917,10 +891,12 @@ async fn a_manual_compaction_keeps_at_most_the_latest_turn() {
             .await
             .unwrap();
         turns(&session, &[first().as_str(), latest.as_str()]).await;
-        let command = dim_agent_capabilities::agent_loop::compact(
-            &session.service::<AgentLoop>("main").unwrap(),
-        )
-        .unwrap();
+        let command = session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap()
+            .compact()
+            .unwrap();
         let events = until(&session, |events| result_for(events, command).is_some()).await;
         let ContextCompactionResult::Completed { retain_from, .. } =
             &result_for(&events, command).unwrap().outcome
@@ -947,8 +923,6 @@ async fn a_manual_compaction_keeps_at_most_the_latest_turn() {
     }
 }
 
-/// Acceptance 4: inside a turn the step waits for the next step boundary,
-/// then the turn goes on from the compacted context.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_manual_compaction_inside_a_turn_runs_at_the_next_step_boundary() {
     let model = Arc::new(ToolOnRequest::default());
@@ -972,9 +946,12 @@ async fn a_manual_compaction_inside_a_turn_runs_at_the_next_step_boundary() {
         .await
         .unwrap();
     model.entered.notified().await;
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     let mut dispatch = session.dispatch_watch("main").unwrap();
     while dispatch.borrow().sequence < command {
         dispatch.changed().await.unwrap();
@@ -1069,14 +1046,6 @@ async fn a_manual_compaction_inside_a_turn_runs_at_the_next_step_boundary() {
     agent.close().await.unwrap();
 }
 
-/// Once armed, while `main` opens with a read of its history held in the
-/// store, reads it the way rebuilding capabilities do: a whole read is held,
-/// a read from sequence 2 runs beside it, and a second whole read does not
-/// wait for it. Then releases the held read.
-///
-/// While the child opens, reads its ancestry as Permission does, then its
-/// context as Prompt does, from `main`'s checkpoint; records the store reads
-/// of the context read and where its checkpoint resumes.
 struct OpeningReads {
     store: Arc<super::context_reads::CountContextReads>,
     armed: Arc<AtomicBool>,
@@ -1100,7 +1069,6 @@ impl OpeningReads {
         })
     }
 }
-/// The store reads of one read and the branch its checkpoint resumes on.
 type ContextReads = (Vec<(String, std::ops::RangeInclusive<u64>)>, String);
 impl DynPlugin for OpeningReads {
     fn name(&self) -> &str {
@@ -1123,7 +1091,7 @@ impl DynPlugin for OpeningReads {
                 .await?;
                 return Ok(Effect::Done);
             }
-            if identity.branch_id() != "main" {
+            if identity.identity().branch_id != "main" {
                 timeline_events(&timeline, TimelineQueryScope::Chain, ..=0).await?;
                 let (context, reads) = TASK_READS
                     .scope(Default::default(), async {
@@ -1167,8 +1135,6 @@ impl DynPlugin for OpeningReads {
     }
 }
 
-/// Renders the default history with another entry id scheme, keeping each
-/// entry's source event.
 fn renamed_history(context: &ContextHistory) -> std::result::Result<Vec<HistoryEntry>, String> {
     let mut history = project_context_history(context)?;
     for (index, entry) in history.iter_mut().enumerate() {
@@ -1177,9 +1143,6 @@ fn renamed_history(context: &ContextHistory) -> std::result::Result<Vec<HistoryE
     Ok(history)
 }
 
-/// Acceptance 5: one replay rule for every strategy. A two-message
-/// replacement is committed and replayed as is; reload, a fork and another
-/// renderer project the same messages; an illegal cut is rejected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_policy() {
     let store = Arc::new(super::context_reads::CountContextReads::default());
@@ -1196,9 +1159,12 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
         .await
         .unwrap();
     turns(&session, &[first().as_str(), "second", "third"]).await;
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     let fact = events.last().unwrap().sequence;
     let messages = projected(&session, "main").await;
@@ -1290,8 +1256,6 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
     );
     let main_head = head("main").await;
     store.queries.lock().unwrap().clear();
-    // The tree reads the root's `branch/default` fact first (design §20.20), so
-    // the part's own read of this range is the second one.
     *store.hold_range.lock().unwrap() = Some(("main".into(), 1..=main_head, 2));
     armed.store(true, Ordering::SeqCst);
     let session = tokio::time::timeout(
@@ -1302,7 +1266,6 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
     .expect("a read of a part does not wait for the held read")
     .unwrap();
     let queries = std::mem::take(&mut *store.queries.lock().unwrap());
-    // The opening part reads `main` from its start and the child from its own.
     assert!(
         queries
             .iter()
@@ -1317,8 +1280,6 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
     );
     let (context_reads, resume) = child_reads.lock().unwrap().take().unwrap();
     assert_eq!(resume, "main");
-    // The child's context read pages the child; a checkpoint on an ancestor
-    // checks its anchor with a point read of that one row.
     assert!(
         context_reads
             .iter()
@@ -1346,9 +1307,12 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
             .collect::<Vec<_>>(),
         messages
     );
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     assert!(matches!(
         &result_for(&events, command).unwrap().outcome,
@@ -1389,8 +1353,6 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
     agent.close().await.unwrap();
 }
 
-/// Acceptance 6: an interrupt cancels a running step, and a pending one ends
-/// without a start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupt_cancels_a_running_step_and_a_pending_command() {
     let strategy = Scripted::new(Mode::Cut);
@@ -1410,8 +1372,11 @@ async fn an_interrupt_cancels_a_running_step_and_a_pending_command() {
         .unwrap();
     turns(&session, &[first().as_str(), "second", "third"]).await;
     strategy.hold.store(true, Ordering::SeqCst);
-    let loop_service = session.service::<AgentLoop>("main").unwrap();
-    let command = dim_agent_capabilities::agent_loop::compact(&loop_service).unwrap();
+    let loop_service = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap();
+    let command = loop_service.compact().unwrap();
     strategy.entered.notified().await;
     session.interrupt("main", "user stop".into()).unwrap();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
@@ -1432,7 +1397,7 @@ async fn an_interrupt_cancels_a_running_step_and_a_pending_command() {
         .await
         .unwrap();
     model.entered.notified().await;
-    let command = dim_agent_capabilities::agent_loop::compact(&loop_service).unwrap();
+    let command = loop_service.compact().unwrap();
     let mut dispatch = session.dispatch_watch("main").unwrap();
     while dispatch.borrow().sequence < command {
         dispatch.changed().await.unwrap();
@@ -1450,9 +1415,6 @@ async fn an_interrupt_cancels_a_running_step_and_a_pending_command() {
     agent.close().await.unwrap();
 }
 
-/// Acceptance 6: a plugin reload during a step settles it `cancelled:
-/// capability reloading` without a second strategy call; a new command
-/// compacts normally.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reload_during_a_step_settles_it_without_another_strategy_call() {
     let strategy = Scripted::new(Mode::Cut);
@@ -1472,9 +1434,12 @@ async fn a_reload_during_a_step_settles_it_without_another_strategy_call() {
     turns(&session, &[first().as_str(), "second", "third"]).await;
     let before = projected(&session, "main").await;
     strategy.hold.store(true, Ordering::SeqCst);
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     strategy.entered.notified().await;
     let view = reload.0.lock().unwrap().last().cloned().unwrap();
     view.restart().await.unwrap();
@@ -1492,9 +1457,12 @@ async fn a_reload_during_a_step_settles_it_without_another_strategy_call() {
     );
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(strategy.calls.load(Ordering::SeqCst), 1);
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     assert!(matches!(
         result_for(&events, command).unwrap().outcome,
@@ -1505,9 +1473,6 @@ async fn a_reload_during_a_step_settles_it_without_another_strategy_call() {
     agent.close().await.unwrap();
 }
 
-/// Acceptance 6: a manual compaction failing inside a turn lets the turn go
-/// on uncompacted; when the next request exceeds the window, budget
-/// recovery compacts with a fallback cut.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_manual_compaction_lets_the_turn_continue_and_recovery_compacts() {
     let model = Arc::new(ToolOnRequest::default());
@@ -1532,9 +1497,12 @@ async fn a_failed_manual_compaction_lets_the_turn_continue_and_recovery_compacts
         .await
         .unwrap();
     model.entered.notified().await;
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     let mut dispatch = session.dispatch_watch("main").unwrap();
     while dispatch.borrow().sequence < command {
         dispatch.changed().await.unwrap();
@@ -1595,8 +1563,6 @@ async fn a_failed_manual_compaction_lets_the_turn_continue_and_recovery_compacts
     agent.close().await.unwrap();
 }
 
-/// Captures the branch Timeline so a test can write a `context/compact`
-/// that does not come through `AgentLoop::compact`.
 pub(super) struct RawTimeline {
     timeline_cell: Arc<std::sync::OnceLock<Arc<Timeline>>>,
     timeline: Key<Timeline>,
@@ -1628,10 +1594,6 @@ impl DynPlugin for RawTimeline {
     }
 }
 
-/// §5.4: repeated and concurrent requests while a command is outstanding
-/// join it. The Timeline holds one command and every caller waits for the
-/// same result; once that result is consumed, a new request writes a new
-/// command.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repeated_and_concurrent_requests_join_the_outstanding_command() {
     let strategy = Scripted::new(Mode::Cut);
@@ -1649,14 +1611,15 @@ async fn repeated_and_concurrent_requests_join_the_outstanding_command() {
         .unwrap();
     turns(&session, &[first().as_str(), "second", "third"]).await;
     let before = session.sequence("main").unwrap();
-    let loop_service = session.service::<AgentLoop>("main").unwrap();
+    let loop_service = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap();
     strategy.hold.store(true, Ordering::SeqCst);
     let concurrent: Vec<_> = (0..4)
         .map(|_| {
             let loop_service = loop_service.clone();
-            tokio::spawn(async move {
-                dim_agent_capabilities::agent_loop::compact(&loop_service).unwrap()
-            })
+            tokio::spawn(async move { loop_service.compact().unwrap() })
         })
         .collect();
     let mut commands = Vec::new();
@@ -1666,10 +1629,7 @@ async fn repeated_and_concurrent_requests_join_the_outstanding_command() {
     let command = commands[0];
     assert!(commands.iter().all(|joined| *joined == command));
     strategy.entered.notified().await;
-    assert_eq!(
-        dim_agent_capabilities::agent_loop::compact(&loop_service).unwrap(),
-        command
-    );
+    assert_eq!(loop_service.compact().unwrap(), command);
     strategy.release.notify_one();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     assert_eq!(
@@ -1692,15 +1652,11 @@ async fn repeated_and_concurrent_requests_join_the_outstanding_command() {
         .unwrap()
         .sequence;
     consumed(&session, result).await;
-    assert!(dim_agent_capabilities::agent_loop::compact(&loop_service).unwrap() > result);
+    assert!(loop_service.compact().unwrap() > result);
     assert_paired(&chain_events(&session, "main", ..).await.unwrap());
     agent.close().await.unwrap();
 }
 
-/// §5.4 defensive rule: a `context/compact` consumed while another command
-/// is outstanding (one not written through `AgentLoop::compact`, or old
-/// data) is skipped at once with a result that references it; it is not
-/// queued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_command_consumed_while_one_is_outstanding_is_skipped() {
     let strategy = Scripted::new(Mode::Cut);
@@ -1724,9 +1680,12 @@ async fn a_second_command_consumed_while_one_is_outstanding_is_skipped() {
         .unwrap();
     turns(&session, &[first().as_str(), "second", "third"]).await;
     strategy.hold.store(true, Ordering::SeqCst);
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     strategy.entered.notified().await;
     let raw = timeline
         .get()
@@ -1755,7 +1714,6 @@ async fn a_second_command_consumed_while_one_is_outstanding_is_skipped() {
     agent.close().await.unwrap();
 }
 
-/// The trigger a completed or skipped outcome records.
 fn trigger_of(outcome: &ContextCompactionResult) -> Option<CompactionTrigger> {
     match outcome {
         ContextCompactionResult::Completed { diagnostics, .. }
@@ -1768,13 +1726,6 @@ fn trigger_of(outcome: &ContextCompactionResult) -> Option<CompactionTrigger> {
     }
 }
 
-/// Recovery cut points shape with the physical budget, not the compaction
-/// window (ContextCompaction §5.3, #2235): after ten 400-token turns the
-/// request exceeds the physical input budget, and the recovery compaction
-/// keeps the largest tail the 8128-token physical budget allows. At the
-/// 1500-token compaction window the tail cap is a quarter of it (375 tokens),
-/// so nothing fits the bound and the fallback keeps at most the running turn
-/// alone — far below what the physical scale keeps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn budget_recovery_keeps_the_physical_scale_under_a_narrow_window() {
     let strategy = Arc::new(Scripted {

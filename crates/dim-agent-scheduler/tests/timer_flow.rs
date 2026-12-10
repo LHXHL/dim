@@ -1,5 +1,3 @@
-//! The timer through a real App Server: an `at` job runs once when its
-//! instant arrives, and then the job is disabled.
 use dim_agent_capabilities::{defaults, history::HistoryRenderer, host::*};
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_agent_scheduler::{SchedulerTexts, install_with_testing, testing};
@@ -16,7 +14,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Replies with queued tool batches, then with text; keeps every request.
 #[derive(Default)]
 struct Script {
     batches: Mutex<VecDeque<Vec<ToolCall>>>,
@@ -62,8 +59,6 @@ impl ModelDriver for Script {
     }
 }
 
-/// A selected model, as the App Server's profile needs before a Session runs.
-/// The scripted model answers every request, so the endpoint is never called.
 const PROVIDER: &str = "018ec73f-0000-7000-8000-000000000007";
 
 async fn select_model(client: &mut Client) {
@@ -356,7 +351,6 @@ async fn scheduled_launches_adopt_pinned_choices_and_reject_unavailable_models()
             json!({"id": ids[0], "target": replacement}),
             &replacement,
         ),
-        // Clearing both overrides before the due window restores the Agent profile's selection.
         (1, json!({"id": ids[1], "target": base}), &base),
     ] {
         let saved = client
@@ -439,7 +433,6 @@ async fn scheduled_launches_adopt_pinned_choices_and_reject_unavailable_models()
             ]
         );
     }
-    // One-shot disablement writes the same Settings document as the following edits.
     wait_for_disabled_jobs(&mut client, ids.len()).await;
     for id in [&ids[0], &ids[2]] {
         let cleared = client

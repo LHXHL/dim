@@ -1,7 +1,3 @@
-//! `dimcode modality`: the capability table, `set-default`, and the category
-//! submissions `image`, `video`, `speech`, `music`, `audio`, `asset` and
-//! `motion` (Modality A.5).
-
 use super::task::{self, Output};
 use super::{
     Command, Modality, media, model_reference, ocr, operation_key, refusal, row_of, table,
@@ -33,7 +29,6 @@ pub(crate) async fn run(
     }
 }
 
-/// `dimcode modality`: the whole snapshot, as a table or unchanged.
 async fn list(client: &mut Client, options: &Options, output: &mut Output<'_>) -> Result<i32> {
     let mut modality = Modality::open(client)?;
     let snapshot = modality.capabilities().await?;
@@ -45,10 +40,6 @@ async fn list(client: &mut Client, options: &Options, output: &mut Output<'_>) -
     Ok(0)
 }
 
-/// `dimcode modality set-default <category>[.<operation>] <provider>/<model>`
-/// or `--clear`: `modality.configure` with the revision read immediately
-/// before, retried once after a `modality_conflict` because only another
-/// client's save can cause one (A.3, A.4).
 async fn set_default(
     client: &mut Client,
     options: &Options,
@@ -103,7 +94,6 @@ async fn set_default(
     }
 }
 
-/// The revision the next `modality.configure` carries.
 async fn revision_of(modality: &mut Modality<'_>) -> Result<String> {
     let snapshot = modality.capabilities().await?;
     snapshot["revision"]
@@ -112,12 +102,8 @@ async fn revision_of(modality: &mut Modality<'_>) -> Result<String> {
         .ok_or_else(|| "modality.capabilities answered without a revision".into())
 }
 
-/// The columns `task list` and `task status` share (A.5).
 const TASK_HEADER: &str = "ID\tSTATE\tOPERATION\tMODEL\tCREATED";
 
-/// `dimcode modality task list [--state S] [--category C] [--limit N]
-/// [--after ID]`: one row per task, newest first, and the page hint on
-/// stderr so stdout stays parseable (A.5, A.9).
 async fn task_list(client: &mut Client, options: &Options, output: &mut Output<'_>) -> Result<i32> {
     let mut modality = Modality::open(client)?;
     let mut params = serde_json::Map::new();
@@ -152,8 +138,6 @@ async fn task_list(client: &mut Client, options: &Options, output: &mut Output<'
     Ok(0)
 }
 
-/// `dimcode modality task status ID`: the task's row, then its progress, its
-/// error and one line per result file (A.5).
 async fn task_status(
     client: &mut Client,
     options: &Options,
@@ -203,8 +187,6 @@ async fn task_status(
     Ok(0)
 }
 
-/// `dimcode modality task wait ID [--out DIR]`: the same wait a submission
-/// does, writing results only when `--out` names a directory (A.5).
 async fn task_wait(
     client: &mut Client,
     options: &Options,
@@ -226,8 +208,6 @@ async fn task_wait(
     .await
 }
 
-/// `dimcode modality task cancel ID`: a terminal task is returned unchanged
-/// and says so (A.3).
 async fn task_cancel(
     client: &mut Client,
     options: &Options,
@@ -252,7 +232,6 @@ async fn task_cancel(
     Ok(0)
 }
 
-/// One task as the two task tables print it.
 fn task_row(task: &Value) -> String {
     [
         safe_line(task["task_id"].as_str().unwrap_or("-")),
@@ -268,7 +247,6 @@ fn task_row(task: &Value) -> String {
     .join("\t")
 }
 
-/// `provider/model` of the executor: the provider model, or the host target.
 fn executor_model(executor: &Value) -> String {
     let model = match executor["kind"].as_str() {
         Some("host") => &executor["target"],

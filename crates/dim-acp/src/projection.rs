@@ -1,9 +1,8 @@
-//! Presentation derived only from committed product facts and native progress.
-
 use agent_client_protocol::schema::v1 as acp;
 use dim_agent_types::{
-    CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, ImageSource, ToolContent,
-    ToolContentBlock, ToolResult, UserInput, markup,
+    CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, ImageSource,
+    McpToolIdentity, ToolContent, ToolContentBlock, ToolResult, UserInput, markup,
+    temporary_mcp_server,
 };
 use dim_client::wire::{Event, EventContent, Progress};
 use serde_json::{Value, json};
@@ -12,10 +11,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The longest title built from a model's own words before it is cut.
 const TITLE_MAX_CHARS: usize = 80;
 
-/// The first line of the display diff a `write` returns for a file it created.
 const CREATED_DIFF: &str = "--- /dev/null\n";
 
 #[derive(Default)]
@@ -63,7 +60,6 @@ impl TextCursor {
 #[derive(Default)]
 pub(crate) struct Projection {
     pub(crate) through: u64,
-    /// The branch whose conversation this projection shows.
     pub(crate) branch: String,
     cwd: PathBuf,
     compaction_updates: bool,
@@ -73,8 +69,6 @@ pub(crate) struct Projection {
     texts: HashMap<String, TextCursor>,
     thoughts: HashMap<String, TextCursor>,
     calls: HashMap<String, Call>,
-    /// Each open compaction start with the trigger it carried; the undeclared
-    /// path reports at its terminal whether that trigger was automatic.
     compactions: HashMap<u64, CompactionTrigger>,
     closed_requests: HashSet<String>,
 }
@@ -83,21 +77,14 @@ pub(crate) fn tool_id(branch: &str, request: &str, call: &str) -> String {
     json!([branch, request, call]).to_string()
 }
 
-/// A compaction's protocol identity: the `context/compaction-start` it began at,
-/// which names it both when it starts and when it ends.
 fn compaction_id(start: u64) -> String {
     json!(["compaction", start]).to_string()
 }
 
-/// The message a gateway notice belongs to: the operation that produced it,
-/// under a namespace of its own, so it is never a model request id or an input
-/// event id. Those are bare UUIDs; this is an array.
 pub(crate) fn notice_id(kind: &str, operation: &str) -> String {
     json!(["gateway", kind, operation]).to_string()
 }
 
-/// A message's `_meta`: the `lody` extension it carries, with the turn that
-/// produced it.
 fn meta(lody: Option<Value>, turn: Option<&str>) -> Option<acp::Meta> {
     let mut lody = match (lody, turn) {
         (Some(Value::Object(lody)), _) => lody,
@@ -113,14 +100,10 @@ fn meta(lody: Option<Value>, turn: Option<&str>) -> Option<acp::Meta> {
     Some(meta)
 }
 
-/// One text block as tool call content.
 fn text_content(text: &str) -> acp::ToolCallContent {
     acp::ToolCallContent::from(acp::ContentBlock::Text(acp::TextContent::new(text)))
 }
 
-/// An image block. The session may store the image as an attachment, whose id
-/// rides in `_meta` and whose bytes the gateway sends in `data`; the block
-/// carries an empty `data` until then, and an image naming neither is dropped.
 fn image(source: &ImageSource) -> Option<acp::ContentBlock> {
     let image = match (&source.file_id, &source.data) {
         (Some(file_id), _) => {
@@ -134,8 +117,6 @@ fn image(source: &ImageSource) -> Option<acp::ContentBlock> {
     Some(acp::ContentBlock::Image(image))
 }
 
-/// The messages one fact produces, each carrying the turn that produced it in
-/// its `_meta`.
 #[derive(Default)]
 struct Messages {
     turn: Option<String>,
@@ -158,8 +139,6 @@ impl Messages {
         meta(lody, self.turn.as_deref())
     }
 
-    /// A streamed chunk of text: one of the three chunk variants, each naming
-    /// the message it belongs to.
     fn chunk(
         &mut self,
         kind: fn(acp::ContentChunk) -> acp::SessionUpdate,
@@ -190,13 +169,8 @@ impl Messages {
     }
 }
 
-/// The marker a loaded Skill's block starts with, after the operator's own
-/// text: the gateway shows that block as one line, as every client does.
 const SKILL_BLOCK: &str = "<dim-skill name=\"";
 
-/// `text`, a chunk of the operator's own words, with each `/skill:<name>`
-/// token delimited so an editor draws it as one unit rather than as prose.
-/// The text itself is unchanged: the gateway repeats what the operator sent.
 fn with_tokens(text: &str) -> String {
     let tokens: Vec<_> = dim_agent_types::skill_token::tokens(text).collect();
     if tokens.is_empty() {
@@ -229,8 +203,6 @@ fn loaded_skill(index: usize, text: &str) -> Option<String> {
     })
 }
 
-/// A tool call's own content, as the protocol's own blocks: the tool's output
-/// with an image it names still to be read from the session's attachment.
 fn tool_content(content: &ToolContent) -> Vec<acp::ToolCallContent> {
     match content {
         ToolContent::Text(_) => vec![text_content(&preview(content))],
@@ -266,10 +238,6 @@ fn preview(content: &ToolContent) -> String {
     result
 }
 
-/// A `session/update` notification: the one place a session update becomes
-/// wire JSON. The crate omits a field holding that field's own default while
-/// every client has always read a tool call's `kind` and `status`, so a tool
-/// call states both.
 pub(crate) fn notification(session: &str, update: acp::SessionUpdate) -> Value {
     let call = matches!(update, acp::SessionUpdate::ToolCall(_));
     let mut params =
@@ -287,8 +255,6 @@ pub(crate) fn notification(session: &str, update: acp::SessionUpdate) -> Value {
     params
 }
 
-/// What a tool message says besides its status: the content it produced, the
-/// output it returns as data, and the `lody` extension it carries.
 #[derive(Default)]
 struct ToolFields {
     content: Option<Vec<acp::ToolCallContent>>,
@@ -313,10 +279,16 @@ impl ToolFields {
     }
 }
 
-/// A present, non-empty string field of a tool input.
 fn argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
     input
         .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn content(input: &Value) -> Option<&str> {
+    input
+        .get("content")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
 }
@@ -325,8 +297,6 @@ fn number(input: &Value, field: &str) -> Option<u64> {
     input.get(field).and_then(Value::as_u64)
 }
 
-/// The file an input names, as an absolute path. A home-relative path stays
-/// unnamed: the projection knows the session directory, not the home.
 fn absolute(cwd: &Path, path: &str) -> Option<PathBuf> {
     if path.starts_with('~') {
         return None;
@@ -339,7 +309,6 @@ fn absolute(cwd: &Path, path: &str) -> Option<PathBuf> {
     })
 }
 
-/// Model-supplied words as one line, cut when they run past a readable title.
 fn one_line(text: &str) -> String {
     let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut title: String = joined.chars().take(TITLE_MAX_CHARS).collect();
@@ -349,16 +318,29 @@ fn one_line(text: &str) -> String {
     title
 }
 
-/// What a client shows for a tool call, derived from the tool and its input.
-struct Presentation {
-    title: String,
-    kind: acp::ToolKind,
-    locations: Vec<acp::ToolCallLocation>,
+pub(crate) struct Presentation {
+    pub(crate) title: String,
+    pub(crate) kind: acp::ToolKind,
+    pub(crate) locations: Vec<acp::ToolCallLocation>,
 }
 
-/// The title, kind and file locations a client shows for a tool call: every
-/// tool names the object it works on, whatever its own name is.
-fn presentation(cwd: &Path, name: &str, input: &Value) -> Presentation {
+struct ToolIdentity<'a> {
+    name: &'a str,
+    mcp: Option<&'a McpToolIdentity>,
+}
+
+impl<'a> ToolIdentity<'a> {
+    fn new(name: &'a str, mcp: Option<&'a McpToolIdentity>) -> Self {
+        Self { name, mcp }
+    }
+}
+
+pub(crate) fn presentation(
+    cwd: &Path,
+    name: &str,
+    input: &Value,
+    mcp: Option<&McpToolIdentity>,
+) -> Presentation {
     let path = argument(input, "path");
     let file = |line: Option<u32>| {
         path.and_then(|path| absolute(cwd, path))
@@ -423,7 +405,113 @@ fn presentation(cwd: &Path, name: &str, input: &Value) -> Presentation {
             acp::ToolKind::Execute,
             Vec::new(),
         ),
-        _ => (name.to_owned(), acp::ToolKind::Other, Vec::new()),
+        "agent" => {
+            let action = argument(input, "action").unwrap_or("");
+            let title = argument(input, "title")
+                .or_else(|| argument(input, "taskTitle"))
+                .unwrap_or(action);
+            let title = match argument(input, "agentId") {
+                Some(agent) => format!("{title} · {agent}"),
+                None => title.to_owned(),
+            };
+            (
+                if title.is_empty() {
+                    name.to_owned()
+                } else {
+                    one_line(&title)
+                },
+                acp::ToolKind::Other,
+                Vec::new(),
+            )
+        }
+        "skill" => (
+            argument(input, "skill_name")
+                .map(|skill| one_line(&format!("Skill: {skill}")))
+                .unwrap_or_else(|| "Skill".to_owned()),
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
+        "codemode" => (
+            argument(input, "title")
+                .map(one_line)
+                .unwrap_or_else(|| "Run code".to_owned()),
+            acp::ToolKind::Execute,
+            Vec::new(),
+        ),
+        "wait" => (
+            match argument(input, "taskId") {
+                Some(task) => format!("Wait for task {task}"),
+                None => "Wait".to_owned(),
+            },
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
+        "exec_stop" => (
+            match argument(input, "taskId") {
+                Some(task) => format!("Stop task {task}"),
+                None => "Stop task".to_owned(),
+            },
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
+        "schedule" => {
+            let action = argument(input, "action").unwrap_or("");
+            let job = argument(input, "job_id").or_else(|| {
+                input
+                    .get("job")
+                    .and_then(|job| job.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+            });
+            let title = match (action, job) {
+                ("create", Some(name)) => format!("Create schedule {name}"),
+                ("update", Some(id)) => format!("Update schedule {id}"),
+                ("delete", Some(id)) => format!("Delete schedule {id}"),
+                ("set_enabled", Some(id)) => match input.get("enabled").and_then(Value::as_bool) {
+                    Some(true) => format!("Enable schedule {id}"),
+                    Some(false) => format!("Disable schedule {id}"),
+                    None => format!("Set schedule {id}"),
+                },
+                ("run_now", Some(id)) => format!("Run schedule {id}"),
+                ("get", Some(id)) => format!("Read schedule {id}"),
+                ("history", Some(id)) => format!("Read schedule history {id}"),
+                ("list", _) => "List schedules".to_owned(),
+                ("create", None) => "Create schedule".to_owned(),
+                (_, Some(id)) => format!("{action} schedule {id}"),
+                _ => "Schedule".to_owned(),
+            };
+            (one_line(&title), acp::ToolKind::Other, Vec::new())
+        }
+        "goal_update" => (
+            match argument(input, "status") {
+                Some(status) => format!("Update goal to {status}"),
+                None => "Update goal".to_owned(),
+            },
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
+        "recall" => (
+            one_line(
+                &argument(input, "about")
+                    .map(|about| format!("Recall {about}"))
+                    .or_else(|| argument(input, "open").map(|open| format!("Open {open}")))
+                    .unwrap_or_else(|| "Recall conversation".to_owned()),
+            ),
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
+        _ => (
+            mcp.map(|identity| {
+                let server = temporary_mcp_server(&identity.server_id)
+                    .map(|(_, name)| name)
+                    .unwrap_or(&identity.server_id);
+                one_line(&format!("{server}/{}", identity.tool_name))
+            })
+            .unwrap_or_else(|| name.to_owned()),
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
     };
     Presentation {
         title,
@@ -432,22 +520,34 @@ fn presentation(cwd: &Path, name: &str, input: &Value) -> Presentation {
     }
 }
 
-/// A tool call as it was announced: its result reports the file changes its
-/// own input states.
+pub(crate) fn approval_presentation(
+    cwd: &Path,
+    name: &str,
+    input: &Value,
+    reason: &str,
+    mcp: Option<&McpToolIdentity>,
+) -> Presentation {
+    let mut presentation = presentation(cwd, name, input, mcp);
+    if matches!(name, "exec" | "execute")
+        && argument(input, "title").is_none()
+        && !reason.trim().is_empty()
+    {
+        presentation.title = reason.to_owned();
+    }
+    presentation
+}
+
 struct Call {
     name: String,
     input: Value,
 }
 
-/// The file changes a tool call states, as the result confirms them: each
-/// `edit` replacement as its own diff, and a whole-file `write` without old
-/// text only when the file it wrote did not exist before.
 fn file_changes(cwd: &Path, call: &Call, result: &ToolResult) -> Vec<acp::ToolCallContent> {
     let Some(path) = argument(&call.input, "path").and_then(|path| absolute(cwd, path)) else {
         return Vec::new();
     };
     match call.name.as_str() {
-        "write" if created(result) => argument(&call.input, "content")
+        "write" if created(result) => content(&call.input)
             .map(|content| vec![acp::ToolCallContent::Diff(acp::Diff::new(path, content))])
             .unwrap_or_default(),
         "edit" => replacements(&call.input)
@@ -460,10 +560,6 @@ fn file_changes(cwd: &Path, call: &Call, result: &ToolResult) -> Vec<acp::ToolCa
     }
 }
 
-/// Whether a successful `write` created its file: the display diff it returns
-/// starts at `/dev/null` exactly for a creation, and an overwrite's starts at
-/// the file (WorkspaceTools.md, "File mutation display results"). A result
-/// whose diff was dropped for size does not say, so it reports no creation.
 fn created(result: &ToolResult) -> bool {
     result
         .structured_content
@@ -473,8 +569,6 @@ fn created(result: &ToolResult) -> bool {
         .is_some_and(|diff| diff.starts_with(CREATED_DIFF))
 }
 
-/// The old/new pairs of an `edit` input: its `edits` list, or the one pair a
-/// recorded call carries beside the path.
 fn replacements(input: &Value) -> Vec<(&str, &str)> {
     fn pair(value: &Value) -> Option<(&str, &str)> {
         Some((
@@ -489,10 +583,6 @@ fn replacements(input: &Value) -> Vec<(&str, &str)> {
 }
 
 impl Projection {
-    /// `branch` is the branch whose conversation this projection shows.
-    /// `cwd` is the session directory a relative tool path resolves against.
-    /// `compaction_updates` says the client declared `session.compaction`, so a
-    /// compaction is sent as the standard entity rather than as a tool call.
     pub(crate) fn new(
         branch: impl Into<String>,
         cwd: impl Into<PathBuf>,
@@ -533,7 +623,7 @@ impl Projection {
         let mut messages = Messages::default();
         self.tool(
             id,
-            &task.description,
+            ToolIdentity::new(&task.description, None),
             Value::Null,
             acp::ToolCallStatus::InProgress,
             ToolFields::default().lody(json!({"task":{"version":1,"taskId":task.task_id,"kind":"background","status":"in_progress","description":task.description,"parentToolCallId":tool_id(&self.branch, &task.request_id, &task.call_id),"startedAtEpochSeconds":task.started_at as f64 / 1000.}})),
@@ -542,27 +632,23 @@ impl Projection {
         messages.updates.pop().expect("task update")
     }
 
-    /// Announces `id`, or updates it when it was already announced.
-    /// `Value::Null` is a call whose arguments are not known yet: Dim announces
-    /// a call as the model starts writing it, so the message that carries the
-    /// arguments is the one that can name the object.
     fn tool(
         &mut self,
         id: String,
-        name: &str,
+        tool: ToolIdentity<'_>,
         input: Value,
         status: acp::ToolCallStatus,
         fields: ToolFields,
         messages: &mut Messages,
     ) {
-        let presentation = presentation(&self.cwd, name, &input);
+        let presentation = presentation(&self.cwd, tool.name, &input, tool.mcp);
         let meta = messages.meta(fields.lody);
         let announced = self
             .calls
             .insert(
                 id.clone(),
                 Call {
-                    name: name.to_owned(),
+                    name: tool.name.to_owned(),
                     input: input.clone(),
                 },
             )
@@ -570,7 +656,7 @@ impl Projection {
         if !announced {
             messages.push(acp::SessionUpdate::ToolCall(
                 acp::ToolCall::new(id, presentation.title)
-                    .name(name)
+                    .name(tool.name)
                     .kind(presentation.kind)
                     .status(status)
                     .content(fields.content.unwrap_or_default())
@@ -597,12 +683,6 @@ impl Projection {
         ));
     }
 
-    /// A compaction as the protocol's own entity, keyed by the start it belongs
-    /// to; the client declared `session.compaction`. It sends no `summary` by
-    /// choice: the replacement the completed fact carries is the model's new
-    /// context, stored exactly as produced, with `replacement_parts` locating
-    /// its strategy text, digest and pinned parts; it is not a summary written
-    /// for a user. The display compaction carries no text at all.
     fn compaction(
         &mut self,
         start: u64,
@@ -637,8 +717,6 @@ impl Projection {
         ));
     }
 
-    /// A tool call's result content: the file changes its input states, then
-    /// the output the tool returned.
     fn result_content(&self, id: &str, result: &ToolResult) -> Vec<acp::ToolCallContent> {
         let mut content: Vec<acp::ToolCallContent> = self
             .calls
@@ -680,9 +758,6 @@ impl Projection {
                 if !silent && let Some(user) = user {
                     for (index, content) in user.content.into_iter().enumerate() {
                         match content {
-                            // The operator's words, and a loaded Skill as one line
-                            // naming it. Context a hook appended is the model's, not
-                            // theirs, so the editor's message does not carry it.
                             ContentBlock::Text { text } => match loaded_skill(index, &text) {
                                 Some(name) => messages.chunk(
                                     acp::SessionUpdate::UserMessageChunk,
@@ -732,7 +807,7 @@ impl Projection {
             ),
             EventContent::ToolUseStart(data) => self.tool(
                 tool_id(&self.branch, &data.request_id, &data.call_id),
-                &data.name,
+                ToolIdentity::new(&data.name, data.mcp.as_ref()),
                 Value::Null,
                 acp::ToolCallStatus::Pending,
                 ToolFields::default(),
@@ -740,7 +815,7 @@ impl Projection {
             ),
             EventContent::ToolUse(data) => self.tool(
                 tool_id(&self.branch, &data.request_id, &data.call.id),
-                &data.call.name,
+                ToolIdentity::new(&data.call.name, data.call.mcp.as_ref()),
                 json!(data.call.input),
                 acp::ToolCallStatus::Pending,
                 ToolFields::default(),
@@ -750,7 +825,7 @@ impl Projection {
                 for call in &data.calls {
                     self.tool(
                         tool_id(&self.branch, &data.request_id, &call.id),
-                        &call.name,
+                        ToolIdentity::new(&call.name, call.mcp.as_ref()),
                         json!(call.input),
                         acp::ToolCallStatus::Pending,
                         ToolFields::default(),
@@ -770,7 +845,7 @@ impl Projection {
                     if !self.calls.contains_key(&id) {
                         self.tool(
                             id.clone(),
-                            &call.call_id,
+                            ToolIdentity::new(&call.call_id, None),
                             Value::Null,
                             acp::ToolCallStatus::Pending,
                             ToolFields::default(),
@@ -805,7 +880,7 @@ impl Projection {
                 let id = json!(["background", data.task_id]).to_string();
                 self.tool(
                     id.clone(),
-                    &data.description,
+                    ToolIdentity::new(&data.description, None),
                     Value::Null,
                     acp::ToolCallStatus::InProgress,
                     ToolFields::default().lody(json!({"task":{"version":1,"taskId":data.task_id,"kind":"background","status":"in_progress","description":data.description,"parentToolCallId":tool_id(&self.branch,&data.request_id,&data.call_id),"startedAtEpochSeconds":event.create_at as f64/1000.}})),
@@ -822,7 +897,7 @@ impl Projection {
                 let summary = preview(&data.result.content);
                 self.tool(
                     id,
-                    "Background task",
+                    ToolIdentity::new("Background task", None),
                     Value::Null,
                     status,
                     ToolFields::default()
@@ -845,7 +920,7 @@ impl Projection {
                 } else {
                     self.tool(
                         compaction_id(event.sequence),
-                        "Context compaction",
+                        ToolIdentity::new("Context compaction", None),
                         Value::Null,
                         acp::ToolCallStatus::InProgress,
                         ToolFields::default().lody(json!({"activity":{"version":1,"kind":"context_compaction","automatic":automatic}})),
@@ -868,7 +943,7 @@ impl Projection {
                 } else {
                     self.tool(
                         compaction_id(start),
-                        "Context compaction",
+                        ToolIdentity::new("Context compaction", None),
                         Value::Null,
                         acp::ToolCallStatus::Completed,
                         ToolFields::default().lody(json!({"activity":activity})),
@@ -941,7 +1016,7 @@ impl Projection {
                 } else {
                     self.tool(
                         compaction_id(start),
-                        "Context compaction",
+                        ToolIdentity::new("Context compaction", None),
                         Value::Null,
                         status,
                         fields.lody(json!({"activity":activity})),
@@ -986,7 +1061,6 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
-    /// The messages an input replays, as the wire carries them.
     fn replay(blocks: Value) -> Vec<Value> {
         let mut projection = Projection::new("main", "", false);
         assert!(
@@ -1010,6 +1084,27 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_parameter_is_absent_but_a_present_one_keeps_its_edges() {
+        let input = json!({"path":" src/parser.rs ","command":"  echo  hi  ","title":"   "});
+        assert_eq!(argument(&input, "path"), Some(" src/parser.rs "));
+        assert_eq!(argument(&input, "command"), Some("  echo  hi  "));
+        assert_eq!(argument(&json!({"path":"   "}), "path"), None);
+        assert_eq!(argument(&input, "title"), None);
+        assert_eq!(
+            argument(&json!({"title":"  Run  tests  "}), "title"),
+            Some("  Run  tests  "),
+            "one_line normalizes a displayed title, so the raw argument keeps its edges"
+        );
+    }
+
+    #[test]
+    fn a_multiline_mcp_tool_name_stays_one_line() {
+        let identity = McpToolIdentity::new("server", "a\nb").expect("a complete identity");
+        let action = presentation(Path::new("/"), "mcp_tool", &json!({}), Some(&identity));
+        assert_eq!(action.title, "server/a b");
+    }
+
+    #[test]
     fn a_loaded_skill_replays_as_one_line() {
         let updates = replay(json!([
             {"type":"text","text":"Explain the change"},
@@ -1022,8 +1117,6 @@ mod tests {
         assert_eq!(texts, ["Explain the change", "\nSkill loaded: commit"]);
     }
 
-    /// A `/skill:<name>` token reaches the editor as one delimited unit, its
-    /// text unchanged, so a client draws it as one piece rather than as prose.
     #[test]
     fn a_skill_token_replays_as_one_unit() {
         let updates = replay(json!([
@@ -1066,8 +1159,6 @@ mod tests {
         );
     }
 
-    /// A tool call is named by the branch the projection shows, so the same
-    /// call carries one id in the transcript and in an interaction.
     #[test]
     fn a_tool_call_and_its_interaction_share_one_id_on_another_branch() {
         let branch = "branch-x";
@@ -1108,9 +1199,6 @@ mod tests {
         assert_eq!(texts, ["<dim-skill name=\"commit\">typed by hand"]);
     }
 
-    /// A replaced attempt's thought is never sent, so it cannot suppress the
-    /// successful attempt's committed thought, even when that thought is
-    /// shorter.
     #[test]
     fn r4_replaced_attempt_does_not_suppress_the_successful_thought() {
         fn progress(request: &str, thinking: &str) -> Progress {
@@ -1144,6 +1232,24 @@ mod tests {
         assert!(
             thoughts(&failed).is_empty(),
             "an uncommitted attempt's thought is not sent: {failed:?}"
+        );
+        let delta: Progress = serde_json::from_value(json!({
+            "sessionId": "session",
+            "branchId": "main",
+            "requestId": "request",
+            "text": "",
+            "textOffset": 0,
+            "thinking": "",
+            "thinkingOffset": 0,
+            "thinkingDelta": "more",
+            "thinkingBaseLength": 10,
+            "thinkingStartedAt": null,
+            "retry": null,
+        }))
+        .unwrap();
+        assert!(
+            thoughts(&projection.progress(delta)).is_empty(),
+            "an uncommitted thinking delta is not sent"
         );
         let cleared = projection.progress(progress("request", ""));
         assert!(cleared.is_empty(), "the cleared snapshot is not forwarded");

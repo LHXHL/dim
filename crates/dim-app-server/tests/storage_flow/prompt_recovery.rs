@@ -25,7 +25,10 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
             .await
             .unwrap();
         let id = session.id().to_owned();
-        let prompt = session.service::<Prompt>("main").unwrap();
+        let prompt = session
+            .line("main")
+            .and_then(|owner| owner.service::<Prompt>())
+            .unwrap();
         let scope = PromptScope::Branch {
             timeline: "main".into(),
         };
@@ -50,19 +53,30 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
             .collect::<Vec<_>>();
         store.take_node_loads();
         assert_eq!(
-            dim_agent_capabilities::prompt::configure_loaded(
-                prompt.clone(),
-                Some(ModelSelection {
-                    provider_id: "test".into(),
-                    model_id: "echo".into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-                entries.clone()
-            )
-            .await
-            .unwrap(),
+            prompt
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    model: Some(ModelSelection {
+                        provider_id: "test".into(),
+                        model_id: "echo".into(),
+                        capability_snapshot: None,
+                        config: None,
+                        metadata: None,
+                    }),
+                    sources: entries
+                        .iter()
+                        .cloned()
+                        .map(|(target, entry)| {
+                            dim_agent_capabilities::prompt::PromptSourceAdoption {
+                                target,
+                                entry,
+                                version: None,
+                            }
+                        })
+                        .collect(),
+                    reload: Vec::new(),
+                })
+                .await
+                .unwrap(),
             ConfigureOutcome::Adopted
         );
         assert_eq!(
@@ -74,15 +88,29 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
             .iter()
             .enumerate()
             .filter(|(index, _)| ![2, 7].contains(index))
-            .map(|(_, (target, _))| (target.clone(), None))
+            .map(
+                |(_, (target, _))| dim_agent_capabilities::prompt::PromptSourceAdoption {
+                    target: target.clone(),
+                    entry: None,
+                    version: None,
+                },
+            )
             .collect();
         assert_eq!(
-            dim_agent_capabilities::prompt::configure_loaded(prompt.clone(), None, revoked)
+            prompt
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    sources: revoked,
+                    ..Default::default()
+                })
                 .await
                 .unwrap(),
             ConfigureOutcome::Adopted
         );
-        let expected = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        let expected = session
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
+            .unwrap()
+            .unwrap();
         assert_eq!(expected.entries.len(), 2);
         let connection = Connection::open(&database.0).unwrap();
         let array:String=connection.query_row("SELECT json_extract(body,'$.record.changes.id') FROM timeline_events WHERE session_id=?1 AND kind='prompt/changed' ORDER BY sequence LIMIT 1",[&id],|row|row.get(0)).unwrap();
@@ -102,7 +130,7 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         drop(store);
         drop(db);
         let connection = Connection::open(&database.0).unwrap();
-        connection.execute("UPDATE timeline_content SET body='{}' WHERE session_id=?1 AND kind='array-element' AND hash NOT IN (SELECT content_ref FROM timeline_array_elements WHERE session_id=?1 AND array_id=?2 AND element_index IN (2,7))",params![id,array]).unwrap();
+        connection.execute("UPDATE timeline_content SET body='{}' WHERE session_id=?1 AND kind='array-element' AND hash NOT IN (SELECT content_ref FROM timeline_array_elements WHERE session_id=?1 AND array_id=unhex(?2) AND element_index IN (2,7))",params![id,array]).unwrap();
         drop(connection);
         let db = SqliteStorage::open(database.0.clone()).unwrap();
         let store = SqliteTimelineStore::new(db.clone());
@@ -115,7 +143,11 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         )
         .await
         .unwrap();
-        let actual = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        let actual = session
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
+            .unwrap()
+            .unwrap();
         assert_eq!(actual, expected);
         assert_eq!(
             store.take_node_loads().loads,
@@ -140,15 +172,20 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         let connection = Connection::open(&database.0).unwrap();
         connection.execute_batch(&format!("CREATE TRIGGER fail_prompt_result BEFORE INSERT ON timeline_events WHEN NEW.session_id='{id}' AND NEW.kind='prompt-state/recovered' BEGIN SELECT RAISE(ABORT,'injected prompt result failure'); END;")).unwrap();
         drop(connection);
+        let prompt = session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap();
         let result = settled(
             "a failed result does not acknowledge the adoption",
-            dim_agent_capabilities::prompt::configure_loaded(
-                session
-                    .service::<dim_agent_capabilities::prompt::Prompt>("main")
-                    .unwrap(),
-                None,
-                vec![(target, Some(updated.clone()))],
-            ),
+            prompt.configure(dim_agent_capabilities::prompt::PromptConfigure {
+                sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                    target,
+                    entry: Some(updated.clone()),
+                    version: None,
+                }],
+                ..Default::default()
+            }),
         )
         .await;
         assert!(
@@ -156,7 +193,11 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
             "a failed recovery result must fail adoption: {result:?}"
         );
         assert!(
-            matches!(&result, Err(AgentError::Storage(message)) if message.contains("injected prompt result failure")),
+            matches!(
+                &result,
+                Err(dim_agent_capabilities::prompt::PromptConfigureError::Commit { message })
+                    if message.contains("injected prompt result failure")
+            ),
             "adoption must return the original storage error: {result:?}"
         );
         let connection = Connection::open(&database.0).unwrap();
@@ -180,7 +221,11 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         )
         .await
         .unwrap();
-        let actual = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        let actual = session
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
+            .unwrap()
+            .unwrap();
         assert_eq!(actual.entries.len(), 2);
         assert_eq!(
             actual.entries[&(updated.source.clone(), scope.clone())],

@@ -1,17 +1,10 @@
-//! A shell-mode command (`!` / `!!`) while the App Server runs it: the
-//! output its progress has shown, terminal escapes removed, only the newest
-//! kept, for the live view under the transcript.
-
 use std::collections::VecDeque;
 use std::time::Instant;
 
 use crate::model::shell::{Outcome, ShellResult, ShellRun};
 
-/// Output kept for the live view: the newest lines within both bounds (the
-/// `exec` tool's preview bounds).
 const KEEP_LINES: usize = 2000;
 const KEEP_BYTES: usize = 50 * 1024;
-/// A line longer than this is split.
 const MAX_LINE_CHARS: usize = 8 * 1024;
 
 pub struct Running {
@@ -19,7 +12,6 @@ pub struct Running {
     pub command: String,
     pub private: bool,
     pub started: Instant,
-    /// A stop was asked for; the run ends when the App Server says so.
     pub stopping: bool,
     capture: Capture,
 }
@@ -36,8 +28,6 @@ impl Running {
         }
     }
 
-    /// Output the run produced since the last; `skipped` bytes were left
-    /// out before it.
     pub fn progress(&mut self, text: &str, skipped: u64) {
         if skipped > 0 {
             self.capture.flush();
@@ -53,7 +43,6 @@ impl Running {
         }
     }
 
-    /// The newest `count` lines, the unfinished one included.
     pub fn tail(&self, count: usize) -> (Vec<String>, usize) {
         let capture = &self.capture;
         let mut lines: Vec<String> = capture.lines.iter().cloned().collect();
@@ -66,8 +55,6 @@ impl Running {
         (lines.split_off(skip), total)
     }
 
-    /// The finished run as its block: the reply's output, or what the
-    /// progress showed when the reply carries no outcome.
     pub fn finish(mut self, result: &Result<ShellResult, String>) -> ShellRun {
         self.capture.flush();
         match result {
@@ -88,10 +75,7 @@ struct Capture {
     lines: VecDeque<String>,
     bytes: usize,
     total: usize,
-    /// Blank lines held back until something follows them: trailing blanks
-    /// are dropped.
     blanks: usize,
-    /// The unfinished line, for the live view.
     pending: String,
 }
 
@@ -120,7 +104,6 @@ impl Capture {
         }
     }
 
-    /// Ends the unfinished line.
     fn flush(&mut self) {
         let line = std::mem::take(&mut self.pending);
         if !line.is_empty() {
@@ -129,9 +112,6 @@ impl Capture {
     }
 }
 
-/// A line as a terminal would leave it: escapes removed, only what follows
-/// the last carriage return, tabs expanded, other controls dropped, no
-/// trailing blanks.
 fn clean(raw: &str) -> String {
     let stripped = strip_escapes(raw);
     let visible = stripped
@@ -154,7 +134,6 @@ fn clean(raw: &str) -> String {
     out
 }
 
-/// Removes CSI, OSC and two-byte escape sequences.
 fn strip_escapes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();

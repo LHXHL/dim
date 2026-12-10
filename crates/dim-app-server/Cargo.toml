@@ -26,6 +26,10 @@ path = "tests/app_server_flow.rs"
 name = "routed_call_flow"
 path = "tests/routed_call_flow.rs"
 
+[[test]]
+name = "fork_delete_dedup_flow"
+path = "tests/fork_delete_dedup_flow.rs"
+
 [dependencies]
 dim-codemode.workspace = true
 dim-agent-runtime.workspace = true
@@ -55,6 +59,7 @@ tokio-postgres-rustls = "0.13"
 foldhash = "0.2"
 getrandom = "0.3"
 flate2 = "1.1"
+zstd = { version = "0.13", default-features = false }
 tar = { version = "0.4", default-features = false }
 # The Windows Node archives are zip files (runtime manager).
 zip = { version = "9.1", default-features = false, features = ["deflate"] }
@@ -95,8 +100,6 @@ libc = "0.2.189"
 [features]
 # Hooks that race flow tests use to hold an operation open.
 testing = []
-# Build `web/` with npm and compile it into the binary (web-workspace.md §2.4);
-# off, the Web workspace is the separate dimcode-web artifact.
 embedded-web = []
 
 [dev-dependencies]

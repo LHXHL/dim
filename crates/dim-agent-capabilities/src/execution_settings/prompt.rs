@@ -1,13 +1,7 @@
-//! Model-facing execution settings: snapshots and the one `settings` tool.
-//!
-//! The App Server's `ExecutionSettings` owns the Settings document and
-//! provides `ExecutionSettingsHost`. This module appends a snapshot of the
-//! effective switches and registers the single `settings` tool. It does not
-//! register a Prompt source.
-use super::{ExecutionSettings, ExecutionSettingsHost, SOURCE};
+use super::{ExecutionSettings, SOURCE, Switches};
 use crate::{
     branch_input::{append_own, append_own_dispatched},
-    host::ToolExecutionContext,
+    host::{ToolExecutionContext, cancelled_on},
     settings::{SettingsChanged, settings_changes},
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
 };
@@ -25,23 +19,12 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-/// The snapshot source name.
 pub const SNAPSHOT_SOURCE: &str = "dim/settings/execution";
-/// One retry interval of the snapshot: the published branch's loop waits this
-/// long before asking a source again. The opening read is bounded by this and
-/// by half the branch's own opening budget, so a source that misses it leaves
-/// `pending` set and the loop appends the snapshot after activation instead of
-/// holding the opening.
 const RETRY: std::time::Duration = std::time::Duration::from_secs(1);
-/// The tool name.
 const TOOL: &str = "settings";
-/// The Session plugin name.
 pub const SESSION_PART: &str = "SettingsTool";
-/// The branch plugin name.
 pub const BRANCH_PART: &str = "SettingsSnapshotBranch";
 
-/// Registers the one settings tool and the settings snapshot branch for the
-/// process plugin that owns `ExecutionSettingsHost`.
 pub fn register_parts(ctx: &Ctx, parts: &Arc<PartRegistry>) -> Result<(), Error> {
     parts.register(ctx, PartScope::Session, SESSION_PART, |mount| {
         Ok(Some(Box::new(SettingsTool::new(mount.names)?)))
@@ -51,7 +34,7 @@ pub fn register_parts(ctx: &Ctx, parts: &Arc<PartRegistry>) -> Result<(), Error>
     })
 }
 
-fn body(settings: ExecutionSettings) -> String {
+fn body(settings: Switches) -> String {
     if settings.sandbox {
         format!(
             "Execution sandbox: on; network: {}. New processes only; a running shell keeps its original boundary.",
@@ -62,7 +45,7 @@ fn body(settings: ExecutionSettings) -> String {
     }
 }
 
-fn snapshot(settings: ExecutionSettings) -> String {
+fn snapshot(settings: Switches) -> String {
     format!(
         "<dim-state source=\"{SNAPSHOT_SOURCE}\">{}</dim-state>",
         body(settings)
@@ -80,7 +63,7 @@ fn input(text: String) -> InputMessageData {
     }
 }
 
-fn settings_view(settings: ExecutionSettings) -> Value {
+fn settings_view(settings: Switches) -> Value {
     json!({
         "settings": [
             {
@@ -109,7 +92,7 @@ struct Arguments {
 }
 
 struct SettingsHandler {
-    host: Arc<ExecutionSettingsHost>,
+    host: Arc<ExecutionSettings>,
 }
 impl SettingsHandler {
     async fn answer(&self, call: &ToolCall, cancel: CancellationToken) -> ToolResult {
@@ -117,7 +100,7 @@ impl SettingsHandler {
             Ok(arguments) => arguments,
             Err(error) => return ToolResult::error(format!("invalid settings arguments: {error}")),
         };
-        let settings = match self.host.read(cancel).await {
+        let settings = match self.host.read(cancelled_on(&cancel)).await {
             Ok(settings) => settings,
             Err(error) => return ToolResult::error(format!("execution settings: {error}")),
         };
@@ -141,7 +124,6 @@ impl SettingsHandler {
     }
 }
 impl ToolHandler for SettingsHandler {
-    /// Both operations read the user's settings.
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
         ToolConcurrency::Concurrent
     }
@@ -184,7 +166,7 @@ fn definition() -> ToolDefinition {
 }
 
 struct SettingsTool {
-    host: Key<ExecutionSettingsHost>,
+    host: Key<ExecutionSettings>,
     tools: Key<ToolRegistry>,
 }
 impl SettingsTool {
@@ -206,7 +188,8 @@ impl DynPlugin for SettingsTool {
         Box::pin(async move {
             let host = ctx.require_at(&self.host)?;
             let tools = ctx.require_at(&self.tools)?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: definition(),
@@ -219,7 +202,7 @@ impl DynPlugin for SettingsTool {
 }
 
 struct SettingsSnapshotBranch {
-    host: Key<ExecutionSettingsHost>,
+    host: Key<ExecutionSettings>,
     timeline: Key<Timeline>,
     phase: Key<BranchLifecycle>,
     opening: Key<BranchOpening>,
@@ -277,24 +260,15 @@ impl DynPlugin for SettingsSnapshotBranch {
                 let shared = shared.clone();
                 let registered = opening.admit_with(Box::new(move |kind| {
                     Box::pin(async move {
-                        // A child line's identity input is written after the
-                        // opening seals, so this receipt leaves the snapshot to
-                        // the published line instead of appending ahead of it.
                         if kind == OpeningKind::Child {
                             return Ok(());
                         }
-                        // A retired part's receipt stays registered while the
-                        // opening still collects receipts, so it checks its own
-                        // generation before reading and again before the
-                        // append.
                         if lifecycle.is_cancelled() {
                             return Ok(());
                         }
-                        // An opening fails after its inactivity budget passes
-                        // without progress; half of it leaves the receipt room
-                        // to append and dispatch what it read.
                         let bound = RETRY.min(opening_budget / 2);
-                        let read = tokio::time::timeout(bound, host.read(lifecycle.clone())).await;
+                        let read =
+                            tokio::time::timeout(bound, host.read(cancelled_on(&lifecycle))).await;
                         match read {
                             Ok(Ok(settings)) => {
                                 let current = snapshot(settings);
@@ -344,7 +318,7 @@ impl DynPlugin for SettingsSnapshotBranch {
                     if pending {
                         let read = tokio::select! {
                             _ = phase.closing() => return,
-                            result = host.read(lifecycle.child_token()) => result,
+                            result = host.read(cancelled_on(&lifecycle.child_token())) => result,
                         };
                         match read {
                             Ok(settings) => {
@@ -410,7 +384,7 @@ mod tests {
 
     fn handler() -> SettingsHandler {
         SettingsHandler {
-            host: Arc::new(ExecutionSettingsHost::fixed(ExecutionSettings {
+            host: Arc::new(ExecutionSettings::fixed(Switches {
                 sandbox: true,
                 network: false,
             })),

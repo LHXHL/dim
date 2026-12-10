@@ -1,7 +1,5 @@
 use super::*;
 
-/// v3 exposes Agents: parallel Agents isolate their Sessions, agent.list
-/// reports them and session.summaries routes by agentId.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parallel_agents_isolate_sessions_and_listing() {
     for ws in [false, true] {
@@ -80,8 +78,6 @@ async fn parallel_agents_isolate_sessions_and_listing() {
     }
 }
 
-/// agent.close settles that Agent's Sessions and leaves other Agents working;
-/// unknown or repeated closes report agent_unknown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_close_settles_sessions_and_leaves_other_agents() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -164,8 +160,6 @@ async fn agent_close_settles_sessions_and_leaves_other_agents() {
     server.join().await.unwrap();
 }
 
-/// v1 and v2 clients keep the single default-Agent view; only v3 addresses
-/// Agents explicitly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_versions_stay_on_the_default_agent() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -218,8 +212,6 @@ async fn legacy_versions_stay_on_the_default_agent() {
     server.join().await.unwrap();
 }
 
-/// Restarting `Agents` reloads the directory only: every Agent keeps
-/// running with its Sessions, and the protocol instance and connections stay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agents_reload_keeps_every_agent() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -268,7 +260,6 @@ where
     serve(builder, config).await.unwrap()
 }
 
-/// A session.close racing an agent.close waits for the existing settlement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_close_waits_for_a_concurrent_agent_close_settlement() {
     let gate = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -328,8 +319,6 @@ async fn session_close_waits_for_a_concurrent_agent_close_settlement() {
     server.join().await.unwrap();
 }
 
-/// Cleanup failures keep their details in the server log and return a fixed
-/// outbound message; the Agent is gone and later Agents close cleanly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_close_cleanup_failure_returns_a_fixed_outbound_message() {
     let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -366,8 +355,6 @@ async fn agent_close_cleanup_failure_returns_a_fixed_outbound_message() {
     server.join().await.unwrap();
 }
 
-/// Holds Session settlement open until released, then fails cleanup while
-/// the flag is set; a never-set flag covers the clean-settlement case.
 struct GatedCleanup {
     gate: std::sync::Arc<tokio::sync::Notify>,
     fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -394,8 +381,6 @@ impl Plugin for GatedCleanup {
     }
 }
 
-/// A session.close inside the closing window reports the settlement failure
-/// with the same fixed message as the direct close path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_close_reports_the_settlement_failure_of_a_concurrent_agent_close() {
     let gate = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -457,7 +442,6 @@ async fn session_close_reports_the_settlement_failure_of_a_concurrent_agent_clos
     server.join().await.unwrap();
 }
 
-/// Echoes like the mock model and keeps each request for inspection.
 #[derive(Default)]
 struct RecordingModel(std::sync::Mutex<Vec<Arc<dim_agent_types::ModelRequest>>>);
 impl dim_agent_capabilities::host::ModelDriver for RecordingModel {
@@ -476,7 +460,6 @@ impl dim_agent_capabilities::host::ModelDriver for RecordingModel {
     }
 }
 impl RecordingModel {
-    /// System prompt, sorted tool names and model id of the latest request.
     fn last(&self) -> (Value, Vec<String>, String) {
         let request = serde_json::to_value(&**self.0.lock().unwrap().last().unwrap()).unwrap();
         let mut tools: Vec<String> = request["tools"]
@@ -491,13 +474,6 @@ impl RecordingModel {
     }
 }
 
-/// An Agent profile supplies the Session defaults of that Agent: prompt,
-/// tools and model apply unless session.create gives them; agent.list shows
-/// its name and description; the default Agent and a profile-less
-/// agent.create use the process default profile; a profile naming a tool
-/// the process does not provide, or a tool twice, is rejected.
-/// The guide Prompt composes: the frame opens and closes the text, and the
-/// whole composition appears exactly once.
 fn assert_composed_guide(system: &str) {
     assert_eq!(
         system.matches("# How to read your input").count(),

@@ -1,13 +1,7 @@
-//! The Modality commands' portable tests: command-line parsing, the result
-//! names the CLI accepts and the inline-text rule. They need no socket and
-//! run on every platform; the tests that drive one are in `tests_scripted.rs`
-//! and are Unix-only.
-
 use super::{Command, ocr, task};
 use crate::args::{Action, Options};
 use std::path::{Path, PathBuf};
 
-/// The arguments `dimcode ARGS...` in `home` are parsed from.
 fn raw(home: &Path, args: &[&str]) -> Vec<String> {
     let mut arguments = vec![
         "--home".to_owned(),
@@ -19,13 +13,10 @@ fn raw(home: &Path, args: &[&str]) -> Vec<String> {
     arguments
 }
 
-/// The options `dimcode ARGS...` parses in `home`.
 pub(super) fn parse(home: &Path, args: &[&str]) -> Options {
     Options::parse(raw(home, args).into_iter()).unwrap()
 }
 
-/// The parsed command lines: each shape reaches its command, and a word the
-/// namespace does not have is a usage error.
 #[test]
 fn the_command_lines_parse_to_their_commands() {
     let home = tempfile::tempdir().unwrap();
@@ -125,8 +116,6 @@ fn the_command_lines_parse_to_their_commands() {
     );
 }
 
-/// A result name is exactly one normal path component: a directory name, a
-/// path, and the dot entries never decide where a file lands (A.4).
 #[test]
 fn the_result_name_is_one_normal_component() {
     for name in ["image-1.png", "text.txt", "a b.txt"] {
@@ -146,10 +135,6 @@ fn the_result_name_is_one_normal_component() {
     }
 }
 
-/// The fallback where hard links are unsupported never replaces a file: a
-/// target that already exists is refused with the same message the pre-write
-/// check gives and keeps its bytes; a normal call writes the bytes, and a
-/// copy that fails removes the target it created.
 #[test]
 fn the_copy_fallback_never_replaces_a_target() {
     let root = tempfile::tempdir().unwrap();
@@ -177,8 +162,6 @@ fn the_copy_fallback_never_replaces_a_target() {
     );
 }
 
-/// The inline rule holds both limits: at most 64 KiB of text and at most
-/// 30,000 UTF-16 units (A.5).
 #[test]
 fn the_inline_text_rule_holds_both_limits() {
     assert_eq!(ocr::fitting(b"hello"), Some("hello".to_string()));
@@ -186,8 +169,6 @@ fn the_inline_text_rule_holds_both_limits() {
     assert_eq!(ocr::fitting(at_units.as_bytes()), Some(at_units));
     assert_eq!(ocr::fitting("a".repeat(30_001).as_bytes()), None);
     assert_eq!(ocr::fitting(&[b'a'; 64 * 1024 + 1]), None);
-    // 15,000 astral characters are 30,000 UTF-16 units; one more is over the
-    // unit limit while still within the byte limit.
     let astral = "\u{1F600}".repeat(15_000);
     assert_eq!(ocr::fitting(astral.as_bytes()), Some(astral));
     assert_eq!(ocr::fitting("\u{1F600}".repeat(15_001).as_bytes()), None);

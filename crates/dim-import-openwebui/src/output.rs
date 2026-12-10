@@ -1,5 +1,3 @@
-//! OpenWebUI's structured replay items, in the order they appear in the export.
-
 use crate::MessageError;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_types::{

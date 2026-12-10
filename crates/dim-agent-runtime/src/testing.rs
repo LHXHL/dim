@@ -1,11 +1,3 @@
-//! A minimal host for tests, examples and tools.
-//!
-//! A host has one loader, and an Agent is built in it ([`AgentBuilder::build`]).
-//! The App Server is the product's host. [`MinimalHost`] is the same assembly
-//! with nothing else: one rutis root, one loader with the builder's modules
-//! and plugin rows, the builder's [`AGENT_GROUP`] row and one Agent instance.
-//! It owns the root's lifetime.
-
 use crate::assembly::{Factory, loader_error, row};
 use crate::*;
 use rutis::host::{BoxFuture as RutisFuture, CtxHost, DynPlugin, Effect, ErrorKind};
@@ -16,33 +8,22 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-/// One root, its loader and one Agent built in it.
-///
-/// It dereferences to its [`Agent`]. [`MinimalHost::close`] closes the
-/// Agent's Sessions and then shuts the root down; dropping the host does the
-/// same in the background.
+/// Registers a draft transform on a line's timeline; see [`crate::core::before`].
+pub use crate::core::before as timeline_before;
+
 pub struct MinimalHost {
     agent: Agent,
     root: Ctx,
     loader: Loader,
-    /// The assembly's rows, the first layer of every reconcile.
     rows: Value,
     closed: bool,
 }
 
 impl MinimalHost {
-    /// Assembles a host for `builder` and builds its Agent: the builder's
-    /// plugins as process rows, its modules, its [`AGENT_GROUP`] row and one
-    /// Agent instance. The host's part registry is its own, so two hosts built
-    /// from one builder mount only their own plugins' parts.
     pub async fn start(builder: &AgentBuilder) -> Result<Self> {
         Self::start_with(builder, |_, _| Ok(())).await
     }
 
-    /// [`Self::start`], with `prepare` run on the new root before the loader
-    /// mounts: it may provide host values there and register modules of the
-    /// caller's own, for rows it adds later with [`Self::set_rows`]. Host
-    /// plugins are rows ([`AgentBuilder::plugin`]), not children of the root.
     pub async fn start_with(
         builder: &AgentBuilder,
         prepare: impl FnOnce(&Ctx, &mut Modules) -> Result<()>,
@@ -66,24 +47,18 @@ impl MinimalHost {
         }
     }
 
-    /// The Agent built in this host.
     pub fn agent(&self) -> &Agent {
         &self.agent
     }
 
-    /// The host's root context.
     pub fn root(&self) -> &Ctx {
         &self.root
     }
 
-    /// The host's loader.
     pub fn loader(&self) -> &Loader {
         &self.loader
     }
 
-    /// Replaces the caller's rows, a layer reconciled after the assembly's:
-    /// `rows` are loader rows whose modules [`Self::start_with`] registered.
-    /// An empty list removes them.
     pub async fn set_rows(&self, rows: Vec<Value>) -> Result<()> {
         let layers = [
             ("assembly", self.rows.clone()),
@@ -110,8 +85,6 @@ impl MinimalHost {
         Ok(())
     }
 
-    /// Closes the Agent's Sessions, then shuts the root down, which unloads
-    /// the Agent instance and the host's rows.
     pub async fn close(mut self) -> Result<()> {
         self.closed = true;
         let mut errors = vec![];
@@ -141,8 +114,6 @@ impl Drop for MinimalHost {
     }
 }
 
-/// One Session's lifecycle lookup, stopped before it classifies the line, so a
-/// test can end that line in the window the lookup would observe.
 struct LifecycleHold {
     session: String,
     branch: String,
@@ -151,9 +122,6 @@ struct LifecycleHold {
 }
 static LIFECYCLES: Mutex<Vec<LifecycleHold>> = Mutex::new(Vec::new());
 
-/// The next lifecycle lookup of `branch` in `session_id`, held before it
-/// classifies the line until [`HeldLifecycle::release`]. The tests of one
-/// process run in parallel, so the key is the Session and the line.
 pub struct HeldLifecycle {
     session: String,
     branch: String,
@@ -161,11 +129,9 @@ pub struct HeldLifecycle {
     release: Arc<(Mutex<bool>, Condvar)>,
 }
 impl HeldLifecycle {
-    /// Resolves with the line whose lookup the hook stopped.
     pub async fn arrived(&mut self) -> String {
         self.arrived.recv().await.unwrap_or_default()
     }
-    /// Lets a stopped lookup continue.
     pub fn release(&self) {
         let (released, wake) = &*self.release;
         *released.lock().unwrap() = true;
@@ -186,8 +152,6 @@ impl Drop for HeldLifecycle {
     }
 }
 
-/// Holds the next lifecycle lookup of `branch` in `session_id` before it
-/// classifies the line.
 pub fn hold_lifecycle(session_id: &str, branch: &str) -> HeldLifecycle {
     let (arrived, wait) = mpsc::unbounded_channel();
     let release = Arc::new((Mutex::new(false), Condvar::new()));
@@ -205,9 +169,6 @@ pub fn hold_lifecycle(session_id: &str, branch: &str) -> HeldLifecycle {
     }
 }
 
-/// The hook [`hold_lifecycle`] installs: no hold, no wait. It takes no lock
-/// while it waits, so the caller holds none either. A hold stops one lookup:
-/// once one reaches it, later callers pass.
 pub(crate) fn lifecycle(session_id: &str, branch: &str) {
     let (arrived, release) = {
         let mut holds = LIFECYCLES.lock().unwrap();
@@ -228,8 +189,6 @@ pub(crate) fn lifecycle(session_id: &str, branch: &str) {
     }
 }
 
-/// One line's close, stopped after its phase became Closing and before it
-/// stops the line.
 struct CloseHold {
     session: String,
     branch: String,
@@ -238,10 +197,6 @@ struct CloseHold {
 }
 static CLOSES: Mutex<Vec<CloseHold>> = Mutex::new(Vec::new());
 
-/// The next close of `branch` in `session_id`, held after its phase became
-/// Closing and before it stops the line: the line is closing while its
-/// Timeline still accepts appends. The tests of one process run in parallel,
-/// so the key is the Session and the line.
 pub struct HeldClose {
     session: String,
     branch: String,
@@ -249,11 +204,9 @@ pub struct HeldClose {
     release: watch::Sender<bool>,
 }
 impl HeldClose {
-    /// Resolves once the close has stopped.
     pub async fn arrived(&mut self) {
         let _ = self.arrived.recv().await;
     }
-    /// Lets the close continue.
     pub fn release(&self) {
         self.release.send_replace(true);
     }
@@ -272,8 +225,6 @@ impl Drop for HeldClose {
     }
 }
 
-/// Holds the next close of `branch` in `session_id` after its phase became
-/// Closing and before it stops the line.
 pub fn hold_close(session_id: &str, branch: &str) -> HeldClose {
     let (arrived, wait) = mpsc::unbounded_channel();
     let (release, released) = watch::channel(false);
@@ -291,9 +242,6 @@ pub fn hold_close(session_id: &str, branch: &str) -> HeldClose {
     }
 }
 
-/// The hook [`hold_close`] installs: no hold, no wait. It takes no lock while
-/// it waits, so the caller holds none either. A hold stops one close: once one
-/// reaches it, later closes pass.
 pub(crate) async fn closing(session_id: &str, branch: &str) {
     let (arrived, mut release) = {
         let mut holds = CLOSES.lock().unwrap();
@@ -314,8 +262,6 @@ pub(crate) async fn closing(session_id: &str, branch: &str) {
     }
 }
 
-/// One dispatch wait, stopped after it read a dispatch position short of its
-/// target and before it looks at the line's close.
 struct WaitHold {
     session: String,
     branch: String,
@@ -324,9 +270,6 @@ struct WaitHold {
 }
 static WAITS: Mutex<Vec<WaitHold>> = Mutex::new(Vec::new());
 
-/// The next dispatch wait on `branch` in `session_id` that reads a position
-/// short of its target, held before it looks at the line's close, so a test
-/// can finish the close in between.
 pub struct HeldWait {
     session: String,
     branch: String,
@@ -334,11 +277,9 @@ pub struct HeldWait {
     release: watch::Sender<bool>,
 }
 impl HeldWait {
-    /// Resolves once the wait has stopped.
     pub async fn arrived(&mut self) {
         let _ = self.arrived.recv().await;
     }
-    /// Lets the wait continue.
     pub fn release(&self) {
         self.release.send_replace(true);
     }
@@ -357,8 +298,6 @@ impl Drop for HeldWait {
     }
 }
 
-/// Holds the next dispatch wait on `branch` in `session_id` between its read
-/// of the dispatch position and its look at the close.
 pub fn hold_dispatch_wait(session_id: &str, branch: &str) -> HeldWait {
     let (arrived, wait) = mpsc::unbounded_channel();
     let (release, released) = watch::channel(false);
@@ -376,8 +315,6 @@ pub fn hold_dispatch_wait(session_id: &str, branch: &str) -> HeldWait {
     }
 }
 
-/// The hook [`hold_dispatch_wait`] installs: no hold, no wait. A hold stops
-/// one wait.
 pub(crate) async fn dispatch_wait(session_id: &str, branch: &str) {
     let (arrived, mut release) = {
         let mut holds = WAITS.lock().unwrap();
@@ -398,8 +335,6 @@ pub(crate) async fn dispatch_wait(session_id: &str, branch: &str) {
     }
 }
 
-/// One Session publication, stopped after its assembly returned and before
-/// the Agent decides whether it is Ready.
 struct PublicationHold {
     session: String,
     arrived: mpsc::UnboundedSender<()>,
@@ -407,20 +342,15 @@ struct PublicationHold {
 }
 static PUBLICATIONS: Mutex<Vec<PublicationHold>> = Mutex::new(Vec::new());
 
-/// The next publication of `session_id`, held after its assembly returned and
-/// before Ready is decided: a fault recorded here keeps the Session from
-/// publishing, as one recorded during its assembly does.
 pub struct HeldPublication {
     session: String,
     arrived: mpsc::UnboundedReceiver<()>,
     release: watch::Sender<bool>,
 }
 impl HeldPublication {
-    /// Resolves once creation has stopped there.
     pub async fn arrived(&mut self) {
         let _ = self.arrived.recv().await;
     }
-    /// Lets creation continue.
     pub fn release(&self) {
         self.release.send_replace(true);
     }
@@ -436,8 +366,6 @@ impl Drop for HeldPublication {
     }
 }
 
-/// Holds the next publication of `session_id` before the Agent decides
-/// whether the Session is Ready.
 pub fn hold_publication(session_id: &str) -> HeldPublication {
     let (arrived, wait) = mpsc::unbounded_channel();
     let (release, released) = watch::channel(false);
@@ -453,9 +381,6 @@ pub fn hold_publication(session_id: &str) -> HeldPublication {
     }
 }
 
-/// The hook [`hold_publication`] installs: no hold, no wait. It takes no lock
-/// while it waits, so the caller holds none either. A hold stops one
-/// publication: once one reaches it, later creations pass.
 pub(crate) async fn publishing(session_id: &str) {
     let (arrived, mut release) = {
         let mut holds = PUBLICATIONS.lock().unwrap();
@@ -473,8 +398,6 @@ pub(crate) async fn publishing(session_id: &str) {
     }
 }
 
-/// Mounts the loader on `root`, reconciles the assembly and creates the
-/// Agent instance, then builds the Agent in it.
 async fn assemble(
     builder: &AgentBuilder,
     root: &Ctx,
@@ -542,8 +465,6 @@ async fn assemble(
 #[derive(Clone, Default)]
 struct AnchorSlot(Arc<OnceLock<Ctx>>);
 
-/// The plugin of the minimal host's Agent instance: the Agent's Sessions are
-/// created from its context.
 struct AgentAnchor(AnchorSlot);
 impl DynPlugin for AgentAnchor {
     fn name(&self) -> &str {
@@ -559,11 +480,8 @@ impl DynPlugin for AgentAnchor {
     }
 }
 
-/// How many facts one read of a log asks for.
 const EVENTS_PAGE: u64 = 4096;
 
-/// The facts a flow reads from one log: its own branch through the branch
-/// query, or the Timeline service itself.
 #[derive(Clone, Copy)]
 enum Log<'a> {
     Session(&'a Session, &'a str),
@@ -584,9 +502,6 @@ impl Log<'_> {
     }
 }
 
-/// The facts `session` published on `branch` alone within `range`, oldest
-/// first: the whole selection, read a page at a time through the branch's
-/// query. A flow reads a branch's log with this instead of paging by hand.
 pub async fn branch_events<R: std::ops::RangeBounds<u64> + Send>(
     session: &Session,
     branch: &str,
@@ -601,8 +516,6 @@ pub async fn branch_events<R: std::ops::RangeBounds<u64> + Send>(
     .await
 }
 
-/// [`branch_events`] over the branch's chain: each ancestor to its cut and then
-/// the branch, root first.
 pub async fn chain_events<R: std::ops::RangeBounds<u64> + Send>(
     session: &Session,
     branch: &str,
@@ -617,9 +530,6 @@ pub async fn chain_events<R: std::ops::RangeBounds<u64> + Send>(
     .await
 }
 
-/// [`chain_events`] with an explicit page size, so a flow can cross the
-/// ancestor-to-branch boundary of a chain read without a log of thousands of
-/// facts.
 pub async fn chain_events_paged<R: std::ops::RangeBounds<u64> + Send>(
     session: &Session,
     branch: &str,
@@ -635,9 +545,6 @@ pub async fn chain_events_paged<R: std::ops::RangeBounds<u64> + Send>(
     .await
 }
 
-/// [`branch_events`] through the Timeline service: every fact of the queried
-/// branch or of its chain within `range`, including the branch's own facts
-/// written but not yet published.
 pub async fn timeline_events<R: std::ops::RangeBounds<u64> + Send>(
     timeline: &Timeline,
     scope: TimelineQueryScope,
@@ -646,7 +553,6 @@ pub async fn timeline_events<R: std::ops::RangeBounds<u64> + Send>(
     read(Log::Timeline(timeline), scope, range, EVENTS_PAGE).await
 }
 
-/// Reads the stored events in `range` on `key` through [`TimelineStore::query`].
 pub async fn store_events(
     store: &dyn TimelineStore,
     key: &TimelineKey,
@@ -686,8 +592,6 @@ pub async fn store_events(
     Ok(events.into_iter().map(|row| row.event).collect())
 }
 
-/// Reconstructs stored event records in `range` on `key` from `query`, `trace`,
-/// and `batch_end_at`.
 pub async fn store_records(
     store: &dyn TimelineStore,
     key: &TimelineKey,
@@ -768,23 +672,12 @@ async fn read<R: std::ops::RangeBounds<u64> + Send>(
     Ok(events)
 }
 
-/// The line operations a flow test drives, now that a [`Session`] carries
-/// none: each resolves the line through the same route production uses, and
-/// answers the operation's own result.
-///
-/// A test names the line it drives, as a caller does. Feature `testing` only:
-/// a build without it has no such entry, which is the point of moving tests
-/// off the facade.
 #[allow(
     async_fn_in_trait,
     reason = "flow tests await these directly; the trait is a fixture, never a dyn object"
 )]
 pub trait SessionLines {
-    /// The line, resolved as the route resolves it.
     fn line_of(&self, line: &str) -> Result<crate::route::Line>;
-    /// The answer a write gets before its line is selected, as the facade
-    /// gave it: the runtime fault that stopped the Session first, then
-    /// `Closed` once the Session is closing.
     fn admit_write(&self) -> Result<()>;
     async fn submit(
         &self,
@@ -859,7 +752,6 @@ pub trait SessionLines {
             Err(error) => self.ended_head(line).ok_or(error),
         }
     }
-    /// The fixed head of an ended line, `None` for an open or unknown one.
     fn ended_head(&self, line: &str) -> Option<u64>;
     async fn query(
         &self,
@@ -879,8 +771,17 @@ pub trait SessionLines {
     fn watch(&self, line: &str) -> Result<watch::Receiver<()>> {
         Ok(self.line_of(line)?.watch())
     }
+    fn dispatch(&self, line: &str) -> Result<crate::core::DispatchSnapshot> {
+        Ok(self.line_of(line)?.dispatch())
+    }
     fn dispatch_watch(&self, line: &str) -> Result<watch::Receiver<crate::core::DispatchState>> {
         Ok(self.line_of(line)?.dispatch_watch())
+    }
+    async fn reached(&self, line: &str, sequence: u64) -> Result<()> {
+        self.line_of(line)?
+            .reached(sequence)
+            .await
+            .map_err(AgentError::from)
     }
     fn publication(&self, line: &str) -> Result<Publication> {
         Ok(self.line_of(line)?.publication())
@@ -894,12 +795,8 @@ pub trait SessionLines {
 }
 
 impl SessionLines for crate::Session {
-    /// The line a flow test drives, selected as the facade selected it: a
-    /// line the tree still holds is served even while it closes, so a test
-    /// reads the last state a client could read. An unknown line and an ended
-    /// one answer as they did before the handle existed.
     fn line_of(&self, line: &str) -> Result<crate::route::Line> {
-        self.line_for_test(line)
+        self.line(line)
     }
     fn admit_write(&self) -> Result<()> {
         if let Some(error) = self.failure() {

@@ -1,4 +1,3 @@
-//! A real App Server with the Scheduler installed and a scripted model.
 #![allow(
     dead_code,
     reason = "shared by lib tests and scheduler_flow; each uses the helpers it needs"
@@ -18,8 +17,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Replies with queued tool batches, then with text; keeps every request. A
-/// request whose last user text contains `hold` waits until `release`.
 #[derive(Default)]
 pub struct Script {
     batches: Mutex<VecDeque<Vec<ToolCall>>>,
@@ -43,7 +40,6 @@ impl Script {
     pub fn count(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
-    /// Holds every request whose rendered text contains `marker`.
     pub fn hold(&self, marker: &str) {
         *self.held.lock().unwrap() = Some(marker.to_owned());
     }
@@ -122,8 +118,6 @@ pub async fn start(home: &Path, model: Arc<Script>) -> RunningServer {
     start_impl(home, model, SessionConfig::default(), None).await
 }
 
-/// [`start`] with the host held between required-row readiness and opening
-/// publication. The returned future resolves only after `hold` releases.
 pub async fn start_held(
     home: &Path,
     model: Arc<Script>,
@@ -132,11 +126,9 @@ pub async fn start_held(
     start_impl(home, model, SessionConfig::default(), Some(hold)).await
 }
 
-/// The hooks of each started server, by home, newest last.
 static HOLDS: Mutex<Vec<(std::path::PathBuf, Arc<dim_agent_scheduler::testing::Holds>)>> =
     Mutex::new(Vec::new());
 
-/// The hooks of the server started last for `home`.
 pub fn holds(home: &Path) -> Arc<dim_agent_scheduler::testing::Holds> {
     HOLDS
         .lock()
@@ -148,8 +140,6 @@ pub fn holds(home: &Path) -> Arc<dim_agent_scheduler::testing::Holds> {
         .expect("a server started for this home")
 }
 
-/// [`start`] with the host's Session defaults, so a flow can set the role or
-/// the authority bound a Session is created under.
 pub async fn start_with(home: &Path, model: Arc<Script>, defaults: SessionConfig) -> RunningServer {
     start_impl(home, model, defaults, None).await
 }
@@ -191,9 +181,6 @@ async fn start_impl(
     .unwrap()
 }
 
-/// A connected client with the fixture model selected; a restarted server
-/// keeps the selection. The scripted model answers every request, so the
-/// endpoint is never called.
 pub async fn connect(server: &RunningServer) -> Client {
     let config = ConnectionConfig {
         endpoint: server.unix_path.clone().unwrap(),
@@ -248,12 +235,10 @@ pub async fn wait_for(description: &str, mut check: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("timed out waiting for {description}"));
 }
 
-/// An interactive leader Session that may call `schedule`.
 pub async fn create_session(client: &mut Client, home: &Path, interactive: bool) -> String {
     create_session_with(client, home, &["schedule"], interactive).await
 }
 
-/// A Session that may call `schedule` and the named tools.
 pub async fn create_session_with(
     client: &mut Client,
     home: &Path,
@@ -275,11 +260,6 @@ pub async fn create_session_with(
     created["sessionId"].as_str().unwrap().to_owned()
 }
 
-/// The job's run with `run_id`, once `done` accepts it.
-///
-/// This stays a bounded `schedule.history` poll: an open `schedule.watch` keeps
-/// its request's activity hold, so `daemon.shutdown {ifIdle:true}` would answer
-/// `daemon_busy` (#2305, #2309, #2313).
 pub async fn run_where(
     client: &mut Client,
     job_id: &str,
@@ -315,7 +295,6 @@ pub async fn run_where(
     })
 }
 
-/// The job's run with `run_id`, once it is terminal.
 pub async fn settled(client: &mut Client, job_id: &str, run_id: &str) -> Value {
     run_where(client, job_id, run_id, |run| {
         run["state"] != json!("delivering")
@@ -330,8 +309,6 @@ pub fn stored_runs(home: &Path) -> Vec<Value> {
     inner["runs"].as_array().unwrap().clone()
 }
 
-/// Rewrites the run store as a crash or another process would leave it; a
-/// missing store starts empty.
 pub fn edit_runs(home: &Path, change: impl FnOnce(&mut Vec<Value>)) {
     let path = home.join("scheduler/runs.json");
     let mut inner: Value = match std::fs::read(&path) {

@@ -1,0 +1,77 @@
+# Sessions, Branches, Subagents, and Recall
+
+Product requirements and isolation boundaries for Session lifecycle, visibility, catalog, titles, files, deletion, forking, parallel Timeline branches, collaborative subagent teams, and history recall.
+
+## 1. Session Lifecycle, Visibility, and Metadata
+
+### 1.1 Durability, Detach, Close, and Active Attention
+- **Detach is not close** (per [architecture rules](../rules/architecture.md#3-non-blocking-consumption-rebuildable-state-settlement-and-lifecycle)): disconnecting or switching clients never closes a Session or cancels accepted work; ongoing turns, background commands, direct shell runs, pending approvals/questions, and active subagent delegations keep running and remain observable/answerable upon reattach.
+- **Process-local close vs permanent deletion.** Closing a Session stops and settles active work, cancels active delegations, releases runtime resources, notifies attached clients, and hides the Session from default listings for the rest of the server process lifetime (refusing reattach meanwhile). Stored history, titles, files, and worktree associations remain intact and become openable again after server restart. Permanent deletion erases all Session-exclusively-owned data (§1.6).
+- **Active Sessions and attention.** Users can list open active Sessions across workspaces and observe live per-Session/per-branch attention counts (pending approvals, pending questions, oldest waiting timestamp) without loading idle Sessions.
+
+### 1.2 Creation Origins and Visibility
+- Every Session records one immutable creation origin at creation (never guessed from prompts or changed later) plus an optional parent Session link for subagent members:
+  - `client`: user-initiated conversation, plus every forked Session (never inheriting its source origin or parent link).
+  - `acp`: conversation opened by an external editor via ACP.
+  - `automation`: conversation launched automatically without a human present (e.g., scheduled launch).
+  - `internal`: system-created internal Sessions (collaborative subagent members with a parent link; workflow stages without one).
+  - `unknown`: legacy or imported Sessions without provenance (retained explicitly, never omitted or guessed).
+- **Origin carries no authority:** strictly catalog/display provenance; never enters model context, mounts tools, activates collaboration roles, or grants permissions.
+- **Default visibility:** conversation pickers show `client` and `unknown` by default. `acp`, `internal`, and `automation` are independently opt-in (clients persist a "Show ACP sessions" toggle, off by default; when enabled, ACP sessions appear even without previews or while process-closed, keeping visibility distinct from attachability). UI pickers display origin badges separately from titles/previews and show parent links for internal rows.
+
+### 1.3 Session Catalog, Previews, and Search
+- **Lease-free listing:** listing, searching, or aggregating workspaces never loads idle Sessions or starts models/tools/servers.
+- **Ordering and activity time:** newest-first by last default-branch conversation activity (user input, turn completion, branch creation, fork boundary; ignoring resumes, config changes, interrupts, approvals, host injections) with deterministic ID tie-breaking and keyset pagination. Switching the default branch updates activity time to the newly selected branch's latest activity; the switch itself is not activity.
+- **Server-side filters and search:** filter before paging by exact workspace(s), preview presence, origin flags, closed inclusion, and explicit Session ID set (up to 200). Literal case-insensitive Unicode substring search spans Session ID, workspace path, model ID, provider ID, title, and preview across the entire catalog with wildcard characters treated literally and in-flight searches cancellable.
+- **Preview derivation:** computed once from the first user message within the root branch's initial 256-event window (operator text blocks only, excluding runtime-appended blocks, truncated to 120 chars). Final once decided (an image-only first message stays permanently preview-less). Display fallback: title → preview → Session ID.
+- **Workspace aggregation:** managed-worktree Sessions record their canonical source workspace so clients group them under the parent project without running Git. Aggregated workspace counts exclude `internal` and process-closed Sessions and skip unreadable records.
+
+### 1.4 Session Titles
+- **Authorship and manual precedence:** at most one single-line title (`auto` or `manual`) with a monotonically increasing revision. Manual rename or clear always beats in-flight automatic generation (revision conflict discards auto output; clearing increments revision rather than resetting to 0). Titles stay out of model context and push revision-ordered updates to subscribed clients.
+- **Automatic generation:** interactive leader Sessions only (never members, non-interactive, workflow, or scheduled runs). Triggers on the first adopted eligible root-branch input (operator text or initial goal; excluding withdrawn inputs, image-only inputs, runtime context blocks, child branches, subsequent turns, replies, and tool results). Shares a 30-second budget: explicit user-configured title model → optional provider title service → Session's latest adopted model → normalized text excerpt fallback (never writing a fallback on cancel or close). User-scoped settings only: enabled (default on), max length (default 80, range 10–200 chars), optional explicit model; input capped at 2,000 chars. Launch-supplied initial titles write once as `manual` at revision 0.
+- **Fork and delete:** deleted with the Session; not copied on fork (forks start untitled at revision 0).
+
+### 1.5 Session Files and Idle Unload
+- **Immutable Session files:** written once read-only (16 MiB cap; 10 MiB for text pastes; safe single-component filename 1–64 chars). Forks share ownership without copying bytes; physical files and unshared command output directories delete only after their last owning Session is deleted (see [permission, sandbox, and access decisions](../decisions/permission-sandbox-and-access.md)). Ownership—not directory location—grants automatic read scope under `read-only` and `workspace-write`.
+- **Idle unload:** on persistent hosts, idle Sessions unload transparently after a host-configured grace period (default 60 s) without closing, emitting stop events, or dropping listings, restoring automatically on next use. Prevented by attached clients, in-flight requests, active turns, pending approvals/questions, unconsumed/undispatched work, or active detached work (shell runs, background tasks, open delegations). Idle team relations and in-flight title generation do not pin a Session.
+
+### 1.6 Deletion and Forking
+- **Deletion:** closes if loaded, removes unshared output directories, erases all exclusively owned records (history, branches, snapshots, catalog, title, grants, worktree associations, ownership), and schedules unowned file cleanup. Idempotent for unknown IDs and supports damaged Sessions. Optional "require inactive" safeguard refuses deletion if the Session or any cascaded member has active clients/work.
+  - **Cascades:** deleting a leader permanently deletes all led member Sessions and owned temporary Agents (deleting the last member of an owned Agent removes that owned Agent). Public Agents are never deleted. Deleting the parent of an imported non-member clears its parent link while preserving history.
+  - **Never deletes:** forked Sessions, Git worktrees or directory records, external run logs, or host/workspace settings.
+- **Forking (root-only, rest-point copy):** creates an independent `client`-origin Session copying the source's **root branch** up to a valid context boundary that is also a rest point (no open turn, no unconsumed driving input, no unfinished background task or unposted wake). Refused on child branches and collaborative member Sessions.
+  - **Silent start:** newly forked Sessions execute no turn, model call, or tool until new user input arrives.
+  - **Preserved:** root events through the cut, adopted model/prompt/permission policy at the cut (never widened), creation config, shared ownership of Session files and registered command outputs, and prior child-branch directory entries (marking any still-open child immediately ended with no child events copied).
+  - **Reset/excluded:** events/children after the cut, all child histories, default branch (resets to root), title, active goals (cleared), per-Session file grants, collaboration team relations and temporary Agents (in-flight delegations settle failed without touching source members), and worktree associations.
+
+## 2. Parallel Branches vs Collaborative Subagents vs Forks
+
+| Dimension | Timeline Branch (Line) | Collaborative Subagent (Member) | Session Fork |
+| --- | --- | --- | --- |
+| Identity | Parallel line of the same agent in the same Session | Distinct agent with its own profile in its own Session (one level deep) | Independent new Session copied from the root branch |
+| Context | Inherits parent history to the cut, then independent context & compaction | Starts fresh from delegated task without leader history | Copies root history to a rest point; independent thereafter |
+| Capabilities | Shared Session workspace, tools, permissions, and user surface; per-branch model/prompt edits | Own instructions, optional narrowed tool list (default full set), policy-governed model, one-time permission snapshot | Copies source config at fork; independent thereafter |
+| Coordination | Parent–child async messaging & reads; tool branch sends final message on self-end | One active task per member at a time; automatic completion report; members cannot delegate | None after fork |
+
+### 2.1 Timeline Branches (Lines)
+- **Kinds:** `root` (permanent, never ends, always allowed to open tool branches), `tool` (agent-opened with purpose and optional ≤120-char title, tracked on opener's roster, ends itself with a final message unless protected), `user` (user-opened, excluded from parent roster, ended only by user or ancestor cascade), `plugin` (host/plugin-owned, excluded from rosters, never default, inaccessible to the agent branch tool).
+- **Default branch:** exactly one open conversation branch (root, tool, or user) receives unscoped Session commands (input, stop, idle, shell, goals, config updates, new schedules). Moving default leaves prior default open, moves no history or files, and keeps pending approvals/existing schedules on their original branches.
+- **Opening rights and cap:** only root and the current default branch may open tool branches. A Session-wide cap bounds open tool branches excluding the protected path (default branch and all its ancestors), user branches, and plugin branches. Moving default off a tool branch may leave the count over cap without closing existing branches (refusing only new opens until slots free).
+- **Kinship and sibling isolation:** only direct parent–child pairs may message (`append`/`steer`) or read each other via the branch tool; siblings and non-adjacent branches are isolated. User branches have one-way access to their parent. Non-root branches receive passive parent-movement notices when their parent advances past their read cursor; tool branches send automatic idle notices to their opener on turn end unless suppressed or currently default.
+- **Shared workspace and user interaction:** all branches share one workspace (edit/write tools enforce a per-branch stale-read guard). Approvals and user questions go directly to the user labeled by branch.
+- **Protection and cascade:** root, the default branch, and every ancestor of the default branch can never be ended. Ending a branch permanently ends all descendants first; ended branches remain readable in history.
+
+### 2.2 Collaborative Subagents (Leader / Member Teams)
+- **One-level Team isolation:** only leaders delegate, cancel, close, inspect, read full results, or query selectable models; members cannot delegate. Temporary (owned) Agents belong permanently to their leader, stay hidden from public Agent lists, require at least one member, and cannot be addressed outside their Team. External provider-owned members have opaque identities and no Dim transcript/model/stop controls.
+- **Task delegation:** at most one active task per member at a time; reusing a member retains its conversation while keeping each delegation's request ID, short task title, and report distinct. Omitting a temporary member's tool list mounts the full eligible member tool set. Delegation returns immediately; the member's reply returns asynchronously as untrusted material with a full-result handle. Inter-agent messages default to `steer` and never start a task.
+- **Permission inheritance and leader-routed approvals:** new native members receive a one-time snapshot of the requesting leader branch's current permission policy (host command rules stay live; file grants and call approvals never inherit). Pending member tool approvals during an active delegation route to the requesting leader branch: the leader may reject (always allowed) or allow once (subject to the leader branch's live permission policy; user prompts show server-verified original member action details and offer Allow Once / Reject only). Any error, ambiguity, non-interactive leader, reload, or fork fails closed to Deny.
+- **Subagent model policy:** user-scoped local-only setting governing every newly created native member: `agent` choice (profile model or default), `inherit` requesting leader branch's adopted model/options, or `fixed` user-selected model. Explicit startup-pinned models on the requesting branch take highest precedence and force inheritance; existing/reused members keep their models.
+- **Visibility:** leader transcripts render live delegation cards (task title, Agent name, live status, elapsed time, observed activity, actual observed model without fabricating unverified labels, result preview). Users can open any delivered native member in a read-only conversation view (with turn stop while active, no composer, preserving leader draft/scroll).
+
+## 3. History Recall and Search Boundaries
+- **Single-branch narrative Recall:** read-only low-risk model memory over the calling branch's entire history (plus inherited parent/fork prefix) across compaction boundaries, supporting turn index, single-turn detail, full-item verbatim view (8,000-char pages), and case-insensitive multi-word / tool-name search over rendered content. Matches context inclusion rules (omitting withdrawn/unconsumed inputs, thinking, and private UI metadata); recalled external content remains untrusted tool data. Strictly single-branch—never accesses siblings, children, or other Sessions.
+- **Intra-Team member reading:** leaders read a team member's current default branch via the same three-level narrative model in third person (refused outside the Team; transparently restores idle members for the read).
+- **User catalog search:** literal metadata search across Sessions (§1.3); does not search full conversation bodies and is never exposed as cross-session model memory.
+
+## 4. Non-Goals
+- No cross-session model recall, sibling branch communication, per-branch workspace isolation/merge, nested subagents, live permission/model sync to existing subagents, direct forking of child branches or member Sessions, or per-Session file storage quotas.

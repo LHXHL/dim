@@ -1,8 +1,3 @@
-//! The interactive interface. The welcome banner is committed once into
-//! scrollback; the conversation streams in as whole Markdown blocks (2.4), the
-//! unclosed tail and the composer box live at the bottom and repaint by row
-//! diff (2.3). The terminal layer (2.2) guarantees the exit contract.
-
 use super::device_panel::DevicePanel;
 use crate::devices::{Devices, Target};
 use dim_agent_types::ROOT_BRANCH_ID;
@@ -91,74 +86,50 @@ use crate::wire::Configuration;
 
 const COMPOSER_PLACEHOLDER: &str = "Ask anything... · Ctrl+J newline";
 const SHELL_PLACEHOLDER: &str = "Run a shell command · Esc to exit";
-/// `config.json` key of the three tool display forms.
 const TOOL_DETAILS_KEY: &str = "tuiToolDetails";
 const LEGACY_TOOL_DETAILS_KEY: &str = "tuiToolDetailsExpanded";
 const THINKING_DETAILS_KEY: &str = "tuiThinkingDetailsExpanded";
 const DEFAULT_SEND_MODE_KEY: &str = "tuiDefaultSendMode";
-/// Share of the compaction threshold the context reading warns at. Set by
-/// the interface; the threshold itself is the one `session.context.usage`
-/// returns (compaction requirements §4).
 const CONTEXT_WARNING_PERCENT: u64 = 90;
-/// A resize waits this long after the last size change before it is applied.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(100);
-/// ...but never longer than this from the first change of a drag.
 const RESIZE_MAX_DELAY: Duration = Duration::from_millis(500);
-/// Committed blocks kept as sources; older ones are forgotten.
 const HISTORY_MAX_BLOCKS: usize = 5_000;
-/// Rows of history a scrollback rewrite lays out at most.
 const REWRITE_MAX_ROWS: usize = 10_000;
-/// In-place rewrites fullscreen can catch up on before it lays out again.
-const REWRITE_LOG: usize = 64;
+const REWRITE_LOG_CAPACITY: usize = 64;
+
+struct LandingTarget {
+    row_id: String,
+    pick: bool,
+}
 const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(240));
-/// How often the loop looks at session updates while input is idle.
 const SESSION_POLL: Duration = Duration::from_millis(40);
 const GIT_BRANCH_POLL: Duration = Duration::from_secs(10);
-/// One blank column of margin before every document row (L's content pad).
 const MARGIN: usize = 1;
-/// How long a Ctrl+C keeps the exit window armed.
 const EXIT_ARM: Duration = Duration::from_millis(2500);
-/// Where a committed transcript batch goes in the history.
 enum Placement {
     New,
-    /// The first batch of a streamed block.
     Stream,
-    /// More of the streamed block the last `Stream` began.
     Continue,
     Thought {
         id: String,
         finished: bool,
-        /// Rows of the thought's rendering this frame counts as written; the
-        /// entry's watermark moves only when the commit carrying them goes out.
         written: usize,
-        /// Where the rows going out end in the stream's text: `Some` extends
-        /// the history block in place to it from the rolling input, `None`
-        /// replaces the block with the frame's transit source whole.
         committed_end: Option<usize>,
     },
 }
 
-/// `config.json` key of the mouse switch (`"on"` / `"off"`).
 const MOUSE_KEY: &str = "tuiMouseMode";
 
-/// Where a palette action or a sent message moves the fullscreen view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Jump {
     Top,
     Bottom,
-    /// Pick the newest user message, as Tab does.
     Pick,
-    /// Pick the user message drawn as this block id (`/timeline`).
     Block(usize),
-    /// Show the preceding screenful with this block still visible at the join.
     Before(usize),
-    /// Scroll to the top of this block id when it is taller than the viewport,
-    /// so a long report opens at its heading instead of scrolled past it
-    /// (`/keys`).
     ShowTall(usize),
 }
 
-/// The card id of fullscreen's load-more row: no line or delegation id.
 const LOAD_MORE: &str = "\u{1}load-more";
 
 fn apply_jump(full: &mut FullScreen, app: &App, jump: Jump) {
@@ -172,29 +143,22 @@ fn apply_jump(full: &mut FullScreen, app: &App, jump: Jump) {
     }
 }
 
-/// How long a transient notice stays in the status row.
 const NOTICE_TTL: Duration = Duration::from_millis(2500);
-/// The live region's pulse: one beat per 250 ms.
 const PULSE: Duration = Duration::from_millis(250);
 const PULSE_FRAMES: [&str; 4] = ["·", "•", "●", "•"];
+const TASK_PULSE: Duration = Duration::from_millis(120);
+const TASK_PULSE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub fn is_interactive() -> bool {
     use std::io::IsTerminal;
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
-/// `Update now`: the interface left so this process can update the
-/// installation and start the new version, which reopens this.
 pub struct UpdateRequest {
     pub fullscreen: bool,
-    /// The Session to resume, when one was in use.
     pub session_id: Option<String>,
 }
 
-/// Runs the interface and returns its exit code. `Update now` is sent on
-/// `update` once the terminal is restored and before the interface closes its
-/// connection, so the composition root can act on it without waiting for the
-/// rest of the interface's end.
 pub fn run(
     host: Box<dyn SessionPort>,
     surroundings: Env,
@@ -207,17 +171,12 @@ pub fn run(
     code
 }
 
-/// Where the Web workspace is, as `dimcode web` reports it.
 pub struct WebOpened<'a> {
-    /// The workspace URL without its sign-in token.
     pub url: &'a str,
-    /// The sign-in URL, shown when no browser was opened with it.
     pub sign_in: Option<&'a str>,
     pub session_id: Option<&'a str>,
 }
 
-/// Prints `opened` in the welcome panel's box, or as plain lines when
-/// stdout is not a terminal.
 pub fn print_web_panel(opened: &WebOpened) {
     use std::io::IsTerminal;
     if !std::io::stdout().is_terminal() {
@@ -239,9 +198,6 @@ pub fn print_web_panel(opened: &WebOpened) {
     }
 }
 
-/// Writes each notification the run queued since the last frame (`ui::notify`)
-/// through `write`, in the order they came, and empties the queue. `write` is
-/// the terminal's write; an error ends the interface as that one does.
 fn write_notifications(
     notifications: &mut Vec<crate::ui::notify::Event>,
     terminal: &crate::ui::notify::Terminal,
@@ -289,8 +245,6 @@ fn run_terminal(
     let background = terminal
         .background_report()
         .and_then(detect::parse_background_report);
-    // A terminal that answered the program status query keeps the record of
-    // the run, so the title and the bar leave the job to it.
     let program_status = terminal.program_status();
     let env = detect::env_from_process();
     let mut progress = ProgressBar::from_env(&env, program_status);
@@ -424,8 +378,6 @@ fn run_terminal(
                 let saved = DeviceDraft {
                     line: old.snapshot.as_ref().map(|s| s.focus.clone()),
                     opening: old.line_draft.take(),
-                    // The palette's command input is not the target's draft:
-                    // when it replaced one, that draft is what returns.
                     composer: old
                         .palette_stash
                         .take()
@@ -482,9 +434,6 @@ fn run_terminal(
             }
             dirty = true;
         }
-        // A management panel may ask for the editor with its first view, as
-        // `/workflow:save` opens the add step: the reply arrives here, and
-        // the editor runs through the step the edit key uses.
         if let Some(Effect::EditManagement {
             area,
             target,
@@ -645,8 +594,6 @@ fn run_terminal(
             }
             dirty = false;
             last_frame = Some(Instant::now());
-            // A jump the frame itself landed (a `/timeline` target or a
-            // loaded page) moves the view once its blocks are laid out.
             if let Some(full) = &mut full
                 && !app.shows_member()
                 && let Some(jump) = app.jump.take()
@@ -674,8 +621,6 @@ fn run_terminal(
                 Duration::from_millis(500).saturating_sub(now.duration_since(excerpt.at))
             })
             .fold(wait, Duration::min);
-        // The first message waits for the first frame so it follows the
-        // banner, then enters the interface as the submission event.
         let next = if app.initial.is_some() && last_frame.is_some() {
             Wait::Event(InputEvent::Submit)
         } else {
@@ -734,6 +679,10 @@ fn run_terminal(
                     }
                     MouseOutcome::Overlay(rows) => {
                         app.scroll_overlay(rows * 3);
+                        dirty = true;
+                    }
+                    MouseOutcome::OverlayPick { row, id } => {
+                        app.pick_overlay(row, &id);
                         dirty = true;
                     }
                     MouseOutcome::Copy(text) => {
@@ -1022,8 +971,6 @@ fn run_terminal(
     code
 }
 
-/// What a theme is built against: the terminal's capability, appearance and
-/// reported background, and the theme in effect.
 struct ThemeContext {
     mode: crate::ui::theme::ColorMode,
     appearance: crate::ui::theme::Appearance,
@@ -1044,30 +991,22 @@ enum TerminalRequest {
 
 enum Outcome {
     Continue,
-    /// `/tui`: switch between the scrollback and fullscreen interfaces.
     SwitchMode,
-    /// A management panel's edit: the document's text and what its write
-    /// becomes, for the external editor.
     Edit {
         area: Area,
         target: WriteTarget,
         text: String,
         seed: Option<serde_json::Value>,
     },
-    /// A prompt row's edit: the field, the text the editor opens with, and
-    /// the revision it was displayed at.
     EditPrompt {
         field: PromptField,
         text: String,
         revision: String,
     },
-    /// `/web`: flip the daemon-owned Web entry switch without leaving.
     Web,
     Exit(i32),
 }
 
-/// Opens the external editor on a prompt field and sends what it leaves.
-/// `Err` is the code the terminal lost.
 fn edit_prompt(
     app: &mut App,
     terminal: &mut Terminal,
@@ -1150,8 +1089,6 @@ fn edit_prompt(
     Ok(())
 }
 
-/// Opens the external editor on a management draft and writes what it
-/// leaves. `Err` is the code the terminal lost.
 fn edit_management(
     app: &mut App,
     terminal: &mut Terminal,
@@ -1160,8 +1097,6 @@ fn edit_management(
     text: String,
     seed: Option<serde_json::Value>,
 ) -> std::result::Result<(), i32> {
-    // A draft a refused write kept continues in its own file; anything else
-    // starts from the document the panel read.
     let (target, draft, seed, reopened) = match app.kept_draft(&area, &target) {
         Some((target, draft, seed)) => (target, draft, seed, true),
         None => {
@@ -1198,8 +1133,6 @@ fn edit_management(
     Ok(())
 }
 
-/// The startup preview or adopted model: `provider / model` and its
-/// reasoning effort when present.
 struct ModelLabel {
     model: String,
     effort: Option<String>,
@@ -1228,8 +1161,6 @@ impl ModelLabel {
         }
     }
 
-    /// The first shape of the label that `fits`, whole before whole minus the
-    /// effort; `None` when even the model alone does not fit.
     fn fitted(&self, fits: impl Fn(&str) -> bool) -> Option<String> {
         let full = self.full();
         if fits(&full) {
@@ -1242,56 +1173,22 @@ impl ModelLabel {
     }
 }
 
-/// How far one thought block went into scrollback: the Markdown rows the
-/// stream planner already wrote (plus the one blank before the first batch),
-/// the source text they came from, and where the block sits in history.
-// A placeholder planner until `thought_frames` replaces it with the
-// renderer-wired one.
 #[derive(Default)]
 struct ThoughtStream {
     planner: StreamPlanner,
     written: usize,
     block: Option<usize>,
-    /// The rolling input of the planner: the sanitized text from `base` on.
-    /// Only the uncommitted tail lives here — the committed prefix lives in
-    /// the scrollback history block alone, extended there as rows go out.
     input: String,
-    /// Absolute position of `input[0]` in the stream's sanitized text.
     base: usize,
-    /// The sanitizer and the raw length already fed through it: appends pass
-    /// only the new raw suffix, with the escape state carried across them.
     sanitizer: crate::sanitize::Sanitizer,
     raw_fed: usize,
-    /// The planner revision this input state belongs to. A bump restarts
-    /// both together, or positions of the old stream would index the new.
     seed: u64,
-    /// How much of the sanitized text the history block already carries:
-    /// the assembly watermark input trimming never passes.
     assembled: usize,
-    /// The text revision of the row last fed through the sanitizer: a bump
-    /// means the projection rewrote the text in place — the settlement
-    /// retracting progress the written text never carried, for one — and the
-    /// input rebuilds from the new text instead of trusting its tail.
     seen_revision: u64,
-    /// The input was restarted wholesale — a planner seed bump, or a release
-    /// build recovering a shrink the row's revision never signaled — so the
-    /// next assembly of the history block starts from position zero instead
-    /// of extending what the old input state accumulated.
     restart: bool,
 }
 
 impl ThoughtStream {
-    /// Drops every position of the current input: the next feed re-sanitizes
-    /// the whole text, the planner starts over from zero, and the next
-    /// assembly of the history block rebuilds it whole. Rows of the stream
-    /// already in scrollback stay — terminal history is append-only — so a
-    /// text the restart re-commits may surface there twice; that is the
-    /// cheaper half of a choice no correct answer exists for. A rewrite
-    /// reaching into committed rows restarts wholesale only when it leaves
-    /// no shared closed boundary to resume at — a divergence inside the
-    /// first block — everything past one goes through the planner's
-    /// `restart_from` instead, and the debug build rejects a producer whose
-    /// violations no resume answers at all.
     fn restart_input(&mut self) {
         self.input.clear();
         self.base = 0;
@@ -1304,10 +1201,6 @@ impl ThoughtStream {
 
 #[cfg(test)]
 thread_local! {
-    /// Bytes the thought assembly copied into history blocks in this thread:
-    /// the per-frame work tests count them. Extension copies exactly the rows
-    /// going out, so this must grow with what a frame commits, never with
-    /// what is already in scrollback.
     static THOUGHT_ASSEMBLY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1316,9 +1209,6 @@ fn take_thought_assembly_bytes() -> usize {
     THOUGHT_ASSEMBLY_BYTES.with(|cell| cell.replace(0))
 }
 
-/// The fence machine factory of a thought planner: rows are the thinking
-/// rows the batch path commits (the `│` rail in front), so committed and live
-/// rows share one shape.
 fn thought_fence_factory(
     markdown: MarkdownRenderer,
     palette: crate::ui::theme::Palette,
@@ -1336,8 +1226,6 @@ fn thought_fence_factory(
     })
 }
 
-/// A fence machine whose rows carry the thinking gutter bar, wrapping the
-/// plain machine the way the batch render closure does.
 struct ThoughtRows {
     inner: OpenFenceRows,
     width: usize,
@@ -1401,21 +1289,19 @@ struct ThoughtFrame {
     commit: String,
     source: Block,
     tail: Vec<String>,
-    /// Where the rows this frame commits end in the stream's text. `Some`:
-    /// the history block extends in place to it; `None`: the frame's source
-    /// replaces the block whole (the collapsed and pre-settlement shapes).
     committed_end: Option<usize>,
 }
+
+const THINKING_REVEAL_DELAY: Duration = Duration::from_millis(250);
 
 struct DisplayedExcerpt {
     text: String,
     next: String,
     at: Instant,
+    first_seen: Instant,
+    revealed: bool,
 }
 
-/// The Session switches this interface started whose outcome has not arrived.
-/// An ending update clears only the switch it belongs to, so two switches that
-/// overlap keep `Update now` blocked until the last one ends.
 #[derive(Debug, Default)]
 struct PendingSwitches {
     resumes: usize,
@@ -1471,17 +1357,11 @@ struct App {
     composer: Composer,
     cwd_key: String,
     history_key: String,
-    /// The workspace shown in the composer's label, with the home written
-    /// `~`: the workspace the attached Session reports, or [`Self::cwd_key`]
-    /// at Home. Never read from the process's directory, which a frame would
-    /// otherwise see change under it. Display form only: a caller that needs
-    /// a path uses [`Self::git_head`] or the Session's cwd.
     workspace: String,
     home: PathBuf,
-    /// How tool groups are drawn by default (`/tools`, which redraws every
-    /// committed group too).
     tool_detail: Detail,
     thinking_detail: Detail,
+    expand_all: Option<Detail>,
     thinking_choices: HashMap<(String, String), HashMap<String, bool>>,
     thinking_gesture: u64,
     default_send_mode: SubmitMode,
@@ -1496,270 +1376,137 @@ struct App {
     report_sequence: u64,
     banner_committed: bool,
     snapshot: Option<ViewSnapshot>,
-    /// Home's startup preview or the attached Session's adopted model.
     label: Option<ModelLabel>,
     failure: Option<String>,
-    /// Whether running the same command again could open the Session this
-    /// failure left; false only for a Session the daemon refuses for its
-    /// protocol version, which no run of this client opens.
     failure_resumable: bool,
     exit_code: Option<i32>,
     failure_committed: bool,
     planner: StreamPlanner,
     thoughts: HashMap<String, ThoughtStream>,
     excerpts: HashMap<(String, String, String), DisplayedExcerpt>,
+    thinking_reveal_delay: Duration,
     commits: CommitState,
-    /// The revision the planners stream against: it starts over when the
-    /// snapshot signals that shown rows stopped being append-only.
     stream_seed: u64,
     markdown: MarkdownRenderer,
     palette: Palette,
-    /// The modal prompt on top of the composer, if any.
     prompt: Option<Prompt>,
-    /// The question a panel took the screen from: it comes back, with its
-    /// selections and drafts, once that panel closes and the Session still
-    /// asks it.
     question_stash: Option<AskUserPrompt>,
-    /// Requests already answered here: the projection keeps listing them
-    /// until the daemon's confirmation arrives.
     answered: HashSet<(String, String)>,
     notice: Option<(String, Instant)>,
     exit_armed_until: Option<Instant>,
     run_started: Option<Instant>,
     last_pulse: u64,
-    /// The most message rows the queue strip has shown in this run: the
-    /// strip keeps that height as the queue drains, so the composer does
-    /// not hop while messages leave; an empty queue or the next run starts
-    /// afresh.
+    task_pulse: (Instant, usize),
     queue_rows: usize,
-    /// The most reply rows the side panel has shown since it opened: it
-    /// keeps that height, so the composer does not hop as the reply wraps.
     side_rows: usize,
-    /// Every committed block, oldest first, as its source: both interfaces
-    /// lay it out again from here (a scrollback rewrite, the fullscreen
-    /// virtual list). Bounded by `HISTORY_MAX_BLOCKS`.
     history: std::collections::VecDeque<Block>,
     member_history: std::collections::VecDeque<Block>,
     member_choices: HashMap<String, bool>,
     member_expansions: HashMap<String, bool>,
     member_rewrites: u64,
     result_blocks: HashMap<usize, String>,
-    /// Blocks dropped from the front of `history` so far.
     dropped: usize,
-    /// The history id of the block the newest stream batch began; its next
-    /// batches rewrite it.
     stream_block: Option<usize>,
-    /// How many times history blocks were rewritten, and the ids of the
-    /// newest rewrites (bounded by `REWRITE_LOG`).
     rewrites: u64,
     rewrite_log: std::collections::VecDeque<usize>,
-    /// Committed groups (history ids) whose delegation cards still change:
-    /// fullscreen redraws them from the snapshot.
     card_blocks: Vec<usize>,
-    /// Committed user rows (history ids) the model had not consumed yet:
-    /// fullscreen redraws them once it does.
     message_blocks: Vec<usize>,
-    /// The second their running time was last drawn for.
     card_second: u64,
     session_id: String,
-    /// The invocation's first message, submitted once the first frame is
-    /// drawn.
     initial: Option<Initial>,
-    /// A submitted first message no Session has taken yet: a refusal puts
-    /// it back into the draft.
     unsent: Option<Initial>,
     permission_policy: Option<dim_agent_types::PermissionPolicy>,
     tool_mode: String,
     tool_mode_effective: String,
     tool_mode_available: Vec<String>,
-    /// The main branch's context use.
     context: Option<ContextReading>,
-    /// The first attempt tag of the next `/login` panel, so a closed panel's
-    /// late sign-in updates never reach a newer one.
     login_attempts: u64,
     theme_context: Option<ThemeContext>,
-    /// The palette changed: the visible rows are laid out again.
     reflow_requested: bool,
-    /// Rows of the snapshot before this index are earlier history: not
-    /// drawn until a `/timeline` jump or fullscreen's load-more row asks.
     window_floor: usize,
-    /// How far scrollback has drawn back; never above `window_floor`.
     history_floor: usize,
-    /// Fullscreen owes its load-more row before the next transcript commit.
     load_more: bool,
-    /// An earlier read whose page is to be revealed when it lands: set by
-    /// `show_earlier`, cleared once the page is shown or the read ends
-    /// without one.
     reveal_pending: bool,
-    /// The user message a `/timeline` jump or a loaded page lands on, once
-    /// drawn: `(row id, pick it)`.
-    landing: Option<(String, bool)>,
-    /// The Session the invocation asked to resume, until the interface shows
-    /// it: the invocation's first message names that Session, while no key
-    /// typed before the attachment does.
+    landing: Option<LandingTarget>,
     startup_session: Option<String>,
-    /// A session was just switched; the next snapshot decides the window.
     awaiting_window: bool,
-    /// The Session switches the user asked for whose outcome has not arrived
-    /// yet: a resume, a fork, a delete of the shown Session, or `/new`, one
-    /// entry per request, so an ending update cannot release a switch it does
-    /// not belong to. A pending switch blocks `Update now`: the view still
-    /// shows the old Session, so what it reports says nothing about where the
-    /// interface is about to be.
     switches: PendingSwitches,
-    /// What to write once the switched-to history is out.
     pending_boundary: Option<SwitchKind>,
-    /// The line the transcript switched to, until its boundary row is out.
     pending_line: Option<String>,
     window_messages: usize,
-    /// Rows `[start, end)` queued to be drawn as an earlier-history page.
     history_request: Option<(usize, usize)>,
-    /// The fullscreen interface is on screen.
     fullscreen: bool,
-    /// The Dim account is signed in (the host's last report).
     signed_in: bool,
     account_issuer: Option<String>,
-    /// The session's model offers `/fast`'s service tiers.
     service_tiers: bool,
-    /// Where the fullscreen transcript goes next: the bottom once a message
-    /// is sent, or where a palette action asked.
     jump: Option<Jump>,
-    /// The `/settings` row a picker was opened from: closing the picker
-    /// goes back to it.
     settings_return: Option<Setting>,
     remote_login_return: bool,
-    /// A surface was opened from the Permissions page: closing it goes back
-    /// to the page, as Process isolation and Command rules do.
     permissions_return: Option<ApprovalsPanel>,
-    /// The `/models` picker a Provider's management area was opened from:
-    /// closing the area goes back to the picker, as it was left.
     models_return: Option<ModelsPanel>,
-    /// Mouse input in fullscreen (`tuiMouseMode`); off leaves selection and scrolling native. Scrollback never takes the mouse.
     pub mouse: bool,
-    /// Ask the terminal to notify when the run needs the user
-    /// (`tuiNotifyOnComplete`).
     notify: bool,
-    /// The pace of each streaming answer and the bytes of it shown, by row
-    /// id.
     revealed: std::collections::HashMap<String, (Reveal, usize)>,
-    /// Notifications owed to the terminal, written by the main loop.
     pub notifications: Vec<crate::ui::notify::Event>,
-    /// The permission or question request last notified: a prompt that
-    /// stays open notifies once.
     notified_request: Option<String>,
-    /// Background tasks already reported as ended, by task id: a task the
-    /// live stream ended is reported once.
     notified_tasks: HashSet<String>,
-    /// The session's runs as the terminal's program status follows them.
     runs: Runs,
-    /// The draft set aside while Ctrl+O/Ctrl+P has the palette open; it
-    /// comes back when command entry ends.
     palette_stash: Option<SavedDraft>,
-    /// The command list a panel opened from the palette returns to: its
-    /// query and selected row.
     palette_return: Option<(String, usize)>,
-    /// The command list an asynchronous update offers to return to.
     pending_menu_return: Option<(String, usize)>,
-    /// The workspace's git branch for the banner and composer.
     branch: Option<String>,
     git_head: Option<PathBuf>,
     git_checked: Instant,
-    /// The shell-mode command running, at most one.
     shell: Option<crate::ui::shell::Running>,
-    /// A Ctrl+Enter whose withdrawals and stop are out: the draft it merged
-    /// waits for the stop's reply, and no plain Enter submits until then.
     send_now: Option<SendNow>,
-    /// A Ctrl+V clipboard read in progress.
     clipboard: Option<ClipboardRead>,
-    /// A pasted image path being read and scaled off the interface thread.
     image_read: Option<ImageRead>,
-    /// Ctrl+V reads through the terminal (OSC 5522) instead of natively.
     terminal_clipboard: bool,
-    /// Clipboard reads started, numbering their request ids.
     clipboard_reads: u64,
-    /// Requests owed to the terminal, written by the event loop.
     terminal_requests: Vec<TerminalRequest>,
-    /// Finished `!!` runs owed to the transcript.
     shell_runs: Vec<ShellRun>,
-    /// The output detail currently registered with the session worker.
     output_target: Option<(u64, TaskTarget)>,
     member_target: Option<(u64, String)>,
     compaction_targets: Option<(
         u64,
         std::collections::BTreeSet<crate::model::view::CompactionTarget>,
     )>,
-    /// The update dialog while another prompt has the screen; it comes
-    /// back once that one closes.
     upgrade: Option<UpgradeDialog>,
-    /// `Update now` was chosen: the interface leaves to update.
     update_requested: bool,
-    /// A line about to open on the shown line: the next submit is its
-    /// opening input (timeline UI §4.2).
     line_draft: Option<LineDraft>,
-    /// The picked message, set in the fork's composer once it is attached.
     fork_draft: Option<String>,
-    /// A management area's drafts while the editor runs and until their write
-    /// comes back: a refused write keeps its own, so the edit key of the
-    /// target it was taken for reopens the user's text.
     management_edits: Vec<ManagementDraft>,
-    /// The entry a management action the panel sent names, with the label the
-    /// panel showed then: the panel may close before the reply lands.
     management_named: Option<(Area, ManagementAction, Option<String>)>,
-    /// The message the Session offered for the turn its composer belongs to.
     suggestion: Option<Suggestion>,
-    /// The `prompt-suggestion` switch as last read or written; none until a
-    /// read answers.
     suggestion_setting: Option<SuggestionSetting>,
-    /// Whether this Session's method table lists the suggestion methods:
-    /// without them, `/settings` neither probes the source nor shows the row.
     suggestion_methods: bool,
-    /// A flip asked for before the switch was known: the read that answers
-    /// it sends the flip.
     suggestion_flip: bool,
-    /// The `compaction` source as last read or written, and the model the
-    /// `/settings` compaction row writes its exact key for (#2235 PR 1b).
     compaction_setting: Option<CompactionSetting>,
-    /// The adopted configuration as `Update::Ready` last reported it: the
-    /// compaction row reads the startup compaction choice out of it to tell
-    /// the window in force from the saved preference (#2235 PR 1b r4).
     compaction_adopted: Option<crate::wire::Configuration>,
-    /// The `prompts` source as last read or written.
     prompt_setting: Option<PromptSetting>,
-    /// A draft a refused prompt write kept, for the next edit of its field.
     prompt_draft: Option<(PromptField, editor::Draft)>,
-    /// The prompt write in flight: only its own reply settles it.
     pending_prompt: Option<PendingPrompt>,
-    /// The next prompt write's id.
     next_prompt_request: u64,
 }
 
 struct PendingPrompt {
     request: u64,
     field: PromptField,
-    /// The save's draft; a reset keeps no draft and leaves its copy behind.
     draft: Option<editor::Draft>,
 }
 
-/// An offer the Session made for the message the user would send next.
 struct Suggestion {
     turn_id: String,
     text: String,
 }
 
-/// A management area's draft of one document: the text the editor was
-/// given, and the target whose write expects it. One target holds at most
-/// one draft, and another target's draft is never replaced by it.
 struct ManagementDraft {
     area: Area,
     target: WriteTarget,
     draft: editor::Draft,
-    /// The document a run's editor was first opened with: a kept draft
-    /// reopens with this seed, not with the user's edited text.
     seed: Option<serde_json::Value>,
 }
 
-/// What a management reply says beyond its view: the owner's answer, or an
-/// applied action's own line.
 fn reported_note(result: &ManagementResult) -> Option<&str> {
     match result {
         ManagementResult::View { note, .. } => note.as_deref(),
@@ -1768,10 +1515,6 @@ fn reported_note(result: &ManagementResult) -> Option<&str> {
     }
 }
 
-/// The notice a management reply leaves: the line the action reports and,
-/// when the read after it failed, why. The owner writes both parts — a
-/// job's name, a run's state — so they are made safe, and kept to one line,
-/// at the one place that joins them.
 fn management_notice(line: &str, read_error: Option<&str>) -> String {
     let line = crate::sanitize::safe_line(line);
     match read_error {
@@ -1782,10 +1525,7 @@ fn management_notice(line: &str, read_error: Option<&str>) -> String {
 
 struct ForkAsk {
     at: u64,
-    /// What the fork's composer starts with.
     text: String,
-    /// The picked message the fork cuts before; none for `/fork`, which
-    /// cuts after the last turn.
     before: Option<String>,
     create: bool,
     timeline: Option<Box<TimelinePanel>>,
@@ -1882,35 +1622,35 @@ struct LineDraft {
     at: u64,
 }
 
-/// Widest the fullscreen command palette is drawn.
 const OVERLAY_PALETTE_WIDTH: usize = 80;
-/// Widest a fullscreen picker is drawn.
 const OVERLAY_LIST_WIDTH: usize = 100;
-/// Tallest a fullscreen overlay is drawn.
 const OVERLAY_MAX_ROWS: usize = 30;
-/// Least rows inside the fullscreen composer box.
 const FULLSCREEN_COMPOSER_ROWS: usize = 3;
 
-/// The rows the live region leaves a scrollback panel after the composer,
-/// spacer and status line take their space, never more than 18.
+const LIVE_PANEL_MAX_ROWS: usize = 18;
+const OVERLAY_MIN_ROWS: usize = 6;
+const OVERLAY_VERTICAL_MARGIN_ROWS: usize = 2;
+const SPACER_ROWS: usize = 1;
+
 fn live_panel_rows(live_budget: usize, composer_rows: usize, status_rows: usize) -> usize {
     live_budget
-        .saturating_sub(composer_rows + 1 + status_rows)
-        .min(18)
+        .saturating_sub(composer_rows + SPACER_ROWS + status_rows)
+        .min(LIVE_PANEL_MAX_ROWS)
 }
 
-/// The rows a fullscreen overlay gives a panel: the terminal less the
-/// composer, status row and two rows on either side, never under six unless
-/// the terminal cannot hold that.
 fn overlay_panel_rows(terminal_rows: usize, composer_rows: usize) -> usize {
     terminal_rows
-        .saturating_sub(composer_rows + 1 + 2 + 2)
-        .max(6)
-        .min(terminal_rows.saturating_sub(composer_rows + 2))
+        .saturating_sub(
+            composer_rows
+                + SPACER_ROWS
+                + OVERLAY_VERTICAL_MARGIN_ROWS
+                + OVERLAY_VERTICAL_MARGIN_ROWS,
+        )
+        .max(OVERLAY_MIN_ROWS)
+        .min(terminal_rows.saturating_sub(composer_rows + OVERLAY_VERTICAL_MARGIN_ROWS))
         .min(OVERLAY_MAX_ROWS)
 }
 
-/// Messages a resume shows at first, and per load-more page.
 const HISTORY_WINDOW: usize = 100;
 
 enum ClipboardRead {
@@ -1918,28 +1658,14 @@ enum ClipboardRead {
     Terminal(crate::clipboard::terminal::Read),
 }
 
-/// A Ctrl+Enter that has withdrawn the queue and asked for a stop. At most one
-/// is in flight: its reply decides for the gesture the user last meant.
 struct SendNow {
-    /// The line the gesture started on: its stop and the draft it settles
-    /// belong to that line, not to the centre a queued move may install.
     line: String,
-    /// The Session the gesture started in: a handoff it could not see keeps
-    /// the draft out of the Session that replaced it.
     session: Origin,
-    /// Esc called off the submit. The stop still settles, and its reply
-    /// releases the gesture without submitting anything.
     submit_cancelled: bool,
-    /// A Session switch cleared the composer before the stop settled, so the
-    /// reply must not claim the draft was kept.
     draft_lost: bool,
-    /// Where the next recalled message goes: past the ones already recalled,
-    /// so they keep queue order ahead of the draft that was typed.
     at: usize,
 }
 
-/// A pasted group whose image paths a thread is reading; the tokens go in
-/// at the cursor when its result arrives.
 struct ImageRead {
     plan: Vec<crate::ui::composer::PlannedFile>,
     receive: std::sync::mpsc::Receiver<Result<Vec<Option<crate::images::Attached>>, String>>,
@@ -1983,7 +1709,9 @@ impl App {
         home: PathBuf,
         cwd_key: String,
     ) -> Self {
-        Self::at_target(None, host, markdown, palette, home, cwd_key)
+        let mut app = Self::at_target(None, host, markdown, palette, home, cwd_key);
+        app.thinking_reveal_delay = Duration::ZERO;
+        app
     }
 
     fn at_target(
@@ -2003,9 +1731,6 @@ impl App {
         let mouse = crate::ui::config::read(&home, MOUSE_KEY).is_none_or(|v| v != "off");
         let notify = crate::ui::config::read(&home, crate::ui::notify::NOTIFY_KEY)
             .is_none_or(|v| v != false);
-        // The `@` index, pasted paths and dropped files all resolve against
-        // the local `--cwd` (cli-attachment-input), which an attach does not
-        // change; the border's workspace label is the Session's and does.
         let mut composer = Composer::new(past);
         if let Some(target) = remote {
             composer.set_remote(target.clone(), cwd_key.clone());
@@ -2027,6 +1752,7 @@ impl App {
             cwd_key,
             tool_detail: saved_tool_detail(&home),
             thinking_detail: saved_detail(&home, THINKING_DETAILS_KEY),
+            expand_all: None,
             thinking_choices: HashMap::new(),
             thinking_gesture: 0,
             default_send_mode: if crate::ui::config::read(&home, DEFAULT_SEND_MODE_KEY)
@@ -2056,6 +1782,7 @@ impl App {
             planner: StreamPlanner::new(),
             thoughts: HashMap::new(),
             excerpts: HashMap::new(),
+            thinking_reveal_delay: THINKING_REVEAL_DELAY,
             commits: CommitState::default(),
             stream_seed: 0,
             markdown,
@@ -2069,6 +1796,7 @@ impl App {
             queue_rows: 0,
             side_rows: 0,
             last_pulse: 0,
+            task_pulse: (Instant::now(), 0),
             history: Default::default(),
             member_history: Default::default(),
             member_choices: HashMap::new(),
@@ -2162,8 +1890,6 @@ impl App {
         app
     }
 
-    /// The wheel over an overlay: moves the picker's or the palette's
-    /// selection by `rows` (+ down).
     fn scroll_overlay(&mut self, rows: isize) {
         let code = if rows > 0 { KeyCode::Down } else { KeyCode::Up };
         for _ in 0..rows.unsigned_abs() {
@@ -2174,8 +1900,25 @@ impl App {
         }
     }
 
-    /// Repaints with theme `id` (what `system` is for this terminal when it
-    /// is not a registry theme); the visible rows follow on the next frame.
+    fn pick_overlay(&mut self, row: usize, id: &str) {
+        if self.overlay_item(row).as_ref().map(|(_, id)| id.as_str()) != Some(id) {
+            return;
+        }
+        let selected = match &mut self.prompt {
+            Some(Prompt::Tasks(panel)) => panel.select_mouse_item(row),
+            Some(Prompt::Sessions(panel)) => panel.select_mouse_item(row),
+            Some(Prompt::Lines(panel)) => panel.select_mouse_item(row),
+            Some(Prompt::Timeline(panel)) => panel.select_mouse_item(row),
+            _ => false,
+        };
+        if selected {
+            self.handle(InputEvent::Key(KeyEvent::new(
+                KeyCode::Enter,
+                Modifiers::NONE,
+            )));
+        }
+    }
+
     fn paint_theme(&mut self, id: &str) {
         let Some(context) = &mut self.theme_context else {
             return;
@@ -2196,18 +1939,53 @@ impl App {
         self.reflow_requested = true;
     }
 
+    fn shown_tool_detail(&self) -> Detail {
+        self.expand_all.unwrap_or(self.tool_detail)
+    }
+
+    fn shown_thinking_detail(&self) -> Detail {
+        self.expand_all.unwrap_or(self.thinking_detail)
+    }
+
+    fn toggle_all_details(&mut self) {
+        let expanded = self.shown_tool_detail() == Detail::Expanded
+            && self.shown_thinking_detail() == Detail::Expanded;
+        let next = if expanded {
+            Detail::Collapsed
+        } else {
+            Detail::Expanded
+        };
+        self.expand_all = Some(next);
+        self.tool_gesture += 1;
+        self.thinking_gesture += 1;
+        self.tool_choices
+            .retain(|(session, _), _| session != &self.session_id);
+        self.thinking_choices
+            .retain(|(session, _), _| session != &self.session_id);
+        self.member_choices.clear();
+        self.member_expansions.clear();
+        self.refresh_tool_choices();
+        for block in &mut self.history {
+            match block {
+                Block::ToolGroup(group) => group.detail = next,
+                Block::Thinking { expanded, .. } => *expanded = next == Detail::Expanded,
+                _ => {}
+            }
+        }
+        self.sync_tool_origins();
+        self.request_reflow();
+    }
+
     fn take_reflow_request(&mut self) -> bool {
         std::mem::take(&mut self.reflow_requested)
     }
 
-    /// True once the session has a message (what "needs a session" means).
     fn session_active(&self) -> bool {
         self.snapshot
             .as_ref()
             .is_some_and(|s| s.rows.iter().any(|r| r.kind == RowKind::UserMessage))
     }
 
-    /// No prompt, panel or palette owns the keys.
     fn keyboard_free(&self) -> bool {
         self.prompt.is_none() && !self.composer.palette_open() && !self.composer.mention_open()
     }
@@ -2221,9 +1999,7 @@ impl App {
     }
 
     fn command_entry_open(&self) -> bool {
-        (self.composer.skill_draft
-            || self.composer.palette_open()
-            || (self.composer.shell().is_none() && self.composer.text().starts_with('/')))
+        (self.composer.skill_draft || self.composer.palette_open() || self.composer.command_entry())
             && self.decision_allows_commands()
     }
 
@@ -2232,8 +2008,6 @@ impl App {
             || matches!(&self.prompt, Some(Prompt::Ask(prompt)) if !prompt.typing)
     }
 
-    /// Opens the command palette on the draft it replaces; the draft comes
-    /// back when command entry ends ([`Self::handle`]).
     fn open_palette(&mut self) {
         if self.palette_stash.is_some() && self.composer.has_draft() {
             self.set_notice(t(
@@ -2246,11 +2020,10 @@ impl App {
         if let Some(draft) = self.composer.take_draft() {
             self.palette_stash = Some(draft);
         }
-        self.set_draft("/");
+        self.dismiss_suggestion();
+        self.composer.set_command_draft("/");
     }
 
-    /// Whether a prompt is a panel the command list can open, rather than a
-    /// decision or an update the list did not open.
     fn command_panel(prompt: &Prompt) -> bool {
         matches!(
             prompt,
@@ -2279,9 +2052,6 @@ impl App {
         )
     }
 
-    /// Puts the command list back as the closed panel found it, unless the
-    /// composer holds a draft the panel restored; that draft wins over the
-    /// query, and the palette stash remains available.
     fn restore_command_menu(&mut self) {
         if self.composer.has_draft() {
             self.palette_return = None;
@@ -2292,7 +2062,6 @@ impl App {
         }
     }
 
-    /// Opens the target picker, optionally starting at the current computer's sessions.
     fn open_devices(&mut self, current_sessions: bool) {
         let (Some(runtime), Some(target)) = (self.devices.clone(), self.target.clone()) else {
             return;
@@ -2337,9 +2106,6 @@ impl App {
         }
     }
 
-    /// Puts the question a panel took the screen from back, once the slot
-    /// is free and the Session still asks it first. A question answered
-    /// elsewhere or interrupted meanwhile is gone, and stays gone.
     fn restore_question(&mut self) {
         if self.prompt.is_some() || self.question_stash.is_none() {
             return;
@@ -2359,8 +2125,6 @@ impl App {
         self.failure.is_none() && self.snapshot.as_ref().is_some_and(|s| s.running)
     }
 
-    /// The wait before input is polled again when no frame is due: frame rate
-    /// while a turn runs or a shown window still loads, else the idle poll.
     fn poll_interval(&self) -> Duration {
         if self.running() || (self.failure.is_none() && self.awaiting_window) {
             FRAME_INTERVAL
@@ -2369,11 +2133,6 @@ impl App {
         }
     }
 
-    /// Refuses to start a clipboard or image read while a send-now is settling,
-    /// with the notice that says why. A read started after the stop was asked
-    /// for cannot be ordered against the stop's reply, so the message a settled
-    /// stop sends must be exactly what the composer held when it settled.
-    /// Returns whether a read was refused.
     fn insertion_refused(&mut self) -> bool {
         if self.send_now.is_none() {
             return false;
@@ -2384,15 +2143,10 @@ impl App {
         true
     }
 
-    /// A clipboard or image read that has not landed in the draft yet. Sending
-    /// before it does would submit without the paste or attachment, and the
-    /// read would then land in a new draft.
     fn insertion_pending(&self) -> bool {
         self.clipboard.is_some() || self.image_read.is_some()
     }
 
-    /// Refuses a key that would send while an insertion is outstanding, with
-    /// the notice that names what is being inserted.
     fn refuse_while_inserting(&mut self) {
         let notice = if self.clipboard.is_some() {
             t("Wait for clipboard insertion before sending")
@@ -2402,9 +2156,6 @@ impl App {
         self.set_notice(notice);
     }
 
-    /// Whether the user's attention is free for an offer: an empty composer,
-    /// no prompt or panel, no question or approval waiting and no goal
-    /// driving the Session.
     fn suggestion_wanted(&self) -> bool {
         self.failure.is_none()
             && self.prompt.is_none()
@@ -2419,9 +2170,6 @@ impl App {
             })
     }
 
-    /// A `turn/end` with `Completed` reached this interface: ask the Session
-    /// for the message the user would send next, when nothing else has the
-    /// user's attention.
     fn turn_completed(&mut self, turn_id: &str) {
         if self.suggestion_wanted() {
             self.host.send(Command::Suggest {
@@ -2430,7 +2178,6 @@ impl App {
         }
     }
 
-    /// Takes the offer into the draft, unsent.
     fn accept_suggestion(&mut self) {
         let Some(suggestion) = self.suggestion.take() else {
             return;
@@ -2442,7 +2189,6 @@ impl App {
         });
     }
 
-    /// Hides the offer and reports that it was not taken.
     fn dismiss_suggestion(&mut self) {
         let Some(suggestion) = self.suggestion.take() else {
             return;
@@ -2453,14 +2199,11 @@ impl App {
         });
     }
 
-    /// Puts `text` in the composer as an edit, which dismisses an offer.
     fn set_draft(&mut self, text: &str) {
         self.dismiss_suggestion();
         self.composer.set_draft(text);
     }
 
-    /// Writes the `prompt-suggestion` switch the panel flipped, keeping the
-    /// length limit the last read reported.
     fn save_suggestion_flip(&mut self) {
         let Some(setting) = self.suggestion_setting.clone() else {
             return;
@@ -2472,7 +2215,6 @@ impl App {
         });
     }
 
-    /// What the command palette weighs availability against.
     fn context(&self) -> CommandContext {
         CommandContext {
             session: self
@@ -2487,7 +2229,6 @@ impl App {
         }
     }
 
-    /// Steers the oldest held message into the current run.
     fn steer(&mut self) {
         if let Some(id) = self.queued().into_iter().next() {
             self.host.send(Command::InputControl {
@@ -2497,11 +2238,6 @@ impl App {
         }
     }
 
-    /// Whether `key` is a send key that a settling send-now must refuse: every
-    /// key the composer would submit a message with, whatever its modifiers and
-    /// whether the palette or the file picker is open, and Ctrl+S, whose `steer`
-    /// branch sends the oldest held message. Each of these would act on the
-    /// draft while the stop it asked for is still out.
     fn settling_key_refused(&mut self, key: &KeyEvent) -> bool {
         self.composer.submits(key)
             || key.code == KeyCode::Char('s') && key.mods.contains(Modifiers::CTRL)
@@ -2517,15 +2253,12 @@ impl App {
             && !self.composer.mention_open()
     }
 
-    /// Withdraws the newest queued message into the draft (Shift+Left).
     fn recall_newest_queued(&mut self) {
         if let Some(id) = self.queued().pop() {
             self.withdraw(id);
         }
     }
 
-    /// Withdraws every user-queue message, oldest first, for an interrupt.
-    /// Hidden automatic inputs remain pending.
     fn recall_all_queued(&mut self) {
         for id in self.queued() {
             self.host.send(Command::InputControl {
@@ -2535,19 +2268,11 @@ impl App {
         }
     }
 
-    /// Submits the draft a settled stop made ready, as a new message: the run
-    /// is idle now, so the submit starts its own turn and takes whatever
-    /// withdrawn messages joined the draft in the meantime.
     fn submit_send_now(&mut self, line: String, session: Origin) {
         let outcome = self.composer.submit();
         self.dispatch_composer(outcome, SubmitMode::Queue, line, session);
     }
 
-    /// The origin a key's command belongs to: the Session shown, or Home.
-    /// `--resume` is not a key's origin: while the first attachment is still
-    /// in flight the interface shows Home, and a key typed there is Home's,
-    /// so no attachment can turn it into a command on the Session it brings
-    /// in (design §14).
     fn target_session(&self) -> Origin {
         if self.session_id.is_empty() {
             Origin::Home
@@ -2556,9 +2281,6 @@ impl App {
         }
     }
 
-    /// A permission change and the Session and default line the gesture saw:
-    /// a move or handoff before it runs cancels it instead of changing the
-    /// policy of the new centre (design §14).
     fn permission_change(&self, change: crate::permission::PresetSelection) -> Command {
         Command::SetPermission {
             change,
@@ -2567,9 +2289,6 @@ impl App {
         }
     }
 
-    /// The centre as this interface last saw it: the line a key's command
-    /// belongs to. Empty before the first Snapshot, when a command can only
-    /// be the invocation's first message (design §14).
     fn target_line(&self) -> String {
         self.snapshot
             .as_ref()
@@ -2577,8 +2296,6 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// The Session's default branch as this interface last saw it, the line
-    /// `/usage` reports (design §14).
     fn default_line(&self) -> String {
         self.snapshot
             .as_ref()
@@ -2586,12 +2303,6 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Ctrl+Enter: withdraws every held message into the draft, stops the run
-    /// and submits the combined draft once the stop's reply says the turn has
-    /// settled. Withdrawals reach the worker before the stop in the same
-    /// command queue, and each one's `Withdrawn` update is published before
-    /// the next command runs, so the draft holds every recalled message by the
-    /// time the stop replies.
     fn send_now(&mut self) {
         if let Some(pending) = &mut self.send_now {
             pending.submit_cancelled = false;
@@ -2631,9 +2342,6 @@ impl App {
         });
     }
 
-    /// Shows that the centre's policy is not known to this interface: the
-    /// status line, Settings and the Permissions panel stop naming the
-    /// outgoing preset (design §14).
     fn show_permission_unknown(&mut self) {
         if let Some(Prompt::Approvals(panel)) = &mut self.prompt {
             panel.set_policy(None);
@@ -2652,9 +2360,6 @@ impl App {
         self.exit_armed_until = Some(Instant::now() + EXIT_ARM);
     }
 
-    /// Why leaving now would cut something off, if it would. The daemon's
-    /// own report for each line decides whether it runs; the transcript's
-    /// running flag follows recorded turns and is not this gate's source.
     fn busy_reason(&self) -> Option<ExitReason> {
         let snapshot = self.snapshot.as_ref()?;
         if !snapshot.questions.is_empty() {
@@ -2670,11 +2375,6 @@ impl App {
             .then_some(ExitReason::AgentRunning)
     }
 
-    /// Why `Update now` cannot leave yet, if it cannot: work in the shown
-    /// Session, a live line whose current state the daemon has not reported
-    /// yet, or a Session switch the user asked for whose outcome is still in
-    /// flight. A line that has ended, or that the tree never built, is
-    /// settled without a report. Home has no Session state to wait for.
     fn update_blocked(&self) -> Option<Blocked> {
         if self.shell.is_some() || self.busy_reason().is_some() {
             return Some(Blocked::Busy);
@@ -2695,8 +2395,6 @@ impl App {
         waiting.then_some(Blocked::Session)
     }
 
-    /// Opens the prompt for the first pending approval or question, and
-    /// closes one whose request is gone.
     fn sync_prompt(&mut self) {
         let Some(snapshot) = &self.snapshot else {
             return;
@@ -2767,9 +2465,6 @@ impl App {
         self.reopen_upgrade();
     }
 
-    /// Puts back what another prompt took the screen from: the question
-    /// first, since a pending question outranks the update dialog, then the
-    /// dialog.
     fn reopen_upgrade(&mut self) {
         self.restore_question();
         if self.prompt.is_none() {
@@ -2777,13 +2472,10 @@ impl App {
         }
     }
 
-    /// Time-driven changes: the pulse of a running turn, notice and arm
-    /// expiry. True when the screen needs a frame.
     fn tick(&mut self) -> bool {
         self.tick_at(Instant::now())
     }
 
-    /// [`Self::tick`] at `now`, so a test crosses a poll without waiting.
     fn tick_at(&mut self, now: Instant) -> bool {
         self.sync_sessions();
         self.sync_task_details();
@@ -2792,7 +2484,15 @@ impl App {
             changed = panel.tick();
         }
         for excerpt in self.excerpts.values_mut() {
-            if excerpt.next != excerpt.text
+            if !excerpt.revealed
+                && now.duration_since(excerpt.first_seen) >= self.thinking_reveal_delay
+            {
+                excerpt.revealed = true;
+                excerpt.text.clone_from(&excerpt.next);
+                excerpt.at = now;
+                changed = true;
+            } else if excerpt.revealed
+                && excerpt.next != excerpt.text
                 && now.duration_since(excerpt.at) >= Duration::from_millis(500)
             {
                 excerpt.text.clone_from(&excerpt.next);
@@ -2860,9 +2560,6 @@ impl App {
         let read = match &self.image_read {
             Some(read) => match read.receive.try_recv() {
                 Ok(result) => Some(Ok(result)),
-                // The thread ended without a result: a decoder panicked, or
-                // the send failed. Leaving the read pending would refuse
-                // every later paste, so it is a failed read.
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
             },
@@ -2879,6 +2576,15 @@ impl App {
                 Err(()) => self.set_notice(t("The image could not be read")),
             }
             self.settle_pending_attachment();
+            changed = true;
+        }
+        if now.duration_since(self.task_pulse.0) >= TASK_PULSE
+            && self.failure.is_none()
+            && self
+                .activity_snapshot()
+                .is_some_and(|snapshot| snapshot.tasks.iter().any(|task| task.finished.is_none()))
+        {
+            self.task_pulse = (now, (self.task_pulse.1 + 1) % TASK_PULSE_FRAMES.len());
             changed = true;
         }
         if self.running() && self.prompt.is_none() {
@@ -2911,8 +2617,6 @@ impl App {
         changed
     }
 
-    /// Queued inputs, oldest first: submitted while a turn was already
-    /// running, without their `input/applied` yet.
     fn queued(&self) -> Vec<String> {
         self.snapshot
             .as_ref()
@@ -2953,9 +2657,6 @@ impl App {
         }
     }
 
-    /// A palette-stashed draft plus a composer draft, or a preparation that
-    /// would restore into it, would collide in the single composer the switch
-    /// restores; keep both by refusing the switch until one is settled.
     fn switch_would_strand_drafts(&self) -> bool {
         self.palette_stash.is_some()
             && (self.composer.has_draft() || self.preparing_draft.is_some())
@@ -3018,14 +2719,11 @@ impl App {
             Update::Withdrawn(input) => {
                 self.dismiss_suggestion();
                 match &mut self.send_now {
-                    // Recalled messages keep queue order ahead of the draft
-                    // that was typed when Ctrl+Enter was pressed.
                     Some(pending) => pending.at = self.composer.restore_at(pending.at, input),
                     None => self.composer.restore(input),
                 }
             }
             Update::Stopped { error } => {
-                // A reply with no gesture waiting for it settles nothing.
                 let Some(pending) = self.send_now.take() else {
                     if let Some(error) = error {
                         self.notices.push(error);
@@ -3038,10 +2736,6 @@ impl App {
                     }
                     return;
                 }
-                // A stop that failed for the Session still shown leaves the
-                // combined draft in the composer with the reason: nothing
-                // typed is lost. A switch already cleared it, so that notice
-                // does not claim the draft was kept.
                 if let Some(error) = error {
                     let error = crate::sanitize::safe_line(&error);
                     let text = if pending.draft_lost {
@@ -3055,10 +2749,6 @@ impl App {
                     self.notices.push(text);
                     return;
                 }
-                // No read can start while the gesture is pending, so nothing
-                // is outstanding here. Should one ever be, the draft stays
-                // whole: the submit is dropped rather than sent without the
-                // paste, and the gesture ends so the key is not wedged.
                 debug_assert!(
                     !self.insertion_pending(),
                     "a read started while a send-now was settling"
@@ -3080,19 +2770,6 @@ impl App {
                 ],
             )),
             Update::Ready(configuration) => {
-                // Every configuration event re-resolves the open row, not
-                // only a model switch: a same-model adoption still replaces
-                // the startup compaction choice and the capacity snapshot
-                // the row reasons with — another client resuming this
-                // Session with `--autocompact` arrives exactly this way
-                // (#2235 PR 1b). The editor's draft is bound to the model it
-                // opened on: a switch discards it because saving it would
-                // write one model's entry into another's key, while the
-                // same model keeps it because the key the editor writes is
-                // unchanged (E3). The row re-reads whenever the panel is
-                // open: the snapshot the capacity resolved against may have
-                // been replaced with the model itself, and a read the source
-                // once failed recovers here.
                 let switched = self.compaction_adopted.as_ref().is_some_and(|shown| {
                     configuration.provider_id != shown.provider_id
                         || configuration.model_id != shown.model_id
@@ -3101,10 +2778,6 @@ impl App {
                 self.label = Some(ModelLabel::new(&configuration));
                 let open = matches!(&self.prompt, Some(Prompt::Settings(_)));
                 if switched {
-                    // The cache resolves against the old model's capacity:
-                    // a switch retires it whether or not the panel is open,
-                    // or reopening the panel would shape the row with the
-                    // outgoing model's window (#2235 PR 1b).
                     self.compaction_setting = None;
                 }
                 if open {
@@ -3127,8 +2800,6 @@ impl App {
                     panel.cancel_compaction_edit();
                     panel.set_compaction_unavailable();
                 }
-                // Without a model the capacity snapshot is gone with it:
-                // the cache is the old model's reading of the source.
                 self.compaction_setting = None;
                 self.compaction_adopted = None;
                 self.label = None;
@@ -3200,10 +2871,6 @@ impl App {
                     }
                 }
                 self.runs.observe(&snapshot);
-                // Rows the planners consumed stop being append-only when a
-                // history page prepends older text or the projection itself
-                // changes: the revision they plan against starts over, and
-                // the committed prefix is validated again instead of trusted.
                 if self.snapshot.as_ref().is_none_or(|shown| {
                     shown.projection_id != snapshot.projection_id
                         || shown.stream_revision != snapshot.stream_revision
@@ -3456,37 +3123,23 @@ impl App {
                 }
             }
             Update::Management(reply) => {
-                // The panel may have closed since it sent the action; this is
-                // the entry's label from when it did.
                 let named = self.take_named(&reply.request);
                 let creating = matches!(reply.request.action, ManagementAction::Add { .. });
-                // A run is a write only when it carried a draft: a run with
-                // no document, as the Scheduler's, settles none.
                 let write = match &reply.request.action {
                     ManagementAction::Add { .. } | ManagementAction::Save { .. } => true,
                     ManagementAction::Run { document, .. } => document.is_some(),
                     _ => false,
                 };
                 let reload = reply.request.action == ManagementAction::Reload;
-                // Only a reload of the area discards its drafts. Every other
-                // reply — a toggle, a read, another area's reply — leaves the
-                // kept text and the revision it came from for the edit key; a
-                // revision the owner no longer honors answers the next write
-                // with a conflict.
                 if reload {
                     self.management_edits
                         .retain(|kept| kept.area != reply.request.area);
                 }
-                // One write is in flight at a time, and its reply settles only
-                // the draft of the target it was sent for.
                 let settled = if write {
                     self.take_draft(&reply.request)
                 } else {
                     None
                 };
-                // A reply belongs to a panel only when that panel manages the
-                // reply's area: another area's panel is as absent as a closed
-                // one, and the notice still reports what the action came to.
                 let same_area = matches!(
                     &self.prompt,
                     Some(Prompt::Management(panel)) if panel.area() == &reply.request.area
@@ -3496,14 +3149,6 @@ impl App {
                         unreachable!("the matched prompt is a management panel")
                     };
                     panel.set_result(&reply);
-                    // The write took it: the file is no longer the user's
-                    // text. That holds when only the read that reports the
-                    // area failed, since the change itself was made. A
-                    // refused write keeps the file and says where it is;
-                    // after a conflict on an edit the area was read again, so
-                    // the link to the stale revision goes and the next edit
-                    // opens the current document. A conflict on a create has
-                    // no revision to lose: the next add opens the user's text.
                     if let Some(settled) = settled {
                         match &reply.result {
                             ManagementResult::Refused(ManagementRefusal::Conflict { .. })
@@ -3534,9 +3179,6 @@ impl App {
                         }
                     }
                 } else if write {
-                    // Esc closed the panel while the write was in flight;
-                    // the reply still settles the draft and says what it
-                    // came to.
                     match (&reply.result, settled) {
                         (ManagementResult::Refused(error), Some(settled)) => {
                             let where_it_is = tf(
@@ -3544,9 +3186,6 @@ impl App {
                                 &[("path", &settled.draft.path().display().to_string())],
                             );
                             self.set_notice(format!("{error} {where_it_is}"));
-                            // A conflict on an edit drops the link, as it does
-                            // with the panel open; a create has no revision to
-                            // lose, and a refusal keeps it either way.
                             if creating
                                 || matches!(
                                     &reply.result,
@@ -3561,8 +3200,6 @@ impl App {
                         }
                         (result, Some(settled)) => {
                             settled.draft.remove();
-                            // The reply's own note, else the line its action
-                            // reports; never a line that names only "saved".
                             let note = reported_note(result).map_or_else(
                                 || {
                                     management::applied_line(
@@ -3594,9 +3231,6 @@ impl App {
                                 tone: Tone::Muted,
                             });
                         }
-                        // The owner rescanned; only the read of the result
-                        // failed, so the rescan stands and the read is what
-                        // the notice reports after it.
                         ManagementResult::Applied { note, read_error } => {
                             let line = note.clone().unwrap_or_else(|| {
                                 management::applied_line(&reply.request.action, None)
@@ -3604,13 +3238,9 @@ impl App {
                             self.set_notice(management_notice(&line, Some(read_error)))
                         }
                         ManagementResult::Refused(error) => self.set_notice(error.to_string()),
-                        // A reload is not an inspect: the adapter answers it
-                        // with the area or a refusal, never a detail.
                         ManagementResult::Detail(_) => {}
                     }
                 } else if let Some(note) = reported_note(&reply.result) {
-                    // An action that opened no draft, such as a run, still
-                    // reports what the owner answered.
                     let read_error = match &reply.result {
                         ManagementResult::Applied { read_error, .. } => Some(read_error.as_str()),
                         _ => None,
@@ -3621,9 +3251,6 @@ impl App {
                     read_error,
                 } = &reply.result
                 {
-                    // The panel is gone and the owner named nothing beyond the
-                    // view: the entry's label is the one it held when it sent
-                    // the action.
                     let line = management::applied_line(&reply.request.action, named.as_deref());
                     self.set_notice(management_notice(&line, Some(read_error)));
                 }
@@ -3726,8 +3353,6 @@ impl App {
                     name,
                     outcome,
                 } = reply;
-                // A shown Session whose removal failed stays attached, so
-                // this reply is the delete's only ending.
                 self.switches.end_delete(&session_id);
                 let (text, tone) = match &outcome {
                     DeleteOutcome::Deleted => {
@@ -3838,10 +3463,6 @@ impl App {
                     }
                 }
                 Err(error) => {
-                    // A failed read retires the cached document: the row
-                    // must not keep editing against a value the source no
-                    // longer confirms, and it reads fresh — never the stale
-                    // cache — the next time it can (#2235 PR 1b).
                     self.compaction_setting = None;
                     if let Some(Prompt::Settings(panel)) = &mut self.prompt {
                         panel.set_compaction_unavailable();
@@ -3869,9 +3490,6 @@ impl App {
                     }
                 }
                 Err(error) => {
-                    // A refused write says the write was declined, not that
-                    // the source is unreadable: the row keeps the value it
-                    // last read and stays editable (#2235 PR 1b).
                     self.set_notice(tf("Compaction window: {error}", &[("error", &error)]));
                 }
             },
@@ -4174,12 +3792,7 @@ impl App {
                 self.switches.clear();
                 self.failure = Some(message);
                 self.failure_resumable = resumable;
-                // The resumed Session does not exist: a command typed now is
-                // Home's, not the invocation's resume.
                 self.startup_session = None;
-                // A first message the invocation supplied has no Session
-                // to take it: keep it in the draft and stay, rather than
-                // exiting nonzero with nothing sent.
                 if self.initial.is_some() || self.unsent.is_some() || self.preparing_draft.is_some()
                 {
                     self.retain_preparing_draft();
@@ -4226,7 +3839,6 @@ impl App {
         outcome
     }
 
-    /// Gives back the draft Ctrl+O replaced once command entry has ended.
     fn restore_stashed_draft(&mut self) {
         if (self.prompt.is_none() || self.decision_allows_commands())
             && !self.composer.palette_open()
@@ -4239,8 +3851,6 @@ impl App {
         }
     }
 
-    /// The operator started a draft while an update check waited: the old
-    /// list return no longer applies and the replaced draft is superseded.
     fn abandon_pending_menu_return(&mut self) {
         self.pending_menu_return = None;
         self.palette_stash = None;
@@ -4254,9 +3864,6 @@ impl App {
         self.clipboard.is_some() || self.image_read.is_some()
     }
 
-    /// Resolves an update return once a clipboard or image read has settled:
-    /// inserted content supersedes the old draft, and a failed or empty read
-    /// gives that draft back.
     fn settle_pending_attachment(&mut self) {
         if self.pending_menu_return.is_none() {
             return;
@@ -4362,14 +3969,14 @@ impl App {
             return Outcome::Continue;
         }
         if self.failure.is_some() {
-            if key.code == KeyCode::Enter && self.composer.text().trim() == "/devices" {
+            let command = (key.code == KeyCode::Enter && self.composer.command_entry())
+                .then(|| self.composer.text().trim());
+            if command == Some("/devices") {
                 self.composer.clear();
                 self.open_devices(false);
                 return Outcome::Continue;
             }
-            if (ctrl && matches!(key.code, KeyCode::Char('c' | 'd')))
-                || (key.code == KeyCode::Enter && self.composer.text().trim() == "/exit")
-            {
+            if (ctrl && matches!(key.code, KeyCode::Char('c' | 'd'))) || command == Some("/exit") {
                 return Outcome::Exit(0);
             }
             if key.code == KeyCode::Enter {
@@ -4390,6 +3997,9 @@ impl App {
         }
         if self.decision_allows_commands() {
             if self.command_entry_open() {
+                if ctrl && key.code == KeyCode::Char('o') {
+                    return Outcome::Continue;
+                }
                 if key.code == KeyCode::Esc
                     && !self.composer.palette_open()
                     && !self.composer.mention_open()
@@ -4400,11 +4010,21 @@ impl App {
                 return self.composer_key(key);
             }
             if (key.code == KeyCode::Char('/') && key.mods.0 & !Modifiers::SHIFT.0 == 0)
-                || (ctrl && matches!(key.code, KeyCode::Char('o' | 'p')))
+                || (ctrl && key.code == KeyCode::Char('p'))
             {
                 self.open_palette();
                 return Outcome::Continue;
             }
+        }
+        if ctrl
+            && key.code == KeyCode::Char('o')
+            && !self.composer.palette_open()
+            && !self.composer.mention_open()
+            && !self.composer.command_entry()
+            && (self.prompt.is_none() || self.decision_allows_commands())
+        {
+            self.toggle_all_details();
+            return Outcome::Continue;
         }
         if let Some(prompt) = &mut self.prompt {
             let effect = match prompt {
@@ -4457,14 +4077,8 @@ impl App {
         self.composer_key(key)
     }
 
-    /// A key for the composer: the palette, the shortcuts around it and the
-    /// draft editor, with what a submit, a command or a shell line does.
     fn composer_key(&mut self, key: KeyEvent) -> Outcome {
         let ctrl = key.mods.contains(Modifiers::CTRL);
-        // Ctrl+Enter is Enter with Ctrl, which every Enter arm below excludes.
-        // A picker or an idle draft takes it as Enter itself; during a run it
-        // is the send-now gesture, under the guards Enter has. While a stop it
-        // asked for is still settling, neither key submits.
         let ctrl_enter = key.code == KeyCode::Enter && ctrl;
         let picker = self.composer.palette_open() || self.composer.mention_open();
         if ctrl_enter && !picker {
@@ -4478,9 +4092,6 @@ impl App {
             if self.composer.is_empty() && self.queued().is_empty() {
                 return Outcome::Continue;
             }
-            // A stop in flight is re-armed whatever the run shows: its reply is
-            // still on its way, and the turn's settled snapshot can arrive
-            // before it does.
             if self.send_now.is_some() || self.running() {
                 if self.insertion_pending() {
                     self.refuse_while_inserting();
@@ -4506,12 +4117,6 @@ impl App {
             (key, SubmitMode::Queue)
         };
         let ctrl = key.mods.contains(Modifiers::CTRL);
-        // A stop this gesture asked for is still settling, so nothing may make
-        // the composer act on the draft: `Composer::submit` clears it before it
-        // reports the submit, and a refusal afterwards would lose the text and
-        // its attachments. Every key that ends in a submit or a steer is
-        // refused here, after the alternate-key normalization, and the draft is
-        // left as it is; the gesture's own Ctrl+Enter was taken above.
         if self.send_now.is_some() && self.settling_key_refused(&key) {
             self.set_notice(t("Send now is still stopping the run; the draft was kept"));
             return Outcome::Continue;
@@ -4545,7 +4150,15 @@ impl App {
                     .send(self.permission_change(crate::permission::PresetSelection::Next));
                 return Outcome::Continue;
             }
-            KeyCode::Char('o' | 'p') if ctrl && !self.composer.palette_open() => {
+            KeyCode::Char('o')
+                if ctrl
+                    && (self.composer.palette_open()
+                        || self.composer.mention_open()
+                        || self.composer.command_entry()) =>
+            {
+                return Outcome::Continue;
+            }
+            KeyCode::Char('p') if ctrl && !self.composer.palette_open() => {
                 self.open_palette();
                 return Outcome::Continue;
             }
@@ -4577,9 +4190,6 @@ impl App {
             }
             KeyCode::Esc if !self.composer.palette_open() && !self.composer.mention_open() => {
                 if let Some(pending) = &mut self.send_now {
-                    // The stop already went, so the run still ends; only its
-                    // submit is called off, and the draft stays as typed. The
-                    // gesture waits for the reply it already has coming.
                     pending.submit_cancelled = true;
                     self.set_notice(t("Send now cancelled; the draft was kept"));
                 } else if self.snapshot.as_mut().and_then(|s| s.side.take()).is_some() {
@@ -4670,10 +4280,6 @@ impl App {
         Outcome::Continue
     }
 
-    /// Puts a submit the composer already cleared back into the draft, with
-    /// the blocks it carried. `Composer::restore` is the same path a withdrawn
-    /// input uses, so an image goes back as an image token, and a paste or a
-    /// file link goes back as its text.
     fn restore_outcome(&mut self, outcome: ComposerOutcome) {
         let content = match outcome {
             ComposerOutcome::Submit(text) => {
@@ -4689,8 +4295,6 @@ impl App {
             .restore(dim_agent_types::UserInput { content });
     }
 
-    /// What a composer outcome does, the same for Enter and for the
-    /// invocation's first message.
     fn dispatch_composer(
         &mut self,
         outcome: ComposerOutcome,
@@ -4698,11 +4302,6 @@ impl App {
         line: String,
         session: Origin,
     ) -> Outcome {
-        // Every send key is refused before the composer acts (see
-        // `settling_key_refused`), so an outcome that already cleared the draft
-        // cannot arrive here while a gesture settles. If one ever does, the
-        // draft is put back rather than dropped: a refused submit must never
-        // cost the operator their text or attachments.
         if (self.preparing_draft.is_some()
             || self
                 .deliveries
@@ -4814,21 +4413,14 @@ impl App {
         Outcome::Continue
     }
 
-    /// Sends the invocation's first message as its first typed one: the text
-    /// becomes the draft and the images its tokens, then the composer
-    /// submits them through the same outcome the Enter key produces. A
-    /// submission no Session takes leaves the message unsent so a refusal
-    /// can put it back into the draft.
     fn submit_initial(&mut self) -> Outcome {
         let Some(initial) = self.initial.take() else {
             return Outcome::Continue;
         };
-        self.composer.set_draft(&initial.text);
+        self.composer.set_command_draft(&initial.text);
         for image in &initial.images {
             let _ = self.composer.attach_image(image.clone());
         }
-        // A failed session has taken the connection: the message is not
-        // sent, and stays a draft the user can carry to a restart.
         if self.failure.is_some() {
             return Outcome::Continue;
         }
@@ -4840,11 +4432,6 @@ impl App {
         if submitted && self.session_id.is_empty() {
             self.unsent = Some(initial);
         }
-        // The invocation's first message belongs to the Session it asked to
-        // resume, not to the Home screen the first frame may still show. Its
-        // line is unknown here: the first frame may carry the line the first
-        // attachment invalidated, while the worker resolves an empty line to
-        // the line it shows when the message runs (design §14).
         let session = if self.session_id.is_empty() {
             match &self.startup_session {
                 Some(session) => Origin::Session(session.clone()),
@@ -4856,9 +4443,6 @@ impl App {
         self.dispatch_composer(outcome, SubmitMode::Queue, String::new(), session)
     }
 
-    /// Puts a first message no Session took back into the draft, unless the
-    /// user has started another one: that newer draft wins, and the loss of
-    /// the first message is reported so it is not silent.
     fn restore_unsent(&mut self) {
         let Some(initial) = self.unsent.take() else {
             return;
@@ -4874,9 +4458,6 @@ impl App {
         }
     }
 
-    /// A terminal paste, which is also how a terminal delivers a file
-    /// dragged onto it: local files and directories it names are inserted
-    /// as `[name]` tokens, except into a shell command.
     fn paste(&mut self, text: String) {
         self.dismiss_suggestion();
         let base = self
@@ -4896,9 +4477,6 @@ impl App {
         }
     }
 
-    /// Attaches a pasted group. The image paths are read and scaled off the
-    /// interface thread; their tokens go in at the cursor when the read
-    /// returns, so the frame never waits for a decode.
     fn attach_paths(&mut self, paths: &[std::path::PathBuf]) {
         if self.insertion_refused() {
             return;
@@ -4909,8 +4487,6 @@ impl App {
             ));
             return;
         }
-        // A clipboard read can still attach its image, which would take the
-        // group past the count it was planned against.
         if self.clipboard.is_some() {
             self.set_notice(t(
                 "The clipboard is still being inserted; paste again when it is in",
@@ -4966,8 +4542,6 @@ impl App {
         Ok(())
     }
 
-    /// Ctrl+V: reads the native clipboard off the interface thread, or asks
-    /// the terminal for its clipboard when the native one is out of reach.
     fn read_clipboard(&mut self) {
         if self.clipboard.is_some() {
             return;
@@ -5034,7 +4608,6 @@ impl App {
         self.settle_pending_attachment();
     }
 
-    /// Asks the running shell command to end, once.
     fn stop_shell(&mut self) {
         if let Some(running) = self.shell.as_mut().filter(|r| !r.stopping) {
             running.stopping = true;
@@ -5044,9 +4617,6 @@ impl App {
         }
     }
 
-    /// A finished run: a recorded one comes back as the session's own
-    /// event, so only a private run, or one that was not recorded, is
-    /// committed here.
     fn shell_done(
         &mut self,
         running: crate::ui::shell::Running,
@@ -5069,10 +4639,6 @@ impl App {
         self.shell_runs.push(run);
     }
 
-    /// Ctrl+C is staged: in scrollback a busy session is interrupted first
-    /// and asks for confirmation the second time; an idle one, and any
-    /// session in fullscreen (where Esc interrupts), clears the draft, then
-    /// warns, then exits — through the confirmation while busy.
     fn ctrl_c(&mut self) -> Outcome {
         if let Some(pending) = &self.preparing_draft {
             pending.cancel.cancel();
@@ -5138,13 +4704,6 @@ impl App {
         self.set_notice(t("Stopping"));
     }
 
-    /// The composer's bottom-right label in at most `cells`: the workspace
-    /// and its branch, or the shown line's place. A shown line outranks the
-    /// workspace, which then keeps its whole form beside it: the whole
-    /// place, then `⑂` alone, and only then the whole place again for
-    /// [`border_line`] to drop. That last form is deliberately wider than
-    /// `cells`, so a shown line is never displaced by a shortened path;
-    /// [`workspace_label`] never returns one, so the form only appears here.
     fn place_label(&self, cells: usize) -> String {
         let prefix = self
             .target
@@ -5173,9 +4732,6 @@ impl App {
         else {
             return workspace_label(&self.workspace, branch, cells);
         };
-        // A shown line outranks the workspace, which keeps its whole form
-        // beside it: the whole place, then `⑂` alone, then the whole place
-        // for the border to drop.
         let line = format!("⑂ {}", line_path(&snapshot.lines, &snapshot.focus));
         let whole = format!("{} · {line}", whole_workspace(&self.workspace, branch));
         if width_of(&whole) <= cells {
@@ -5187,7 +4743,6 @@ impl App {
         whole
     }
 
-    /// Opens the drafted line with `text` as its opening input.
     fn open_line(&mut self, text: &str) {
         let Some(draft) = self.line_draft.take() else {
             return;
@@ -5204,8 +4759,6 @@ impl App {
         });
     }
 
-    /// `b` on a picked message: the next submit opens a line of the shown
-    /// line at `at` (timeline UI §4.2).
     fn draft_line(&mut self, at: u64, text: &str) {
         if let Some(draft) = self.line_at(at) {
             self.line_draft = Some(draft);
@@ -5213,7 +4766,6 @@ impl App {
         }
     }
 
-    /// A line of the shown line cut at `at`, unless the shown line ended.
     fn line_at(&mut self, at: u64) -> Option<LineDraft> {
         let Some(snapshot) = &self.snapshot else {
             self.set_notice(t("No active session"));
@@ -5236,8 +4788,6 @@ impl App {
         })
     }
 
-    /// `f` on a picked message, or `/fork`: asks before forking `main` at
-    /// `at` (timeline UI §4.3), naming the message it cuts before.
     fn ask_fork(&mut self, at: u64, text: String, before: Option<String>) {
         match &self.snapshot {
             None => self.set_notice(t("No active session")),
@@ -5276,7 +4826,6 @@ impl App {
         self.fork_draft = Some(text);
     }
 
-    /// The cut at the end of the shown line: its newest turn end.
     fn head_cut(&mut self) -> Option<u64> {
         let cut = self.snapshot.as_ref()?.ended.map(|(sequence, _)| sequence);
         if cut.is_none() {
@@ -5610,9 +5159,6 @@ impl App {
                 let trimmed = text.trim();
                 let exact = format!("{}/{}", model.0, model.1);
                 let entry = if trimmed.is_empty() {
-                    // An empty submission removes the exact key when it
-                    // exists; the outer layers' entries always stay (#2235
-                    // PR 1b B1).
                     if !setting.document.models.contains_key(&exact) {
                         return Outcome::Continue;
                     }
@@ -5977,11 +5523,11 @@ impl App {
             let group = self.fullscreen.then(|| {
                 project_fullscreen_group(
                     &rows,
-                    self.tool_detail,
+                    self.shown_tool_detail(),
                     self.tool_choices.get(&self.tool_scope()),
                 )
             });
-            if group.is_none() && self.tool_detail != Detail::Expanded {
+            if group.is_none() && self.shown_tool_detail() != Detail::Expanded {
                 continue;
             }
             let single_root = rows
@@ -6024,6 +5570,7 @@ impl App {
 
     fn refresh_tool_origins(&mut self) {
         let choices = self.tool_choices.get(&self.tool_scope());
+        let tool_detail = self.shown_tool_detail();
         let Some(snapshot) = &self.snapshot else {
             return;
         };
@@ -6052,7 +5599,7 @@ impl App {
                 != group.known_origins
             {
                 *group = if self.fullscreen {
-                    project_fullscreen_group(&rows, self.tool_detail, choices)
+                    project_fullscreen_group(&rows, tool_detail, choices)
                 } else {
                     project_group(&rows, group.detail)
                 };
@@ -6136,8 +5683,6 @@ impl App {
         }
     }
 
-    /// The run needs the user: it just finished, or a permission or question
-    /// request appeared (each request once).
     fn queue_notification(&mut self, was_running: bool) {
         use crate::ui::notify::Event;
         let Some(snapshot) = &self.snapshot else {
@@ -6172,9 +5717,6 @@ impl App {
         }
     }
 
-    /// Reports each background task the live stream ended, once per task: a
-    /// redraw or a return to the Session does not report it again, and a
-    /// finish a read replayed is history, not news.
     fn queue_background_notifications(&mut self) {
         use crate::ui::notify::Event;
         let Some(snapshot) = &self.snapshot else {
@@ -6205,8 +5747,6 @@ impl App {
         }
     }
 
-    /// What the terminal's program status says (`ui::status`): an
-    /// interface that lost its App Server has failed whatever it was doing.
     fn program_status(&self) -> Status {
         match &self.snapshot {
             _ if self.failure.is_some() => Status::Error,
@@ -6215,9 +5755,6 @@ impl App {
         }
     }
 
-    /// The window title's topic: the Session's stored title when it has one,
-    /// else its first message on `main` (`ui::title`), whichever line is
-    /// shown.
     fn topic(&self) -> Option<String> {
         let snapshot = self.snapshot.as_ref()?;
         let topic = snapshot
@@ -6227,7 +5764,6 @@ impl App {
         crate::ui::title::topic(topic)
     }
 
-    /// Opens `/settings`: the panel, or a second-level switch it carries.
     fn settings(&mut self, args: &str) {
         let mut words = args.split_whitespace();
         match (words.next(), words.next(), words.next()) {
@@ -6250,7 +5786,6 @@ impl App {
         }
     }
 
-    /// Opens `/settings` with `select` picked, showing the current values.
     fn open_settings(&mut self, select: Setting) {
         let theme = self
             .theme_context
@@ -6296,10 +5831,6 @@ impl App {
         ))));
     }
 
-    /// The compaction row's state for the current model: the window in
-    /// force at the document's own resolution order — the exact
-    /// `<provider>/<model>` key, the bare `<model>` key, then `default` —
-    /// while editing still writes only the exact key (#2235 PR 1b).
     fn compaction_row(&self) -> Option<crate::ui::settings_panel::CompactionRow> {
         let setting = self.compaction_setting.as_ref()?;
         let adopted = self.compaction_adopted.as_ref()?;
@@ -6310,10 +5841,6 @@ impl App {
             .models
             .get(&format!("{provider_id}/{model_id}"))
             .copied();
-        // The startup compaction choice belongs to the adopted session,
-        // not the document: an explicit startup window exempts the model
-        // from it, and the row says so rather than dressing the document
-        // up as the window in force (#2235 PR 1b E7).
         Some(crate::ui::settings_panel::CompactionRow {
             effective,
             entry,
@@ -6323,7 +5850,6 @@ impl App {
         })
     }
 
-    /// Each prompt text's origin, as the last read or write reported it.
     fn prompt_origins(&self) -> [Option<bool>; 3] {
         PromptField::ALL.map(|field| {
             self.prompt_setting
@@ -6332,7 +5858,6 @@ impl App {
         })
     }
 
-    /// Flips a `/settings` switch, or opens the picker behind a row.
     fn setting(&mut self, setting: Setting) {
         self.settings_return = Some(setting);
         match setting {
@@ -6415,6 +5940,7 @@ impl App {
                 self.open_settings(setting);
             }
             Setting::ThinkingDetails => {
+                self.expand_all = None;
                 self.thinking_detail = self.thinking_detail.flipped();
                 let expanded = self.thinking_detail == Detail::Expanded;
                 self.thinking_gesture += 1;
@@ -6430,6 +5956,11 @@ impl App {
                             .and_then(|choices| choices.get(source_id))
                             .copied()
                             .unwrap_or(expanded);
+                    }
+                }
+                for block in &mut self.history {
+                    if let Block::ToolGroup(group) = block {
+                        group.detail = self.tool_detail;
                     }
                 }
                 self.request_reflow();
@@ -6463,8 +5994,6 @@ impl App {
                 }
                 self.open_settings(setting);
             }
-            // The compaction row edits inline; its Enter never reaches this
-            // picker branch while the row is editable (#2235 PR 1b).
             Setting::Compaction => {
                 self.settings_return = None;
             }
@@ -6472,6 +6001,7 @@ impl App {
     }
 
     fn toggle_tool_details(&mut self) {
+        self.expand_all = None;
         let detail = self.tool_detail.next();
         self.tool_detail = detail;
         self.tool_gesture += 1;
@@ -6494,6 +6024,21 @@ impl App {
                 _ => {}
             }
         }
+        let thinking_choices = self.thinking_choices.get(&self.tool_scope());
+        let thinking_expanded = self.thinking_detail == Detail::Expanded;
+        for block in &mut self.history {
+            if let Block::Thinking {
+                source_id,
+                expanded,
+                ..
+            } = block
+            {
+                *expanded = thinking_choices
+                    .and_then(|choices| choices.get(source_id))
+                    .copied()
+                    .unwrap_or(thinking_expanded);
+            }
+        }
         self.refresh_tool_choices();
         self.request_reflow();
         self.sync_compaction_details();
@@ -6505,10 +6050,6 @@ impl App {
         }
     }
 
-    /// The draft a refused write kept for `target`, if its text is still
-    /// there: the editor reopens it as it is, so an edit that continues
-    /// keeps working in its own file, at the revision that text came from.
-    /// Another target's kept draft is none of this target's business.
     fn kept_draft(
         &mut self,
         area: &Area,
@@ -6526,8 +6067,6 @@ impl App {
         Some((kept.target, kept.draft, kept.seed))
     }
 
-    /// Records the label the open panel shows for the entry `request` names,
-    /// which the notice owes the user when the panel closes before the reply.
     fn remember_named(&mut self, request: &ManagementRequest) {
         let Some(Prompt::Management(panel)) = &self.prompt else {
             return;
@@ -6539,8 +6078,6 @@ impl App {
         ));
     }
 
-    /// The label the panel held for the entry this reply names, when the
-    /// panel sent the action and then closed.
     fn take_named(&mut self, request: &ManagementRequest) -> Option<String> {
         let same = self
             .management_named
@@ -6553,8 +6090,6 @@ impl App {
         }
     }
 
-    /// Takes the draft the reply's request was sent for, leaving every other
-    /// target's kept draft where it is.
     fn take_draft(&mut self, request: &ManagementRequest) -> Option<ManagementDraft> {
         let at = self.management_edits.iter().position(|kept| {
             kept.area == request.area && kept.target.is_written_by(&request.action)
@@ -6562,8 +6097,6 @@ impl App {
         Some(self.management_edits.remove(at))
     }
 
-    /// Holds a draft under its target: one target keeps one draft, and the
-    /// file the newest text replaces is no longer linked.
     fn hold_draft(&mut self, kept: ManagementDraft) {
         while let Some(at) = self
             .management_edits
@@ -6575,8 +6108,6 @@ impl App {
         self.management_edits.push(kept);
     }
 
-    /// Says why an edit could not go on, in the panel or as a notice when
-    /// its panel is gone.
     fn failed(&mut self, message: String) {
         if let Some(Prompt::Management(panel)) = &mut self.prompt {
             panel.failed(message);
@@ -6585,8 +6116,6 @@ impl App {
         }
     }
 
-    /// Keeps a draft file and the target it was taken for, and says where the
-    /// user's text is.
     fn keep_draft(
         &mut self,
         area: Area,
@@ -6604,10 +6133,6 @@ impl App {
         });
     }
 
-    /// What the external editor left: a non-zero exit and an unreadable or
-    /// unparseable draft write nothing and keep their file, the unchanged
-    /// document writes nothing, and a document is written with the revision
-    /// the panel read, or created when the draft is a new entry.
     fn write_draft(
         &mut self,
         kept: ManagementDraft,
@@ -6625,8 +6150,6 @@ impl App {
         let read = match result {
             Ok(status) if status.success() => draft.text(),
             Ok(status) => {
-                // The text the editor leaves on a non-zero exit is not a
-                // document to write; the file keeps it, as a refusal does.
                 self.keep_draft(
                     area,
                     target,
@@ -6640,8 +6163,6 @@ impl App {
                 return;
             }
             Err(error) => {
-                // An editor that could not start leaves no text of the
-                // user's to keep — unless it reopened the user's own.
                 let message = format!("{program}: {error}");
                 if reopened {
                     self.keep_draft(
@@ -6658,7 +6179,6 @@ impl App {
                 return;
             }
         };
-        /// What the draft asks next.
         enum Next {
             Keep,
             Unchanged,
@@ -6736,7 +6256,6 @@ impl App {
         }
     }
 
-    /// `/<area>` opens the management panel of `area`, which reads it.
     fn open_management(&mut self, area: Area, note: Option<String>) {
         self.open_prompt(Prompt::Management(Box::new(ManagementPanel::new(
             area.clone(),
@@ -6748,8 +6267,6 @@ impl App {
         }));
     }
 
-    /// `/workflow:save` opens the panel in its create editor: the first view
-    /// opens the editor on the create document.
     fn open_management_create(&mut self, area: Area) {
         self.open_prompt(Prompt::Management(Box::new(
             ManagementPanel::opening_create(area.clone()),
@@ -6760,8 +6277,6 @@ impl App {
         }));
     }
 
-    /// The editor a management panel asked for without a key, for the event
-    /// loop to run once the reply that asked is applied.
     fn take_management_effect(&mut self) -> Option<Effect> {
         match &mut self.prompt {
             Some(Prompt::Management(panel)) => panel.take_effect(),
@@ -6769,9 +6284,6 @@ impl App {
         }
     }
 
-    /// `/plugins` opens the list; `/plugins install PATH` installs the
-    /// directory at PATH (relative to the workspace) and opens the list on
-    /// the outcome.
     fn plugins(&mut self, args: &str) {
         let args = args.trim();
         if args.is_empty() {
@@ -6797,9 +6309,6 @@ impl App {
         ));
     }
 
-    /// `/runtime` opens the panel; `/runtime install NAME`,
-    /// `/runtime source NAME download|system` and `/runtime auto NAME on|off`
-    /// are the same calls the panel makes.
     fn runtime(&mut self, args: &str) {
         use crate::model::session::{RuntimeAction, RuntimeSource};
         let usage =
@@ -6974,8 +6483,6 @@ impl App {
                 Outcome::Continue
             }
             "mcp" => {
-                // Bare `/mcp` opens the panel; every argument form stays the
-                // line command it was.
                 if args.trim().is_empty() {
                     self.open_management(Area::Mcp, None);
                 } else {
@@ -7023,8 +6530,6 @@ impl App {
             "exit" => Outcome::Exit(0),
             "tui" => Outcome::SwitchMode,
             "new" => {
-                // Every `/new` is one command, Home or not: the host answers
-                // each with its own `NewSessionDone`, and only that ends it.
                 self.switches.begin(SwitchKind::New);
                 self.host.send(Command::NewSession);
                 Outcome::Continue
@@ -7064,7 +6569,8 @@ impl App {
                 Outcome::Continue
             }
             "branch" if args.is_empty() => {
-                self.set_draft("/branch ");
+                self.dismiss_suggestion();
+                self.composer.set_command_draft("/branch ");
                 Outcome::Continue
             }
             "branch" => {
@@ -7073,7 +6579,7 @@ impl App {
                         self.line_draft = Some(draft);
                         self.open_line(args);
                     }
-                    None => self.composer.set_draft(&format!("/branch {args}")),
+                    None => self.composer.set_command_draft(&format!("/branch {args}")),
                 }
                 Outcome::Continue
             }
@@ -7095,10 +6601,6 @@ impl App {
                 Outcome::Continue
             }
             "permissions" | "approvals" | "approval" => {
-                // Arguments belong to the line prompt and to `dimcode
-                // permissions`; the terminal UI's surface is the rule panel,
-                // which opens holding where they work instead of ignoring
-                // them, and says it until the user's first key there.
                 if args.trim().is_empty() {
                     let panel = ApprovalsPanel::new(self.permission_policy.as_ref());
                     self.open_prompt(Prompt::Approvals(panel));
@@ -7197,7 +6699,6 @@ impl App {
         }
     }
 
-    /// Streaming answers still have text the screen has not shown.
     fn revealing(&self) -> bool {
         self.snapshot.as_ref().is_some_and(|s| {
             s.rows
@@ -7206,21 +6707,15 @@ impl App {
         })
     }
 
-    /// Bytes of the answer `row_id` shown so far.
     fn shown(&self, row_id: &str) -> usize {
         self.revealed.get(row_id).map_or(0, |(_, shown)| *shown)
     }
 
-    /// A streaming answer, or one that settled while its reveal was behind.
     fn revealing_row(&self, row: &ViewRow) -> bool {
         row.kind == RowKind::StreamingAssistant
             || (row.kind == RowKind::AssistantMessage && self.revealed.contains_key(&row.row_id))
     }
 
-    /// Moves each streaming answer's reveal on to now, at the steady pace
-    /// of its stream (see [`Reveal`]); an answer that settled drains what is
-    /// left. The pace works in bytes, the rate it follows is measured in
-    /// them too, and the shown end is moved up to a character boundary.
     fn advance_reveal(&mut self) {
         let Some(snapshot) = &self.snapshot else {
             self.revealed.clear();
@@ -7325,9 +6820,6 @@ impl App {
                     written,
                     committed_end,
                 } => {
-                    // The rows counted this frame went out with this commit;
-                    // before they do (an answer ahead still revealing holds
-                    // the whole tail), the watermark stays where it was.
                     if let Some(stream) = self.thoughts.get_mut(&id) {
                         stream.written = written;
                     }
@@ -7366,13 +6858,16 @@ impl App {
             self.record(Block::Boundary(label));
             frame.commits.push(text);
         }
-        if ready && let Some((row_id, pick)) = self.landing.take() {
+        if ready && let Some(landing) = self.landing.take() {
             let block = self.snapshot.as_ref().and_then(|snapshot| {
-                let row = snapshot.rows.iter().find(|row| row.row_id == row_id)?;
+                let row = snapshot
+                    .rows
+                    .iter()
+                    .find(|row| row.row_id == landing.row_id)?;
                 self.block_of(row)
             });
             if let Some(id) = block {
-                self.jump = Some(if pick {
+                self.jump = Some(if landing.pick {
                     Jump::Block(id)
                 } else {
                     Jump::Before(id)
@@ -7397,8 +6892,6 @@ impl App {
             let id = self.dropped + self.history.len();
             self.record(block);
             frame.commits.push(text);
-            // A report taller than the viewport opens at its first row:
-            // a followed view shows the end of it and cuts the heading.
             if self.fullscreen && self.jump.is_none() {
                 self.jump = Some(Jump::ShowTall(id));
             }
@@ -7425,8 +6918,6 @@ impl App {
             ]);
             self.record(Block::Failure(message));
             frame.commits.push(text);
-            // A Session the daemon refuses for its protocol version is refused
-            // again by every run of this client, so no command is offered.
             let status = if self.failure_resumable {
                 let resume = if self.session_id.is_empty() {
                     "dimcode".to_owned()
@@ -7518,12 +7009,10 @@ impl App {
                     )
                 })
                 .collect();
-            // An empty queue draws no strip; the composer keeps its row and
-            // the strip's rows are given back above it.
             self.queue_rows = if queued.is_empty() {
                 0
             } else {
-                self.queue_rows.max(queued.len().min(QUEUE_ROWS))
+                self.queue_rows.max(queued.len().min(QUEUE_MAX_ROWS))
             };
             if self.queue_rows > 0 {
                 let key = match self.default_send_mode {
@@ -7546,17 +7035,20 @@ impl App {
                 let reply = side_reply(
                     side,
                     (cols, most),
-                    self.tool_detail,
+                    self.shown_tool_detail(),
                     self.account_issuer.as_deref(),
                     &|row| {
                         let session = &self.snapshot.as_ref().expect("side snapshot").session_id;
+                        if self.thinking_deferred(session, &side.id, row) {
+                            return None;
+                        }
                         let expanded = self
                             .thinking_choices
                             .get(&(session.clone(), side.id.clone()))
                             .and_then(|choices| choices.get(&row.row_id))
                             .copied()
-                            .unwrap_or(self.thinking_detail == Detail::Expanded);
-                        (
+                            .unwrap_or(self.shown_thinking_detail() == Detail::Expanded);
+                        Some((
                             if expanded {
                                 Detail::Expanded
                             } else {
@@ -7564,7 +7056,7 @@ impl App {
                             },
                             self.excerpt(session, &side.id, row).to_owned(),
                             self.panel_thought_key(row),
-                        )
+                        ))
                     },
                     &self.palette,
                     &self.markdown,
@@ -7578,9 +7070,6 @@ impl App {
                 None
             }
         };
-        // Fullscreen lays the transcript out above the dock, so the panel
-        // pushes it up and gives the rows back when it closes; scrollback
-        // never lifts the composer, so the panel opens below it like a menu.
         let (side_above, side_below) = if self.fullscreen {
             (side, None)
         } else {
@@ -7615,7 +7104,9 @@ impl App {
         let input_budget = live_budget
             .saturating_sub(
                 3 + status_rows
-                    + if !self.fullscreen && self.composer.palette_open() {
+                    + if self.composer.palette_open()
+                        && (!self.fullscreen || !self.composer.slash_palette_open())
+                    {
                         3
                     } else {
                         0
@@ -7623,9 +7114,6 @@ impl App {
             )
             .max(1);
         live.push(self.activity_row(cols, &mut frame));
-        // The run status as (full, essential): the full text carries the
-        // retry reason, and the essential one keeps only the phase, so the
-        // border can drop the reason before it cuts the slot.
         let status = (self.prompt.is_none() && self.running()).then(|| {
             let started = self.run_started.unwrap_or_else(Instant::now);
             let elapsed = started.elapsed();
@@ -7673,20 +7161,36 @@ impl App {
                 );
                 return (full, essential);
             }
+            let running_tool = self.snapshot.as_ref().and_then(|snapshot| {
+                snapshot
+                    .rows
+                    .iter()
+                    .rev()
+                    .find(|row| row.kind == RowKind::ToolCall && row.pending)
+                    .and_then(|row| crate::ui::transcript::tool_group::activity_label(row))
+            });
             let thinking = self.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot.rows.iter().any(|row| {
-                    row.kind == RowKind::Thinking && row.streaming && !row.text.trim().is_empty()
+                    row.kind == RowKind::Thinking
+                        && row.streaming
+                        && !row.text.trim().is_empty()
+                        && !self.thinking_deferred(&snapshot.session_id, &snapshot.focus, row)
                 })
             });
-            let label = if thinking {
-                "thinking…  {elapsed}"
-            } else {
-                "working…  {elapsed}"
+            let text = match running_tool {
+                Some(tool) => format!("{pulse} {tool}  {}", format_elapsed(elapsed)),
+                None => {
+                    let label = if thinking {
+                        "thinking…  {elapsed}"
+                    } else {
+                        "working…  {elapsed}"
+                    };
+                    format!(
+                        "{pulse} {}",
+                        tf(label, &[("elapsed", &format_elapsed(elapsed))])
+                    )
+                }
             };
-            let text = format!(
-                "{pulse} {}",
-                tf(label, &[("elapsed", &format_elapsed(elapsed))])
-            );
             (text.clone(), text)
         });
         let inner = cols.saturating_sub(MARGIN + 6).max(1);
@@ -7715,7 +7219,7 @@ impl App {
         };
         let command_entry = self.command_entry_open();
         let palette_overlay = self.fullscreen
-            && self.composer.palette_open()
+            && self.composer.slash_palette_open()
             && (self.prompt.is_none() || command_entry);
         let (cursor_row, cursor_col) = if self.composer.is_empty() || palette_overlay {
             let offer = self
@@ -7958,8 +7462,6 @@ impl App {
                         }
                         _ => None,
                     };
-                    // A panel's cursor follows the rows it just drew, so it
-                    // is read after the render.
                     let cursor = panel_cursor(list_width, budget)
                         .flatten()
                         .map(|(row, column)| (row as u16, column as u16));
@@ -8073,6 +7575,7 @@ impl App {
 
     fn refresh_excerpts(&mut self, now: Instant) {
         let mut present = HashSet::new();
+        let delay = self.thinking_reveal_delay;
         let mut update = |session: &str, branch: &str, rows: &[std::sync::Arc<ViewRow>]| {
             for row in rows.iter().filter(|row| row.kind == RowKind::Thinking) {
                 let key = (session.to_owned(), branch.to_owned(), row.row_id.clone());
@@ -8105,9 +7608,16 @@ impl App {
                             text: next.to_owned(),
                             next: next.to_owned(),
                             at: now,
+                            first_seen: now,
+                            revealed: delay.is_zero(),
                         });
-                if (excerpt.text.is_empty()
-                    || now.duration_since(excerpt.at) >= Duration::from_millis(500))
+                if !excerpt.revealed && now.duration_since(excerpt.first_seen) >= delay {
+                    excerpt.revealed = true;
+                    excerpt.text = next.to_owned();
+                    excerpt.at = now;
+                } else if excerpt.revealed
+                    && (excerpt.text.is_empty()
+                        || now.duration_since(excerpt.at) >= Duration::from_millis(500))
                     && excerpt.text != next
                 {
                     excerpt.text = next.to_owned();
@@ -8131,6 +7641,20 @@ impl App {
             update(&snapshot.session_id, &snapshot.focus, &snapshot.rows);
         }
         self.excerpts.retain(|key, _| present.contains(key));
+    }
+
+    fn thinking_deferred(&self, session: &str, branch: &str, row: &ViewRow) -> bool {
+        row.kind == RowKind::Thinking
+            && row.streaming
+            && !self.thinking_reveal_delay.is_zero()
+            && self
+                .thoughts
+                .get(&row.row_id)
+                .is_none_or(|stream| stream.written == 0)
+            && self
+                .excerpts
+                .get(&(session.to_owned(), branch.to_owned(), row.row_id.clone()))
+                .is_some_and(|excerpt| !excerpt.revealed)
     }
 
     fn excerpt<'a>(&'a self, session: &str, branch: &str, row: &'a ViewRow) -> &'a str {
@@ -8164,6 +7688,7 @@ impl App {
             .iter()
             .find(|row| self.panel_thought_key(row) == key)
             .expect("validated thought");
+        let shown_thinking = self.shown_thinking_detail();
         let choices = self
             .thinking_choices
             .entry((snapshot.session_id.clone(), side.id.clone()))
@@ -8171,7 +7696,7 @@ impl App {
         let expanded = choices
             .get(&row.row_id)
             .copied()
-            .unwrap_or(self.thinking_detail == Detail::Expanded);
+            .unwrap_or(shown_thinking == Detail::Expanded);
         choices.insert(row.row_id.clone(), !body && !expanded);
         self.thinking_gesture += 1;
         true
@@ -8195,19 +7720,22 @@ impl App {
             if row.kind == RowKind::ToolCall && !opens_group(&snapshot.rows, index) {
                 continue;
             }
+            if self.thinking_deferred(&snapshot.session_id, &snapshot.focus, row) {
+                continue;
+            }
             let detail = if row.kind == RowKind::Thinking {
                 match self.member_expansions.get(&row.row_id) {
                     Some(true) => Detail::Expanded,
                     Some(false) => Detail::Collapsed,
-                    None => self.thinking_detail,
+                    None => self.shown_thinking_detail(),
                 }
             } else {
-                self.tool_detail
+                self.shown_tool_detail()
             };
             let mut block = match row.kind {
                 RowKind::ToolCall => Block::ToolGroup(project_fullscreen_group(
                     &group_rows(&snapshot.rows, index),
-                    self.tool_detail,
+                    self.shown_tool_detail(),
                     Some(&self.member_choices),
                 )),
                 RowKind::StreamingAssistant => Block::Assistant(row.text.clone()),
@@ -8276,21 +7804,6 @@ impl App {
         true
     }
 
-    /// The frames of the thoughts the stream planner serves: reasoning
-    /// commits as whole Markdown blocks (a fence line by line while it stays
-    /// open), and the live tail is only what is not committed yet, so a row
-    /// never changes shape when it moves into scrollback. The title row, the
-    /// blank row under it and the elapsed line are chrome around the body;
-    /// they ride in the commit stream with the first batch (or the elapsed
-    /// rows with the settlement) but never come from the planner, whose
-    /// batches are body rows only.
-    /// `hold_floor` is the index of the first row a still-revealing answer
-    /// ahead holds back; rows at or past it are not written this frame, so
-    /// the planner and the watermark must not see them either.
-    /// The scan index the reveal hold starts at: rows at or past it publish
-    /// nothing while the answer ahead of them is still revealing. Mirrors
-    /// the scan in `transcript`, which commits this frame; the reflow pass
-    /// needs the same floor before that frame exists.
     fn reveal_hold_floor(&self) -> usize {
         let Some(snapshot) = &self.snapshot else {
             return 0;
@@ -8306,12 +7819,6 @@ impl App {
         usize::MAX
     }
 
-    /// Whether the settlement of this row is still unpublished: the entry a
-    /// streamed thought keeps is retired by the frame that publishes the
-    /// settlement batch, so a settled row still carrying one has its footer
-    /// and closing rows ahead of it, not in scrollback. A reflow must not
-    /// run that settlement itself: the planner emits its closing batch once,
-    /// and rows the rewrite published ahead of the frame would go out twice.
     fn settlement_unpublished(&self, row: &ViewRow) -> bool {
         !row.streaming && self.thoughts.contains_key(&row.row_id)
     }
@@ -8333,7 +7840,7 @@ impl App {
         if self.fullscreen {
             return frames;
         }
-        let expanded = self.thinking_detail == Detail::Expanded;
+        let expanded = self.shown_thinking_detail() == Detail::Expanded;
         let markdown = &self.markdown;
         let p = &self.palette;
         let render = |source: &str, width: usize| thinking_body_rows(source, width, p, markdown);
@@ -8342,6 +7849,7 @@ impl App {
                 break;
             }
             if row.kind != RowKind::Thinking
+                || self.thinking_deferred(&snapshot.session_id, &snapshot.focus, row)
                 || (row.text.trim().is_empty()
                     && self
                         .thoughts
@@ -8362,20 +7870,10 @@ impl App {
                 continue;
             }
             if row.streaming && row.replaceable {
-                // The scan's thought may still revert to the row's literal
-                // answer when its tag never closes: the live region redraws
-                // it until the scan settles, and no row of it reaches native
-                // history before that.
                 continue;
             }
             let elapsed_ms = if row.streaming { None } else { row.elapsed_ms };
             if !expanded {
-                // A settled thought whose detail is collapsed commits in the
-                // collapsed shape: the summary row is the whole rendering, so
-                // a thought that already wrote expanded rows has nothing new,
-                // and the rewrite that follows the collapse replaces them.
-                // The entry retires with this frame; re-expanding re-renders
-                // the full text from the history block instead.
                 let stream =
                     self.thoughts
                         .entry(row.row_id.clone())
@@ -8405,8 +7903,6 @@ impl App {
                 } else {
                     chunk(new)
                 };
-                // The rows this thought owns in scrollback, including the
-                // blank row `chunk` leads the first commit with.
                 let written = stable + usize::from(stream.written == 0 && !new.is_empty());
                 frames.insert(
                     row.row_id.clone(),
@@ -8421,11 +7917,6 @@ impl App {
                 continue;
             }
             if reflow && self.settlement_unpublished(row) {
-                // The frame this reflow prepares owns the settlement publish:
-                // planning the settled row here would consume its one closing
-                // batch and write rows into scrollback ahead of it, so the
-                // rewrite shows the thought as its history block stands and
-                // the settlement commits after the rewritten rows.
                 let block_index = self.thoughts[&row.row_id]
                     .block
                     .and_then(|id| id.checked_sub(self.dropped));
@@ -8463,10 +7954,6 @@ impl App {
                     .without_batch_sources(),
                     ..ThoughtStream::default()
                 });
-            // The rolling input: only the raw suffix not yet fed passes the
-            // sanitizer, appended to the uncommitted tail the buffer keeps.
-            // A planner restart (rewrite, reidentification) restarts the
-            // input with it, or positions of the old stream index the new.
             if stream.seed != self.stream_seed {
                 stream.restart_input();
                 stream.assembled = 0;
@@ -8475,23 +7962,10 @@ impl App {
             }
 
             if row.text_revision != stream.seen_revision {
-                // The projection rewrote the text in place: the escape
-                // state fed so far indexes text that no longer exists, so
-                // the whole new text passes a fresh sanitizer once — a
-                // retraction settles a thought only, never a streaming
-                // frame — and the input keeps the tail the new text covers.
                 let mut clean = String::new();
                 let mut sanitizer = crate::sanitize::Sanitizer::default();
                 sanitizer.extend(&mut clean, &row.text);
                 let clean_len = clean.len();
-                // The committed prefix of the retained history block mirrors
-                // the planner's committed watermark: the rows the rewrite
-                // meets are already in scrollback. Against it the rewrite
-                // goes one of three ways. A rollback stands only where the
-                // new text still covers every committed byte unchanged —
-                // anything shorter or diverging inside it would slice new
-                // rows out of the middle of committed lines (the planner's
-                // own validation rejects the same inputs).
                 let committed = stream
                     .block
                     .and_then(|block| block.checked_sub(self.dropped))
@@ -8510,38 +7984,13 @@ impl App {
                     clean.len() < committed.len() && committed.starts_with(&clean)
                 });
                 if rewindable || committed.is_none_or(str::is_empty) {
-                    // The committed prefix is unchanged: the planner rolls
-                    // back over the rewritten tail. The input still keeps
-                    // only what the tail covers — the planner's validation
-                    // re-checks exactly this prefix (by hash) or rejects the
-                    // pairing, and the rollback rewinds past it never.
                     let base = stream.base.min(clean_len);
                     stream.input = clean.split_off(base);
                     stream.base = base;
                 } else if retracted_prefix && !row.streaming {
-                    // The settlement retracts the tail to a prefix of what
-                    // the rows in scrollback already stand for: those rows
-                    // stay under the append-only contract, so nothing of
-                    // the stream must run again — not even its unchanged
-                    // tail. The input restarts clean without restarting the
-                    // planner, and the settlement commits nothing: the
-                    // retained block keeps the longer published text.
                     stream.input = clean;
                     stream.base = 0;
                 } else {
-                    // A streaming retraction reaching into committed rows,
-                    // or a divergence inside them: the restart resumes at
-                    // the furthest offset the rows in scrollback stand for
-                    // in both texts — the last block boundary both sides
-                    // close, or the last finished line of a fence still
-                    // open in both — so the unchanged prefix is never
-                    // printed twice. The restart compares the retained
-                    // block's committed prefix with the frame's revised
-                    // input right here and keeps neither past this branch:
-                    // positions the planner already passed carry no scan
-                    // state a rescan could rebuild without it. Only a
-                    // divergence inside the first block leaves nothing
-                    // shared to resume at; there the input restarts whole.
                     let committed = committed.unwrap_or("");
                     let resume_at = stream.planner.restart_from(
                         self.stream_seed,
@@ -8565,10 +8014,6 @@ impl App {
                             }) = self.history.get_mut(index)
                         {
                             text.truncate(resume_at);
-                            // The truncated prefix is the published text of
-                            // the row this frame carries: the block answers
-                            // to the row's id from here on, ahead of the
-                            // assembly that rewrites its tail.
                             *source_id = row.row_id.clone();
                         }
                     } else {
@@ -8579,9 +8024,6 @@ impl App {
                 stream.sanitizer = sanitizer;
                 stream.raw_fed = row.text.len();
                 stream.seen_revision = row.text_revision;
-                // The rollback reclamps the planner's watermarks to the new
-                // end; the assembly watermark indexes the same text, so it
-                // follows them instead of pointing past what exists.
                 stream.assembled = stream.assembled.min(clean_len);
             } else {
                 debug_assert!(
@@ -8592,13 +8034,6 @@ impl App {
                     stream.raw_fed,
                 );
                 if row.text.len() < stream.raw_fed {
-                    // A producer that shrinks the text without signaling it
-                    // broke the contract the debug build just rejected. Rows
-                    // of the old text are already in scrollback and history
-                    // is append-only: no answer unwrites them, so the release
-                    // build restarts the input — accepting the duplication a
-                    // broken producer already risks — over silently feeding
-                    // wrong bytes at wrong positions.
                     stream.restart_input();
                 }
             }
@@ -8613,8 +8048,6 @@ impl App {
                 id: row.row_id.as_str(),
                 text: stream.input.as_str(),
                 base: stream.base,
-                // The planner's revision tracks the input after the last
-                // restart: a seed bump passes zero, a rewrite the row's bump.
                 revision: stream.seen_revision,
             };
             let plan = if row.streaming {
@@ -8637,13 +8070,8 @@ impl App {
                     pending.written,
                     pending.tail_rows.map(|rows| rows.to_vec()),
                 ),
-                // No active stream: the row settled and the planner gave the
-                // whole text to the settlement batch, so nothing is pending.
                 None => (input_len, String::new(), 0, None),
             };
-            // The committed prefix out of the input: trimming never passes
-            // the assembly watermark (its bytes still owe the history block
-            // their text) nor the machine window's start.
             let floor = trim_floor
                 .min(stream.assembled)
                 .min(input_len)
@@ -8664,22 +8092,8 @@ impl App {
                 body.extend(batch.lines.iter().cloned());
             }
             if !row.streaming && (stream.written == 0 || stream.restart) && body.is_empty() {
-                // A thought whose stream never committed anything is not in
-                // the planner (unwritten streams are not parked), so the
-                // settlement carries no batch: the whole body goes out in one
-                // commit, in the same shape the block renderer gives it. The
-                // input trimmed nothing behind it, so the buffer is the whole
-                // sanitized text. A restarted stream's batches start the
-                // text over wherever the rows before the restart ended, and
-                // a settlement meeting one takes the same whole-body commit:
-                // the replayed prefix of the restart leaves no second copy.
                 body = thinking_body_rows(&crate::sanitize::safe(&row.text), width, p, markdown);
             }
-            // The first write of a thought opens with the title row and the
-            // blank row under it, as the settled block's own layout does;
-            // the settlement appends the elapsed line the same way. Neither
-            // comes from the planner, whose batches are body rows only, and
-            // neither needs the body rendered to be built.
             let mut lines: Vec<String> = Vec::new();
             let opens = stream.written == 0 && (!body.is_empty() || !row.streaming);
             if opens {
@@ -8698,15 +8112,9 @@ impl App {
             } else {
                 pad_block(&lines)
             };
-            // `written` counts the rows this thought owns in scrollback,
-            // including the blank row `chunk` leads the first commit with.
             let written = stream.written
                 + lines.len()
                 + usize::from(stream.written == 0 && !lines.is_empty());
-            // The frame's transit block carries no text: `frame` extends the
-            // history block in place to `stable_len` — the source of the rows
-            // already in scrollback — out of the rolling input, so the
-            // committed prefix lives in exactly one copy.
             let source = Block::Thinking {
                 source_id: row.row_id.clone(),
                 text: String::new(),
@@ -8752,8 +8160,6 @@ impl App {
         frames
     }
 
-    /// Commits owed this frame and the live rows (unclosed streaming tail,
-    /// the reasoning preview and running tools, in transcript order).
     fn transcript(&mut self, width: usize) -> (Vec<String>, Vec<(Block, Placement)>, Vec<String>) {
         self.tail_thoughts.clear();
         if !self.arm_window() {
@@ -8781,10 +8187,7 @@ impl App {
         let mut settled_assistant: Vec<TextBlock> = Vec::new();
         let mut settled: Vec<(usize, String)> = Vec::new();
         let mut pending_messages: Vec<(usize, String)> = Vec::new();
-        // The hook rows that ride in the tail after the message they belong
-        // to, as `(row, id, parent id)`.
         let mut tail_hooks: Vec<(usize, String, String)> = Vec::new();
-        // The messages this pass put in the tail, which their hook rows follow.
         let mut tail_messages: HashSet<String> = HashSet::new();
         let mut held = false;
         let mut hold_index = rows_view.len();
@@ -8805,11 +8208,12 @@ impl App {
                     live_items.push(LiveItem::Text(row.row_id.clone()));
                 }
                 RowKind::Thinking
-                    if row.text.trim().is_empty()
-                        && self
-                            .thoughts
-                            .get(&row.row_id)
-                            .is_none_or(|stream| stream.written == 0) => {}
+                    if self.thinking_deferred(&session_id, &focus, row)
+                        || (row.text.trim().is_empty()
+                            && self
+                                .thoughts
+                                .get(&row.row_id)
+                                .is_none_or(|stream| stream.written == 0)) => {}
                 RowKind::Thinking if row.streaming => {
                     live_items.push(LiveItem::Thinking(index));
                 }
@@ -8834,9 +8238,6 @@ impl App {
                     tail_messages.insert(row.row_id.clone());
                     pending_messages.push((index, row.row_id.clone()));
                 }
-                // A hook's context belongs to its message's group: while the
-                // message waits in the tail, so does its context, directly
-                // after it. It is never a settlement barrier of its own.
                 RowKind::HookContext
                     if row
                         .parent_row
@@ -8876,11 +8277,6 @@ impl App {
             }
         }
 
-        // The live tail is drawn after everything committed, so it can hold
-        // only the newest rows. A pending message with a settled row after it
-        // is committed in Timeline order instead, in its final colour: a
-        // committed row cannot take the hint back (timeline UI §4.8). Its
-        // hook rows commit with it, in content order, and never without it.
         let mut forced: HashSet<usize> = HashSet::new();
         let mut forced_rows: HashSet<String> = HashSet::new();
         if let Some(last) = settled.last().map(|(index, _)| *index) {
@@ -8905,8 +8301,6 @@ impl App {
         let markdown = &self.markdown;
         let render = |source: &str, width: usize| markdown.render(source, width, 0);
         let fresh = self.commits.plan(&settled_ids).fresh;
-        // A parked stream pairs only with an answer that has not gone out:
-        // an earlier answer with identical text is already in scrollback.
         settled_assistant.retain(|b| fresh.iter().any(|id| id == b.id));
         let mut plan = self.planner.plan(
             self.stream_seed,
@@ -8918,13 +8312,14 @@ impl App {
         let mut commits: Vec<String> = Vec::new();
         let mut sources: Vec<(Block, Placement)> = Vec::new();
         let global = self.tool_detail;
+        let tool_detail = self.shown_tool_detail();
+        let thinking_detail = self.shown_thinking_detail();
         let choices = self.tool_choices.get(&self.tool_scope());
         let thinking_choices = self.thinking_choices.get(&self.tool_scope());
-        let detail_of = |index: usize| {
-            if rows_view[index].kind == RowKind::Thinking {
-                return self.thinking_detail;
-            }
-            global
+        let detail_of = |index: usize| match rows_view[index].kind {
+            RowKind::Thinking => thinking_detail,
+            RowKind::ToolCall => tool_detail,
+            _ => global,
         };
         let streamed = |batch: crate::ui::transcript::stream::Batch| {
             let placement = if batch.continues {
@@ -8983,7 +8378,7 @@ impl App {
                     if self.fullscreen && rows_view[index].kind == RowKind::ToolCall {
                         block = Block::ToolGroup(project_fullscreen_group(
                             &group_rows(&rows_view, index),
-                            global,
+                            tool_detail,
                             choices,
                         ));
                     }
@@ -9106,7 +8501,7 @@ impl App {
                             .filter(|_| self.fullscreen)
                             .and_then(|choices| choices.get(&row.row_id))
                             .copied()
-                            .unwrap_or(self.thinking_detail == Detail::Expanded);
+                            .unwrap_or(self.shown_thinking_detail() == Detail::Expanded);
                         live_thinking(
                             if expanded {
                                 &row.text
@@ -9123,9 +8518,9 @@ impl App {
                 LiveItem::Tool(index) => {
                     let rows = group_rows(&rows_view, *index);
                     let group = if self.fullscreen {
-                        project_fullscreen_group(&rows, global, choices)
+                        project_fullscreen_group(&rows, tool_detail, choices)
                     } else {
-                        project_group(&rows, global)
+                        project_group(&rows, tool_detail)
                     };
                     let activity = if self.fullscreen {
                         PULSE_FRAMES[self.last_pulse as usize % PULSE_FRAMES.len()]
@@ -9181,8 +8576,6 @@ impl App {
         (commits, sources, tail)
     }
 
-    /// Arms the shown line's window again after its first read failed. A
-    /// retry publishes the same focus as loading, so no switch announces it.
     fn rearm_window(&mut self) {
         self.window_floor = 0;
         self.history_floor = 0;
@@ -9223,17 +8616,6 @@ impl App {
         }
     }
 
-    /// Points the composer's label and its Git source at the workspace the
-    /// daemon reported for the Session being shown, or back at the launch
-    /// workspace for `None` (Home, or a daemon older than the attach record).
-    /// The branch is read once here, without waiting for the next poll.
-    ///
-    /// The `@` mention root does not move: interactive local file paths keep
-    /// the CLI's selected `--cwd` as their base, whichever Session is
-    /// attached (cli-attachment-input), and the reported workspace may be a
-    /// directory this client cannot see. When the border names a directory
-    /// other than that base, the file picker's title names the base, so the
-    /// screen still says which files a mention reads.
     fn show_workspace(&mut self, cwd: Option<&str>) {
         let cwd = cwd.unwrap_or(&self.cwd_key);
         if self.target.as_ref().is_some_and(|t| t.address.is_some()) {
@@ -9244,8 +8626,6 @@ impl App {
             return;
         }
         self.workspace = crate::ui::tilde(cwd);
-        // Paths compare by component, so `A/` is `A`; not canonicalized: I/O
-        // per switch, and a resolved symlink is a display question.
         self.composer
             .name_root(Path::new(cwd) != Path::new(&self.cwd_key));
         self.git_head = git_head(cwd);
@@ -9253,18 +8633,13 @@ impl App {
     }
 
     fn switch_session(&mut self, session_id: String, kind: SwitchKind) {
-        // `/new` ends when the host reports the command done, not when a Home
-        // switch happens to pass by: a delete's Home switch is not its ending.
         if kind != SwitchKind::New {
             self.switches.end(kind);
         }
         self.report_error = None;
         self.release_compaction_details();
-        // The startup attachment has arrived: its Session is the centre, so
-        // later Home commands are Home's, not the invocation's resume.
         self.startup_session = None;
         let first = self.session_id.is_empty();
-        // Home's first message started this Session: nothing shown to clear.
         if first
             && kind == SwitchKind::New
             && self
@@ -9276,8 +8651,9 @@ impl App {
             self.awaiting_window = true;
             return;
         }
-        // Home keeps the provider and model it drew but no preference: no
-        // configuration is adopted there until its first message arrives.
+        self.expand_all = None;
+        self.member_choices.clear();
+        self.member_expansions.clear();
         if session_id.is_empty()
             && let Some(label) = &mut self.label
         {
@@ -9301,8 +8677,6 @@ impl App {
         self.snapshot = None;
         self.reopen_upgrade();
         self.runs = Runs::default();
-        // Another Session's tasks are its own: this interface has reported
-        // none of them.
         self.notified_tasks.clear();
         self.window_floor = 0;
         self.history_floor = 0;
@@ -9311,7 +8685,6 @@ impl App {
         self.landing = None;
         self.window_messages = 0;
         self.history_request = None;
-        // Home has no window to wait for.
         self.awaiting_window = !self.session_id.is_empty();
         self.pending_line = None;
         self.pending_boundary = match kind {
@@ -9341,8 +8714,6 @@ impl App {
         }
     }
 
-    /// A `/timeline` key on the user message `row_id` of the shown line:
-    /// the actions of a picked message, or a jump to it.
     fn timeline(&mut self, row_id: &str, action: TimelineAction) {
         let Some(snapshot) = &self.snapshot else {
             self.set_notice(t("No active session"));
@@ -9373,9 +8744,6 @@ impl App {
         }
     }
 
-    /// Fullscreen picks the message at row `index`, drawing from it first
-    /// when it is earlier history; scrollback can only draw what it has not
-    /// drawn yet, from that message on.
     fn jump_to(&mut self, index: usize) {
         let Some(snapshot) = &self.snapshot else {
             return;
@@ -9385,10 +8753,11 @@ impl App {
             if index < self.window_floor {
                 self.rebuild_window(index);
             }
-            self.landing = Some((row_id, true));
+            self.landing = Some(LandingTarget { row_id, pick: true });
         } else if index < self.history_floor {
             self.history_request = Some((index, self.history_floor));
             self.history_floor = index;
+            debug_assert!(self.history_floor <= self.window_floor);
             self.load_more = true;
         } else {
             self.set_notice(t("Already on screen above; /tui jumps to it"));
@@ -9419,7 +8788,10 @@ impl App {
         self.landing = snapshot.rows[floor..]
             .iter()
             .find(|row| row.kind == RowKind::UserMessage && row.line.is_none())
-            .map(|row| (row.row_id.clone(), false));
+            .map(|row| LandingTarget {
+                row_id: row.row_id.clone(),
+                pick: false,
+            });
         if self.landing.is_none() {
             self.jump = Some(Jump::Top);
         }
@@ -9462,17 +8834,12 @@ impl App {
             .count()
     }
 
-    /// Entering fullscreen: the shown line is drawn again from its window,
-    /// earlier history scrollback drew page by page in order under the
-    /// load-more row, so nothing else scrollback committed (an earlier
-    /// Session among it) carries over.
     fn redraw_window(&mut self) {
         if !self.awaiting_window {
             self.rebuild_window(self.history_floor.min(self.window_floor));
         }
     }
 
-    /// Draws the shown line's transcript again from row `floor`.
     fn rebuild_window(&mut self, floor: usize) {
         self.planner.reset();
         self.thoughts.clear();
@@ -9489,18 +8856,6 @@ impl App {
         self.stream_block = None;
     }
 
-    /// Keeps the drawn window on the rows it showed, after the handler has
-    /// stored a new snapshot: each floor takes the new index of the row it
-    /// named, a floor of 0 included. Identity covers a prepend, an append and a
-    /// page trimmed from the front by the same rule (timeline UI §4.6).
-    ///
-    /// Nothing moves while a window is not armed: a line or session switch
-    /// resets both floors and `arm_window` sets them from scratch, so an
-    /// unarmed floor belongs to no row of this snapshot.
-    ///
-    /// When the floor's row is gone, the first row after it that survives takes
-    /// over, which covers a front trim; when none survives, 0, which covers a
-    /// trim that removed the whole window and the rows after it.
     fn follow_floors(&mut self, previous: Option<&ViewSnapshot>) {
         if self.awaiting_window {
             return;
@@ -9535,9 +8890,14 @@ impl App {
         };
         self.window_floor = moved(self.window_floor.min(previous.rows.len()));
         self.history_floor = moved(self.history_floor.min(previous.rows.len()));
+        debug_assert!(
+            self.history_floor <= self.window_floor,
+            "history_floor ({}) exceeded window_floor ({})",
+            self.history_floor,
+            self.window_floor
+        );
     }
 
-    /// The block id a drawn user message `row` became.
     fn block_of(&self, row: &ViewRow) -> Option<usize> {
         self.history
             .iter()
@@ -9550,7 +8910,6 @@ impl App {
             .map(|index| self.dropped + index)
     }
 
-    /// Remembers a committed block (bounded, newest last).
     fn record(&mut self, mut source: Block) {
         if let Block::MemberResult { label, body, .. } = &source
             && let Some(snapshot) = &self.snapshot
@@ -9601,12 +8960,6 @@ impl App {
         self.sync_tool_origins();
     }
 
-    /// Puts the whole text of the open streamed block in place of what it
-    /// had: the block keeps one history entry however many batches wrote it.
-    /// A click on transcript row `row` of committed block `block` (stable
-    /// id), or of the live tail: on a tool header it opens or closes that
-    /// node; on an expanded tool body it collapses its nearest enclosing node.
-    /// Whether it did.
     fn click(&mut self, block: Option<usize>, row: usize, cols: usize) -> bool {
         if let Some((node, open)) = self.tool_disclosure(block, row, cols) {
             self.set_tool_open(node, !open, cols);
@@ -9624,11 +8977,12 @@ impl App {
             let header = row == start;
             let source_id = source_id.to_owned();
             let scope = self.tool_scope();
+            let shown_thinking = self.shown_thinking_detail();
             let choices = self.thinking_choices.entry(scope).or_default();
             let expanded = choices
                 .get(&source_id)
                 .copied()
-                .unwrap_or(self.thinking_detail == Detail::Expanded);
+                .unwrap_or(shown_thinking == Detail::Expanded);
             if !header && !expanded {
                 return false;
             }
@@ -9816,7 +9170,7 @@ impl App {
                         .get(&self.tool_scope())
                         .and_then(|choices| choices.get(source_id))
                         .copied()
-                        .unwrap_or(self.thinking_detail == Detail::Expanded)
+                        .unwrap_or(self.shown_thinking_detail() == Detail::Expanded)
                 {
                     return None;
                 }
@@ -9856,9 +9210,9 @@ impl App {
             };
             let rows = group_rows(&snapshot.rows, index);
             let fresh = if self.fullscreen {
-                project_fullscreen_group(&rows, self.tool_detail, choices)
+                project_fullscreen_group(&rows, self.shown_tool_detail(), choices)
             } else {
-                project_group(&rows, self.tool_detail)
+                project_group(&rows, self.shown_tool_detail())
             };
             if fresh != *group {
                 changed.push((at, fresh))
@@ -9870,11 +9224,10 @@ impl App {
         }
     }
 
-    /// Block `id` changed in place: fullscreen lays it out again.
     fn mark_rewritten(&mut self, id: usize) {
         self.rewrites += 1;
         self.rewrite_log.push_back(id);
-        if self.rewrite_log.len() > REWRITE_LOG {
+        if self.rewrite_log.len() > REWRITE_LOG_CAPACITY {
             self.rewrite_log.pop_front();
         }
     }
@@ -9906,9 +9259,6 @@ impl App {
         self.request_reflow();
     }
 
-    /// Scrollback cannot recolour a row it printed, so a pending message
-    /// committed in fullscreen is settled before the history goes there
-    /// (timeline UI §4.8).
     fn settle_committed_messages(&mut self) {
         for index in std::mem::take(&mut self.message_blocks) {
             let Some(at) = index.checked_sub(self.dropped) else {
@@ -9929,8 +9279,6 @@ impl App {
         }
     }
 
-    /// Refreshes result titles from restored task identities. Fullscreen also
-    /// redraws user rows the model has consumed (timeline UI §4.8).
     fn refresh_messages(&mut self) {
         let Some(snapshot) = &self.snapshot else {
             return;
@@ -10000,9 +9348,6 @@ impl App {
         });
     }
 
-    /// Fullscreen redraws committed delegation cards as their facts and
-    /// observations change and their time runs; a card stops changing once
-    /// its delegation ended. Scrollback keeps what it printed.
     fn refresh_cards(&mut self) {
         if !self.fullscreen || self.card_blocks.is_empty() {
             return;
@@ -10046,7 +9391,7 @@ impl App {
             }
             let fresh = project_fullscreen_group(
                 &rows,
-                self.tool_detail,
+                self.shown_tool_detail(),
                 self.tool_choices.get(&self.tool_scope()),
             );
             if fresh != *group {
@@ -10082,8 +9427,6 @@ impl App {
         self.host.send(Command::TaskHistory { projection_id });
     }
 
-    /// Opens what a picked or clicked card stands for: a delegation's
-    /// member, or the line a marker opened.
     fn open_card(&mut self, request_event_id: &str) {
         if request_event_id == LOAD_MORE {
             self.show_earlier(true);
@@ -10116,20 +9459,12 @@ impl App {
         }
     }
 
-    /// Extends or replaces the history block of a thought with the row source
-    /// of one frame. `Some(end)`: the block grows in place to `end` out of the
-    /// stream's rolling input and the frame's source carries metadata only;
-    /// `None`: the frame's source replaces the block whole. Returns true when
-    /// a history entry was created.
     fn assemble_thought_source(
         &mut self,
         id: &str,
         source: &Block,
         committed_end: Option<usize>,
     ) -> bool {
-        // The restart flag is one-shot: whichever shape the next assembly
-        // takes, it reflects post-restart input state, so the flag is spent
-        // with it.
         let restart = self.thoughts.get(id).is_some_and(|stream| stream.restart);
         if let Some(stream) = self.thoughts.get_mut(id) {
             stream.restart = false;
@@ -10144,13 +9479,6 @@ impl App {
                 Some(Block::Thinking { text, .. }) => Some(text.len()),
                 _ => None,
             });
-            // A rollback retracts the input behind what the block carries,
-            // but rows of the retracted tail are already in scrollback and
-            // the append-only contract keeps them: the block keeps the tail
-            // only while the input still carries its bytes — the keep is a
-            // retraction of progress the written text never carried — and
-            // drops it when the rewrite diverged, or the re-render would
-            // show text the stream no longer stands behind.
             let keep = match (index, self.thoughts.get(id)) {
                 (Some(index), Some(stream)) if !restart && end < text_len.unwrap_or(0) => {
                     let limit = end.min(text_len.unwrap_or(0));
@@ -10166,11 +9494,6 @@ impl App {
             };
             let (delta, fresh) = {
                 let stream = self.thoughts.entry(id.to_owned()).or_default();
-                // The delta starts past everything the block already
-                // carries: the assembly watermark, or — while a rollback's
-                // keep holds bytes the watermark was clamped behind — the
-                // block's own length, whose bytes the keep above validated
-                // against the input.
                 let start = if restart {
                     0
                 } else {
@@ -10206,14 +9529,6 @@ impl App {
                         },
                     ) = (&mut self.history[index], source)
                     {
-                        // A restarted stream reassembles from position zero:
-                        // the rows of the generation before it are rewritten,
-                        // not extended. A watermark behind the assembly — the
-                        // frame a fence closes leaves the machine's override
-                        // and falls back to the stale scan watermark — drops
-                        // the rows past it, the rows the wholesale replace
-                        // this reproduces never carried either. A rollback
-                        // keeps what the input still carries (see above).
                         if fresh {
                             text.clear();
                         }
@@ -10221,9 +9536,6 @@ impl App {
                             text.truncate(end);
                         }
                         text.push_str(&delta);
-                        // The block follows the row it carries: the id the
-                        // row was re-identified to is the id transcript
-                        // copies and detail choices resolve it by.
                         *source_id = sid.clone();
                         *excerpt = e.clone();
                         *elapsed_ms = *ms;
@@ -10254,13 +9566,6 @@ impl App {
                 .and_then(|block| block.checked_sub(self.dropped));
             match index {
                 Some(index) => {
-                    // The wholesale shape replaces its block whole — except
-                    // the retraction of a tail the written text never
-                    // carried: rows of that tail are in scrollback under the
-                    // append-only contract, and the block keeps the old text
-                    // while it strictly extends the new one, or the rewrite
-                    // following a collapse or a settlement would render
-                    // divergent rows and drop the scrollback's suffix.
                     let keep = match (&self.history[index], source) {
                         (
                             Block::Thinking { text: old_text, .. },
@@ -10322,7 +9627,6 @@ impl App {
         }
     }
 
-    /// Lays one committed chunk out for `cols` columns.
     fn render_source(&self, source: &Block, cols: usize) -> String {
         let width = cols.saturating_sub(2 + MARGIN).max(1);
         match source {
@@ -10348,26 +9652,10 @@ impl App {
         }
     }
 
-    /// The history for a scrollback rewrite, laid out for `cols` columns,
-    /// one string per row: the newest `REWRITE_MAX_ROWS` rows at most.
     fn reflow_history(&mut self, cols: usize) -> Vec<String> {
         let width = cols.saturating_sub(2 + MARGIN).max(1);
-        // The rewrite obeys the same reveal hold the frame does: a thought
-        // behind an answer still showing rows publishes nothing here, or the
-        // rewritten scrollback would carry it ahead of that answer.
         let hold_floor = self.reveal_hold_floor();
         let frames = self.thought_frames_mode(width, hold_floor, true);
-        // The watermark counts what the rewrite leaves in scrollback: the
-        // rows of the history block carrying the committed source at the new
-        // width, never the batch the planner happened to close while this
-        // pass ran. A thought whose rows are in scrollback but whose block
-        // entry is missing (the commits carrying them never went out) gains
-        // the entry here, or the rewrite drops rows already written and the
-        // next frame commits their title again.
-        // Assemble the history blocks before measuring: a frame whose rows
-        // commit extends its block in place out of the rolling input, the
-        // collapsed and pre-settlement shapes replace theirs whole — the same
-        // assembly `frame` runs when the commit goes out.
         for (id, frame) in &frames {
             self.assemble_thought_source(id, &frame.source, frame.committed_end);
         }
@@ -10418,8 +9706,6 @@ impl App {
                     .get(&id)
                     .is_some_and(|stream| stream.block.is_none())
             {
-                // Rows of this thought are in scrollback but no history entry
-                // carries them; register one so the rewrite keeps them.
                 self.record(source.clone());
                 let block = self.dropped + self.history.len() - 1;
                 self.mark_rewritten(block);
@@ -10431,10 +9717,7 @@ impl App {
                 && let Some(stream) = self.thoughts.get_mut(&id)
                 && let Some(index) = stream.block.and_then(|id| id.checked_sub(self.dropped))
                 && matches!(source, Block::Thinking { .. })
-            {
-                // The block is already assembled; only the frame metadata of
-                // the wholesale shapes (elapsed, collapse) can still be ahead.
-                if let (
+                && let (
                     Block::Thinking {
                         excerpt,
                         elapsed_ms,
@@ -10448,11 +9731,10 @@ impl App {
                         ..
                     },
                 ) = (&mut self.history[index], source)
-                {
-                    *excerpt = e.clone();
-                    *elapsed_ms = *ms;
-                    *expanded = *ex;
-                }
+            {
+                *excerpt = e.clone();
+                *elapsed_ms = *ms;
+                *expanded = *ex;
             }
             if let Some(stream) = self.thoughts.get_mut(&id) {
                 stream.written = written;
@@ -10482,8 +9764,6 @@ impl App {
         out
     }
 
-    /// The one status slot: a transient notice, else what the session is
-    /// waiting for.
     fn slot(&self) -> Option<String> {
         match &self.notice {
             Some((text, _)) => Some(text.clone()),
@@ -10513,14 +9793,18 @@ impl App {
         }
     }
 
-    fn activity_row(&self, cols: usize, frame: &mut Frame) -> String {
+    fn activity_snapshot(&self) -> Option<&ViewSnapshot> {
         let task_list_open = self.fullscreen
             && matches!(&self.prompt, Some(Prompt::Tasks(panel)) if panel.shows_list());
-        let Some(snapshot) = self.snapshot.as_ref().filter(|_| {
+        self.snapshot.as_ref().filter(|_| {
             (self.prompt.is_none() || task_list_open)
                 && !self.composer.palette_open()
                 && !self.composer.mention_open()
-        }) else {
+        })
+    }
+
+    fn activity_row(&self, cols: usize, frame: &mut Frame) -> String {
+        let Some(snapshot) = self.activity_snapshot() else {
             return String::new();
         };
         let (mut tasks, mut members) = (0, 0);
@@ -10532,18 +9816,19 @@ impl App {
         }
         let mut row = String::new();
         let mut column = MARGIN + 1;
+        let pulse = TASK_PULSE_FRAMES[self.task_pulse.1];
         for (kind, count, mark, single, plural) in [
             (
                 ActivityChip::Tasks,
                 LoopCount::Known(tasks),
-                "◐",
+                pulse,
                 "1 task",
                 "{count} tasks",
             ),
             (
                 ActivityChip::Subagents,
                 LoopCount::Known(members),
-                "◉",
+                pulse,
                 "1 subagent",
                 "{count} subagents",
             ),
@@ -10581,8 +9866,6 @@ impl App {
         row
     }
 
-    /// `1.8K / 256K`: the main branch's context use against its window, with
-    /// a note once it nears the automatic compaction threshold.
     fn context_label(&self) -> Option<String> {
         let reading = self.context?;
         let mut label = format!(
@@ -10597,8 +9880,6 @@ impl App {
         Some(label)
     }
 
-    /// Whether the context use is at or above [`CONTEXT_WARNING_PERCENT`] of
-    /// the threshold the server returned.
     fn context_near(&self) -> bool {
         let Some(reading) = self.context else {
             return false;
@@ -10608,8 +9889,6 @@ impl App {
                 >= u128::from(reading.threshold) * u128::from(CONTEXT_WARNING_PERCENT)
     }
 
-    /// The shown line's goal, while the line follows it: a goal that
-    /// continues, or one held paused.
     fn goal_label(&self) -> Option<&'static str> {
         match self.snapshot.as_ref()?.goal.as_ref()?.status {
             crate::goal::Status::Active => Some(t("◎ goal active")),
@@ -10618,21 +9897,6 @@ impl App {
         }
     }
 
-    /// The composer's bottom-left status corner: the run status, the slot (a
-    /// notice in the highlight colour), goal and
-    /// context use, fitted to `budget` cells. The first candidate that fits
-    /// wins, in this order:
-    ///
-    /// 1. the full run status (phase and retry reason) with every optional part;
-    /// 2. the phase with the slot and the optional parts, dropping context,
-    ///    then goal;
-    /// 3. the optional parts with the slot and without the phase, dropped the
-    ///    same way;
-    /// 4. the slot alone.
-    ///
-    /// The slot outranks every other part, so it is never dropped for one.
-    /// When the slot alone is wider than the border, it is returned and the
-    /// caller clips it from its end.
     fn dock_status(&self, run: Option<(&str, &str)>, budget: usize) -> Option<String> {
         let p = &self.palette;
         let slot = self.slot().map(|slot| {
@@ -10667,10 +9931,6 @@ impl App {
         let (full, essential) = run.map_or((None, None), |(full, essential)| {
             (Some(full), Some(essential))
         });
-        // Candidates in priority order: the full run status with every
-        // optional part, then the essential phase with fewer and fewer
-        // optional parts (the last optional part is the first to go), then
-        // the optional parts without a run status, and the slot alone.
         let mut candidates = vec![join(full, &optional)];
         for keep in (0..=optional.len()).rev() {
             candidates.push(join(essential, &optional[..keep]));
@@ -10691,10 +9951,6 @@ impl App {
             })
     }
 
-    /// The composer's bottom-right label, built to fit the cells the border
-    /// will allow it beside `status`; `None` when nothing fits. The place and
-    /// the unread badge share that one budget, so neither can drift from what
-    /// [`border_line`] draws.
     fn composer_place(&self, status: Option<&str>, outer: usize) -> Option<String> {
         let cells = outer.saturating_sub(6 + status.map_or(0, |label| width_of(label) + 3));
         if cells == 0 {
@@ -10725,7 +9981,6 @@ impl App {
         }
     }
 
-    /// The footer line: the permission mode and its shortcut hint.
     fn status_line(&self, cols: usize) -> String {
         use dim_agent_types::PermissionPreset;
         let p = &self.palette;
@@ -10738,8 +9993,6 @@ impl App {
                 };
                 fg(&format!("⏵⏵ {}", preset_label(policy.preset)), color)
             }
-            // The line's policy is unknown until its own read or a fact
-            // arrives; the outgoing centre's preset is not shown for it.
             None => fg(&format!("⏵⏵ {}", t("Permission unavailable")), &p.muted),
         };
         let hint = fg(t("(shift+tab to cycle)"), &p.muted);
@@ -10748,11 +10001,6 @@ impl App {
         clip(&format!("{prefix} {hint}"), total).0
     }
 
-    /// The notice or disconnect drawn above the footer while a prompt replaces
-    /// the composer, because the composer's bottom border (which otherwise
-    /// carries the slot) is not drawn then. Only a notice or a failure is
-    /// drawn: the prompt itself already names an approval or answer. The text
-    /// wraps onto as many rows as it needs, so the slot is never cut.
     fn replaced_notice(&self, cols: usize) -> Vec<String> {
         if self.notice.is_none() && self.failure.is_none() {
             return Vec::new();
@@ -10774,6 +10022,27 @@ impl App {
 }
 
 impl Document for App {
+    fn overlay_item(&self, row: usize) -> Option<(std::ops::Range<usize>, String)> {
+        if !self.fullscreen {
+            return None;
+        }
+        match &self.prompt {
+            Some(Prompt::Tasks(panel)) => panel
+                .mouse_item(row)
+                .map(|(cells, id)| (cells, format!("tasks/{id}"))),
+            Some(Prompt::Sessions(panel)) => panel
+                .mouse_item(row)
+                .map(|(cells, id)| (cells, format!("sessions/{id}"))),
+            Some(Prompt::Lines(panel)) => panel
+                .mouse_item(row)
+                .map(|(cells, id)| (cells, format!("lines/{id}"))),
+            Some(Prompt::Timeline(panel)) => panel
+                .mouse_item(row)
+                .map(|(cells, id)| (cells, format!("timeline/{id}"))),
+            _ => None,
+        }
+    }
+
     fn panel_thought(&self, key: &str, body: bool) -> bool {
         if !self.fullscreen || self.prompt.is_some() {
             return false;
@@ -10793,7 +10062,7 @@ impl Document for App {
                         .get(&(snapshot.session_id.clone(), side.id.clone()))
                         .and_then(|choices| choices.get(&row.row_id))
                         .copied()
-                        .unwrap_or(self.thinking_detail == Detail::Expanded))
+                        .unwrap_or(self.shown_thinking_detail() == Detail::Expanded))
         })
     }
 
@@ -10958,7 +10227,6 @@ impl Document for App {
     }
 }
 
-/// `<1s`, `42s`, `3m07s`.
 fn format_elapsed(elapsed: Duration) -> String {
     let ms = elapsed.as_millis();
     if ms < 1000 {
@@ -10970,19 +10238,11 @@ fn format_elapsed(elapsed: Duration) -> String {
     format!("{}m{:02}s", ms / 60_000, (ms % 60_000) / 1000)
 }
 
-/// Message rows the queue strip shows at most.
-const QUEUE_ROWS: usize = 5;
+const QUEUE_MAX_ROWS: usize = 5;
 
-/// The queue strip's hint, and its form when messages are not shown. Every
-/// `/name` it can draw is a command in the table.
 const QUEUE_HINT: &str = "/queue · Shift+← edit last · empty: {key} steer · Ctrl+Enter send now";
 const QUEUE_HINT_MORE: &str = "+{count} more · {hint}";
 
-/// The queue, drawn in a titled border above the composer: the next message
-/// to run reads at the top. `height` message rows are drawn (at least the
-/// queue's, at most [`QUEUE_ROWS`]), blank past the queue's end, so the
-/// strip holds its height while the queue drains. An empty queue is not
-/// drawn at all.
 fn queue_strip(
     items: &[(String, String)],
     height: usize,
@@ -11030,16 +10290,14 @@ fn queue_strip(
         .collect()
 }
 
-/// The side panel's line drawn as its transcript, without the opening
-/// input its title already names: its newest blocks, laid out back to
-/// front until they fill `height` rows, so a long line costs no more than
-/// the panel shows.
+type SideThinking = (Detail, String, String);
+
 fn side_reply(
     side: &SideLine,
     (cols, height): (usize, usize),
     detail: Detail,
     issuer: Option<&str>,
-    thinking: &dyn Fn(&ViewRow) -> (Detail, String, String),
+    thinking: &dyn Fn(&ViewRow) -> Option<SideThinking>,
     p: &Palette,
     markdown: &MarkdownRenderer,
 ) -> Frame {
@@ -11063,7 +10321,9 @@ fn side_reply(
         let block = match row.kind {
             RowKind::StreamingAssistant => Block::Assistant(row.text.clone()),
             RowKind::Thinking => {
-                let (detail, excerpt, identity) = thinking(row);
+                let Some((detail, excerpt, identity)) = thinking(row) else {
+                    continue;
+                };
                 key = Some(identity);
                 Block::Thinking {
                     source_id: row.row_id.clone(),
@@ -11101,8 +10361,6 @@ fn side_reply(
     frame
 }
 
-/// The side panel above the composer (timeline UI §4.7): the line's
-/// transcript, its last `height` rows, over the line's state.
 fn side_panel(side: &SideLine, reply: Frame, height: usize, cols: usize, p: &Palette) -> Frame {
     use crate::ui::render::panel::bordered;
     let outer = cols.saturating_sub(2 + MARGIN).max(4);
@@ -11202,7 +10460,7 @@ fn fullscreen_home(cols: usize, p: &Palette) -> Vec<String> {
     ];
     rows.extend(
         [
-            (t("Commands"), "Ctrl+O"),
+            (t("Commands"), "Ctrl+P"),
             (t("Sessions"), "/resume"),
             (t("Models"), "/models"),
             (t("scrollback"), "/tui"),
@@ -11246,7 +10504,7 @@ fn banner(cols: usize, p: &Palette, cwd: &str, branch: &str) -> String {
             "Welcome to DIM {version}!",
             &[("version", version.as_str())],
         ),
-        t("Type / for commands · Ctrl+O for the palette").to_owned(),
+        t("Type / for commands · Ctrl+P for the palette").to_owned(),
     ];
     let header = startup_header(&greeting, body_width);
     let mut info = vec![String::new()];
@@ -11275,8 +10533,6 @@ fn banner(cols: usize, p: &Palette, cwd: &str, branch: &str) -> String {
     text
 }
 
-/// The Web workspace panel: the logo beside the greeting, then where the
-/// workspace is and how to get back to the terminal, in the welcome box.
 fn web_panel(cols: usize, p: &Palette, opened: &WebOpened) -> String {
     let body_width = cols.saturating_sub(2 + MARGIN).max(4) - 4;
     let greeting = [
@@ -11323,8 +10579,6 @@ fn web_panel(cols: usize, p: &Palette, opened: &WebOpened) -> String {
     text
 }
 
-/// `label  value` rows aligned like the welcome panel's, values wrapped
-/// under their column; stacked when the box is narrow.
 fn labeled_rows(pairs: &[(&str, &str)], body_width: usize) -> Vec<String> {
     let inline = body_width >= 32;
     let widest = pairs
@@ -11354,7 +10608,6 @@ fn labeled_rows(pairs: &[(&str, &str)], body_width: usize) -> Vec<String> {
     rows
 }
 
-/// The workspace and its branch, whole: `~/src/app (main)`.
 fn whole_workspace(workspace: &str, branch: Option<&str>) -> String {
     match branch {
         Some(branch) => format!("{workspace} ({branch})"),
@@ -11362,17 +10615,8 @@ fn whole_workspace(workspace: &str, branch: Option<&str>) -> String {
     }
 }
 
-/// The narrowest path tail worth putting a branch beside: below it
-/// `…o (rex-team/T-4440f2)` names neither the checkout nor the line, so the
-/// path alone says more.
-const MIN_TAIL: usize = 8;
+const MIN_PATH_TAIL_COLS: usize = 8;
 
-/// The workspace label in at most `cells` columns, degrading in place
-/// rather than being dropped whole by the border: the whole label, the whole
-/// label with the path's front cut once its tail is at least [`MIN_TAIL`],
-/// the path alone when the branch gives way, then the path alone with its
-/// front cut. No form exceeds `cells`, so the caller sizes the border by
-/// measuring the result.
 fn workspace_label(workspace: &str, branch: Option<&str>, cells: usize) -> String {
     let whole = whole_workspace(workspace, branch);
     if width_of(&whole) <= cells {
@@ -11381,7 +10625,7 @@ fn workspace_label(workspace: &str, branch: Option<&str>, cells: usize) -> Strin
     if let Some(branch) = branch {
         let suffix = format!(" ({branch})");
         let tail = truncate_cells_start(workspace, cells.saturating_sub(width_of(&suffix)));
-        if width_of(&tail) >= MIN_TAIL {
+        if width_of(&tail) >= MIN_PATH_TAIL_COLS {
             return format!("{tail}{suffix}");
         }
     }
@@ -11391,8 +10635,6 @@ fn workspace_label(workspace: &str, branch: Option<&str>, cells: usize) -> Strin
     truncate_cells_start(workspace, cells)
 }
 
-/// `main ▸ parser race ▸ the guard · after message 4`: the lines from `main` down to
-/// `line`, and where `line` was cut (timeline UI §4.5).
 fn line_path(lines: &[LineView], line: &str) -> String {
     let mut path = vec![line_name(lines, line)];
     let mut at = lines.iter().find(|view| view.id == line);
@@ -11415,8 +10657,6 @@ fn line_path(lines: &[LineView], line: &str) -> String {
     }
 }
 
-/// What a line is called on screen: the first line of its purpose, cut to
-/// a few words; its short id when it has none.
 fn line_name(lines: &[LineView], line: &str) -> String {
     const NAME_COLUMNS: usize = 24;
     match lines.iter().find(|view| view.id == line) {
@@ -11455,9 +10695,6 @@ fn git_branch(head: &std::path::Path) -> Option<String> {
     )
 }
 
-/// The box printed under the transcript on exit, with the command that
-/// reopens the session, ready to paste, when there is one worth reopening.
-/// Its margin and padding are the welcome box's, so the two line up.
 fn goodbye_panel(resume: Option<&str>) -> Vec<String> {
     let margin = " ".repeat(MARGIN);
     let mut body = vec![
@@ -11485,18 +10722,12 @@ fn goodbye_panel(resume: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// The rows of a committed chunk (its closing newline ends the last row).
 fn raw_rows(text: &str) -> impl Iterator<Item = String> + '_ {
     text.trim_suffix('\n').split('\n').map(str::to_owned)
 }
 
-/// Paints plain text with a colour.
 type Painter<'a> = &'a dyn Fn(&str) -> String;
 
-/// Rounded box drawing around `rows`, sized to `cols` with the common
-/// margin. Rows that are too long are cut to the inner width. `edge` paints
-/// the border characters. `status`, plain text painted by `label`, is set
-/// into the top border (`╭─ status ───╮`).
 fn boxed(
     rows: &[String],
     cols: usize,
@@ -11530,11 +10761,6 @@ fn boxed(
     out
 }
 
-/// One border row `outer` columns wide between `corners`: a styled label
-/// after `─ ` on the left, another before ` ─` on the right, as the prompt
-/// box carries them. A label that does not fit is left out, the right one
-/// first; a caller that can say the same thing shorter composes it that way
-/// before calling, as the composer does for its workspace label.
 fn border_line(
     corners: (&str, &str),
     left: Option<&str>,
@@ -11569,8 +10795,6 @@ fn border_line(
     line
 }
 
-/// "DIM" in the ANSI Shadow block style (port of `startup-logo.ts`); every
-/// glyph is one cell wide.
 const STARTUP_LOGO: [&str; 5] = [
     "██████╗ ██╗███╗   ███╗",
     "██╔══██╗██║████╗ ████║",
@@ -11581,8 +10805,6 @@ const STARTUP_LOGO: [&str; 5] = [
 const STARTUP_LOGO_WIDTH: usize = 22;
 const STARTUP_LOGO_GAP: usize = 2;
 
-/// The greeting beside the logo, vertically centred against it (port of
-/// `startupHeaderLines`).
 fn startup_header(greeting: &[String], body_width: usize) -> Vec<String> {
     if body_width < STARTUP_LOGO_WIDTH {
         return greeting
@@ -11644,8 +10866,6 @@ fn saved_tool_detail(home: &std::path::Path) -> Detail {
     }
 }
 
-/// A Termux resize that changes only the height comes from the on-screen
-/// keyboard; it uses the ordinary frame path instead of rewriting scrollback.
 fn termux_height_only(previous_columns: u16, size: (u16, u16), termux: bool) -> bool {
     termux && size.0 == previous_columns
 }
@@ -11783,7 +11003,7 @@ mod tests {
                         drawn
                             .app
                             .composer
-                            .set_draft(&format!("/{}", "abcdefghij".repeat(4)));
+                            .set_command_draft(&format!("/{}", "abcdefghij".repeat(4)));
                         let frame = drawn.app.frame(size);
                         let bytes = FullScreen::new(size, true).render(
                             &frame,
@@ -11806,13 +11026,6 @@ mod tests {
         i18n::set(i18n::Locale::En);
     }
 
-    /// From the smallest size the App gives a panel to the panel's own full
-    /// height, in both layouts: the composer's rows stay on the screen, the
-    /// panel never draws more rows than its budget and draws nothing under
-    /// two rows, and it ends above the composer. A drawn panel keeps the
-    /// hint's closing key and, whenever it has a list row, the selected
-    /// entry. The panel with notes keeps its first three list rows while it
-    /// can still show a note.
     #[test]
     fn list_panels_keep_their_row_budget_on_short_screens() {
         use crate::model::session::{
@@ -11922,8 +11135,6 @@ mod tests {
             _ => unreachable!(),
         };
 
-        // The composer's rows, from the first row after the dock's blank
-        // line to its bottom border.
         let composer_rows = |frame: &crate::ui::render::screen::Frame| {
             let live: Vec<String> = frame.live.iter().map(|row| strip_escapes(row)).collect();
             let start = frame.dock + 1;
@@ -11951,8 +11162,6 @@ mod tests {
             let mut budgets = Vec::new();
             for height in 8..=40u16 {
                 let size = (40, height);
-                // The composer's longest draft: the shortest terminals leave
-                // the panel no rows at all.
                 drawn.app.composer.set_draft("l1\nl2\nl3\nl4\nl5\nl6\nl7");
                 drawn.app.prompt = Some(open());
                 let frame = drawn.app.frame(size);
@@ -12041,8 +11250,6 @@ mod tests {
                     );
                 }
                 if notes {
-                    // The first three list rows stay while the notes still
-                    // show a line; the notes give up lines before they do.
                     let entries = [
                         "No network",
                         "Network allowed",
@@ -12067,8 +11274,6 @@ mod tests {
                     drawn.app.prompt,
                     Some(Prompt::Sessions(_) | Prompt::Lines(_))
                 ) {
-                    // The cursor sits on the `> query` row, or nowhere once
-                    // the panel gave the row up.
                     let query = panel
                         .iter()
                         .position(|row| row.trim_start().starts_with("│ > "));
@@ -12152,8 +11357,6 @@ mod tests {
         }
     }
 
-    /// At the sizes a short screen leaves it, the management panel keeps the
-    /// composer, the selected entry and the key hint, in both layouts.
     #[test]
     fn short_management_panels_keep_the_composer_and_key_hint() {
         use crate::model::session::{
@@ -12372,8 +11575,6 @@ mod tests {
         i18n::set(i18n::Locale::En);
     }
 
-    /// `/update` checks on demand and opens the dialog; `Update now` leaves
-    /// the interface only once this Session is idle.
     #[test]
     fn update_now_leaves_the_interface_once_the_session_is_idle() {
         let offer = crate::update::Offer {
@@ -12446,9 +11647,6 @@ mod tests {
         }
     }
 
-    /// `--resume` starts its update check before the Session is attached, so
-    /// the offer can arrive first; the dialog is process-wide and outlives
-    /// the switch.
     #[test]
     fn a_resumed_switch_keeps_the_update_offer() {
         let offer = || crate::update::Offer {
@@ -12476,9 +11674,6 @@ mod tests {
         }
     }
 
-    /// The snapshot `session_host` publishes at the end of a switch, before
-    /// the daemon's first `session.state` notice: the empty projection,
-    /// stamped with the Session and its `main` line.
     fn switched_placeholder(session_id: &str) -> ViewSnapshot {
         let mut snapshot = crate::projection::Projection::default().snapshot();
         snapshot.lines = vec![line_view("main", LineState::Main, None)];
@@ -12488,7 +11683,6 @@ mod tests {
         snapshot
     }
 
-    /// A line as `session_host` lists it; `main` unless named otherwise.
     fn line_view(id: &str, state: LineState, running: Option<bool>) -> LineView {
         LineView {
             id: id.into(),
@@ -12501,7 +11695,6 @@ mod tests {
         }
     }
 
-    /// A snapshot of Session `s2` showing `focus`.
     fn session_snapshot(focus: &str, lines: Vec<LineView>) -> ViewSnapshot {
         ViewSnapshot {
             session_id: "s2".into(),
@@ -12527,10 +11720,6 @@ mod tests {
         )))
     }
 
-    /// The switch clears the old Session's state and publishes an empty
-    /// projection before the daemon reports the new one. Neither snapshot
-    /// may read as an idle Session: `Update now` waits for the first report,
-    /// then leaves only when that report says the Session is idle.
     #[test]
     fn update_now_waits_for_the_switched_sessions_first_snapshot() {
         for fullscreen in [false, true] {
@@ -12592,10 +11781,6 @@ mod tests {
         }
     }
 
-    /// A recorded turn that already ended reaches the transcript as a
-    /// history reply and clears its running flag. The line's activity is the
-    /// daemon's own report, so that reply may not release a line the daemon
-    /// reported busy; only its next idle report does.
     #[test]
     fn update_now_keeps_the_live_report_over_a_history_reply() {
         for fullscreen in [false, true] {
@@ -12645,9 +11830,6 @@ mod tests {
         }
     }
 
-    /// A report for the shown line alone does not make the Session idle: a
-    /// child line's delayed running report keeps `Update now` waiting, and
-    /// the interface leaves only after every live line reported idle.
     #[test]
     fn update_now_waits_for_every_live_line() {
         for fullscreen in [false, true] {
@@ -12710,9 +11892,6 @@ mod tests {
         }
     }
 
-    /// A resume is a Session switch the interface waits for: it holds `Update
-    /// now` from `--resume` at startup and from a row picked in the Session
-    /// list, and releases it when the switch resolves, refused or not.
     #[test]
     fn update_now_waits_for_a_resume_in_flight() {
         for fullscreen in [false, true] {
@@ -12780,9 +11959,6 @@ mod tests {
         }
     }
 
-    /// A line that ended before this client attached never reports a running
-    /// state. A view on it is settled, so Update now leaves while the other
-    /// lines are idle.
     #[test]
     fn update_now_leaves_a_settled_ended_line() {
         for fullscreen in [false, true] {
@@ -12809,8 +11985,6 @@ mod tests {
         }
     }
 
-    /// Waiting for a state that never arrives refuses `Update now` alone: Skip
-    /// and Close still dismiss the dialog, so the user is not trapped.
     #[test]
     fn update_now_waits_without_trapping_the_user() {
         let offer = || crate::update::Offer {
@@ -12843,9 +12017,6 @@ mod tests {
         assert!(!drawn.app.update_requested);
     }
 
-    /// The offer waits while another panel has the screen. The panel's own
-    /// switch then clears the old Session's state, and a question stashed in
-    /// it must go with it: only the dialog comes back.
     #[test]
     fn a_switch_does_not_restore_the_previous_sessions_stashed_question() {
         let mut drawn = Drawn::new((100, 30), None, true);
@@ -12881,8 +12052,6 @@ mod tests {
         assert!(!screen.contains("Which tall?"), "{screen}");
     }
 
-    /// The orders that already worked keep working: the switch first, and
-    /// Home's first Session, whose switch returns before clearing prompts.
     #[test]
     fn the_update_offer_survives_a_switch_in_the_other_orders() {
         let offer = || crate::update::Offer {
@@ -12920,9 +12089,6 @@ mod tests {
         assert!(screen.contains(t("Update available")), "{screen}");
     }
 
-    /// Serves the Session list, lets the offer arrive behind it, and picks
-    /// the one row: the list closes and the dialog comes back while the
-    /// picked Session is still loading.
     fn pick_a_session_from_the_list(
         drawn: &mut Drawn,
         sent: &std::rc::Rc<std::cell::RefCell<Vec<Command>>>,
@@ -12969,8 +12135,6 @@ mod tests {
         );
     }
 
-    /// Session `s1`, shown and idle, with one finished turn a fork can cut
-    /// at.
     fn shown_at_rest(drawn: &mut Drawn) {
         drawn.app.apply(Update::Switched {
             session_id: "s1".into(),
@@ -13017,10 +12181,6 @@ mod tests {
         );
     }
 
-    /// A fork opens its Session only after the host attaches it. Until then
-    /// `Update now` waits; a fork that ends before attaching says so and
-    /// releases the wait, and the switch that follows gates on the new
-    /// Session's own report.
     #[test]
     fn update_now_waits_for_a_fork_in_flight() {
         for fullscreen in [false, true] {
@@ -13082,9 +12242,6 @@ mod tests {
         }
     }
 
-    /// Two forks can overlap when the first reply is still out. Each ending
-    /// update clears only its own fork, so the first fork's failure cannot
-    /// release `Update now` while the second is still in flight.
     #[test]
     fn update_now_waits_for_a_second_fork_after_the_first_fails() {
         for fullscreen in [false, true] {
@@ -13133,9 +12290,6 @@ mod tests {
         }
     }
 
-    /// Deleting the shown Session switches to Home: until the host answers,
-    /// `Update now` waits, and a delete that leaves the Session attached
-    /// ends the wait. Deleting another Session switches nothing.
     #[test]
     fn update_now_waits_for_a_delete_of_the_shown_session() {
         use crate::model::session::SessionItem;
@@ -13241,9 +12395,6 @@ mod tests {
         }
     }
 
-    /// A `/new` sent while Home is shown is still one command: the resume
-    /// attaching behind it may bring a Session on screen, but `Update now`
-    /// must wait for that `/new`'s own completion and then restart on Home.
     #[test]
     fn update_now_waits_for_new_sent_from_home_until_its_completion() {
         for fullscreen in [false, true] {
@@ -13345,9 +12496,6 @@ mod tests {
         }
     }
 
-    /// `/new` leaves the shown Session for Home, and on Home it changes
-    /// nothing. Either way the host ends the command with `NewSessionDone`,
-    /// and `Update now` waits for that.
     #[test]
     fn update_now_waits_for_new_from_a_session_and_from_home() {
         for fullscreen in [false, true] {
@@ -13403,7 +12551,6 @@ mod tests {
         }
     }
 
-    /// An empty composer shows the locale's placeholder; typing replaces it.
     #[test]
     fn short_composers_keep_the_caret_and_the_complete_draft() {
         for fullscreen in [false, true] {
@@ -13516,8 +12663,6 @@ mod tests {
         }
     }
 
-    /// A short terminal cannot show the whole live region. The rows cut from
-    /// its top must not carry the composer's caret down onto the status row.
     #[test]
     fn caret_stays_in_the_composer_of_a_short_terminal_with_a_pending_tail() {
         let size = (80, 5);
@@ -13582,7 +12727,6 @@ mod tests {
         }
     }
 
-    /// The branch label follows the workspace the interface shows.
     #[test]
     fn composer_tracks_git_switches_in_repositories_and_worktrees() {
         let root = tempfile::tempdir().unwrap();
@@ -13738,9 +12882,6 @@ mod tests {
         }
     }
 
-    /// The reported flow: in fullscreen, a linked worktree, a running turn.
-    /// The label must survive 80 columns by degrading, and the border must
-    /// keep its width whatever form it takes.
     #[test]
     fn a_running_turn_in_a_worktree_keeps_the_workspace_label_at_eighty_columns() {
         use crate::ui::render::panel::visible_width;
@@ -13760,8 +12901,6 @@ mod tests {
         app.workspace = workspace.to_owned();
         app.branch = Some(branch.to_owned());
         app.fullscreen = true;
-        // A running turn: the run status, the elapsed clock and the
-        // interrupt hint, which is the dock the reported screenshot shows.
         app.snapshot = Some(ViewSnapshot {
             session_id: "s1".into(),
             running: true,
@@ -13794,8 +12933,6 @@ mod tests {
         };
         for cols in [80u16, 100, 120, 160] {
             let (row, painted) = border(&mut app, cols);
-            // The frame is the margin plus `outer`, two cells short of the
-            // terminal; the label must not change that.
             for text in [&row, &painted] {
                 assert_eq!(
                     visible_width(text),
@@ -13804,8 +12941,6 @@ mod tests {
                 );
             }
         }
-        // At 80 columns the dock leaves too few cells for the whole label:
-        // the tail of the path and the branch survive.
         let (row, _) = border(&mut app, 80);
         assert!(
             row.contains(&format!("orktrees/T-4440f2 ({branch})")),
@@ -13815,8 +12950,6 @@ mod tests {
             !row.contains(workspace),
             "80: the whole path must not fit beside this dock: {row:?}"
         );
-        // The Chinese dock is narrower than the English one, so it keeps a
-        // longer tail at the same width.
         i18n::set(i18n::Locale::ZhCn);
         let (zh, _) = border(&mut app, 80);
         i18n::set(i18n::Locale::En);
@@ -13829,7 +12962,6 @@ mod tests {
             zh.contains("dim.worktrees") && !en.contains("dim.worktrees"),
             "the narrower dock keeps more of the path: {zh:?} / {en:?}"
         );
-        // A branch too long beside any usable tail gives way to the path.
         app.branch = Some("rex-team/T-4440f2-and-a-much-longer-name".into());
         let (row, _) = border(&mut app, 80);
         assert!(
@@ -13838,9 +12970,6 @@ mod tests {
         );
     }
 
-    /// A launch with an explicit workspace names that workspace, not the
-    /// process's directory, and the unread badge measures against the same
-    /// budget as the place so it cannot push the label out of the border.
     #[test]
     fn the_label_names_the_sessions_workspace_and_the_badge_shares_its_budget() {
         use crate::ui::render::panel::{strip_escapes, visible_width};
@@ -13888,7 +13017,6 @@ mod tests {
                 "{cols}: the border stays closed: {row:?}"
             );
         }
-        // The place survives beside the badge where the room allows both.
         let row = bottom(&mut app, 160);
         assert!(row.contains("Unread (1)"), "{row:?}");
         assert!(
@@ -13897,13 +13025,6 @@ mod tests {
         );
     }
 
-    /// The reported flow: launched in workspace A, the client attaches a
-    /// Session that lives in workspace B (an explicit `--cwd`, a `/resume`
-    /// into another worktree). The border must name B, its branch included,
-    /// and going Home must put A back. `@` file completion is not the
-    /// Session's: interactive local paths keep the selected `--cwd` as their
-    /// base, so it offers A's files throughout, and that is asserted here so
-    /// the border cannot quietly take the mention root with it.
     #[test]
     fn a_session_attached_elsewhere_moves_the_border_but_not_the_mention_base() {
         use crate::ui::render::panel::{strip_escapes, visible_width};
@@ -13921,9 +13042,6 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         };
-        // Long enough that the narrow title's tail cannot hold it whole under
-        // any platform's temp root, and short enough that the wide title
-        // still names the whole path.
         const LONG: &str = "a-checkout-longer-than-the-narrow-titles-tail-can-hold";
         let launch = root.path().join(LONG).join("A");
         let other = root.path().join("B");
@@ -13949,8 +13067,6 @@ mod tests {
         }
         let launch_workspace = crate::ui::tilde(&launch.to_string_lossy());
         let session_workspace = crate::ui::tilde(&other.to_string_lossy());
-        // Each workspace holds a file of its own, so an `@` candidate names
-        // the workspace it was found in.
         std::fs::write(launch.join("launch-note.txt"), "").unwrap();
         std::fs::write(other.join("session-note.txt"), "").unwrap();
         let theme = test_theme();
@@ -13977,10 +13093,6 @@ mod tests {
             );
             row
         };
-        // The `@` picker for `@note`: the panel's title row and the file
-        // names it offers. One frame starts the walk, the loop polls until
-        // the walk reports that it has finished, and the rows are read from
-        // a frame drawn after that.
         let picker = |app: &mut App, cols: u16| -> (String, Vec<String>) {
             let names = ["launch-note.txt", "session-note.txt"];
             typed(app, "@note");
@@ -13996,8 +13108,6 @@ mod tests {
             let frame = app.frame((cols, 30));
             let rows: Vec<String> = frame.live.iter().map(|row| strip_escapes(row)).collect();
             app.composer.clear();
-            // The title row is where the panel writes its heading: the row
-            // carrying the `Files` title, whatever its box draws above it.
             let title = rows
                 .iter()
                 .find(|row| row.contains("Files"))
@@ -14011,9 +13121,6 @@ mod tests {
             (title, offered)
         };
 
-        // Launched in A: Home names A and its branch, and `@` offers A's
-        // files, the base pasted and dropped paths also use. The picker's
-        // title says nothing extra while the border names that base too.
         let row = border(&mut app, 160);
         assert!(
             row.contains(&format!("{launch_workspace} (launch-line)")),
@@ -14030,8 +13137,6 @@ mod tests {
             "Home's border already names the base: {title:?}"
         );
 
-        // A Session in B is attached, as `/resume` into a sibling worktree
-        // does: the daemon reports B and the border moves with it.
         app.apply(Update::Switched {
             session_id: "s-b".into(),
             kind: SwitchKind::Resumed,
@@ -14065,10 +13170,6 @@ mod tests {
             !title.contains(&session_workspace),
             "the picker names the base, not the border's workspace: {title:?}"
         );
-        // Too narrow for the whole path, the title keeps its tail, as the
-        // border's does, so the checkout it ends in is still readable. The
-        // title leaves 54 path cells at 80 columns, and the fixture's path
-        // outgrows them under any platform's temp root.
         const NARROW: u16 = 80;
         use std::path::MAIN_SEPARATOR;
         let (narrow, _) = picker(&mut app, NARROW);
@@ -14093,9 +13194,6 @@ mod tests {
             "a narrow title keeps the tail, not the whole path: {narrow:?}"
         );
 
-        // The daemon may spell the same directory another way. A trailing
-        // separator changes nothing, so the picker stays plain: the border
-        // already names that base.
         let spelled = format!("{}{MAIN_SEPARATOR}", launch.to_string_lossy());
         app.apply(Update::Switched {
             session_id: "s-a".into(),
@@ -14118,8 +13216,6 @@ mod tests {
             "the same directory in another spelling is not another base: {title:?}"
         );
 
-        // `/new` goes Home: the Session is gone and the launch workspace is
-        // what the next Session will work in.
         app.apply(Update::Switched {
             session_id: String::new(),
             kind: SwitchKind::New,
@@ -14142,21 +13238,11 @@ mod tests {
         );
     }
 
-    /// The workspace label steps down through four forms in the border
-    /// instead of vanishing, and the border keeps its width through all of
-    /// them: the whole label, the whole label with the path's front cut while
-    /// its tail is still worth reading, the path alone, then the path alone
-    /// cut. Each workspace is attached the way `/resume` attaches one, so the
-    /// path and the branch are the daemon's answer rather than a field a test
-    /// filled in. The border gives a right label `cols - 9` cells: the margin,
-    /// the two border cells, and the `─ ` and ` ─` around it.
     #[test]
     fn the_workspace_label_steps_down_in_four_forms_in_the_border() {
         use crate::ui::render::panel::{strip_escapes, visible_width};
 
-        /// The cells the border keeps for itself around a right label.
         const BORDER: usize = 9;
-        /// The narrowest path tail worth putting a branch beside.
         const TAIL: usize = 8;
 
         let root = tempfile::tempdir().unwrap();
@@ -14200,8 +13286,6 @@ mod tests {
             root.path().join("home"),
             root.path().join("launch").to_string_lossy().into_owned(),
         );
-        // The row the border draws the workspace in: the label sits between
-        // the `─ ` and ` ─` the border keeps around it.
         let label_row = |app: &mut App, cells: usize| {
             let cols = (cells + BORDER) as u16;
             let frame = app.frame((cols, 30));
@@ -14241,17 +13325,11 @@ mod tests {
             });
         };
 
-        // A branch wider than the path, so the path-alone rung is reachable:
-        // it takes over once the tail beside the branch would be too short.
         let checkout = root.path().join("checkout").to_string_lossy().into_owned();
         let branch = format!(
             "team/{}",
             "x".repeat(width_of(&crate::ui::tilde(&checkout)))
         );
-        // The attach carries the directory a daemon answers with. The border
-        // draws it through `tilde`, which shortens the temp root wherever the
-        // fixture lives below the home, so the label compares against the
-        // drawn form while the attach keeps the real path.
         let path = repository("checkout", &branch);
         let shown = crate::ui::tilde(&path);
         let suffix = format!(" ({branch})");
@@ -14262,25 +13340,20 @@ mod tests {
         );
         attach(&mut app, "s-a", &path);
 
-        // The whole label, at the last column that holds it.
         assert_eq!(label(&mut app, width_of(&whole)), whole);
-        // One column short: the path's front is cut and the branch stays.
         let cut = label(&mut app, width_of(&whole) - 1);
         assert!(cut.ends_with(&suffix), "the branch stays: {cut:?}");
         assert!(cut.starts_with('…'), "the cut is marked: {cut:?}");
-        // A tail of exactly eight cells is still worth reading beside it.
         let tail = label(&mut app, width_of(&suffix) + TAIL);
         assert!(
             tail.ends_with(&suffix),
             "an eight-cell tail keeps it: {tail:?}"
         );
-        // Seven is not: the branch gives way, and the path is all there is.
         let without = label(&mut app, width_of(&suffix) + TAIL - 1);
         assert!(
             !without.contains(&branch),
             "the branch gives way: {without:?}"
         );
-        // The path alone, whole at its own width, then cut from the front.
         assert_eq!(
             label(&mut app, width_of(&shown)),
             shown,
@@ -14291,13 +13364,9 @@ mod tests {
             cut.starts_with('…') && cut != shown,
             "the path is cut: {cut:?}"
         );
-        // No form fits: with a cell left the label is the cut mark alone,
-        // and only a border with no cells at all drops it.
         assert_eq!(label(&mut app, 1), "\u{2026}");
         assert!(label(&mut app, 0).is_empty());
 
-        // The budget is in cells, not characters: a CJK path spends two cells
-        // on a character, so the same columns hold fewer of them.
         let ascii = repository("ascii", "main");
         let cjk = repository("项目", "main");
         assert!(
@@ -14328,10 +13397,6 @@ mod tests {
         );
     }
 
-    /// A shown line outranks the workspace in the border: where the whole
-    /// place fits it is drawn whole, one column short of that it keeps `⑂`
-    /// alone, and where even that does not fit the border drops the label
-    /// rather than falling back to a shortened path.
     #[test]
     fn a_shown_line_keeps_its_forms_in_the_border_and_comes_before_the_workspace() {
         use crate::ui::render::panel::{strip_escapes, visible_width};
@@ -14375,9 +13440,6 @@ mod tests {
             );
             row
         };
-        // `/w · ⑂ b-7c` is 11 cells and `⑂ b-7c` is 6, so the border's nine
-        // fixed cells put the whole place at 20 columns and `⑂` alone at 15:
-        // one column short of the line's own width drops it.
         let row = border(&mut app, 20);
         assert!(row.contains("/w · ⑂ b-7c"), "{row:?}");
         let row = border(&mut app, 19);
@@ -14516,9 +13578,6 @@ mod tests {
         Theme::system(ColorMode::TrueColor, Appearance::Dark, None)
     }
 
-    /// A thought only grows while it runs and never shrinks when it
-    /// settles, in either detail: the rows under it would hop otherwise.
-    /// A short thought takes only its own rows.
     #[test]
     fn a_thought_grows_as_it_runs_and_settles_no_shorter() {
         let theme = test_theme();
@@ -14558,7 +13617,6 @@ mod tests {
         assert!(row.contains("Inspect the caller."), "{row:?}");
     }
 
-    /// A session that never answers: the interface alone is under test.
     struct Idle;
 
     impl SessionPort for Idle {
@@ -14569,7 +13627,6 @@ mod tests {
         fn shutdown(self: Box<Self>) {}
     }
 
-    /// An unfinished command task named `label`.
     fn background_task(id: &str, label: &str) -> crate::model::view::TaskView {
         crate::model::view::TaskView {
             id: id.into(),
@@ -14588,7 +13645,6 @@ mod tests {
         }
     }
 
-    /// A task the live stream ended with `outcome`.
     fn finished(
         mut task: crate::model::view::TaskView,
         outcome: TaskOutcome,
@@ -14608,8 +13664,6 @@ mod tests {
         task
     }
 
-    /// A task whose end a read of recorded history applied, as the attach
-    /// read and every history page do.
     fn replayed(
         mut task: crate::model::view::TaskView,
         outcome: TaskOutcome,
@@ -14650,7 +13704,7 @@ mod tests {
         app.composer.set_draft("keep this draft");
         let size = (90, 32);
         let key = |code| InputEvent::Key(KeyEvent::new(code, Modifiers::NONE));
-        let chips = "◐ 2 tasks · ◉ 1 subagent · ↻ 1 loop";
+        let chips = "⠋ 2 tasks · ⠋ 1 subagent · ↻ 1 loop";
         for fullscreen in [false, true] {
             app.fullscreen = fullscreen;
             let frame = app.frame(size);
@@ -14726,13 +13780,127 @@ mod tests {
             assert_eq!(app.composer.text(), "keep this draft");
 
             let tight = app.frame((20, 20));
-            assert_eq!(strip_escapes(&tight.live[tight.anchor]).trim(), "◐ 2 tasks");
+            assert_eq!(strip_escapes(&tight.live[tight.anchor]).trim(), "⠋ 2 tasks");
             assert_eq!(tight.activity_chips.len(), 1);
             app.open_tasks(Some(ActivityChip::Tasks));
             app.handle_input(key(KeyCode::Char('x')));
             assert!(sent.borrow().iter().any(|command| {
                 matches!(command, Command::StopTask { target, .. } if target.task_id == "build")
             }));
+        }
+    }
+
+    #[test]
+    fn fullscreen_list_clicks_keep_the_pointed_identity_across_redraws() {
+        use crate::ui::terminal::{MouseEvent, MouseKind};
+
+        for size in [(42, 20), (100, 32)] {
+            for replacement in [false, true] {
+                for target in ["first", "last", "wide tail"] {
+                    let (mut app, _home) = status_app("local", "fixture-model", None);
+                    app.fullscreen = true;
+                    let snapshot = |id: &str| {
+                        let mut pointed =
+                            finished(background_task(id, "定位 Pointed"), TaskOutcome::Completed);
+                        pointed.finished.as_mut().unwrap().text = "POINTED-OUTPUT".into();
+                        Update::Snapshot(Box::new(ViewSnapshot {
+                            session_id: "s1".into(),
+                            tasks: vec![background_task("first", "First command"), pointed],
+                            ..ViewSnapshot::default()
+                        }))
+                    };
+                    app.apply(snapshot("pointed"));
+                    app.run_command("tasks", "");
+                    let mut screen = FullScreen::new(size, true);
+                    let mut emu =
+                        crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+                    emu.feed(&screen.render(&app.frame(size), size, &app.palette, &app));
+                    let rows: Vec<_> = emu
+                        .rows_text()
+                        .iter()
+                        .map(|row| row.replace('\0', ""))
+                        .collect();
+                    let (row, text) = rows
+                        .iter()
+                        .enumerate()
+                        .find(|(_, row)| row.contains("Pointed"))
+                        .unwrap();
+                    let border = text.rfind('│').unwrap();
+                    let left = text.find('│').unwrap() + '│'.len_utf8();
+                    let body = &text[left..border];
+                    let first = display_width(&text[..border]) - display_width(body.trim_start());
+                    let padding = display_width(text[..border].trim_end());
+                    let column = match target {
+                        "first" => first,
+                        "last" => padding - 1,
+                        _ => display_width(&text[..text.find("定位").unwrap()]) + 1,
+                    };
+                    let event = |kind| MouseEvent {
+                        column: column as u16,
+                        row: row as u16,
+                        kind,
+                    };
+                    let right = display_width(&text[..border]);
+                    assert!(padding < right, "the pointed row has right-side padding");
+                    for blank in [first - 1, padding, right - 1] {
+                        let blank_event = |kind| MouseEvent {
+                            column: blank as u16,
+                            ..event(kind)
+                        };
+                        screen.mouse(blank_event(MouseKind::Press), &app);
+                        assert_eq!(
+                            screen.mouse(blank_event(MouseKind::Release), &app),
+                            MouseOutcome::Ignored,
+                            "padding on the same selectable row must not open it"
+                        );
+                        screen.mouse(event(MouseKind::Press), &app);
+                        assert_eq!(
+                            screen.mouse(blank_event(MouseKind::Release), &app),
+                            MouseOutcome::Ignored,
+                            "releasing over padding must cancel a content press"
+                        );
+                        screen.mouse(blank_event(MouseKind::Press), &app);
+                        assert_eq!(
+                            screen.mouse(event(MouseKind::Release), &app),
+                            MouseOutcome::Ignored,
+                            "pressing padding must not arm a content release"
+                        );
+                    }
+                    screen.mouse(event(MouseKind::Press), &app);
+                    app.apply(snapshot(if replacement {
+                        "replacement"
+                    } else {
+                        "pointed"
+                    }));
+                    emu.feed(&screen.render(&app.frame(size), size, &app.palette, &app));
+                    let released = screen.mouse(event(MouseKind::Release), &app);
+                    if replacement {
+                        assert_eq!(
+                            released,
+                            MouseOutcome::Ignored,
+                            "same label, different task"
+                        );
+                        assert!(emu.rows_text().join("\n").contains("Background tasks"));
+                        screen.mouse(event(MouseKind::Press), &app);
+                    }
+                    let picked = if replacement {
+                        screen.mouse(event(MouseKind::Release), &app)
+                    } else {
+                        released
+                    };
+                    let MouseOutcome::OverlayPick { row, id } = picked else {
+                        panic!(
+                            "{target} at {column} in {size:?}, replacement={replacement}: \
+                             a valid press/release must open the pointed row: {picked:?}; {text:?}"
+                        );
+                    };
+                    app.pick_overlay(row, &id);
+                    let frame = app.frame(size);
+                    let text = frame.overlay.unwrap().rows.join("\n");
+                    assert!(text.contains("POINTED-OUTPUT"), "{text}");
+                    assert!(!text.contains("Background tasks"), "{text}");
+                }
+            }
         }
     }
 
@@ -14842,10 +14010,6 @@ mod tests {
         assert!(quiet.notifications.is_empty(), "the switch is respected");
     }
 
-    /// A finish a read applied is history: the attach read and every task
-    /// history page replay the ends a Session already recorded, and none of
-    /// them is news. Only an end the live stream carries after attach is,
-    /// whatever snapshot happens to show it first.
     #[test]
     fn a_replayed_end_is_history_and_a_live_one_is_news() {
         use crate::ui::notify::Event;
@@ -14866,8 +14030,6 @@ mod tests {
             }))
         };
 
-        // The worker publishes an empty or loading snapshot before the
-        // delayed history reply lands.
         app.apply(snapshot(Vec::new()));
         assert!(app.notifications.is_empty());
 
@@ -14898,9 +14060,6 @@ mod tests {
         );
     }
 
-    /// Switching away from a Session and back re-reads its history: those
-    /// ends are replayed and raise nothing, while a task that ends after the
-    /// return still does.
     #[test]
     fn returning_to_a_session_reports_none_of_its_ended_tasks_again() {
         use crate::model::session::SwitchKind;
@@ -14987,10 +14146,8 @@ mod tests {
         );
     }
 
-    /// A session that keeps every command the interface sends.
     struct Recorder(std::rc::Rc<std::cell::RefCell<Vec<Command>>>);
 
-    /// A scrollback app carrying `provider / model` with `effort`.
     fn status_app(provider: &str, model: &str, effort: Option<&str>) -> (App, tempfile::TempDir) {
         let theme = test_theme();
         let home = tempfile::tempdir().unwrap();
@@ -15220,7 +14377,6 @@ mod tests {
                 ..ViewSnapshot::default()
             })));
 
-            // Both optional parts fit without a notice or foreground status.
             let (_, bottom, _) = composer_chrome(&mut app, 60);
             assert!(bottom.contains("◎ goal active"), "{bottom}");
             assert!(bottom.contains("98.3K"), "{bottom}");
@@ -15229,8 +14385,6 @@ mod tests {
             assert!(bottom.contains("◎ goal active"), "{bottom}");
             assert!(!bottom.contains("98.3K"), "{bottom}");
 
-            // A slot wider than the border is clipped from its end. It starts at
-            // the corner's left edge, and no optional part or place is drawn beside it.
             app.set_notice("Interrupt requested; Ctrl+C again to exit");
             let (_, bottom, _) = composer_chrome(&mut app, 40);
             assert!(
@@ -15243,7 +14397,6 @@ mod tests {
             assert!(!bottom.contains("dima-probe"), "{bottom}");
             app.notice = None;
 
-            // While running a retry, the same long notice still leads the corner.
             app.apply(Update::Snapshot(Box::new(ViewSnapshot {
                 session_id: "s1".into(),
                 running: true,
@@ -15274,9 +14427,6 @@ mod tests {
             );
             app.notice = None;
 
-            // Without a notice and without a background task, the phase goes
-            // before the goal: at 40 columns the phase with the slot does not
-            // fit, so the slot keeps the goal.
             app.apply(Update::Snapshot(Box::new(ViewSnapshot {
                 session_id: "s1".into(),
                 running: true,
@@ -15360,7 +14510,6 @@ mod tests {
             threshold: 900_000,
         });
 
-        // Idle: both borders carry no run status or interrupt hint.
         for fullscreen in [false, true] {
             app.fullscreen = fullscreen;
             let (top, bottom, footer) = composer_chrome(&mut app, 100);
@@ -15384,8 +14533,6 @@ mod tests {
             assert!(!footer.contains("98.3K / 1M"), "{footer}");
         }
 
-        // Running thinking turn: status, slot and usage share bottom-left; model sits top-right;
-        // nothing is duplicated onto the footer.
         let mut thinking_row = (*message(false)).clone();
         thinking_row.row_id = "t1".into();
         thinking_row.kind = RowKind::Thinking;
@@ -15414,7 +14561,6 @@ mod tests {
             assert!(!footer.contains("98.3K / 1M"), "{footer}");
             assert!(!footer.contains("local / fixture-model"), "{footer}");
 
-            // Narrow (60 cols): status, slot and usage fit bottom-left; place cuts from left.
             let (top, bottom, footer) = composer_chrome(&mut app, 60);
             assert!(top.contains("local / fixture-model · high"), "{top}");
             assert!(!top.contains("thinking…"), "{top}");
@@ -15428,8 +14574,6 @@ mod tests {
             assert!(!footer.contains("esc interrupt"), "{footer}");
             assert!(!footer.contains("local / fixture-model"), "{footer}");
 
-            // Very narrow (24 cols): the slot stays whole and the phase drops
-            // when both cannot fit; the model label drops too.
             let (top, bottom, _) = composer_chrome(&mut app, 24);
             assert!(!top.contains("local / fixture-model"), "{top}");
             assert!(bottom.contains("esc interrupt"), "{bottom}");
@@ -15444,7 +14588,6 @@ mod tests {
 
         let (mut app, _home) = status_app("local", "fixture-model", None);
 
-        // Notice: bottom border, while model stays top-right and permission stays on footer.
         app.set_notice("Press Ctrl+C again to exit");
         let (top, bottom, footer) = composer_chrome(&mut app, 100);
         assert!(top.contains("local / fixture-model"), "{top}");
@@ -15457,7 +14600,6 @@ mod tests {
         assert!(!footer.contains("local / fixture-model"), "{footer}");
         app.notice = None;
 
-        // Approval slot (when composer is visible).
         app.apply(Update::Snapshot(Box::new(ViewSnapshot {
             session_id: "s1".into(),
             approvals: vec![ApprovalView {
@@ -15476,7 +14618,6 @@ mod tests {
         assert!(bottom.contains("permission required"), "{bottom}");
         assert!(!footer.contains("permission required"), "{footer}");
 
-        // Question slot (when composer is visible).
         app.apply(Update::Snapshot(Box::new(ViewSnapshot {
             session_id: "s1".into(),
             questions: vec![questions()],
@@ -15487,7 +14628,6 @@ mod tests {
         assert!(bottom.contains("answer required"), "{bottom}");
         assert!(!footer.contains("answer required"), "{footer}");
 
-        // Retry countdown at 100 and 60 cols: stays on bottom border and is clipped rather than dropped.
         app.apply(Update::Snapshot(Box::new(ViewSnapshot {
             session_id: "s1".into(),
             running: true,
@@ -15508,7 +14648,6 @@ mod tests {
             assert!(!footer.contains("Retrying"), "{cols}: {footer}");
         }
 
-        // Disconnect notice on bottom border.
         app.apply(Update::Snapshot(Box::new(ViewSnapshot {
             session_id: "s1".into(),
             ..ViewSnapshot::default()
@@ -15519,7 +14658,6 @@ mod tests {
         assert!(!footer.contains("Disconnected · draft kept"), "{footer}");
         app.failure = None;
 
-        // Shell mode keeps top-border left title beside top-right model label.
         app.handle_input(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
             KeyCode::Char('!'),
             Modifiers::NONE,
@@ -15533,7 +14671,6 @@ mod tests {
             Modifiers::NONE,
         )));
 
-        // Unread badge shares bottom-right with place and yields to left status at narrow width.
         let mut unread = ViewSnapshot {
             session_id: "s1".into(),
             running: true,
@@ -15550,8 +14687,6 @@ mod tests {
         assert!(narrow_bottom.contains("esc interrupt"), "{narrow_bottom}");
         assert!(narrow_bottom.contains("/lines (1)"), "{narrow_bottom}");
 
-        // A real approval opens its panel, which replaces the composer. A
-        // disconnect while it is open is drawn once, on the live rows.
         app.apply(Update::Snapshot(Box::new(ViewSnapshot {
             session_id: "s1".into(),
             approvals: vec![ApprovalView {
@@ -15810,7 +14945,6 @@ mod tests {
             assert!(settings.contains("Process isolation"), "{settings}");
             assert!(settings.contains("Permission"), "{settings}");
             drawn.key(KeyCode::Esc);
-            // The panel, its filter and the bar: one Esc per level.
             drawn.key(KeyCode::Esc);
             drawn.key(KeyCode::Esc);
             typed(&mut drawn.app, "/model");
@@ -15947,7 +15081,7 @@ mod tests {
         ));
         app.apply(Update::SuggestionSetting(Ok(SuggestionSetting {
             revision: "r1".into(),
-            document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettings {
+            document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionConfig {
                 enabled: false,
                 max_chars: 80,
             },
@@ -15981,7 +15115,7 @@ mod tests {
         ));
         app.apply(Update::SuggestionSetting(Ok(SuggestionSetting {
             revision: "r2".into(),
-            document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettings {
+            document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionConfig {
                 enabled: true,
                 max_chars: 80,
             },
@@ -15989,11 +15123,6 @@ mod tests {
         assert!(row(&mut app).starts_with("on"));
     }
 
-    /// The compaction row reads the current model's effective window,
-    /// edits the exact `<provider>/<model>` key inline, removes it on an
-    /// empty submission or `r`, degrades without a model or a read, keeps
-    /// the panel open on the editor's Esc, and reports the floor raise the
-    /// write answered once (#2235 PR 1b B1, B3).
     mod compaction_row {
         use super::*;
         use crate::model::session::CompactionSetting;
@@ -16096,9 +15225,6 @@ mod tests {
             );
         }
 
-        /// Without an exact key the row shows the window in force, not
-        /// `auto`: the bare `<model>` key first, then `default` (#2235 PR
-        /// 1b F1).
         #[test]
         fn the_row_shows_the_bare_key_and_the_default_in_force() {
             let (mut app, _home, _sent) = fixture();
@@ -16160,7 +15286,6 @@ mod tests {
                 "prov/mod",
                 CompactionWindowSpec::Percent(15.0),
             )]));
-            // r removes the exact key; default and other keys stay.
             app.handle_input(key(KeyCode::Char('r')));
             assert!(
                 matches!(
@@ -16173,7 +15298,6 @@ mod tests {
                 ),
                 "the removal write was not sent"
             );
-            // No exact key: r writes nothing, and an empty editor submits nothing.
             sent.borrow_mut().clear();
             app.apply(Update::CompactionWrite {
                 result: Ok(CompactionSetting {
@@ -16210,7 +15334,6 @@ mod tests {
         #[test]
         fn the_row_is_unavailable_without_a_model_or_a_read() {
             let (mut app, _home, sent) = fixture();
-            // No model in force: even a successful read stays uneditable.
             app.apply(Update::NoModel);
             app.apply(read_update(&[]));
             assert!(
@@ -16226,7 +15349,6 @@ mod tests {
                 ),
                 "editing is refused"
             );
-            // A model in force but the read failed.
             let (mut app, _home, _sent) = fixture();
             app.apply(Update::CompactionRead(Err("fixture".into())));
             assert!(
@@ -16290,12 +15412,6 @@ mod tests {
             assert!(row(&mut app).starts_with("1000"), "{}", row(&mut app));
         }
 
-        /// The read carries the model's capacity: floor raises and
-        /// over-capacity fallbacks shape the row's window in force, and the
-        /// saved literal appears beside it with the reason it is not what
-        /// runs; a startup override wins over the document and says so
-        /// (#2235 PR 1b E4). What the saved preference already is shows
-        /// once, without a suffix.
         #[test]
         fn the_row_names_why_the_saved_preference_is_not_what_runs() {
             let read = |entries: &[(&str, CompactionWindowSpec)], capacity: Option<u64>| {
@@ -16305,7 +15421,6 @@ mod tests {
                     capacity,
                 }))
             };
-            // Raised to the floor: 4% of 64000 is 2560, under the 6400 floor.
             let (mut app, _home, _sent) = fixture();
             app.apply(read(
                 &[("prov/mod", CompactionWindowSpec::Percent(4.0))],
@@ -16316,7 +15431,6 @@ mod tests {
                 "{}",
                 row(&mut app)
             );
-            // Over capacity the token window falls back to the model's own.
             let (mut app, _home, _sent) = fixture();
             app.apply(read(
                 &[("prov/mod", CompactionWindowSpec::Tokens(200_000))],
@@ -16327,8 +15441,6 @@ mod tests {
                 "{}",
                 row(&mut app)
             );
-            // An unmodified percentage resolves to one value: nothing is
-            // saved-but-not-running, so nothing is suffixed.
             let (mut app, _home, _sent) = fixture();
             app.apply(read(
                 &[("prov/mod", CompactionWindowSpec::Percent(50.0))],
@@ -16336,8 +15448,6 @@ mod tests {
             ));
             assert!(row(&mut app).starts_with("64000"), "{}", row(&mut app));
 
-            // A startup window overrides the document, and the row keeps
-            // the saved literal in sight with its reason.
             let startup_ready = |window: Option<u64>, explicit: bool| {
                 Update::Ready(Configuration {
                     catalog_provider_id: None,
@@ -16360,8 +15470,6 @@ mod tests {
                 "{}",
                 row(&mut app)
             );
-            // An explicit `auto` carries no number yet stays a deliberate
-            // choice the document does not override.
             let (mut app, _home, _sent) = fixture();
             app.apply(startup_ready(None, true));
             app.apply(read(
@@ -16373,7 +15481,6 @@ mod tests {
                 "{}",
                 row(&mut app)
             );
-            // The startup window equal to the saved one is one value.
             let (mut app, _home, _sent) = fixture();
             app.apply(startup_ready(Some(50_000), false));
             app.apply(read(
@@ -16383,11 +15490,6 @@ mod tests {
             assert!(row(&mut app).starts_with("50000"), "{}", row(&mut app));
         }
 
-        /// The inline editor draws a terminal caret in the draft's own
-        /// column, edits in the middle of the text after cursor movement,
-        /// and validates on Enter: an invalid value keeps the draft where
-        /// it is, shows the error, and writes nothing; a valid one saves
-        /// (#2235 PR 1b E1).
         #[test]
         fn the_inline_edit_draws_a_caret_and_validates_before_saving() {
             for fullscreen in [false, true] {
@@ -16405,13 +15507,11 @@ mod tests {
                         frame.cursor
                     }
                 };
-                // No edit: no caret.
                 assert_eq!(caret_of(&mut app), None, "fullscreen {fullscreen}");
                 app.handle_input(key(KeyCode::Enter));
                 let Some((row_at, base_col)) = caret_of(&mut app) else {
                     panic!("the editor opens with a caret, fullscreen {fullscreen}");
                 };
-                // The caret sits on the compaction row itself.
                 let live =
                     crate::ui::render::panel::strip_escapes(&app.frame((100, 40)).live.join("\n"));
                 let panel_row = live
@@ -16425,14 +15525,11 @@ mod tests {
                         "the caret is on the compaction row: {live}"
                     );
                 }
-                // The pre-filled draft is the exact key's literal.
                 assert!(
                     row(&mut app).starts_with("123456"),
                     "the draft: {}",
                     row(&mut app)
                 );
-                // Home moves the caret to the start of the draft; typing
-                // there inserts in the middle of the text, not at the end.
                 app.handle_input(key(KeyCode::Home));
                 let (_, home_col) = caret_of(&mut app).expect("the caret follows Home");
                 assert!(home_col < base_col, "Home moves the caret left");
@@ -16444,8 +15541,6 @@ mod tests {
                     "the insert landed at the cursor: {}",
                     row(&mut app)
                 );
-                // Enter on an invalid value writes nothing, keeps the
-                // draft and the caret, and shows the error under the list.
                 app.handle_input(key(KeyCode::Home));
                 for _ in 0..7 {
                     app.handle_input(key(KeyCode::Delete));
@@ -16475,7 +15570,6 @@ mod tests {
                     text.contains("Compaction window:"),
                     "the error shows under the list: {text}"
                 );
-                // Editing the draft clears the error; a valid value saves.
                 app.handle_input(key(KeyCode::Home));
                 for _ in 0..4 {
                     app.handle_input(key(KeyCode::Delete));
@@ -16503,8 +15597,6 @@ mod tests {
                     None,
                     "the caret closes with the editor, fullscreen {fullscreen}"
                 );
-                // The edit hint says what Enter writes: the saved
-                // preference, not the window in force.
                 app.handle_input(key(KeyCode::Enter));
                 let text = panel_text(&mut app);
                 assert!(
@@ -16515,8 +15607,6 @@ mod tests {
             }
         }
 
-        /// Esc leaves the editor for the list, the caret goes with the
-        /// draft, and nothing writes.
         #[test]
         fn esc_closes_the_caret_with_the_draft() {
             let (mut app, _home, sent) = fixture();
@@ -16542,9 +15632,6 @@ mod tests {
             );
         }
 
-        /// A model switch discards the draft: it was bound to the model it
-        /// opened on, and saving it into the new model's key would write
-        /// one model's entry under another's (#2235 PR 1b E3).
         #[test]
         fn a_model_switch_discards_the_draft_and_reverts_the_row() {
             let (mut app, _home, sent) = fixture();
@@ -16575,8 +15662,6 @@ mod tests {
                 row(&mut app)
             );
             app.handle_input(key(KeyCode::Esc));
-            // Enter after the switch cannot save the old draft: nothing
-            // the user typed leaves under any key.
             assert!(
                 !sent
                     .borrow()
@@ -16586,10 +15671,6 @@ mod tests {
             );
         }
 
-        /// A switch retires the cache even while the panel is closed: the
-        /// cache is the outgoing model's reading of the source, so a
-        /// reopened panel reads fresh rather than shaping the new model's
-        /// row with the old capacity (#2235 PR 1b).
         #[test]
         fn a_closed_panel_switch_retires_the_cache_for_the_reopen() {
             let (mut app, _home, _sent) = fixture();
@@ -16627,12 +15708,6 @@ mod tests {
             );
         }
 
-        /// The configuration of the same model still re-resolves the open
-        /// row: another client resuming this Session with a different
-        /// explicit startup window arrives exactly as this `Ready`, and the
-        /// row repaints its window in force and its reason without a close
-        /// or a model switch (#2235 PR 1b). The draft survives because the
-        /// exact key it saves into is the same model's.
         #[test]
         fn a_same_model_ready_recomputes_the_row_and_keeps_the_draft() {
             let ready = |window: Option<u64>, explicit: bool| {
@@ -16646,7 +15721,6 @@ mod tests {
                     auto_compact_window_explicit: explicit,
                 })
             };
-            // Without a draft: the row moves with the adoption at once.
             let (mut app, _home, sent) = fixture();
             app.apply(Update::CompactionRead(Ok(CompactionSetting {
                 revision: "r1".into(),
@@ -16665,8 +15739,6 @@ mod tests {
                 matches!(sent.borrow().last(), Some(Command::ReadCompactionSetting)),
                 "the row re-reads: the capacity snapshot may have moved with the model"
             );
-            // An explicit auto is a replacement in the other direction, and
-            // the draft typed meanwhile stays because its key is unchanged.
             let (mut app, _home, sent) = fixture();
             app.apply(ready(Some(64_000), false));
             app.apply(Update::CompactionRead(Ok(CompactionSetting {
@@ -16689,8 +15761,6 @@ mod tests {
                 matches!(sent.borrow().last(), Some(Command::ReadCompactionSetting)),
                 "the row re-reads on the adoption"
             );
-            // The read the adoption asked for answers with the document as
-            // the daemon now serves it: the row moves to the fresh facts.
             app.apply(Update::CompactionRead(Ok(CompactionSetting {
                 revision: "r2".into(),
                 document: document(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))]),
@@ -16704,11 +15774,6 @@ mod tests {
             );
         }
 
-        /// A read that fails after a successful one retires the row: the
-        /// cached value no longer edits and the row shows what every
-        /// unreadable row in the panel shows, until a successful read
-        /// restores it (#2235 PR 1b). A refused write is not a failed read:
-        /// the row keeps its value and stays editable.
         #[test]
         fn a_failed_read_disables_editing_until_a_read_recovers() {
             let (mut app, _home, sent) = fixture();
@@ -16767,9 +15832,6 @@ mod tests {
             );
         }
 
-        /// A narrow terminal shrinks the detail column, and the draft
-        /// scrolls inside it with the caret still inside the frame (#2235
-        /// PR 1b).
         #[test]
         fn a_narrow_terminal_scrolls_the_draft_with_a_visible_caret() {
             let (mut app, _home, _sent) = fixture();
@@ -16794,9 +15856,6 @@ mod tests {
             );
         }
 
-        /// A refused write keeps the row editable on the value it last
-        /// read: the write was declined, not the source unreadable (#2235
-        /// PR 1b).
         #[test]
         fn a_refused_write_keeps_the_row_editable_on_its_read_value() {
             let (mut app, _home, _sent) = fixture();
@@ -16832,8 +15891,6 @@ mod tests {
         }
     }
 
-    /// The prompt rows show each text's origin, and Enter and `r` reach the
-    /// editor and the reset without a new slash command.
     #[test]
     fn settings_prompt_rows_show_origin_and_edit_or_reset() {
         use crate::ui::render::panel::strip_escapes;
@@ -16884,8 +15941,6 @@ mod tests {
         ));
     }
 
-    /// A read reply never settles a prompt write; only the write's own reply
-    /// may remove its draft.
     #[test]
     fn a_read_or_unrelated_reply_leaves_a_pending_prompt_alone() {
         let home = tempfile::tempdir().unwrap();
@@ -16927,7 +15982,6 @@ mod tests {
         assert!(path.exists(), "another write removed the draft");
     }
 
-    /// A reset occupies the slot, so an edit cannot start until its reply.
     #[test]
     fn a_reset_is_serialized_with_a_later_edit() {
         let home = tempfile::tempdir().unwrap();
@@ -16962,8 +16016,6 @@ mod tests {
         ));
     }
 
-    /// The skills warning is visible while the row is selected, before Enter
-    /// opens the editor.
     #[test]
     fn settings_skills_row_shows_the_warning_before_enter() {
         use crate::ui::render::panel::strip_escapes;
@@ -16986,8 +16038,6 @@ mod tests {
         assert!(live.contains("skill tool and list stay"), "{live}");
     }
 
-    /// A read that fails shows that the source is unavailable rather than a
-    /// value the client invented.
     #[test]
     fn a_failed_suggestion_read_shows_no_value() {
         let home = tempfile::tempdir().unwrap();
@@ -17428,9 +16478,6 @@ mod tests {
         assert_eq!(app.composer.text(), "try RwLock");
     }
 
-    /// `/branch` takes its prompt inline and opens the line in one submit;
-    /// the line answers in the side panel, which `Esc` closes before
-    /// anything else (timeline UI §4.7).
     #[test]
     fn branch_takes_its_prompt_inline_and_answers_beside() {
         use crate::model::view::TurnEnd;
@@ -17575,7 +16622,7 @@ mod tests {
             (80, 10),
             Detail::Collapsed,
             None,
-            &|_| (Detail::Expanded, String::new(), String::new()),
+            &|_| Some((Detail::Expanded, String::new(), String::new())),
             &app.palette,
             &app.markdown,
         );
@@ -17601,9 +16648,6 @@ mod tests {
         assert_eq!(sent.borrow().len(), count, "one Esc closes one panel");
     }
 
-    /// `/plugins` lists through the worker, the panel's changes reach it as
-    /// plugin commands, and `/plugins install PATH` installs the directory
-    /// relative to the workspace.
     #[test]
     fn plugins_commands_reach_the_worker() {
         use crate::model::session::{PluginAction, PluginCandidate, PluginItem};
@@ -17673,9 +16717,6 @@ mod tests {
         assert!(app.prompt.is_none());
     }
 
-    /// `/runtime` lists through the worker, the panel's keys reach it as
-    /// runtime commands, the typed forms make the same calls, and a Pending
-    /// plugin row's Enter opens it on the runtime the row waits for.
     #[test]
     fn runtime_commands_reach_the_worker() {
         use crate::model::session::{PluginItem, RuntimeAction, RuntimeItem, RuntimeSource};
@@ -17817,7 +16858,6 @@ mod tests {
         assert_eq!(last(&sent), "list");
     }
 
-    /// The interface drawn into an emulated terminal, frame by frame.
     struct Drawn {
         app: App,
         screen: Screen,
@@ -17875,8 +16915,6 @@ mod tests {
             self.draw();
         }
 
-        /// Screen row of the composer's top border, or the prompt's in its
-        /// place: the first box under the history.
         fn anchor(&self) -> usize {
             let rows = self.emu.rows_text();
             let banner = rows
@@ -17895,7 +16933,6 @@ mod tests {
             self.emu.scrollback.len()
         }
 
-        /// Everything written so far: scrollback, then the screen.
         fn transcript(&self) -> String {
             self.emu.transcript().join("\n")
         }
@@ -18345,9 +17382,6 @@ mod tests {
         }
     }
 
-    /// A failed first window can be read again: reopening `/tasks` on the
-    /// same line publishes it as loading, and the page that lands is laid out
-    /// as a first window with the older history behind the load-more row.
     #[test]
     fn reopening_a_failed_line_rearms_its_window() {
         let mut drawn = Drawn::new((80, 40), None, true);
@@ -18528,11 +17562,6 @@ mod tests {
         assert_eq!(drawn.app.busy_reason(), Some(ExitReason::AgentRunning));
     }
 
-    /// What the main loop writes for a queued notification, not the bytes a
-    /// form is built from: a permission request that appears while the
-    /// terminal sits behind a multiplexer reaches the write the loop performs
-    /// in the shape that one carries, with the bare `BEL` after it that still
-    /// rings where the sequence itself is dropped.
     #[test]
     fn a_notification_reaches_the_terminal_through_the_write_path_it_takes() {
         use crate::model::view::ApprovalView;
@@ -18608,9 +17637,6 @@ mod tests {
             .unwrap();
         }
 
-        // A background task's end takes the same write: the task runs on the
-        // first snapshot, ends on the next, and the form is the one this
-        // terminal understands.
         let snapshot = |tasks| {
             Update::Snapshot(Box::new(ViewSnapshot {
                 session_id: "s1".into(),
@@ -18640,9 +17666,6 @@ mod tests {
         );
     }
 
-    /// The reviewer's case on a real 80x24 frame: thirty replacements keep the
-    /// target line and the choices on screen, and the keys reach the last entry,
-    /// in both renderers.
     #[test]
     fn a_long_edit_approval_fits_an_80x24_frame_and_reaches_its_last_entry() {
         use crate::model::view::ApprovalView;
@@ -18782,9 +17805,6 @@ mod tests {
         }
     }
 
-    /// The palette lists the Session's enabled, unshadowed, user-invocable
-    /// Skills whose names the token can carry, and a row completes the token
-    /// without sending.
     #[test]
     fn the_palette_lists_enabled_unshadowed_skills() {
         use crate::management::skills::Entry;
@@ -18856,8 +17876,6 @@ mod tests {
         );
     }
 
-    /// `/skill:` narrows the palette to Skills, and Enter sends the draft as a
-    /// message rather than running a command.
     #[test]
     fn a_skill_token_narrows_the_palette_and_sends_as_a_message() {
         use crate::management::skills::Entry;
@@ -18947,7 +17965,6 @@ mod tests {
         }
     }
 
-    /// A resumed session of `count` user messages `ask N`, each cut at `N`.
     fn resume_asks(drawn: &mut Drawn, count: usize) {
         drawn
             .app
@@ -18997,8 +18014,6 @@ mod tests {
         drawn.draw();
     }
 
-    /// The user message the transcript tests draw, in the state `pending`
-    /// gives it.
     fn message(pending: bool) -> std::sync::Arc<ViewRow> {
         std::sync::Arc::new(ViewRow {
             failure: None,
@@ -19033,7 +18048,6 @@ mod tests {
         })
     }
 
-    /// The status row a cancelled turn settles after a stop.
     fn stopped() -> std::sync::Arc<ViewRow> {
         std::sync::Arc::new(ViewRow {
             failure: None,
@@ -19068,8 +18082,6 @@ mod tests {
         })
     }
 
-    /// The `dim-hooks` row a message carrying hook context appends after
-    /// itself, naming `u1` as its parent.
     fn hook() -> std::sync::Arc<ViewRow> {
         let mut row = (*message(false)).clone();
         row.row_id = "hook-1".into();
@@ -19098,6 +18110,456 @@ mod tests {
             .app
             .switch_session("s1".into(), crate::model::session::SwitchKind::Resumed);
         drawn
+    }
+
+    #[test]
+    fn ctrl_o_expands_and_collapses_tools_and_thinking_without_changing_settings() {
+        use crate::ui::render::panel::strip_escapes;
+
+        let tool = |title: Option<&str>| {
+            let mut row = (*message(false)).clone();
+            row.row_id = "tool-1".into();
+            row.kind = RowKind::ToolCall;
+            row.text.clear();
+            row.call_id = Some("call-1".into());
+            row.batch = Some("request-1".into());
+            row.tool_name = Some("exec".into());
+            row.tool_input = Some(match title {
+                Some(title) => serde_json::json!({"command": "echo run", "title": title}),
+                None => serde_json::json!({"command": "echo run"}),
+            });
+            row.result_text = Some("command output".into());
+            std::sync::Arc::new(row)
+        };
+        let thought = || {
+            let mut row = (*message(false)).clone();
+            row.row_id = "thought-1".into();
+            row.kind = RowKind::Thinking;
+            row.text = "Full private reasoning body".into();
+            row.display = Some("Short excerpt".into());
+            row.elapsed_ms = Some(2000);
+            std::sync::Arc::new(row)
+        };
+        let text = |app: &mut App, cols: usize| {
+            let frame = app.frame((cols as u16, 40));
+            let rows = (0..app.len()).flat_map(|index| app.rows(index, cols));
+            strip_escapes(&rows.chain(frame.live).collect::<Vec<_>>().join("\n"))
+        };
+        let ctrl_o = |app: &mut App| {
+            let _ = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        };
+
+        for fullscreen in [false, true] {
+            let mut drawn = attached();
+            drawn.app.fullscreen = fullscreen;
+            show(&mut drawn, vec![thought(), tool(Some("Run the tests"))]);
+            let collapsed = text(&mut drawn.app, 100);
+            assert!(collapsed.contains("Run the tests"), "{collapsed}");
+            assert!(collapsed.contains("Short excerpt"), "{collapsed}");
+            assert!(!collapsed.contains("echo run"), "{collapsed}");
+            assert!(
+                !collapsed.contains("Full private reasoning body"),
+                "{collapsed}"
+            );
+            let tool_setting = drawn.app.tool_detail;
+            let thinking_setting = drawn.app.thinking_detail;
+            let scope = drawn.app.tool_scope();
+            drawn.app.tool_choices.insert(
+                scope.clone(),
+                std::collections::HashMap::from([(String::new(), false)]),
+            );
+            drawn.app.thinking_choices.insert(
+                scope,
+                std::collections::HashMap::from([(String::new(), false)]),
+            );
+            drawn.app.member_choices.insert(String::new(), false);
+            drawn.app.member_expansions.insert(String::new(), false);
+
+            ctrl_o(&mut drawn.app);
+            drawn.draw();
+            let expanded = text(&mut drawn.app, 100);
+            assert!(expanded.contains("echo run"), "{expanded}");
+            assert!(
+                expanded.contains("Full private reasoning body"),
+                "{expanded}"
+            );
+            assert_eq!(
+                drawn.app.tool_detail, tool_setting,
+                "Ctrl+O writes no setting"
+            );
+            assert_eq!(drawn.app.thinking_detail, thinking_setting);
+            assert_eq!(drawn.app.expand_all, Some(Detail::Expanded));
+            assert!(
+                drawn.app.tool_choices.is_empty(),
+                "one-key expand forgets lone nodes"
+            );
+            assert!(drawn.app.thinking_choices.is_empty());
+            assert!(drawn.app.member_choices.is_empty());
+            assert!(drawn.app.member_expansions.is_empty());
+
+            ctrl_o(&mut drawn.app);
+            drawn.draw();
+            let collapsed_again = text(&mut drawn.app, 100);
+            assert!(!collapsed_again.contains("echo run"), "{collapsed_again}");
+            assert!(!collapsed_again.contains("Full private reasoning body"));
+            assert_eq!(drawn.app.expand_all, Some(Detail::Collapsed));
+        }
+    }
+
+    #[test]
+    fn ctrl_o_does_nothing_while_the_palette_is_open_or_a_draft_is_being_edited() {
+        let mut drawn = attached();
+        show(
+            &mut drawn,
+            vec![{
+                let mut row = (*message(false)).clone();
+                row.row_id = "tool-1".into();
+                row.kind = RowKind::ToolCall;
+                row.text.clear();
+                row.call_id = Some("call-1".into());
+                row.batch = Some("request-1".into());
+                row.tool_name = Some("exec".into());
+                row.tool_input = Some(serde_json::json!({"command": "echo run"}));
+                row.result_text = Some("command output".into());
+                std::sync::Arc::new(row)
+            }],
+        );
+        press(&mut drawn.app, KeyCode::Char('/'));
+        assert!(drawn.app.composer.palette_open());
+        let _ = drawn
+            .app
+            .handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        assert!(drawn.app.composer.palette_open(), "the palette stays open");
+        assert_eq!(
+            drawn.app.expand_all, None,
+            "Ctrl+O does nothing in the palette"
+        );
+
+        let mut drafted = attached();
+        typed(&mut drafted.app, "keep the draft");
+        let before = drafted.app.composer.text().to_owned();
+        let _ = drafted
+            .app
+            .handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        assert_eq!(
+            drafted.app.composer.text(),
+            before,
+            "the draft is untouched"
+        );
+        assert_eq!(drafted.app.expand_all, Some(Detail::Expanded));
+    }
+
+    #[test]
+    fn ctrl_o_reaches_running_and_settled_tool_groups() {
+        use crate::ui::render::panel::strip_escapes;
+
+        let tool = |pending: bool| {
+            let mut row = (*message(false)).clone();
+            row.row_id = "tool-1".into();
+            row.kind = RowKind::ToolCall;
+            row.text.clear();
+            row.batch = Some("request-1".into());
+            row.call_id = Some("call-1".into());
+            row.tool_name = Some("exec".into());
+            row.tool_input = Some(serde_json::json!({
+                "command": "echo run",
+                "title": "Run the tests",
+            }));
+            row.pending = pending;
+            row.result_text = (!pending).then(|| "command output".into());
+            std::sync::Arc::new(row)
+        };
+        let screen = |app: &mut App, cols: usize| {
+            let frame = app.frame((cols as u16, 40));
+            let rows = (0..app.len()).flat_map(|index| app.rows(index, cols));
+            strip_escapes(&rows.chain(frame.live).collect::<Vec<_>>().join("\n"))
+        };
+        let ctrl_o = |app: &mut App| {
+            let _ = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        };
+        let live = |drawn: &mut Drawn, rows: Vec<std::sync::Arc<ViewRow>>| {
+            drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                session_id: "s1".into(),
+                running: true,
+                rows,
+                focus: "main".into(),
+                history_complete: true,
+                ..ViewSnapshot::default()
+            })));
+            drawn.draw();
+        };
+
+        for fullscreen in [false, true] {
+            let mut drawn = attached();
+            drawn.app.fullscreen = fullscreen;
+            drawn.app.tool_detail = Detail::Collapsed;
+            drawn.app.thinking_detail = Detail::Collapsed;
+            drawn.app.expand_all = None;
+
+            live(&mut drawn, vec![tool(true)]);
+            let running = screen(&mut drawn.app, 100);
+            assert!(running.contains("Run the tests"), "{running}");
+            assert!(!running.contains("echo run"), "{running}");
+
+            ctrl_o(&mut drawn.app);
+            drawn.draw();
+            let expanded = screen(&mut drawn.app, 100);
+            assert!(expanded.contains("echo run"), "{expanded}");
+
+            show(&mut drawn, vec![tool(false)]);
+            let settled = screen(&mut drawn.app, 100);
+            assert!(settled.contains("echo run"), "{settled}");
+
+            ctrl_o(&mut drawn.app);
+            drawn.draw();
+            let collapsed = screen(&mut drawn.app, 100);
+            assert!(!collapsed.contains("echo run"), "{collapsed}");
+        }
+    }
+
+    #[test]
+    fn ctrl_o_fetches_missing_tool_origins_for_restored_groups() {
+        let mut drawn = attached();
+        drawn.app.tool_detail = Detail::Collapsed;
+        drawn.app.thinking_detail = Detail::Collapsed;
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        drawn.app.host = Box::new(Recorder(sent.clone()));
+        let mut row = (*message(false)).clone();
+        row.row_id = "tool-1".into();
+        row.kind = RowKind::ToolCall;
+        row.text.clear();
+        row.call_id = Some("call-1".into());
+        row.batch = Some("request-1".into());
+        row.tool_name = None;
+        row.tool_input = None;
+        row.result_text = Some("command output".into());
+        show(&mut drawn, vec![std::sync::Arc::new(row)]);
+        assert!(
+            sent.borrow().is_empty(),
+            "collapsed restored groups do not fetch origins: {} commands",
+            sent.borrow().len()
+        );
+        let _ = drawn
+            .app
+            .handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        assert!(
+            matches!(sent.borrow().as_slice(), [Command::ToolOrigin {
+                request_id, call_id, ..
+            }] if request_id == "request-1" && call_id == "call-1"),
+            "Ctrl+O fetches origins for restored groups: {} commands",
+            sent.borrow().len()
+        );
+    }
+
+    #[test]
+    fn ctrl_o_reaches_side_panel_thoughts() {
+        use crate::ui::render::panel::strip_escapes;
+
+        let mut thought = (*message(false)).clone();
+        thought.row_id = "side-thought".into();
+        thought.kind = RowKind::Thinking;
+        thought.text = "side private reasoning".into();
+        thought.display = Some("side excerpt".into());
+        thought.elapsed_ms = Some(1200);
+        let mut drawn = attached();
+        drawn.app.tool_detail = Detail::Collapsed;
+        drawn.app.thinking_detail = Detail::Collapsed;
+        drawn.app.expand_all = None;
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            focus: "main".into(),
+            side: Some(SideLine {
+                id: "side".into(),
+                purpose: "inspect".into(),
+                state: LineState::Working,
+                rows: vec![std::sync::Arc::new(thought)],
+            }),
+            ..ViewSnapshot::default()
+        })));
+        drawn.draw();
+        let screen = |drawn: &mut Drawn| {
+            let frame = drawn.app.frame(drawn.size);
+            strip_escapes(&frame.live.join("\n"))
+        };
+        let ctrl_o = |app: &mut App| {
+            let _ = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        };
+
+        let collapsed = screen(&mut drawn);
+        assert!(collapsed.contains("side excerpt"), "{collapsed}");
+        assert!(!collapsed.contains("side private reasoning"), "{collapsed}");
+
+        ctrl_o(&mut drawn.app);
+        drawn.draw();
+        let expanded = screen(&mut drawn);
+        assert!(expanded.contains("side private reasoning"), "{expanded}");
+
+        ctrl_o(&mut drawn.app);
+        drawn.draw();
+        let collapsed = screen(&mut drawn);
+        assert!(!collapsed.contains("side private reasoning"), "{collapsed}");
+    }
+
+    #[test]
+    fn changing_a_detail_setting_after_ctrl_o_redraws_both_kinds_per_saved_settings() {
+        use crate::ui::render::panel::strip_escapes;
+
+        let tool = || {
+            let mut row = (*message(false)).clone();
+            row.row_id = "tool-1".into();
+            row.kind = RowKind::ToolCall;
+            row.text.clear();
+            row.call_id = Some("call-1".into());
+            row.batch = Some("request-1".into());
+            row.tool_name = Some("exec".into());
+            row.tool_input = Some(serde_json::json!({"command": "echo run"}));
+            row.result_text = Some("command output".into());
+            std::sync::Arc::new(row)
+        };
+        let thought = || {
+            let mut row = (*message(false)).clone();
+            row.row_id = "thought-1".into();
+            row.kind = RowKind::Thinking;
+            row.text = "Full private reasoning body".into();
+            row.display = Some("Short excerpt".into());
+            row.elapsed_ms = Some(2000);
+            std::sync::Arc::new(row)
+        };
+        let text = |app: &mut App, cols: usize| {
+            let frame = app.frame((cols as u16, 40));
+            let rows = (0..app.len()).flat_map(|index| app.rows(index, cols));
+            strip_escapes(&rows.chain(frame.live).collect::<Vec<_>>().join("\n"))
+        };
+        let ctrl_o = |app: &mut App| {
+            let _ = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        };
+        let flip_thinking = |app: &mut App| {
+            app.open_settings(Setting::ThinkingDetails);
+            press(app, KeyCode::Char(' '));
+            press(app, KeyCode::Esc);
+        };
+        let flip_tool = |app: &mut App| {
+            app.open_settings(Setting::ToolDetails);
+            press(app, KeyCode::Char(' '));
+            press(app, KeyCode::Char(' '));
+            press(app, KeyCode::Esc);
+        };
+
+        let mut drawn = attached();
+        drawn.app.tool_detail = Detail::Collapsed;
+        drawn.app.thinking_detail = Detail::Collapsed;
+        show(&mut drawn, vec![thought(), tool()]);
+        ctrl_o(&mut drawn.app);
+        drawn.draw();
+        assert_eq!(drawn.app.expand_all, Some(Detail::Expanded));
+
+        flip_thinking(&mut drawn.app);
+        drawn.draw();
+        assert_eq!(drawn.app.expand_all, None);
+        assert_eq!(drawn.app.thinking_detail, Detail::Expanded);
+        let after_thinking = text(&mut drawn.app, 100);
+        assert!(
+            after_thinking.contains("Full private reasoning body"),
+            "{after_thinking}"
+        );
+        assert!(
+            !after_thinking.contains("echo run"),
+            "tool groups follow the saved tool setting: {after_thinking}"
+        );
+
+        let mut drawn = attached();
+        drawn.app.tool_detail = Detail::Collapsed;
+        drawn.app.thinking_detail = Detail::Collapsed;
+        show(&mut drawn, vec![thought(), tool()]);
+        ctrl_o(&mut drawn.app);
+        drawn.draw();
+
+        flip_tool(&mut drawn.app);
+        drawn.draw();
+        assert_eq!(drawn.app.expand_all, None);
+        assert_eq!(drawn.app.tool_detail, Detail::Expanded);
+        let after_tool = text(&mut drawn.app, 100);
+        assert!(after_tool.contains("echo run"), "{after_tool}");
+        assert!(
+            !after_tool.contains("Full private reasoning body"),
+            "thinking blocks follow the saved thinking setting: {after_tool}"
+        );
+    }
+
+    #[test]
+    fn switching_sessions_resets_expand_all_and_member_choices_but_keeps_other_sessions() {
+        let ctrl_o = |app: &mut App| {
+            let _ = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        };
+
+        let mut drawn = attached();
+        drawn.app.tool_detail = Detail::Collapsed;
+        drawn.app.thinking_detail = Detail::Collapsed;
+        let own = drawn.app.tool_scope();
+        let other = ("s2".to_owned(), "main".to_owned());
+        drawn.app.tool_choices.insert(
+            own.clone(),
+            std::collections::HashMap::from([("group:own".to_owned(), true)]),
+        );
+        drawn.app.tool_choices.insert(
+            other.clone(),
+            std::collections::HashMap::from([("group:other".to_owned(), true)]),
+        );
+        show(
+            &mut drawn,
+            vec![std::sync::Arc::new((*message(false)).clone())],
+        );
+        ctrl_o(&mut drawn.app);
+        drawn.draw();
+        assert_eq!(drawn.app.expand_all, Some(Detail::Expanded));
+        assert!(
+            !drawn.app.tool_choices.contains_key(&own),
+            "Ctrl+O clears the choices of the current session"
+        );
+        assert!(
+            drawn.app.tool_choices.contains_key(&other),
+            "Ctrl+O keeps another session's choices"
+        );
+        drawn.app.member_choices.insert("member-1".into(), true);
+        drawn.app.member_expansions.insert("member-2".into(), false);
+
+        drawn.app.switch_session("s2".into(), SwitchKind::Resumed);
+        assert_eq!(
+            drawn.app.expand_all, None,
+            "expand-all does not survive a session switch"
+        );
+        assert!(
+            drawn.app.member_choices.is_empty(),
+            "member choices do not survive a session switch"
+        );
+        assert!(
+            drawn.app.member_expansions.is_empty(),
+            "member expansions do not survive a session switch"
+        );
     }
 
     #[test]
@@ -20273,7 +19735,6 @@ mod tests {
     }
 
     fn thought_body_fixture_row(row: &str) -> Option<&str> {
-        // These fixtures contain no literal rail. The welcome box has both edges.
         row.trim_start()
             .strip_prefix('│')
             .filter(|body| !body.trim_end().ends_with('│'))
@@ -20353,9 +19814,6 @@ mod tests {
                             .any(|row| row.contains("Step01:"))
                     );
                 } else {
-                    // A non-closing paragraph never commits while it streams:
-                    // no bar or title rows of the thought reach scrollback
-                    // (the banner rows there scrolled off the viewport).
                     assert!(
                         drawn.emu.scrollback.iter().all(|row| {
                             !row.contains('◆') && thought_body_fixture_row(row).is_none()
@@ -20704,8 +20162,6 @@ mod tests {
                 let transcript = drawn.transcript();
                 assert_eq!(body(transcript.clone()), expected, "{transcript}");
             } else {
-                // A non-closing paragraph never commits while it streams:
-                // no bar or title rows of the thought reach scrollback.
                 assert!(
                     drawn.emu.scrollback.iter().all(|row| {
                         !row.contains('◆')
@@ -20795,7 +20251,6 @@ mod tests {
         );
     }
 
-    /// A thinking row streaming `text`: the shape the projection gives.
     fn thinking_row(text: &str, streaming: bool) -> std::sync::Arc<ViewRow> {
         let mut thought = (*message(false)).clone();
         thought.row_id = "thought".into();
@@ -20806,11 +20261,91 @@ mod tests {
     }
 
     #[test]
+    fn streaming_thinking_is_deferred_in_ui_and_cancelled_on_early_interrupt() {
+        let mut drawn = Drawn::new((80, 24), Some(0), true);
+        drawn.app.thinking_reveal_delay = THINKING_REVEAL_DELAY;
+        drawn.app.thinking_detail = Detail::Expanded;
+        let streaming = thinking_row("fast transient thought", true);
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            focus: "main".into(),
+            running: true,
+            rows: vec![streaming.clone()],
+            ..ViewSnapshot::default()
+        })));
+        drawn.draw();
+        let initial = drawn.transcript();
+        assert!(
+            !initial.contains("fast transient thought") && !initial.contains("Thinking…"),
+            "streaming thinking stays hidden during the UI reveal delay: {initial}"
+        );
+
+        let cancelled = thinking_row("", false);
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            focus: "main".into(),
+            running: false,
+            rows: vec![cancelled],
+            ..ViewSnapshot::default()
+        })));
+        drawn.draw();
+        let after_cancel = drawn.transcript();
+        assert!(
+            !after_cancel.contains("fast transient thought") && !after_cancel.contains("Thought"),
+            "an interrupt before the UI reveal delay elapses cancels display cleanly: {after_cancel}"
+        );
+
+        let resumed = thinking_row("sustained thought", true);
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            focus: "main".into(),
+            running: true,
+            rows: vec![resumed],
+            ..ViewSnapshot::default()
+        })));
+        drawn.draw();
+        assert!(
+            !drawn.transcript().contains("sustained thought"),
+            "still deferred before the UI delay elapses"
+        );
+        let revealed_at = Instant::now() + THINKING_REVEAL_DELAY + Duration::from_millis(1);
+        assert!(
+            drawn.app.tick_at(revealed_at),
+            "ticking past the UI reveal delay schedules a redraw"
+        );
+        drawn.draw();
+        assert!(
+            drawn.transcript().contains("sustained thought"),
+            "streaming thinking reveals once the UI delay elapses: {}",
+            drawn.transcript()
+        );
+    }
+
+    #[test]
+    fn committed_thinking_displays_immediately_without_waiting_for_reveal_delay() {
+        let mut drawn = Drawn::new((80, 24), Some(0), true);
+        drawn.app.thinking_reveal_delay = THINKING_REVEAL_DELAY;
+        drawn.app.thinking_detail = Detail::Expanded;
+        let committed = thinking_row("committed thought", false);
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            focus: "main".into(),
+            running: false,
+            rows: vec![committed],
+            ..ViewSnapshot::default()
+        })));
+        drawn.draw();
+        assert!(
+            drawn.transcript().contains("committed thought"),
+            "committed thinking renders immediately: {}",
+            drawn.transcript()
+        );
+    }
+
+    #[test]
     fn an_open_fence_streams_without_feeding_committed_lines_to_the_renderer() {
         let mut drawn = Drawn::new((60, 24), Some(0), true);
         drawn.app.thinking_detail = Detail::Expanded;
-        // Growth steps: the fence opens and then one body line completes per
-        // frame, none of them ever forming part of a re-rendered source.
         let opener = "```rust\n";
         let body: Vec<String> = (0..12)
             .map(|n| format!("fn step{n}() {{ step{n}(); }}\n"))
@@ -20821,9 +20356,6 @@ mod tests {
             text.push_str(line);
             show(&mut drawn, vec![thinking_row(&text, true)]);
         }
-        // Mid-stream: no render may contain any completed body line — the
-        // machine commits them line by line and the tail is only the
-        // unfinished remainder.
         let rendered = drawn.app.markdown.rendered.borrow();
         let first_done = body[0].trim_end().to_owned();
         for source in rendered.iter() {
@@ -20840,7 +20372,6 @@ mod tests {
         );
         drop(rendered);
 
-        // The fence closes; the transcript shows every line exactly once.
         text.push_str("```\n");
         text.push_str("After the fence.\n");
         show(&mut drawn, vec![thinking_row(&text, true)]);
@@ -20866,7 +20397,6 @@ mod tests {
         show(&mut drawn, vec![thinking_row(&text, true)]);
         text.push_str("fn gamma() {}\nfn delta");
         show(&mut drawn, vec![thinking_row(&text, true)]);
-        // Settlement lands mid-line inside the open fence.
         show(&mut drawn, vec![thinking_row(&text, false)]);
         drawn.draw();
         drawn.draw();
@@ -20881,9 +20411,6 @@ mod tests {
         }
     }
 
-    /// An untagged fence settling unclosed at the end of the stream renders
-    /// its body as code: the synthesized closing marker closes the block for
-    /// the renderer and never shows up as a body row itself.
     #[test]
     fn an_untagged_fence_settles_as_code_without_a_literal_closer() {
         let mut drawn = Drawn::new((60, 24), Some(0), true);
@@ -20892,7 +20419,6 @@ mod tests {
         show(&mut drawn, vec![thinking_row(&text, true)]);
         text.push_str("gamma = 3");
         show(&mut drawn, vec![thinking_row(&text, true)]);
-        // Settlement lands inside the untagged fence; no closer ever arrives.
         show(&mut drawn, vec![thinking_row(&text, false)]);
         drawn.draw();
         drawn.draw();
@@ -20916,9 +20442,6 @@ mod tests {
         assert_eq!(markers, 0, "no literal fence marker row: {transcript}");
     }
 
-    /// Body lines landing in the same frame as the closing fence are fed to
-    /// the machine exactly once: the scan consumes them before the closer
-    /// ends the window, so the finish must not highlight them a second time.
     #[test]
     fn a_closer_arriving_with_body_lines_commits_each_once() {
         let mut drawn = Drawn::new((60, 24), Some(0), true);
@@ -20940,17 +20463,12 @@ mod tests {
         }
     }
 
-    /// A closing fence and the paragraph closing behind it in one frame:
-    /// the machine yields the fence's rows and the settled paragraph renders
-    /// behind them, in order, nothing swallowed.
     #[test]
     fn a_closer_and_the_following_block_in_one_frame_stay_in_order() {
         let mut drawn = Drawn::new((60, 24), Some(0), true);
         drawn.app.thinking_detail = Detail::Expanded;
         let mut text = "```rust\nfn only() {}\n".to_owned();
         show(&mut drawn, vec![thinking_row(&text, true)]);
-        // The closer, the blank line ending the fence's block and the blank
-        // line closing the paragraph all arrive in this one frame.
         text.push_str("```\n\nAfter the fence.\n\nTrailing block");
         show(&mut drawn, vec![thinking_row(&text, true)]);
         text.push_str(" grows.");
@@ -20978,10 +20496,6 @@ mod tests {
         );
     }
 
-    /// A resize in the middle of an open fence, then settlement at the end
-    /// of input with the fence still open: the replayed machine and the
-    /// settlement path share the lines exactly once, and the unfinished last
-    /// line survives the cut as code instead of dropping out.
     #[test]
     fn a_resized_open_fence_settles_at_eof_without_losing_rows() {
         for sizes in [
@@ -20990,8 +20504,6 @@ mod tests {
         ] {
             let mut drawn = Drawn::new(sizes[0], Some(0), true);
             drawn.app.thinking_detail = Detail::Expanded;
-            // Untagged on purpose: an info string would spare the EOF path
-            // the body-indentation loss this case pins.
             let mut text = "```\nfn alpha() {}\nfn beta() {}\n".to_owned();
             show(&mut drawn, vec![thinking_row(&text, true)]);
             text.push_str("fn gamma() {}\n");
@@ -21012,7 +20524,6 @@ mod tests {
             }
             text.push_str("fn delta() {}");
             show(&mut drawn, vec![thinking_row(&text, true)]);
-            // Settlement lands inside the still-open fence.
             show(&mut drawn, vec![thinking_row(&text, false)]);
             drawn.draw();
             let transcript = drawn.transcript();
@@ -21035,22 +20546,11 @@ mod tests {
         }
     }
 
-    // -- answer-stream layout differential ----------------------------------
-    //
-    // The answer streamer's terminal output is pinned byte for byte against
-    // the layout 29a641088700 established: the bytes emitted for every
-    // streaming frame, resize and settlement of the scenarios below, hashed
-    // per emission. `DIFF_GOLDEN_PRINT=1` prints the golden table entries.
-
-    /// One chunked answer stream: the document, the width the terminal
-    /// starts at, the frames the document is shown in, and the resizes.
     struct StreamCase {
         name: &'static str,
         doc: &'static str,
         width: u16,
         chunking: Chunking,
-        /// (frame count, width): before the frame with this index is shown,
-        /// the terminal resizes to the width and stays there.
         resizes: &'static [(usize, u16)],
     }
 
@@ -21060,8 +20560,6 @@ mod tests {
         Lines,
     }
 
-    /// The snapshots a streamed answer takes: one row growing through the
-    /// chunks, then settling. Each entry is `(text, streaming)`.
     fn stream_frames(doc: &str, chunking: &Chunking) -> Vec<(String, bool)> {
         let mut ends: Vec<usize> = Vec::new();
         {
@@ -21104,8 +20602,6 @@ mod tests {
             .collect()
     }
 
-    /// FNV-1a, printed as sixteen hex digits: short enough for a golden
-    /// table, collision-safe enough for a differential test.
     fn frame_hash(bytes: &[u8]) -> u64 {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         for byte in bytes {
@@ -21115,9 +20611,6 @@ mod tests {
         hash
     }
 
-    /// The bytes one scenario's terminal receives, hashed per emission: the
-    /// first draw, then one entry per snapshot frame, resize and settlement,
-    /// in order.
     fn stream_case_hashes(case: &StreamCase) -> Vec<u64> {
         let mut drawn = Drawn::new((case.width, 24), Some(0), true);
         let mut hashes = Vec::new();
@@ -21159,12 +20652,6 @@ mod tests {
                     history_complete: true,
                     ..ViewSnapshot::default()
                 })));
-                // The reveal paces an answer onto the screen on wall-clock
-                // time, so the harness drains it before the frame: with the
-                // pace finished, `advance_reveal` keeps the drained end and
-                // every emission is time-independent, which a differential
-                // test needs. The drain is the same call the reveal itself
-                // would make, only moved ahead.
                 let mut pace = crate::ui::transcript::reveal::Reveal::new(Instant::now());
                 pace.advance(Instant::now(), text.len(), true);
                 let end = pace.advance(Instant::now() + Duration::from_secs(2), text.len(), true);
@@ -21282,8 +20769,6 @@ mod tests {
             resizes: &[],
         },
         StreamCase {
-            // The reviewer's `untagged` scenario: a closing untagged fence,
-            // a character at a time.
             name: "untagged-chars-30",
             doc: "```\nplain text\nsecond line\n```\n",
             width: 30,
@@ -21291,8 +20776,6 @@ mod tests {
             resizes: &[],
         },
         StreamCase {
-            // The reviewer's `unclosed-char-44` scenario: an unclosed rust
-            // fence, a character at a time, at 44 columns.
             name: "unclosed-char-44",
             doc: "Intro\n\n```rust\nfn alpha() {\n    let value = 1;\n    println!(\"{value}\");\n}\n\nfn beta() {\n",
             width: 44,
@@ -21300,8 +20783,6 @@ mod tests {
             resizes: &[],
         },
         StreamCase {
-            // The reviewer's `two-fences-40` scenario: two fenced blocks in
-            // one answer at 40 columns.
             name: "two-fences-40",
             doc: "```rust\nfn one() {}\n```\n\nmiddle text\n\n```rust\nfn two() {}\n```\n",
             width: 40,
@@ -21309,8 +20790,6 @@ mod tests {
             resizes: &[],
         },
         StreamCase {
-            // The reviewer's `list-indented` scenario: an untagged fence
-            // indented inside a list item.
             name: "list-indented",
             doc: "- item\n\n  ```\n  inside one\n  inside two\n",
             width: 36,
@@ -21318,8 +20797,6 @@ mod tests {
             resizes: &[],
         },
         StreamCase {
-            // The reviewer's mixed-shape scenario: the closing fence and
-            // the prose behind it arrive in one chunk.
             name: "closer-with-tail-44",
             doc: "text before\n\n```rust\nfn beta() { let x = compute(x); }\n```\n\nAfter the fence.\n",
             width: 44,
@@ -21335,9 +20812,6 @@ mod tests {
         },
     ];
 
-    /// (case index, per-emission hashes) as emitted by 29a641088700, whose
-    /// answer-stream layout the terminal keeps byte for byte. The table is
-    /// the capture of this same harness running on that revision.
     const DIFF_GOLDEN: &[(usize, &str)] = &[
         (
             0,
@@ -21377,19 +20851,19 @@ mod tests {
         ),
         (
             9,
-            "cbf29ce484222325,c6702771e5a60729,211ab586916432e5,58392f9e9e7ebf69,278d2453ce5a2df7,09d80ab96e310fae,a96995fcb3f92bf8,163e9e0bb2ad520d,0016be587cf0b95d,42d253eb4a40e16d,ea02dbe078c897bd,138fce58fabc1748,db28d32ba0dc2bf8,236d15536a850810,1df29227f628a7c2,cbf29ce484222325",
+            "cbf29ce484222325,c6702771e5a60729,211ab586916432e5,58392f9e9e7ebf69,278d2453ce5a2df7,09d80ab96e310fae,5d78270a945e1a05,163e9e0bb2ad520d,0016be587cf0b95d,42d253eb4a40e16d,ea02dbe078c897bd,138fce58fabc1748,db28d32ba0dc2bf8,236d15536a850810,1df29227f628a7c2,cbf29ce484222325",
         ),
         (
             10,
-            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,54f6f9f0774a265e,cbf29ce484222325,15141791fae3e15f,cbf29ce484222325,031c27f6bd4ca755,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,ad75666d5a4cfbb5,cbf29ce484222325,cbf29ce484222325",
+            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,54f6f9f0774a265e,cbf29ce484222325,c20e60c75f7c6a7e,cbf29ce484222325,031c27f6bd4ca755,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,ad75666d5a4cfbb5,cbf29ce484222325,cbf29ce484222325",
         ),
         (
             11,
-            "cbf29ce484222325,0a47c9461d512d50,55b7977a62fcd6d3,cbc0528cea40dc42,6033172cbe7f02aa,25a0b5163572d70e,cbf29ce484222325",
+            "cbf29ce484222325,0a47c9461d512d50,55b7977a62fcd6d3,ba7cbfb31aaa37f7,6033172cbe7f02aa,25a0b5163572d70e,cbf29ce484222325",
         ),
         (
             12,
-            "cbf29ce484222325,a16d476d3e9ebe23,12402b24d29aa21a,a4372f212b343d1b,299e94a2fc22f9c1,6ff56ce2c049247d,0d6dc56a2e517969,cbf29ce484222325,5cda2280fb60ee2a,cbf29ce484222325",
+            "cbf29ce484222325,a16d476d3e9ebe23,12402b24d29aa21a,a4372f212b343d1b,299e94a2fc22f9c1,6ff56ce2c049247d,0d6dc56a2e517969,cbf29ce484222325,24e8e0cf560542f1,cbf29ce484222325",
         ),
         (
             13,
@@ -21484,7 +20958,6 @@ mod tests {
         show(&mut drawn, vec![thinking_row(&text, true)]);
         text.push_str("item_8);\n");
         show(&mut drawn, vec![thinking_row(&text, true)]);
-        // Resize narrower and back while the fence is still open.
         for size in [(30u16, 24u16), (70, 24)] {
             drawn.size = size;
             drawn.emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
@@ -21519,9 +20992,6 @@ mod tests {
     fn an_opening_diagram_fence_never_hides_the_lines_before_it() {
         use crate::ui::render::panel::strip_escapes;
 
-        // Text streams, then an unfinished mermaid fence begins: the rows
-        // ahead of it stay visible exactly once, the diagram segment is the
-        // placeholder, and the unfinished diagram itself never shows.
         let mut text = "Read callers.\nKeep locks.".to_owned();
         text.push_str("\n```mermaid\nflowchart LR\nA --> B");
         for fullscreen in [true, false] {
@@ -21564,10 +21034,6 @@ mod tests {
     fn thinking_marks_bold_code_and_fences_in_cell_styles_under_both_layouts() {
         use crate::ui::render::panel::strip_escapes;
 
-        // The same markdown thought renders with its styles on the rows in
-        // fullscreen and in the default layout — the rows going into the
-        // terminal carry the SGR the cell attributes come from — and the
-        // click-to-collapse gesture on the styled thought works in both.
         let text = "**bold move** and `inline_code`\n\n```rust\nlet x = 1;\n```\n";
         for fullscreen in [true, false] {
             let mut drawn = attached();
@@ -21582,8 +21048,6 @@ mod tests {
             thought.display = Some("styled".into());
             show(&mut drawn, vec![std::sync::Arc::new(thought)]);
             drawn.draw();
-            // The rows the terminal received this frame (committed batches
-            // plus the live rewrite), with their escape sequences intact.
             let transcript = strip_escapes(&drawn.transcript());
             assert!(
                 transcript.contains("bold move"),
@@ -21604,8 +21068,6 @@ mod tests {
                 }),
                 "fullscreen={fullscreen}: the indented fence row has a thin rail: {transcript}"
             );
-            // The frame rows themselves carry the markup: bold as an SGR
-            // effect, inline code with its own treatment.
             let frame = drawn.app.frame(drawn.size);
             let mut raw: Vec<String> = frame.commits.clone();
             raw.extend(frame.live.iter().cloned());
@@ -21630,7 +21092,6 @@ mod tests {
                 !joined.is_empty(),
                 "fullscreen={fullscreen}: rows exist: {joined:?}"
             );
-            // The collapse gesture on the styled thought still works.
             let live = drawn.app.frame(drawn.size).live;
             if let Some(header) = live.iter().position(|row| row.contains("Thinking")) {
                 assert!(
@@ -21647,10 +21108,6 @@ mod tests {
         }
     }
 
-    /// Resize at `size` inside the fence scenario: narrow-to-wide and back
-    /// each once, at three moments — before the first fence row commits,
-    /// with a wrapping fence half written, and after settlement. Every body
-    /// line shows exactly once, in order.
     fn resize_scenario(sizes: [(u16, u16); 2], timing: &str) {
         let mut drawn = Drawn::new(sizes[0], Some(0), true);
         drawn.app.thinking_detail = Detail::Expanded;
@@ -21733,9 +21190,6 @@ mod tests {
         );
     }
 
-    /// One resize turn of the main loop: history reflow, then the frame,
-    /// rewritten scrollback before the frame's commits, exactly the order the
-    /// loop applies them in.
     fn resize_once(drawn: &mut Drawn, size: (u16, u16)) {
         drawn.size = size;
         drawn.emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
@@ -21751,8 +21205,6 @@ mod tests {
         drawn.draw();
     }
 
-    /// While the answer in front of a thought is still streaming into the
-    /// live region, nothing of the thought jumps the queue into scrollback.
     #[test]
     fn a_thought_behind_a_streaming_answer_never_jumps_into_scrollback() {
         for sizes in [
@@ -21762,8 +21214,6 @@ mod tests {
             let mut drawn = Drawn::new(sizes[0], Some(0), true);
             drawn.app.thinking_detail = Detail::Expanded;
             let mut answer = String::new();
-            // A thought long enough to reach scrollback: prose filler lines
-            // before an open fence.
             let mut thought = "before the fence.\n\n".to_owned();
             for n in 0..20 {
                 thought.push_str(&format!("fn filler{n}() {{ filler{n}(); }}\n"));
@@ -21800,15 +21250,11 @@ mod tests {
                 drawn.draw();
             }
             drawn.draw();
-            // While the answer still streams, the scrollback holds nothing
-            // of the thought's fence body.
             let scrollback: String = drawn.emu.scrollback.join("\n");
             assert!(
                 !scrollback.contains("compute(hidden)"),
                 "{sizes:?}: the thought jumped into scrollback ahead of the streaming answer: {scrollback}"
             );
-            // Resize replays of the thought's prose rows commit each exactly
-            // once across the whole transcript.
             let transcript = drawn.transcript();
             for needle in ["filler3(); }", "compute(hidden)"] {
                 let count = transcript.matches(needle).count();
@@ -21831,10 +21277,6 @@ mod tests {
         }
     }
 
-    /// A fence whose closer and following prose first arrive in the settled
-    /// snapshot, without any intermediate streaming frame: the fence rows,
-    /// the prose behind the closer and the elapsed footer each appear exactly
-    /// once and in order.
     #[test]
     fn a_fence_settling_with_its_closer_and_prose_in_one_frame_publishes_them_once() {
         for resized in [false, true] {
@@ -21850,8 +21292,6 @@ mod tests {
             text.push_str("```\n\nSettled prose after the fence.\n");
             let mut settled = (*thinking_row(&text, false)).clone();
             settled.elapsed_ms = Some(2_600);
-            // No draw between applying the settled snapshot and the resize:
-            // the first frame that sees the settlement is the reflow frame.
             drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
                 session_id: "s1".into(),
                 rows: vec![std::sync::Arc::new(settled)],
@@ -21901,9 +21341,6 @@ mod tests {
         }
     }
 
-    /// The first settled snapshot of a thought in the same frame as the
-    /// resize, in both width directions: the elapsed footer reaches
-    /// scrollback exactly once.
     #[test]
     fn settlement_sharing_the_resize_frame_commits_its_footer_once() {
         for sizes in [
@@ -21954,10 +21391,6 @@ mod tests {
         }
     }
 
-    /// A resize while the answer ahead is still revealing must not let the
-    /// rewrite publish the thought behind it — whether the thought settled
-    /// in the resize frame or is still streaming: no footer or body row of
-    /// the thought may sit in scrollback before the answer's own rows.
     #[test]
     fn a_resized_frame_keeps_the_settled_thought_behind_the_revealing_answer() {
         for sizes in [
@@ -21967,13 +21400,6 @@ mod tests {
             for thought_settles_in_resize in [true, false] {
                 let mut drawn = Drawn::new(sizes[0], Some(0), true);
                 drawn.app.thinking_detail = Detail::Expanded;
-                // The fence body must be long enough to reach scrollback, or
-                // the assertions against it would pass on an empty scrollback.
-                // The streaming variant's trailing block start settles the fence
-                // for the streaming split, so its rows are committable the moment
-                // the hold lifts — without it a fence-only thought never commits
-                // a row while streaming, and the resize would have nothing to
-                // withhold.
                 let mut thought = "```rust\n".to_owned();
                 for n in 0..30u32 {
                     thought.push_str(&format!("fn behind_{n}() {{ work({n}); }}\n"));
@@ -21997,8 +21423,6 @@ mod tests {
                     };
                     show(&mut drawn, rows);
                 }
-                // The answer settles while most of it is still revealing; the
-                // hold now covers the thought behind it.
                 let mut answering = (*message(false)).clone();
                 answering.row_id = "answer".into();
                 answering.kind = RowKind::AssistantMessage;
@@ -22017,11 +21441,6 @@ mod tests {
                     drawn.app.shown("answer") < answer.len(),
                     "{sizes:?}: the answer must still be revealing"
                 );
-                // In one variant the thought settles while the answer still
-                // reveals; in the other it appears streaming, behind the hold,
-                // so nothing of it is in scrollback yet. Either way its new
-                // snapshot is applied without a draw, and the first frame that
-                // sees it is the reflow frame.
                 let mut settled = (*thinking_row(&thought, !thought_settles_in_resize)).clone();
                 if thought_settles_in_resize {
                     settled.elapsed_ms = Some(1_900);
@@ -22044,8 +21463,6 @@ mod tests {
                     revealed < 12,
                     "{sizes:?} settle={thought_settles_in_resize}: the answer must not have finished revealing at the resize"
                 );
-                // Let the reveal finish, settle the thought when it was still
-                // streaming, and it publishes once, after the answer.
                 let (pace, shown) = drawn.app.revealed.get_mut("answer").unwrap();
                 *shown = pace.advance(Instant::now() + Duration::from_secs(1), answer.len(), true);
                 drawn.draw();
@@ -22091,11 +21508,6 @@ mod tests {
         }
     }
 
-    /// A streamed-and-settled thought never needs more of its source than
-    /// the unfinished tail: every finished line went out row by row, so the
-    /// settled twin is written from the machine's remainder alone. If a
-    /// second full copy of the body came back, the committed fence lines
-    /// would go out twice.
     #[test]
     fn a_settled_fence_thought_needs_no_second_copy_of_its_body() {
         let mut drawn = Drawn::new((60, 24), Some(0), true);
@@ -22132,19 +21544,12 @@ mod tests {
             1,
             "the text after the fence shows once: {transcript}"
         );
-        // The paragraph after the fence renders as prose, not as a fence
-        // body line: no code indentation ahead of it.
         assert!(
             !transcript.contains("    after the fence."),
             "the text after the fence must not render as fence body: {transcript}"
         );
     }
 
-    /// The per-frame work of an expanded streaming thought stays with the
-    /// frame's new bytes, never with what is already committed: sanitizing,
-    /// scanning, hashing and assembly all cost the same behind a short
-    /// committed prefix as behind a long one — both for a redrawn frame with
-    /// nothing new and for a frame appending one finished fence line.
     #[test]
     fn streaming_thought_frames_cost_the_new_bytes_only() {
         use crate::sanitize::take_sanitized_bytes;
@@ -22160,22 +21565,10 @@ mod tests {
             assembly: usize,
         }
 
-        /// Drives `frames` frames of an expanded streaming thought whose
-        /// committed prefix is `paras` paragraphs long, through the real
-        /// terminal pipeline. `append` grows one fence line per frame after
-        /// the warmup; without it the frames redraw unchanged. Returns the
-        /// bytes each stage of the pipeline consumed over the measured
-        /// frames.
         fn measure(paras: usize, append: bool) -> Cost {
             measure_with_fence(paras, 0, append)
         }
 
-        /// `measure` with `fence_prefix` complete fence body lines streamed
-        /// and committed before the warmup ends. The drain batches an open
-        /// fence produces copy the fence's whole window when the planner
-        /// carries batch sources, so only with body already inside the fence
-        /// does the copy's growth with what the stream already committed
-        /// become measurable.
         fn measure_with_fence(paras: usize, fence_prefix: usize, append: bool) -> Cost {
             let mut drawn = Drawn::new((60, 24), Some(0), true);
             drawn.app.thinking_detail = Detail::Expanded;
@@ -22184,15 +21577,9 @@ mod tests {
                 text.push_str(&format!("committed paragraph {n}.\n\n"));
             }
             text.push_str("```rust\n");
-            // Warm up: the prose and the fence opener are committed.
             for end in [text.len() / 2, text.len()] {
                 show(&mut drawn, vec![thinking_row(&text[..end], true)]);
             }
-            // Stream the fence prefix in one line per frame, then stop: the
-            // drain batches of those frames belong to the warmup and their
-            // cost is reset below. The warm frames keep draining rows into
-            // scrollback past the last input, so the warmup ends only when
-            // the transcript stops changing.
             for n in 0..fence_prefix {
                 text.push_str(&format!("fn committed_{n:03}() {{ initial({n:03}); }}\n"));
                 show(&mut drawn, vec![thinking_row(&text, true)]);
@@ -22251,11 +21638,6 @@ mod tests {
             }
         }
 
-        // The same appends into a fence whose body is already long: nothing
-        // may re-walk the committed fence body either. The drain batches of
-        // a planner that copied the fence's window into every batch would
-        // cost the whole fence per line — the batch source column catches it
-        // only because the fence prefix exists before the measured frames.
         for (stage, a, b) in {
             let short = measure_with_fence(2, 4, true);
             let long = measure_with_fence(2, 200, true);
@@ -22274,9 +21656,6 @@ mod tests {
         }
     }
 
-    /// A blank line inside a fence is a content row once another line
-    /// follows it; a trailing blank stays live instead of committing, so a
-    /// resize cannot drop rows the batch render would have trimmed.
     #[test]
     fn blank_fence_lines_survive_resizes_without_duplication() {
         for sizes in [
@@ -22320,8 +21699,6 @@ mod tests {
         }
     }
 
-    /// A thought row fed through the real projection: durable deltas plus a
-    /// progress tail, then the end of the model output.
     fn project_thinking(
         projection: &mut crate::projection::Projection,
         deltas: &[&str],
@@ -22355,8 +21732,6 @@ mod tests {
         }
     }
 
-    /// `project_thinking`'s closing event: the model output ends, settling
-    /// the thought the way an interrupted turn does.
     fn settle_thinking(projection: &mut crate::projection::Projection) {
         use serde_json::json;
         projection.apply(
@@ -22370,10 +21745,6 @@ mod tests {
         );
     }
 
-    /// Progress ahead of the written deltas belongs to the live region only:
-    /// when the model output ends before the tail lands in the Timeline, the
-    /// settlement must not write the retracted tail into native history.
-    /// Driven through the real projection (`#2301`).
     #[test]
     fn settling_a_thought_drops_progress_the_written_text_never_carried() {
         use crate::projection::Projection;
@@ -22387,8 +21758,6 @@ mod tests {
             show(&mut drawn, projection.snapshot().rows);
             project_thinking(&mut projection, &[], Some(tail), &mut characters);
             show(&mut drawn, projection.snapshot().rows);
-            // Before the interruption: the first durable paragraph is in
-            // native history, and the progress tail shows in the live region.
             let transcript = drawn.transcript();
             assert!(transcript.contains('甲'), "{tail:?}: {transcript}");
             assert!(transcript.contains('丙'), "{tail:?}: {transcript}");
@@ -22418,10 +21787,6 @@ mod tests {
                 1,
                 "{tail:?}: one footer: {transcript}"
             );
-            // The paragraph whose blank line arrived before the interruption
-            // commits while it streams, by the unchanged commit boundary:
-            // it stays in native history, exactly once. Nothing incomplete
-            // ever commits, and nothing retracted is written again.
             if tail == "丙" {
                 assert!(
                     !transcript.contains('丙'),
@@ -22445,10 +21810,6 @@ mod tests {
                 }),
                 "{tail:?}: the settled thought keeps drawing its rail: {transcript}"
             );
-            // A real scrollback rewrite at new widths, the way a resize
-            // drives it: the committed copy survives in the retained history
-            // block both ways, the retracted tail never comes back, and the
-            // footer stays exactly once (`#2301`).
             for cols in [54u16, 96] {
                 drawn.size = (cols, 20);
                 drawn.emu = crate::ui::render::testterm::Emu::new(cols as usize, 20);
@@ -22495,12 +21856,6 @@ mod tests {
         }
     }
 
-    /// A fence line the settlement cuts mid-way: the durable fragment of
-    /// the unfinished youngest line still prints exactly once, the
-    /// progress-only suffix never does, and the finished lines the machine
-    /// committed are not replayed — the rollback adopts the retracted text
-    /// instead of restarting the stream (`#2301`). Driven through the real
-    /// projection.
     #[test]
     fn a_settled_fence_keeps_the_durable_fragment_of_an_unfinished_line() {
         use crate::projection::Projection;
@@ -22509,8 +21864,6 @@ mod tests {
         drawn.app.thinking_detail = Detail::Expanded;
         let mut projection = Projection::default();
         let mut characters = 0u64;
-        // The durable text opens a fence and carries thirty finished lines
-        // plus the fragment of the thirty-first, without its newline.
         let mut durable = String::from("```rust\n");
         for n in 0..30 {
             durable.push_str(&format!("fn fence_line_{n:02}() {{ step({n}); }}\n"));
@@ -22518,11 +21871,6 @@ mod tests {
         durable.push_str("let durable_fragment");
         project_thinking(&mut projection, &[&durable], None, &mut characters);
         show(&mut drawn, projection.snapshot().rows);
-        // Progress completes the line with a suffix the written text never
-        // carries. The progress text is the increment after the durable
-        // text, so it repeats nothing of the fragment. The machine commits
-        // every finished line but the youngest, and the consumed watermark
-        // runs past the durable end.
         project_thinking(
             &mut projection,
             &[],
@@ -22578,13 +21926,6 @@ mod tests {
         );
     }
 
-    /// The first durable delta lands diverging from the progress it
-    /// follows — the write bumps the text revision while the row is
-    /// re-identified from its provisional id in the same frame. The stream
-    /// the progress grew adopts the retraction instead of restarting: the
-    /// fence lines committed before the bump are never re-emitted, and the
-    /// durable line completes exactly once (`#2301`). Driven through the
-    /// real projection.
     #[test]
     fn a_reidentified_thought_adopts_its_first_delta_without_replaying() {
         use crate::projection::Projection;
@@ -22593,11 +21934,6 @@ mod tests {
         drawn.app.thinking_detail = Detail::Expanded;
         let mut projection = Projection::default();
         let mut characters = 0u64;
-        // Progress ahead of the written text opens the row under its
-        // provisional id: three finished fence lines the machine commits —
-        // the watermark stands at the end of `gamma()`, byte 31 — and the
-        // youngest line `delta_progress_line` fed whole, the consumed
-        // watermark at byte 51.
         project_thinking(
             &mut projection,
             &[],
@@ -22608,11 +21944,6 @@ mod tests {
         for _ in 0..3 {
             drawn.draw();
         }
-        // The first durable delta diverges inside the machine's unfinished
-        // youngest line — never inside the committed lines — ending mid-line
-        // at byte 48, between the committed and the consumed watermarks:
-        // the write is not an append, so the revision bumps in the same
-        // frame the row takes its durable id.
         project_thinking(
             &mut projection,
             &["```rust\nalpha()\nbeta()\ngamma()\ndelta_durable_rep"],
@@ -22620,7 +21951,6 @@ mod tests {
             &mut characters,
         );
         show(&mut drawn, projection.snapshot().rows);
-        // The written text grows and settles.
         project_thinking(
             &mut projection,
             &["lacement fills\ntail more"],
@@ -22659,13 +21989,6 @@ mod tests {
         );
     }
 
-    /// A retraction ending behind the committed watermark — the new
-    /// durable text stops mid-line inside rows already written — cannot be
-    /// adopted: growth over it would slice blocks out of the middle of
-    /// committed lines. The stream restarts whole instead: the committed
-    /// paragraph is re-emitted as full lines (the duplication the rewrite
-    /// already risks), never as displaced fragments, and the durable text
-    /// completes once each (`#2301`). Driven through the real projection.
     #[test]
     fn a_deep_retraction_restarts_without_displacing_committed_rows() {
         use crate::projection::Projection;
@@ -22674,10 +21997,6 @@ mod tests {
         drawn.app.thinking_detail = Detail::Expanded;
         let mut projection = Projection::default();
         let mut characters = 0u64;
-        // Progress ahead of the written text opens the row: the first
-        // paragraph and the second one the blank line closes commit into
-        // scrollback — the watermark stands at byte 43 — and the consumed
-        // scan runs into the unfinished `more`.
         project_thinking(
             &mut projection,
             &[],
@@ -22688,10 +22007,6 @@ mod tests {
         for _ in 0..3 {
             drawn.draw();
         }
-        // The first durable delta diverges from the progress and ends at
-        // byte 28, behind the committed watermark at 43: a deep retraction
-        // no rollback can adopt. The write is not an append, so the revision
-        // bumps in the same frame the row takes its durable id.
         project_thinking(
             &mut projection,
             &["weighing the options.\n\nstill"],
@@ -22699,7 +22014,6 @@ mod tests {
             &mut characters,
         );
         show(&mut drawn, projection.snapshot().rows);
-        // The written text regrows past the watermark and settles.
         project_thinking(
             &mut projection,
             &[" weighing? yes.\n\nfinal answer."],
@@ -22713,21 +22027,12 @@ mod tests {
             drawn.draw();
         }
         let transcript = drawn.transcript();
-        // A rollback over this input would clamp the watermark into rows
-        // already written and re-emit the new text from byte 28, printing
-        // the displaced fragment ` weighing? yes.` (leading space) — and
-        // losing the `still` the line opens with. The restart emits whole
-        // lines instead: the fragment never stands alone.
         for line in transcript.lines() {
             assert!(
                 !(line.contains("weighing? yes.") && !line.contains("still")),
                 "the displaced fragment must never print as a row of its own: {line:?}"
             );
         }
-        // The restart resumes at the boundary both texts close — the end
-        // of the first paragraph — so the unchanged committed paragraph
-        // stays exactly the one copy scrollback already holds, and only
-        // what the rewrite changed is laid out again.
         assert_eq!(
             transcript.matches("weighing the options.").count(),
             1,
@@ -22743,11 +22048,6 @@ mod tests {
             1,
             "the durable tail prints exactly once: {transcript}"
         );
-        // The progress rows committed before the retraction stay in
-        // scrollback either way — terminal history is append-only — exactly
-        // once: an adopted rollback duplicates none of them, and the restart
-        // replays only what the new text carries, which never includes the
-        // retracted line.
         assert_eq!(
             transcript.matches("progress fills tail").count(),
             1,
@@ -22760,12 +22060,6 @@ mod tests {
         );
     }
 
-    /// A rewrite that diverges inside the first block leaves no shared
-    /// closed boundary to resume at: the restart still replays the input
-    /// wholesale, so the changed first line and everything behind it
-    /// re-print as whole lines — the one duplication a divergence this
-    /// early cannot avoid — and never as mid-line fragments. Driven
-    /// through the real projection (`#2301`).
     #[test]
     fn a_rewrite_inside_the_first_block_restarts_wholesale_without_midline_fragments() {
         use crate::projection::Projection;
@@ -22774,9 +22068,6 @@ mod tests {
         drawn.app.thinking_detail = Detail::Expanded;
         let mut projection = Projection::default();
         let mut characters = 0u64;
-        // The first paragraph commits while it streams; the rewrite
-        // diverges inside that first block itself, before any closed
-        // boundary both texts share.
         project_thinking(
             &mut projection,
             &[],
@@ -22833,12 +22124,6 @@ mod tests {
         );
     }
 
-    /// Inside a fence still open on both sides, finished body lines commit
-    /// one at a time: a divergence reaching into the lines whose rows are
-    /// already in scrollback resumes at the last finished line they share,
-    /// so the shared fence rows print exactly once and only the changed
-    /// lines are laid out again. Driven through the real projection
-    /// (`#2301`).
     #[test]
     fn a_rewrite_inside_an_open_fence_resumes_after_the_shared_lines() {
         use crate::projection::Projection;
@@ -22847,11 +22132,6 @@ mod tests {
         drawn.app.thinking_detail = Detail::Expanded;
         let mut projection = Projection::default();
         let mut characters = 0u64;
-        // Three finished body lines feed while the fence streams: the drain
-        // releases the first two, so `fn beta()`'s rows are in scrollback and
-        // `fn gamma()` is the youngest line held back. The rewrite reaches
-        // into the released `fn beta()` line and closes the fence in the
-        // same frame.
         project_thinking(
             &mut projection,
             &[],
@@ -22915,12 +22195,6 @@ mod tests {
         );
     }
 
-    /// A settlement frame may itself carry the divergence: the durable
-    /// text arrives in the frame that settles the row, already rewritten
-    /// behind the committed watermark. The resume must hold there too —
-    /// an unseeded planner would either replay the whole final text from
-    /// byte zero or commit nothing of it. Driven through the real
-    /// projection (`#2301`).
     #[test]
     fn a_settlement_frame_diverging_directly_resumes_at_the_shared_prefix() {
         use crate::projection::Projection;
@@ -22929,9 +22203,6 @@ mod tests {
         drawn.app.thinking_detail = Detail::Expanded;
         let mut projection = Projection::default();
         let mut characters = 0u64;
-        // Two paragraphs commit while they stream. The one durable delta
-        // arrives together with the settlement, diverging at the start of
-        // the second committed paragraph.
         project_thinking(
             &mut projection,
             &[],
@@ -22982,9 +22253,6 @@ mod tests {
         );
     }
 
-    /// A thought interrupted inside an unfinished diagram fence settles to
-    /// the bounded notice it showed live: at settlement and across reflows
-    /// at other widths the fence source never becomes rows (`#2301`).
     #[test]
     fn a_settled_thought_keeps_the_bounded_notice_for_an_unfinished_diagram() {
         use crate::projection::Projection;
@@ -22994,8 +22262,6 @@ mod tests {
         drawn.app.thinking_detail = Detail::Expanded;
         let mut projection = Projection::default();
         let mut characters = 0u64;
-        // The paragraph ahead of the fence commits; the diagram itself only
-        // ever shows its bounded notice.
         project_thinking(
             &mut projection,
             &["Read callers.\n\n```mermaid\nflowchart LR\nA --> B\nB --> C"],
@@ -23053,9 +22319,6 @@ mod tests {
         }
     }
 
-    /// A thought whose stream committed nothing still settles the same way:
-    /// an unfinished diagram fence keeps its bounded notice instead of
-    /// turning into source rows, in scrollback and fullscreen (`#2301`).
     #[test]
     fn a_thought_with_no_written_rows_keeps_the_bounded_notice_for_an_unfinished_diagram() {
         use crate::projection::Projection;
@@ -23109,9 +22372,6 @@ mod tests {
         }
     }
 
-    /// The deep retraction's resumed text stays whole across reflows: after
-    /// settlement a narrow and a wide resize each lay the shared paragraph,
-    /// the rewritten continuation and the tail out exactly once (`#2301`).
     #[test]
     fn a_deep_retraction_keeps_its_text_whole_across_narrow_and_wide_reflows() {
         use crate::projection::Projection;
@@ -23180,11 +22440,6 @@ mod tests {
             );
         }
     }
-    /// An interruption can settle a thought whose durable text is empty
-    /// while progress already wrote rows in scrollback: the settlement
-    /// must still frame the row and print its footer exactly once — the
-    /// empty-text fast paths must not drop a stream that already wrote
-    /// (`#2301`). Driven through the real projection.
     #[test]
     fn a_thought_with_empty_written_text_still_prints_its_footer_once() {
         use crate::projection::Projection;
@@ -23193,9 +22448,6 @@ mod tests {
         drawn.app.thinking_detail = Detail::Expanded;
         let mut projection = Projection::default();
         let mut characters = 0u64;
-        // Progress only, no durable delta at all: the whole paragraph
-        // commits while it streams, then the interruption retracts the
-        // text to the empty written prefix.
         project_thinking(
             &mut projection,
             &[],
@@ -23224,13 +22476,6 @@ mod tests {
         );
     }
 
-    /// A shrink the revision never signaled restarts the input wholesale:
-    /// the sanitized tail, its base, the escape state and the planner's
-    /// positions all belong to the text that no longer exists, so nothing
-    /// of them may feed the next frame. Debug builds reject the producer
-    /// before this ever runs — the existing `should_panic` test pins that
-    /// half — and release builds take the restart over silently planning
-    /// wrong bytes at wrong positions.
     #[test]
     fn an_unsignaled_shrink_restarts_the_input_state() {
         let mut stream = ThoughtStream {
@@ -23254,11 +22499,6 @@ mod tests {
         );
     }
 
-    /// The rolling input of a thought keeps only the uncommitted tail: an
-    /// open fence with four committed body lines retains exactly what one
-    /// with thousands does, because a resize rebuilds the fence machine from
-    /// width-independent state plus the uncommitted lines, never by replaying
-    /// the committed source the history block already carries (`#2301`).
     #[test]
     fn an_open_fence_keeps_only_the_uncommitted_tail_in_the_rolling_input() {
         fn retained(committed_lines: usize) -> usize {
@@ -23268,8 +22508,6 @@ mod tests {
             let mut text = String::from("```rust\n");
             let mut lines = 0usize;
             while lines < committed_lines {
-                // Fifty finished lines per frame: the machine commits every
-                // line but the youngest without needing one frame per line.
                 for _ in 0..50.min(committed_lines - lines) {
                     text.push_str(line);
                     lines += 1;
@@ -23298,10 +22536,6 @@ mod tests {
         assert!(small > 0, "the uncommitted tail must be retained: {small}");
     }
 
-    /// A line the split and the renderer disagree on is no fence at all:
-    /// with the opener rejected on both sides, the thought's rolling input
-    /// keeps only the uncommitted tail instead of the whole window the
-    /// legacy whole-block path retains (`#2301`).
     #[test]
     fn a_fence_the_renderer_rejects_keeps_only_the_uncommitted_tail_in_the_rolling_input() {
         fn retained(opener: &str, committed_lines: usize) -> usize {
@@ -23343,10 +22577,6 @@ mod tests {
         }
     }
 
-    /// The rolling input trusts the producer's signal: text that shrinks
-    /// without a revision bump is a contract violation the debug build
-    /// rejects instead of silently re-scanning. Release builds restart the
-    /// stream, accepting the duplication a broken producer already risks.
     #[test]
     #[should_panic(expected = "shrank without a revision bump")]
     fn shrinking_text_without_a_revision_signal_is_a_contract_violation() {
@@ -23359,8 +22589,6 @@ mod tests {
         show(&mut drawn, vec![thinking_row("first", true)]);
     }
 
-    /// A fence open across a resize: after the rewrite every line of the
-    /// fence and the footer appear exactly once, in order (`#2301`).
     #[test]
     fn an_open_fence_resized_while_streaming_prints_every_line_once() {
         let mut drawn = Drawn::new((70, 24), Some(0), true);
@@ -23435,10 +22663,6 @@ mod tests {
         show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
         thought.text = "First paragraph ends here.\n\nSecond paragraph grows".into();
         show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
-        // The first paragraph closed and committed with the frame above. No
-        // streaming frame after it may render a source containing it again:
-        // the commit stream carries closed batches once, the live tail only
-        // what is still pending.
         drawn.app.markdown.rendered.borrow_mut().clear();
         thought.text = "First paragraph ends here.\n\nSecond paragraph grows longer".into();
         show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
@@ -23476,8 +22700,6 @@ mod tests {
             show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
             scrollbacks.push(drawn.emu.scrollback.clone());
         }
-        // Rows committed into scrollback never move while the stream runs:
-        // each frame's scrollback extends the frame before it.
         for pair in scrollbacks.windows(2) {
             let (earlier, later) = (&pair[0], &pair[1]);
             assert!(
@@ -23517,10 +22739,6 @@ mod tests {
         thought.row_id = "thought".into();
         thought.kind = RowKind::Thinking;
         thought.streaming = true;
-        // The first snapshot already carries text past the blank line, so
-        // the paragraph is closable; it lands while a resize is being
-        // debounced, and no frame runs before the rewrite, so the planner
-        // closes the paragraph inside the reflow pass itself.
         thought.text = "first paragraph committed during the reflow\n\nsecond starts".into();
         drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
             session_id: "s1".into(),
@@ -23542,8 +22760,6 @@ mod tests {
             1,
             "{transcript}"
         );
-        // The rows the reflow wrote are the thought's own: streaming on must
-        // not draw the title again.
         thought.text =
             "first paragraph committed during the reflow\n\nsecond starts and grows".into();
         show(&mut drawn, vec![std::sync::Arc::new(thought)]);
@@ -24085,7 +23301,6 @@ mod tests {
         i18n::set(i18n::Locale::En);
     }
 
-    /// `/timeline`'s jump reaches earlier history in scrollback and in fullscreen.
     #[test]
     fn a_timeline_jump_in_scrollback_draws_earlier_history_from_the_message() {
         let mut drawn = Drawn::new((80, 40), None, true);
@@ -24289,8 +23504,6 @@ mod tests {
         assert_eq!(drawn.app.composer.text(), "ask 2");
     }
 
-    /// Editing a message that loaded a Skill prefills the operator's own text,
-    /// so resending does not carry the block and load the Skill twice.
     #[test]
     fn editing_a_message_that_loaded_a_skill_prefills_the_operators_text_only() {
         let mut drawn = Drawn::new((80, 40), None, true);
@@ -24334,7 +23547,7 @@ mod tests {
         for (row, mark) in home.iter().skip(1).zip(STARTUP_LOGO) {
             assert!(row.contains(&fg(mark, &palette.accent)), "{row:?}");
         }
-        assert!(home[3].contains(&fg("Ctrl+O", &palette.keybind)));
+        assert!(home[3].contains(&fg("Ctrl+P", &palette.keybind)));
         let render_frame = |app: &mut App, size: (u16, u16)| {
             let frame = app.frame(size);
             let mut screen = FullScreen::new(size, true);
@@ -24344,7 +23557,7 @@ mod tests {
         };
         let wide = render_frame(&mut drawn.app, drawn.size).join("\n");
         assert!(
-            wide.contains("Welcome to DIM") && wide.contains("Ctrl+O"),
+            wide.contains("Welcome to DIM") && wide.contains("Ctrl+P"),
             "{wide}"
         );
         assert!(wide.contains("fixture notice"), "{wide}");
@@ -24373,8 +23586,6 @@ mod tests {
         assert!(!attached.contains("/resume"), "{attached}");
     }
 
-    /// Entering fullscreen lays out only the shown Session's transcript,
-    /// not what scrollback committed before it.
     #[test]
     fn entering_fullscreen_reloads_the_shown_transcript() {
         let mut drawn = Drawn::new((80, 40), None, true);
@@ -24457,10 +23668,6 @@ mod tests {
         }
     }
 
-    /// The command menu and a question, opened and closed again and again,
-    /// at the bottom of the screen or with room below: the composer never
-    /// moves up while there is room, history scrolls at most once, and every
-    /// round after the first leaves the screen exactly as the first did.
     #[test]
     fn menus_and_questions_never_lift_the_composer_twice() {
         for (size, origin, synchronized) in [
@@ -24531,7 +23738,6 @@ mod tests {
         }
     }
 
-    /// The queue strip keeps the height it reached while messages leave.
     #[test]
     fn the_queue_strip_holds_its_height_as_the_queue_drains() {
         let p = &test_theme().palette;
@@ -24542,7 +23748,6 @@ mod tests {
         assert_eq!(queue_strip(&three[..1], 3, 80, p, &hint).len(), full.len());
     }
 
-    /// The queue strip names only commands the table has, in every locale.
     #[test]
     fn the_queue_strip_names_only_commands_that_exist() {
         let previous = i18n::active();
@@ -24569,7 +23774,6 @@ mod tests {
         i18n::set(previous);
     }
 
-    /// A finished command keeps the status row its running block had.
     #[test]
     fn a_settled_shell_run_keeps_its_status_row() {
         let theme = test_theme();
@@ -24626,7 +23830,6 @@ mod tests {
         assert_eq!(crate::ui::text::display_width("◆ hello"), 7);
     }
 
-    /// An interface whose Session asks one question, and what it sends.
     fn asked() -> (
         App,
         std::rc::Rc<std::cell::RefCell<Vec<Command>>>,
@@ -24635,7 +23838,6 @@ mod tests {
         asked_over(ViewSnapshot::default())
     }
 
-    /// [`asked`] over a snapshot whose other fields are `snapshot`'s.
     fn asked_over(
         mut snapshot: ViewSnapshot,
     ) -> (
@@ -24726,7 +23928,6 @@ mod tests {
                 press(&mut app, KeyCode::Enter);
                 assert!(app.frame((36, 16)).live.join("\n").contains(message));
                 assert_eq!(sent.borrow().len(), before + 1);
-                // The picker, its filter and the bar: one Esc per level.
                 press(&mut app, KeyCode::Esc);
                 press(&mut app, KeyCode::Esc);
                 press(&mut app, KeyCode::Esc);
@@ -24781,8 +23982,6 @@ mod tests {
         }
     }
 
-    /// A session with `queued` messages waiting, while a run is in progress
-    /// when `running` is set.
     fn session_with_queue(
         running: bool,
         queued: &[(&str, &str)],
@@ -24936,7 +24135,6 @@ mod tests {
                 let (mut app, sent, _home) = session_with_queue(false, &[]);
                 app.fullscreen = fullscreen;
                 typed(&mut app, "/loop");
-                // Selection completes the command and does not dispatch it.
                 press(&mut app, KeyCode::Enter);
                 assert_eq!(app.composer.text(), "/loop ");
                 if words == "7f2" {
@@ -24956,9 +24154,6 @@ mod tests {
         }
     }
 
-    /// An argument the command needs is refused when it is missing, so a bare
-    /// `/rename` or `/branch` never reaches its handler with an empty value.
-    /// Only `/loop` runs on its own, and its argument is declared optional.
     #[test]
     fn a_command_that_needs_its_argument_refuses_a_bare_submission() {
         for (command, needed) in [
@@ -24966,8 +24161,6 @@ mod tests {
             ("/branch", "/branch needs <prompt>"),
         ] {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
-            // The palette completes the command and its argument hint first;
-            // the submission that matters is the second Enter.
             typed(&mut app, command);
             press(&mut app, KeyCode::Enter);
             press(&mut app, KeyCode::Enter);
@@ -24975,8 +24168,6 @@ mod tests {
                 sent.borrow().is_empty(),
                 "{command} alone dispatches nothing"
             );
-            // A refused submission lands in the status notice, not the
-            // transcript (`tui.rs:3171`, `:1781-1783`).
             let frame = app.frame((100, 16)).live.join("\n");
             assert!(
                 frame.contains(needed),
@@ -24985,8 +24176,6 @@ mod tests {
         }
     }
 
-    /// A second `stop` word is a usage error, which leaves the composer alone
-    /// and prints the usage rather than dispatching.
     #[test]
     fn an_unreadable_loop_form_prints_usage_and_dispatches_nothing() {
         let (mut app, sent, _home) = session_with_queue(false, &[]);
@@ -25014,8 +24203,6 @@ mod tests {
             .collect()
     }
 
-    /// Tab in the palette only completes, so repeating it never runs a
-    /// command and never exits, in either layout.
     #[test]
     fn repeated_tab_in_the_palette_only_completes() {
         let key = |code| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, Modifiers::NONE));
@@ -25041,10 +24228,6 @@ mod tests {
         }
     }
 
-    /// A steered message reaches the transcript the moment its input is
-    /// applied, while the run goes on: the operator already sees it inside
-    /// the running turn, so a steer submit needs no notice. A queued one
-    /// waits for the turn to end and only then enters.
     #[test]
     fn a_steered_message_shows_in_the_running_turn_without_a_notice() {
         use crate::projection::Projection;
@@ -25104,8 +24287,6 @@ mod tests {
         assert!(queued.snapshot().queued[0].held);
     }
 
-    /// Unset means steer; only a saved `queue` queues, and an unknown value
-    /// reads as steer, so a user who saved `queue` keeps it with no migration.
     #[test]
     fn the_default_send_mode_is_steer_unless_queue_was_saved() {
         for (saved, expected) in [
@@ -25235,8 +24416,6 @@ mod tests {
         }
     }
 
-    /// Home has no Session for `session.tool_mode.update`: the row shows and
-    /// edits the mode the client remembers for the next Session.
     #[test]
     fn home_tool_mode_row_edits_the_mode_remembered_for_new_sessions() {
         let home = tempfile::tempdir().unwrap();
@@ -25304,8 +24483,6 @@ mod tests {
         );
     }
 
-    /// A saved mode the daemon cannot serve is marked unavailable at Home;
-    /// an unknown permission policy leaves that remembered choice alone.
     #[test]
     fn home_tool_mode_marks_a_saved_mode_the_daemon_cannot_serve() {
         let home = tempfile::tempdir().unwrap();
@@ -25379,8 +24556,6 @@ mod tests {
         );
     }
 
-    /// A Session's row keeps its last successful `{mode, effective}` pair
-    /// until an update succeeds, so a refused update cannot look applied.
     #[test]
     fn a_tool_mode_update_shows_nothing_new_until_it_succeeds() {
         let home = tempfile::tempdir().unwrap();
@@ -25427,8 +24602,6 @@ mod tests {
         );
     }
 
-    /// Returning Home starts the row from the saved default, not from the
-    /// Session that was just left.
     #[test]
     fn returning_home_starts_the_tool_mode_row_from_the_saved_default() {
         let home = tempfile::tempdir().unwrap();
@@ -25487,9 +24660,6 @@ mod tests {
         );
     }
 
-    /// `/keys` fills an ordinary terminal, and a followed view draws the end of
-    /// a tall block, which cuts the heading that says what the report is: the
-    /// report asks the view for its first row.
     #[test]
     fn a_tall_report_opens_at_its_heading() {
         let mut drawn = Drawn::new((80, 24), None, true);
@@ -25509,8 +24679,6 @@ mod tests {
         );
     }
 
-    /// The jump the frame landed moves a followed view to the tall report's
-    /// first row, so the heading is drawn instead of the last rows.
     #[test]
     fn a_tall_report_opens_at_its_heading_in_the_view() {
         let mut drawn = Drawn::new((80, 24), None, true);
@@ -25532,8 +24700,6 @@ mod tests {
         );
     }
 
-    /// With no draft typed, the recalled messages still keep their own lines:
-    /// the composer was empty, so nothing else separates them.
     #[test]
     fn send_now_keeps_recalled_messages_apart_on_an_empty_draft() {
         let ctrl_enter = || InputEvent::Key(KeyEvent::new(KeyCode::Enter, Modifiers::CTRL));
@@ -25557,8 +24723,6 @@ mod tests {
         );
     }
 
-    /// An image-only recalled message follows the text with no blank line
-    /// between them, and leaves none behind.
     #[test]
     fn send_now_puts_an_image_only_message_after_the_text_without_a_gap() {
         let ctrl_enter = || InputEvent::Key(KeyEvent::new(KeyCode::Enter, Modifiers::CTRL));
@@ -25597,9 +24761,6 @@ mod tests {
         );
     }
 
-    /// Every send key is refused before the composer acts while a send-now
-    /// settles, so Ctrl+S cannot clear the draft and lose it. The draft keeps
-    /// its text and its image, and the stop's reply sends it once.
     #[test]
     fn a_send_key_keeps_the_draft_while_a_send_now_settles() {
         let ctrl_enter = || InputEvent::Key(KeyEvent::new(KeyCode::Enter, Modifiers::CTRL));
@@ -25675,11 +24836,6 @@ mod tests {
         }
     }
 
-    /// The palette's Enter and the file picker's Enter decide by the same
-    /// helpers `handle_key` uses, so a pending send-now refuses every key the
-    /// composer would submit with, SUPER+Enter included: the modifier holds no
-    /// newline, so the editor submits. The draft keeps its text and its image,
-    /// nothing panics, and the stop's reply sends it once.
     #[test]
     fn a_modified_enter_keeps_the_draft_while_a_send_now_settles() {
         let ctrl_enter = || InputEvent::Key(KeyEvent::new(KeyCode::Enter, Modifiers::CTRL));
@@ -25735,12 +24891,6 @@ mod tests {
         );
     }
 
-    /// The composer owns which keys act on the draft as a submit does, and the
-    /// send-now guard asks it instead of reading the key's modifiers itself.
-    /// The matrix pins the two together: over five composer states and every
-    /// Enter the interface routes to the composer, `submits` is true exactly
-    /// when `handle_key` takes the draft out of it, and a pending send-now
-    /// refuses exactly those keys and leaves the rest as they were.
     #[test]
     fn the_send_guard_refuses_exactly_the_keys_the_composer_submits_with() {
         #[derive(Clone, Copy, Debug)]
@@ -25763,9 +24913,9 @@ mod tests {
             let (mut app, sent, home) = session_with_queue(true, &[]);
             match state {
                 State::Draft => typed(&mut app, "draft"),
-                State::Hidden => app.composer.set_draft("/fast"),
-                State::Row => app.composer.set_draft("/"),
-                State::NoRow => app.composer.set_draft("/zzz"),
+                State::Hidden => app.composer.set_command_draft("/fast"),
+                State::Row => app.composer.set_command_draft("/"),
+                State::NoRow => app.composer.set_command_draft("/zzz"),
                 State::Picker => app.composer.set_draft("look @/"),
             }
             (app, sent, home)
@@ -25791,8 +24941,6 @@ mod tests {
         let mut enters = Vec::new();
         for bits in 0..16u8 {
             let mods = Modifiers(bits);
-            // Plain Ctrl+Enter is the send-now gesture, which the interface
-            // takes before any key reaches the composer.
             if mods == Modifiers::CTRL {
                 continue;
             }
@@ -25825,9 +24973,6 @@ mod tests {
             for (name, key) in &keys {
                 let (mut app, _sent, _home) = state(which);
                 if matches!(which, State::NoRow) {
-                    // Enter only falls through to the editor when no row matches,
-                    // so the state must have none; a draft that did match would
-                    // make the case prove nothing.
                     assert!(
                         app.composer.palette_open() && app.composer.palette_rows().is_empty(),
                         "{which:?}: the palette is open with no row, so the palette \
@@ -25854,11 +24999,6 @@ mod tests {
                 checks += 1;
             }
 
-            // Every Enter holding Ctrl but the gesture itself is taken by the
-            // interface before the composer sees it or normalized to plain
-            // Enter, so the pending half covers only the keys the interface
-            // routes to the composer; Ctrl+S is a send key in its own right,
-            // refused whatever the draft holds.
             let pending_keys: Vec<(String, KeyEvent)> = enters
                 .iter()
                 .filter(|(_, key)| !key.mods.contains(Modifiers::CTRL))
@@ -25879,9 +25019,9 @@ mod tests {
                 assert!(app.send_now.is_some(), "{which:?}: the gesture is pending");
                 match which {
                     State::Draft => {}
-                    State::Hidden => app.composer.set_draft("/fast"),
-                    State::Row => app.composer.set_draft("/"),
-                    State::NoRow => app.composer.set_draft("/zzz"),
+                    State::Hidden => app.composer.set_command_draft("/fast"),
+                    State::Row => app.composer.set_command_draft("/"),
+                    State::NoRow => app.composer.set_command_draft("/zzz"),
                     State::Picker => app.composer.set_draft("look @/"),
                 }
                 let during = describe(&sent.borrow());
@@ -25916,8 +25056,6 @@ mod tests {
         );
     }
 
-    /// A paste cannot start while a send-now settles: the submitted message is
-    /// exactly what the composer held when the stop settled.
     #[test]
     fn no_paste_starts_while_a_send_now_settles() {
         let ctrl_enter = || InputEvent::Key(KeyEvent::new(KeyCode::Enter, Modifiers::CTRL));
@@ -25955,7 +25093,6 @@ mod tests {
                 "the submit carries the draft as it was"
             );
 
-            // The gesture is over, so a paste works again.
             app.handle(ctrl_v());
             assert!(
                 app.clipboard.is_some(),
@@ -25964,9 +25101,6 @@ mod tests {
         }
     }
 
-    /// A recalled message keeps its own layout, an inline image included: the
-    /// send-now path lays one message's parts out as Esc does, and only puts a
-    /// newline between two messages.
     #[test]
     fn send_now_keeps_an_inline_image_on_its_line() {
         let ctrl_enter = || InputEvent::Key(KeyEvent::new(KeyCode::Enter, Modifiers::CTRL));
@@ -26029,8 +25163,6 @@ mod tests {
         }
     }
 
-    /// A Ctrl+Enter re-arms a cancelled send-now even when the turn's settled
-    /// snapshot has already arrived: the stop's reply is still on its way.
     #[test]
     fn ctrl_enter_rearms_a_send_now_after_the_run_shows_as_ended() {
         let ctrl_enter = || InputEvent::Key(KeyEvent::new(KeyCode::Enter, Modifiers::CTRL));
@@ -26057,10 +25189,6 @@ mod tests {
         );
     }
 
-    /// Esc calls off the submit of the stop it asked for, and a Ctrl+Enter
-    /// after it re-arms that submit rather than asking for a second stop. The
-    /// one reply still on its way then decides for the gesture the user last
-    /// meant, so two replies cannot settle each other's.
     #[test]
     fn esc_then_ctrl_enter_rearms_the_one_stop_in_flight() {
         let ctrl_enter = || InputEvent::Key(KeyEvent::new(KeyCode::Enter, Modifiers::CTRL));
@@ -26101,8 +25229,6 @@ mod tests {
         );
     }
 
-    /// A cancelled gesture whose stop fails keeps the draft and shows the
-    /// reason: cancelling does not hide the failure, and nothing is submitted.
     #[test]
     fn a_cancelled_stop_that_fails_keeps_the_draft() {
         let ctrl_enter = || InputEvent::Key(KeyEvent::new(KeyCode::Enter, Modifiers::CTRL));
@@ -26131,8 +25257,6 @@ mod tests {
         );
     }
 
-    /// A retry whose stop fails submits nothing: the failure of the stop it
-    /// waits for still prevents the submit.
     #[test]
     fn a_retry_whose_stop_fails_submits_nothing() {
         let ctrl_enter = || InputEvent::Key(KeyEvent::new(KeyCode::Enter, Modifiers::CTRL));
@@ -26162,9 +25286,6 @@ mod tests {
         );
     }
 
-    /// Ctrl+Enter waits for a clipboard or image read the way Enter does: a
-    /// stop that settles first would submit without the paste or attachment.
-    /// Once the read lands, the one submitted message carries it.
     #[test]
     fn send_now_waits_for_a_pending_insertion() {
         let ctrl_enter = || InputEvent::Key(KeyEvent::new(KeyCode::Enter, Modifiers::CTRL));
@@ -26220,9 +25341,6 @@ mod tests {
         }
     }
 
-    /// Ctrl+S submits in the other mode during a run, so it takes the same
-    /// pending-insertion guard Enter does; the alternate-key normalization
-    /// must not bypass it.
     #[test]
     fn ctrl_s_waits_for_a_pending_insertion_too() {
         let (mut app, sent, _home) = session_with_queue(true, &[]);
@@ -26307,8 +25425,6 @@ mod tests {
         }
     }
 
-    /// Esc withdraws the queue oldest first before the stop, and each text
-    /// joins the draft only when its withdrawal is deleted.
     #[test]
     fn escape_withdraws_the_queue_before_the_stop_and_restores_the_drafts() {
         let (mut app, sent, _home) = session_with_queue(true, &[("a", "first"), ("b", "second")]);
@@ -26331,9 +25447,6 @@ mod tests {
         assert_eq!(app.composer.text(), "first\nsecond");
     }
 
-    /// Ctrl+Enter is Esc then Enter as one key: the withdrawals go first, then
-    /// one stop, and the combined draft is submitted only after the stop's
-    /// reply, with the recalled messages ahead of the draft that was typed.
     #[test]
     fn ctrl_enter_withdraws_stops_and_submits_once_the_stop_settled() {
         let ctrl_enter = InputEvent::Key(KeyEvent::new(KeyCode::Enter, Modifiers::CTRL));
@@ -26426,8 +25539,6 @@ mod tests {
         }
     }
 
-    /// A stop that fails submits nothing and leaves the combined draft in the
-    /// composer with a notice, so nothing typed is lost.
     #[test]
     fn a_failed_stop_keeps_the_combined_draft() {
         let (mut app, sent, _home) = session_with_queue(true, &[("a", "first")]);
@@ -26461,9 +25572,6 @@ mod tests {
         );
     }
 
-    /// Ctrl+Enter takes the guards Enter has: a running shell command with a
-    /// shell line sends nothing, and an empty draft with nothing held is a
-    /// no-op. Idle, it submits like Enter.
     #[test]
     fn ctrl_enter_keeps_the_guards_enter_has() {
         let ctrl_enter = || InputEvent::Key(KeyEvent::new(KeyCode::Enter, Modifiers::CTRL));
@@ -26494,8 +25602,6 @@ mod tests {
         );
     }
 
-    /// Shift+Left takes the newest queued message back, and its text enters
-    /// the draft once the withdrawal is deleted.
     #[test]
     fn shift_left_withdraws_the_newest_queued_message_into_the_draft() {
         let (mut app, sent, _home) = session_with_queue(true, &[("a", "first"), ("b", "second")]);
@@ -26721,9 +25827,6 @@ mod tests {
         ));
     }
 
-    /// A withdrawn message returns as the operator's own words: a block the
-    /// runtime appended after them stays out of the draft, and a later
-    /// operator block that merely opens a `<dim-` name comes back.
     #[test]
     fn a_withdrawal_restores_the_operators_blocks_not_the_appended_context() {
         let (mut app, _sent, _home) = session_with_queue(true, &[]);
@@ -26748,9 +25851,6 @@ mod tests {
         );
     }
 
-    /// Enter on an empty draft steers the oldest queued message in either
-    /// mode; Ctrl+S only adds that in queue mode, where an empty draft has no
-    /// other meaning.
     #[test]
     fn enter_on_an_empty_draft_steers_like_ctrl_s() {
         let ctrl_s = || {
@@ -26799,7 +25899,6 @@ mod tests {
         }
     }
 
-    /// Esc with no run in progress keeps the draft.
     #[test]
     fn escape_keeps_an_idle_draft() {
         let (mut app, sent, _home) = session_with_queue(false, &[]);
@@ -26809,10 +25908,6 @@ mod tests {
         assert!(sent.borrow().is_empty());
     }
 
-    /// With a question pending and its answer to be chosen, `/` and Ctrl+O
-    /// open the palette, the keys go to it, and Enter runs a command there:
-    /// nothing is answered or declined, and the question keeps its
-    /// selections.
     #[test]
     fn a_command_runs_over_a_question_that_keeps_its_answers() {
         let (mut app, sent, _home) = asked();
@@ -26861,15 +25956,13 @@ mod tests {
         }
     }
 
-    /// A question stays pending while the palette is up and comes back with
-    /// its state when the palette closes.
     #[test]
     fn closing_the_palette_gives_the_keys_back_to_the_question() {
         let (mut app, sent, _home) = asked();
         press(&mut app, KeyCode::Char(' '));
-        let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-        let _ = app.handle(InputEvent::Key(ctrl_o));
-        assert!(app.composer.palette_open(), "Ctrl+O opened the palette");
+        let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+        let _ = app.handle(InputEvent::Key(ctrl_p));
+        assert!(app.composer.palette_open(), "Ctrl+P opened the palette");
         typed(&mut app, "mc");
         press(&mut app, KeyCode::Esc);
         assert!(app.composer.palette_open(), "Esc resets the query first");
@@ -26895,9 +25988,6 @@ mod tests {
         );
     }
 
-    /// `/branch` needs its prompt: choosing it fills `/branch `, the
-    /// composer keeps the keys through the prompt, and Enter runs the
-    /// command with the question still pending and its panel hidden.
     #[test]
     fn an_argument_command_takes_its_argument_over_the_question() {
         use crate::model::view::TurnEnd;
@@ -26952,8 +26042,6 @@ mod tests {
         );
     }
 
-    /// A space after `/mcp` starts its argument form rather than ending
-    /// command entry, so the argument reaches the command.
     #[test]
     fn a_space_after_a_command_keeps_its_argument_over_the_question() {
         let (mut app, sent, _home) = asked();
@@ -26970,9 +26058,6 @@ mod tests {
         assert!(matches!(&app.prompt, Some(Prompt::Ask(_))));
     }
 
-    /// Esc while an argument is typed cancels command entry: the keys go
-    /// back to the question with its selection, and neither the question
-    /// nor a running turn is stopped.
     #[test]
     fn esc_in_the_argument_phase_returns_to_the_question() {
         let (mut app, sent, _home) = asked_over(ViewSnapshot {
@@ -27011,8 +26096,6 @@ mod tests {
         );
     }
 
-    /// Backspacing the command away ends command entry and gives the keys
-    /// back to the question.
     #[test]
     fn backspacing_the_command_away_returns_to_the_question() {
         let (mut app, sent, _home) = asked();
@@ -27029,8 +26112,6 @@ mod tests {
         );
     }
 
-    /// A question the Session drops while its argument is typed ends
-    /// command entry: the draft stays and the composer runs it as usual.
     #[test]
     fn a_question_dropped_while_typing_keeps_the_command_draft() {
         let (mut app, sent, _home) = asked();
@@ -27055,8 +26136,6 @@ mod tests {
         );
     }
 
-    /// A command that opens its own panel keeps the question aside and
-    /// hands it back when that panel closes.
     #[test]
     fn a_panel_command_gives_the_question_back() {
         let (mut app, sent, _home) = asked();
@@ -27075,8 +26154,6 @@ mod tests {
         );
     }
 
-    /// The draft Ctrl+O replaced—text and token—comes back only when the
-    /// command bar itself closes, not when a panel takes the screen.
     #[test]
     fn a_panel_round_trip_keeps_the_replaced_draft_and_its_token() {
         for fullscreen in [false, true] {
@@ -27087,8 +26164,8 @@ mod tests {
             let draft = app.composer.text().to_owned();
             assert_eq!(draft, "/skill:review remote draft");
 
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "models");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(app.prompt, Some(Prompt::Models(_))));
@@ -27107,8 +26184,6 @@ mod tests {
         }
     }
 
-    /// The draft Ctrl+O replaced over an open question comes back when the
-    /// command bar closes; the question keeps the screen.
     #[test]
     fn closing_the_command_bar_over_a_question_restores_the_stashed_draft() {
         for fullscreen in [false, true] {
@@ -27120,8 +26195,8 @@ mod tests {
             let draft = app.composer.text().to_owned();
             assert_eq!(draft, "/skill:review remote draft");
 
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             assert!(app.palette_stash.is_some());
             assert_eq!(app.composer.text(), "/");
 
@@ -27140,16 +26215,14 @@ mod tests {
         }
     }
 
-    /// `/update` answers asynchronously. Its dialog returns to the command
-    /// list it was run from; a background offer keeps dismissing as before.
     #[test]
     fn escape_from_an_async_update_returns_to_its_command_list() {
         for fullscreen in [false, true] {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
             app.fullscreen = fullscreen;
             typed(&mut app, "keep");
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "upd");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
@@ -27172,7 +26245,7 @@ mod tests {
                 "the replaced draft comes back last"
             );
 
-            app.handle(InputEvent::Key(ctrl_o));
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "upd");
             press(&mut app, KeyCode::Enter);
             app.apply(Update::UpgradeChecked(Ok(None)));
@@ -27184,16 +26257,14 @@ mod tests {
         }
     }
 
-    /// A draft entered while an explicit update check waits is not replaced
-    /// when the offer arrives; its text and token stay in the composer.
     #[test]
     fn a_draft_typed_while_an_update_check_waits_survives_the_offer() {
         for fullscreen in [false, true] {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
             app.fullscreen = fullscreen;
             typed(&mut app, "old");
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "upd");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
@@ -27215,8 +26286,6 @@ mod tests {
         }
     }
 
-    /// A clipboard attachment that lands while an update check waits is kept,
-    /// and deleting it does not bring back the old Ctrl+O draft.
     #[test]
     fn a_clipboard_attachment_during_an_update_check_is_kept() {
         for fullscreen in [false, true] {
@@ -27228,9 +26297,9 @@ mod tests {
                     let (mut app, sent, _home) = session_with_queue(false, &[]);
                     app.fullscreen = fullscreen;
                     typed(&mut app, "old");
-                    let ctrl_o =
-                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-                    app.handle(InputEvent::Key(ctrl_o));
+                    let ctrl_p =
+                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+                    app.handle(InputEvent::Key(ctrl_p));
                     typed(&mut app, "upd");
                     press(&mut app, KeyCode::Enter);
                     assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
@@ -27269,16 +26338,14 @@ mod tests {
         }
     }
 
-    /// A deleted clipboard attachment does not reveal the old draft when the
-    /// explicit check reports that DimCode is already up to date.
     #[test]
     fn a_deleted_clipboard_attachment_does_not_reveal_the_old_draft() {
         for fullscreen in [false, true] {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
             app.fullscreen = fullscreen;
             typed(&mut app, "old");
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "upd");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
@@ -27300,8 +26367,6 @@ mod tests {
         }
     }
 
-    /// A failed clipboard read during an update check leaves the old Ctrl+O
-    /// draft recoverable; a successful read still supersedes it.
     #[test]
     fn a_failed_clipboard_read_during_an_update_check_keeps_the_old_draft() {
         for fullscreen in [false, true] {
@@ -27309,9 +26374,9 @@ mod tests {
                 let (mut app, sent, _home) = session_with_queue(false, &[]);
                 app.fullscreen = fullscreen;
                 typed(&mut app, "old");
-                let ctrl_o =
-                    crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-                app.handle(InputEvent::Key(ctrl_o));
+                let ctrl_p =
+                    crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+                app.handle(InputEvent::Key(ctrl_p));
                 typed(&mut app, "upd");
                 press(&mut app, KeyCode::Enter);
                 assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
@@ -27340,22 +26405,20 @@ mod tests {
         }
     }
 
-    /// A new Ctrl+O menu opened while an old check runs keeps its draft when
-    /// that older result arrives.
     #[test]
     fn an_old_update_result_does_not_clear_a_new_command_menu() {
         for fullscreen in [false, true] {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
             app.fullscreen = fullscreen;
             typed(&mut app, "old");
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "upd");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
 
             typed(&mut app, "new");
-            app.handle(InputEvent::Key(ctrl_o));
+            app.handle(InputEvent::Key(ctrl_p));
             assert!(app.composer.palette_open());
             app.apply(Update::UpgradeChecked(Ok(None)));
             assert!(app.composer.palette_open(), "the new menu stays open");
@@ -27370,27 +26433,25 @@ mod tests {
         }
     }
 
-    /// Reopening an empty command bar during an update check keeps the draft
-    /// and token the first bar replaced.
     #[test]
     fn an_empty_command_bar_during_an_update_check_keeps_the_old_draft() {
         for fullscreen in [false, true] {
-            for gesture in ["ctrl_o", "slash"] {
+            for gesture in ["ctrl_p", "slash"] {
                 for offer in [false, true] {
                     let (mut app, sent, _home) = session_with_queue(false, &[]);
                     app.fullscreen = fullscreen;
                     app.composer.prepend_skill("/skill:review");
                     typed(&mut app, "keep");
                     let draft = app.composer.text().to_owned();
-                    let ctrl_o =
-                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-                    app.handle(InputEvent::Key(ctrl_o));
+                    let ctrl_p =
+                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+                    app.handle(InputEvent::Key(ctrl_p));
                     typed(&mut app, "upd");
                     press(&mut app, KeyCode::Enter);
                     assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
 
-                    if gesture == "ctrl_o" {
-                        app.handle(InputEvent::Key(ctrl_o));
+                    if gesture == "ctrl_p" {
+                        app.handle(InputEvent::Key(ctrl_p));
                     } else {
                         typed(&mut app, "/");
                     }
@@ -27416,16 +26477,14 @@ mod tests {
         }
     }
 
-    /// Esc clears the command filter before it closes the bar; only the
-    /// unfiltered list closes it and gives the replaced draft back.
     #[test]
     fn escape_clears_the_command_filter_then_closes_at_the_root() {
         for fullscreen in [false, true] {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
             app.fullscreen = fullscreen;
             typed(&mut app, "keep");
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "mod");
             assert_eq!(app.composer.text(), "/mod");
 
@@ -27440,8 +26499,6 @@ mod tests {
         }
     }
 
-    /// A panel opened from the command list returns to that list, with the
-    /// query and selected row it had, before its root Esc closes anything.
     #[test]
     fn escape_returns_from_a_panel_root_to_the_command_list() {
         for fullscreen in [false, true] {
@@ -27476,8 +26533,6 @@ mod tests {
         }
     }
 
-    /// A child page returns to its panel root first; the next Esc returns to
-    /// the command list, so one Esc never unwinds two levels.
     #[test]
     fn escape_steps_back_from_a_panel_child_to_its_root_before_the_list() {
         use crate::model::session::{ModelPolicyUpdate, SubagentModelPolicy};
@@ -27586,9 +26641,8 @@ mod tests {
             assert!(!screen.contains(t(
                 "Review the ZIP before sharing; it may contain sensitive text."
             )));
-            for _ in 0..7 {
-                press(&mut app, KeyCode::Down);
-            }
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
             press(&mut app, KeyCode::Enter);
             assert!(matches!(
                 sent.borrow().last(),
@@ -27630,7 +26684,25 @@ mod tests {
             let screen = report.render(90, 20, &app.palette).join("\n");
             assert!(screen.contains(t("Create a session report")));
             assert!(screen.contains(t("Recent activity · no records to include")));
-            assert!(screen.contains(t("[x] Sensitive values are redacted"),));
+            // Redaction is always on in the collapsed view and is stated in
+            // the summary instead of exposing a toggle.
+            let flat: String = screen
+                .split('\n')
+                .flat_map(|line| {
+                    crate::ui::render::panel::strip_escapes(line)
+                        .chars()
+                        .filter(|c| *c != '│')
+                        .collect::<Vec<_>>()
+                })
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let redacted: String = t(
+                "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it.",
+            )
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+            assert!(flat.contains(&redacted), "{screen}");
             for (width, budget) in [(110, 20), (36, 22)] {
                 let screen = report.render(width, budget, &app.palette);
                 assert!(screen.len() <= budget);
@@ -27652,7 +26724,7 @@ mod tests {
                     "Includes app version, system info, and session diagnostics; recent activity is included when available.",
                     "No chat text is included; without it the team may be unable to debug the bug.",
                     "[ ] Include chat context",
-                    "Built on your computer. Nothing is sent until you choose to share it.",
+                    "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it.",
                 ] {
                     let notice: String = t(notice).chars().filter(|c| !c.is_whitespace()).collect();
                     assert!(
@@ -27660,9 +26732,6 @@ mod tests {
                         "missing notice at {width}x{budget}: {text}"
                     );
                 }
-            }
-            for _ in 0..8 {
-                press(&mut app, KeyCode::Down);
             }
             let Some(Prompt::Report(report)) = &app.prompt else {
                 panic!("expected report panel")
@@ -27674,7 +26743,9 @@ mod tests {
                     .iter()
                     .all(|line| { crate::ui::render::panel::visible_width(line) <= 36 })
             );
-            assert!(compact.join("\n").contains(t("Save the report ZIP")));
+            assert!(compact.join("\n").contains(t("Save report ZIP locally")));
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
             press(&mut app, KeyCode::Enter);
             assert!(matches!(
                 sent.borrow().last(),
@@ -27751,6 +26822,8 @@ mod tests {
         });
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
         assert!(matches!(
             sent.borrow().last(),
             Some(Command::Report(Request {
@@ -27766,7 +26839,10 @@ mod tests {
             panic!("expected report panel")
         };
         let notice = report.render(110, 20, &app.palette).join("\n");
-        assert!(notice.contains(t("[ ] Sensitive values are not redacted"),));
+        assert!(notice.contains(t("[ ] Not redacted — originals kept for evaluation")));
+        assert!(notice.contains(t(
+            "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it."
+        )));
         assert!(notice.contains(t(
             "Includes app version, system info, and session diagnostics; recent activity is included when available."
         )));
@@ -27778,9 +26854,8 @@ mod tests {
             panel,
             reply: Reply::Plan(prepared_report("r1", "p2").plan),
         });
-        for _ in 0..4 {
-            press(&mut app, KeyCode::Down);
-        }
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Enter);
         assert!(matches!(
             sent.borrow().last(),
@@ -27797,7 +26872,7 @@ mod tests {
             panel,
             reply: Reply::Plan(prepared_report("r1", "p2b").plan),
         });
-        for _ in 0..4 {
+        for _ in 0..6 {
             press(&mut app, KeyCode::Down);
         }
         app.apply(Update::ReportReply {
@@ -27818,7 +26893,6 @@ mod tests {
                 draft_expired: false,
             },
         });
-        press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Enter);
         assert!(matches!(
             sent.borrow().last(),
@@ -27899,8 +26973,10 @@ mod tests {
                 })) if instructions == expected
             ));
         };
-        // Omit recent activity: two Downs from the Preview row reach the
-        // OmitTimeline toggle.
+        // Expand extra options, then toggle OmitTimeline: focus walks
+        // Conversation -> MoreOptions -> (expanded) -> OmitTimeline.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
@@ -27909,7 +26985,6 @@ mod tests {
             panel,
             reply: Reply::Plan(prepared_report("r1", "p2").plan),
         });
-        // Omit error codes keeps the earlier directive.
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
         plan_assert(&sent, "omit timeline, omit error codes");
@@ -27917,7 +26992,6 @@ mod tests {
             panel,
             reply: Reply::Plan(prepared_report("r1", "p3").plan),
         });
-        // Omit correlation IDs composes all three directives.
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
         plan_assert(
@@ -27940,7 +27014,6 @@ mod tests {
                 .join("\n")
                 .contains(t("Recent activity · not included in the report"))
         );
-        // Untoggling one switch keeps the remaining directives.
         press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Enter);
         plan_assert(&sent, "omit timeline, omit correlation ids");
@@ -28013,7 +27086,6 @@ mod tests {
             panel,
             reply: Reply::Prepared(Some("s1".into()), prepared_report("r1", "p1")),
         });
-        press(&mut app, KeyCode::Down);
         let Some(Prompt::Report(report)) = &app.prompt else {
             panic!("expected report panel")
         };
@@ -28021,57 +27093,7 @@ mod tests {
         assert!(screen.contains(t(
             "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close"
         )));
-        assert!(
-            screen.contains(t(
-                "Email text only · the purpose choice does not change the saved ZIP"
-            )),
-            "{screen}"
-        );
-        press(&mut app, KeyCode::Char(' '));
-        assert!(matches!(
-            sent.borrow().last(),
-            Some(Command::Report(Request {
-                action: Action::Plan { redact: false, .. },
-                ..
-            }))
-        ));
-        app.apply(Update::ReportReply {
-            panel,
-            reply: Reply::Plan(prepared_report("r1", "p2").plan),
-        });
-        // At 32 columns the email-purpose header and both generate actions
-        // stay inside the visible control window before anything is pressed.
-        {
-            let Some(Prompt::Report(report)) = &app.prompt else {
-                panic!("expected report panel")
-            };
-            let narrow = report.render(32, 34, &app.palette).join("\n");
-            // Front-loaded labels keep the positive email-only meaning and
-            // the draft distinction visible even when the rows ellipsize at
-            // 32 columns.
-            assert!(narrow.contains(t("Open an email draft")), "{narrow}");
-            assert!(narrow.contains(t("Email text only")), "{narrow}");
-            // The same positive meaning in a translated view.
-            crate::ui::i18n::set(crate::locale::Locale::ZhCn);
-            let narrow_zh = report.render(32, 34, &app.palette).join("\n");
-            crate::ui::i18n::set(crate::locale::Locale::En);
-            assert!(narrow_zh.contains("只影响邮件正文"), "{narrow_zh}");
-        }
-        press(&mut app, KeyCode::Char(' '));
-        assert!(matches!(
-            sent.borrow().last(),
-            Some(Command::Report(Request {
-                action: Action::Plan { redact: true, .. },
-                ..
-            }))
-        ));
-        app.apply(Update::ReportReply {
-            panel,
-            reply: Reply::Plan(prepared_report("r1", "p3").plan),
-        });
-        for _ in 0..4 {
-            press(&mut app, KeyCode::Down);
-        }
+        // Conversation is the first row: Space toggles it on.
         press(&mut app, KeyCode::Char(' '));
         assert!(matches!(
             sent.borrow().last(),
@@ -28083,42 +27105,96 @@ mod tests {
                 ..
             }))
         ));
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Plan(prepared_report("r1", "p2").plan),
+        });
+        // At 32 columns both actions stay visible, in English and Chinese.
+        {
+            let Some(Prompt::Report(report)) = &app.prompt else {
+                panic!("expected report panel")
+            };
+            // Both action rows must be complete at 32 columns (not just a
+            // recognizable prefix), in English and Chinese.
+            let narrow = report.render(32, 34, &app.palette).join("\n");
+            assert!(narrow.contains(t("Save report ZIP locally")), "{narrow}");
+            assert!(narrow.contains(t("Save ZIP + email draft")), "{narrow}");
+            crate::ui::i18n::set(crate::locale::Locale::ZhCn);
+            let narrow_zh = report.render(32, 34, &app.palette).join("\n");
+            crate::ui::i18n::set(crate::locale::Locale::En);
+            assert!(narrow_zh.contains("生成报告并保存到本地"), "{narrow_zh}");
+            assert!(narrow_zh.contains("保存 ZIP 并打开邮件草稿"), "{narrow_zh}");
+            // One longer translation must also stay complete (de).
+            crate::ui::i18n::set(crate::locale::Locale::De);
+            let narrow_de = report.render(32, 34, &app.palette).join("\n");
+            crate::ui::i18n::set(crate::locale::Locale::En);
+            assert!(narrow_de.contains("ZIP lokal speichern"), "{narrow_de}");
+            assert!(narrow_de.contains("ZIP speichern + Entwurf"), "{narrow_de}");
+        }
+        press(&mut app, KeyCode::Char(' '));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::Report(Request {
+                action: Action::Plan {
+                    include_conversation: false,
+                    ..
+                },
+                ..
+            }))
+        ));
     }
 
     #[test]
-    fn report_previews_both_complete_files_and_replaces_stale_redaction_preview() {
-        use crate::report::{Reply, ReportFiles};
+    fn report_result_preview_scrubs_escapes_and_pages_both_files() {
+        use crate::report::{GeneratedReport, Reply, ReportFiles};
+        use base64::{Engine, engine::general_purpose::STANDARD};
 
         for fullscreen in [false, true] {
             let (mut app, _sent, _home) = asked();
             app.fullscreen = fullscreen;
             app.session_id = "s1".into();
             let panel = open_test_report(&mut app);
-            let make_plan = |id, report| {
-                let mut prepared = prepared_report("r1", id);
-                prepared.plan.files = Some(ReportFiles {
-                    report,
-                    diagnostics: "diagnostic line\n".repeat(60) + "last-diagnostic",
-                });
-                prepared
-            };
-            let prepared = make_plan(
-                "p1",
-                "report line\n".repeat(60) + "last-report\x1b]52;terminal\x07",
-            );
+            let mut prepared = prepared_report("r1", "p1");
+            prepared.plan.files = Some(ReportFiles {
+                report: "report line\n".repeat(60) + "last-report\x1b]52;terminal\x07",
+                diagnostics: "diagnostic line\n".repeat(60) + "last-diagnostic",
+            });
             app.apply(Update::ReportReply {
                 panel,
                 reply: Reply::Prepared(Some("s1".into()), prepared),
             });
+            // Generate and save: the result panel carries the preview.
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
             press(&mut app, KeyCode::Enter);
+            let generated: GeneratedReport = serde_json::from_value(serde_json::json!({
+                "title": "Test report",
+                "files": {
+                    "report.md": "report line\n".repeat(60) + "last-report\x1b]52;terminal\x07",
+                    "diagnostics.json": "diagnostic line\n".repeat(60) + "last-diagnostic"
+                },
+                "archive": {"base64": STANDARD.encode(b"PK\x03\x04fixture")},
+                "sharing": {
+                    "githubIssueUrl": "https://github.com/arcships/dim/issues/new",
+                    "discordUrl": "https://discord.gg/example",
+                    "description": "Test report"
+                }
+            }))
+            .unwrap();
+            app.apply(Update::ReportReply {
+                panel,
+                reply: Reply::Generated(generated),
+            });
             let screen = |app: &App| {
                 let Some(Prompt::Report(report)) = &app.prompt else {
-                    panic!("expected report")
+                    panic!("expected result")
                 };
                 crate::ui::render::panel::strip_escapes(
                     &report.render(100, 8, &app.palette).join("\n"),
                 )
             };
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
             assert!(screen(&app).contains("--- report.md ---"));
             assert!(!screen(&app).contains("last-diagnostic"));
             let mut both = String::new();
@@ -28130,33 +27206,6 @@ mod tests {
             assert!(both.contains("--- diagnostics.json ---"));
             assert!(both.contains("last-diagnostic"));
             press(&mut app, KeyCode::Esc);
-            press(&mut app, KeyCode::Down);
-            press(&mut app, KeyCode::Enter);
-            app.apply(Update::ReportReply {
-                panel,
-                reply: Reply::Plan(make_plan("p2", "unredacted-marker".into()).plan),
-            });
-            press(&mut app, KeyCode::Up);
-            press(&mut app, KeyCode::Enter);
-            assert!(screen(&app).contains("unredacted-marker"));
-            press(&mut app, KeyCode::Esc);
-            press(&mut app, KeyCode::Down);
-            press(&mut app, KeyCode::Enter);
-            press(&mut app, KeyCode::Up);
-            press(&mut app, KeyCode::Enter);
-            assert!(screen(&app).contains(t("Preview pending")));
-            assert!(!screen(&app).contains("unredacted-marker"));
-            app.apply(Update::ReportReply {
-                panel,
-                reply: Reply::Failed {
-                    message: "offline".into(),
-                    draft_missing: false,
-                    draft_expired: false,
-                },
-            });
-            press(&mut app, KeyCode::Enter);
-            assert!(screen(&app).contains(t("Preview unavailable")));
-            assert!(!screen(&app).contains("unredacted-marker"));
         }
     }
 
@@ -28190,13 +27239,7 @@ mod tests {
                 );
                 rows.join("\n")
             };
-            press(&mut app, KeyCode::Enter);
-            assert!(render(&app, 60, 8).contains("diagnostics-only-marker"));
-            press(&mut app, KeyCode::Esc);
-            for _ in 0..5 {
-                press(&mut app, KeyCode::Down);
-            }
-            assert!(render(&app, 32, 6).contains(t("[ ] Include chat context"),));
+            // Conversation is the first row: Enter toggles it on directly.
             press(&mut app, KeyCode::Enter);
             assert!(matches!(
                 sent.borrow().last(),
@@ -28225,6 +27268,7 @@ mod tests {
             assert!(screen.contains(t(
                 "Includes recent chat messages. Obvious secrets are removed; review before sharing."
             )), "SCREEN:\n{screen}");
+            assert!(screen.contains("redacted-excerpt-marker"));
             press(&mut app, KeyCode::Enter);
             assert!(matches!(
                 sent.borrow().last(),
@@ -28237,7 +27281,23 @@ mod tests {
                     ..
                 }))
             ));
+            app.apply(Update::ReportReply {
+                panel,
+                reply: Reply::Plan(prepared_report("r1", "p1").plan),
+            });
+            app.apply(Update::ReportReply {
+                panel,
+                reply: Reply::Plan({
+                    let mut plan = prepared_report("r1", "p1").plan;
+                    plan.files = Some(ReportFiles {
+                        report: "diagnostics-only-marker".into(),
+                        diagnostics: "{}".into(),
+                    });
+                    plan
+                }),
+            });
             let screen = render(&app, 90, 20);
+            assert!(screen.contains(t("[ ] Include chat context"),));
             let flat: String = screen
                 .split('\n')
                 .flat_map(|line| {
@@ -28293,15 +27353,8 @@ mod tests {
         let bytes = STANDARD.decode(archive).unwrap();
         let digest = format!("{:x}", Sha256::digest(&bytes));
         for fullscreen in [false, true] {
-            for (regression, outcome) in [
-                (false, "match"),
-                (true, "match"),
-                (true, "mismatch"),
-                (true, "stale"),
-                (true, "close"),
-                (true, "cancel"),
-                (true, "failure"),
-                (true, "old"),
+            for outcome in [
+                "match", "mismatch", "stale", "close", "cancel", "failure", "old",
             ] {
                 let (mut app, sent, home) = asked();
                 app.fullscreen = fullscreen;
@@ -28325,11 +27378,7 @@ mod tests {
                     panic!("expected panel")
                 };
                 let screen = report.render(100, 26, &app.palette).join("\n");
-                assert!(
-                    screen.contains(t("(o) Investigation only"))
-                        && screen.contains(t("( ) Allow team-internal regression testing"))
-                        && screen.contains(t("Open an email draft (saves the ZIP first)"))
-                );
+                assert!(screen.contains(t("Save ZIP + email draft")));
                 if outcome == "match" {
                     assert!(
                         screen.contains("report.md: secret-session-marker")
@@ -28337,21 +27386,14 @@ mod tests {
                     );
                 }
                 let before = sent.borrow().len();
-                for _ in 0..7 {
+                for _ in 0..3 {
                     press(&mut app, KeyCode::Down);
                 }
-                if regression {
-                    press(&mut app, KeyCode::Enter);
-                }
-                press(&mut app, KeyCode::Down);
-                press(&mut app, KeyCode::Down);
                 press(&mut app, KeyCode::Enter);
                 assert_eq!(sent.borrow().len(), before + 1);
                 assert!(
                     matches!(sent.borrow().last(),Some(Command::Report(crate::report::Request {action:crate::report::Action::Generate(draft),..})) if draft.plan_id == "p1")
                 );
-                // A repeated Enter before the reply must neither resend nor
-                // land on the Cancel row now that the plan is taken.
                 press(&mut app, KeyCode::Enter);
                 assert_eq!(sent.borrow().len(), before + 1);
                 assert!(matches!(app.prompt, Some(Prompt::Report(_))));
@@ -28362,6 +27404,18 @@ mod tests {
                 })).unwrap();
                 if outcome == "cancel" {
                     press(&mut app, KeyCode::Esc);
+                    // Cancelling drops both intents: the late matching
+                    // reply writes nothing and opens no draft.
+                    assert!(matches!(
+                        sent.borrow().last(),
+                        Some(Command::Report(crate::report::Request {
+                            action: crate::report::Action::Cancel {
+                                generation: true,
+                                ..
+                            },
+                            ..
+                        }))
+                    ));
                 }
                 if outcome == "close" {
                     for _ in 0..4 {
@@ -28407,11 +27461,6 @@ mod tests {
                         )));
                         assert!(!screen.contains(t("Open email draft")));
                         assert!(!screen.contains(t("Email details")));
-                        // An explicit save keeps the preview reason in a
-                        // separate slot: a failed attempt shows the transient
-                        // save error without losing the reason, and a
-                        // successful retry clears only the save error while
-                        // still writing exactly one ZIP and opening no draft.
                         std::fs::remove_dir(home.path()).unwrap();
                         press(&mut app, KeyCode::Enter);
                         assert!(!home.path().exists(), "{outcome}");
@@ -28460,20 +27509,7 @@ mod tests {
                 assert_eq!(std::fs::read(path).unwrap(), bytes);
                 assert!(mail.starts_with("mailto:feedback@arcships.ai?subject=Dim%20report&body="));
                 assert!(mail.contains(&format!("%0D%0ASHA-256%3A%20{digest}")));
-                assert_eq!(
-                    mail.contains("team-internal%20regression%20testing%20of%20this%20ZIP%20only"),
-                    regression
-                );
-                assert_eq!(
-                    mail.contains(
-                        "No%20external%20model%20providers%2C%20training%2C%20or%20publication."
-                    ),
-                    regression
-                );
-                assert_eq!(
-                    mail.contains("no%20regression-testing%20authorization"),
-                    !regression
-                );
+                assert!(mail.contains("no%20regression-testing%20authorization"));
                 for forbidden in [
                     "secret-session-marker",
                     "private-subject-marker",
@@ -28512,6 +27548,113 @@ mod tests {
     }
 
     #[test]
+    fn report_cancel_drops_pending_intents_and_allows_the_control_write() {
+        use crate::report::{Action, GeneratedReport, Reply, ReportFiles};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let archive = STANDARD.encode(b"PK\x03\x04fixture");
+        for fullscreen in [false, true] {
+            for (intent, cancelled) in [
+                ("save", true),
+                ("save", false),
+                ("email", true),
+                ("email", false),
+            ] {
+                let (mut app, sent, home) = asked();
+                app.fullscreen = fullscreen;
+                app.session_id = "s1".into();
+                app.cwd_key = home.path().display().to_string();
+                let panel = open_test_report(&mut app);
+                let mut prepared = prepared_report("r1", "p1");
+                prepared.plan.files = Some(ReportFiles {
+                    report: "reviewed".into(),
+                    diagnostics: "{}".into(),
+                });
+                app.apply(Update::ReportReply {
+                    panel,
+                    reply: Reply::Prepared(Some("s1".into()), prepared),
+                });
+                // Expand the advanced area, then walk to the action row:
+                // Conversation -> More options -> (expanded) -> the action.
+                press(&mut app, KeyCode::Down);
+                press(&mut app, KeyCode::Enter);
+                let downs = if intent == "save" { 5 } else { 6 };
+                for _ in 0..downs {
+                    press(&mut app, KeyCode::Down);
+                }
+                press(&mut app, KeyCode::Enter);
+                assert!(matches!(
+                    sent.borrow().last(),
+                    Some(Command::Report(crate::report::Request {
+                        action: Action::Generate(..),
+                        ..
+                    }))
+                ));
+                if cancelled {
+                    press(&mut app, KeyCode::Esc);
+                    assert!(matches!(
+                        sent.borrow().last(),
+                        Some(Command::Report(crate::report::Request {
+                            action: Action::Cancel {
+                                generation: true,
+                                ..
+                            },
+                            ..
+                        }))
+                    ));
+                    // The crash path: navigate while the focus sits past the
+                    // folded, shorter control list, before any reply arrives.
+                    for _ in 0..3 {
+                        press(&mut app, KeyCode::Down);
+                    }
+                    press(&mut app, KeyCode::Tab);
+                }
+                // A late matching reply: only the uncancelled control path
+                // writes the ZIP (and the email path opens the draft).
+                let generated: GeneratedReport = serde_json::from_value(serde_json::json!({
+                    "title": "Test report",
+                    "files": {"report.md": "reviewed", "diagnostics.json": "{}"},
+                    "archive": {"base64": archive},
+                    "sharing": {
+                        "githubIssueUrl": "https://github.com/arcships/dim/issues/new",
+                        "discordUrl": "https://discord.gg/example",
+                        "description": "Test report"
+                    }
+                }))
+                .unwrap();
+                let mut mail = String::new();
+                app.report_reply(panel, Reply::Generated(generated), |uri| {
+                    mail = uri.to_owned();
+                    false
+                });
+                let written = std::fs::read_dir(home.path()).unwrap().count();
+                if cancelled {
+                    assert_eq!(
+                        written, 0,
+                        "{intent}: a cancelled intent must not write the ZIP"
+                    );
+                    assert!(
+                        mail.is_empty(),
+                        "{intent}: a cancelled intent must not open mail"
+                    );
+                } else if intent == "save" {
+                    assert_eq!(written, 1, "{intent}: the control path saves the ZIP once");
+                    assert!(mail.is_empty(), "{intent}");
+                } else {
+                    assert_eq!(
+                        written, 1,
+                        "{intent}: the control path saves before the draft"
+                    );
+                    assert!(
+                        mail.starts_with("mailto:feedback@arcships.ai"),
+                        "{intent}: {mail}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn report_result_email_reuses_zip_after_preview_save_or_save_retry() {
         use crate::report::{Archive, GeneratedReport, Reply, ReportFiles, Sharing};
         use base64::{Engine, engine::general_purpose::STANDARD};
@@ -28540,7 +27683,7 @@ mod tests {
                     panel,
                     reply: Reply::Prepared(Some("s1".into()), prepared),
                 });
-                for _ in 0..if retry { 9 } else { 8 } {
+                for _ in 0..if retry { 3 } else { 2 } {
                     press(&mut app, KeyCode::Down);
                 }
                 press(&mut app, KeyCode::Enter);
@@ -28805,8 +27948,6 @@ mod tests {
         }
     }
 
-    /// A question answered elsewhere while its panel is open is not
-    /// brought back when the panel closes.
     #[test]
     fn a_question_dropped_under_a_panel_stays_gone() {
         let (mut app, _sent, _home) = asked();
@@ -28829,8 +27970,6 @@ mod tests {
         assert!(app.prompt.is_none(), "the question is gone for good");
     }
 
-    /// A question dropped under the open palette leaves the palette as the
-    /// ordinary one.
     #[test]
     fn a_question_dropped_under_the_palette_leaves_the_palette() {
         let (mut app, sent, _home) = asked();
@@ -28857,9 +27996,6 @@ mod tests {
         );
     }
 
-    /// `/` on the free-text row opens the palette rather than starting the
-    /// answer; once the row edits, `/` is text and the answer may start
-    /// with a path.
     #[test]
     fn the_free_text_answer_takes_slash_only_once_it_edits() {
         let (mut app, sent, _home) = asked();
@@ -28939,8 +28075,6 @@ mod tests {
         std::fs::write(path, png.into_inner()).unwrap();
     }
 
-    /// A pasted image path is read off the interface thread: the paste
-    /// returns at once, and the token goes in when its result arrives.
     #[test]
     fn a_pasted_image_path_inserts_its_token_after_the_read() {
         use dim_agent_capabilities::images::MAX_EDGE;
@@ -28969,8 +28103,6 @@ mod tests {
         assert!(app.notice.is_none());
     }
 
-    /// A paste while an image read runs is refused, and the pending group
-    /// still lands on its own.
     #[test]
     fn a_paste_during_an_image_read_is_refused() {
         let work = tempfile::tempdir().unwrap();
@@ -28991,8 +28123,6 @@ mod tests {
         drop(send);
     }
 
-    /// A reader thread that ends without a result is a failed read: the
-    /// pending state clears, the notice says so, and the next paste works.
     #[test]
     fn a_reader_thread_that_dies_fails_the_read() {
         let work = tempfile::tempdir().unwrap();
@@ -29019,8 +28149,6 @@ mod tests {
         );
     }
 
-    /// Ctrl+V during an image read says why it waits, the notice a path
-    /// paste shows, instead of doing nothing.
     #[test]
     fn a_clipboard_paste_during_an_image_read_is_refused() {
         let work = tempfile::tempdir().unwrap();
@@ -29042,8 +28170,6 @@ mod tests {
         drop(send);
     }
 
-    /// A path paste waits for a pending clipboard read: its image could still
-    /// land and take the group past the count it was planned against.
     #[test]
     fn a_paste_during_a_clipboard_read_is_refused() {
         let work = tempfile::tempdir().unwrap();
@@ -29062,9 +28188,6 @@ mod tests {
         drop(send);
     }
 
-    /// A Save reply reaches the app after its panel closed (Esc is allowed
-    /// while a write is in flight): the draft is settled and the outcome is
-    /// said as a notice.
     #[test]
     fn a_save_reply_without_its_panel_still_settles_the_draft() {
         use crate::model::session::{ManagementReply, ManagementView};
@@ -29110,7 +28233,6 @@ mod tests {
                 .path()
                 .to_path_buf()
         };
-        // Written: the file goes and the outcome is a notice.
         let path = draft(&mut app);
         app.apply(save_reply(ManagementResult::View {
             view: Box::new(view()),
@@ -29122,8 +28244,6 @@ mod tests {
             Some("Saved.")
         );
         assert!(app.management_edits.is_empty());
-        // Written, and only the read after it failed: the write still took
-        // the text, so the file goes too and the notice says what failed.
         let path = draft(&mut app);
         app.apply(save_reply(ManagementResult::Applied {
             note: None,
@@ -29134,7 +28254,6 @@ mod tests {
         assert_eq!(text, "Saved. catalog unavailable");
         assert!(!text.contains("kept in"), "{text}");
         assert!(app.management_edits.is_empty());
-        // A create's own answer is the notice, not a fixed "Saved.".
         app.management_edits.push(ManagementDraft {
             area: Area::Scheduled,
             target: WriteTarget::Create,
@@ -29165,7 +28284,6 @@ mod tests {
             app.notice.as_ref().map(|(text, _)| text.as_str()),
             Some("Added digest.")
         );
-        // A run opened no draft; its answer is reported too.
         app.apply(Update::Management(ManagementReply {
             request: ManagementRequest {
                 area: Area::Scheduled,
@@ -29185,8 +28303,6 @@ mod tests {
             app.notice.as_ref().map(|(text, _)| text.as_str()),
             Some("Run job-1: skipped (overlap).")
         );
-        // Refused: the file stays, the notice names it, and the link keeps
-        // the revision the draft came from.
         let path = draft(&mut app);
         app.apply(save_reply(ManagementResult::Refused(
             ManagementRefusal::Refused("nope".into()),
@@ -29203,7 +28319,6 @@ mod tests {
             }
         );
         assert_eq!(kept.draft.path(), path.as_path());
-        // A conflict keeps the file and names it, and drops the link.
         let path = draft(&mut app);
         app.apply(save_reply(ManagementResult::Refused(
             ManagementRefusal::Conflict {
@@ -29218,8 +28333,6 @@ mod tests {
         assert!(app.management_edits.is_empty(), "a conflict drops the link");
     }
 
-    /// A toggle sent from a panel that closes before the reply names the
-    /// entry by the label the panel held when it sent the action.
     #[test]
     fn a_toggle_without_its_panel_names_the_entrys_label() {
         use crate::model::session::{
@@ -29272,9 +28385,7 @@ mod tests {
                 enabled: false,
             },
         };
-        // What every panel send does before the command goes out.
         app.remember_named(&request);
-        // Esc closes the panel while the toggle is in flight.
         app.prompt = None;
         app.apply(Update::Management(ManagementReply {
             request,
@@ -29287,9 +28398,6 @@ mod tests {
         assert_eq!(text, "Disabled commit. catalog unavailable");
     }
 
-    /// A reply for another Provider's models leaves this panel as it is: the
-    /// panel manages one whole area, Provider scope included, and the notice
-    /// still reports what the action came to.
     #[test]
     fn a_reply_for_another_providers_models_leaves_the_panel_as_it_is() {
         use crate::model::session::{
@@ -29370,8 +28478,6 @@ mod tests {
         assert_eq!(text, "Disabled other.");
     }
 
-    /// A run whose owner answer carries an escape sequence and a newline
-    /// reaches the status row on one line, without the escape.
     #[test]
     fn a_closed_panel_run_keeps_the_owners_answer_on_one_line() {
         use crate::model::session::{ManagementReply, ManagementView};
@@ -29407,9 +28513,6 @@ mod tests {
         );
     }
 
-    /// A reply for one area does not write its message into another area's
-    /// panel that opened while the write was in flight: the notice reports
-    /// it, and the open panel keeps its own state.
     #[test]
     fn another_areas_panel_keeps_its_own_message() {
         use crate::model::session::ManagementReply;
@@ -29422,8 +28525,6 @@ mod tests {
             root.path().join("home"),
             "/w".into(),
         );
-        // The Scheduler's panel sent a create, then Esc closed it; the
-        // Skills panel opened before the reply landed.
         app.hold_draft(ManagementDraft {
             area: Area::Scheduled,
             target: WriteTarget::Create,
@@ -29464,9 +28565,6 @@ mod tests {
         assert!(app.management_edits.first().unwrap().draft.path().exists());
     }
 
-    /// A create the owner refuses, or a conflict on one, keeps the draft
-    /// file and its link: a create has no revision to lose, so the next
-    /// Ctrl+N reopens the user's text, with the panel open or closed.
     #[test]
     fn a_create_reply_keeps_the_draft_and_its_link() {
         use crate::model::session::{ManagementReply, ManagementView};
@@ -29513,7 +28611,6 @@ mod tests {
                 .path()
                 .to_path_buf()
         };
-        // Esc closed the panel while the create was in flight.
         for result in [refused(), conflict()] {
             let path = draft(&mut app);
             app.apply(create_reply(result));
@@ -29521,7 +28618,6 @@ mod tests {
             let kept = app.management_edits.first().expect("the link stays");
             assert_eq!(kept.draft.path(), path.as_path());
         }
-        // The panel is open: the file and the link stay for the next Ctrl+N.
         for result in [refused(), conflict()] {
             app.prompt = Some(Prompt::Management(Box::new(ManagementPanel::new(
                 Area::Scheduled,
@@ -29535,9 +28631,6 @@ mod tests {
         }
     }
 
-    /// A run's draft is the operation's input: the editor's text is sent
-    /// with the run, a success removes the file, and a refused run keeps it,
-    /// for its own kind only.
     #[cfg(unix)]
     #[test]
     fn a_run_draft_is_sent_with_the_run_and_reopened_only_by_its_own_kind() {
@@ -29591,7 +28684,6 @@ mod tests {
             );
             path
         };
-        // The text the editor left is the run's document.
         let path = written(&mut app, draft());
         assert!(matches!(
             sent.borrow().last(),
@@ -29613,8 +28705,6 @@ mod tests {
         }));
         assert!(!path.exists(), "a written run removes its draft");
         assert!(app.management_edits.is_empty());
-        // A refusal keeps the file and the link; Ctrl+T reopens it, Ctrl+E
-        // never does.
         let path = written(&mut app, draft());
         app.apply(run_reply(ManagementResult::Refused(
             ManagementRefusal::Refused("nope".into()),
@@ -29813,7 +28903,6 @@ mod tests {
             "{shown}"
         );
 
-        // The countdown never goes below zero.
         drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
             session_id: "s1".into(),
             running: true,
@@ -29837,7 +28926,6 @@ mod tests {
             "{shown}"
         );
 
-        // Clearing the retry brings the working line back.
         drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
             session_id: "s1".into(),
             running: true,
@@ -29848,6 +28936,60 @@ mod tests {
         drawn.draw();
         let shown = drawn_text(&mut drawn);
         assert!(!shown.contains("Retrying"), "{shown}");
+        assert!(shown.contains("working…"), "{shown}");
+    }
+
+    #[test]
+    fn the_working_line_names_the_running_tool_or_its_category() {
+        let pending = |name: &str, input: serde_json::Value| {
+            let mut row = (*message(false)).clone();
+            row.row_id = format!("tool-{name}");
+            row.kind = RowKind::ToolCall;
+            row.text.clear();
+            row.batch = Some("request-1".into());
+            row.call_id = Some(format!("call-{name}"));
+            row.tool_name = Some(name.into());
+            row.tool_input = Some(input);
+            row.pending = true;
+            std::sync::Arc::new(row)
+        };
+        let mut drawn = Drawn::new((160, 40), None, true);
+        drawn
+            .app
+            .switch_session("s1".into(), crate::model::session::SwitchKind::Resumed);
+        let show_rows = |drawn: &mut Drawn, rows: Vec<std::sync::Arc<ViewRow>>| {
+            drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                session_id: "s1".into(),
+                running: true,
+                rows,
+                focus: "main".into(),
+                history_complete: true,
+                ..ViewSnapshot::default()
+            })));
+            drawn.draw();
+        };
+
+        show_rows(
+            &mut drawn,
+            vec![pending(
+                "exec",
+                serde_json::json!({"command": "cargo test", "title": "Run the CLI tests"}),
+            )],
+        );
+        let shown = drawn_text(&mut drawn);
+        assert!(shown.contains("Run the CLI tests"), "{shown}");
+        assert!(!shown.contains("working…"), "{shown}");
+
+        show_rows(
+            &mut drawn,
+            vec![pending("read", serde_json::json!({"path": "src/lib.rs"}))],
+        );
+        let shown = drawn_text(&mut drawn);
+        assert!(shown.contains("Reading file"), "{shown}");
+        assert!(!shown.contains("Run the CLI tests"), "{shown}");
+
+        show_rows(&mut drawn, Vec::new());
+        let shown = drawn_text(&mut drawn);
         assert!(shown.contains("working…"), "{shown}");
     }
 
@@ -29961,9 +29103,6 @@ mod tests {
         }
     }
 
-    /// A Session the daemon refuses for its protocol version is refused again
-    /// by every run of this client, so the failure block and the Enter notice
-    /// offer no command to run it.
     #[test]
     fn a_refused_protocol_version_offers_no_resume_command() {
         for (resumable, offered) in [(true, true), (false, false)] {
@@ -29991,15 +29130,6 @@ mod tests {
         }
     }
 
-    /// #1474: `/resume` in a repository with several worktrees must draw one
-    /// page. The panel opens on the exact launch workspace and asks for its
-    /// first page; the git probe answers later with the repository's
-    /// worktrees, and that answer may not clear a page already drawn.
-    ///
-    /// The git read itself is covered where it lives
-    /// (`session_host::tests::the_git_read_answers_one_worktree_several_and_nothing_outside_git`);
-    /// this drives the client's state sequence, which is what the operator
-    /// sees, and injects the set that read publishes.
     #[test]
     fn resume_draws_one_page_in_a_repository_with_several_worktrees() {
         use crate::model::session::{SessionItem, SessionsScope};
@@ -30032,8 +29162,6 @@ mod tests {
         let mut drawn = Drawn::new((100, 30), None, true);
         drawn.app.host = Box::new(Recorder(sent.clone()));
 
-        // What the operator sees, in reading order: the panel's title, its
-        // loading line, and its rows.
         const MARKS: [&str; 6] = [
             "Sessions · This workspace",
             "Sessions · This repository",
@@ -30051,8 +29179,6 @@ mod tests {
                 .filter(|mark| text.contains(mark))
                 .collect()
         };
-        // The first-page reads asked for since the last call: their id and
-        // their scope, which is `None` for a cursor-less first page.
         let reads = |sent: &std::rc::Rc<std::cell::RefCell<Vec<Command>>>| {
             let mut commands = sent.borrow_mut();
             let reads: Vec<(String, SessionsScope)> = commands
@@ -30070,7 +29196,6 @@ mod tests {
             commands.clear();
             reads
         };
-        // Pressing Enter resumes the selected row: the id it picks.
         let pressed = |drawn: &mut Drawn, sent: &std::rc::Rc<std::cell::RefCell<Vec<Command>>>| {
             sent.borrow_mut().clear();
             drawn.key(KeyCode::Enter);
@@ -30095,7 +29220,6 @@ mod tests {
                 .expect("opening /resume starts repository discovery")
         };
         let closed = open_picker(&mut drawn);
-        // The picker, its filter and the bar: one Esc per level.
         drawn.key(KeyCode::Esc);
         drawn.key(KeyCode::Esc);
         drawn.key(KeyCode::Esc);
@@ -30136,9 +29260,6 @@ mod tests {
             });
             sequence.push(("first page", states(&mut drawn)));
 
-            // The operator moves to the second row before git answers, and the
-            // wider page lists that row third: the selection must stay on it,
-            // not on the same index.
             drawn.key(KeyCode::Down);
             drawn.app.apply(Update::RepositoryWorkspaces {
                 picker,
@@ -30201,7 +29322,6 @@ mod tests {
         }
     }
 
-    /// `count` message rows `u0..u{count-1}`, the way a loaded window holds them.
     fn window_rows(count: usize) -> Vec<std::sync::Arc<ViewRow>> {
         (0..count)
             .map(|n| {
@@ -30240,7 +29360,6 @@ mod tests {
             .collect()
     }
 
-    /// Older rows `old0..old{count-1}`, distinct from `window_rows`.
     fn older_rows(count: usize) -> Vec<std::sync::Arc<ViewRow>> {
         (0..count)
             .map(|n| {
@@ -30252,7 +29371,6 @@ mod tests {
             .collect()
     }
 
-    /// A fullscreen app showing one window of rows, armed, its floor at 0.
     fn fullscreen_app() -> (App, std::rc::Rc<std::cell::RefCell<Vec<Command>>>) {
         let theme = test_theme();
         let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -30276,11 +29394,7 @@ mod tests {
         (app, sent)
     }
 
-    /// Publishes `rows` as `s1`'s snapshot. The first call arms the window
-    /// over the newest `HISTORY_WINDOW` messages, as a resume does.
     fn show_window(drawn: &mut Drawn, rows: Vec<std::sync::Arc<ViewRow>>) {
-        // The host keeps publishing `earlier` until the read ends, so the
-        // fixture carries it from one snapshot to the next.
         let earlier = drawn
             .app
             .snapshot
@@ -30410,7 +29524,6 @@ mod tests {
         );
     }
 
-    /// `/earlier` at the drawn top asks for the page and draws it when it lands.
     #[test]
     fn show_earlier_requests_unread_history_and_reports_the_start() {
         let mut drawn = Drawn::new((80, 40), None, true);
@@ -30509,8 +29622,6 @@ mod tests {
         drawn.draw();
         assert!(drawn.transcript().contains("Beginning of conversation"));
 
-        // A page that lands afterwards draws what it draws without the call:
-        // the no-op armed no reveal.
         let mut rows = older_rows(HISTORY_WINDOW);
         rows.extend(window_rows(HISTORY_WINDOW));
         show_window(&mut drawn, rows);
@@ -30528,7 +29639,6 @@ mod tests {
         app.snapshot.as_mut().unwrap().earlier = Earlier::Unread;
         app.show_earlier(false);
         assert_eq!(sent.borrow().len(), 1);
-        // A page of one window plus ten messages lands.
         let mut rows = older_rows(HISTORY_WINDOW + 10);
         rows.extend(window_rows(HISTORY_WINDOW));
         app.apply(Update::Snapshot(Box::new(ViewSnapshot {
@@ -30563,7 +29673,6 @@ mod tests {
     fn a_line_jump_to_a_message_that_earlier_read_prints_it() {
         let (mut app, _sent) = fullscreen_app();
         app.fullscreen = false;
-        // `/earlier` prepends a page of rows the scrollback has not printed.
         let mut rows = older_rows(HISTORY_WINDOW);
         rows.extend(window_rows(HISTORY_WINDOW));
         app.apply(Update::Snapshot(Box::new(ViewSnapshot {

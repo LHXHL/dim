@@ -1,7 +1,7 @@
 # The prompt-suggestion accuracy set
 
-These scenarios drive `xtask`'s `prompt-eval`
-([PromptSuggestion Appendix C](../../docs/design/plugins/PromptSuggestion.md#appendix-c-evaluation)).
+These scenarios drive `xtask`'s `prompt-eval` (see
+[prompt suggestions requirements](../../../docs/requirements/context-compaction-and-prompts.md#22-user-level-prompt-overrides-and-prompt-suggestions)).
 Each directory is one scenario in `scenario-eval`'s format: `scenario.json`
 and the `workspace/` the scripted turns work on.
 

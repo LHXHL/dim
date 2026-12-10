@@ -59,16 +59,10 @@ use std::sync::Arc;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
 
-/// Registers the calling process as a live user of its package installation,
-/// so `update` refuses while it runs. The host calls it before starting the
-/// App Server.
 pub fn hold_installation() -> std::result::Result<(), String> {
     update::hold_installation()
 }
 
-/// Runs the CLI with the process arguments and returns its exit code. The
-/// host binary must answer `app-server` with the App Server command line,
-/// which the CLI starts as its daemon unless `--server` names another.
 pub fn run_cli() -> i32 {
     let result = prepare().and_then(|options| {
         let Some(options) = options else { return Ok(0) };
@@ -83,7 +77,6 @@ pub fn run_cli() -> i32 {
             .enable_all()
             .build()?;
         let result = runtime.block_on(run(options));
-        // Owned plugin work has drained; blocked OS stdio must not hold CLI exit.
         if acp {
             runtime.shutdown_background();
         }
@@ -98,10 +91,6 @@ pub fn run_cli() -> i32 {
     }
 }
 
-/// The composition root: builds the client tree, loads what the action needs
-/// and disposes the tree before the exit code goes back. rutis reports
-/// nothing to the terminal: the CLI hears its plugins' failures where it
-/// awaits them, and the terminal may belong to the TUI.
 async fn run(options: Options) -> Result<i32> {
     let root = rutis::Ctx::root_with_sink(tokio::runtime::Handle::current(), Arc::new(|_| {}));
     let outcome = act(&root, options).await;
@@ -111,8 +100,6 @@ async fn run(options: Options) -> Result<i32> {
     Ok(code)
 }
 
-/// Loads `DaemonLink` into `root` and returns it with the connection it
-/// provides.
 async fn daemon_link(
     root: &rutis::Ctx,
     options: &Options,
@@ -131,8 +118,6 @@ async fn daemon_link(
     Ok((link, connection))
 }
 
-/// Starts the terminal interface at Home, or on the requested resumed
-/// Session, with the invocation's first message when it supplied one.
 async fn open_tui(
     root: &rutis::Ctx,
     options: &Options,
@@ -168,9 +153,6 @@ async fn open_tui(
         update: std::sync::Mutex::new(Some(update)),
     });
     (&tui).await.map_err(plugin_error)?;
-    // `Err` is `Update now`. It arrives before the interface closes its
-    // connection, so before the leaf that connection ends, while the
-    // interface's own result may wait on its input history.
     let ended: std::result::Result<i32, ui::tui::UpdateRequest> = tokio::select! {
         biased;
         Ok(request) = &mut updated => Err(request),
@@ -189,11 +171,6 @@ async fn open_tui(
     }
 }
 
-/// `Update now`: the interface has left and dropped its connection, so this
-/// home's daemon is stopped if it is idle, the installation is updated as
-/// `update` does, and the new version opens where the interface left off. A
-/// refusal, failure or Ctrl+C stops nothing more and says how to finish by
-/// hand; a shutdown the daemon already accepted settles on its own.
 async fn update_after_tui(
     options: &Options,
     locale: locale::Locale,
@@ -234,17 +211,12 @@ async fn update_after_tui(
     restart(&launcher, request.fullscreen, request.session_id.as_deref())
 }
 
-/// Lets the input history the interface queued land before the update
-/// replaces or ends this process, waiting a bounded time: another process
-/// may keep the history's lock for good, and that must not hold the update.
 fn flush_history_for_update() {
     if !ui::composer::history::flush_within(std::time::Duration::from_secs(5)) {
         eprintln!("Input history is still waiting for its lock; the last entry may not be saved.");
     }
 }
 
-/// Replaces this process with the updated `launcher`, in the interface mode
-/// it left and on its Session.
 #[cfg(unix)]
 fn restart(launcher: &std::path::Path, fullscreen: bool, session: Option<&str>) -> Result<i32> {
     use std::os::unix::process::CommandExt;
@@ -264,9 +236,6 @@ fn restart(_: &std::path::Path, _: bool, _: Option<&str>) -> Result<i32> {
     unreachable!("only a staged unix installation names a restart launcher")
 }
 
-/// The arguments of the interface invocation, without the first message,
-/// Session or new worktree it opened with, in the mode it left and on the
-/// Session it showed.
 #[cfg(unix)]
 fn restart_args(
     original: impl IntoIterator<Item = std::ffi::OsString>,
@@ -301,7 +270,6 @@ fn restart_args(
     args
 }
 
-/// Links the daemon and loads `WebHold`; returns when the hold ends.
 async fn hold_web(
     root: &rutis::Ctx,
     options: &Options,
@@ -325,8 +293,6 @@ async fn hold_web(
         .map_err(|_| "the Web workspace hold ended without a result")?
 }
 
-/// `dimcode web --off`: clear the daemon-owned switch without disconnecting a
-/// foreground holder.
 async fn disable_web(root: &rutis::Ctx, options: &Options, locale: locale::Locale) -> Result<i32> {
     let (link, connection) = daemon_link(root, options, false, locale).await?;
     let Some(mut client) = connection.take() else {
@@ -351,7 +317,6 @@ async fn disable_web(root: &rutis::Ctx, options: &Options, locale: locale::Local
     Ok(0)
 }
 
-/// A failed load as the plugin reported it, without the framework's framing.
 fn plugin_error(error: Arc<rutis::host::ErrorKind>) -> Error {
     match &*error {
         rutis::host::ErrorKind::PluginFailed(source) => {
@@ -364,43 +329,19 @@ fn plugin_error(error: Arc<rutis::host::ErrorKind>) -> Error {
     }
 }
 
-/// The line a client prints when it keeps a busy daemon of another build:
-/// line mode and `exec` put it on stderr, and the TUI shows it once in its
-/// notice area; stdout and JSON output stay unchanged.
 pub(crate) const DAEMON_BUSY: &str = "The App Server is still {server} because other clients are using it; this {client} client uses it too. Run `dimcode daemon stop` when they are done, and the next start runs {client}.";
-/// [`DAEMON_BUSY`] with the counts a `daemon_busy` refusal carried.
 pub(crate) const DAEMON_BUSY_COUNTS: &str = "The App Server is still {server} because other clients are using it (connections: {connections}, attached Sessions: {attached}, running turns: {running}); this {client} client uses it too. Run `dimcode daemon stop` when they are done, and the next start runs {client}.";
-/// The line a start prints when the daemon it reached cannot serve a Session:
-/// its protocol is older than this client's, and it could not be replaced
-/// because other clients use it.
 pub(crate) const DAEMON_TOO_OLD: &str = "The App Server is still {server} because other clients are using it, and it speaks protocol v{protocol}, which this {client} client cannot use. No Session was started. Run `dimcode daemon stop` when they are done, and the next start runs {client}.";
-/// [`DAEMON_TOO_OLD`] with the counts a `daemon_busy` refusal carried.
 pub(crate) const DAEMON_TOO_OLD_COUNTS: &str = "The App Server is still {server} because other clients are using it (connections: {connections}, attached Sessions: {attached}, running turns: {running}), and it speaks protocol v{protocol}, which this {client} client cannot use. No Session was started. Run `dimcode daemon stop` when they are done, and the next start runs {client}.";
-/// The line a client prints when the daemon it reused reports this same version
-/// and protocol but a different artifact stamp: the two builds cannot be
-/// compared beyond that, and the daemon keeps serving whatever it already runs.
 pub(crate) const DAEMON_BUILD_DIFFERENT: &str = "The App Server is still using a different build of {server}. Some features may be unavailable. After active work finishes, exit this client, run `{command}`, then reopen it.";
-/// The line a client prints when the same-version daemon reports no artifact
-/// stamp at all, so nothing proves it is this build.
 pub(crate) const DAEMON_BUILD_UNVERIFIED: &str = "The App Server's build could not be verified as this client's. If features are missing after an update, wait for active work to finish, exit this client, run `{command}`, then reopen it.";
 
-/// The line a client prints once when a daemon reports a store upgrade while
-/// it starts; both waits then follow the daemon's progress instead of a fixed
-/// startup budget.
 pub(crate) const DAEMON_UPGRADING: &str = "Upgrading the local store from format v{from} to v{to}; this can take a while on a large store.";
-/// The line that replaces [`DAEMON_UPGRADING`] as the upgrade reports again:
-/// how long it has run and what it is doing now, so a long upgrade reads as
-/// moving rather than as stuck.
 pub(crate) const DAEMON_UPGRADING_PROGRESS: &str =
     "Upgrading the local store · {seconds} s · {stage}";
-/// What an upgrade's `images` stage does.
 const UPGRADE_STAGE_IMAGES: &str = "moving retained images into Session files";
-/// What an upgrade's `index` stage does.
 const UPGRADE_STAGE_INDEX: &str = "updating the text index of the rows that changed";
-/// What an upgrade's `verify` stage does.
 const UPGRADE_STAGE_VERIFY: &str = "checking and committing the upgraded store";
-/// The sentences that name the stages an upgrade reports, in the order
-/// [`client::UpgradeStage`] lists them.
 #[cfg(test)]
 pub(crate) const UPGRADE_STAGE_LINES: [&str; 3] = [
     UPGRADE_STAGE_IMAGES,
@@ -408,15 +349,12 @@ pub(crate) const UPGRADE_STAGE_LINES: [&str; 3] = [
     UPGRADE_STAGE_VERIFY,
 ];
 
-/// [`DAEMON_UPGRADING`] with the formats the progress note named.
 pub(crate) fn store_upgrade_line(locale: locale::Locale, upgrade: &client::StoreUpgrade) -> String {
     let from = upgrade.from.to_string();
     let to = upgrade.to.to_string();
     crate::ui::i18n::tf_in(locale, DAEMON_UPGRADING, &[("from", &from), ("to", &to)])
 }
 
-/// [`DAEMON_UPGRADING_PROGRESS`] with the elapsed time and the stage the
-/// upgrade reported.
 pub(crate) fn store_upgrade_progress_line(
     locale: locale::Locale,
     stage: client::UpgradeStage,
@@ -431,7 +369,6 @@ pub(crate) fn store_upgrade_progress_line(
     )
 }
 
-/// The sentence that names the stage an upgrade is in.
 fn upgrade_stage_line(stage: client::UpgradeStage) -> &'static str {
     match stage {
         client::UpgradeStage::Images => UPGRADE_STAGE_IMAGES,
@@ -440,12 +377,8 @@ fn upgrade_stage_line(stage: client::UpgradeStage) -> &'static str {
     }
 }
 
-/// A store upgrade's report on stderr. A terminal gets one line rewritten in
-/// place, so a long upgrade shows that it is moving; a pipe gets one line per
-/// report, because nothing on the other end can overwrite it.
 #[derive(Default)]
 pub(crate) struct UpgradeLine {
-    /// Something is on the last line and can be rewritten.
     drawn: bool,
 }
 impl UpgradeLine {
@@ -458,8 +391,6 @@ impl UpgradeLine {
         }
         let width = crossterm::terminal::size().map_or(80, |(width, _)| width);
         let text = ui::text::truncate_cells(text, width.saturating_sub(1).into());
-        // A failure to draw is not a failure of the wait: the next report
-        // rewrites the line, and the wait's own outcome is unchanged.
         let _ = crossterm::execute!(
             stderr,
             crossterm::cursor::MoveToColumn(0),
@@ -468,7 +399,6 @@ impl UpgradeLine {
         );
         self.drawn = true;
     }
-    /// Erases the redrawn line, so whatever follows does not share it.
     pub(crate) fn finish(&mut self) {
         if self.drawn {
             let mut stderr = std::io::stderr();
@@ -482,8 +412,6 @@ impl UpgradeLine {
     }
 }
 
-/// The notice for a kept daemon of another build, with the refusal's counts
-/// when it sent them.
 pub(crate) fn daemon_notice(locale: locale::Locale, notice: &client::DaemonNotice) -> String {
     let (server, counts) = match notice {
         client::DaemonNotice::Kept { server, counts } => (server, counts),
@@ -531,9 +459,6 @@ pub(crate) fn daemon_notice(locale: locale::Locale, notice: &client::DaemonNotic
     }
 }
 
-/// The line a start fails with when the kept daemon of another build or of a
-/// lower protocol cannot serve a Session, in `locale`, naming the protocol it
-/// speaks and with the refusal's counts when it sent them.
 pub(crate) fn daemon_too_old(
     locale: locale::Locale,
     server: &str,
@@ -573,7 +498,6 @@ pub(crate) fn daemon_too_old(
     }
 }
 
-/// Session creation parameters without a startup model selection.
 pub(crate) fn session_create_params(options: &Options) -> serde_json::Value {
     let mut params = serde_json::json!({"cwd": options.workspace().as_str()});
     if let Some(policy) = permission::creation_policy(options) {
@@ -582,7 +506,6 @@ pub(crate) fn session_create_params(options: &Options) -> serde_json::Value {
     params
 }
 
-/// Session creation with the launch options and the chosen model's saved preferences.
 pub(crate) async fn session_create_from_options(
     client: &mut client::Client,
     options: &Options,
@@ -597,11 +520,8 @@ pub(crate) async fn session_create_from_options(
     Ok(params)
 }
 
-/// The daemon a `--worktree` creation needs: one without
-/// `session.create.worktree` refuses the member as an unknown field.
 const WORKTREE_UNSUPPORTED: &str = "This daemon cannot create a Session in a managed worktree; upgrade it or start the Session without --worktree";
 
-/// Adds the saved tool mode when the daemon serves it.
 pub(crate) fn add_creation_tool_mode(
     client: &client::Client,
     options: &Options,
@@ -615,10 +535,6 @@ pub(crate) fn add_creation_tool_mode(
     }
 }
 
-/// Adds the `worktree` member `--worktree` asks for. It is sent only when the
-/// request asks for one, and only to a daemon whose `hello.features` names
-/// `session.create.worktree`, because an older daemon rejects it as an
-/// unknown field (#1451).
 pub(crate) fn add_creation_worktree(
     client: &client::Client,
     options: &Options,
@@ -634,9 +550,6 @@ pub(crate) fn add_creation_worktree(
     Ok(())
 }
 
-/// The failure of adopting `target` into a Session. When the target's catalog
-/// entry reports missing limits, the declaration command is appended; the
-/// catalog is read only on this failure path, never from the message.
 pub(crate) async fn model_adoption_error(
     client: &mut client::Client,
     target: Option<(&str, &str)>,
@@ -651,8 +564,6 @@ pub(crate) async fn model_adoption_error(
     format!("{error} {hint}").into()
 }
 
-/// The command that declares both limits of one model, when its catalog
-/// entry says no source declares them.
 async fn declaration_hint(
     client: &mut client::Client,
     provider_id: &str,
@@ -679,11 +590,6 @@ async fn declaration_hint(
     })
 }
 
-/// A model this crate marks `undeclared`: it has no declared limit and no
-/// other reason to be unavailable, so declaring the limits is the one thing
-/// that unblocks it. A disabled model or one unavailable for another reason
-/// keeps that state. `dimcode models` and the `/models` picker share this
-/// predicate for both the mark and the count.
 pub(crate) fn limits_undeclared(
     missing_limits: &[String],
     unavailable_reason: Option<&str>,
@@ -723,6 +629,7 @@ fn prepare() -> Result<Option<Options>> {
     if sharing::proxy().is_some() {
         let local_command = match &options.action {
             Action::DaemonVacuum { .. } => Some("daemon vacuum"),
+            Action::DaemonMigrate { .. } => Some("daemon migrate"),
             Action::Timeline { .. } => Some("export (offline Timeline)"),
             Action::Migration(_) => Some("migration"),
             Action::Update => Some("update"),
@@ -781,9 +688,6 @@ fn prepare() -> Result<Option<Options>> {
             options.prompt = Some(prompt);
         }
     }
-    // The last step before the daemon is contacted: with a prompt from stdin
-    // taken, a Chat that resumes a Session headlessly is known to name no
-    // workspace.
     options.resolve_workspace()?;
     Ok(Some(options))
 }
@@ -863,9 +767,6 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         return update::run(&client::invocation(&options), &mut signals).await;
     }
     update::hold_installation()?;
-    // `block_on` polls `act` on this thread, so the thread-local language
-    // holds; the connection code may run on another thread, so it carries the
-    // same language as a value.
     let locale = crate::ui::i18n::interface_locale(&options.home);
     crate::ui::i18n::set(locale);
     if let Action::Share(arguments) = &options.action {
@@ -965,7 +866,11 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         return Ok(0);
     }
     if let Action::DaemonVacuum { database } = &options.action {
-        maintenance::vacuum(&options, database.as_deref()).await?;
+        maintenance::vacuum(&options, database.as_deref(), locale).await?;
+        return Ok(0);
+    }
+    if let Action::DaemonMigrate { database } = &options.action {
+        maintenance::migrate(&options, database.as_deref(), locale).await?;
         return Ok(0);
     }
     let images = images::load(&options.images)?;
@@ -1071,10 +976,6 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
                     };
                     eprintln!("{notice}");
                 }
-                // Undeclared limits are the only blocker of a model this
-                // command can fix, so those are the ones it marks and names
-                // the declaring command for; a disabled model or one
-                // unavailable for another reason keeps that state.
                 let mut undeclared = 0;
                 for model in catalog.models {
                     let disabled = catalog.disabled_model_ids.contains(&model.id);
@@ -1263,6 +1164,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         | Action::Update
         | Action::DaemonStop
         | Action::DaemonVacuum { .. }
+        | Action::DaemonMigrate { .. }
         | Action::Timeline { .. }
         | Action::Web { .. }
         | Action::WebInstall
@@ -1270,7 +1172,6 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     }
 }
 
-/// One `runtime.list` entry as a tab-separated line.
 fn runtime_line(status: &serde_json::Value) -> String {
     let auto = status["auto"]
         .as_bool()
@@ -1302,10 +1203,6 @@ mod upgrade_line_tests {
     use super::{UpgradeLine, store_upgrade_progress_line};
     use crate::{client::UpgradeStage, locale::Locale};
 
-    /// `UpgradeLine` redraws only where a line can be rewritten. A test's own
-    /// stderr is a pipe, which is the case a reporter of startup progress must
-    /// not fill with control characters: every report is a line of its own,
-    /// and nothing is left to erase afterwards.
     #[test]
     fn a_progress_line_is_one_line_when_nothing_can_be_rewritten() {
         let mut line = UpgradeLine::default();
@@ -1319,8 +1216,6 @@ mod upgrade_line_tests {
         assert!(!line.drawn);
     }
 
-    /// A redrawn line names the elapsed time and the stage in the client's
-    /// language, and an unknown locale still says both.
     #[test]
     fn the_progress_line_names_the_time_and_the_stage() {
         let english = store_upgrade_progress_line(

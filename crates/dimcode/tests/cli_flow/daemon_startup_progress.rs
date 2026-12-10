@@ -1,15 +1,7 @@
-//! Startup waits follow a daemon that reports real store-upgrade progress:
-//! the start-lock waiter, the wait for a daemon another client started, the
-//! spawn wait, the one line on stderr and JSON stdout staying clean (#1213,
-//! #1335).
-//!
-//! The startup bounds are controlled through `DIM_TEST_*`, which only a debug
-//! build reads, so the module is a debug-build check.
 #![cfg(debug_assertions)]
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
-/// The store upgrade line the CLI prints once.
 const UPGRADING: &str =
     "Upgrading the local store from format v33 to v34; this can take a while on a large store.";
 
@@ -17,7 +9,6 @@ fn note_path(home: &Home) -> PathBuf {
     home.0.join("rust/dimcode.sqlite.startup")
 }
 
-/// Writes the script as a `--server` program and returns its path.
 fn script(home: &Home, name: &str, body: &str) -> PathBuf {
     let path = home.0.join(name);
     fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -25,15 +16,12 @@ fn script(home: &Home, name: &str, body: &str) -> PathBuf {
     path
 }
 
-/// A local OpenAI-compatible stream that answers the Session-title request and
-/// then the turn with "ok", and the model config that points the daemon at it.
 fn model_fixture(home: &Home) -> (PathBuf, thread::JoinHandle<()>) {
     use std::io::{BufRead, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let model = thread::spawn(move || {
-        // The title request, then the turn itself.
         for _ in 0..2 {
             let stream = accepted(&listener, Instant::now() + HANG_GUARD)
                 .expect("the model was not requested");
@@ -78,8 +66,6 @@ fn model_fixture(home: &Home) -> (PathBuf, thread::JoinHandle<()>) {
     (config, model)
 }
 
-/// A note written as the daemon writes it: a private temp file renamed over
-/// the target. `pid` is expanded by the shell when it is `$$`.
 fn note_write(note: &std::path::Path, pid: &str, counter: usize) -> String {
     format!(
         "printf 'dimcode-startup-progress v1 pid=%s\\nstore-upgrade from=33 to=34 progress=%s\\n' \"{pid}\" {counter} > '{note}.tmp.$$'\nchmod 0600 '{note}.tmp.$$'\nmv '{note}.tmp.$$' '{note}'",
@@ -87,7 +73,6 @@ fn note_write(note: &std::path::Path, pid: &str, counter: usize) -> String {
     )
 }
 
-/// The same writer, reporting the assembly that follows a store's opening.
 fn assembly_note_write(note: &std::path::Path, pid: &str, counter: usize) -> String {
     format!(
         "printf 'dimcode-startup-progress v1 pid=%s\\nassembly progress=%s\\n' \"{pid}\" {counter} > '{note}.tmp.$$'\nchmod 0600 '{note}.tmp.$$'\nmv '{note}.tmp.$$' '{note}'",
@@ -95,8 +80,6 @@ fn assembly_note_write(note: &std::path::Path, pid: &str, counter: usize) -> Str
     )
 }
 
-/// A server that reports progress past the start bound and then
-/// serves is waited for: the client connects, and says so once on stderr.
 #[test]
 fn a_starting_daemon_is_waited_for_while_it_reports_progress() {
     let home = Home::new();
@@ -131,8 +114,6 @@ fn a_starting_daemon_is_waited_for_while_it_reports_progress() {
     assert!(!note.exists(), "the connected daemon removed the note");
 }
 
-/// The product settings' locale reaches the plugin path: the upgrade line is
-/// printed in zh-CN, never in English.
 #[test]
 fn the_upgrade_line_follows_the_saved_locale() {
     let home = Home::new();
@@ -161,18 +142,11 @@ fn the_upgrade_line_follows_the_saved_locale() {
     assert!(!stderr.contains(UPGRADING), "{stderr}");
 }
 
-/// A daemon that names the stage it is in keeps the upgrade visible after the
-/// line that names it: each later report shows the elapsed time and what the
-/// upgrade is doing. A test's stderr is a pipe, so each report is a line of its
-/// own rather than one line rewritten in place, which is what the same reporter
-/// does on a terminal.
 #[test]
 fn a_stage_report_shows_the_elapsed_time_and_the_stage() {
     let home = Home::new();
     let note = note_path(&home);
     let mut body = String::new();
-    // The first report names the upgrade; the second is the first one that can
-    // redraw it, so `images` needs two reports to show at all.
     for (counter, stage) in [(1, "images"), (2, "images"), (3, "index"), (4, "verify")] {
         body.push_str(&format!(
             "printf 'dimcode-startup-progress v1 pid=%s\\nstore-upgrade from=33 to=34 progress={counter} stage={stage}\\n' \"$$\" > '{note}.tmp.$$'\n",
@@ -219,16 +193,10 @@ fn a_stage_report_shows_the_elapsed_time_and_the_stage() {
     );
 }
 
-/// A child that reports nothing and never serves fails at the bound, with the
-/// log location.
 #[test]
 fn a_starting_daemon_that_reports_nothing_fails_at_the_bound() {
     let home = Home::new();
     let note = note_path(&home);
-    // The child says nothing for eight seconds and then leaves a marker: one
-    // that reached it proves the wait outlived its bound, whatever it printed.
-    // Eight seconds is below the 10 s default, so a CLI that ignores the
-    // configured bound is caught too.
     let marker = home.0.join("silent-server-reached-eight-seconds");
     let server = script(
         &home,
@@ -266,7 +234,6 @@ fn a_starting_daemon_that_reports_nothing_fails_at_the_bound() {
     );
 }
 
-/// A progress note for another pid does not extend the wait.
 #[test]
 fn progress_for_another_pid_does_not_extend_the_wait() {
     let home = Home::new();
@@ -305,8 +272,6 @@ fn progress_for_another_pid_does_not_extend_the_wait() {
     );
 }
 
-/// A note written as the daemon does: a private temp file renamed over the
-/// target.
 fn write_progress_note(note: &std::path::Path, pid: u32, counter: u64) {
     write_note_body(
         note,
@@ -315,7 +280,6 @@ fn write_progress_note(note: &std::path::Path, pid: u32, counter: u64) {
     );
 }
 
-/// The same writer, reporting the assembly that follows a store's opening.
 fn write_assembly_note(note: &std::path::Path, pid: u32, counter: u64) {
     write_note_body(note, pid, &format!("assembly progress={counter}"));
 }
@@ -334,8 +298,6 @@ fn write_note_body(note: &std::path::Path, pid: u32, body: &str) {
     fs::rename(&temp, note).unwrap();
 }
 
-/// Reads a child's stderr into `text`, sending a unit when a line contains
-/// `marker`, so a test waits on that line instead of polling the shared string.
 fn read_stderr(
     client: &mut Child,
     text: Arc<Mutex<String>>,
@@ -357,8 +319,6 @@ fn read_stderr(
     (reader, received)
 }
 
-/// Publishes `pid`'s progress notes every `cadence` until `stop` is set or
-/// `limit` notes are written, and returns the count it published.
 fn publish(
     note: PathBuf,
     pid: u32,
@@ -379,9 +339,6 @@ fn publish(
     (publisher, published)
 }
 
-/// A client waiting on the start lock follows the holder's progress: the
-/// test holds the lock, writes notes past the shortened bound, and the waiter
-/// is still there when it is released, starts its own daemon, and connects.
 #[test]
 fn a_start_lock_waiter_follows_progress_past_its_bound() {
     use std::os::unix::fs::OpenOptionsExt;
@@ -390,9 +347,6 @@ fn a_start_lock_waiter_follows_progress_past_its_bound() {
     let note = note_path(&home);
     let bound = Duration::from_millis(1500);
     let margin = Duration::from_millis(500);
-    // The client's `open_start_lock` derives `<native home>/daemon.start.lock`
-    // (crates/dim-cli/src/client.rs:189) and takes it with `try_lock`
-    // (client.rs:334); the test holds the same advisory lock, so it waits.
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     options.mode(0o600);
@@ -406,8 +360,6 @@ fn a_start_lock_waiter_follows_progress_past_its_bound() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // The waiter prints the upgrade line the first time it reads a note, so
-    // the line proves it is inside the wait and following the notes.
     let stderr_text = Arc::new(Mutex::new(String::new()));
     let (reader, progress) = read_stderr(&mut client, Arc::clone(&stderr_text), UPGRADING);
     let stop = Arc::new(AtomicBool::new(false));
@@ -453,8 +405,6 @@ fn a_start_lock_waiter_follows_progress_past_its_bound() {
     assert!(!note.exists(), "the started daemon removed the note");
 }
 
-/// A stale note from a daemon killed mid-upgrade does not hide the new
-/// daemon's counters: a note from another pid starts a new series.
 #[test]
 fn a_start_lock_waiter_counts_a_new_daemons_notes_past_a_stale_one() {
     use std::os::unix::fs::OpenOptionsExt;
@@ -463,11 +413,7 @@ fn a_start_lock_waiter_counts_a_new_daemons_notes_past_a_stale_one() {
     let note = note_path(&home);
     let bound = Duration::from_millis(1500);
     let margin = Duration::from_millis(500);
-    // A daemon killed mid-upgrade left its note at counter 50.
     write_progress_note(&note, 999999, 50);
-    // The client's `open_start_lock` derives `<native home>/daemon.start.lock`
-    // (crates/dim-cli/src/client.rs:189) and takes it with `try_lock`
-    // (client.rs:334); the test holds the same advisory lock, so it waits.
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     options.mode(0o600);
@@ -483,8 +429,6 @@ fn a_start_lock_waiter_counts_a_new_daemons_notes_past_a_stale_one() {
         .unwrap();
     let stderr_text = Arc::new(Mutex::new(String::new()));
     let (reader, progress) = read_stderr(&mut client, Arc::clone(&stderr_text), UPGRADING);
-    // The waiter reports the stale note when it reads it; only then do the
-    // successor's own notes begin at one.
     if progress.recv_timeout(HANG_GUARD).is_err() {
         lock.unlock().unwrap();
         let _ = client.kill();
@@ -524,8 +468,6 @@ fn a_start_lock_waiter_counts_a_new_daemons_notes_past_a_stale_one() {
     assert!(!note.exists(), "the started daemon removed the note");
 }
 
-/// JSON mode keeps the upgrade line off stdout while a real turn runs
-/// through the same startup path; every stdout line parses as JSON.
 #[test]
 fn the_upgrade_line_stays_off_json_stdout() {
     let home = Home::new();
@@ -588,9 +530,6 @@ fn the_upgrade_line_stays_off_json_stdout() {
     assert_eq!(stderr.matches(UPGRADING).count(), 1, "{stderr}");
 }
 
-/// #1335: a spawned daemon that finds the store owned by another process
-/// leaves a startup note that says so, and the client prints that sentence
-/// instead of the bare exit status.
 #[test]
 fn a_child_finding_the_store_owned_reports_the_owner() {
     let home = Home::new();
@@ -601,8 +540,6 @@ fn a_child_finding_the_store_owned_reports_the_owner() {
         .truncate(false)
         .open(home.0.join("rust/dimcode.sqlite.lock"))
         .unwrap();
-    // Another daemon owns the store and writes no progress note: a fresh
-    // store, or one already at this format, upgrades nothing.
     lease.lock().unwrap();
     let owner = std::process::id();
     let child = home
@@ -644,16 +581,11 @@ fn a_child_finding_the_store_owned_reports_the_owner() {
     );
 }
 
-/// #1335: a client that starts while another daemon is mid-upgrade — the store
-/// lease held by a live process, a progress note from that process, no socket,
-/// and no client holding the start lock — waits for the upgrade and connects,
-/// instead of spawning a second daemon that fails admission.
 #[test]
 fn a_client_finding_another_daemons_upgrade_waits_for_it() {
     let home = Home::new();
     let note = note_path(&home);
     let bound = Duration::from_millis(1500);
-    // The upgrading daemon owns the store lease.
     let lease = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -663,8 +595,6 @@ fn a_client_finding_another_daemons_upgrade_waits_for_it() {
         .unwrap();
     lease.lock().unwrap();
     write_progress_note(&note, std::process::id(), 1);
-    // It rewrites its progress note every 50 ms from a pid that is alive and
-    // is not the client's own; no client holds `daemon.start.lock`.
     let stop = Arc::new(AtomicBool::new(false));
     let writer = {
         let stop = Arc::clone(&stop);
@@ -673,9 +603,6 @@ fn a_client_finding_another_daemons_upgrade_waits_for_it() {
             let mut counter = 1;
             while !stop.load(Ordering::SeqCst) {
                 counter += 1;
-                // A later version may add fields to the progress line; this
-                // one adds a value that is not a number, which a reader must
-                // ignore as the daemon's own reader does.
                 let temp = note.with_file_name(format!(
                     "{}.{counter}.tmp",
                     note.file_name().unwrap().to_string_lossy()
@@ -716,12 +643,8 @@ fn a_client_finding_another_daemons_upgrade_waits_for_it() {
             stderr_text.lock().unwrap()
         );
     }
-    // Keep the upgrade running a whole bound past the report: a client that
-    // only waits a fixed time has spawned, and failed, by now.
     thread::sleep(bound + Duration::from_millis(500));
     let stopped = client.try_wait().unwrap();
-    // The upgrade finishes: the note goes, the lease is released, and the
-    // daemon begins to serve.
     stop.store(true, Ordering::SeqCst);
     writer.join().unwrap();
     let _ = fs::remove_file(&note);
@@ -747,8 +670,6 @@ fn a_client_finding_another_daemons_upgrade_waits_for_it() {
     assert!(!note.exists(), "the connected daemon removed the note");
 }
 
-/// #1335: a progress note whose pid is gone belongs to a daemon that died
-/// mid-upgrade; the client starts its own instead of waiting.
 #[test]
 fn a_progress_note_from_a_dead_pid_does_not_hold_up_the_start() {
     let home = Home::new();
@@ -773,9 +694,6 @@ fn a_progress_note_from_a_dead_pid_does_not_hold_up_the_start() {
     assert!(!note.exists(), "the started daemon removed the note");
 }
 
-/// Runs a command that starts the daemon over a note that names no daemon to
-/// wait for: the client starts its own at once, connects, and prints no
-/// upgrade line.
 fn a_note_naming_no_daemon_does_not_hold_up_the_start(write: impl FnOnce(&std::path::Path)) {
     let home = Home::new();
     let note = note_path(&home);
@@ -796,9 +714,6 @@ fn a_note_naming_no_daemon_does_not_hold_up_the_start(write: impl FnOnce(&std::p
     assert!(!note.exists(), "the started daemon removed the note");
 }
 
-/// #1335: a note whose header names the failure kind is not a progress note,
-/// whatever its body: the client starts its own daemon instead of waiting on
-/// it.
 #[test]
 fn a_failure_note_does_not_hold_up_the_start() {
     let pid = std::process::id();
@@ -814,8 +729,6 @@ fn a_failure_note_does_not_hold_up_the_start() {
     });
 }
 
-/// #1335: a progress note another user can read is not the daemon's private
-/// note: the client starts its own daemon instead of waiting on it.
 #[test]
 fn a_progress_note_that_is_not_private_does_not_hold_up_the_start() {
     let pid = std::process::id();
@@ -825,21 +738,14 @@ fn a_progress_note_that_is_not_private_does_not_hold_up_the_start() {
     });
 }
 
-/// The hello of a daemon of another build that an idle replacement stops.
 fn old_hello() -> Value {
     json!({"instanceId":"old","serverVersion":"0.0.1-old","protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.summaries","daemon.shutdown.completed","daemon.shutdown.ifIdle"]})
 }
 
-/// #1335: a client that already spawned its own daemon and then finds another
-/// build's daemon on the endpoint reaps that child once the daemon is
-/// stopped, and starts a successor instead of reporting the child's exit.
 #[test]
 fn a_child_that_lost_the_store_is_reaped_and_a_successor_starts() {
     let home = Home::new();
     let note = note_path(&home);
-    // The store is leased until the fixture daemon is stopped, so the client's
-    // own child fails admission and exits while the client meets it: the
-    // stale child whose exit the loop must not report.
     let lease = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -848,10 +754,6 @@ fn a_child_that_lost_the_store_is_reaped_and_a_successor_starts() {
         .open(home.0.join("rust/dimcode.sqlite.lock"))
         .unwrap();
     lease.lock().unwrap();
-    // A note from a dead pid is no daemon to wait for; the client removes it
-    // when it starts its own, and a child that fails admission writes its
-    // failure note there with its own pid. A note that no longer names the
-    // dead pid is therefore the spawn.
     let mut gone = Command::new("true").spawn().unwrap();
     let pid = gone.id();
     gone.wait().unwrap();
@@ -866,9 +768,6 @@ fn a_child_that_lost_the_store_is_reaped_and_a_successor_starts() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // `Home::daemon` binds synchronously and the client retries the endpoint
-    // every 50 ms after its spawn, so this thread has that window to bind;
-    // the daemon below answers that attempt, when the child is already there.
     let started = Instant::now();
     while fs::read_to_string(&note).is_ok_and(|text| text.contains(&stale)) {
         assert!(
@@ -890,8 +789,6 @@ fn a_child_that_lost_the_store_is_reaped_and_a_successor_starts() {
         wire.reply(&hello, old_hello());
         let shutdown = wire.read("daemon.shutdown");
         assert_eq!(shutdown["params"], json!({"ifIdle": true}));
-        // The spawned child has failed admission once its note is beside the
-        // store; the store goes free only then, for the client's successor.
         let started = Instant::now();
         while !watched.exists() {
             assert!(
@@ -916,13 +813,6 @@ fn a_child_that_lost_the_store_is_reaped_and_a_successor_starts() {
     assert!(!note.exists(), "the successor removed the note");
 }
 
-/// A server that has bound its endpoint, accepted the connection, and holds
-/// `hello` for longer than the transport's former fixed reply bound is still
-/// waited for while it reports startup progress: the handshake is a startup
-/// phase, not a request with a bound of its own (#1620). The App Server binds in
-/// `TransportPlugin::apply` and accepts only once its whole assembly has
-/// opened, so a slow start meets exactly this shape: the connect succeeds and
-/// the request gets no answer.
 #[test]
 fn a_bound_server_that_reports_progress_is_waited_for_before_hello() {
     let home = Home::new();
@@ -930,8 +820,6 @@ fn a_bound_server_that_reports_progress_is_waited_for_before_hello() {
     let hold = Duration::from_secs(6);
     let released = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&released);
-    // It accepts, then answers `hello` only once the test has held it past the
-    // former bound, and serves the command afterwards.
     let daemon = home.daemon(move |wire| {
         let started = Instant::now();
         while started.elapsed() < hold && !flag.load(Ordering::SeqCst) {
@@ -941,8 +829,6 @@ fn a_bound_server_that_reports_progress_is_waited_for_before_hello() {
         let catalog = wire.read("provider.catalog");
         wire.reply(&catalog, json!({"catalog":null}));
     });
-    // One note per 200 ms moves the startup bound past the point where a fixed
-    // reply bound would have given up.
     let writing = {
         let note = note.clone();
         let flag = Arc::clone(&released);
@@ -980,15 +866,9 @@ fn a_bound_server_that_reports_progress_is_waited_for_before_hello() {
     );
 }
 
-/// A server that accepts the connection and then reports nothing is reported
-/// with the phase it was waiting for and where to look, never tokio's own text
-/// (#1620).
 #[test]
 fn a_silent_server_names_what_the_hello_wait_was_for() {
     let home = Home::new();
-    // It accepts the connection and answers no `hello`: no reply and no
-    // progress note, so the startup bound is the only thing that can end it.
-    // The connection stays open until the client has reported its failure.
     let (keep, kept) = std::sync::mpsc::channel::<()>();
     let daemon = home.daemon(move |wire| {
         let _held = wire;
@@ -1014,9 +894,6 @@ fn a_silent_server_names_what_the_hello_wait_was_for() {
     );
 }
 
-/// Answers `hello` and the fixture's catalog after the hold. A client that
-/// already gave up closed the socket; that is the assertion's business, not a
-/// daemon-thread panic.
 fn answer_after_hold(wire: &mut Wire, hold: Duration, released: &AtomicBool) {
     let started = Instant::now();
     while started.elapsed() < hold && !released.load(Ordering::SeqCst) {
@@ -1029,9 +906,6 @@ fn answer_after_hold(wire: &mut Wire, hold: Duration, released: &AtomicBool) {
     wire.reply(&catalog, json!({"catalog":null}));
 }
 
-/// A daemon that binds before it is ready reports its ordinary assembly in the
-/// startup note: the client follows those counters in the `hello` wait, just as
-/// it follows a store upgrade, and prints nothing for them.
 #[test]
 fn an_assembly_note_is_waited_for_before_hello() {
     let home = Home::new();
@@ -1076,8 +950,6 @@ fn an_assembly_note_is_waited_for_before_hello() {
     );
 }
 
-/// The spawn wait follows the same assembly counters: a child that binds and
-/// reports while it assembles is waited for past the bound it was given.
 #[test]
 fn an_assembly_note_is_waited_for_before_the_spawn_answers() {
     let home = Home::new();
@@ -1114,8 +986,6 @@ fn an_assembly_note_is_waited_for_before_the_spawn_answers() {
     );
 }
 
-/// An assembly that stops reporting fails one bound after its last counter, not
-/// earlier: the note is a bound on inactivity, not a total-time allowance.
 #[test]
 fn an_assembly_note_that_stops_fails_one_bound_after_the_last_progress() {
     let home = Home::new();
@@ -1138,8 +1008,6 @@ fn an_assembly_note_that_stops_fails_one_bound_after_the_last_progress() {
     connected
         .recv_timeout(Duration::from_secs(30))
         .expect("the client connected");
-    // Two notes, the second one after the client is already waiting. A fixed
-    // bound from spawn ends before the second note's bound would.
     thread::sleep(Duration::from_millis(400));
     write_assembly_note(&note, 424242, 1);
     thread::sleep(Duration::from_millis(200));
@@ -1165,9 +1033,6 @@ fn an_assembly_note_that_stops_fails_one_bound_after_the_last_progress() {
     );
 }
 
-/// Only a store upgrade prints; an assembly that takes over the note neither
-/// prints again nor hides the upgrade's one line. The assembly's counter also
-/// starts at one after the upgrade's higher counter, which is a new series.
 #[test]
 fn an_assembly_note_after_a_store_upgrade_prints_no_second_line() {
     let home = Home::new();
@@ -1184,8 +1049,6 @@ fn an_assembly_note_after_a_store_upgrade_prints_no_second_line() {
         let note = note.clone();
         let flag = Arc::clone(&released);
         thread::spawn(move || {
-            // The client is in its hello wait now, so the upgrade line is
-            // printed before the assembly replaces the note.
             connected.recv_timeout(Duration::from_secs(30)).unwrap();
             write_progress_note(&note, 424242, 9);
             thread::sleep(Duration::from_millis(400));

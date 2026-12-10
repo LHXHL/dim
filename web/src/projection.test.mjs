@@ -384,13 +384,14 @@ test("a failure row is one line and keeps its details", () => {
   assert.equal(row.details.kind, "server_error")
 })
 
-test("a native Dim plan action leaves the Web failure line and details unchanged", () => {
+test("a Dim plan action survives projection without changing the failure line or details", () => {
   const base = { kind: "model-end", requestId: "r1", error: "provider error", failure: failure({ kind: "quota_exhausted", status: 402 }) }
   const expected = new Projection()
   expected.apply(event(2, base))
   const actual = new Projection()
-  actual.apply(event(2, { ...base, presentation: { source: "dim_oauth_relay", reason: "quota_exhausted", action: "view_plan" } }))
-  assert.deepEqual(actual.rows, expected.rows)
+  const presentation = { source: "dim_oauth_relay", reason: "quota_exhausted", action: "view_plan" }
+  actual.apply(event(2, { ...base, presentation }))
+  assert.deepEqual(actual.rows, [{ ...expected.rows[0], presentation }])
 })
 
 test("a failure after a text row starts with the incomplete sentence", () => {
@@ -592,4 +593,17 @@ test("committed text does not hold back the same notice's thought", () => {
   const thoughts = projection.rows.filter((row) => row.kind === "thinking")
   assert.equal(thoughts.length, 1, JSON.stringify(projection.rows))
   assert.equal(thoughts[0].text, "weigh", "the same notice's thought is not held back by the text")
+})
+
+test("thinking deltas reconstruct Unicode scalar continuations and reset on snapshot", () => {
+  const projection = new Projection()
+  projection.progress({ sessionId: "s", branchId: "main", requestId: "r1", thinkingPartId: "p1", text: "", textOffset: 0, thinking: "思考🚀", thinkingOffset: 0, thinkingStartedAt: 1_000 })
+  projection.progress({ sessionId: "s", branchId: "main", requestId: "r1", thinkingPartId: "p1", text: "", textOffset: 0, thinking: "", thinkingOffset: 0, thinkingDelta: "一步", thinkingBaseLength: 3 })
+  projection.progress({ sessionId: "s", branchId: "main", requestId: "r1", thinkingPartId: "p1", text: "answer", textOffset: 0, thinking: "", thinkingOffset: 0, thinkingDelta: "", thinkingBaseLength: 5 })
+  assert.equal(projection.rows.find((row) => row.kind === "thinking")?.text, "思考🚀一步")
+  assert.equal(projection.rows.find((row) => row.kind === "assistant")?.text, "answer")
+  projection.progress({ sessionId: "s", branchId: "main", requestId: "r1", thinkingPartId: "p1", text: "answer", textOffset: 0, thinking: "", thinkingOffset: 0, thinkingDelta: "改写", thinkingBaseLength: 3 })
+  assert.equal(projection.rows.find((row) => row.kind === "thinking")?.text, "思考🚀改写")
+  projection.progress({ sessionId: "s", branchId: "main", requestId: "r1", thinkingPartId: "p2", text: "answer", textOffset: 0, thinking: "新块", thinkingOffset: 0 })
+  assert.equal(projection.rows.find((row) => row.kind === "thinking")?.text, "新块")
 })

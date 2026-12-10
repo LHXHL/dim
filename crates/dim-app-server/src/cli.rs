@@ -1,5 +1,3 @@
-//! The App Server command line, shared by `dim-app-server` and `dimcode app-server`.
-
 use crate::{
     ServerConfig, ShutdownReason, collaboration, hooks_settings, permission_rules,
     runtime_manager::Runtimes,
@@ -20,25 +18,10 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
-/// Runs the App Server command line: `args` are the arguments after the
-/// program name. This keeps the descriptors the process inherited; a process
-/// `main` enters through [`process_entry`].
 pub fn run(args: impl IntoIterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
     run_with(args, None, |_| {})
 }
 
-/// Runs a process that serves the App Server: closes every descriptor above
-/// standard error that the process inherited, runs `acquire`, then runs
-/// [`run_with`].
-///
-/// `acquire` is where the process takes descriptors it must keep for its
-/// lifetime, such as a lock: any taken earlier is closed with the inherited
-/// ones.
-///
-/// This is the only entry that does that, and a process `main` calls it as
-/// the first thing it does, before it opens anything it needs: the
-/// descriptors it inherited belong to the process that started it, and a
-/// daemon outlives that process.
 pub fn process_entry(
     args: impl IntoIterator<Item = String>,
     managed_provider: Option<crate::managed_provider::ManagedProviderRow>,
@@ -51,17 +34,6 @@ pub fn process_entry(
     run_with(args, managed_provider, install)
 }
 
-/// Closes every descriptor above standard error that this process inherited.
-/// A daemon outlives the process that started it, so it must not keep that
-/// process's descriptors: a launcher's pipe would never reach EOF while the
-/// daemon runs. Descriptors 0-2 are the stdio the launcher chose.
-///
-/// Linux closes the whole range in one call. When that call is unavailable
-/// the descriptors are listed, which is the only path on the other Unix
-/// systems; when no listing can be read either, the range is closed one
-/// descriptor at a time, up to the process's descriptor limit. Every path
-/// closes every inherited descriptor; the last resort uses a fixed cap only
-/// when no limit is known.
 #[cfg(unix)]
 fn close_inherited_descriptors() {
     #[cfg(target_os = "linux")]
@@ -74,7 +46,6 @@ fn close_inherited_descriptors() {
     close_bounded_descriptors();
 }
 
-/// `close_range(3, ~0U, 0)`, false when the kernel does not have it.
 #[cfg(target_os = "linux")]
 fn close_range_above_standard_error() -> bool {
     // SAFETY: the range covers descriptors this process owns and closing
@@ -90,7 +61,6 @@ fn close_range_above_standard_error() -> bool {
     closed == 0
 }
 
-/// Closes what a descriptor listing names, false when none can be read.
 #[cfg(unix)]
 fn close_enumerated_descriptors() -> bool {
     #[cfg(target_os = "linux")]
@@ -101,9 +71,6 @@ fn close_enumerated_descriptors() -> bool {
         let Ok(entries) = std::fs::read_dir(directory) else {
             continue;
         };
-        // The listing is collected before anything is closed: it names its
-        // own directory descriptor too, which the read releases and which
-        // then fails to close with EBADF.
         let descriptors = entries
             .filter_map(|entry| entry.ok())
             .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
@@ -119,9 +86,6 @@ fn close_enumerated_descriptors() -> bool {
     false
 }
 
-/// Closes 3 up to the process's descriptor limit, the last resort when no
-/// listing can be read. Every descriptor past the ones in use fails with
-/// EBADF.
 #[cfg(unix)]
 fn close_bounded_descriptors() {
     let (bound, source) = descriptor_bound();
@@ -134,9 +98,6 @@ fn close_bounded_descriptors() {
     }
 }
 
-/// The descriptor number the bounded loop stops before, and the limit that
-/// gave it: the soft limit, else the hard limit, else `_SC_OPEN_MAX`, else
-/// the fixed cap for a process that knows no limit.
 #[cfg(unix)]
 fn descriptor_bound() -> (libc::c_int, &'static str) {
     let mut limit = libc::rlimit {
@@ -160,16 +121,12 @@ fn descriptor_bound() -> (libc::c_int, &'static str) {
     (65_536, "fixed cap")
 }
 
-/// A descriptor limit as a bound for the loop, `None` when it is unlimited
-/// or larger than the loop's counter.
 #[cfg(unix)]
 fn descriptor_limit(limit: libc::rlim_t) -> Option<libc::c_int> {
     (limit != libc::RLIM_INFINITY && limit <= libc::c_int::MAX as libc::rlim_t)
         .then_some(limit as libc::c_int)
 }
 
-/// Reads a development model configuration, `--model-config PATH`, as the
-/// profile's model catalog with the profile hash a client checks it by.
 pub fn model_profile(
     path: &std::path::Path,
 ) -> Result<(Arc<AimuxModels>, crate::protocol::DaemonProfile), Box<dyn std::error::Error>> {
@@ -192,25 +149,14 @@ pub fn model_profile(
     Ok((models, profile))
 }
 
-/// The Session defaults a product home and a development model configuration
-/// serve: `tools` unset, so a Session declares every host tool and every tool
-/// a part registers (#364), under the workspace-write preset. Every caller
-/// that serves this assembly takes them from here, so the two cannot drift.
 pub fn product_session_defaults(defaults: &mut dim_agent_runtime::SessionConfig) {
     defaults.tools = None;
     defaults.permission_policy.preset = dim_agent_types::PermissionPreset::WorkspaceWrite;
 }
 
-/// How `--migrate-prompt-references` is written, printed both by its own usage
-/// error and by the one a flag in the wrong position reaches.
 const MIGRATE_PROMPT_REFERENCES_USAGE: &str =
     "--migrate-prompt-references --database PATH --session ID --branch NAME";
 
-/// `DIM_USER_AGENT`, read once here rather than inside the Aimux part: the
-/// environment does not change under a running process, and a value a request
-/// cannot carry must fail startup before anything is served. It is read after
-/// the arguments are parsed, so `--help` and a configuration error stay
-/// reachable with a value this process would refuse.
 pub fn user_agent_from_environment() -> Result<Option<String>, String> {
     let variable = match std::env::var(dim_agent_aimux::ENVIRONMENT_VARIABLE) {
         Ok(value) => Some(value),
@@ -225,12 +171,6 @@ pub fn user_agent_from_environment() -> Result<Option<String>, String> {
     dim_agent_aimux::environment_user_agent(variable).map_err(|error| error.to_string())
 }
 
-/// [`run`] with a managed provider plugin, which an account build's own
-/// executable supplies; it is installed when the server has a product home.
-/// `install` contributes the host's native plugins to the builder before assembly.
-///
-/// This is an in-process entry that keeps the descriptors the process has
-/// open; a process `main` calls [`process_entry`] instead.
 pub fn run_with(
     args: impl IntoIterator<Item = String>,
     managed_provider: Option<crate::managed_provider::ManagedProviderRow>,
@@ -324,6 +264,35 @@ pub fn run_with(
         );
         return Ok(());
     }
+    if argv.first().map(String::as_str) == Some("--migrate") {
+        let [flag, database] = &argv[1..] else {
+            return Err("Use --migrate --database PATH".into());
+        };
+        if flag != "--database" {
+            return Err("Use --migrate --database PATH".into());
+        }
+        let path = PathBuf::from(database);
+        let migrated = crate::storage::migrate_store(path.clone())?;
+        if let Some(backup) = &migrated.backup {
+            println!(
+                "Migrated {} from format v{} to v{}: {} -> {} bytes\nBackup saved at {}",
+                path.display(),
+                migrated.from,
+                migrated.to,
+                migrated.before_bytes,
+                migrated.after_bytes,
+                backup.display()
+            );
+        } else {
+            println!(
+                "Database {} is already at format v{} ({} bytes)",
+                path.display(),
+                migrated.to,
+                migrated.after_bytes
+            );
+        }
+        return Ok(());
+    }
     if argv.first().map(String::as_str) == Some("--migrate-prompt-references") {
         let mut session = None;
         let mut branch = None;
@@ -408,6 +377,15 @@ pub fn run_with(
                 )
             }
             "--no-ws" => config.websocket_address = None,
+            "--offline-migration-from" => {
+                let from = args
+                    .next()
+                    .ok_or("--offline-migration-from needs a value")?;
+                config.offline_migration = match from.as_str() {
+                    "unconfirmed" => crate::storage::OfflineMigration::RequireConfirmation,
+                    _ => crate::storage::OfflineMigration::ConfirmedFrom(from.parse()?),
+                };
+            }
             "--sharing-helper" => {
                 sharing_helper = Some(PathBuf::from(
                     args.next().ok_or("--sharing-helper needs a path")?,
@@ -473,6 +451,7 @@ pub fn run_with(
                      dim-app-server --import-postgres --database PATH\n\
                      dim-app-server --export-timeline SESSION_ID --database PATH\n\
                      dim-app-server --vacuum --database PATH\n\
+                     dim-app-server --migrate --database PATH\n\
                      dim-app-server --migrate-prompt-references --database PATH --session ID --branch NAME"
                 );
                 return Ok(());
@@ -629,7 +608,7 @@ pub fn run_with(
                 dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
             );
             permission_rules::install(&mut builder);
-            hooks_settings::install(&mut builder, config.product_home.clone());
+            hooks_settings::install(&mut builder);
             dim_agent_capabilities::hooks::install(&mut builder);
             crate::session_grants::install(&mut builder);
             dim_agent_capabilities::file_access::install(&mut builder);

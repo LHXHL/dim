@@ -1,16 +1,3 @@
-//! The per-run archive under `<product>/workflow/runs`.
-//!
-//! One run owns one directory: `run.json`, the immutable `script.js` and
-//! `args.json` snapshots, `result.json` and one file per activity under
-//! `activities/<call_index>-<attempt>.json`. Run records are permanent;
-//! `runs/index.json` is a bounded cache of the most recent ones, and `run.json`
-//! stays authoritative, so a run outside the cache is still read by id. Every
-//! file is replaced atomically and read with the bound its format declares.
-//!
-//! Run records here are `dim.workflow.run/v1` and carry no step fields. The old
-//! `workflow/runs.json` store is a different format with a different owner and
-//! is not read by this module.
-
 use crate::script_definition::{MAX_ARGS_BYTES, MAX_SOURCE_BYTES, is_valid_name, source_hash};
 use crate::storage::{self, ReadError};
 use dim_agent_types::{ModelId, PermissionPolicy};
@@ -44,16 +31,10 @@ pub const MAX_ACTIVITY_BYTES: usize = 6 * MAX_STAGE_OUTPUT_BYTES + 16 * 1024;
 pub const MAX_RESULT_BYTES: usize = 64 * 1024;
 pub const MAX_RESULT_FILE_BYTES: usize = MAX_RESULT_BYTES + 4 * 1024;
 pub const MAX_STAGE_OUTPUT_BYTES: usize = 32 * 1024;
-/// How many run summaries `runs/index.json` keeps, newest first. The run
-/// directories are the run list; this only bounds the recent-run cache.
 pub const MAX_INDEX_RUNS: usize = 10_000;
-/// The read and write bound of one index file. The entry cap keeps what this
-/// process writes well below it, so only a damaged file reaches this bound.
 pub const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ACTIVITIES: u32 = 256;
 pub const MAX_CONCURRENT_STAGES: u32 = 8;
-/// How many runs may be `running` or `stopping` at once; a paused run does not
-/// count.
 pub const MAX_ACTIVE_RUNS: usize = 4;
 pub const MAX_RUN_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_STAGE_MS: u64 = 2 * 60 * 60 * 1000;
@@ -114,12 +95,10 @@ impl RunState {
         matches!(self, Self::Stopped | Self::Failed | Self::Completed)
     }
 
-    /// States that count against run admission; a paused run does not.
     pub fn is_active(self) -> bool {
         matches!(self, Self::Running | Self::Stopping)
     }
 
-    /// The stored name of this state.
     pub fn name(self) -> &'static str {
         match self {
             Self::Running => "running",
@@ -166,7 +145,6 @@ impl ReportState {
         !matches!(self, Self::None)
     }
 
-    /// The stored name of this state.
     pub fn name(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -195,7 +173,6 @@ pub enum ActivityState {
 }
 
 impl ActivityState {
-    /// The stored name of this state.
     pub fn name(self) -> &'static str {
         match self {
             Self::Queued => "queued",
@@ -300,9 +277,6 @@ pub struct RunRecord {
     pub ended_at: Option<String>,
     pub result_file: Option<String>,
     pub error: Option<Failure>,
-    /// Whether this terminal run's recorded stage Sessions are confirmed
-    /// deleted. Startup recovery skips a marked run and retries an unmarked
-    /// one, so a refused or unconfirmed delete stays pending.
     #[serde(default)]
     pub stage_sessions_cleaned: bool,
 }
@@ -486,9 +460,6 @@ pub struct ActivityRecord {
     pub state: ActivityState,
     pub session_id: Option<String>,
     pub submission_id: String,
-    /// Set when the attempt's first launch created a child without a policy,
-    /// before the run recorded its effective policy: a replay repeats that
-    /// request shape so the Sessions face answers the child it already made.
     #[serde(default)]
     pub launch_reserved: bool,
     pub input_event_id: Option<String>,
@@ -722,7 +693,6 @@ impl RunIndex {
         }
     }
 
-    /// Sorts the entries newest first and keeps the newest [`MAX_INDEX_RUNS`].
     fn bound(&mut self) {
         sort_runs(&mut self.runs);
         self.runs.truncate(MAX_INDEX_RUNS);
@@ -751,18 +721,11 @@ impl RunIndex {
 
 #[derive(Debug)]
 pub struct RebuiltIndex {
-    /// The recent cache to write, newest first.
     pub index: RunIndex,
-    /// Every readable run, newest first, so recovery sees the runs the cache
-    /// leaves out.
     pub runs: Vec<RunIndexEntry>,
     pub orphans: Vec<String>,
 }
 
-/// One product directory's `workflow` tree.
-///
-/// One process owns a product directory: the mutexes here serialize every
-/// index write and every run-record read-check-write within it.
 pub struct RunArchive {
     product: PathBuf,
     index: Mutex<()>,
@@ -778,12 +741,6 @@ impl RunArchive {
         }
     }
 
-    /// Runs `act` while holding one run's record lock.
-    ///
-    /// The lock covers the read, the decision and the write of one run record,
-    /// so a control request cannot overwrite a record the run's own task wrote
-    /// between the two. It is not reentrant: `act` reads and writes through
-    /// [`RunArchive::read_run`] and [`RunArchive::write_run`] directly.
     pub fn with_run_lock<T>(&self, run_id: &str, act: impl FnOnce() -> T) -> T {
         let lock = self.run_lock(run_id);
         let _held = lock.lock().expect("workflow run lock");
@@ -801,7 +758,6 @@ impl RunArchive {
         lock
     }
 
-    /// The product directory this archive belongs to.
     pub fn product(&self) -> &Path {
         &self.product
     }
@@ -854,9 +810,6 @@ impl RunArchive {
             .join(activity_file_name(call_index, attempt)?))
     }
 
-    /// Writes a new run directory: `script.js`, `args.json`, then `run.json`.
-    ///
-    /// Any failure removes the directory and leaves no run behind.
     pub fn create_run(
         &self,
         run: &RunRecord,
@@ -981,7 +934,6 @@ impl RunArchive {
         Ok(activity)
     }
 
-    /// Reads a run's activities in call order.
     pub fn list_activities(&self, run_id: &str) -> Result<Vec<ActivityRecord>, ArchiveError> {
         let directory = self.activities_dir(run_id)?;
         let entries = match fs::read_dir(&directory) {
@@ -1013,7 +965,6 @@ impl RunArchive {
         Ok(activities)
     }
 
-    /// Reads `runs/index.json`; a missing file is the empty index.
     pub fn read_index(&self) -> Result<RunIndex, ArchiveError> {
         let path = self.index_path();
         let Some(index) = self.read_json::<RunIndex>(&path, MAX_INDEX_BYTES, "run index")? else {
@@ -1023,7 +974,6 @@ impl RunArchive {
         Ok(index)
     }
 
-    /// Writes the recent cache: newest first, at most [`MAX_INDEX_RUNS`].
     pub fn write_index(&self, index: &RunIndex) -> Result<(), ArchiveError> {
         let _index = self.index.lock().expect("workflow index");
         self.store_index(index.clone()).map(|_| ())
@@ -1037,12 +987,6 @@ impl RunArchive {
         Ok(index)
     }
 
-    /// Upserts one run's summary, rebuilding a missing or corrupt index first.
-    ///
-    /// The read and the write hold one lock, so simultaneous updates of
-    /// different runs do not lose each other's entry. The cache keeps the
-    /// newest runs and drops the oldest entry once it is full; the dropped
-    /// run's own directory stays.
     pub fn update_index(&self, run: &RunRecord) -> Result<RunIndex, ArchiveError> {
         let _index = self.index.lock().expect("workflow index");
         let mut index = match self.read_index() {
@@ -1062,11 +1006,6 @@ impl RunArchive {
         self.store_index(index)
     }
 
-    /// Rebuilds the index from the `run.json` files under `runs/`.
-    ///
-    /// A directory without a readable `run.json` is reported as an orphan and
-    /// is neither listed nor deleted; the other runs are indexed, so one
-    /// damaged record does not hide the rest.
     pub fn rebuild_index(&self) -> Result<RebuiltIndex, ArchiveError> {
         let directory = self.runs_dir();
         let entries = match fs::read_dir(&directory) {
@@ -1212,7 +1151,6 @@ fn check_run_id(run_id: &str) -> Result<(), ArchiveError> {
     }
 }
 
-/// Whether `run_id` is a safe single path component.
 pub fn valid_run_id(run_id: &str) -> bool {
     !run_id.is_empty()
         && run_id.len() <= MAX_RUN_ID_BYTES
@@ -1221,7 +1159,6 @@ pub fn valid_run_id(run_id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-/// `000000-00.json`: the call index and attempt in fixed width.
 pub fn activity_file_name(call_index: u32, attempt: u32) -> Result<String, ArchiveError> {
     if call_index > MAX_CALL_INDEX || attempt > MAX_ATTEMPT {
         return Err(ArchiveError::ActivityOutOfRange {
@@ -1245,7 +1182,6 @@ pub fn parse_activity_file_name(name: &str) -> Option<(u32, u32)> {
     Some((call_index.parse().ok()?, attempt.parse().ok()?))
 }
 
-/// The current time in the archive's RFC 3339 form.
 pub fn now() -> String {
     jiff::Timestamp::now()
         .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")

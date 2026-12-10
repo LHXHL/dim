@@ -1,9 +1,3 @@
-//! Goal's language-neutral fold and decisions (design §2, appendix A.4, B).
-//!
-//! Current execution consumes Goal commands, model notifications and terminal
-//! facts. Reload installs the latest structured `goal/state`, pauses unfinished
-//! work and does not replay old model text or execution progress.
-
 use crate::text::{self, Judge, Marker, STATE_KEY};
 use dim_agent_types::{
     AgentEvent, BranchSource, EventKind, InputBlock, InputMode, InterruptScope, TurnOutcome,
@@ -20,24 +14,17 @@ pub struct Request {
 pub struct TurnEnd {
     pub sequence: u64,
     pub status: TurnStatus,
-    /// The turn's id, which a progress query names (C7).
     pub turn_id: String,
-    /// The `turn/start` sequence the end closes; a progress query starts here.
     pub turn_start: u64,
-    /// Whether Goal's own continuation drove the turn that ended here.
     pub continuation_driven: bool,
 }
 
-/// Whether the turn a decision follows made a tool call (C7). `None` where the
-/// decision needs the answer means it is not known yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress {
     ToolCall,
     NoToolCall,
 }
 
-/// Consecutive continuation-driven turns without a tool call that pause a goal
-/// (C7).
 pub const NO_PROGRESS_TURNS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +45,6 @@ impl TurnStatus {
     }
 }
 
-/// The result a conclusion states, and the evaluator's report of a failed turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 
 pub enum ConclusionKind {
@@ -97,7 +83,6 @@ pub struct Conclusion {
 }
 
 impl Conclusion {
-    /// The result a `done` or `blocked` conclusion states, without its prefix.
     pub fn result_text(&self) -> String {
         let prefix = self.result.prefix().encode_utf16().count();
         let units: Vec<u16> = self.text.encode_utf16().skip(prefix).collect();
@@ -105,7 +90,6 @@ impl Conclusion {
     }
 }
 
-/// A sequence as Goal writes one: decimal, without a leading zero.
 pub fn sequence_of(value: &str) -> Option<u64> {
     if value.is_empty() || value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -113,25 +97,20 @@ pub fn sequence_of(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-/// The operation id a `branch/create` records for evaluation `N` (§4.1).
 pub fn evaluation_operation(evaluation: u64) -> String {
     format!("goal:evaluate:{evaluation}")
 }
 
-/// The evaluation a `branch/create` operation id names, if it is one.
 pub fn evaluation_of_operation(operation: &str) -> Option<u64> {
     sequence_of(operation.strip_prefix("goal:evaluate:")?)
 }
 
-const CONCLUSION_LIMIT: usize = 4000;
+const CONCLUSION_MAX_CHARS: usize = 4000;
 
-/// Text cut to the 4000 characters a conclusion or a whole reply keeps.
 pub fn truncate(text: &str) -> String {
-    text.chars().take(CONCLUSION_LIMIT).collect()
+    text.chars().take(CONCLUSION_MAX_CHARS).collect()
 }
 
-/// The conclusion an evaluator reply ends with: the reply's last line that
-/// begins `DONE:`, `CONTINUE:` or `BLOCKED:`, to the end.
 pub fn reply_conclusion(reply: &str) -> Option<(ConclusionKind, String)> {
     let lines: Vec<&str> = reply.split('\n').collect();
     for index in (0..lines.len()).rev() {
@@ -148,8 +127,6 @@ pub fn reply_conclusion(reply: &str) -> Option<(ConclusionKind, String)> {
     None
 }
 
-/// The conclusion a report block carries (§5). A report is a persisted
-/// cross-plugin input, so every attribute it needs is checked here.
 pub fn conclusion_of(text: &str) -> Option<Conclusion> {
     let attrs = text::marker(text).unwrap_or_default();
     let result = ConclusionKind::of(attrs.get("result").map(String::as_str)?)?;
@@ -166,8 +143,6 @@ pub fn conclusion_of(text: &str) -> Option<Conclusion> {
     })
 }
 
-/// Whether `event` opens a branch's own history: its `branch/start`, or the
-/// `session/forked` a fork writes after the facts it copied.
 pub fn is_opening(kind: &EventKind) -> bool {
     matches!(
         kind,
@@ -175,10 +150,6 @@ pub fn is_opening(kind: &EventKind) -> bool {
     )
 }
 
-/// The change trigger the input `data` carries, if any: a `kind="goal"` marker
-/// with no `after` (one Goal wrote while deciding), no `result` (a conclusion)
-/// and no old key (a change written before the state record existed). The
-/// objective or summary the change asks for is decoded from its body.
 pub(crate) fn change_of(blocks: &[InputBlock]) -> Option<(Marker, &'static str)> {
     for block in blocks {
         let InputBlock::Raw {
@@ -225,11 +196,6 @@ pub(crate) fn change_of(blocks: &[InputBlock]) -> Option<(Marker, &'static str)>
     None
 }
 
-/// Applies the change `op` with `attrs` to the goal state; one implementation
-/// serves the fold's stepping and the record composed with a change before it
-/// is folded (R5). Returns whether the change is a request instead of a state
-/// change: a `completed` under the evaluator judge leaves the state as it is
-/// (A16).
 fn apply_change(
     op: &str,
     attrs: &Marker,
@@ -292,86 +258,45 @@ pub(crate) struct ConclusionRecord {
     answered: bool,
 }
 
-/// One branch's goal state: the fold of its consumed local events (§2).
 #[derive(Clone, Default)]
 
 pub struct Fold {
-    /// The objective the newest Goal block states.
     pub objective: Option<String>,
-    /// The status it states; `None` while the objective has none.
     pub state: text::State,
-    /// Sequence of the latest change that set `active` (`set` or `resume`);
-    /// zero when none did, which every sequence exceeds.
     pub active: u64,
     pub last_operator: u64,
     pub turn_start: u64,
 
     pub turn_end: Option<TurnEnd>,
-    /// How many local goal blocks the branch has: any means it has its own
-    /// goal history.
     pub local_blocks: usize,
-    /// At a `session/forked` opening: which Goal keys the copied facts left
-    /// live.
     pub copied_live: Option<text::Live>,
-    /// The newest block of each Goal key on the branch's own segment, which a
-    /// `session/forked` opening turns into `copied_live`. A state record
-    /// retires the old keys this still holds live (R1).
     pub(crate) live: text::Live,
-    /// The judge of the latest `set`, kept by `edit` (Pursuit §3).
     pub judge: Judge,
-    /// Under the evaluator judge, the worker's newest `completed` block that
-    /// no later Goal change replaced and no evaluation consumed: a request,
-    /// not a status change (A16).
     pending_request: Option<Request>,
-    /// The request an evaluation creation was started for, while its
-    /// `branch/create` has not folded yet: a turn end before that fold starts
-    /// no second creation for the same request (Pursuit §4.1).
     started_request: Option<u64>,
-    /// Evaluations created on this branch: `N` → the evaluator branch.
     pub evaluations: BTreeMap<u64, String>,
-    /// The first conclusion input from each evaluation's own evaluator.
     pub conclusions: BTreeMap<u64, ConclusionRecord>,
-    /// The `continue` conclusions no input for their evaluation has answered
-    /// yet: evaluation → (input sequence, conclusion). A continuation or pause
-    /// for the evaluation, a newer turn end or an operator input drops the
-    /// entry (Pursuit §5).
     pending_conclusions: BTreeMap<u64, (u64, Conclusion)>,
-    /// Sequence of the latest Goal block that is not a continuation.
     pub last_block: u64,
-    /// The `after` the latest state record names: the change trigger it
-    /// answered. A change trigger at or below it was answered (D3).
     pub state_after: u64,
-    /// Sequence of the latest change trigger.
     pub last_change: u64,
-    /// The lines this branch opened that ended.
     pub ended: HashSet<String>,
-    /// The lines this branch could not create.
     pub failed: HashSet<String>,
-    /// Turn ends in this branch's local events.
     pub turn_ends: usize,
-    /// Background tasks this branch started and has not ended, by `task_id`.
     pub(crate) open_tasks: HashSet<String>,
     pub(crate) last_interrupt: u64,
     continuation_count: usize,
     continuation_idle: usize,
-    /// The ids of the continuation inputs, which drive turns (C7).
     pub(crate) continuation_inputs: HashSet<String>,
-    /// Whether the latest `turn/start` was driven by Goal's continuation; the
-    /// `turn/end` that closes it keeps the answer.
     pub(crate) turn_continuation_driven: bool,
     pub(crate) decided: BTreeSet<String>,
 
     pub(crate) driving: HashSet<String>,
 
     pub(crate) record_after: u64,
-    /// A state record that names its trigger by submission id (R5): it states
-    /// its change when the very next event is that trigger, and states
-    /// nothing when any other event comes first.
     held_record: Option<HeldRecord>,
 }
 
-/// A `goal:state` record with `trigger="<submission id>"`: the statement it
-/// carries waits for the trigger input it names, the next event (R5).
 #[derive(Clone)]
 struct HeldRecord {
     sequence: u64,
@@ -481,7 +406,6 @@ impl<'a> Source<'a> {
 }
 
 impl Fold {
-    /// Applies one delivered event to this execution.
     pub fn apply(&mut self, event: &AgentEvent) {
         self.apply_source(event.sequence, Source::of(event));
     }
@@ -602,16 +526,11 @@ impl Fold {
     fn step_input(&mut self, sequence: u64, id: &str, blocks: &[InputBlock]) {
         let first_text = blocks.first().map(block_text);
         let first = first_text.and_then(text::marker);
-        // A restatement names the rebuild's cutoff in `after` without
-        // answering the fact at it (R6.1): the cutoff can be a conclusion's
-        // own sequence, whose deferred decision must still be taken.
         let restated = first
             .as_ref()
             .is_some_and(|attrs| attrs.get("restated").map(String::as_str) == Some("true"));
         if !restated && let Some(after) = first.as_ref().and_then(|attrs| attrs.get("after")) {
             self.decided.insert(after.clone());
-            // A continuation or pause for the evaluation answers its
-            // conclusion; the deferred one is no longer pending.
             if let Some(number) = sequence_of(after) {
                 for (evaluation, conclusion) in &mut self.conclusions {
                     if *evaluation == number || conclusion.sequence == number {
@@ -692,13 +611,6 @@ impl Fold {
         }
     }
 
-    /// Applies the state one `goal:state` record states (D2). A record whose
-    /// `after` is older than the newest change trigger is stale: a later
-    /// trigger already asked for another state, and its own record follows.
-    /// A record older than the newest record states nothing. A record with
-    /// `trigger="<submission id>"` names its change instead of an `after` and
-    /// is held until the next event, that trigger, arrives: `paired` carries
-    /// the trigger's sequence when it does (R5).
     fn step_state(
         &mut self,
         attrs: &Marker,
@@ -725,10 +637,6 @@ impl Fold {
             return;
         };
         self.live.state = !retire;
-        // A restatement only repairs the published block (R6.1); it answers
-        // no fact and yields to any record (R7.1), so it raises no ordering
-        // mark: a record taken after the load at a sequence below the
-        // rebuild's cutoff still states its state.
         let restated = attrs.get("restated").map(String::as_str) == Some("true");
         if !restated {
             self.record_after = self.record_after.max(after);
@@ -769,9 +677,6 @@ impl Fold {
         };
     }
 
-    /// Applies what a change trigger asked for (D3). The state record that
-    /// answers it states the same state; the fold already knows it so a
-    /// decision taken between the two reads the change at its sequence (A14).
     fn step_change(&mut self, op: &str, attrs: &Marker, sequence: u64) {
         let request = apply_change(
             op,
@@ -781,8 +686,6 @@ impl Fold {
             &mut self.judge,
         );
         if request {
-            // A16: under the evaluator judge the worker's `completed` is a
-            // request; only the evaluator completes the goal (§4.1).
             self.pending_request = Some(Request {
                 sequence,
                 summary: attrs.get("summary").cloned().unwrap_or_default(),
@@ -790,7 +693,6 @@ impl Fold {
             self.started_request = None;
             return;
         }
-        // Every other change supersedes an unevaluated request (§4.1).
         self.pending_request = None;
         self.started_request = None;
         if matches!(op, "set" | "resume") {
@@ -841,9 +743,6 @@ impl Fold {
                 .any(|input| input.sequence == sequence)
     }
 
-    /// The goal state this fold states after `op` with `attrs`, as the change
-    /// trigger would leave it: the record that commits with the trigger states
-    /// it before the trigger is folded (R5).
     pub fn after_change(&self, op: &str, attrs: &Marker) -> (Option<String>, text::State, Judge) {
         let mut objective = self.objective.clone();
         let mut state = self.state.clone();
@@ -852,7 +751,6 @@ impl Fold {
         (objective, state, judge)
     }
 
-    /// A goal exists and is active (C1).
     pub fn running(&self) -> bool {
         self.objective.is_some() && self.state == text::State::Active
     }
@@ -862,9 +760,6 @@ impl Fold {
     pub fn interrupted(&self) -> bool {
         self.last_interrupt > self.active
     }
-    /// The turn interrupt that still pauses the goal and that no state record
-    /// answered yet: the decision a settlement may have dropped while it held
-    /// task admission (Pursuit §4.1).
     pub(crate) fn pending_interrupt(&self) -> Option<u64> {
         (self.running()
             && self.last_interrupt > self.active
@@ -880,12 +775,9 @@ impl Fold {
     pub fn pending_driving(&self) -> bool {
         !self.driving.is_empty()
     }
-    /// Whether a background task this branch started is still open (A.4).
     pub fn open_tasks(&self) -> bool {
         !self.open_tasks.is_empty()
     }
-    /// The `continue` conclusion still waiting for the branch to settle, with
-    /// its input sequence. Reload discards the old execution's wait.
     pub fn pending_conclusion(&self) -> Option<(u64, &Conclusion)> {
         let (evaluation, (sequence, conclusion)) = self.pending_conclusions.last_key_value()?;
         (self
@@ -898,14 +790,9 @@ impl Fold {
     pub fn turn_open(&self) -> bool {
         self.turn_start > self.turn_end.as_ref().map_or(0, |end| end.sequence)
     }
-    /// The worker's unevaluated completion request, if any (A16).
     pub fn pending_request(&self) -> Option<&Request> {
         self.pending_request.as_ref()
     }
-    /// Records that this execution started the evaluator creation for `after`
-    /// (Pursuit §4.1): `after` is decided from here on, and the pending request
-    /// starts no second creation if a later turn end runs before the
-    /// `branch/create` folds.
     pub(crate) fn start_evaluation(&mut self, after: u64) {
         self.decided.insert(after.to_string());
         self.started_request = self
@@ -913,38 +800,25 @@ impl Fold {
             .as_ref()
             .map(|request| request.sequence);
     }
-    /// The evaluation the branch `evaluator` was created for, if it is one.
     pub fn evaluation_of(&self, evaluator: &str) -> Option<u64> {
         self.evaluations
             .iter()
             .find(|(_, branch)| *branch == evaluator)
             .map(|(evaluation, _)| *evaluation)
     }
-    /// Whether evaluation `N` is still current: no Goal block follows it.
     pub fn is_current(&self, evaluation: u64) -> bool {
         self.objective.is_some() && self.last_block <= evaluation
     }
     pub fn is_decided(&self, sequence: u64) -> bool {
         self.decided.contains(&sequence.to_string())
     }
-    /// The newest change trigger Goal has not stated yet (D3, D4). The record
-    /// that answered it names it in `after`, so a record naming an older
-    /// trigger does not answer a newer one.
     pub fn pending_change(&self) -> Option<u64> {
         (self.last_change > self.state_after).then_some(self.last_change)
     }
-    /// Whether the turn end `after` still decides at this fold: it is the
-    /// newest turn end, and no turn interrupt follows it. An interrupt after it
-    /// states that pause itself, and the end states nothing.
     pub(crate) fn turn_end_stands(&self, after: u64) -> bool {
         self.turn_end.as_ref().map(|end| end.sequence) == Some(after)
             && self.interrupt_after(after).is_none()
     }
-    /// The decision the turn end `after` still takes, with the boundary its
-    /// first decision applied: it stands ([`turn_end_stands`](Self::turn_end_stands)),
-    /// and [`decide_turn_end`] decides it. The decision and the record writer
-    /// that states it both read it here, so a pause is stated at the boundary
-    /// it was taken at.
     pub(crate) fn turn_end_decision(
         &self,
         after: u64,
@@ -956,14 +830,6 @@ impl Fold {
         }
         decide_turn_end(self, limit, progress)
     }
-    /// The pause the turn end at `after` still decides, and the reason the fold
-    /// gives it: no evaluator-first decision over it, and
-    /// [`turn_end_decision`](Self::turn_end_decision) over the fold with the
-    /// limit and the progress its decision read. A driving input or a newer
-    /// turn that folds while the record is written leaves the pause to that
-    /// turn (C4, C5); a driving input withdrawn in that window returns the end
-    /// to the evaluator, which the pause no longer answers; an interrupt that
-    /// follows the end states that pause itself.
     pub(crate) fn pause_at_end(
         &self,
         after: u64,
@@ -978,8 +844,6 @@ impl Fold {
             _ => None,
         }
     }
-    /// Whether the `continue` conclusion at `sequence` still answers
-    /// `evaluation` and no newer turn follows it (Pursuit §4.1, §5).
     pub(crate) fn conclusion_stands(&self, sequence: u64, evaluation: u64) -> bool {
         self.conclusions
             .get(&evaluation)
@@ -991,24 +855,12 @@ impl Fold {
                 .as_ref()
                 .is_none_or(|end| end.sequence < sequence)
     }
-    /// Whether a conclusion still decides where the fold stands: the goal runs,
-    /// and no background task or driving input is open (Pursuit §5).
     fn conclusion_ready(&self) -> bool {
         self.running() && !self.pending_driving() && !self.open_tasks()
     }
-    /// Whether the conclusion at `sequence` of `evaluation` still decides the
-    /// pause it states: it stands, and the goal is at a point a conclusion
-    /// still decides.
     pub(crate) fn conclusion_decides(&self, sequence: u64, evaluation: u64) -> bool {
         self.conclusion_stands(sequence, evaluation) && self.conclusion_ready()
     }
-    /// The decision a `continue` conclusion at `sequence` of `evaluation`
-    /// still takes at this fold: the conclusion is the evaluation's own, the
-    /// judged turn end is still the newest and its turn is not open, no turn
-    /// interrupt follows that end, and the goal is at a point the conclusion
-    /// still decides the continuation limit (Pursuit §4.1, §5). The decision
-    /// and the record writer that states it both read it here, so a pause is
-    /// stated at the boundary it was taken at.
     pub(crate) fn evaluated_continuation(
         &self,
         sequence: u64,
@@ -1024,10 +876,6 @@ impl Fold {
         }
         decide_evaluated_continuation(self, limit)
     }
-    /// The pause the `continue` conclusion at `sequence` of `evaluation` still
-    /// decides, and the reason the fold gives it now:
-    /// [`evaluated_continuation`](Self::evaluated_continuation) at the writer's
-    /// cutoff.
     pub(crate) fn pause_at_conclusion(
         &self,
         sequence: u64,
@@ -1039,12 +887,6 @@ impl Fold {
             _ => None,
         }
     }
-    /// Whether the failed evaluation `evaluation` still pauses the goal: the
-    /// goal runs, the evaluation is current, no conclusion answers it, and no
-    /// driving input or newer turn supersedes it (C4, C5, Pursuit §4.1). An
-    /// evaluation the settlement ended for a pause the Queue abandoned is not
-    /// its own failure, and neither is an end that folds after the pause the
-    /// goal already stopped on.
     pub(crate) fn pauses_at_failure(&self, evaluation: u64) -> bool {
         self.running()
             && self.is_current(evaluation)
@@ -1052,8 +894,6 @@ impl Fold {
             && !self.turn_open()
             && !self.pending_driving()
     }
-    /// Whether evaluation `N` still wants its evaluator: the goal runs, no
-    /// conclusion answers it and it is still current (Pursuit §13 E2).
     pub(crate) fn wants_evaluator(&self, evaluation: u64) -> bool {
         self.running() && !self.conclusions.contains_key(&evaluation) && self.is_current(evaluation)
     }
@@ -1070,9 +910,6 @@ pub enum Decision {
     Pause { reason: &'static str },
 }
 
-/// C6 and C7 over a continuation C1–C5 allow (A.4). `progress` is the tool-call
-/// answer for the turn the decision follows; it is needed only when a
-/// continuation drove that turn.
 fn decide_continuation(
     fold: &Fold,
     limit: Option<u64>,
@@ -1101,8 +938,6 @@ fn decide_continuation(
     })
 }
 
-/// The decision for the latest `turn/end` (A.4), over the fold as consumed.
-/// `limit` is the document's explicit `maxContinuations`; `None` is no limit.
 pub fn decide_turn_end(
     fold: &Fold,
     limit: Option<u64>,
@@ -1112,8 +947,6 @@ pub fn decide_turn_end(
     if fold.is_decided(end.sequence) || !fold.running() {
         return None;
     }
-    // A turn end with a background task still open decides nothing: its wake
-    // drives the next turn, or its cancelled end takes this decision later.
     if fold.open_tasks() {
         return None;
     }
@@ -1133,7 +966,6 @@ pub fn decide_turn_end(
     decide_continuation(fold, limit, Some(end), progress)
 }
 
-/// The decision for a `stop/interrupt {scope: turn}` at `sequence`.
 pub fn decide_interrupt(fold: &Fold, sequence: u64) -> Option<Decision> {
     if fold.is_decided(sequence) || !fold.running() || fold.active >= sequence {
         return None;
@@ -1143,8 +975,6 @@ pub fn decide_interrupt(fold: &Fold, sequence: u64) -> Option<Decision> {
     })
 }
 
-/// Whether the turn ending at `sequence` creates an evaluator instead of
-/// continuing (Pursuit §4.1).
 pub fn decide_evaluation(fold: &Fold, sequence: u64) -> bool {
     let Some(end) = fold.turn_end.as_ref() else {
         return false;
@@ -1173,7 +1003,6 @@ pub enum ConclusionAction {
     Failed,
 }
 
-/// The action a conclusion input at `sequence` takes (Pursuit §4.1).
 pub fn decide_conclusion(
     fold: &Fold,
     sequence: u64,
@@ -1199,10 +1028,6 @@ pub fn decide_conclusion(
     })
 }
 
-/// Goal's continuation for a `continue` conclusion: C1, C5, C6 and the
-/// background wait. C7 measures the branch's own continuations; the evaluator
-/// judged this turn with the whole of it in front of it, so the evaluated
-/// path does not read progress and states `idle="0"` (Pursuit §5).
 pub fn decide_evaluated_continuation(fold: &Fold, limit: Option<u64>) -> Option<Decision> {
     if !fold.conclusion_ready() {
         return None;
@@ -1264,9 +1089,6 @@ mod tests {
         assert_eq!(report("blocked", "完成").result_text(), "");
     }
 
-    /// A turn end states a pause only as [`decide_turn_end`](super::decide_turn_end)
-    /// decides one: `completed`, with the turn closed and no driving input, and
-    /// a limit the continuation count already reached.
     #[test]
     fn only_a_completed_turn_end_states_a_pause() {
         let fold = Fold {
@@ -1295,9 +1117,6 @@ mod tests {
         assert_eq!(completed.pause_at_end(2, None, None), None);
     }
 
-    /// R1: each free-text field of a state record sits in its own element with
-    /// escaped content, so an objective and a result carrying a heading, a
-    /// closing tag, an escaped `&lt;` and a blank line read back byte for byte.
     #[test]
     fn a_state_record_round_trips_its_fields_byte_for_byte() {
         let objective = "Keep the heading.\n\nResult:\nInclude details.\n\nBlocker:\n</objective>\n&lt;\n\nafter.";

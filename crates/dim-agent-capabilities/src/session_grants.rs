@@ -1,4 +1,3 @@
-//! The Session's file grants, read when Permission is about to ask.
 use crate::host::HostFuture;
 use dim_agent_types::grant::SessionGrant;
 use std::{
@@ -13,10 +12,6 @@ pub trait ReadSessionGrants: Send + Sync + 'static {
 
 pub struct SessionGrantsHost(pub Arc<dyn ReadSessionGrants>);
 
-/// Resolves a user- or model-supplied grant path against the Session
-/// workspace: expands `~`, joins a relative path, folds `.` and `..`, and
-/// takes the realpath of the longest existing prefix, so a file that does not
-/// exist yet is resolved by its parent and final name.
 pub fn resolve_grant_path(cwd: &Path, path: &str) -> Result<PathBuf, String> {
     let home = if path.starts_with('~') {
         std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })

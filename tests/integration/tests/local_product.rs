@@ -1,13 +1,9 @@
-//! The local execution product profile end to end: real file tools, exec,
-//! Permission and Approval, PromptSources and Skills; only the model is
-//! scripted.
-
 use crate::local_support;
 
 use dim_agent_capabilities::{
-    approval::Approval,
+    approval::{Approval, DecideRequest},
     defaults,
-    execution_settings::{ExecutionSettings, ExecutionSettingsHost},
+    execution_settings::{ExecutionSettings, Switches},
     history::HistoryRenderer,
     host::*,
     host_platform::{
@@ -15,7 +11,7 @@ use dim_agent_capabilities::{
         ShellStatus, testing,
     },
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, NoCommandRules, Permission},
+    permission::{Permission, PermissionRules},
     skill_settings::SkillSettingsHost,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
     workspace_tools::WorkspaceToolsConfig,
@@ -41,7 +37,7 @@ async fn product(dirs: &Dirs) -> Product {
     }))
     .unwrap();
     facts.home = dirs.home.clone();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches::default())));
     let platform = testing::platform_with(facts);
     let model = Arc::new(ScriptedModel::default());
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -50,7 +46,7 @@ async fn product(dirs: &Dirs) -> Product {
         .process_value(Arc::new(ModelHost(model.clone())))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(None)))
-        .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))))
+        .session_value(Arc::new(PermissionRules::empty()))
         .session_value(Arc::new(CompactionStrategyHost(None)))
         .require_feature(
             Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
@@ -106,16 +102,17 @@ async fn session(product: &Product, cwd: &Path) -> Session {
         .unwrap()
 }
 
-/// Waits for the first pending approval of the main branch.
 async fn approval_request(session: &Session) -> ApprovalRequestData {
     for _ in 0..400 {
         let mut pending = None;
-        session
-            .service::<Approval>("main")
+        for request in session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
             .unwrap()
-            .replay(|request, _| {
-                pending.get_or_insert_with(|| request.clone());
-            });
+            .pending()
+        {
+            pending.get_or_insert(request);
+        }
         if let Some(data) = pending {
             return data;
         }
@@ -138,8 +135,6 @@ async fn tool_results(session: &Session) -> Vec<ToolResult> {
         .collect()
 }
 
-/// The product assembly with its default plugins is sound once its Session
-/// and a branch are live: the assembly check reports nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_product_assembly_passes_the_assembly_check() {
     let dirs = Dirs::new();
@@ -171,7 +166,10 @@ async fn workspace_write_asks_for_each_external_mutation() {
     let outside = dirs.dir("work-sibling");
     let product = product(&dirs).await;
     let session = session(&product, &cwd).await;
-    let permission = session.service::<Permission>("main").unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
     let version = permission
         .update(
             0,
@@ -239,9 +237,13 @@ async fn workspace_write_asks_for_each_external_mutation() {
             std::os::unix::fs::symlink(&dirs.home, cwd.join("escape")).unwrap();
         }
         session
-            .service::<Approval>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
             .unwrap()
-            .respond(&first.approval_id, ApprovalDecision::Allow)
+            .decide(DecideRequest::new(
+                first.approval_id.to_owned(),
+                ApprovalDecision::Allow,
+            ))
             .await
             .unwrap();
         session.idle("main").await.unwrap();
@@ -278,9 +280,10 @@ async fn workspace_write_asks_for_each_external_mutation() {
             assert_ne!(request.approval_id, first.approval_id);
             assert_eq!(std::fs::read_to_string(&target).unwrap(), old);
             session
-                .service::<Approval>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<Approval>())
                 .unwrap()
-                .respond(&request.approval_id, decision)
+                .decide(DecideRequest::new(request.approval_id.to_owned(), decision))
                 .await
                 .unwrap();
             session.idle("main").await.unwrap();
@@ -295,7 +298,8 @@ async fn workspace_write_asks_for_each_external_mutation() {
         }
     }
     let state = session
-        .get::<dim_agent_capabilities::permission::PermissionState>("main")
+        .line("main")
+        .map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>())
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -307,7 +311,8 @@ async fn workspace_write_asks_for_each_external_mutation() {
         (PermissionPreset::FullAccess, true),
     ] {
         let version = session
-            .get::<dim_agent_capabilities::permission::PermissionState>("main")
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>())
             .unwrap()
             .unwrap()
             .version;
@@ -419,9 +424,13 @@ async fn a_turn_reads_writes_and_runs_an_approved_command_with_real_tools() {
     assert_eq!(request.call.name, "exec");
     assert!(!cwd.join("ran.txt").exists(), "exec must wait for approval");
     session
-        .service::<Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
         .unwrap()
-        .respond(&request.approval_id, ApprovalDecision::Allow)
+        .decide(DecideRequest::new(
+            request.approval_id.to_owned(),
+            ApprovalDecision::Allow,
+        ))
         .await
         .unwrap();
     session.idle("main").await.unwrap();
@@ -526,9 +535,13 @@ async fn a_denied_command_has_no_side_effect() {
         .unwrap();
     let request = approval_request(&session).await;
     session
-        .service::<Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
         .unwrap()
-        .respond(&request.approval_id, ApprovalDecision::Deny)
+        .decide(DecideRequest::new(
+            request.approval_id.to_owned(),
+            ApprovalDecision::Deny,
+        ))
         .await
         .unwrap();
     session.idle("main").await.unwrap();

@@ -1,6 +1,6 @@
 use dim_agent_capabilities::{
-    host::{AuxiliaryModel, AuxiliaryRequest},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
+    provider_service::{InvokeMode, InvokeRequest, ProviderService, cancelled_on},
     session_broadcast::{SessionBroadcast, SessionBroadcastEvent, session_channel},
     timeline_tree::TimelineTree,
 };
@@ -10,18 +10,19 @@ use dim_agent_runtime::{
     SessionScope, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
-    ContentBlock, EventKind, InputBlock, Message, ModelId, ROOT_BRANCH_ID, Role, UserInput,
-    markup::runtime_context,
+    ContentBlock, EventKind, InputBlock, Message, ModelId, ModelRequest, ROOT_BRANCH_ID, Role,
+    SystemPrompt, UserInput, markup::runtime_context,
 };
 use dim_app_server::{
+    account::{DimAccount, TitleReply, TitleRequest},
     settings::{Settings, SettingsScope, SourceDeclaration},
     storage::{MetadataError, SessionStore, Title, TitleSource},
 };
 use regex::Regex;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::{Value as ServiceValue, arg, host_key, settle};
-use serde::{Deserialize, Serialize};
+
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     num::NonZeroU64,
@@ -32,38 +33,13 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const SOURCE: &str = "session-title";
 
-/// Installs SessionTitle in a host profile that provides Settings and SessionStore.
 pub fn install(builder: &mut AgentBuilder) {
     builder.plugin(|names| Ok(Box::new(SessionTitlePlugin::new(names)?)));
 }
-pub const GENERATOR: &str = "sessionTitleGenerator";
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GenerateTitleRequest {
-    pub provider_id: String,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum GenerateTitleReply {
-    Generated { title: String },
-    Unavailable { reason: TitleUnavailableReason },
-    Failed,
-    Cancelled,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TitleUnavailableReason {
-    UnsupportedProvider,
-    AccountUnavailable,
-    Disabled,
-    NotEntitled,
-    QuotaExhausted,
-    ServiceReloading,
-}
+pub use dim_app_server::account::{
+    TitleReply as GenerateTitleReply, TitleRequest as GenerateTitleRequest, TitleUnavailableReason,
+};
 
 const SYSTEM: &str = "Write a short title for this conversation: at most 8 words, in the language of the user's message, no quotes, no trailing punctuation. Reply with the title only.";
 static PUNCTUATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -102,7 +78,8 @@ impl DynPlugin for SessionTitlePlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.require_at(&self.settings)?.register(
+            let settings = ctx.require_at(&self.settings)?;
+            settings.register(
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),
@@ -140,9 +117,7 @@ struct SessionTitle {
     settings: Key<Settings>,
     tree: Key<TimelineTree>,
     store: Key<SessionStore>,
-    auxiliary: Key<AuxiliaryModel>,
-    identity: Key<SessionScope>,
-    config: Key<SessionScope>,
+    scope: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
     methods: Key<SessionMethods>,
 }
@@ -152,9 +127,7 @@ impl SessionTitle {
             settings: names.key()?,
             tree: names.key()?,
             store: names.key()?,
-            auxiliary: names.key()?,
-            identity: names.key()?,
-            config: names.key()?,
+            scope: names.key()?,
             lifecycle: names.key()?,
             methods: names.key()?,
         })
@@ -169,18 +142,16 @@ impl DynPlugin for SessionTitle {
             self.settings.erase(),
             self.tree.erase(),
             self.store.erase(),
-            self.auxiliary.erase(),
-            self.identity.erase(),
-            self.config.erase(),
+            self.scope.erase(),
             self.lifecycle.erase(),
             self.methods.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let identity = ctx.require_at(&self.identity)?;
+            let scope = ctx.require_at(&self.scope)?;
             let config = Arc::new(
-                ctx.require_at(&self.config)?
+                scope
                     .describe()
                     .map_err(|error| {
                         rutis::Error::msg(format!("Session description unavailable: {error}"))
@@ -190,11 +161,10 @@ impl DynPlugin for SessionTitle {
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let owner = Arc::new(Owner {
                 ctx: ctx.clone(),
-                id: identity.session_id().clone(),
+                id: scope.session_id().clone(),
                 settings: ctx.require_at(&self.settings)?,
                 tree: ctx.require_at(&self.tree)?,
                 store: ctx.require_at(&self.store)?,
-                auxiliary: ctx.require_at(&self.auxiliary)?,
                 state: Mutex::new(State::default()),
                 stop: CancellationToken::new(),
                 tasks: TaskTracker::new(),
@@ -258,7 +228,9 @@ impl DynPlugin for SessionTitle {
                         async { Ok(None) }
                     })?;
             }
-            ctx.require_at(&self.methods)?.register(
+            let methods = ctx.require_at(&self.methods)?;
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 "session.rename",
                 vec![MethodDecl::new(
@@ -295,7 +267,6 @@ struct Owner {
     settings: Arc<Settings>,
     tree: Arc<TimelineTree>,
     store: Arc<SessionStore>,
-    auxiliary: Arc<AuxiliaryModel>,
     state: Mutex<State>,
     stop: CancellationToken,
     tasks: TaskTracker,
@@ -307,15 +278,17 @@ impl Owner {
     async fn document(&self) -> Result<Document, ()> {
         let snapshot = self
             .settings
-            .read(SOURCE, SettingsScope::User, &self.stop)
+            .read_user(
+                dim_app_server::settings::ReadUser {
+                    source: SOURCE.into(),
+                    scope: SettingsScope::User,
+                },
+                dim_agent_capabilities::host::cancelled_on(&self.stop),
+            )
             .await
             .map_err(|_| ())?;
         serde_json::from_value(snapshot.document).map_err(|_| ())
     }
-    /// Writes the title the Session's creation requested (#1421): only while
-    /// nothing has titled it, under rename's text rule and the operator's
-    /// `maxLength`, as the first manual title. A `Conflict` means another
-    /// writer titled the Session first, and that title wins.
     async fn initial(&self, requested: String) {
         let stored = self.store.metadata(&self.id).await;
         let Ok(stored) = stored else {
@@ -628,59 +601,46 @@ impl Owner {
         }
         if explicit.is_none()
             && let Some(model) = &adopted
-            && let Some(service) = self.ctx.get_at(&host_key(GENERATOR))
+            && let Some(account) = self.ctx.get::<DimAccount>()
         {
-            let request = GenerateTitleRequest {
+            let request = TitleRequest {
                 provider_id: model.provider_id.clone(),
                 text: text.into(),
             };
-            let cancelled = cancel.clone();
-            let callback = ServiceValue::callback(move |_| {
-                let cancelled = cancelled.clone();
-                Ok(ServiceValue::cancellable_future(async move {
-                    cancelled.cancelled().await;
-                    Ok(ServiceValue::Undefined)
-                }))
-            });
-            let reply = async {
-                let reply = service.invoke(
-                    "generate",
-                    ServiceValue::List(vec![arg(&request)?, callback]),
-                )?;
-                let data = settle(reply).await?.json()?;
-                serde_json::from_value::<GenerateTitleReply>(data)
-                    .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))
-            }
-            .await;
+            let reply = account.title(request, cancelled_on(&cancel)).await;
             if cancel.is_cancelled() {
                 return Err(());
             }
             match reply {
-                Ok(GenerateTitleReply::Generated { title }) => {
+                Ok(TitleReply::Generated { title }) => {
                     let title = title_text(&title, max_length);
                     if !title.is_empty() {
                         return Ok(title);
                     }
                 }
-                Ok(GenerateTitleReply::Cancelled) => return Err(()),
+                Ok(TitleReply::Cancelled) => return Err(()),
                 _ => {}
             }
         }
         if cancel.is_cancelled() {
             return Err(());
         }
-        if let Some(model) = explicit.or(adopted) {
-            let reply = self
-                .auxiliary
-                .0
-                .complete(
-                    model,
-                    AuxiliaryRequest {
-                        system: Some(SYSTEM.into()),
-                        messages: vec![Message::text(Role::User, text)],
-                        max_output_tokens: None,
+        if let Some(model) = explicit.or(adopted)
+            && let Some(provider) = self.ctx.get::<ProviderService>()
+        {
+            let mut request = ModelRequest::new(
+                model.provider_id.clone(),
+                model.model_id.clone(),
+                vec![Message::text(Role::User, text)],
+            );
+            request.system = Some(Arc::new(SystemPrompt::Text(SYSTEM.into())));
+            let reply = provider
+                .invoke(
+                    InvokeRequest {
+                        request,
+                        mode: InvokeMode::Once,
                     },
-                    cancel.clone(),
+                    cancelled_on(&cancel),
                 )
                 .await;
             if cancel.is_cancelled() {
@@ -758,20 +718,8 @@ impl Owner {
     }
 }
 
-/// The opening of the objective element (Goal.md A.5). Goal writes the
-/// objective as an element of its own lines, and the decoder requires the line
-/// break; eligibility requires it too, so the two checks cannot disagree.
 const OBJECTIVE_OPENING: &str = "<objective>\n";
 
-/// The applied inputs that may title a Session (SessionTitle.md §0.1, A10): an
-/// operator `input/message` with `data.user`, or Goal's applied `goal:state`
-/// record, which states the objective.
-///
-/// Goal's key identifies the record, and eligibility requires the same opening
-/// `goal_objective` decodes, so a record cannot be selected and then fail to
-/// decode. The condition stays narrow on purpose: Goal also writes a retired
-/// `goal:state` record with no objective when a goal is cleared, and such a
-/// record must not become the first eligible input and block a later title.
 fn eligible_input() -> QueryFilter {
     QueryFilter::Or {
         conditions: vec![
@@ -801,11 +749,6 @@ fn eligible_input() -> QueryFilter {
     }
 }
 
-/// The objective an applied Goal state record states (Goal.md A.5): the block
-/// keyed `goal:state` whose marker is Goal's and whose body carries the
-/// `<objective>` element. Goal owns the format; SessionTitle follows it and
-/// owns no second contract (SessionTitle.md A10), and takes no dependency on
-/// Goal's implementation.
 fn goal_objective(blocks: &Value) -> Option<String> {
     let blocks: Vec<InputBlock> = serde_json::from_value(blocks.clone()).ok()?;
     blocks.iter().find_map(|block| {
@@ -829,8 +772,6 @@ fn goal_objective(blocks: &Value) -> Option<String> {
     })
 }
 
-/// The inverse of Goal's `escape` (Goal.md A.5): Goal owns the encoding, and
-/// SessionTitle mirrors the inverse here rather than calling Goal.
 fn unescape(text: &str) -> String {
     text.replace("&quot;", "\"")
         .replace("&gt;", ">")
@@ -843,11 +784,6 @@ fn fallback_title(text: &str, max_length: usize) -> String {
     let text: String = text.trim_matches(space).chars().take(max_length).collect();
     text.trim_matches(space).to_owned()
 }
-/// The title a Session's creation requested (#1421), under `session.rename`'s
-/// text rule: no text for an empty one, or one with a control character or a
-/// line separator. The length is bounded the way [`fallback_title`] bounds a
-/// generated one, and punctuation stays: the text is the caller's own, not a
-/// model's reply.
 fn requested_title(text: &str, max_length: usize) -> Option<String> {
     if text
         .chars()

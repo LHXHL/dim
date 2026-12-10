@@ -1,7 +1,3 @@
-//! Read-only member observations on the leader's existing connection: one
-//! per member Session that an unfinished delegation card or the selected
-//! detail needs, shared by both. History pages go through one slot.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::*;
@@ -23,8 +19,6 @@ enum Pending {
     Tool(u64, String, String),
 }
 
-/// The earlier read the observation was asked for: none, a press taken while
-/// another request was in flight, or the read a press sent.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum EarlierRead {
     #[default]
@@ -34,11 +28,9 @@ enum EarlierRead {
 }
 
 struct Observation {
-    /// The leader attachment it was made for; a replacement releases it.
     projection_id: u64,
     projection: Projection,
     state: MemberConversationState,
-    /// The latest `context/configured` the member adopted.
     model: Option<String>,
     attached: bool,
     closing: bool,
@@ -62,8 +54,6 @@ impl Observation {
         }
     }
 
-    /// Folds one event of the member's Session; `replayed` says a read of its
-    /// recorded history carried it, as every page of the conversation does.
     fn event(&mut self, event: Event, replayed: bool) {
         if let EventContent::Configuration(configuration) = &event.content
             && event.sequence > self.model_through
@@ -84,7 +74,6 @@ impl Observation {
         }
     }
 
-    /// Releases display data while admitted requests finish attachment cleanup.
     fn release(&mut self) {
         self.closing = true;
         self.projection = Projection::default();
@@ -98,15 +87,9 @@ impl Observation {
 #[derive(Default)]
 pub(super) struct Members {
     observations: HashMap<String, Observation>,
-    /// The detail's member: the attachment it was opened on and its Session.
     pub(super) selected: Option<(u64, String)>,
-    /// Observations waiting for the history-page slot, oldest first.
     pages: VecDeque<String>,
-    /// Members whose read failed or whose Session closed: an unfinished card
-    /// does not reattach them; opening the member again does.
     unavailable: HashSet<String>,
-    /// The `agent.list` read in flight, with the attachment and the Agent
-    /// ids it names.
     agents: Option<(u64, u64, Vec<String>)>,
 }
 
@@ -167,7 +150,6 @@ impl Worker {
         self.publish_member();
     }
 
-    /// A replacement leader releases every observation the old one owned.
     pub(super) fn release_members(&mut self) {
         self.members.selected = None;
         self.members.unavailable.clear();
@@ -184,8 +166,6 @@ impl Worker {
             .is_some_and(|observation| !observation.closing)
     }
 
-    /// Whether the selected member's conversation has older history to read,
-    /// by the fields `earlier_member` tests.
     pub(super) fn earlier_observation(&self) -> Earlier {
         let Some((_, id)) = &self.members.selected else {
             return Earlier::AtStart;
@@ -204,8 +184,6 @@ impl Worker {
             })
     }
 
-    /// Unfinished delegations' members, once main's history says which are
-    /// unfinished, and the selected detail's member.
     fn needed_members(&self) -> HashSet<String> {
         let mut needed = HashSet::new();
         if self
@@ -373,8 +351,7 @@ impl Worker {
             let params = observation.window.params_with_display(
                 &id,
                 DEFAULT_BRANCH_ID,
-                self.client.offers("session.history.display.tail"),
-                self.client.offers("session.history.display.transcript"),
+                dim_client::window::DisplayMode::negotiate(|feature| self.client.offers(feature)),
             );
             let method = if self
                 .client
@@ -395,7 +372,6 @@ impl Worker {
         Ok(())
     }
 
-    /// Names native Agents on tasks and cards with one shared `agent.list`.
     async fn poll_agents(&mut self) -> crate::Result<()> {
         if self.members.agents.is_some()
             || !self
@@ -720,8 +696,6 @@ impl Worker {
         self.end_member(session_id);
     }
 
-    /// Shows the final state, then releases the observation without
-    /// reattaching it for an unfinished card.
     fn end_member(&mut self, session_id: &str) {
         self.member_changed(session_id);
         self.publish_member();
@@ -733,7 +707,6 @@ impl Worker {
         self.members.unavailable.insert(session_id.to_owned());
     }
 
-    /// Cards show what the member now does; the detail follows on publish.
     fn member_changed(&mut self, session_id: &str) {
         let observation = &self.members.observations[session_id];
         if observation.projection_id != self.projection_id {
@@ -773,7 +746,6 @@ mod tests {
     use super::*;
     use crate::client::Message;
 
-    /// A window whose `before` names the older history left to read.
     fn window(before: Option<u64>, through: u64) -> dim_client::window::Window {
         let mut window = dim_client::window::Window::default();
         window.before = before;
@@ -781,7 +753,6 @@ mod tests {
         window
     }
 
-    /// A live member observation holding a loaded window.
     fn observation(before: Option<u64>, pending: Option<Pending>) -> Observation {
         Observation {
             projection_id: 0,
@@ -802,7 +773,6 @@ mod tests {
         }
     }
 
-    /// Selects `observation` as the detail's member on a fresh worker.
     fn select(worker: &mut Worker, observation: Observation) {
         worker.session_id = "s1".into();
         worker.members.selected = Some((worker.projection_id, "member".into()));
@@ -854,9 +824,6 @@ mod tests {
         }
     }
 
-    /// A complete history is at its start whatever else the member runs.
-    /// `pending` covers every request the observation makes, and none of them
-    /// is an earlier read.
     #[tokio::test]
     async fn a_complete_member_history_is_at_start_while_another_request_is_in_flight() {
         let (mut worker, _receiver, _sent) =
@@ -869,9 +836,6 @@ mod tests {
         );
     }
 
-    /// An earlier read asked for while another member request is in flight is
-    /// recorded, reports `Reading` from then, and goes out once that request
-    /// settles, so a press is never dropped.
     #[tokio::test]
     async fn a_page_up_during_another_member_request_reads_once_it_settles() {
         let (mut worker, _receiver, _sent) =
@@ -904,9 +868,6 @@ mod tests {
         );
     }
 
-    /// A failed earlier read releases the observation, and a released member
-    /// has nothing to read: the detail shows the error and the member is
-    /// reattached to be read again.
     #[tokio::test]
     async fn a_failed_member_read_releases_the_observation_and_its_flag() {
         let (mut worker, _receiver, _sent) =
@@ -929,8 +890,6 @@ mod tests {
         );
     }
 
-    /// A projection change releases the observation the old attachment owned,
-    /// and a released observation has nothing left to read.
     #[tokio::test]
     async fn a_member_released_by_a_projection_change_reports_its_start() {
         let (mut worker, _receiver, _sent) =
@@ -1140,8 +1099,6 @@ mod tests {
         "session.history.display.transcript",
     ];
 
-    /// One `step/text` event of the member's Session, on the member window's
-    /// fixed cursor of 9.
     fn member_text(sequence: u64, id: &str, request: &str, delta: &str) -> serde_json::Value {
         json!({
             "id": id, "sequence": sequence, "create_at": 2000,
@@ -1184,8 +1141,6 @@ mod tests {
         projection_rows(&worker.members.observations["member"].projection)
     }
 
-    /// The rows the member's whole history shows: every event in one pass,
-    /// through the declaration the host makes at its start.
     fn member_whole_rows(
         events: &[serde_json::Value],
     ) -> Vec<(crate::model::view::RowKind, String, String)> {
@@ -1229,9 +1184,6 @@ mod tests {
         worker.member_reply(request, Ok(page)).await;
     }
 
-    /// A member page that starts inside an assistant block has no proof of
-    /// the block's start: the tag stays literal. The page that brings the
-    /// prefix joins the fragments under the first event's id.
     #[tokio::test]
     async fn a_member_page_that_starts_inside_a_block_keeps_its_tag_literal() {
         use crate::model::view::RowKind;
@@ -1301,9 +1253,6 @@ mod tests {
         );
     }
 
-    /// A member page that reaches the start proves the blocks it loaded: a
-    /// leading tag that a suffix page kept literal groups after the empty
-    /// page that completes the history, exactly as one pass groups it.
     #[tokio::test]
     async fn a_member_page_that_reaches_the_start_groups_its_leading_tag() {
         use crate::model::view::RowKind;

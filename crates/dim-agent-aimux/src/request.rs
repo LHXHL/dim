@@ -8,7 +8,7 @@ mod tests;
 pub(crate) use names::ToolNames;
 
 use crate::config::ProviderKind;
-use aimux_core::{
+use aimux_provider::{
     language_model_message::{
         AssistantPart, FilePart, LanguageModelMessage, ReasoningPart, TextPart, ToolCallPart,
         ToolPart, ToolResultContent, ToolResultOutput, ToolResultPart, UserPart,
@@ -27,8 +27,6 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// The destination an image's format is judged by: the protocol the request
-/// goes out as, and the vendor package a compatible destination builds by name.
 #[derive(Clone, Copy)]
 struct ImageDestination<'a> {
     kind: ProviderKind,
@@ -41,32 +39,20 @@ pub(crate) struct PreparedRequest {
     pub recording: Option<crate::recording::Capture>,
 }
 
-/// A rewrite of the provider's serialized JSON request body.
 pub(crate) type BodyRewrite = Arc<dyn Fn(Value) -> Value + Send + Sync>;
 
-/// The tool result's text where an image moved to the following user message.
 const TOOL_IMAGE_MARKER: &str = "[Image: sent in the following user message as tool output.]";
-/// The first line of a failed tool result where the destination's wire form
-/// carries no field that reports the outcome.
 const TOOL_ERROR_MARKER: &str = "[Error: this tool result reports a failed tool call.]";
-/// Names the tool call an image came from, before that image.
 const TOOL_IMAGE_LABEL: &str = "Tool output from tool call";
 const CHATGPT_TOOL_NAMESPACE: &str = "dim";
 
-/// Anthropic's limit on cache breakpoints in one request.
 const ANTHROPIC_CACHE_BREAKPOINTS: usize = 4;
 
-/// The breakpoint this port marks on the System and the conversation tail: the
-/// API's five-minute lifetime, refreshed on each use.
 fn cache_breakpoint() -> SharedProviderOptions {
     provider_namespace("anthropic", json!({"cacheControl": {"type": "ephemeral"}}))
         .expect("a cache breakpoint is an object")
 }
 
-/// Whether a Bedrock model takes the optional `toolResult` members AWS
-/// restricts to Amazon Nova and Anthropic Claude 3 and 4: the `status` field
-/// and a nested image block.
-/// https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolResultBlock.html
 fn bedrock_tool_result_fields(model_id: &str) -> bool {
     model_id.contains("amazon.nova")
         || model_id.contains("claude-3")
@@ -75,11 +61,6 @@ fn bedrock_tool_result_fields(model_id: &str) -> bool {
             .any(|family| model_id.contains(family))
 }
 
-/// Whether the destination takes an image inside a `toolResult` block.
-/// Bedrock supports that block only on the models
-/// [`bedrock_tool_result_fields`] names; every other model takes the image in
-/// the user message after the result.
-/// https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolResultContentBlock.html
 fn tool_result_images(kind: &ProviderKind, model_id: &str) -> bool {
     match kind {
         ProviderKind::Anthropic => true,
@@ -88,17 +69,10 @@ fn tool_result_images(kind: &ProviderKind, model_id: &str) -> bool {
     }
 }
 
-/// Whether the destination's wire form carries no field that reports a tool
-/// result's outcome: a Bedrock model AWS does not list for the optional
-/// `toolResult.status`. Anthropic reports it as `is_error`, and the Bedrock
-/// families keep `status`.
 fn tool_result_status_dropped(kind: &ProviderKind, model_id: &str) -> bool {
     *kind == ProviderKind::Bedrock && !bedrock_tool_result_fields(model_id)
 }
 
-/// The body rewrite that drops `toolResult.status` for a Bedrock model AWS
-/// does not list for that optional field. The result text keeps the same
-/// meaning, and the families that support the field keep it.
 pub(crate) fn tool_result_status_rewrite(
     kind: &ProviderKind,
     model_id: &str,
@@ -124,11 +98,8 @@ pub(crate) fn tool_result_status_rewrite(
     }))
 }
 
-/// What the request needs to know about the route it will reach.
 #[derive(Clone, Copy)]
 pub(crate) struct ResponseRoute {
-    /// The request reaches the official DeepSeek Responses route, the only
-    /// route that hands a provider response record back.
     pub official_deepseek: bool,
 }
 
@@ -147,7 +118,6 @@ pub(crate) fn convert(
     )
 }
 
-/// [`convert`] with the response route facts.
 pub(crate) fn convert_on_route(
     request: &ModelRequest,
     kind: &ProviderKind,
@@ -264,8 +234,6 @@ pub(crate) fn convert_on_route(
         .transpose()?;
 
     let mut calls = HashMap::new();
-    // Images a tool message cannot carry, in tool-call order; they become one
-    // user message once the step's tool messages end.
     let mut following = Vec::new();
     for (index, source) in request.messages.iter().enumerate() {
         if source.role != Role::ToolResult && !following.is_empty() {
@@ -321,9 +289,6 @@ pub(crate) fn convert_on_route(
     let tool_choice = if tools.is_some() {
         Some(LanguageModelV4ToolChoice::Auto)
     } else if web_search && official_deepseek {
-        // The provider-declared search tool must stay selectable: the official
-        // API disables every tool under `none`, and an omitted choice is the
-        // automatic selection.
         None
     } else {
         Some(LanguageModelV4ToolChoice::None)
@@ -339,10 +304,6 @@ pub(crate) fn convert_on_route(
         options.top_p = config.top_p;
         options.top_k = config.top_k;
         options.stop_sequences = config.stop_sequences.clone();
-        // The xAI Chat protocol is the generic compatible one, whose own
-        // token-limit key is `max_tokens`. The API documents
-        // `max_completion_tokens`, written through the provider namespace
-        // after `reasoning::apply` below, next to `top_k`.
         if *kind != ProviderKind::Xai {
             options.max_output_tokens = config
                 .max_tokens
@@ -388,10 +349,6 @@ pub(crate) fn convert_on_route(
             .or_default()
             .insert("deepseekWebSearch".into(), Value::Bool(true));
     }
-    // The OpenAI-compatible Chat model consumes the fields of its generic
-    // schema and passes any other namespace field to the request body, which
-    // is how the wire keeps `top_k`: its own `topK` switch stays off for the
-    // generic endpoint.
     if *kind == ProviderKind::OpenaiCompatible
         && let Some(top_k) = options.top_k.take()
     {
@@ -409,10 +366,6 @@ pub(crate) fn convert_on_route(
             "is not sent by the OpenAI Chat protocol; use kind \"openai-compatible\", which sends top_k",
         ));
     }
-    // A model the tag classifies as a reasoning model takes the request rules
-    // main applied on both Chat protocols. The OpenAI Chat model applies the
-    // token key and the system role itself; the compatible one has no setting
-    // for the system role, so the prompt carries it.
     if matches!(
         kind,
         ProviderKind::OpenaiChat | ProviderKind::OpenaiCompatible
@@ -425,7 +378,6 @@ pub(crate) fn convert_on_route(
             reasoning_model_rules(&mut options, kind, preset, &capabilities);
         }
     }
-    // Same forwarding for the xAI Chat protocol's `max_completion_tokens`.
     if *kind == ProviderKind::Xai
         && let Some(max_tokens) = request.config.as_ref().and_then(|config| config.max_tokens)
     {
@@ -436,9 +388,6 @@ pub(crate) fn convert_on_route(
             .or_default()
             .insert("max_completion_tokens".into(), json!(max_tokens as u32));
     }
-    // Anthropic can only continue stored thinking when this request asks for
-    // thinking; with it off every stored thinking part is left out, exactly
-    // as a part without continuation data for this protocol would be.
     if *kind == ProviderKind::Anthropic
         && !options
             .provider_options
@@ -516,10 +465,6 @@ pub(crate) fn convert_on_route(
     })
 }
 
-/// The request rules main applied to a model the tag classifies as a
-/// reasoning model, as far as the two Chat models cannot apply them
-/// themselves: no sampling value the model rejects, and, on the compatible
-/// model, the token key and the `developer` role.
 fn reasoning_model_rules(
     options: &mut CallOptions,
     kind: &ProviderKind,
@@ -537,10 +482,6 @@ fn reasoning_model_rules(
         .and_then(|options| options.get(namespace))
         .and_then(|options| options.get("reasoningEffort"))
         .and_then(Value::as_str);
-    // A reasoning model takes a sampling value only with reasoning turned off,
-    // and only where the model takes a non-reasoning parameter at all. The
-    // OpenAI Chat model would otherwise drop the value and warn, and a strict
-    // stream fails the call on that warning.
     if !(effort == Some("none") && capabilities.supports_non_reasoning_parameters) {
         options.temperature = None;
         options.top_p = None;
@@ -548,9 +489,6 @@ fn reasoning_model_rules(
     if *kind == ProviderKind::OpenaiChat {
         return;
     }
-    // A registry row that names its own token key keeps it: the preset builds
-    // its model with that key. Anything else sends `max_completion_tokens`
-    // through the model's own namespace.
     let row_key = preset
         .and_then(aimux_providers::preset::lookup)
         .and_then(|entry| entry.descriptor.max_tokens_key.as_deref());
@@ -564,10 +502,6 @@ fn reasoning_model_rules(
             .or_default()
             .insert("max_completion_tokens".into(), json!(max_tokens));
     }
-    // The compatible model writes every system message with the `system` role
-    // and has no setting for another. It spreads a message's
-    // `openaiCompatible` metadata onto the wire message, which is where the
-    // role main sent travels.
     for message in &mut options.prompt {
         if let LanguageModelMessage::System {
             provider_options, ..
@@ -581,7 +515,6 @@ fn reasoning_model_rules(
     }
 }
 
-/// One user message, built as the user role's own part type.
 fn user_message(
     request: &ModelRequest,
     destination: ImageDestination<'_>,
@@ -635,8 +568,6 @@ fn user_message(
     })
 }
 
-/// One assistant message, built as the assistant role's own part type. The
-/// tool names this message registers stay in force for the results after it.
 fn assistant_message<'a>(
     request: &ModelRequest,
     kind: &ProviderKind,
@@ -722,8 +653,6 @@ fn assistant_message<'a>(
     })
 }
 
-/// One tool message, built as the tool role's own part type. The result has
-/// to name a tool call an earlier assistant message registered.
 fn tool_message<'a>(
     request: &ModelRequest,
     destination: ImageDestination<'_>,
@@ -795,7 +724,6 @@ fn tool_message<'a>(
     })
 }
 
-/// An image part as the protocols' user messages carry it.
 fn image_part(
     request: &ModelRequest,
     destination: ImageDestination<'_>,
@@ -853,8 +781,6 @@ fn image_part(
     }))
 }
 
-/// A failed result's text, naming the outcome where the wire form has no
-/// field that reports it ([`tool_result_status_dropped`]).
 fn failure_text(kind: &ProviderKind, model_id: &str, text: String) -> String {
     if tool_result_status_dropped(kind, model_id) {
         format!("{TOOL_ERROR_MARKER}\n{text}")
@@ -863,9 +789,6 @@ fn failure_text(kind: &ProviderKind, model_id: &str, text: String) -> String {
     }
 }
 
-/// A tool result's output. Protocols whose tool message carries an image keep
-/// it inside the result; the others mark its place in the text and put the
-/// image in `following` (one user message after the step's tools).
 fn tool_result(
     request: &ModelRequest,
     destination: ImageDestination<'_>,
@@ -891,7 +814,6 @@ fn tool_result(
         }
         ToolContent::Blocks(blocks) => blocks,
     };
-    // A result without images keeps its existing text-only form.
     if !blocks
         .iter()
         .any(|block| matches!(block, ToolContentBlock::Image { .. }))
@@ -986,7 +908,6 @@ fn base64_data(source: &ImageSource) -> Option<&str> {
     source.data.as_deref()
 }
 
-/// An image inside a tool result, in the form both protocols' converters read.
 fn inside_image(source: &ImageSource, data: &str) -> ToolResultContent {
     ToolResultContent::File(FilePart {
         data: FileData::Data {
@@ -1005,8 +926,6 @@ fn error(request: &ModelRequest, path: &str, reason: &str) -> HostError {
     ))
 }
 
-/// The protocol a stored part's continuation data belongs to. The Chat
-/// protocols store none, so every metadata value there is another protocol's.
 fn metadata_protocol(metadata: &ContentMetadata) -> ProviderKind {
     match metadata {
         ContentMetadata::Bedrock { .. } | ContentMetadata::BedrockRedacted { .. } => {
@@ -1021,11 +940,6 @@ fn metadata_protocol(metadata: &ContentMetadata) -> ProviderKind {
     }
 }
 
-/// Attaches the native continuation fields a stored part carries, and says
-/// whether the part belongs in the request. A thinking part without usable
-/// continuation data for this protocol stays in the Timeline and in display,
-/// but is not sent back: the endpoint cannot continue it, and an empty or
-/// invented signature is rejected by a strict Anthropic implementation.
 fn continuation(
     request: &ModelRequest,
     kind: &ProviderKind,
@@ -1047,8 +961,6 @@ fn continuation(
         } => provider_metadata.as_ref(),
         _ => None,
     };
-    // Continuation data reaches only the protocol that produced it; data from
-    // another protocol is no data for this request.
     let metadata = metadata.filter(|metadata| metadata_protocol(metadata) == *kind);
     let Some(metadata) = metadata else {
         if thinking
@@ -1073,8 +985,6 @@ fn continuation(
             }
         }
         (ProviderKind::Bedrock, ContentMetadata::BedrockRedacted { data }) if thinking => {
-            // The canonical namespace key; the model also reads the older
-            // `redactedData` spelling, which reaches the wire in another form.
             ("bedrock", json!({"redactedContent":data}))
         }
         (ProviderKind::Anthropic, ContentMetadata::Anthropic { signature }) if thinking => {
@@ -1152,11 +1062,6 @@ fn continuation(
     Ok(true)
 }
 
-/// Whether a later part of the same assistant message continues the same
-/// OpenAI reasoning item with encrypted content. The Responses endpoint takes
-/// the item's summary parts together, so an earlier summary-only part belongs
-/// in the request even though it cannot continue the item by itself; a lone
-/// unsigned part cannot, and is left out.
 fn later_encrypted(rest: &[MessagePart], part: &MessagePart) -> bool {
     let item_id = match part {
         MessagePart::Thinking {

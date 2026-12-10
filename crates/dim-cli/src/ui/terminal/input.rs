@@ -1,12 +1,3 @@
-//! Terminal input decoding.
-//!
-//! The decoder turns the raw byte stream into key and paste events. It owns
-//! three jobs the line reader cannot do: reassemble escape sequences that
-//! arrive split across reads, swallow terminal replies (DA1/DA2, XTVERSION,
-//! kitty flag reports, focus, cursor position) so they never reach the
-//! composer as text, and understand the three key encodings a terminal may
-//! use (legacy, kitty `CSI u`, xterm modifyOtherKeys).
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyCode {
     Char(char),
@@ -28,7 +19,6 @@ pub enum KeyCode {
     F(u8),
 }
 
-/// Modifier bit set: shift 1, alt 2, ctrl 4, super 8.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Modifiers(pub u8);
 
@@ -63,19 +53,12 @@ impl KeyEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputEvent {
     Key(KeyEvent),
-    /// A bracketed paste, line endings normalized to `\n`.
     Paste(String),
-    /// A mouse report; only the fullscreen interface turns them on.
     Mouse(MouseEvent),
-    /// The terminal answering a clipboard read (OSC 5522).
     Clipboard(crate::clipboard::terminal::Reply),
-    /// The invocation's first message is due. The loop delivers it once the
-    /// first frame is drawn; the App submits it like a typed message.
     Submit,
 }
 
-/// What the mouse did. Only the left button selects; other buttons are
-/// dropped by the decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseKind {
     Press,
@@ -86,7 +69,6 @@ pub enum MouseKind {
     WheelDown,
 }
 
-/// A mouse report at a 0-based screen cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MouseEvent {
     pub kind: MouseKind,
@@ -94,21 +76,23 @@ pub struct MouseEvent {
     pub row: u16,
 }
 
-/// Upper bound for one unfinished escape sequence; garbage beyond it is
-/// dropped instead of growing without limit.
-const MAX_PENDING: usize = 64 * 1024;
-/// Upper bound for one bracketed paste.
-const MAX_PASTE: usize = 16 * 1024 * 1024;
+const MAX_PENDING_ESCAPE_BYTES: usize = 64 * 1024;
+const MAX_PASTE_BYTES: usize = 16 * 1024 * 1024;
 
 const PASTE_END: &[u8] = b"\x1b[201~";
 
 #[derive(Debug, Default)]
+enum PasteState {
+    #[default]
+    Inactive,
+    Buffering(Vec<u8>),
+    DiscardingUntilEnd(Vec<u8>),
+}
+
+#[derive(Debug, Default)]
 pub struct Decoder {
     pending: Vec<u8>,
-    paste: Option<Vec<u8>>,
-    /// The paste outgrew `MAX_PASTE`: its text was delivered, and the rest is
-    /// discarded up to the end marker instead of being read as keys.
-    overflowing: bool,
+    paste: PasteState,
 }
 
 impl Decoder {
@@ -116,15 +100,10 @@ impl Decoder {
         Self::default()
     }
 
-    /// True while bytes of an unfinished sequence are buffered; the caller
-    /// uses it to decide whether a read timeout means "lone Esc".
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty() && self.paste.is_none()
+        !self.pending.is_empty() && matches!(self.paste, PasteState::Inactive)
     }
 
-    /// The buffer holds the start of a clipboard reply, which may arrive over
-    /// several reads: the caller waits longer than the lone-Esc timeout
-    /// before flushing it.
     pub fn holds_reply(&self) -> bool {
         const START: &[u8] = b"\x1b]5522;";
         self.pending.len() > 2
@@ -133,13 +112,13 @@ impl Decoder {
 
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<InputEvent> {
         let mut events = Vec::new();
-        if let Some(paste) = &mut self.paste {
-            paste.extend_from_slice(bytes);
-            if self.overflowing {
+        match &mut self.paste {
+            PasteState::Inactive => {}
+            PasteState::DiscardingUntilEnd(paste) => {
+                paste.extend_from_slice(bytes);
                 if let Some(end) = find(paste, PASTE_END) {
                     let tail = paste.split_off(end + PASTE_END.len());
-                    self.paste = None;
-                    self.overflowing = false;
+                    self.paste = PasteState::Inactive;
                     self.pending = tail;
                     self.drain(&mut events);
                 } else {
@@ -150,34 +129,36 @@ impl Decoder {
                 }
                 return events;
             }
-            if let Some(end) = find(paste, PASTE_END) {
-                let tail = paste.split_off(end + PASTE_END.len());
-                paste.truncate(end);
-                let text = String::from_utf8_lossy(paste)
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n");
-                self.paste = None;
-                events.push(InputEvent::Paste(text));
-                self.pending = tail;
-                self.drain(&mut events);
-            } else if paste.len() > MAX_PASTE {
-                let text = String::from_utf8_lossy(paste)
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n");
-                events.push(InputEvent::Paste(text));
-                self.overflowing = true;
-                let keep = PASTE_END.len() - 1;
-                paste.drain(..paste.len() - keep);
+            PasteState::Buffering(paste) => {
+                paste.extend_from_slice(bytes);
+                if let Some(end) = find(paste, PASTE_END) {
+                    let tail = paste.split_off(end + PASTE_END.len());
+                    paste.truncate(end);
+                    let text = String::from_utf8_lossy(paste)
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n");
+                    self.paste = PasteState::Inactive;
+                    events.push(InputEvent::Paste(text));
+                    self.pending = tail;
+                    self.drain(&mut events);
+                } else if paste.len() > MAX_PASTE_BYTES {
+                    let text = String::from_utf8_lossy(paste)
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n");
+                    events.push(InputEvent::Paste(text));
+                    let keep = PASTE_END.len() - 1;
+                    let mut tail = std::mem::take(paste);
+                    tail.drain(..tail.len() - keep);
+                    self.paste = PasteState::DiscardingUntilEnd(tail);
+                }
+                return events;
             }
-            return events;
         }
         self.pending.extend_from_slice(bytes);
         self.drain(&mut events);
         events
     }
 
-    /// The read timed out with an escape prefix still buffered: a lone ESC is
-    /// the Escape key, an incomplete sequence is dropped.
     pub fn flush_timeout(&mut self) -> Vec<InputEvent> {
         let pending = std::mem::take(&mut self.pending);
         match pending.as_slice() {
@@ -204,7 +185,7 @@ impl Decoder {
             }
             match parse_one(&self.pending) {
                 Parse::Incomplete => {
-                    if self.pending.len() > MAX_PENDING {
+                    if self.pending.len() > MAX_PENDING_ESCAPE_BYTES {
                         self.pending.clear();
                     }
                     return;
@@ -218,7 +199,7 @@ impl Decoder {
                         Outcome::Ignored => {}
                         Outcome::PasteStart => {
                             let rest = std::mem::take(&mut self.pending);
-                            self.paste = Some(Vec::new());
+                            self.paste = PasteState::Buffering(Vec::new());
                             events.extend(self.feed(&rest));
                             return;
                         }
@@ -229,17 +210,9 @@ impl Decoder {
     }
 }
 
-/// Minimum run of printable keys inside one read burst that counts as a
-/// paste on terminals without bracketed paste (Windows, where that is the
-/// norm). A typed burst over a slow link can reach eight keys, so Unix uses a
-/// run no typing produces in one read.
 pub const COALESCE_MIN_RUN: usize = 8;
 pub const COALESCE_MIN_RUN_UNIX: usize = 64;
 
-/// Merges a long run of plain printable keys (and Enter/Tab) that arrived in
-/// one read burst into a single paste. Terminals without bracketed paste
-/// (Windows PowerShell and others) deliver a paste as a very fast key stream;
-/// treating each as a keystroke would submit at every newline.
 pub fn coalesce_paste(events: Vec<InputEvent>, min_run: usize) -> Vec<InputEvent> {
     fn plain(event: &InputEvent) -> Option<char> {
         match event {
@@ -324,7 +297,6 @@ fn parse_one(buf: &[u8]) -> Parse {
     }
 }
 
-/// The first UTF-8 scalar of `buf` and its byte length.
 fn decode_char(buf: &[u8]) -> Option<(char, usize)> {
     let need = match buf[0] {
         0x20..=0x7e => 1,
@@ -395,7 +367,6 @@ fn parse_escape(buf: &[u8]) -> Parse {
     }
 }
 
-/// Length through the terminator (`BEL` or `ESC \`) of a string sequence.
 fn string_terminator(body: &[u8]) -> Option<usize> {
     for (index, &byte) in body.iter().enumerate() {
         if byte == 0x07 {
@@ -480,7 +451,6 @@ fn csi_outcome(params: &str, final_byte: u8) -> Outcome {
     }
 }
 
-/// SGR mouse report `CSI < button ; column ; row M|m` (1-based cells).
 fn mouse(params: &str, final_byte: u8) -> Outcome {
     let mut fields = params.split(';').map(|n| n.parse::<u32>().ok());
     let (Some(Some(button)), Some(Some(column)), Some(Some(row))) =
@@ -533,8 +503,6 @@ fn tilde(first: u32, groups: &[Vec<u32>], mods: Modifiers) -> Outcome {
     }
 }
 
-/// Kitty `CSI code[:shifted[:base]] ; mods[:event] ; text u`. Releases are
-/// dropped: the composer acts on presses and repeats only.
 fn kitty(groups: &[Vec<u32>]) -> Outcome {
     let code = groups.first().and_then(|g| g.first()).copied().unwrap_or(0);
     let mod_group = groups.get(1);
@@ -718,8 +686,6 @@ mod tests {
         );
     }
 
-    /// Ctrl+Enter under both modern encodings, and the legacy byte that a
-    /// terminal without either sends for it: the same as plain Enter.
     #[test]
     fn ctrl_enter_decodes_as_enter_with_ctrl_under_both_encodings() {
         let mut d = Decoder::new();
@@ -793,7 +759,7 @@ mod tests {
     fn an_oversized_paste_is_cut_and_its_rest_never_runs_as_keys() {
         let mut d = Decoder::new();
         let mut events = d.feed(b"\x1b[200~");
-        events.extend(d.feed(&vec![b'a'; MAX_PASTE + 1]));
+        events.extend(d.feed(&vec![b'a'; MAX_PASTE_BYTES + 1]));
         events.extend(d.feed(b"\r\rrm -rf\x1b[201~x"));
         assert!(matches!(events[0], InputEvent::Paste(_)), "{events:?}");
         let keys: Vec<_> = events

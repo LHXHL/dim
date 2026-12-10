@@ -1,16 +1,7 @@
-//! The named themes. `system` is not listed: it uses the
-//! terminal's own colours. Dim Dark and Dim Light take the same structure
-//! with Dim's green as the accent; the rest come from the theme
-//! registry (`scrollbackPaletteForTheme`; edit deliberately).
-
-/// One registry theme as the scrollback interface reads it.
 pub struct NamedTheme {
     pub id: &'static str,
     pub label: &'static str,
-    /// Background family: `true` for the dark themes.
     pub dark: bool,
-    /// The theme's own window background, the contrast reference when the
-    /// terminal did not report one.
     pub background: &'static str,
     pub accent: &'static str,
     pub text: &'static str,
@@ -22,7 +13,6 @@ pub struct NamedTheme {
     pub danger: &'static str,
     pub highlight: &'static str,
     pub border: &'static str,
-    /// The user-message band; none for themes in the default structure.
     pub surface: Option<&'static str>,
     pub keyword: &'static str,
     pub string: &'static str,

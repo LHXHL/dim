@@ -1,5 +1,5 @@
 use crate::{Result, client::Client, display::Display, wire::HistoryWindow};
-use dim_client::window::Window;
+use dim_client::window::{DisplayMode, Window};
 use dim_client::wire::DisplayPage;
 
 pub(super) async fn read(
@@ -13,18 +13,18 @@ pub(super) async fn read(
             "This daemon cannot read a bounded transcript window; update the daemon".into(),
         );
     }
+    let display_read = !display.json
+        && client.offers("session.history.display")
+        && client.offers("session.history.detail");
+    let mode = if display_read {
+        DisplayMode::negotiate(|feature| client.offers(feature))
+    } else {
+        DisplayMode::Legacy
+    };
     let mut window = Window::default();
     loop {
-        let params = window.params_with_display(
-            session_id,
-            conversation,
-            !display.json && client.offers("session.history.display.tail"),
-            !display.json && client.offers("session.history.display.transcript"),
-        );
-        let page: HistoryWindow = if !display.json
-            && client.offers("session.history.display")
-            && client.offers("session.history.detail")
-        {
+        let params = window.params_with_display(session_id, conversation, mode);
+        let page: HistoryWindow = if display_read {
             client
                 .typed::<DisplayPage>("session.history.display", params)
                 .await?
@@ -63,18 +63,18 @@ pub(super) async fn earlier(
     let Some(before) = display.history_before else {
         return display.record("Beginning of conversation");
     };
+    let display_read = !display.json
+        && client.offers("session.history.display")
+        && client.offers("session.history.detail");
+    let mode = if display_read {
+        DisplayMode::negotiate(|feature| client.offers(feature))
+    } else {
+        DisplayMode::Legacy
+    };
     let mut window = Window::earlier(before, display.history_through);
     loop {
-        let params = window.params_with_display(
-            session_id,
-            conversation,
-            !display.json && client.offers("session.history.display.tail"),
-            !display.json && client.offers("session.history.display.transcript"),
-        );
-        let page: HistoryWindow = if !display.json
-            && client.offers("session.history.display")
-            && client.offers("session.history.detail")
-        {
+        let params = window.params_with_display(session_id, conversation, mode);
+        let page: HistoryWindow = if display_read {
             client
                 .typed::<DisplayPage>("session.history.display", params)
                 .await?

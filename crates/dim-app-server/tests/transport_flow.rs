@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "fixtures/content_encoding.rs"]
+mod content_encoding;
+
 use dim_agent_capabilities::{
     adapters::MockTools,
     defaults,
@@ -30,18 +33,14 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
-/// Bounds a flow step that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 pub(crate) const FLOW_GUARD: Duration = Duration::from_secs(30);
 
-/// Waits for `fact` and fails the flow with `what` when it never holds.
 pub(crate) async fn settled<T>(what: &str, fact: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(FLOW_GUARD, fact)
         .await
         .unwrap_or_else(|_| panic!("the flow never observed that {what}"))
 }
 
-/// Everything this test binary logs, so a test can assert one line.
 fn logs() -> Arc<std::sync::Mutex<Vec<u8>>> {
     static LOGS: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
     LOGS.get_or_init(|| {
@@ -483,7 +482,6 @@ async fn launch_with_agent(
 ) -> (RunningServer, dim_agent_runtime::Agent) {
     launch_with(tools, config, |_| {}).await
 }
-/// `launch_with_agent` with extra capabilities installed after the defaults.
 async fn launch_with(
     tools: Arc<dyn ToolDriver>,
     config: ServerConfig,
@@ -493,7 +491,6 @@ async fn launch_with(
     let agent = server.agent().unwrap();
     (server, agent)
 }
-/// `launch_with`, returning the assembly error instead of panicking.
 async fn try_launch_with(
     tools: Arc<dyn ToolDriver>,
     config: ServerConfig,
@@ -502,7 +499,6 @@ async fn try_launch_with(
     launch_inner(tools, config, dim_app_server::collaboration::install, extra).await
 }
 
-/// `launch_with_agent` with Collaboration's factory configuration set.
 async fn launch_with_collaboration(
     tools: Arc<dyn ToolDriver>,
     config: ServerConfig,
@@ -528,14 +524,8 @@ async fn launch_inner(
 ) -> dim_app_server::Result<RunningServer> {
     use std::os::unix::fs::PermissionsExt;
     if config.startup_timeout == ServerConfig::default().startup_timeout {
-        // These flows do not test the startup deadline; the deadline has its
-        // own cases with explicit short bounds. A whole-suite run can make
-        // assembly slower than the product's 10 s default.
         config.startup_timeout = Duration::from_secs(30);
     }
-    // The bind only unlinks the socket file itself, so the harness owns
-    // the directory: it stays until the test runtime ends, keeping the
-    // assertions after a graceful join honest (#2380).
     let socket_dir = tempfile::Builder::new()
         .prefix("dim-server-test-")
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -550,8 +540,6 @@ async fn launch_inner(
     defaults::mock_model_hosts(&mut builder);
     dim_agent_capabilities::defaults::tool_host(&mut builder, tools);
     install_collaboration(&mut builder);
-    // A product profile serves Modality through its installer, as the product
-    // does; the other profiles do not load it.
     if config.product_home.is_some() {
         dim_modality::install(&mut builder);
     }
@@ -563,12 +551,9 @@ async fn launch_inner(
     });
     Ok(server)
 }
-/// Provides the Session `ToolHost` from a child plugin; restarting it reloads
-/// ToolRegistry and every capability downstream of it.
 #[derive(Clone, Default)]
 struct ToolReload(
     Arc<std::sync::Mutex<Vec<rutis::host::FiberView>>>,
-    /// Holds the next provider start until notified.
     Arc<std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>>,
 );
 impl ToolReload {
@@ -587,14 +572,11 @@ impl ToolReload {
             },
         ));
     }
-    /// The next restart keeps everything downstream unloaded until the
-    /// returned gate is notified.
     fn hold_next(&self) -> Arc<tokio::sync::Notify> {
         let gate = Arc::new(tokio::sync::Notify::new());
         *self.1.lock().unwrap() = Some(gate.clone());
         gate
     }
-    /// Restarts the provider of the most recently created Session.
     async fn restart(&self) {
         let view = self.0.lock().unwrap().last().cloned().expect("a Session");
         view.restart().await.unwrap();
@@ -642,7 +624,7 @@ impl Plugin for ToolHostPlugin {
         }
         ctx.provide_at(
             self.0.clone(),
-            Arc::new(dim_agent_capabilities::host::ToolHost(self.1.clone())),
+            Arc::new(dim_agent_capabilities::host::ToolHost::new(self.1.clone())),
         )?;
         Ok(())
     }
@@ -653,8 +635,6 @@ fn create(tools: Value) -> Value {
 fn assert_ok(value: &Value) {
     assert!(value.get("error").is_none(), "{value}");
 }
-/// Waits until the idle unload pass has released this loaded instance: it
-/// is closed, and was unloaded rather than closed for good.
 async fn unloaded(session: dim_agent_runtime::Session) {
     tokio::time::timeout(Duration::from_secs(20), session.closed())
         .await
@@ -663,8 +643,6 @@ async fn unloaded(session: dim_agent_runtime::Session) {
     assert!(session.is_unloading(), "{} was closed", session.id());
 }
 
-/// ADR 005 D5: `session.create` no longer has a `trace` option, and a
-/// failed main branch build rolls the whole creation back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_create_rejects_trace_and_rolls_back_a_failed_main_branch() {
     let captured = logs();
@@ -702,14 +680,12 @@ async fn session_create_rejects_trace_and_rolls_back_a_failed_main_branch() {
             assert!(agent.sessions().is_empty());
         }
         let failed = client.rpc("session.create", create(json!([]))).await;
-        // The reply is unchanged: a build failure stays opaque on the wire.
         assert_eq!(
             failed["error"]["data"],
             json!({"appError": "session_build_failed"}),
             "{failed}"
         );
         assert_eq!(failed["error"]["message"], "Session initialization failed");
-        // The runtime logs the underlying error with the Session it built.
         let written = String::from_utf8_lossy(&captured.lock().unwrap()).to_string();
         let line = written
             .lines()
@@ -735,10 +711,7 @@ async fn session_create_rejects_trace_and_rolls_back_a_failed_main_branch() {
     }
 }
 
-/// Exercises both loader Waiting (missing dependency) and Loading (apply
-/// has not returned).
 struct UnreadyCapability(bool);
-/// Waits on a gate nobody opens when the flag is set.
 impl rutis::host::DynPlugin for UnreadyCapability {
     fn name(&self) -> &str {
         "UnreadyCapability"
@@ -761,7 +734,6 @@ impl rutis::host::DynPlugin for UnreadyCapability {
     }
 }
 
-/// A process row that stays in `apply` until shutdown cancels it.
 struct UnreadyRow(&'static str);
 impl rutis::host::DynPlugin for UnreadyRow {
     fn name(&self) -> &str {
@@ -778,8 +750,6 @@ impl rutis::host::DynPlugin for UnreadyRow {
     }
 }
 
-/// An optional row still `Loading` when the process startup bound expires is
-/// named in the timeout error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn process_startup_timeout_names_the_rows_that_are_not_active() {
     let error = try_launch_with(
@@ -800,7 +770,6 @@ async fn process_startup_timeout_names_the_rows_that_are_not_active() {
     assert!(error.contains("UnreadyRow"), "{error}");
 }
 
-/// More inactive rows than the message lists are counted, not named.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn process_startup_timeout_counts_the_inactive_rows_past_the_list_limit() {
     const CAPPED_ROWS: [&str; 9] = [
@@ -838,9 +807,6 @@ async fn process_startup_timeout_counts_the_inactive_rows_past_the_list_limit() 
     assert!(error.contains("and 1 more"), "{error}");
 }
 
-/// A runtime configuration whose launch commands fail at `node` and, when
-/// given, `python`; `directory` exists and holds the unused row module and
-/// anchor names.
 fn runtime_parts(
     node: &std::path::Path,
     python: Option<&std::path::Path>,
@@ -872,9 +838,6 @@ fn runtime_parts(
     }
 }
 
-/// A required runtime that is already down fails the CLI startup before the
-/// configured timeout; the CLI error and the daemon's ERROR line both name the
-/// row and its stored reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_required_runtime_down_fails_the_cli_startup_with_its_row_and_reason() {
     use std::os::unix::fs::PermissionsExt;
@@ -935,8 +898,6 @@ async fn a_required_runtime_down_fails_the_cli_startup_with_its_row_and_reason()
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// Every required runtime that is down in one check is named with its own
-/// reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_required_runtime_that_is_down_lists_every_failed_row() {
     let directory = tempfile::tempdir().unwrap();
@@ -971,8 +932,6 @@ async fn a_required_runtime_that_is_down_lists_every_failed_row() {
     }
 }
 
-/// A required runtime whose connection has not published a status is not
-/// mistaken for down; the timeout names it as still starting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_runtime_without_a_published_state_times_out_as_starting() {
     use std::os::unix::fs::PermissionsExt;
@@ -1005,8 +964,6 @@ async fn a_runtime_without_a_published_state_times_out_as_starting() {
     assert!(!error.contains("runtime rows are down"), "{error}");
 }
 
-/// A required row still `Loading` when the process startup bound expires keeps
-/// the initialization timeout message that names it and its state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn process_startup_timeout_names_a_required_row_that_is_not_active() {
     let error = try_launch_with(
@@ -1052,8 +1009,6 @@ async fn session_initialization_timeout_and_missing_dependency_fail_the_creation
     }
 }
 
-/// A Session part that reads a branch name: its plugin registers it, and the
-/// Session that mounts it cannot build it.
 struct MisplacedPart {
     identity: rutis::host::Key<dim_agent_runtime::BranchLifecycle>,
 }
@@ -1079,8 +1034,6 @@ impl rutis::host::DynPlugin for MisplacedPart {
     }
 }
 
-/// A required part that cannot be built for the Session mounting it fails
-/// the creation as a build failure, as a part checked at install did.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_required_part_that_cannot_be_built_fails_the_creation_as_a_build_failure() {
     let (server, _) = launch_with(Arc::new(MockTools), ServerConfig::default(), |builder| {
@@ -1188,9 +1141,6 @@ async fn v2_v3_submit_accepts_typed_user_and_state_but_rejects_internal_blocks_a
                 matches!(&message.content, dim_agent_types::MessageContent::Parts(parts)
                     if parts.iter().any(|part| matches!(part, dim_agent_types::MessagePart::Image { .. })))))));
 
-        // A v2 submit must name its line, so a case that omits it is refused
-        // before its content is read; from v3 the line may be absent, and the
-        // content's own refusal answers (design §9, §20.22).
         let unnamed = if version == 2 { -32602 } else { -32000 };
         for (invalid, code) in [
             (
@@ -1407,18 +1357,18 @@ impl rutis::host::DynPlugin for FailInterrupt {
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "transport-test.fail-interrupt",
-                &["stop/interrupt"],
-                |_| {
+                "transport-test.fail-interrupt".to_owned(),
+                vec!["stop/interrupt".to_owned()],
+                Arc::new(|_| {
                     Box::pin(async {
-                        Err(dim_agent_runtime::AgentError::fault(
+                        Err(rutis::Error::from(dim_agent_runtime::AgentError::fault(
                             "transport-test.fail-interrupt",
                             "interrupt handler failed",
-                        ))
+                        )))
                     })
-                },
+                }),
             )?;
             Ok(rutis::host::Effect::Done)
         })
@@ -2113,19 +2063,26 @@ async fn attach_replies_the_record_the_listing_shows_for_that_session() {
         assert_eq!(entry["pendingApprovalCount"], 0);
         assert_eq!(entry["pendingQuestionCount"], 0);
         assert!(entry.get("lastAttentionAt").is_none());
+        assert_eq!(
+            entry["branches"],
+            json!({
+                "defaultBranchId": "main",
+                "branchCount": 1,
+                "openBranchCount": 1,
+                "hasBranches": false
+            })
+        );
         for field in [
             "preview",
             "updatedAt",
             "closed",
             "pendingApprovalCount",
             "pendingQuestionCount",
+            "branches",
         ] {
             entry.as_object_mut().unwrap().remove(field);
         }
         let mut attached_info = attached["result"].clone();
-        // The listing has no per-row cursor: the attach reply is the listed
-        // record plus the line the conversation is on, which a Session that
-        // never moved reports as its root at the reply's own sequence.
         let cursor = attached_info
             .as_object_mut()
             .unwrap()
@@ -2355,8 +2312,6 @@ async fn familiar_tool_names_do_not_grant_permissions_on_either_transport() {
     }
 }
 
-/// macOS reports a full listener backlog as `ConnectionRefused`, so the client retries instead of
-/// treating it as an unexpected failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unix_accept_recovers_from_descriptor_exhaustion_and_shutdown_interrupts_retry() {
     use std::process::Stdio;
@@ -2805,8 +2760,6 @@ async fn configured_binary_shares_public_execution_and_persists_settings() {
         assert_eq!(catalog["result"]["servers"][0]["enabled"], false);
         assert!(!catalog.to_string().contains("never-run-this-test-command"));
         let expected = catalog["result"]["userRevision"].clone();
-        // ADR 003 D3: a project entry starts disabled; enabling it is the
-        // user's native record, never a project file edit, and survives restart.
         let project = work.join("enable-fixture");
         let enablement = || database.query_row("SELECT document FROM settings_documents WHERE source='user/mcp-projects'", [], |row| row.get::<_, String>(0)).ok();
         let local = |catalog: &Value| catalog["result"]["servers"].as_array().unwrap().iter().find(|entry| entry["id"] == "local").cloned();
@@ -3029,11 +2982,6 @@ mod worktrees;
 #[path = "transport_flow/provider_selection_scope.rs"]
 mod provider_selection_scope;
 
-/// The `create_at` of the newest Session-activity event in `events`, `None`
-/// when the list holds none (issue #1099): the value the stored
-/// `updated_at_ms` and the listings' `updatedAt` derive from. Each module
-/// that states the rule in raw SQL keeps its own copy of the SQL on
-/// purpose; the in-memory expectation lives here, shared.
 pub(crate) fn activity_time(events: &[Arc<dim_agent_types::AgentEvent>]) -> Option<u64> {
     const KINDS: [&str; 4] = [
         "input/message",
@@ -3051,8 +2999,6 @@ pub(crate) fn activity_time(events: &[Arc<dim_agent_types::AgentEvent>]) -> Opti
         .map(|event| event.create_at)
 }
 
-/// A required row that reports progress while it assembles, after the store is
-/// open. It reads the store only to start after it.
 struct SlowAssemblyRow {
     storage: rutis::host::Key<dim_app_server::storage::SqliteStorage>,
 }
@@ -3081,8 +3027,6 @@ impl rutis::host::DynPlugin for SlowAssemblyRow {
     }
 }
 
-/// The assembly note exists from the store's opening, its counter rises with
-/// the opening's progress, and opening removes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_startup_note_reports_assembly_progress_until_the_server_opens() {
     use std::time::Instant;
@@ -3151,7 +3095,6 @@ async fn the_startup_note_reports_assembly_progress_until_the_server_opens() {
     server.join().await.unwrap();
 }
 
-/// Epoch milliseconds, so a row and the test can compare one clock reading.
 fn epoch_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3159,7 +3102,6 @@ fn epoch_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// The counter an assembly note carries, zero when it carries none.
 fn assembly_counter(path: &std::path::Path) -> u64 {
     std::fs::read_to_string(path)
         .ok()
@@ -3173,10 +3115,6 @@ fn assembly_counter(path: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// A required row that reports progress twice within 50 ms once the store is
-/// open, then stays in `apply` for 1.5 s. The second report is inside the
-/// coalescing interval, so only a write at the end of that interval can make
-/// the note catch up while this row is quiet.
 struct BurstAssemblyRow {
     storage: rutis::host::Key<dim_app_server::storage::SqliteStorage>,
     note: std::path::PathBuf,
@@ -3210,9 +3148,6 @@ impl rutis::host::DynPlugin for BurstAssemblyRow {
     }
 }
 
-/// The note catches up with progress recorded inside the coalescing interval
-/// when that interval ends, while the row is still in `apply`; opening then
-/// stops every later write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_startup_note_writes_progress_after_the_interval_ends() {
     let directory = tempfile::tempdir().unwrap();

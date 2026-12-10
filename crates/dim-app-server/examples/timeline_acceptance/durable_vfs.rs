@@ -1,5 +1,3 @@
-//! Measurement-only VFS: recover only bytes covered by a completed xSync.
-//! This models truthful fsync and discarded unsynced writes, not drive firmware.
 use rusqlite::ffi;
 use std::{
     collections::HashMap,
@@ -87,18 +85,14 @@ pub fn reset_measurement() {
     WRITER_CPU.lock().unwrap().clear();
 }
 
-/// The WAL syncs since the last reset.
 pub fn wal_syncs() -> usize {
     WAL_SYNCS.lock().unwrap().len()
 }
 
-/// Observations since reset. CPU spans the first through last WAL sync.
 pub struct Measurement {
     pub wal_bytes: u64,
     pub wal_syncs: Vec<Instant>,
-    /// Successful main-database syncs during WAL traffic.
     pub checkpoint_syncs: u64,
-    /// Unavailable when the platform lacks the clock or multiple threads synced WAL.
     pub writer_cpu_ms: Option<f64>,
 }
 
@@ -175,8 +169,6 @@ unsafe extern "C" fn write(
         WAL_BYTES.fetch_add(amount as u64, Ordering::Relaxed);
         if let Some(frame_size) = std::num::NonZeroU64::new(WAL_FRAME_SIZE.load(Ordering::Relaxed))
         {
-            // Count the last payload byte of each frame touched by a write.
-            // The WAL begins with a 32-byte header and can reuse frame offsets.
             let start = offset as u64;
             let end = start + amount as u64;
             let frames =

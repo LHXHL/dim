@@ -85,7 +85,6 @@ async fn app_error(client: &mut Client, method: &str) -> Value {
     client.rpc(method, json!({})).await["error"]["data"]["appError"].clone()
 }
 
-/// A tool that finishes only when the test releases it, even when cancelled.
 struct HoldTool {
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
@@ -248,9 +247,6 @@ async fn process_plugin_reloads_keep_sessions() {
 
 #[test]
 fn process_initialization_is_covered_by_the_startup_deadline() {
-    // The startup deadline is the subject: process initialization must fail
-    // after 50 ms even when the blocking pool holds its only thread, so this
-    // case keeps a real clock. Virtual time never reaches that deadline here.
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -340,7 +336,6 @@ async fn dropping_serve_during_startup_releases_the_listener() {
     assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
 }
 
-/// Fails Session cleanup while the flag is set.
 pub(super) struct FailingCleanup(pub(super) Arc<std::sync::atomic::AtomicBool>);
 impl Plugin for FailingCleanup {
     type Deps = ();
@@ -362,7 +357,6 @@ impl Plugin for FailingCleanup {
     }
 }
 
-/// Echo model whose first invocation waits for the test to release it.
 struct GatedModel {
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
@@ -519,7 +513,6 @@ async fn reloaded_loop_fails_the_unfinished_turn_and_later_turns_run() {
     server.join().await.unwrap();
 }
 
-/// Echo model that records the tool names declared in each request.
 struct DeclaredTools(std::sync::Mutex<Vec<Vec<String>>>);
 impl dim_agent_capabilities::host::ModelDriver for DeclaredTools {
     fn invoke(
@@ -545,9 +538,6 @@ impl dim_agent_capabilities::host::ModelDriver for DeclaredTools {
     }
 }
 
-/// A Session capability outside the defaults contributing a stateful tool.
-/// Registers `probe`; the count is the test's, so it continues across the
-/// contributor's generations.
 struct ProbeContributor(
     Arc<AtomicUsize>,
     rutis::host::Key<dim_agent_capabilities::tool_registry::ToolRegistry>,
@@ -580,10 +570,11 @@ impl rutis::host::DynPlugin for ProbeContributor {
         &'a self,
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
-        use dim_agent_capabilities::tool_registry::{ToolContribution, definition};
+        use dim_agent_capabilities::tool_registry::{ToolContribution, ToolRegistry, definition};
         Box::pin(async move {
             let tools = ctx.require_at(&self.1)?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: definition("probe", "Count calls", json!({"type":"object"})),
@@ -712,9 +703,6 @@ async fn contributed_tools_follow_session_config_and_survive_tool_host_reload() 
     server.join().await.unwrap();
 }
 
-/// A reload is a restart of Loop: a stop while Loop reloads waits for its
-/// successor, which takes the interrupt over from the history, instead of
-/// failing as retryable and leaving a second interrupt behind on retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_while_loop_reloads_waits_for_its_successor() {
     use dim_agent_capabilities::{
@@ -819,9 +807,6 @@ async fn a_stop_while_loop_reloads_waits_for_its_successor() {
     server.join().await.unwrap();
 }
 
-/// State notifications follow the status across a Loop reload: a client that
-/// subscribes while Loop is gone gets no stale state, and every client sees
-/// the branch settle once the successor takes over, without subscribing again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn state_notifications_follow_a_loop_reload() {
     use dim_agent_capabilities::{
@@ -911,9 +896,6 @@ async fn state_notifications_follow_a_loop_reload() {
     server.join().await.unwrap();
 }
 
-/// A Loop reload is the empty window for the turn identity: the attach reply
-/// reads no state and names no turn, the notices resume once the successor
-/// settles the unfinished turn, and the next turn names its own identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attach_during_a_loop_reload_names_no_turn_and_the_successor_names_a_new_one() {
     use dim_agent_capabilities::{
@@ -959,7 +941,7 @@ async fn attach_during_a_loop_reload_names_no_turn_and_the_successor_names_a_new
     .await
     .unwrap();
     let mut client = Client::new_version(&server, false, 3).await;
-    let created = client.rpc("session.create", create(json!([]))).await;
+    let created = client.rpc("session.create", create(json!(["wait"]))).await;
     assert_ok(&created);
     let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let session = server.agent().unwrap().get_session(&sid).unwrap();
@@ -1079,7 +1061,6 @@ fn system_of(prompt: &SystemPrompt) -> String {
     }
 }
 
-/// The system text of the last model call on `branch`.
 pub(super) async fn last_system(session: &dim_agent_runtime::Session, branch: &str) -> String {
     let events = chain_events(session, branch, ..).await.unwrap();
     let request = events

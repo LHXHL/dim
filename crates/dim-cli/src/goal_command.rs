@@ -1,6 +1,3 @@
-//! `/goal` at the line-mode prompt: shows the goal in force on the Session's
-//! conversation, and writes it through the methods Goal registers
-//! (cli-commands.md).
 use crate::{
     Result,
     client::Client,
@@ -9,10 +6,8 @@ use crate::{
     session::{Interrupts, settle},
 };
 
-/// What the prompt says when Ctrl+C arrives while a form is in flight.
 const NOTICE: &str = "Waiting for the goal command before accepting more input.";
 
-/// Runs one `/goal`; `text` is the whole command line.
 pub async fn command(
     client: &mut Client,
     session_id: &str,
@@ -69,8 +64,6 @@ pub async fn command(
 }
 
 enum Reply {
-    /// The daemon serves no Goal.
     Unavailable,
-    /// The call that ran, none for the read form.
     Done(Option<goal::Call>, Option<goal::Goal>),
 }

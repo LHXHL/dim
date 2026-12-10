@@ -1,20 +1,3 @@
-//! Process-owned byte storage beneath explicitly authorized directory handles.
-//!
-//! Unix uses `openat(O_NOFOLLOW)`; Windows uses handle-relative `NtCreateFile`
-//! and rejects every reparse point. Reads, locks and replacement stay relative to
-//! held directories. Roots must already exist. Business owners choose authorization,
-//! formats and permissions. Other hosts are unsupported; no pathname fallback.
-//!
-//! Each file is locked through a key file with its basename in a reserved
-//! directory beside it, so keys follow the filesystem's own case and Unicode
-//! name equivalence. Releasing a lock keeps its key. Only a directory removal
-//! unlinks keys, one at a time while holding each, and a lock counts only if
-//! its key is still linked once held; otherwise the current key is resolved
-//! again. `auth.json` also uses the existing TypeScript-compatible exclusive
-//! marker protocol at `auth.json.lock`; other files use the reserved hidden
-//! prefix below. A replacement writes a temporary file named after its key in
-//! that physically protected namespace, so only the key's holder touches it.
-//! Listing hides those resources; removing a directory removes them with it.
 use rutis::host::ErrorKind;
 use rutis::{Ctx, Plugin};
 use std::{
@@ -37,13 +20,10 @@ pub use service::{
     Written,
 };
 
-/// Whether process `pid` started no later than `created_at` (Unix
-/// milliseconds), using the platform's own start time where available.
 pub fn process_owns_marker(pid: u32, created_at: u64) -> io::Result<bool> {
     native::process_owns_marker(pid, created_at)
 }
 
-/// The wall-clock start of process `pid` in Unix milliseconds.
 pub fn process_started_at(pid: u32) -> io::Result<u64> {
     #[cfg(unix)]
     {
@@ -66,7 +46,6 @@ pub fn process_started_at(pid: u32) -> io::Result<u64> {
     }
 }
 
-/// Read-only lifetime observations for filesystem flow tests.
 #[cfg(feature = "testing")]
 pub mod testing {
     use super::{FileStorage, Root};
@@ -81,9 +60,6 @@ pub mod testing {
             .is_some_and(Root::holds)
     }
 
-    /// How many times `root` was released. A release drops the descriptor, so a
-    /// later read of an authorized project may hold the root again; the count
-    /// says the release happened either way.
     pub fn root_releases(storage: &FileStorage, root: usize) -> u64 {
         storage
             .state
@@ -127,14 +103,10 @@ pub(crate) enum FileStorageError {
     },
     #[error("file lock cleanup: {0:?}")]
     Release(Vec<io::Error>),
-    /// The replacement, directory or removal is in place and visible, but
-    /// syncing it failed, so it may not survive a crash. It is not an
-    /// unchanged entry.
     #[error("file or directory changed, but its durability could not be confirmed: {0}")]
     Unsynced(#[source] io::Error),
 }
 
-/// A relative path bound to one authorized root and one service generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FilePath {
     generation: Uuid,
@@ -142,8 +114,6 @@ pub(crate) struct FilePath {
     relative: PathBuf,
 }
 
-/// One entry of a directory listing: a single component as the filesystem
-/// stores it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct DirectoryEntry {
     #[serde(serialize_with = "crate::os_string::serialize")]
@@ -151,14 +121,11 @@ pub(crate) struct DirectoryEntry {
     pub kind: EntryKind,
 }
 
-/// What a directory entry is, without following links.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryKind {
     File,
     Directory,
-    /// A symbolic link, reparse point or special file. Storage operations never
-    /// follow it.
     Other,
 }
 
@@ -180,60 +147,34 @@ impl FileStat {
     }
 }
 
-/// Names reserved for this module's lock, temporary and account-marker resources.
 fn reserved_name(name: &OsStr) -> bool {
     name.to_string_lossy().starts_with(RESOURCE_PREFIX) || name == "auth.json.lock"
 }
 
 struct State {
-    /// One slot per authorized root, in registration order.
     roots: Vec<Root>,
     active: usize,
     cleanup_errors: Vec<io::Error>,
 }
 
-/// What this generation holds for one authorized root. A released slot holds
-/// no descriptor until an operation opens its path again.
 struct Root {
-    /// Serializes the observations that open the root's path with the slot
-    /// transitions they publish, so two observations of one root cannot
-    /// overtake each other. Blocking work takes it; nothing else does.
     io_gate: Arc<Mutex<()>>,
     slot: Slot,
-    /// Counts this root's releases. An observation that read another value
-    /// before it opened the path installs no descriptor: the release that
-    /// moved it dropped the root's descriptor, and an open in flight is no
-    /// reason to hold it again.
     releases: u64,
 }
 
-/// What a root holds for the directory its path names.
 enum Slot {
-    /// The root serves the directory its path names now.
     Open {
-        /// The descriptor the root holds for it; none after a release.
         handle: Option<File>,
-        /// The directory the last observation read from the path, or none when
-        /// it could not read one. A later readable identity names a directory
-        /// this root cannot show it already served, so it starts a generation.
         identity: Option<native::RootIdentity>,
-        /// Counts the directories this root has served. A lease is admitted
-        /// only while the root is Open at the generation it locked, so a lease
-        /// locked before the path named another directory, or stopped opening,
-        /// cannot mutate through it.
         generation: u64,
     },
-    /// An observation could not open the root's path. No lease may mutate what
-    /// it locked until an observation opens the path and reads `last_identity`,
-    /// the directory the root served before it; the storage cannot tell that
-    /// its leases still hold a directory the path names.
     Unavailable {
         last_identity: Option<native::RootIdentity>,
         generation: u64,
     },
 }
 impl Root {
-    /// A root that holds `handle` as its first directory.
     fn held(handle: File) -> Self {
         Self {
             io_gate: Arc::new(Mutex::new(())),
@@ -245,7 +186,6 @@ impl Root {
             releases: 0,
         }
     }
-    /// Whether the root holds a descriptor for its path.
     #[cfg(feature = "testing")]
     fn holds(&self) -> bool {
         matches!(
@@ -256,20 +196,6 @@ impl Root {
             }
         )
     }
-    /// Publishes the observation `opened` of the root's path, made after this
-    /// root reported `releases` releases, and answers the generation that
-    /// serves the directory it reached.
-    ///
-    /// A path that did not open makes the root Unavailable: every lease's
-    /// mutations are refused until an observation opens the path and reads the
-    /// directory the root served before it. An open that reads the directory
-    /// the root serves keeps the generation, so a release and two opens of one
-    /// directory do not invalidate a lease. One that reads another directory
-    /// starts a generation, and so does the first readable one after an
-    /// observation read none. An identity that cannot be read cannot show that
-    /// the path names another directory: from Open it leaves the generation
-    /// where it was, and from Unavailable it starts one, because the root
-    /// cannot show that the path reaches the directory that failed.
     fn observes(&mut self, opened: &Result<File>, releases: u64) -> Result<u64> {
         let Ok(handle) = opened else {
             let (last_identity, generation) = match &self.slot {
@@ -361,17 +287,6 @@ impl FileStorage {
         }))
     }
 
-    /// The trusted host supplies a canonical absolute directory. Root indices
-    /// are append-only and the Plugin retains their configuration across reloads.
-    /// A registered path keeps its index and its path: registering it again
-    /// opens the directory the path names now, keeping the held descriptor when
-    /// it is the same directory, replacing it when the path names another one,
-    /// and dropping it when the path cannot be opened. An index therefore always
-    /// names the same path, and an operation reaches the directory the root
-    /// holds: a directory another process replaces at the path is reached when
-    /// that path is registered again or after a release, not by every operation.
-    /// Observations of one root are serialized, so a registration publishes what
-    /// its open reached without overtaking or being overtaken by another.
     async fn register_root(&self, root: PathBuf, cancel: &CancellationToken) -> Result<usize> {
         let owner = self.owner()?;
         let operation = {
@@ -389,9 +304,6 @@ impl FileStorage {
         .await?
     }
 
-    /// Registers `root` until its path is served: the registration opens the
-    /// path under the root's gate and publishes what it reached, and answers
-    /// the root's index either way.
     fn register_observed(&self, root: &Path, cancel: &CancellationToken) -> Result<usize> {
         loop {
             self.check(cancel)?;
@@ -421,8 +333,6 @@ impl FileStorage {
         }
     }
 
-    /// The index, gate and release count of the root registered at `root`, when
-    /// it is.
     fn observe(&self, root: &Path) -> Option<(usize, Arc<Mutex<()>>, u64)> {
         let state = self.state.lock().unwrap();
         let paths = self.roots.lock().unwrap();
@@ -432,12 +342,6 @@ impl FileStorage {
         })
     }
 
-    /// Releases the descriptor held for `root`. The index, its path and every
-    /// `FilePath` naming it stay valid: the next operation opens the directory
-    /// the path names then. An index this generation does not hold is unchanged.
-    /// A released root serves the same directory, so leases locked before it
-    /// stay valid; an open that began before it installs no descriptor. A root
-    /// an observation could not open stays unavailable: a release reads no path.
     fn release_root(&self, root: usize) {
         let mut state = self.state.lock().unwrap();
         if let Some(slot) = state.roots.get_mut(root) {
@@ -448,12 +352,6 @@ impl FileStorage {
         }
     }
 
-    /// The descriptor for `root` and the generation of the directory it serves.
-    /// An operation that finds no descriptor opens the root's path under its
-    /// gate and publishes what it reached; a descriptor a release overtook
-    /// serves this operation alone, and the release keeps holding none. A
-    /// released root keeps its index and path, so a reopened descriptor is the
-    /// same authorization as the one released.
     fn root_handle(&self, root: usize) -> Result<(File, u64)> {
         let (path, gate, releases) = {
             let state = self.state.lock().unwrap();
@@ -535,8 +433,6 @@ impl FileStorage {
         })
     }
 
-    /// Resolves a trusted caller's absolute path inside an already authorized root.
-    /// Does not follow links or add roots; opening retains the root-handle boundary.
     fn resolve(&self, absolute: &Path) -> Result<FilePath> {
         let found = self
             .roots
@@ -571,9 +467,6 @@ impl FileStorage {
         self.own.upgrade().ok_or(FileStorageError::Closed)
     }
 
-    /// The checks an accepted operation passes before it runs, with its
-    /// operation guard: the storage is open, the caller is not cancelled and
-    /// `path` belongs to this generation.
     fn admit(&self, path: &FilePath, cancel: &CancellationToken) -> Result<Operation> {
         let mut state = self.state.lock().unwrap();
         self.admitted(&mut state, path, cancel)
@@ -595,8 +488,6 @@ impl FileStorage {
         Ok(Operation(self.owner()?))
     }
 
-    /// The directory handle and entry name a path names, with the operation
-    /// guard that settles when its caller drops the result.
     async fn locate(
         &self,
         path: &FilePath,
@@ -640,15 +531,6 @@ impl FileStorage {
         .await?
     }
 
-    /// Makes `path` an existing business directory and every missing parent
-    /// beneath the authorized root one, level by level, with the mode and
-    /// durability [`create_business_directory`] gives each, and returns the
-    /// absolute path that names the result. An existing business directory
-    /// counts as created; a link, file or other non-directory at any existing
-    /// component fails `InvalidPath` and is left untouched, so the returned
-    /// path names the result without following a link. Aliases of the reserved
-    /// directory or the account marker fail `InvalidPath` too. Cancellation is
-    /// checked before each level.
     async fn create_directories(
         &self,
         path: &FilePath,
@@ -674,9 +556,6 @@ impl FileStorage {
         .await
     }
 
-    /// Lists a directory below an authorized root, sorted by name. This
-    /// module's own lock, temporary and account-marker entries are omitted,
-    /// including filesystem aliases of them. Links are listed, never followed.
     async fn list_path(
         &self,
         path: &FilePath,
@@ -684,21 +563,19 @@ impl FileStorage {
     ) -> Result<Vec<DirectoryEntry>> {
         let relative = path.relative.clone();
         self.run(path, cancel, move |root, _, _, _| {
-            let (parent, name) = native::parent(root, &relative)?;
-            let mut entries = business_entries(&native::open_directory(&parent, &name)?)?;
+            let directory = if relative.as_os_str().is_empty() {
+                root
+            } else {
+                let (parent, name) = native::parent(root, &relative)?;
+                native::open_directory(&parent, &name)?
+            };
+            let mut entries = business_entries(&directory)?;
             entries.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(entries)
         })
         .await
     }
 
-    /// Removes the entry at `path` and, for a directory, everything beneath
-    /// it, including this module's resources there. Files are removed under
-    /// the key other writers use, waiting for it until cancellation. An absent
-    /// entry counts as removed, so retrying is safe. Removal is not atomic: an
-    /// error or cancellation can leave part of a tree removed. Once the entry
-    /// is absent its parent is synced, also when it already was, so a retry
-    /// after `Unsynced` confirms durability.
     async fn remove_path(&self, path: &FilePath, cancel: &CancellationToken) -> Result<()> {
         let relative = path.relative.clone();
         self.run(path, cancel, move |root, _, owner, cancel| {
@@ -755,9 +632,6 @@ mod roots {
         (directory.canonicalize().unwrap(), storage)
     }
 
-    /// The generation follows the directory an observation reads: the one the
-    /// root serves keeps it, another starts one, and an observation that could
-    /// not open the path keeps it until one reads the directory it served.
     #[test]
     fn a_generation_follows_the_directory_an_observation_reads() {
         let (directory, storage) = storage();
@@ -810,10 +684,6 @@ mod roots {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
-    /// An observation a release overtook installs no descriptor of its own:
-    /// the release dropped the root's, and the observation serves this
-    /// operation alone. The next observation, after the release, holds the
-    /// root again.
     #[test]
     fn an_observation_a_release_overtook_installs_no_descriptor() {
         let (directory, storage) = storage();
@@ -848,10 +718,6 @@ pub(crate) enum ReplacementMode {
     ReadOnly,
 }
 
-/// Writes the replacement of `name` in `parent` through `write` and makes it
-/// `name`, with the permissions and durability rules [`FileStorage::update`]
-/// documents. A failure before the rename removes the temporary file and
-/// leaves `name` as it was.
 fn replace_file(
     parent: &File,
     name: &OsString,
@@ -934,9 +800,6 @@ fn read(
     }
 }
 
-/// Makes `name` in `parent` an existing business directory, one level, as
-/// [`FileStorage::create_directory`] documents, and returns the opened
-/// directory so a caller creating several levels holds it.
 fn create_business_directory(
     parent: &File,
     name: &OsStr,
@@ -962,9 +825,6 @@ fn create_business_directory(
     Ok(directory)
 }
 
-/// Locks a regular or missing file under the name its filesystem resolves,
-/// waiting while another writer holds it until `cancel` ends the wait. Blocking
-/// callers run this on their worker thread.
 fn physical_lock_waiting(
     parent: &File,
     name: &OsString,
@@ -980,7 +840,6 @@ fn physical_lock_waiting(
     }
 }
 
-/// Locks a regular or missing file under the name its filesystem resolves.
 fn physical_lock(
     parent: &File,
     name: &OsString,
@@ -996,8 +855,6 @@ fn physical_lock(
     Err(FileStorageError::Locked)
 }
 
-/// Locks the key for `name` in `parent`. None if a concurrent directory
-/// removal unlinked the key before it was held.
 fn lock_name(
     parent: &File,
     name: &OsStr,
@@ -1027,11 +884,6 @@ fn lock_name(
     }))
 }
 
-/// Opens the key `name` in `locks` with `open` and locks it. None if a
-/// removal took the key, or the reserved directory, before it was held: only
-/// a removal holding a key unlinks it, so a key still linked once held stays
-/// linked while held. Such a key is stale whatever error locking it gives,
-/// since Windows may refuse to lock a deleted file.
 fn lock_key(
     locks: &File,
     name: &OsStr,
@@ -1053,11 +905,6 @@ fn lock_key(
     Ok(native::linked(locks, name, key.file())?.then_some(key))
 }
 
-/// Creates the temporary file for replacing `name`, whose key the caller
-/// holds. The file takes the key's name, so a leftover of that name is from
-/// an interrupted replacement and is discarded. A concurrent removal of the
-/// directory can delete the empty temporary directory first; it is then
-/// created again once.
 fn create_temporary(
     parent: &File,
     name: &OsString,
@@ -1080,8 +927,6 @@ fn create_temporary(
     unreachable!("the second attempt returns")
 }
 
-/// Entries a business owner may address: this module's resources are
-/// omitted by name and by the identity the filesystem gives them.
 fn business_entries(directory: &File) -> Result<Vec<DirectoryEntry>> {
     let entries = remaining_entries(directory)?;
     let reserved = native::reserved(directory)?;
@@ -1094,26 +939,12 @@ fn business_entries(directory: &File) -> Result<Vec<DirectoryEntry>> {
         .collect())
 }
 
-/// How removal treats the entries of a directory tree.
 #[derive(Clone, Copy)]
 enum Tree<'a> {
-    /// Below an authorized root: files go under the lock leases use, and
-    /// each directory's FileStorage resources go last by their protocols.
     Business,
-    /// Inside the lock directory `locks`, which no `FilePath` reaches, so no
-    /// lease holds anything there but the keys: every entry is unlinked as
-    /// it is. Its temporary directory is never a leftover tree.
     Leftover { locks: &'a File },
 }
 
-/// Entries removal empties from `directory` before its FileStorage
-/// resources. In a business tree the lock directory and a regular account
-/// marker have their own protocols and are left out, recognized by name or,
-/// for aliases, by identity. Leftovers go first: entries with a reserved
-/// name, or with the identity of one of those resources but another type. A
-/// marker that is a directory or a link would otherwise block locking
-/// `auth.json` beside it. Leftovers follow the business rules: on a
-/// case-insensitive volume, an alias of a reserved name can be leased.
 fn removal_entries(directory: &File, tree: Tree) -> Result<Vec<DirectoryEntry>> {
     let entries = remaining_entries(directory)?;
     if let Tree::Leftover { .. } = tree {
@@ -1144,14 +975,6 @@ fn removal_entries(directory: &File, tree: Tree) -> Result<Vec<DirectoryEntry>> 
     Ok(entries.into_iter().map(|(_, entry)| entry).collect())
 }
 
-/// Clears leftovers that would stop every file in `directory` from being
-/// locked, before removal locks its files: a non-directory in place of the
-/// lock directory or of the temporary directory inside it, and in the lock
-/// directory any link, or directory other than the temporary one, such as one
-/// in place of a key. Keys are regular files and the lock directory is not a
-/// business directory, so no lease holds these, except a regular file in
-/// place of the temporary directory, which can be a key and goes under its
-/// lock.
 fn clear_lock_leftovers(
     directory: &File,
     owner: &Arc<FileStorage>,
@@ -1198,12 +1021,6 @@ fn clear_lock_leftovers(
     Ok(())
 }
 
-/// Removes a non-directory entry below `parent`: a file under the lock leases
-/// use, a link or special file itself, never followed, and only while it is
-/// still one. A file whose key the filesystem equates with the temporary
-/// directory, as a leftover of that name or a case alias of it, cannot be
-/// locked, so no writer holds it; it is unlinked without a lock, but never
-/// when it is the account marker under another name.
 fn remove_entry(
     parent: &File,
     name: &OsString,
@@ -1235,9 +1052,6 @@ fn remove_entry(
     }
 }
 
-/// Whether the filesystem resolves the key `name` in `locks` to the
-/// temporary directory, as it can an alias of that directory's name. Such a
-/// key cannot be locked, so no lease holds its name.
 fn key_is_temporary_directory(locks: &File, name: &OsStr) -> bool {
     matches!(
         native::reserved_directory(locks, OsStr::new(TEMPORARY_DIRECTORY)),
@@ -1245,12 +1059,6 @@ fn key_is_temporary_directory(locks: &File, name: &OsStr) -> bool {
     )
 }
 
-/// Removes the directory `name` below `parent` and everything beneath it,
-/// depth first through directory handles and never on another filesystem.
-/// An explicit stack replaces recursion, so tree depth costs no thread
-/// stack; `native::Ancestors` bounds what returning to each parent holds. A
-/// business tree removes leftover trees in its lock directory, which never
-/// nest further.
 fn remove_tree(
     parent: &File,
     name: &OsString,
@@ -1258,7 +1066,6 @@ fn remove_tree(
     owner: &Arc<FileStorage>,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    /// A directory being emptied: its name in its parent and the entries left.
     struct Level {
         name: OsString,
         entries: std::vec::IntoIter<DirectoryEntry>,
@@ -1329,10 +1136,6 @@ fn remove_tree(
     }
 }
 
-/// Removes this module's resources from a directory whose other entries are
-/// gone. A live account marker returns `Locked`. Lock keys go one at a time,
-/// each with the temporary entry named after it and only while holding that
-/// key, so a key or temporary file a holder has locked is never removed.
 fn remove_resources(
     directory: &File,
     owner: &Arc<FileStorage>,
@@ -1385,11 +1188,6 @@ fn remove_resources(
     ))
 }
 
-/// Removes the key `name` and the temporary entry of that name while holding
-/// the key; a directory there is a leftover tree. `open_key` skips a key
-/// another removal took first; `create_key` takes a key for a temporary entry
-/// whose key is gone. A name whose key would be the temporary directory has
-/// no key, so no holder writes its temporary entry.
 fn remove_key(
     locks: &File,
     temporary: Option<&File>,
@@ -1423,9 +1221,6 @@ fn remove_key(
     absent_is_removed(native::remove(locks, name))
 }
 
-/// Entries of a directory that a concurrent removal may have deleted since
-/// it was opened; a deleted directory has none. Removing it by name
-/// afterwards reports what is there now.
 fn remaining_entries(directory: &File) -> io::Result<Vec<(DirectoryEntry, native::Identity)>> {
     match native::entries(directory) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -1433,7 +1228,6 @@ fn remaining_entries(directory: &File) -> io::Result<Vec<(DirectoryEntry, native
     }
 }
 
-/// Removal ensures absence: an entry or parent that no longer exists is removed.
 fn absent_is_removed(result: std::result::Result<(), impl Into<FileStorageError>>) -> Result<()> {
     match result.map_err(Into::into) {
         Err(FileStorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1441,14 +1235,28 @@ fn absent_is_removed(result: std::result::Result<(), impl Into<FileStorageError>
     }
 }
 
-/// Drops the descriptor the generation holds for `root`; the index, its path
-/// and every path naming it stay valid. The host calls this when the last
-/// Session using an authorized project settles.
+pub(crate) async fn list_root_relative(
+    files: &FileStorage,
+    root: usize,
+    relative: &Path,
+    cancel: &CancellationToken,
+) -> Result<Vec<DirectoryEntry>> {
+    let path = if relative.as_os_str().is_empty() {
+        FilePath {
+            generation: files.generation,
+            root,
+            relative: PathBuf::new(),
+        }
+    } else {
+        files.path(root, relative)?
+    };
+    files.list_path(&path, cancel).await
+}
+
 pub fn release_root(files: &FileStorage, root: usize) {
     files.release_root(root);
 }
 
-/// Clones share authorized root identities; each apply opens fresh I/O resources.
 #[derive(Clone)]
 pub struct FileStoragePlugin {
     roots: Arc<Mutex<Vec<PathBuf>>>,
@@ -1511,15 +1319,11 @@ impl Drop for PhysicalLock {
     }
 }
 
-/// A business lock key held while its PhysicalLock is built. Every early
-/// return unlocks it explicitly, as PhysicalLock's drop does: Windows may
-/// defer the implicit unlock after CloseHandle.
 struct HeldKey(Option<File>);
 impl HeldKey {
     fn file(&self) -> &File {
         self.0.as_ref().expect("held lock key")
     }
-    /// Hands the locked file to its PhysicalLock, which unlocks it.
     fn into_file(mut self) -> File {
         self.0.take().expect("held lock key")
     }
@@ -1571,14 +1375,8 @@ fn account_lock(
     Err(FileStorageError::Locked)
 }
 
-/// Owner records of account markers this process failed to release. Each
-/// carries a fresh nonce, so only that leftover marker matches one.
 static ABANDONED_MARKERS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
-/// Removes a stale account marker; false while it may be live. A marker this
-/// process failed to release is stale at once. Any other marker is stale once
-/// older than 30 seconds without a matching process alive at its creation.
-/// Called holding the `auth.json` key.
 fn reclaim_account(parent: &File) -> io::Result<bool> {
     let name = OsString::from("auth.json.lock");
     let mut file = match native::read_account_file(parent, &name) {
@@ -1716,9 +1514,7 @@ mod native {
         },
     };
 
-    /// Device and inode.
     pub type Identity = (u64, u64);
-    /// What identifies the directory an authorized root serves.
     pub(super) type RootIdentity = (u64, u64);
 
     pub(super) fn root_identity(file: &File) -> io::Result<RootIdentity> {
@@ -1744,14 +1540,11 @@ mod native {
         }
         open(parent, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
     }
-    /// Opens or creates the reserved directory and the temporary directory in it.
     pub fn directories(parent: &File) -> io::Result<(File, File)> {
         let locks = directory(parent, OsStr::new(LOCK_DIRECTORY))?;
         let temporary = directory(&locks, OsStr::new(TEMPORARY_DIRECTORY))?;
         Ok((locks, temporary))
     }
-    /// Creates the directory `name` with mode 0700; an existing entry is left
-    /// as it is for the caller to check.
     pub fn create_directory(parent: &File, name: &OsStr) -> io::Result<()> {
         let name = c_name(name)?;
         if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
@@ -1794,8 +1587,6 @@ mod native {
     pub(super) fn same_identity(a: &File, b: &File) -> io::Result<bool> {
         Ok(same_inode(&a.metadata()?, &b.metadata()?))
     }
-    /// Whether `name` in `directory` still refers to `file`. A directory that
-    /// has itself been removed holds no names.
     pub fn linked(directory: &File, name: &OsStr, file: &File) -> io::Result<bool> {
         let Some(entry) = stat(directory, name)? else {
             return Ok(false);
@@ -1965,8 +1756,6 @@ mod native {
         }
         unreachable!("validated file path")
     }
-    /// Opens a business directory below `parent`; the reserved directory is
-    /// refused under every spelling the filesystem equates with it.
     pub fn open_directory(parent: &File, name: &OsStr) -> io::Result<File> {
         let next = open(parent, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
         match reserved_directory(parent, OsStr::new(LOCK_DIRECTORY))? {
@@ -1976,8 +1765,6 @@ mod native {
             _ => Ok(next),
         }
     }
-    /// Opens a directory to remove; a filesystem mounted there is never
-    /// entered. A leftover tree may itself hold the reserved directory's name.
     pub fn subdirectory(parent: &File, name: &OsStr, tree: Tree<'_>) -> io::Result<File> {
         let directory = match tree {
             Tree::Business => open_directory(parent, name)?,
@@ -1991,7 +1778,6 @@ mod native {
         }
         Ok(directory)
     }
-    /// Opens one of this module's directories in `directory`, if present.
     pub fn reserved_directory(directory: &File, name: &OsStr) -> io::Result<Option<File>> {
         match open(directory, name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
             Ok(locks) => Ok(Some(locks)),
@@ -2032,7 +1818,6 @@ mod native {
     pub fn entry_kind(parent: &File, name: &OsStr) -> io::Result<Option<EntryKind>> {
         Ok(stat(parent, name)?.as_ref().map(kind))
     }
-    /// Identities of the reserved directory and account marker in `directory`.
     pub fn reserved(directory: &File) -> io::Result<[Option<Identity>; 2]> {
         let entry =
             |name| Ok::<_, io::Error>(stat(directory, OsStr::new(name))?.as_ref().map(identity));
@@ -2209,13 +1994,9 @@ mod native {
             Err(io::Error::last_os_error())
         }
     }
-    /// Removes a non-directory entry; a link is removed, never followed.
     pub fn remove(parent: &File, name: &OsStr) -> io::Result<()> {
         unlink(parent, name, 0)
     }
-    /// Removes a link or special file. One replaced since it was listed, as
-    /// by a key or business file, fails instead; a replacement right before
-    /// the unlink stays possible, since nothing is unlinked through a handle.
     pub fn remove_other(parent: &File, name: &OsStr) -> io::Result<()> {
         match stat(parent, name)? {
             None => Ok(()),
@@ -2226,9 +2007,6 @@ mod native {
     pub fn remove_directory(parent: &File, name: &OsStr) -> io::Result<()> {
         unlink(parent, name, libc::AT_REMOVEDIR)
     }
-    /// The directories a removal descended from. Each is reopened through
-    /// `..` on the way back and must still be the directory it was, so a
-    /// removal holds one directory descriptor however deep the tree is.
     #[derive(Default)]
     pub struct Ancestors(Vec<(u64, u64)>);
     impl Ancestors {
@@ -2237,7 +2015,6 @@ mod native {
             self.0.push((metadata.dev(), metadata.ino()));
             Ok(())
         }
-        /// The directory `child` was entered from.
         pub fn pop(&mut self, child: &File) -> io::Result<File> {
             let entered_from = self.0.pop().expect("a directory removal descended from");
             let parent = open(
@@ -2308,8 +2085,6 @@ mod native {
     }
 }
 
-/// Hooks that a race test runs, once, after a key of the named file was opened
-/// and before it is locked.
 #[cfg(test)]
 static BEFORE_KEY_LOCK: Mutex<Vec<(OsString, KeyLockHook)>> = Mutex::new(Vec::new());
 #[cfg(test)]
@@ -2327,9 +2102,6 @@ fn before_key_lock(name: &OsStr) {
     }
 }
 
-/// Interleavings of locking and directory removal that the public API cannot
-/// produce reliably: a hook runs the competing operations after a key was
-/// opened and before it is locked.
 #[cfg(test)]
 #[test]
 fn lock_keys_stay_exclusive_across_concurrent_directory_removal() {

@@ -1,13 +1,9 @@
-//! An opening that runs longer than its inactivity interval is still waited
-//! for while it reports real progress, and one that reports none times out.
 use dim_agent_runtime::{opening_advanced, wait_active};
 use rutis::host::CtxHost;
 use rutis::{Ctx, Plugin};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// An opening made of `steps` waits; with `reports` it reports each one as
-/// progress, without it reports nothing.
 struct Progressing {
     steps: usize,
     gap: Duration,
@@ -54,8 +50,6 @@ async fn opened(reports: bool) -> dim_agent_runtime::Result<()> {
     result
 }
 
-/// Six 60 ms waits, a fifth of the 300 ms interval, with a report after each
-/// outlast the interval and still complete.
 #[tokio::test]
 async fn an_opening_that_reports_progress_outlives_its_interval() {
     opened(true)

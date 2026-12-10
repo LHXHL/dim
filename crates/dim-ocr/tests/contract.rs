@@ -1,5 +1,3 @@
-//! The helper contract without an engine: argument parsing, artifact names,
-//! the result document and the typed failure line.
 use dim_ocr::{
     Document, DocumentText, HELPER_CONTRACT, HelperArguments, HelperErrorCode, MAX_ARTIFACT_BYTES,
     MAX_INPUT_BYTES, MAX_PAGE_PIXELS, MAX_PDF_PAGES, OutputMode, Page, PageText, Region,
@@ -53,7 +51,6 @@ fn arguments_default_to_text_and_accept_one_mode() {
     assert_eq!(layout.output_mode, OutputMode::Layout);
 }
 
-/// The base line every refusal case is built from, which parses on its own.
 const ACCEPTED: [&str; 4] = ["--input", "/a", "--artifacts", "/o"];
 
 #[test]
@@ -157,7 +154,6 @@ fn pages_past_the_text_budget_keep_only_their_number() {
     ));
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("result.json");
-    // The document `text` member duplicates the pages and is never decoded.
     let document = serde_json::json!({
         "text": "one\n\ntwo\n\nthree",
         "pageCount": 3,
@@ -198,7 +194,6 @@ fn pages_past_the_text_budget_keep_only_their_number() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// One helper call, as its exit code and its one stdout line.
 fn helper_call(arguments: Vec<OsString>) -> (i32, serde_json::Value) {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -215,7 +210,7 @@ fn a_refused_call_prints_one_typed_line_and_exits_two() {
         OsString::from("--input"),
         OsString::from("/missing.png"),
     ]);
-    assert_eq!(code, 2);
+    assert_eq!(code, dim_ocr::EXIT_TYPED_ERROR);
     assert_eq!(payload["ok"], false);
     assert_eq!(payload["error"]["code"], "invalid_input");
 }
@@ -240,7 +235,7 @@ fn an_input_over_the_limit_is_a_typed_refusal() {
         OsString::from("--artifacts"),
         artifacts.into_os_string(),
     ]);
-    assert_eq!(code, 2);
+    assert_eq!(code, dim_ocr::EXIT_TYPED_ERROR);
     assert_eq!(payload["ok"], false);
     assert_eq!(
         payload["error"]["code"], "resource_limit_exceeded",

@@ -1,25 +1,19 @@
-//! Hooks' parts: the command runner (Hooks A.3–A.5) and the six hook points
-//! of §3.2 and §3.4.
-//!
-//! `HooksSession` reads the sources and runs commands; `HooksBranch` folds the
-//! facts it consumes, decides each point and writes its inputs. A command
-//! never runs in a Dispatcher handler or under the commit lock: the handler
-//! advances the consumed view, starts the work and returns.
 use crate::{
-    approval::Approval,
+    approval::{Approval, DecideRequest},
     branch_input::append_own,
     context_block::{element, raw},
     hooks::{
         HookEvent, HookHandler, HookSourceId, HookSourcesHost, HookSourcesSnapshot, OnFailure,
         handlers,
     },
-    host::{HostError, HostFuture},
+    host::HostError,
     host_platform::{
         HostInfo, HostPlatform, HostPlatformError, Os, OutputLimits, SpawnWithStdinReply,
         SpawnWithStdinRequest, SpawnWithStdinStatus,
     },
-    input_queue::{CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
-    permission::{AdmissionDecision, AdviseTool, Permission, ToolAdviceReply, ToolAdviceRequest},
+    input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
+    permission::{AdviceReply, AdviceRequest, Decision, Permission},
+    tool_binding::ToolBinding,
     tool_registry::ToolRegistry,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -30,14 +24,15 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ApprovalDecision, ApprovalRequestData, BranchSource, ContentBlock, EventKind,
-    InputBlock, InputMessageData, InputMode, JsonObject, PermissionPreset, ROOT_BRANCH_ID,
-    TimelinePosition, ToolCall, ToolResultData, TurnOutcome, UserInput,
+    InputBlock, InputMessageData, InputMode, JsonObject, PermissionPreset, PromptReference,
+    ROOT_BRANCH_ID, TimelinePosition, ToolCall, ToolDefinition, ToolResultData, TurnOutcome,
+    UserInput,
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     num::NonZeroU64,
     path::Path,
@@ -48,19 +43,12 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-/// A hook's stdout is bounded; more than this is a failure (A.3).
-const STDOUT_LIMIT: usize = 64 * 1024;
-/// A blocking result's reason is the first 2 KiB of stderr (A.3).
-const STDERR_LIMIT: usize = 2 * 1024;
-/// Each hook's context is bounded (A.4).
-const CONTEXT_LIMIT: usize = 16 * 1024;
-/// Consecutive `Stop` follow-ups (A8).
+const STDOUT_LIMIT_BYTES: usize = 64 * 1024;
+const STDERR_LIMIT_BYTES: usize = 2 * 1024;
+const CONTEXT_LIMIT_BYTES: usize = 16 * 1024;
 const STOP_FOLLOW_UP_LIMIT: u32 = 3;
 const FOLLOW_UP_TAG: &str = "hooks:stop-follow-up:";
-/// The key prefix of a `SessionStart` block, which tells a started Session
-/// from one that has not run it.
 const SESSION_START_KEY: &str = "hooks:session-start/";
-/// Variables the hook environment sets and never inherits.
 const MANAGED_ENV: [&str; 7] = [
     "DIM_PROJECT_DIR",
     "DIM_HOOK_EVENT",
@@ -71,38 +59,21 @@ const MANAGED_ENV: [&str; 7] = [
     "GROK_PLUGIN_ROOT",
 ];
 
-/// What one command produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HookResult {
-    /// Exit 0, with its bounded stdout.
     Success { stdout: String },
-    /// Exit 2: the handler blocked, and this is the bounded stderr.
     Blocked { reason: String },
-    /// Any other exit, a signal, a timeout, a cancellation or an oversized
-    /// stdout.
-    Failed {
-        reason: String,
-        /// The first [`STDERR_LIMIT`] bytes of its standard error, which the
-        /// diagnostic carries (§7). Never standard output or the payload.
-        stderr: String,
-    },
+    Failed { reason: String, stderr: String },
 }
-/// One handler's run, at its catalog position.
 #[derive(Clone, Debug)]
 pub struct HookRun {
     pub result: HookResult,
-    /// What the handler asks for when its command fails, times out or is
-    /// cancelled (A.5).
     pub on_failure: OnFailure,
-    /// The source of the handler that ran, for the diagnostics a point
-    /// raises after the run (A.4).
     pub source: HookSourceId,
 }
 
-/// One running handler: its catalog position, then its result.
 type PendingRun = Pin<Box<dyn Future<Output = (usize, HookResult)> + Send>>;
 
-/// The Session service that reads the sources and runs commands.
 pub struct HooksRuntime {
     sources: Arc<HookSourcesHost>,
     platform: Arc<HostPlatform>,
@@ -114,8 +85,6 @@ pub struct HooksRuntime {
 }
 
 impl HooksRuntime {
-    /// Every source for this Session's working directory. A failed read is a
-    /// diagnostic, and the caller runs no hooks (appendix C).
     async fn snapshot(&self) -> Option<HookSourcesSnapshot> {
         match self
             .sources
@@ -130,7 +99,6 @@ impl HooksRuntime {
         }
     }
 
-    /// The common fields of every payload (A.3).
     fn payload(&self, event: HookEvent, branch: &str) -> JsonObject {
         let preset = match self.config.permission_policy.preset {
             PermissionPreset::ReadOnly => "read-only",
@@ -153,8 +121,6 @@ impl HooksRuntime {
         .unwrap_or_default()
     }
 
-    /// Runs `handlers` concurrently and combines their results in catalog
-    /// order. An async handler is started and not waited for.
     async fn run(
         self: &Arc<Self>,
         handlers: &[HookHandler],
@@ -203,9 +169,6 @@ impl HooksRuntime {
         });
     }
 
-    /// `UserPromptSubmit` at an operator-input entry (A.6.2): the entry waits
-    /// for its hooks before writing anything. `Err` means the entry's own
-    /// call was interrupted, and nothing may be written.
     async fn submit_check(
         self: &Arc<Self>,
         request: &SubmitCheckRequest,
@@ -221,7 +184,7 @@ impl HooksRuntime {
                 warnings: Vec::new(),
             });
         };
-        let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, None);
+        let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, &[]);
         if matching.is_empty() {
             return Ok(SubmitCheckReply::Proceed {
                 blocks: Vec::new(),
@@ -237,10 +200,6 @@ impl HooksRuntime {
         if cancel.is_cancelled() {
             return Err(interrupted());
         }
-        // An unload settles the pending check before the part goes: a handler
-        // that already finished keeps its own result, and only the ones still
-        // running answer by `onFailure` with `Hooks was unloaded` (§1, §3.3,
-        // A.5).
         let decisions = self
             .run_prompt_handlers(&matching, &payload, cancel, Some(&self.cancel))
             .await;
@@ -266,15 +225,6 @@ impl HooksRuntime {
         Ok(SubmitCheckReply::Proceed { blocks, warnings })
     }
 
-    /// Runs the handlers concurrently and returns their decisions in catalog
-    /// order up to and including the first one that stops the point; the
-    /// handlers after it are terminated (A.5). An `async` handler starts and
-    /// is not waited for.
-    ///
-    /// With `unload`, a part that unloads before the point settles it: a
-    /// handler that already finished keeps its own run, only the ones still
-    /// running are answered as [`UNLOADED`] (Hooks §1, §3.3, A.5), and one
-    /// whose process has not started does not start it.
     async fn run_ordered<T>(
         self: &Arc<Self>,
         handlers: &[HookHandler],
@@ -285,9 +235,6 @@ impl HooksRuntime {
     ) -> Vec<T> {
         let mut running: Vec<HookHandler> = Vec::new();
         let mut tokens: Vec<CancellationToken> = Vec::new();
-        // Each future carries its handler's catalog position in `running`,
-        // which is also its slot: `select_all` reorders the pending futures
-        // as each one finishes, so its own index is not a catalog position.
         let mut pending: Vec<PendingRun> = Vec::new();
         for handler in handlers {
             let mut fields = payload.clone();
@@ -319,9 +266,6 @@ impl HooksRuntime {
         let mut decisions = Vec::new();
         let mut stopped = None;
         for next in 0..running.len() {
-            // `pending` holds exactly the futures whose result has not
-            // arrived. Every slot from `next` on is either filled or owned by
-            // one of them, so the loop never selects on an empty list.
             while slots[next].is_none() {
                 let Some((position, result)) = next_run(&mut pending, unload).await else {
                     for (position, slot) in slots.iter_mut().enumerate().skip(next) {
@@ -354,9 +298,6 @@ impl HooksRuntime {
         decisions
     }
 
-    /// `UserPromptSubmit`'s decisions in catalog order, up to and including
-    /// the first block (A.5). `unload` settles the point early; see
-    /// [`Self::run_ordered`].
     async fn run_prompt_handlers(
         self: &Arc<Self>,
         handlers: &[HookHandler],
@@ -372,10 +313,6 @@ impl HooksRuntime {
         .await
     }
 
-    /// Runs one handler. `gate` is the point's unload, when the point settles
-    /// an unload by `onFailure` (A.5's reload row): a gate cancelled once the
-    /// spec is built ends the run without starting its process, with
-    /// [`unloaded_run`]'s result and no diagnostic.
     async fn run_one(
         &self,
         handler: &HookHandler,
@@ -406,8 +343,8 @@ impl HooksRuntime {
             stdin: Some(STANDARD.encode(stdin)),
             timeout_ms: handler.timeout.as_millis() as u64,
             limits: OutputLimits {
-                stdout: STDOUT_LIMIT,
-                stderr: STDERR_LIMIT,
+                stdout: STDOUT_LIMIT_BYTES,
+                stderr: STDERR_LIMIT_BYTES,
             },
         };
         let reply = match self
@@ -455,19 +392,11 @@ impl HooksRuntime {
             ),
         };
         self.report(handler, &result, started.elapsed());
-        // The run's result is taken here, in the same poll that hands it to
-        // `run_ordered`: the select there is biased to a finished run over
-        // the unload, and nothing awaits between this settle and the return.
-        // The early returns above (gate cancelled, spawn failed, wait failed)
-        // settle nothing: they leave the test's watch waiting, which is the
-        // conservative direction.
         #[cfg(feature = "testing")]
         super::testing::settle(Path::new(&self.config.cwd), &handler.source, &result);
         result
     }
 
-    /// Diagnostics keep only source, event, exit status, duration and a
-    /// bounded stderr excerpt (Hooks §7).
     fn report(&self, handler: &HookHandler, result: &HookResult, duration: Duration) {
         let HookResult::Failed { reason, stderr } = result else {
             return;
@@ -519,7 +448,6 @@ impl HooksRuntime {
     }
 }
 
-/// Cancels the call when the point's cancel or the unload gate fires.
 fn cancelled_by(
     cancel: &CancellationToken,
     gate: Option<&CancellationToken>,
@@ -551,25 +479,17 @@ fn exit_text(reply: &SpawnWithStdinReply) -> String {
     }
 }
 
-/// A failed run: its reason and the first [`STDERR_LIMIT`] bytes of its
-/// standard error, which its diagnostic carries (§7).
 fn failed(reason: impl Into<String>, stderr: &[u8]) -> HookResult {
     HookResult::Failed {
         reason: reason.into(),
-        stderr: String::from_utf8_lossy(&stderr[..stderr.len().min(STDERR_LIMIT)]).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr[..stderr.len().min(STDERR_LIMIT_BYTES)])
+            .into_owned(),
     }
 }
 
-/// What exit 2 means at each event (A.4's Exit 2 column). Every event names
-/// its own meaning, so adding one is a choice and never a fall-through to a
-/// default; `UserPromptSubmit` blocks, as its A.4 row says.
 fn exit_two(event: HookEvent, stderr: &[u8]) -> HookResult {
     match event {
-        // A.4 marks these as failure: the run is the failure `report` logs,
-        // with the stderr excerpt, and the point contributes nothing (A.5,
-        // "diagnostic only" for observation hooks).
         HookEvent::SessionStart | HookEvent::Notification => failed("exited with 2", stderr),
-        // Every other event keeps its blocking meaning (A.4's Exit 2 column).
         HookEvent::PreToolUse
         | HookEvent::UserPromptSubmit
         | HookEvent::PermissionRequest
@@ -581,36 +501,28 @@ fn exit_two(event: HookEvent, stderr: &[u8]) -> HookResult {
     }
 }
 
-/// A hook point's own text, escaped for the runtime block it goes into. The
-/// cap is applied to the hook's text before this (A.4 bounds the context and
-/// the reason, not their escaped form), so escaping never eats into what a
-/// hook may contribute.
 fn escaped(parts: &[String]) -> String {
     crate::context_block::text(&parts.join("\n"))
 }
 
-/// Bounds one hook's context at 16 KiB and drops an empty one (A.4).
 fn capped(text: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty() {
         return None;
     }
-    if text.len() <= CONTEXT_LIMIT {
+    if text.len() <= CONTEXT_LIMIT_BYTES {
         return Some(text.to_owned());
     }
-    let mut end = CONTEXT_LIMIT;
+    let mut end = CONTEXT_LIMIT_BYTES;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
     Some(text[..end].to_owned())
 }
 
-/// The text one run contributes at an observation or context point, if any.
 fn contribution_of(event: HookEvent, run: &HookRun) -> Option<String> {
     match &run.result {
         HookResult::Failed { .. } => None,
-        // The observation hooks' exit 2 is a failure (`exit_two`), so a
-        // blocking result here is always the event's own protocol (A.4).
         HookResult::Blocked { reason } => capped(reason),
         HookResult::Success { stdout } => {
             let trimmed = stdout.trim();
@@ -621,10 +533,6 @@ fn contribution_of(event: HookEvent, run: &HookRun) -> Option<String> {
                 Ok(Value::Object(object)) => {
                     report_ignored_fields(&object);
                     let mut parts: Vec<&str> = Vec::new();
-                    // A.4 lists `decision` and `reason` only for the
-                    // `PostToolUse` rows; `SessionStart` reads only
-                    // `additionalContext`, and plain text stays its context
-                    // (A.3).
                     let blocking = matches!(
                         event,
                         HookEvent::PostToolUse | HookEvent::PostToolUseFailure
@@ -651,27 +559,41 @@ fn contribution_of(event: HookEvent, run: &HookRun) -> Option<String> {
     }
 }
 
-/// One `Stop` run's parts. Only a block writes a follow-up (§3.4); its
-/// context rides along with a block from any handler (A.4).
+#[derive(Default)]
+enum StopDecision {
+    #[default]
+    Allow,
+    Block {
+        reason: Option<String>,
+    },
+}
+
 #[derive(Default)]
 struct StopOutput {
-    /// The handler blocked (A.4): exit 2 or `decision: "block"`, with or
-    /// without a reason.
-    blocked: bool,
-    /// The reason the handler blocks with: exit 2's stderr, or
-    /// `decision: "block"` with its `reason`. A block may carry none.
-    reason: Option<String>,
-    /// `hookSpecificOutput.additionalContext`.
+    decision: StopDecision,
     context: Option<String>,
 }
 
-/// The `Stop` parts of one run (A.4). A failure is a diagnostic only (A.5).
+impl StopOutput {
+    fn is_blocked(&self) -> bool {
+        matches!(self.decision, StopDecision::Block { .. })
+    }
+
+    fn block_reason(&self) -> Option<&str> {
+        match &self.decision {
+            StopDecision::Allow => None,
+            StopDecision::Block { reason } => reason.as_deref(),
+        }
+    }
+}
+
 fn stop_output(run: &HookRun) -> StopOutput {
     match &run.result {
         HookResult::Failed { .. } => StopOutput::default(),
         HookResult::Blocked { reason } => StopOutput {
-            blocked: true,
-            reason: capped(reason),
+            decision: StopDecision::Block {
+                reason: capped(reason),
+            },
             context: None,
         },
         HookResult::Success { stdout } => {
@@ -683,27 +605,26 @@ fn stop_output(run: &HookRun) -> StopOutput {
                 return StopOutput::default();
             };
             report_ignored_fields(&object);
-            let blocked = object.get("decision").and_then(Value::as_str) == Some("block");
-            let reason = blocked
-                .then(|| object.get("reason").and_then(Value::as_str))
-                .flatten()
-                .and_then(capped);
+            let decision = if object.get("decision").and_then(Value::as_str) == Some("block") {
+                StopDecision::Block {
+                    reason: object
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .and_then(capped),
+                }
+            } else {
+                StopDecision::Allow
+            };
             let context = object
                 .get("hookSpecificOutput")
                 .and_then(|output| output.get("additionalContext"))
                 .and_then(Value::as_str)
                 .and_then(capped);
-            StopOutput {
-                blocked,
-                reason,
-                context,
-            }
+            StopOutput { decision, context }
         }
     }
 }
 
-/// The prompt a `UserPromptSubmit` hook reads (A.3): its text blocks joined by
-/// newlines; images are not passed.
 fn prompt_text(user: Option<&UserInput>) -> String {
     user.map(|user| {
         user.content
@@ -715,7 +636,6 @@ fn prompt_text(user: Option<&UserInput>) -> String {
     .unwrap_or_default()
 }
 
-/// The mode name of A.3's `mode` field.
 fn mode_name(mode: InputMode) -> &'static str {
     match mode {
         InputMode::Queue => "queue",
@@ -724,11 +644,8 @@ fn mode_name(mode: InputMode) -> &'static str {
     }
 }
 
-/// The reason an unload gives for the handlers it terminated (§1, A.5).
 const UNLOADED: &str = "Hooks was unloaded";
 
-/// The run an unload answers with for a handler still running when the part
-/// went: it did not finish, so its `onFailure` decides as for a failed run.
 fn unloaded_run(handler: &HookHandler) -> HookRun {
     HookRun {
         result: HookResult::Failed {
@@ -740,10 +657,6 @@ fn unloaded_run(handler: &HookHandler) -> HookRun {
     }
 }
 
-/// The next run to finish, or `None` when `unload` fires first. A run that
-/// already finished is taken before the unload, so its own result settles it;
-/// the caller reports only the handlers still pending at that moment.
-/// `pending` keeps the runs that have not arrived.
 async fn next_run(
     pending: &mut Vec<PendingRun>,
     unload: Option<&CancellationToken>,
@@ -766,19 +679,13 @@ async fn next_run(
     }
 }
 
-/// The sentence a caller shows for one run that did not finish (A.6.2).
 fn unfinished(source: &HookSourceId, reason: &str) -> String {
     format!("Hook {source} did not finish: {reason}")
 }
 
-/// What one `UserPromptSubmit` run does to the entry's input (A.4, A.5).
 enum PromptDecision {
-    Blocked {
-        message: String,
-    },
+    Blocked { message: String },
     Context(String),
-    /// The run failed and its `onFailure` is `continue`: the input proceeds
-    /// without it, and the caller is told why.
     Unfinished(String),
     None,
 }
@@ -789,8 +696,6 @@ fn prompt_decision(handler: &HookHandler, run: &HookRun) -> PromptDecision {
     };
     match &run.result {
         HookResult::Blocked { reason } => blocked(reason),
-        // A failed run follows the run's own `onFailure` (A.5); its
-        // diagnostic carries the bounded stderr excerpt (§7).
         HookResult::Failed { .. } if run.on_failure == OnFailure::Block => {
             PromptDecision::Blocked {
                 message: format!("Hook {} did not finish", handler.source),
@@ -827,38 +732,29 @@ fn prompt_decision(handler: &HookHandler, run: &HookRun) -> PromptDecision {
     }
 }
 
-/// The text a hook's own reason is shown as (§3.3, A.6.1).
 fn hook_message(source: &HookSourceId, reason: &str) -> String {
     format!("Hook {}: {}", source, reason.trim())
 }
 
-/// The advice one `PreToolUse` run gives (A.4, A.5). A deny's or ask's
-/// reason is bounded per A.4 and reads like a prompt block's message.
-fn advice_of(run: &HookRun) -> ToolAdviceReply {
+fn advice_of(run: &HookRun) -> AdviceReply {
     let named = |reason: &str| hook_message(&run.source, &capped(reason).unwrap_or_default());
     match &run.result {
-        // Exit 2 is the event's blocking result (A.4): a deny, with the
-        // bounded stderr as its reason.
-        HookResult::Blocked { reason } => ToolAdviceReply::Deny {
+        HookResult::Blocked { reason } => AdviceReply::Deny {
             reason: named(reason),
         },
-        // A failure, timeout or cancellation follows the run's `onFailure`
-        // (A.5): `block` denies, `continue` has no opinion.
-        HookResult::Failed { .. } if run.on_failure == OnFailure::Block => ToolAdviceReply::Deny {
+        HookResult::Failed { .. } if run.on_failure == OnFailure::Block => AdviceReply::Deny {
             reason: format!("Hook {} did not finish", run.source),
         },
-        HookResult::Failed { .. } => ToolAdviceReply::None,
+        HookResult::Failed { .. } => AdviceReply::None,
         HookResult::Success { stdout } => {
             let trimmed = stdout.trim();
             if trimmed.is_empty() {
-                return ToolAdviceReply::None;
+                return AdviceReply::None;
             }
             let Ok(Value::Object(object)) = serde_json::from_str::<Value>(trimmed) else {
-                return ToolAdviceReply::None;
+                return AdviceReply::None;
             };
             report_ignored_fields(&object);
-            // A.4 reads the permission decision first; the legacy `decision`
-            // field answers only when it names no permission decision.
             let reason = object
                 .get("hookSpecificOutput")
                 .and_then(|output| output.get("permissionDecisionReason"))
@@ -869,16 +765,16 @@ fn advice_of(run: &HookRun) -> ToolAdviceReply {
                 .and_then(|output| output.get("permissionDecision"))
                 .and_then(Value::as_str);
             match specific {
-                Some("deny") => ToolAdviceReply::Deny {
+                Some("deny") => AdviceReply::Deny {
                     reason: named(reason),
                 },
-                Some("ask") => ToolAdviceReply::Ask {
+                Some("ask") => AdviceReply::Ask {
                     reason: named(reason),
                 },
-                Some("allow") => ToolAdviceReply::Allow,
-                Some("defer") => ToolAdviceReply::None,
+                Some("allow") => AdviceReply::Allow,
+                Some("defer") => AdviceReply::None,
                 _ => match object.get("decision").and_then(Value::as_str) {
-                    Some("block") => ToolAdviceReply::Deny {
+                    Some("block") => AdviceReply::Deny {
                         reason: named(
                             object
                                 .get("reason")
@@ -886,31 +782,14 @@ fn advice_of(run: &HookRun) -> ToolAdviceReply {
                                 .unwrap_or_default(),
                         ),
                     },
-                    Some("approve") => ToolAdviceReply::Allow,
-                    _ => ToolAdviceReply::None,
+                    Some("approve") => AdviceReply::Allow,
+                    _ => AdviceReply::None,
                 },
             }
         }
     }
 }
 
-/// The `PreToolUse` advice HooksBranch registers with the branch's Permission
-/// (A.6.1).
-struct HookAdvice {
-    branch: Arc<Branch>,
-}
-impl AdviseTool for HookAdvice {
-    fn advise(
-        &self,
-        request: ToolAdviceRequest,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, ToolAdviceReply> {
-        Box::pin(async move { self.branch.advise(&request, &cancel).await })
-    }
-}
-
-/// Output fields this build knows and ignores, at the top level or under
-/// `hookSpecificOutput` (A.4).
 const IGNORED_OUTPUT: [&str; 10] = [
     "updatedInput",
     "updatedPermissions",
@@ -924,8 +803,6 @@ const IGNORED_OUTPUT: [&str; 10] = [
     "sessionTitle",
 ];
 
-/// Names the ignored fields a handler's output carried, so a hook written for
-/// another product can tell which parts did nothing (A.4, §7).
 fn report_ignored_fields(object: &serde_json::Map<String, Value>) {
     let named_in = |object: &serde_json::Map<String, Value>| {
         IGNORED_OUTPUT
@@ -945,14 +822,10 @@ fn report_ignored_fields(object: &serde_json::Map<String, Value>) {
     }
 }
 
-/// The decision a `PermissionRequest` run asks for (A.4, A.5).
 fn permission_decision(run: &HookRun) -> Option<ApprovalDecision> {
     let stdout = match &run.result {
         HookResult::Success { stdout } => stdout,
-        // Exit 2 is ignored for this event (A.4).
         HookResult::Blocked { .. } => return None,
-        // A failure, timeout or cancellation is the handler's `onFailure`:
-        // `block` denies and `continue` has no opinion (A.5).
         HookResult::Failed { .. } => {
             return (run.on_failure == OnFailure::Block).then_some(ApprovalDecision::Deny);
         }
@@ -971,17 +844,17 @@ fn permission_decision(run: &HookRun) -> Option<ApprovalDecision> {
     }
 }
 
-/// `UserPromptSubmit` registered with the Session's `submitChecks` (A.6.2).
 struct PromptSubmitCheck {
     runtime: Arc<HooksRuntime>,
 }
-impl CheckSubmission for PromptSubmitCheck {
-    fn check(
+impl PromptSubmitCheck {
+    async fn check(
         &self,
         request: SubmitCheckRequest,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, SubmitCheckReply> {
-        Box::pin(async move { self.runtime.submit_check(&request, &cancel).await })
+        cancelled: CheckCancelled,
+    ) -> Result<SubmitCheckReply, HostError> {
+        let cancel = cancelled.token();
+        self.runtime.submit_check(&request, &cancel).await
     }
 }
 
@@ -1051,10 +924,13 @@ impl DynPlugin for HooksSessionPlugin {
                 closing.tasks.wait().await;
                 Ok(())
             })?;
-            let check = PromptSubmitCheck {
+            let check = Arc::new(PromptSubmitCheck {
                 runtime: runtime.clone(),
-            };
-            checks.register(ctx, "hooks", Arc::new(check))?;
+            });
+            checks.register(ctx, "hooks".to_owned(), move |request, cancelled| {
+                let check = check.clone();
+                Box::pin(async move { check.check(request, cancelled).await })
+            })?;
             ctx.provide_at(self.runtime.clone(), runtime)?;
             Ok(Effect::Done)
         })
@@ -1062,8 +938,15 @@ impl DynPlugin for HooksSessionPlugin {
 }
 
 enum Job {
-    ToolResults { trigger: u64, data: ToolResultData },
-    Stop { trigger: u64, start: Option<u64> },
+    ToolResults {
+        trigger: u64,
+        data: ToolResultData,
+        bound: Vec<ToolDefinition>,
+    },
+    Stop {
+        trigger: u64,
+        start: Option<u64>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1081,37 +964,73 @@ struct View {
     started: bool,
 }
 
-/// The migration alias a pasted Claude or Codex matcher selects (G.2).
 fn alias(
     name: &str,
     risk: Option<&str>,
     server: Option<&str>,
     original: Option<&str>,
-) -> Option<String> {
+) -> Vec<String> {
     if let (Some(server), Some(original)) = (server, original) {
-        return Some(format!("mcp__{server}__{original}"));
+        return vec![
+            format!("mcp__{server}__{original}"),
+            crate::mcp_names::legacy(server, original),
+        ];
     }
     match (name, risk) {
-        (_, Some("execute_process")) => Some("Bash".into()),
-        ("read", _) => Some("Read".into()),
-        ("write", _) => Some("Write".into()),
-        ("edit", _) => Some("Edit".into()),
-        ("glob", _) => Some("Glob".into()),
-        ("grep", _) => Some("Grep".into()),
-        _ => None,
+        (_, Some("execute_process")) => vec!["Bash".into()],
+        ("read", _) => vec!["Read".into()],
+        ("write", _) => vec!["Write".into()],
+        ("edit", _) => vec!["Edit".into()],
+        ("glob", _) => vec!["Glob".into()],
+        ("grep", _) => vec!["Grep".into()],
+        _ => Vec::new(),
     }
 }
 
-/// The branch's live approval runs, by approval id. `fold` registers a run
-/// before its task starts; the live answer or cancellation then cancels the
-/// token here, and the task checks it before starting any command.
+fn tool_aliases<'a>(
+    tools: impl IntoIterator<Item = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>)>,
+    selected: impl Fn(&str, &str, &str) -> bool,
+) -> HashMap<String, Vec<String>> {
+    let mut declarations = Vec::new();
+    let mut seen = HashSet::new();
+    for tool in tools {
+        if seen.insert(tool.0) {
+            declarations.push(tool);
+        }
+    }
+    let mut owners: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
+    for (name, _, server, original) in &declarations {
+        if let (Some(server), Some(original)) = (server, original) {
+            owners.entry((server, original)).or_default().insert(name);
+        }
+    }
+    declarations
+        .into_iter()
+        .filter_map(|(name, risk, server, original)| {
+            if let (Some(server), Some(original)) = (server, original)
+                && owners
+                    .get(&(server, original))
+                    .is_some_and(|owners| owners.len() > 1)
+            {
+                return None;
+            }
+            if let (Some(server), Some(original)) = (server, original)
+                && !selected(name, server, original)
+            {
+                return None;
+            }
+            let values = alias(name, risk, server, original);
+            (!values.is_empty()).then(|| (name.to_owned(), values))
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct Pending {
     tokens: Mutex<HashMap<String, CancellationToken>>,
 }
 
 impl Pending {
-    /// Registers a live run and returns its token.
     fn register(&self, approval_id: &str, parent: &CancellationToken) -> CancellationToken {
         let cancel = parent.child_token();
         self.tokens
@@ -1121,12 +1040,10 @@ impl Pending {
         cancel
     }
 
-    /// Ends a run; the token cannot cancel anything once its task is done.
     fn finish(&self, approval_id: &str) {
         self.tokens.lock().unwrap().remove(approval_id);
     }
 
-    /// Cancels a live run when its answer or cancellation is folded.
     fn cancel(&self, approval_id: &str) {
         if let Some(cancel) = self.tokens.lock().unwrap().remove(approval_id) {
             cancel.cancel();
@@ -1138,16 +1055,15 @@ struct Branch {
     runtime: Arc<HooksRuntime>,
     timeline: Arc<Timeline>,
     approval: Arc<Approval>,
+    binding: Arc<ToolBinding>,
     registry: Arc<ToolRegistry>,
     dispatcher: Arc<Dispatcher>,
     lifecycle: Arc<BranchLifecycle>,
     branch_id: String,
     view: Mutex<View>,
     jobs: mpsc::UnboundedSender<Job>,
-    /// Commands answering an approval, by approval id.
     pending: Pending,
     cancel: CancellationToken,
-    /// The part's task tracker: the drain loop and each approval's commands.
     tasks: TaskTracker,
 }
 
@@ -1155,7 +1071,7 @@ impl Branch {
     async fn aliases(
         &self,
         through: u64,
-    ) -> dim_agent_runtime::Result<Option<HashMap<String, String>>> {
+    ) -> dim_agent_runtime::Result<Option<HashMap<String, Vec<String>>>> {
         let reply = self
             .timeline
             .query(TimelineQuery {
@@ -1218,7 +1134,7 @@ impl Branch {
             } => Some(value),
             _ => unreachable!("optional tool alias string"),
         };
-        let mut aliases = HashMap::new();
+        let mut tools = Vec::new();
         for (((name, risk), server), original) in
             names.into_iter().zip(risks).zip(servers).zip(originals)
         {
@@ -1228,39 +1144,210 @@ impl Branch {
             else {
                 unreachable!("tool name")
             };
-            if let Some(value) = alias(
-                &name,
-                text(risk).as_deref(),
-                text(server).as_deref(),
-                text(original).as_deref(),
-            ) {
-                aliases.insert(name, value);
-            }
+            tools.push((name, text(risk), text(server), text(original)));
         }
-        Ok(Some(aliases))
+        Ok(Some(tool_aliases(
+            tools.iter().map(|(name, risk, server, original)| {
+                (
+                    name.as_str(),
+                    risk.as_deref(),
+                    server.as_deref(),
+                    original.as_deref(),
+                )
+            }),
+            |name, server, original| self.binding.origin_selects(server, original, name),
+        )))
     }
 
-    fn alias(&self, aliases: &Option<HashMap<String, String>>, name: &str) -> Option<String> {
+    async fn bound_aliases(
+        &self,
+        request_id: &str,
+        through: u64,
+        bound: &[ToolDefinition],
+    ) -> dim_agent_runtime::Result<Option<HashMap<String, Vec<String>>>> {
+        let reply = self
+            .timeline
+            .query(TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: None,
+                through: Some(through),
+                include_publishing: true,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::And {
+                        conditions: vec![
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "kind".into(),
+                                },
+                                values: vec!["model/call".into()],
+                            },
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "data.request_id".into(),
+                                },
+                                values: vec![request_id.into()],
+                            },
+                        ],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: ["data.request.tools", "data.configuration"]
+                            .map(String::from)
+                            .to_vec(),
+                    },
+                    group_by: vec![],
+                    pick: Some(QueryPick::Last),
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::MIN,
+                    after: None,
+                }),
+            })
+            .await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("bound request declarations")
+        };
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let [tools, configuration] = <[_; 2]>::try_from(row.values).expect("two request fields");
+        let tools: Option<Vec<ToolDefinition>> = match tools {
+            QueryValue::Missing => None,
+            QueryValue::Value { value } => {
+                serde_json::from_value(value).expect("request tools follow their event contract")
+            }
+            QueryValue::Elements { .. } => unreachable!("request tools are one array"),
+        };
+        let configuration: Option<PromptReference> = match configuration {
+            QueryValue::Missing => None,
+            QueryValue::Value { value } => serde_json::from_value(value)
+                .expect("the configuration reference follows its event contract"),
+            QueryValue::Elements { .. } => unreachable!("one configuration reference"),
+        };
+        let declared = match configuration {
+            Some(configuration) => self.configured_tools(&configuration, through).await?,
+            None => None,
+        };
+        fn fields(tool: &ToolDefinition) -> (&str, Option<&str>, Option<&str>, Option<&str>) {
+            (
+                tool.name.as_str(),
+                tool.risk.as_deref(),
+                tool.metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.mcp_server_id.as_deref()),
+                tool.metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.mcp_original_tool_name.as_deref()),
+            )
+        }
+        Ok(Some(tool_aliases(
+            tools
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(fields)
+                .chain(bound.iter().map(fields))
+                .chain(declared.as_deref().unwrap_or_default().iter().map(fields)),
+            |name, server, original| match self.binding.legacy_alias(request_id, name) {
+                crate::mcp_names::LegacyAlias::Unique(_) => true,
+                crate::mcp_names::LegacyAlias::Ambiguous(_) => false,
+                crate::mcp_names::LegacyAlias::None => {
+                    self.binding.origin_selects(server, original, name)
+                }
+            },
+        )))
+    }
+
+    async fn configured_tools(
+        &self,
+        configuration: &PromptReference,
+        through: u64,
+    ) -> dim_agent_runtime::Result<Option<Vec<ToolDefinition>>> {
+        let reply = self
+            .timeline
+            .query(TimelineQuery {
+                scope: TimelineQueryScope::Chain,
+                from: None,
+                through: Some(through),
+                include_publishing: false,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::And {
+                        conditions: vec![
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "kind".into(),
+                                },
+                                values: vec!["context/configured".into()],
+                            },
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "data.revision".into(),
+                                },
+                                values: vec![configuration.revision.clone().into()],
+                            },
+                        ],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: vec!["data.settings.tools".into()],
+                    },
+                    group_by: vec![],
+                    pick: Some(QueryPick::Last),
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::MIN,
+                    after: None,
+                }),
+            })
+            .await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("configured tool declarations")
+        };
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let Some(QueryValue::Value { value }) = row.values.into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_value(value).expect("configured tools follow their event contract"))
+    }
+
+    async fn tool_aliases(
+        &self,
+        request_id: Option<&str>,
+        trigger: u64,
+        bound: &[ToolDefinition],
+    ) -> dim_agent_runtime::Result<Option<HashMap<String, Vec<String>>>> {
+        if let Some(request_id) = request_id
+            && let Some(aliases) = self.bound_aliases(request_id, trigger, bound).await?
+        {
+            return Ok(Some(aliases));
+        }
+        self.aliases(trigger).await
+    }
+
+    fn alias(&self, aliases: &Option<HashMap<String, Vec<String>>>, name: &str) -> Vec<String> {
         if let Some(aliases) = aliases {
-            return aliases.get(name).cloned();
+            return aliases.get(name).cloned().unwrap_or_default();
         }
         self.registry
-            .fixed(name)
-            .or_else(|| self.registry.contributed(name))
-            .and_then(|tool| {
+            .declarations()
+            .tools
+            .into_iter()
+            .find(|tool| tool.name == name)
+            .map(|tool| {
                 alias(
-                    &tool.definition.name,
-                    tool.definition.risk.as_deref(),
-                    tool.definition
-                        .metadata
+                    &tool.name,
+                    tool.risk.as_deref(),
+                    tool.metadata
                         .as_ref()
                         .and_then(|m| m.mcp_server_id.as_deref()),
-                    tool.definition
-                        .metadata
+                    tool.metadata
                         .as_ref()
                         .and_then(|m| m.mcp_original_tool_name.as_deref()),
                 )
             })
+            .unwrap_or_default()
     }
 
     async fn session_started(&self, through: u64) -> dim_agent_runtime::Result<bool> {
@@ -1640,6 +1727,16 @@ impl Branch {
     }
 
     fn fold(self: &Arc<Self>, event: &AgentEvent) {
+        let bound = match &event.kind {
+            EventKind::ToolResult(data) => self.binding.bound_definitions(&data.request_id).ok(),
+            EventKind::ApprovalRequest(data) => match &data.source {
+                BranchSource::Tool { request_id, .. } => {
+                    self.binding.bound_definitions(request_id).ok()
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let mut view = self.view.lock().unwrap();
         view.last = event.sequence;
         let job = match &event.kind {
@@ -1666,6 +1763,7 @@ impl Branch {
             EventKind::ToolResult(data) => Some(Job::ToolResults {
                 trigger: event.sequence,
                 data: data.clone(),
+                bound: bound.unwrap_or_default(),
             }),
             EventKind::ApprovalRespond(data) => {
                 self.pending.cancel(&data.approval_id);
@@ -1680,18 +1778,19 @@ impl Branch {
                 let owner = self.clone();
                 let data = data.clone();
                 let trigger = event.sequence;
+                let bound = bound.unwrap_or_default();
                 self.tasks.spawn(async move {
                     let id = data.approval_id.clone();
                     if !owner.lifecycle.activated().await {
                         owner.pending.finish(&id);
                         return;
                     }
-                    let result = owner.approval(data, trigger, cancel).await;
+                    let result = owner.approval(data, trigger, cancel, bound).await;
                     owner.pending.finish(&id);
                     if let Err(error) = result
                         && !owner.cancel.is_cancelled()
                     {
-                        owner.dispatcher.fail(error);
+                        owner.dispatcher.fail(error.into());
                     }
                 });
                 None
@@ -1715,13 +1814,17 @@ impl Branch {
                 },
             };
             let result = match job {
-                Job::ToolResults { trigger, data } => self.post_tools(trigger, data).await,
+                Job::ToolResults {
+                    trigger,
+                    data,
+                    bound,
+                } => self.post_tools(trigger, data, &bound).await,
                 Job::Stop { trigger, start } => self.stop(trigger, start).await,
             };
             if let Err(error) = result
                 && !self.cancel.is_cancelled()
             {
-                self.dispatcher.fail(error);
+                self.dispatcher.fail(error.into());
                 return;
             }
         }
@@ -1741,7 +1844,7 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return Ok(());
         };
-        let matching = handlers(&snapshot, HookEvent::SessionStart, None, None);
+        let matching = handlers(&snapshot, HookEvent::SessionStart, None, &[]);
         if matching.is_empty() || self.session_started(trigger).await? {
             return Ok(());
         }
@@ -1778,18 +1881,76 @@ impl Branch {
         Ok(())
     }
 
+    async fn tool_result_tags(
+        &self,
+        trigger: u64,
+    ) -> dim_agent_runtime::Result<Option<Vec<String>>> {
+        let reply = self
+            .timeline
+            .query(TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: Some(TimelinePosition {
+                    branch_id: self.branch_id.clone(),
+                    sequence: trigger,
+                }),
+                through: Some(trigger),
+                include_publishing: true,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::In {
+                        value: QueryOperand::Field {
+                            path: "kind".into(),
+                        },
+                        values: vec!["step/tool-result".into()],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: vec!["tags".into()],
+                    },
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::MIN,
+                    after: None,
+                }),
+            })
+            .await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("tool-result envelope tags")
+        };
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        match row.values.into_iter().next() {
+            Some(QueryValue::Missing) | None => Ok(None),
+            Some(QueryValue::Value {
+                value: Value::Array(tags),
+            }) => Ok(Some(
+                tags.into_iter()
+                    .filter_map(|tag| tag.as_str().map(str::to_owned))
+                    .collect(),
+            )),
+            _ => unreachable!("tool-result envelope tags"),
+        }
+    }
+
     async fn post_tools(
         self: &Arc<Self>,
         trigger: u64,
         data: ToolResultData,
+        bound: &[ToolDefinition],
     ) -> dim_agent_runtime::Result<()> {
         let Some(call_event_id) = data.call_event_id else {
             return Ok(());
         };
+        let tags = self.tool_result_tags(trigger).await?;
         let results: Vec<_> = data
             .results
             .into_iter()
-            .filter(|item| !crate::tool_executor::is_reload_settled(&item.result))
+            .filter(|item| {
+                crate::tool_executor::SettlementDisposition::of(tags.as_deref(), &item.call_id)
+                    .is_none()
+            })
             .collect();
         if results.is_empty() {
             return Ok(());
@@ -1797,8 +1958,8 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return Ok(());
         };
-        let success = !handlers(&snapshot, HookEvent::PostToolUse, None, None).is_empty();
-        let failure = !handlers(&snapshot, HookEvent::PostToolUseFailure, None, None).is_empty();
+        let success = !handlers(&snapshot, HookEvent::PostToolUse, None, &[]).is_empty();
+        let failure = !handlers(&snapshot, HookEvent::PostToolUseFailure, None, &[]).is_empty();
         if !results.iter().any(|item| {
             if item.result.is_error == Some(true) {
                 failure
@@ -1859,7 +2020,9 @@ impl Branch {
             .into_iter()
             .map(|call| (call.id, (call.name, call.input)))
             .collect();
-        let aliases = self.aliases(trigger).await?;
+        let aliases = self
+            .tool_aliases(Some(&data.request_id), trigger, bound)
+            .await?;
         let mut blocks = Vec::new();
         for item in results {
             let Some((name, input)) = calls.remove(&item.call_id) else {
@@ -1871,7 +2034,7 @@ impl Branch {
                 HookEvent::PostToolUse
             };
             let alias = self.alias(&aliases, &name);
-            let matching = handlers(&snapshot, event, Some(&name), alias.as_deref());
+            let matching = handlers(&snapshot, event, Some(&name), &alias);
             if matching.is_empty() {
                 continue;
             }
@@ -1923,7 +2086,7 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return Ok(());
         };
-        let matching = handlers(&snapshot, HookEvent::Stop, None, None);
+        let matching = handlers(&snapshot, HookEvent::Stop, None, &[]);
         if matching.is_empty() {
             return Ok(());
         }
@@ -1937,16 +2100,16 @@ impl Branch {
         let runs = self.runtime.run(&matching, &payload, &self.cancel).await;
         let outputs: Vec<StopOutput> = runs.iter().map(stop_output).collect();
         for (run, output) in runs.iter().zip(&outputs) {
-            if output.blocked && output.reason.is_none() {
+            if matches!(output.decision, StopDecision::Block { reason: None }) {
                 tracing::warn!(source = %run.source, event = HookEvent::Stop.name(), "Stop block carried no reason; it writes no follow-up");
             }
         }
         let mut parts: Vec<String> = outputs
             .iter()
-            .filter_map(|out| out.reason.clone())
+            .filter_map(|out| out.block_reason().map(str::to_owned))
             .collect();
         if parts.is_empty() {
-            if !outputs.iter().any(|out| out.blocked)
+            if !outputs.iter().any(StopOutput::is_blocked)
                 && outputs.iter().any(|out| out.context.is_some())
             {
                 tracing::info!("Stop context ignored: no handler blocked");
@@ -1971,6 +2134,7 @@ impl Branch {
         data: ApprovalRequestData,
         trigger: u64,
         cancel: CancellationToken,
+        bound: Vec<ToolDefinition>,
     ) -> dim_agent_runtime::Result<()> {
         if cancel.is_cancelled() {
             return Ok(());
@@ -1979,25 +2143,27 @@ impl Branch {
             return Ok(());
         };
         if cancel.is_cancelled()
-            || (handlers(&snapshot, HookEvent::PermissionRequest, None, None).is_empty()
-                && handlers(&snapshot, HookEvent::Notification, None, None).is_empty())
+            || (handlers(&snapshot, HookEvent::PermissionRequest, None, &[]).is_empty()
+                && handlers(&snapshot, HookEvent::Notification, None, &[]).is_empty())
         {
             return Ok(());
         }
-        let aliases = self.aliases(trigger).await?;
+        let request_id = match &data.source {
+            BranchSource::Tool { request_id, .. } => Some(request_id.as_str()),
+            _ => None,
+        };
+        let aliases = self.tool_aliases(request_id, trigger, &bound).await?;
         let alias = self.alias(&aliases, &data.call.name);
         let runs = approval_point(
             &self.runtime,
             &self.branch_id,
-            alias.as_deref(),
+            &alias,
             &data,
             &cancel,
             &snapshot,
         )
         .await;
         let Some(runs) = runs else { return Ok(()) };
-        // A cancelled point responds nothing: the request was answered or
-        // `approval/cancelled` was consumed while its commands ran (A.5).
         if cancel.is_cancelled() {
             return Ok(());
         }
@@ -2013,28 +2179,31 @@ impl Branch {
             },
         );
         if let Some(decision) = decision {
-            let _ = self.approval.respond(&data.approval_id, decision).await;
+            let _ = self
+                .approval
+                .decide(DecideRequest::new(data.approval_id.clone(), decision))
+                .await;
         }
         Ok(())
     }
 
-    /// `PreToolUse` for one admission (§3.1): the matching handlers run
-    /// concurrently and combine in catalog order (A.5). The branch's unload
-    /// drops a pending advice as none and terminates its commands (§1).
-    async fn advise(
-        self: &Arc<Self>,
-        request: &ToolAdviceRequest,
-        cancel: &CancellationToken,
-    ) -> Result<ToolAdviceReply, HostError> {
+    async fn advise(self: &Arc<Self>, request: &AdviceRequest) -> Result<AdviceReply, HostError> {
         let trigger = self.view.lock().unwrap().last;
         let Some(snapshot) = self.runtime.snapshot().await else {
-            return Ok(ToolAdviceReply::None);
+            return Ok(AdviceReply::None);
         };
-        if handlers(&snapshot, HookEvent::PreToolUse, None, None).is_empty() {
-            return Ok(ToolAdviceReply::None);
+        if handlers(&snapshot, HookEvent::PreToolUse, None, &[]).is_empty() {
+            return Ok(AdviceReply::None);
         }
+        let request_id = match &request.source {
+            BranchSource::Tool { request_id, .. } => Some(request_id.as_str()),
+            _ => None,
+        };
+        let bound = request_id
+            .and_then(|request_id| self.binding.bound_definitions(request_id).ok())
+            .unwrap_or_default();
         let aliases = self
-            .aliases(trigger)
+            .tool_aliases(request_id, trigger, &bound)
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
         let alias = self.alias(&aliases, &request.call.name);
@@ -2042,10 +2211,10 @@ impl Branch {
             &snapshot,
             HookEvent::PreToolUse,
             Some(&request.call.name),
-            alias.as_deref(),
+            &alias,
         );
         if matching.is_empty() {
-            return Ok(ToolAdviceReply::None);
+            return Ok(AdviceReply::None);
         }
         let mut payload = self.runtime.payload(HookEvent::PreToolUse, &self.branch_id);
         payload.insert("tool_name".into(), Value::String(request.call.name.clone()));
@@ -2061,8 +2230,8 @@ impl Branch {
             "permission_decision".into(),
             Value::String(
                 match request.decision {
-                    AdmissionDecision::Allow => "allow",
-                    AdmissionDecision::Ask => "ask",
+                    Decision::Allow => "allow",
+                    _ => "ask",
                 }
                 .into(),
             ),
@@ -2080,15 +2249,14 @@ impl Branch {
                 _ = self.runtime.cancel.cancelled() => {}
             }
         };
-        let token = cancel.child_token();
-        // A.6.1's reload row: a `PreToolUse` advice withdrawn mid-call is
-        // dropped and counts as `none`, so this point settles nothing.
+        let token = self.cancel.child_token();
+        let _drop = token.clone().drop_guard();
         let mut run =
             Box::pin(
                 self.runtime
                     .run_ordered(&matching, &payload, &token, None, |_, run| {
                         let advice = advice_of(run);
-                        (matches!(advice, ToolAdviceReply::Deny { .. }), advice)
+                        (matches!(advice, AdviceReply::Deny { .. }), advice)
                     }),
             );
         let replies = tokio::select! {
@@ -2099,23 +2267,23 @@ impl Branch {
         let Some(replies) = replies else {
             token.cancel();
             let _ = run.await;
-            return Ok(ToolAdviceReply::None);
+            return Ok(AdviceReply::None);
         };
         let (mut ask, mut allow) = (None, false);
         for reply in replies {
             match reply {
-                ToolAdviceReply::Deny { reason } => return Ok(ToolAdviceReply::Deny { reason }),
-                ToolAdviceReply::Ask { reason } => {
+                AdviceReply::Deny { reason } => return Ok(AdviceReply::Deny { reason }),
+                AdviceReply::Ask { reason } => {
                     ask.get_or_insert(reason);
                 }
-                ToolAdviceReply::Allow => allow = true,
-                ToolAdviceReply::None => {}
+                AdviceReply::Allow => allow = true,
+                AdviceReply::None => {}
             }
         }
         Ok(match ask {
-            Some(reason) => ToolAdviceReply::Ask { reason },
-            None if allow => ToolAdviceReply::Allow,
-            None => ToolAdviceReply::None,
+            Some(reason) => AdviceReply::Ask { reason },
+            None if allow => AdviceReply::Allow,
+            None => AdviceReply::None,
         })
     }
 
@@ -2166,14 +2334,10 @@ impl Branch {
     }
 }
 
-/// The commands of a live `PermissionRequest` point. `None` when the
-/// request's answer or cancellation was folded first: `fold` registers the
-/// token before the task starts, and a cancelled token starts no command even
-/// though the task was already spawned.
 async fn approval_point(
     runtime: &Arc<HooksRuntime>,
     branch_id: &str,
-    alias: Option<&str>,
+    aliases: &[String],
     data: &ApprovalRequestData,
     cancel: &CancellationToken,
     snapshot: &HookSourcesSnapshot,
@@ -2202,7 +2366,7 @@ async fn approval_point(
         fields.push(("turn_id".to_owned(), Value::String(turn_id.clone())));
     }
 
-    let noticed = handlers(snapshot, HookEvent::Notification, Some(&name), alias);
+    let noticed = handlers(snapshot, HookEvent::Notification, Some(&name), aliases);
     if !noticed.is_empty() {
         let mut payload = runtime.payload(HookEvent::Notification, branch_id);
         for (key, value) in &fields {
@@ -2220,7 +2384,7 @@ async fn approval_point(
         });
     }
 
-    let asking = handlers(snapshot, HookEvent::PermissionRequest, Some(&name), alias);
+    let asking = handlers(snapshot, HookEvent::PermissionRequest, Some(&name), aliases);
     if asking.is_empty() {
         return None;
     }
@@ -2248,6 +2412,7 @@ pub struct HooksBranchPlugin {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     approval: Key<Approval>,
+    binding: Key<ToolBinding>,
     permission: Key<Permission>,
     lifecycle: Key<BranchLifecycle>,
     registry: Key<ToolRegistry>,
@@ -2259,6 +2424,7 @@ impl HooksBranchPlugin {
             timeline: names.key()?,
             dispatcher: names.key()?,
             approval: names.key()?,
+            binding: names.key()?,
             permission: names.key()?,
             lifecycle: names.key()?,
             registry: names.key()?,
@@ -2275,6 +2441,7 @@ impl DynPlugin for HooksBranchPlugin {
             self.timeline.erase(),
             self.dispatcher.erase(),
             self.approval.erase(),
+            self.binding.erase(),
             self.permission.erase(),
             self.lifecycle.erase(),
             self.registry.erase(),
@@ -2286,6 +2453,7 @@ impl DynPlugin for HooksBranchPlugin {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let approval = ctx.require_at(&self.approval)?;
+            let binding = ctx.require_at(&self.binding)?;
             let permission = ctx.require_at(&self.permission)?;
             let _lifecycle = ctx.require_at(&self.lifecycle)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
@@ -2296,10 +2464,11 @@ impl DynPlugin for HooksBranchPlugin {
                 runtime,
                 timeline,
                 approval,
+                binding,
                 registry,
                 dispatcher: dispatcher.clone(),
                 lifecycle: lifecycle.clone(),
-                branch_id: lifecycle.branch_id().clone(),
+                branch_id: lifecycle.identity().branch_id,
                 view: Mutex::new(View::default()),
                 jobs: sender,
                 pending: Pending::default(),
@@ -2336,13 +2505,16 @@ impl DynPlugin for HooksBranchPlugin {
                 closing.wait().await;
                 Ok(())
             })?;
-            permission.register_advice(
-                ctx,
-                "hooks",
-                Arc::new(HookAdvice {
-                    branch: branch.clone(),
-                }),
-            )?;
+            let advised = branch.clone();
+            permission.advise(ctx, "hooks".into(), move |request| {
+                let branch = advised.clone();
+                Box::pin(async move {
+                    branch
+                        .advise(&request)
+                        .await
+                        .map_err(|error| rutis::Error::msg(error.to_string()))
+                })
+            })?;
             let owner = branch.clone();
             tracker.spawn(async move {
                 if !lifecycle.activated().await {
@@ -2350,7 +2522,7 @@ impl DynPlugin for HooksBranchPlugin {
                 }
                 if let Err(error) = owner.start_session().await {
                     if !owner.cancel.is_cancelled() {
-                        owner.dispatcher.fail(error);
+                        owner.dispatcher.fail(error.into());
                     }
                     return;
                 }
@@ -2371,24 +2543,20 @@ mod tests {
     use dim_agent_types::ApprovalCallData;
     use std::path::PathBuf;
 
-    /// §7: a failed run's diagnostic carries a bounded standard-error
-    /// excerpt and nothing of the standard output or the payload.
     #[test]
     fn a_failure_keeps_a_bounded_stderr_excerpt() {
-        let long = vec![b'x'; STDERR_LIMIT * 2];
+        let long = vec![b'x'; STDERR_LIMIT_BYTES * 2];
         let HookResult::Failed { reason, stderr } = failed("exited with 1", &long) else {
             panic!("a failure");
         };
         assert_eq!(reason, "exited with 1");
-        assert_eq!(stderr.len(), STDERR_LIMIT);
+        assert_eq!(stderr.len(), STDERR_LIMIT_BYTES);
         let HookResult::Failed { stderr, .. } = failed("exited with 1", b"denied\n") else {
             panic!("a failure");
         };
         assert_eq!(stderr, "denied\n");
     }
 
-    /// A.3's exit-0 row: stdout that is not one JSON object is plain text,
-    /// and for `UserPromptSubmit` plain text is prompt context.
     #[test]
     fn a_json_array_on_stdout_is_prompt_context() {
         let handler = HookHandler {
@@ -2414,9 +2582,6 @@ mod tests {
         assert_eq!(context, "[\"bonus\"]");
     }
 
-    /// A.4's Exit 2 column: at `SessionStart` and `Notification`, exit 2 is a
-    /// failure, so the run is the one `report` logs, carrying the stderr
-    /// excerpt, and contributes no block.
     #[cfg(unix)]
     #[tokio::test]
     async fn exit_two_is_a_failure_at_session_start_and_notification() {
@@ -2432,7 +2597,7 @@ mod tests {
             )
             .await;
             let snapshot = runtime.snapshot().await.expect("the sources");
-            let matching = handlers(&snapshot, event, None, None);
+            let matching = handlers(&snapshot, event, None, &[]);
             assert_eq!(matching.len(), 1, "{} matched no handler", event.name());
             let run = HookRun {
                 result: runtime
@@ -2457,11 +2622,6 @@ mod tests {
         }
     }
 
-    /// Hooks §1 and A.5's reload row, at the process-start boundary: a gate
-    /// cancelled once the spec is built ends the run instead of starting its
-    /// command. The run is awaited to its end, so unlike a run the point
-    /// drops, a started command would finish and leave its marker; the
-    /// marker decides whether one started.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_unloaded_prompt_run_starts_no_command() {
@@ -2476,11 +2636,9 @@ mod tests {
         )
         .await;
         let snapshot = runtime.snapshot().await.expect("the sources");
-        let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, None);
+        let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, &[]);
         assert_eq!(matching.len(), 1, "the prompt handler did not match");
         let handler = &matching[0];
-        // The entry's own token stays live, as it does when only Hooks
-        // unloads: the unload alone has to stop the command.
         let cancel = CancellationToken::new();
         let unload = CancellationToken::new();
         unload.cancel();
@@ -2504,9 +2662,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A.4: a `Stop` block with no reason, exit 2 with an empty stderr or
-    /// `decision: "block"` without a `reason`, is still a block: the point
-    /// names it in a diagnostic and writes no follow-up for it.
     #[test]
     fn a_stop_block_without_a_reason_is_still_a_block() {
         let run = |result: HookResult| HookRun {
@@ -2527,27 +2682,27 @@ mod tests {
         ];
         for result in blocks {
             let output = stop_output(&run(result));
-            assert!(output.blocked, "an empty-reason block was not a block");
-            assert!(output.reason.is_none(), "an empty reason was kept");
+            assert!(output.is_blocked(), "an empty-reason block was not a block");
+            assert!(output.block_reason().is_none(), "an empty reason was kept");
         }
         let context = stop_output(&run(HookResult::Success {
             stdout: "{\"hookSpecificOutput\":{\"additionalContext\":\"note\"}}".into(),
         }));
-        assert!(!context.blocked, "a context-only run counted as a block");
+        assert!(
+            !context.is_blocked(),
+            "a context-only run counted as a block"
+        );
         assert_eq!(context.context.as_deref(), Some("note"));
         let failed = stop_output(&run(HookResult::Failed {
             reason: "exited with 1".into(),
             stderr: String::new(),
         }));
         assert!(
-            !failed.blocked && failed.reason.is_none(),
+            !failed.is_blocked() && failed.block_reason().is_none(),
             "a failure counted as a block"
         );
     }
 
-    /// A.4's `PreToolUse` outcomes: the permission decision, the legacy
-    /// `decision` field, exit 2, and a failure under both `onFailure`s. An
-    /// empty reason keeps the deny and leaves the message's tail empty.
     #[test]
     fn pre_tool_use_outcomes_follow_the_protocol() {
         let run = |result: HookResult, on_failure: OnFailure| HookRun {
@@ -2567,7 +2722,7 @@ mod tests {
                     ),
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::Deny {
+                AdviceReply::Deny {
                     reason: "Hook user: not that file".into(),
                 },
             ),
@@ -2579,7 +2734,7 @@ mod tests {
                     ),
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::Ask {
+                AdviceReply::Ask {
                     reason: "Hook user: check this".into(),
                 },
             ),
@@ -2588,27 +2743,27 @@ mod tests {
                     stdout("{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}"),
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::Allow,
+                AdviceReply::Allow,
             ),
             (
                 run(
                     stdout("{\"hookSpecificOutput\":{\"permissionDecision\":\"defer\"}}"),
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::None,
+                AdviceReply::None,
             ),
             (
                 run(
                     stdout("{\"decision\":\"block\",\"reason\":\"legacy deny\"}"),
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::Deny {
+                AdviceReply::Deny {
                     reason: "Hook user: legacy deny".into(),
                 },
             ),
             (
                 run(stdout("{\"decision\":\"approve\"}"), OnFailure::Continue),
-                ToolAdviceReply::Allow,
+                AdviceReply::Allow,
             ),
             (
                 run(
@@ -2617,7 +2772,7 @@ mod tests {
                     },
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::Deny {
+                AdviceReply::Deny {
                     reason: "Hook user: exit two reason".into(),
                 },
             ),
@@ -2629,7 +2784,7 @@ mod tests {
                     },
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::None,
+                AdviceReply::None,
             ),
             (
                 run(
@@ -2639,7 +2794,7 @@ mod tests {
                     },
                     OnFailure::Block,
                 ),
-                ToolAdviceReply::Deny {
+                AdviceReply::Deny {
                     reason: "Hook user did not finish".into(),
                 },
             ),
@@ -2651,7 +2806,7 @@ mod tests {
                     },
                     OnFailure::Block,
                 ),
-                ToolAdviceReply::Deny {
+                AdviceReply::Deny {
                     reason: "Hook user did not finish".into(),
                 },
             ),
@@ -2663,7 +2818,7 @@ mod tests {
                     },
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::None,
+                AdviceReply::None,
             ),
             (
                 run(
@@ -2673,7 +2828,7 @@ mod tests {
                     ),
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::Deny {
+                AdviceReply::Deny {
                     reason: "Hook user: ".into(),
                 },
             ),
@@ -2683,10 +2838,6 @@ mod tests {
         }
     }
 
-    /// A.4 gives `SessionStart` only `hookSpecificOutput.additionalContext`,
-    /// so a top-level `decision: "block"` with its `reason` is not that
-    /// event's protocol; the `PostToolUse` rows read both. Plain text stays a
-    /// `SessionStart` hook's context (A.3).
     #[test]
     fn a_session_start_hook_reads_only_its_context() {
         let object = "{\"decision\":\"block\",\"reason\":\"blocking reason\",\
@@ -2729,6 +2880,73 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_pretooluse_matcher_selects_by_current_name_or_either_alias() {
+        let legacy = crate::mcp_names::legacy("docs", "lookup/item");
+        let aliases = alias("unused", None, Some("docs"), Some("lookup/item"));
+        let document = |matcher: &str| {
+            serde_json::from_value::<HooksDocument>(serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": matcher,
+                        "hooks": [{"type": "command", "command": "true"}],
+                    }],
+                },
+            }))
+            .unwrap()
+        };
+        let snapshot = |matcher: &str| HookSourcesSnapshot {
+            sources: vec![HookSourceSnapshot {
+                id: HookSourceId::User,
+                path: None,
+                enabled: true,
+                state: HookSourceState::Ok,
+                document: Some(document(matcher)),
+            }],
+        };
+        let name = crate::mcp_names::mint("docs", "docs", "lookup/item");
+        assert!(
+            !handlers(
+                &snapshot(&name),
+                HookEvent::PreToolUse,
+                Some(&name),
+                &aliases
+            )
+            .is_empty(),
+            "the current name matches"
+        );
+        assert!(
+            !handlers(
+                &snapshot("mcp__docs__lookup/item"),
+                HookEvent::PreToolUse,
+                Some(&name),
+                &aliases
+            )
+            .is_empty(),
+            "the Claude spelling matches"
+        );
+        assert!(
+            !handlers(
+                &snapshot(&legacy),
+                HookEvent::PreToolUse,
+                Some(&name),
+                &aliases
+            )
+            .is_empty(),
+            "the former internal name matches"
+        );
+        assert!(
+            handlers(
+                &snapshot("unrelated"),
+                HookEvent::PreToolUse,
+                Some(&name),
+                &aliases
+            )
+            .is_empty(),
+            "an unrelated matcher selects nothing"
+        );
+    }
+
     fn permission_document(marker: &Path) -> HooksDocument {
         serde_json::from_value(serde_json::json!({
             "hooks": {
@@ -2743,8 +2961,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A document with one `UserPromptSubmit` handler whose command writes
-    /// `ran` to `marker`.
     #[cfg(unix)]
     fn prompt_document(marker: &Path) -> HooksDocument {
         serde_json::from_value(serde_json::json!({
@@ -2760,8 +2976,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A document with one handler at `event` that writes `bad config` to its
-    /// standard error and exits 2.
     #[cfg(unix)]
     fn exit_two_document(event: &str) -> HooksDocument {
         let mut hooks = serde_json::Map::new();
@@ -2805,8 +3019,6 @@ mod tests {
         }
     }
 
-    /// A source read the test holds open, so an answer can be folded while it
-    /// is in flight.
     #[cfg(unix)]
     struct GatedSources {
         document: HooksDocument,
@@ -2864,9 +3076,6 @@ mod tests {
         })
     }
 
-    /// The answer folds after the request and before `approval()` runs;
-    /// the registered token is already cancelled when the task starts, and no
-    /// `PermissionRequest` command may start.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_answer_folded_before_the_task_starts_runs_no_permission_command() {
@@ -2886,7 +3095,7 @@ mod tests {
             approval_point(
                 &runtime,
                 "main",
-                None,
+                &[],
                 &approval_request(),
                 &cancel,
                 &runtime.snapshot().await.unwrap()
@@ -2899,8 +3108,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The answer folds while the sources are being read, after the task
-    /// started; the point still starts no command.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_answer_folded_during_the_read_runs_no_permission_command() {
@@ -2925,7 +3132,7 @@ mod tests {
             let data = approval_request();
             tokio::spawn(async move {
                 let snapshot = runtime.snapshot().await.unwrap();
-                approval_point(&runtime, "main", None, &data, &cancel, &snapshot).await
+                approval_point(&runtime, "main", &[], &data, &cancel, &snapshot).await
             })
         };
         entered_rx.await.unwrap();

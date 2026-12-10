@@ -11,7 +11,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Model changed; reopen /effort to choose its reasoning effort." => {
             "模型已切換，請重新開啟 /effort 選擇推理強度。"
         }
-        // prompts.rs: exit confirmation
         "The agent is still running." => "代理仍在執行。",
         "AskUser is waiting for an answer." => "AskUser 正在等待回答。",
         "A permission request is waiting." => "有授權要求正在等待。",
@@ -22,7 +21,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y exit · n stay · ←→ move · enter confirm" => {
             "y 離開 · n 留下 · ←→ 移動 · enter 確認"
         }
-        // upgrade_dialog.rs
         "Update available" => "有新版本",
         "Version {latest} is available (you have {current})." => {
             "{latest} 已推出（目前 {current}）。"
@@ -40,7 +38,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Skipped {version}." => "已略過 {version}。",
         "Close" => "關閉",
         "←→ move · Enter confirm · Esc close" => "←→ 移動 · Enter 確認 · Esc 關閉",
-        // prompts.rs: permission request
         "Permission required" => "需要授權",
         "Allow once" => "允許一次",
         "Allow always" => "一律允許",
@@ -71,7 +68,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Permission on branch {branch}" => "來自分支 {branch} 的授權請求",
         "Sending answer…" => "正在傳送回答…",
         "Question not ready; press Enter to send again" => "問題尚未就緒；按 Enter 重送",
-        // prompts.rs: AskUser
         "Confirm" => "確認",
         "Enter save · Esc back" => "Enter 儲存 · Esc 返回",
         "Enter submit · 1-9 edit · Tab/←→ back · / commands · Esc decline" => {
@@ -88,7 +84,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Type your own answer" => "自行輸入回答",
         "Review your answers and press Enter to submit." => "確認答案後按 Enter 送出。",
         "Not answered" => "未回答",
-        // approvals_panel.rs
         "Tool Approvals" => "工具核准",
         "Approval" => "核准",
         "Ask" => "詢問",
@@ -114,7 +109,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Full access reduces confirmation prompts and can run sensitive actions, file changes, or external commands directly. Use it only when you trust the current task." => {
             "完整存取會減少確認提示，並可直接執行敏感操作、檔案變更或外部指令。請僅在信任目前任務時使用。"
         }
-        // transcript/tool_group.rs: summary verbs
         "ran" => "執行了",
         "running" => "正在執行",
         "read" => "讀取了",
@@ -135,7 +129,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Editing" => "正在編輯",
         "Changed" => "變更了",
         "Changing" => "正在變更",
-        // transcript/tool_group.rs: counts
         "1 file" => "1 個檔案",
         "{count} files" => "{count} 個檔案",
         "… {count} more" => "…另 {count} 個",
@@ -157,7 +150,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         ", " => "，",
         " · {count} failed" => " · {count} 個失敗",
         " · {count} rejected" => " · {count} 個被拒絕",
-        // transcript/tool_group.rs: call rows
         "Read" => "讀取",
         "List" => "列出",
         "Grep" => "文字搜尋",

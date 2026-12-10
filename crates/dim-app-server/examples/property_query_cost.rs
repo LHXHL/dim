@@ -1,5 +1,3 @@
-//! SQL plans, statement work and memory over disposable stores.
-//! Run with `cargo run --release -p dim-app-server --example property_query_cost --locked`.
 use dim_agent_runtime::*;
 use dim_agent_types::*;
 use dim_app_server::storage::{SqliteStorage, SqliteTimelineStore, sqlite_memory};

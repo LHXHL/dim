@@ -1,7 +1,3 @@
-//! Token counts and Workflow timestamps used by the CLI.
-
-/// `999`, `1.8K`, `256K`, `1.2M`: rounded down to one decimal, a zero
-/// decimal left out.
 pub fn format_tokens(value: f64) -> String {
     let (scaled, unit) = if value >= 1_000_000.0 {
         ((value / 100_000.0).floor() / 10.0, "M")
@@ -17,7 +13,6 @@ pub fn format_tokens(value: f64) -> String {
     }
 }
 
-/// `YYYY-MM-DDTHH:MM:SS(.fff)?(Z|±HH:MM)` as milliseconds since the epoch.
 pub(crate) fn parse_rfc3339_ms(text: &str) -> Option<u64> {
     let b = text.as_bytes();
     if b.len() < 20 {

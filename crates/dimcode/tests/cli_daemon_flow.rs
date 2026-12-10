@@ -115,9 +115,6 @@ fn a_build_from_source_reports_its_version_as_source() {
     );
 }
 
-/// Reads the endpoint line the App Server prints once it serves, within
-/// `bound`; an incomplete line or an early exit ends the child, drains its
-/// stderr within the same bound and reports both.
 fn read_endpoint(daemon: &mut Child, bound: Duration) -> Value {
     let deadline = Instant::now() + bound;
     let mut line = Vec::new();
@@ -141,8 +138,6 @@ fn read_endpoint(daemon: &mut Child, bound: Duration) -> Value {
     })
 }
 
-/// Reads from `pipe` into `out` until EOF, a newline (with `to_newline`), or
-/// `deadline`; true when EOF or the newline was reached.
 fn drain(
     pipe: &mut (impl std::io::Read + AsRawFd),
     deadline: Instant,
@@ -181,8 +176,6 @@ fn drain(
     }
 }
 
-/// Ends the child and reads the stderr it left, without waiting on a
-/// descendant that still holds the pipe.
 fn stop_and_drain(daemon: &mut Child, bound: Duration) -> String {
     let _ = daemon.kill();
     let _ = daemon.wait();
@@ -204,9 +197,6 @@ fn update_uses_the_installed_package_and_prefix_without_a_daemon() {
     let executable = fs::canonicalize(executable).unwrap();
     let prefix = fs::canonicalize(prefix).unwrap();
     fs::create_dir(prefix.join("bin")).unwrap();
-    // The package the update replaces, shaped the way npm installs one: a
-    // manifest naming the command, a command that reports its own version, and
-    // a platform package beside it.
     let package = prefix.join("lib/node_modules/dimcode-alpha");
     fs::create_dir_all(package.join("node_modules/dimcode-darwin-arm64/bin")).unwrap();
     let report = package.join("bin/report");
@@ -699,8 +689,6 @@ fn model_catalog_lists_safe_ids_and_availability_and_refreshes_explicitly() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("--refresh"));
 }
 
-/// A provider whose catalog holds no models is named on standard error with
-/// the command that lists them, instead of printing nothing at all.
 #[test]
 fn model_catalog_names_an_empty_catalog() {
     let home = Home::new();
@@ -730,8 +718,6 @@ fn model_catalog_names_an_empty_catalog() {
     );
 }
 
-/// `--refresh` against a provider that lists nothing says the listing came
-/// back empty, instead of naming the refresh command the user just ran.
 #[test]
 fn model_catalog_refresh_names_an_empty_listing() {
     let home = Home::new();
@@ -761,9 +747,6 @@ fn model_catalog_refresh_names_an_empty_listing() {
     );
 }
 
-/// A model no source declares limits for is marked `undeclared` and the
-/// list names the command that declares them, instead of hiding it among
-/// the unavailable models.
 #[test]
 fn model_catalog_marks_undeclared_limits_and_names_the_declaring_command() {
     let home = Home::new();
@@ -803,9 +786,6 @@ fn model_catalog_marks_undeclared_limits_and_names_the_declaring_command() {
     );
 }
 
-/// A model refused for its undeclared limits names the command that
-/// declares them, with its provider and model, when the explicit start
-/// model cannot be adopted.
 #[test]
 fn model_adoption_names_the_declaring_command_for_undeclared_limits() {
     let home = Home::new();
@@ -852,8 +832,6 @@ fn model_adoption_names_the_declaring_command_for_undeclared_limits() {
     );
 }
 
-/// `--set-limits` declares both limits of the named model at the record
-/// version, then prints the catalog the way `models PROVIDER` does.
 #[test]
 fn model_catalog_declares_limits_for_one_model() {
     let home = Home::new();
@@ -913,10 +891,6 @@ fn model_catalog_declares_limits_for_one_model() {
     assert!(output.stderr.is_empty());
 }
 
-/// `--set-missing-limits` reads the catalog, declares the limits of every
-/// model the list marks `undeclared`, and chains each reply's version into
-/// the next write. A disabled model and one unavailable for another reason
-/// keep that state even when they report missing limits.
 #[test]
 fn model_catalog_declares_missing_limits_for_every_model() {
     let home = Home::new();
@@ -986,8 +960,6 @@ fn model_catalog_declares_missing_limits_for_every_model() {
     assert!(output.stderr.is_empty());
 }
 
-/// The declaration flags require the models command, one form and both
-/// values, and fail before the CLI connects to a daemon.
 #[test]
 fn model_limit_declaration_flags_are_validated_before_connecting() {
     let home = Home::new();
@@ -1211,10 +1183,6 @@ fn a_daemon_of_another_version_is_stopped_and_replaced() {
     );
 }
 
-/// The daemon the CLI started for a home is gone once the home drops.
-///
-/// The harness finds it with `ps`, so a missing `ps` fails the test instead
-/// of reading as no daemon.
 #[test]
 fn a_home_drop_leaves_no_daemon_behind() {
     let home = Home::new();
@@ -1241,12 +1209,6 @@ fn a_home_drop_leaves_no_daemon_behind() {
     assert!(!path.exists(), "the test left {} on disk", path.display());
 }
 
-/// The daemon closes the descriptors it inherited from the CLI.
-///
-/// The sweep and this test use the same listing: `/dev/fd` on macOS and the
-/// other Unix systems, and on Linux `close_range` or `/proc/self/fd`. The
-/// bounded fallback closes every number below the soft `RLIMIT_NOFILE`,
-/// which includes the pipe's inherited write end.
 #[test]
 fn a_daemon_keeps_no_descriptor_the_cli_inherited() {
     let home = Home::new();
@@ -1291,17 +1253,11 @@ fn a_daemon_keeps_no_descriptor_the_cli_inherited() {
     assert_eq!(read, 0, "the pipe carried data instead of EOF");
 }
 
-/// A server a test starts on a home itself is stopped even before it binds:
-/// the CLI's `daemon.log` and the server's `daemon.sock.lock` do not exist
-/// yet, so the marker the test writes is what tells the drop to stop it.
 #[test]
 fn a_home_stops_a_marked_server_that_never_binds() {
     let home = Home::new();
     let pattern = home.0.to_str().unwrap().to_owned();
     daemon_cleanup::mark_test_server(&home.0);
-    // A stand-in for a server that is still starting when the test ends: it
-    // names the home in its command line, never binds, and is a grandchild,
-    // so the test holds no handle on it and the drop has to find it.
     let status = Command::new("sh")
         .arg("-c")
         .arg("sh -c \"$2\" sh \"$1\" & exit 0")
@@ -1326,9 +1282,6 @@ fn a_home_stops_a_marked_server_that_never_binds() {
     );
 }
 
-/// A stop re-reads a pid's command line before it signals, so a pid that now
-/// runs something else is left alone. The process here starts with the home
-/// in its command line and then replaces it, the shape a reused pid has.
 #[test]
 fn a_stop_never_signals_a_process_that_no_longer_names_the_home() {
     let home = Home::new();
@@ -1448,8 +1401,6 @@ fn exec_exits_zero_when_the_turn_completed_at_its_output_limit() {
             let submit = wire.read("session.submit");
             wire.reply(&submit, json!({"event":{}}));
             let idle = wire.read("session.idle");
-            // An output-limit stop: the request keeps its failure fact with
-            // its presentation, and the turn ends Completed.
             wire.event(
                 9,
                 "model-output-end",
@@ -1485,8 +1436,6 @@ fn exec_exits_zero_when_the_turn_completed_at_its_output_limit() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        // Line mode writes the human line to stderr; `--json` writes the events
-        // to stdout and keeps stderr for the daemon notes.
         let (shown, other) = if json_mode {
             (
                 String::from_utf8_lossy_owned(output.stdout),
@@ -1632,8 +1581,6 @@ fn headless_streams_unicode_once_and_waits_for_the_delivery_barrier() {
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "你好世界\n");
 }
 
-/// The turn facts an App Server sends before the submitted input's turn
-/// writes text: the branch's turn starts, then InputQueue consumes the input.
 fn open_turn(wire: &mut Wire, turn: &str, input: &str) {
     wire.notice("session.event",json!({"sessionId":"session","branchId":"main","event":{"id":"turn-start","sequence":9,"create_at":1,"type":"turn","name":"start","data":{"turn_id":turn}}}));
     wire.notice("session.event",json!({"sessionId":"session","branchId":"main","event":{"id":"input-consumed","sequence":10,"create_at":1,"type":"input","name":"consumed","data":{"input_id":input}}}));
@@ -1780,8 +1727,6 @@ fn exec_writes_a_reply_without_tools_to_stdout() {
     );
 }
 
-/// A request that ended normally is only the candidate reply: another request
-/// in the same turn makes its answer the turn's final one.
 #[test]
 fn exec_demotes_a_reply_when_the_same_turn_asks_again() {
     let home = Home::new();
@@ -1829,9 +1774,6 @@ fn exec_demotes_a_reply_when_the_same_turn_asks_again() {
     );
 }
 
-/// A request can end normally without writing any text. It is still the
-/// turn's last request, so the words of the request before it are diagnostics
-/// and stdout carries no reply the turn never delivered.
 #[test]
 fn exec_writes_nothing_to_stdout_when_the_last_request_is_empty() {
     let home = Home::new();
@@ -1874,8 +1816,6 @@ fn exec_writes_nothing_to_stdout_when_the_last_request_is_empty() {
     );
 }
 
-/// A turn can fail after its model request ended normally; stdout carries no
-/// reply the turn never delivered.
 #[test]
 fn exec_demotes_a_reply_when_the_turn_fails() {
     let home = Home::new();
@@ -1917,8 +1857,6 @@ fn exec_demotes_a_reply_when_the_turn_fails() {
     );
 }
 
-/// A turn can be cancelled after its model request ended normally; stdout
-/// carries no reply the turn never delivered.
 #[test]
 fn exec_demotes_a_reply_when_the_turn_is_cancelled() {
     let home = Home::new();
@@ -1960,9 +1898,6 @@ fn exec_demotes_a_reply_when_the_turn_is_cancelled() {
     );
 }
 
-/// A notice is a diagnostic: it does not decide where a request's held text
-/// goes, so the answer of a successful turn still reaches stdout when a notice
-/// arrives between its chunks.
 #[test]
 fn exec_keeps_a_reply_on_stdout_past_a_notice_between_its_chunks() {
     let home = Home::new();
@@ -2010,8 +1945,6 @@ fn exec_keeps_a_reply_on_stdout_past_a_notice_between_its_chunks() {
     );
 }
 
-/// `exec resume` settles a turn an earlier invocation left running before it
-/// submits its prompt; that turn's reply is not this run's answer.
 #[test]
 fn exec_resume_keeps_the_running_turns_reply_off_stdout() {
     let home = Home::new();
@@ -2112,8 +2045,6 @@ fn exec_leaves_no_partial_text_on_stdout_after_an_interrupt() {
     );
 }
 
-/// A SIGINT handled before the first text closes the reply stream: the text
-/// and successful terminal the daemon already queued cannot reach stdout.
 #[test]
 fn exec_handles_sigint_before_the_first_text() {
     let home = Home::new();
@@ -2160,8 +2091,6 @@ fn exec_handles_sigint_before_the_first_text() {
     );
 }
 
-/// An earlier request's late model end changes only its own entry: the text
-/// the recovered request already wrote stays whole on stdout.
 #[test]
 fn exec_keeps_a_recovered_reply_when_an_earlier_request_ends_late() {
     let home = Home::new();
@@ -2207,11 +2136,6 @@ fn exec_keeps_a_recovered_reply_when_an_earlier_request_ends_late() {
     );
 }
 
-/// A request that started earlier can end after the next request already
-/// wrote durable text. The later request's text is still the turn's reply.
-/// Arrival order: `turn/start`, `input/consumed`, both `model-start`s, the
-/// recovered request's text, the earlier request's late `model-output-end`,
-/// the recovered request's `model-output-end`, `turn/end`.
 #[test]
 fn exec_keeps_a_recovered_reply_when_the_earlier_request_ends_after_it() {
     let home = Home::new();
@@ -2256,11 +2180,6 @@ fn exec_keeps_a_recovered_reply_when_the_earlier_request_ends_after_it() {
     );
 }
 
-/// The turn that consumes the submitted input can end before the submit reply
-/// names the input. Arrival order: submit request, `turn/start`,
-/// `input/consumed`, `text`, `model-output-end`, `turn/end`, submit reply,
-/// `session.idle` reply. The held facts are replayed when the reply names the
-/// input, so the completed turn's reply still reaches stdout.
 #[test]
 fn exec_keeps_a_reply_whose_turn_ended_before_the_submit_reply() {
     let home = Home::new();
@@ -2302,8 +2221,6 @@ fn exec_keeps_a_reply_whose_turn_ended_before_the_submit_reply() {
     );
 }
 
-/// After the submitted turn ends, another turn on the branch may complete
-/// before idle: its answer is not this run's reply.
 #[test]
 fn exec_keeps_another_turn_off_stdout_after_the_submitted_turn() {
     let home = Home::new();
@@ -2350,13 +2267,6 @@ fn exec_keeps_another_turn_off_stdout_after_the_submitted_turn() {
     );
 }
 
-/// A later turn can start, and forward its live text, before the submitted
-/// turn's durable `TurnEnd` reaches the client. Live progress has no turn
-/// identity, so it cannot decide where the submitted turn's held text goes.
-/// Arrival order: submit request, submit reply, `turn/start`,
-/// `input/consumed`, text, live text of a later turn, `model-output-end`,
-/// `turn/end`, `session.idle` reply. The submitted turn's reply is the run's
-/// answer, and the later turn's live text is not output.
 #[test]
 fn exec_ignores_a_later_turns_live_text_before_the_turn_ends() {
     let home = Home::new();
@@ -2403,7 +2313,6 @@ fn exec_ignores_a_later_turns_live_text_before_the_turn_ends() {
     );
 }
 
-/// A turn that did not consume the submitted input cannot write its reply.
 #[test]
 fn exec_ignores_a_turn_that_did_not_consume_its_prompt() {
     let home = Home::new();
@@ -2451,8 +2360,6 @@ fn exec_ignores_a_turn_that_did_not_consume_its_prompt() {
     );
 }
 
-/// A deleted submission has no answer: the stream closes at once and the run
-/// exits as a failure, even when another turn completes successfully.
 #[test]
 fn exec_closes_its_reply_stream_when_its_input_is_deleted() {
     let home = Home::new();
@@ -2499,10 +2406,6 @@ fn exec_closes_its_reply_stream_when_its_input_is_deleted() {
     );
 }
 
-/// The submitted input can be deleted before the submit reply names it.
-/// Arrival order: submit request, `input/deleted`, submit reply, then another
-/// turn that completes. The deletion is replayed on the receipt, so the stream
-/// closes, the deletion is reported and the run exits 1.
 #[test]
 fn exec_reports_a_deletion_that_arrives_before_the_submit_reply() {
     let home = Home::new();
@@ -2549,12 +2452,6 @@ fn exec_reports_a_deletion_that_arrives_before_the_submit_reply() {
     );
 }
 
-/// A failed turn that is not the submitted one does not set the run's exit
-/// code. Arrival order: submit → submit reply → `turn/start`/`input/consumed`/
-/// `turn/end` of an unrelated turn that failed → the submitted turn's start,
-/// consumption, text and successful end → another turn that failed after it →
-/// `session.idle` reply. The submitted turn's reply is the answer and the run
-/// exits 0.
 #[test]
 fn exec_keeps_its_exit_code_when_another_turn_fails() {
     let home = Home::new();
@@ -2605,8 +2502,6 @@ fn exec_keeps_its_exit_code_when_another_turn_fails() {
     );
 }
 
-/// A question a line run cannot answer stops the turn with exit 3; the text
-/// and successful terminal that follow cannot reach stdout.
 #[test]
 fn exec_stops_at_a_question_without_a_terminal() {
     let home = Home::new();
@@ -2651,8 +2546,6 @@ fn exec_stops_at_a_question_without_a_terminal() {
     );
 }
 
-/// An approval a line run cannot review stops the turn with exit 3; the text
-/// and successful terminal that follow cannot reach stdout.
 #[test]
 fn exec_stops_at_an_approval_without_a_terminal() {
     let home = Home::new();
@@ -2700,8 +2593,6 @@ fn exec_stops_at_an_approval_without_a_terminal() {
     );
 }
 
-/// A one-shot `--prompt` run is not `exec`, so an interruption that finds no
-/// text open keeps the blank line it has always written to stdout.
 #[test]
 fn a_one_shot_prompt_interrupt_keeps_its_blank_stdout_line() {
     let home = Home::new();
@@ -2746,8 +2637,6 @@ fn a_one_shot_prompt_interrupt_keeps_its_blank_stdout_line() {
 #[test]
 fn exec_scales_a_large_photo_and_reports_both_sizes() {
     let home = Home::new();
-    // Quality-100 noise over the raw bytes that fit the base64 limit, while a
-    // debug-build decode and scale stay well inside the harness patience.
     let bytes = noise_jpeg(2100, 700);
     assert!(
         base64_len(bytes.len() as u64) > MAX_BASE64_BYTES,
@@ -2815,9 +2704,6 @@ fn exec_scales_a_large_photo_and_reports_both_sizes() {
     assert!(stderr.contains("px (image/jpeg)"), "{stderr}");
 }
 
-/// A PNG within the edge limit whose base64 is over the byte limit is
-/// re-encoded as JPEG at the same size: the size alone would hide that the
-/// screenshot is now lossy, so exec says the type changed.
 #[test]
 fn exec_reports_a_reencode_that_keeps_the_size() {
     let home = Home::new();
@@ -2871,9 +2757,6 @@ fn exec_reports_a_reencode_that_keeps_the_size() {
     );
 }
 
-/// A JPEG within the edge and byte limits whose EXIF orientation turns it
-/// upright is re-encoded as JPEG at the same size: the file differs from what
-/// is sent only in its encoding, and exec says so.
 #[test]
 fn exec_reports_a_photo_turned_upright_at_the_same_size() {
     let home = Home::new();
@@ -2918,8 +2801,6 @@ fn exec_reports_a_photo_turned_upright_at_the_same_size() {
     );
 }
 
-/// The 90° turn swaps the axes before the sizes are compared, so a square
-/// result keeps the size too: exec still says the encoding changed.
 #[test]
 fn exec_reports_a_quarter_turn_at_the_same_size() {
     let home = Home::new();
@@ -2965,8 +2846,6 @@ fn exec_reports_a_quarter_turn_at_the_same_size() {
     );
 }
 
-/// A JPEG within the edge limit whose base64 is over the byte limit fits once
-/// it is re-encoded at quality 85, again without a size or type change.
 #[test]
 fn exec_reports_a_jpeg_that_fits_only_after_the_reencode() {
     let home = Home::new();
@@ -3359,8 +3238,6 @@ fn submit_errors_on_a_live_connection_exit_without_resending() {
     }
 }
 
-/// Appendix D 5: a blocked prompt is reported as the block, never as an uncertain
-/// submission that may have been queued.
 #[test]
 fn a_blocked_prompt_reports_the_hooks_message() {
     let home = Home::new();
@@ -3729,9 +3606,6 @@ fn session_export_keeps_a_hooks_context_under_its_own_heading() {
         String::from_utf8_lossy(&output.stderr)
     );
     let markdown = fs::read_to_string(&path).unwrap();
-    // A loaded Skill's block stays under `### User` as written — adjacent text
-    // blocks have always run together here — and only a hook's context leaves
-    // it, under a heading of its own.
     let expected = r#"# Session session
 
 Branch: main
@@ -3755,12 +3629,6 @@ read src/parser.rs `first`
     assert_eq!(markdown, expected);
 }
 
-/// #1380, #1381: the line client's history says what the TUI says. A message
-/// it replays prints the operator's words, one `Skill loaded` line per loaded
-/// Skill, and one `Hook context · N lines` line per hook context — and never a
-/// marker. The order is the content's: the Skill was loaded before the hook ran.
-/// A `Stop` hook's follow-up, which is its own input after the turn ended,
-/// prints its one label with no body.
 #[test]
 fn line_client_history_names_a_loaded_skill_and_a_hooks_context() {
     let home = Home::new();
@@ -3786,8 +3654,6 @@ fn line_client_history_names_a_loaded_skill_and_a_hooks_context() {
                 {"id":"compact","sequence":11,"create_at":1,"type":"display","name":"compaction","data":{"start":10,"strategy":"summary"}}],
                 "through":11,"nextAfter":11,"done":true}),
         );
-        // The client settles the queue and reads the context gauge in either
-        // order, so answer by method until it leaves.
         for _ in 0..8 {
             let mut line = String::new();
             match wire.0.read_line(&mut line) {
@@ -3814,9 +3680,6 @@ fn line_client_history_names_a_loaded_skill_and_a_hooks_context() {
     let mut command = home.command();
     command.args(["--resume", "session"]);
     let mut terminal = Terminal::launch(command);
-    // Wait for the prompt after the replayed history: it appears whatever the
-    // history held, so a missing context line fails at its own assertion
-    // rather than at a wait.
     terminal.until("> why does the parser stall?");
     terminal.until("[context] Compacted");
     terminal.until("\n> ");

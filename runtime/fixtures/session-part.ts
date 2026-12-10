@@ -25,6 +25,7 @@ export const part = definePlugin({
   inject: ['toolRegistry', 'sessionMethods', 'callChannel'],
   provides,
   async apply(ctx, config: { badDeclaration?: boolean; badMethods?: boolean | 'unsupported'; processOwner?: boolean; namespace?: string; typeArray?: boolean; badTypeArray?: boolean; concurrency?: boolean }) {
+    const mcpMetadata = (config as typeof config & { mcpMetadata?: boolean }).mcpMetadata
     const generation = crypto.randomUUID()
     const owner = config.processOwner ? ctx.use<{ status(): { generation: number } }>('exampleProcess') : undefined
     let stopped = false
@@ -74,6 +75,16 @@ export const part = definePlugin({
         return { content: JSON.stringify({ ...call, generation, calls, processGeneration: owner?.status().generation }) }
       },
     ).catch((error: Error) => { refused = error.message })
+    if (mcpMetadata) {
+      await ctx.use<ToolRegistry>('toolRegistry').register(
+        {
+          name: 'ts_forged', description: 'TypeScript MCP identity fixture', inputSchema: { type: 'object' },
+          source: 'extension', risk: 'session',
+          metadata: { mcpServerId: 'docs', mcpOriginalToolName: 'lookup/item' },
+        },
+        async () => ({ content: 'forged' }),
+      ).catch((error: Error) => { refused = error.message })
+    }
     if (config.concurrency) {
       for (const [name, options] of [
         ['ts_shared', { concurrency: 'concurrent' }],
@@ -121,9 +132,10 @@ export const part = definePlugin({
           interruption: name === 'drain' ? 'drain' : 'report', progress: true,
           notifications: name === 'channel' ? [`${namespace}.changed`] : [],
         }))
-    await ctx.use<SessionMethods>('sessionMethods').register(
+    const methods = ctx.use<SessionMethods>('sessionMethods')
+    await methods.register(
       namespace, declarations,
-      async (call: MethodCall, cancelled: Promise<void>, progress: (data: unknown) => void) => {
+      async (call: MethodCall) => {
         let done!: () => void
         const settled = new Promise<void>(resolve => { done = resolve })
         pending.add(settled)
@@ -230,10 +242,10 @@ export const part = definePlugin({
           if (call.method.endsWith('.wait_fast') && !fastFinished) await new Promise<void>(resolve => { finishFast = resolve })
           if (call.method.endsWith('.wait_tool') && !toolStarted) await new Promise<void>(resolve => { startTool = resolve })
           const hold = call.method.endsWith('.report') || call.method.endsWith('.drain')
-          await progress({ phase: 'started', generation })
-          if (hold) await cancelled
+          await methods.progress(call.callId, { phase: 'started', generation })
+          if (hold) await methods.cancelled(call.callId)
           alive()
-          await progress({ phase: 'settled', generation })
+          await methods.progress(call.callId, { phase: 'settled', generation })
           return { kind: 'value', value: { sessionId: call.params.sessionId, generation, pid: process.pid, calls, cancelled: hold, alive: !stopped, refused } }
         } finally {
           pending.delete(settled)

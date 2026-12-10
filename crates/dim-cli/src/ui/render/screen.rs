@@ -1,20 +1,9 @@
-//! The write path of the scrollback interface (design §6.2, §6.3).
-//!
-//! History is committed once into the terminal's native scrollback; only the
-//! live region at the bottom of the screen is ever repainted. `Screen` turns a
-//! frame description into one byte string: commits through the vendored
-//! `emit_to_scrollback` (wrap-aware, soft/hard breaks), a row diff of the live
-//! region, and cursor movement/visibility only when they changed. A frame with
-//! nothing new produces no bytes at all, which keeps the hardware cursor
-//! blinking.
-
 use std::borrow::Cow;
 use std::io::{self, Write};
 
 use ratatui::layout::{Rect, Size};
 use xai_ratatui_inline::{TerminalLike, emit_to_scrollback};
 
-/// History rows kept visible when space permits.
 pub const MIN_HISTORY_ROWS: u16 = 4;
 
 const BEGIN_SYNC: &[u8] = b"\x1b[?2026h";
@@ -22,8 +11,6 @@ const END_SYNC: &[u8] = b"\x1b[?2026l";
 const CURSOR_SHOW: &[u8] = b"\x1b[?25h";
 const CURSOR_HIDE: &[u8] = b"\x1b[?25l";
 const ERASE_LINE: &[u8] = b"\x1b[2K";
-/// Erases from the cursor to the end of the row: written after a row's text,
-/// so the row is never blank between two frames.
 const ERASE_LINE_END: &[u8] = b"\x1b[K";
 const ERASE_DOWN: &[u8] = b"\x1b[J";
 
@@ -34,84 +21,43 @@ pub enum ActivityChip {
     Loops,
 }
 
-/// What one frame wants on screen.
 #[derive(Debug, Default, Clone)]
 pub struct Frame {
-    /// Text to commit into scrollback before painting. Each entry is a whole
-    /// block; `\n` separates logical lines.
     pub commits: Vec<String>,
-    /// The live region, one string per row, already wrapped to the width.
-    /// Styling escapes are allowed; control characters are not.
     pub live: Vec<String>,
-    /// Activity chip cell ranges on a row in `live`, for fullscreen clicks.
     pub activity_chips: Vec<(usize, std::ops::Range<usize>, ActivityChip)>,
-    /// Panel thought rows: live row, content/gutter columns excluding outer
-    /// borders and padding, opaque identity, and whether this is a body row.
     pub thought_rows: Vec<(usize, std::ops::Range<usize>, String, bool)>,
-    /// Model label row and columns in `live`, for the fullscreen model picker.
     pub model_label: Option<(usize, std::ops::Range<usize>)>,
-    /// Editable text cells relative to the start of the dock.
     pub composer: Option<Rect>,
-    /// Cursor position inside the live region (row, column), `None` hides it.
     pub cursor: Option<(u16, u16)>,
-    /// Index in `live` where the dock (queue, composer, panels, status)
-    /// starts; the rows before it are the transcript's live tail. The
-    /// fullscreen interface scrolls the tail with the transcript and pins
-    /// the dock to the bottom.
     pub dock: usize,
-    /// Index in `live` of the row the scrollback interface never moves up:
-    /// the one above the composer, or above the prompt in its place. Rows
-    /// above it (the live tail, the queue) give back theirs between the
-    /// transcript and dock, rows below it (a menu, the status) below it.
     pub anchor: usize,
-    /// A box the fullscreen interface centres over the transcript (the
-    /// command palette, pickers); the scrollback interface never gets one.
     pub overlay: Option<Overlay>,
-    /// Fullscreen home rows, drawn in the space above the transcript.
     pub home: Vec<String>,
 }
 
-/// Rows drawn centred over the fullscreen transcript.
 #[derive(Debug, Default, Clone)]
 pub struct Overlay {
-    /// Rows of equal display width.
     pub rows: Vec<String>,
-    /// Cursor inside the box (row, column); `None` keeps the composer's.
     pub cursor: Option<(u16, u16)>,
 }
 
 pub struct Screen {
     size: (u16, u16),
     viewport_height: u16,
-    /// First screen row of the live region. It follows the end of the
-    /// committed content down the screen and is pinned to the bottom once
-    /// the content reaches it. The anchor row never moves up, so fewer rows
-    /// above it leave space before the dock and fewer below it give the
-    /// region's bottom rows back, blank, for the next growth to reuse.
     top: u16,
-    /// Rows above the anchor the region shows.
     tail: u16,
-    /// Cursor row of the shell when the interface started; `None` when the
-    /// terminal did not answer, which pins the region to the bottom.
     origin: Option<u16>,
-    /// First screen row holding rows this interface wrote (0 once they have
-    /// reached the top).
     content_start: u16,
-    /// Some of those rows already left through the top of the screen.
     scrolled: bool,
-    /// The screen row the cursor was parked on after the last frame; a
-    /// resize report is compared against it to find where the region went.
     anchor: u16,
-    /// Rows as last painted; `None` entries are unknown (repaint).
     painted: Vec<Option<String>>,
     cursor_visible: bool,
-    /// Where the terminal's cursor is after our last write, when known.
     cursor_at: Option<(u16, u16)>,
     synchronized: bool,
 }
 
 impl Screen {
-    /// `synchronized`: emit DEC 2026 around frames (false inside tmux).
     pub fn new(size: (u16, u16), synchronized: bool) -> Self {
         Self {
             size,
@@ -133,8 +79,6 @@ impl Screen {
         self.size
     }
 
-    /// Where the shell left the cursor: the region starts there instead of
-    /// at the bottom of the screen.
     pub fn set_origin(&mut self, row: u16) {
         self.origin = Some(row);
     }
@@ -144,7 +88,6 @@ impl Screen {
         self.viewport_height
     }
 
-    /// How many rows the region takes for `live` rows at `size`.
     pub fn wanted_for(&self, size: (u16, u16), live: usize) -> u16 {
         let cap = super::live_row_budget(size.1 as usize, MIN_HISTORY_ROWS as usize);
         live.clamp(1, cap) as u16
@@ -179,8 +122,6 @@ impl Screen {
         (Cow::Owned(frame), wanted + padding)
     }
 
-    /// Renders `frame` for a terminal of `size`; returns the bytes to write
-    /// (empty when nothing changed).
     pub fn render(&mut self, frame: &Frame, size: (u16, u16)) -> Vec<u8> {
         let mut out = Vec::new();
         let resized = size != self.size;
@@ -268,7 +209,6 @@ impl Screen {
         }
     }
 
-    /// Without synchronized output, hide the cursor while rows are rewritten.
     fn hide_for_paint(&mut self, out: &mut Vec<u8>) {
         if !self.synchronized && self.cursor_visible {
             out.extend_from_slice(CURSOR_HIDE);
@@ -311,16 +251,6 @@ impl Screen {
         self.cursor_at = Some((0, self.top));
     }
 
-    /// Commits rows by turning the live region's top rows into history:
-    /// they are written over the rows painted there (a row that already
-    /// reads the same is left alone) and the region now starts below them.
-    /// Rows beyond the region are written on below it, scrolling the screen a
-    /// row at a time once they reach the bottom. A streamed answer commits
-    /// the rows its live tail showed, so mostly nothing is written at all;
-    /// nothing is ever erased ahead of being drawn, and the next paint fills
-    /// the region from its new top. A row wider than the screen is written
-    /// once and wrapped by the terminal over the rows below it; only a row
-    /// taller than the screen goes the erasing way.
     fn commit_in_place(&mut self, text: &str, out: &mut Vec<u8>) -> bool {
         let text = text.trim_suffix('\n');
         let text = scrub_keeping_newlines(text);
@@ -398,7 +328,6 @@ impl Screen {
         true
     }
 
-    /// `rows` rows of the screen left through the top.
     fn note_scroll(&mut self, rows: u16) {
         if rows == 0 {
             return;
@@ -462,11 +391,6 @@ impl Screen {
         self.cursor_at = Some((0, top));
     }
 
-    /// Repaints after a resize by rewriting the terminal's whole history.
-    ///
-    /// Replaces native scrollback with `tail`, already laid out at the new
-    /// width. Visible rows are overwritten, never cleared before repainting.
-    /// Output from before this interface started is lost.
     pub fn rewrite(&mut self, size: (u16, u16), tail: &[String], wanted: u16) -> Vec<u8> {
         let mut out = Vec::new();
         let rows = size.1.max(1);
@@ -517,9 +441,6 @@ impl Screen {
         out
     }
 
-    /// Hands the screen back: the cursor goes to the start of the row below
-    /// the live region (scrolling when the region ends on the last row) and
-    /// shows, so whatever is written next lands under the composer.
     pub fn leave(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         let last = (self.top + self.viewport_height.max(1) - 1).min(self.size.1.saturating_sub(1));
@@ -531,9 +452,6 @@ impl Screen {
         out
     }
 
-    /// Hands the screen over to the fullscreen interface: the live region
-    /// is erased, so what stays behind is the committed history, and the
-    /// cursor waits where the region started.
     pub fn erase_live(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         push_move(&mut out, 0, self.viewport_top());
@@ -594,21 +512,12 @@ impl Screen {
     }
 }
 
-/// A row as written for the terminal to wrap at the screen's width.
 struct Laid<'a> {
-    /// The bytes: the row itself, with an erase where a double-width
-    /// character does not fit at the edge, so the cell it leaves is cleared
-    /// rather than left as the old row had it.
     text: std::borrow::Cow<'a, str>,
-    /// Screen rows it takes.
     rows: usize,
-    /// Its last row is full: no erase may follow it, the cursor waits on
-    /// its last cell and erasing from there would blank it.
     full: bool,
 }
 
-/// Lays `row` out for a screen `cols` wide; `None` when a character is
-/// wider than the screen.
 fn lay_out(row: &str, cols: usize) -> Option<Laid<'_>> {
     use unicode_width::UnicodeWidthChar;
     let (mut rows, mut x) = (1, 0);
@@ -657,21 +566,15 @@ fn lay_out(row: &str, cols: usize) -> Option<Laid<'_>> {
     })
 }
 
-/// Rows above the anchor left once the region is `height` rows tall: the
-/// top rows are the ones cut.
 fn visible_tail(frame: &Frame, height: u16) -> u16 {
     let tail = frame.anchor.min(frame.live.len());
     tail.saturating_sub(cut_rows(frame.live.len(), height as usize)) as u16
 }
 
-/// Live rows the viewport cuts off the region's top: the rows before its
-/// first on-screen row.
 fn cut_rows(len: usize, height: usize) -> usize {
     len.saturating_sub(height.max(1))
 }
 
-/// The rows that fit: when the live region is taller than the viewport the
-/// bottom rows win (the composer lives there).
 fn visible_rows(live: &[String], height: u16) -> Vec<String> {
     let height = height.max(1) as usize;
     let mut rows: Vec<String> = live[cut_rows(live.len(), height)..].to_vec();
@@ -681,11 +584,6 @@ fn visible_rows(live: &[String], height: u16) -> Vec<String> {
     rows
 }
 
-/// Where the frame's cursor lands on screen when the viewport shows
-/// `height` rows of `frame.live` from `top`. The frame's row indexes the
-/// whole live region, so the rows cut from its top move the cursor up by
-/// that many; a row among the cut ones, or past the painted rows, is not on
-/// screen: `None`.
 fn cursor_target(frame: &Frame, top: u16, height: u16) -> Option<(u16, u16)> {
     let height = height.max(1) as usize;
     let (row, col) = frame.cursor?;
@@ -693,19 +591,10 @@ fn cursor_target(frame: &Frame, top: u16, height: u16) -> Option<(u16, u16)> {
     (row < height).then_some((col, top.saturating_add(row as u16)))
 }
 
-/// A character that may need scrubbing: a C0 or C1 control (ESC among
-/// them) or DEL. Model and tool text reaches rows verbatim: a lone `\r`
-/// sends the rest of a row back to column 0 over its own border, and an
-/// escape sequence can retitle the window, clear the screen, write the
-/// clipboard or plant a link.
 fn is_control(c: char) -> bool {
     matches!(c, '\x00'..='\x1f' | '\x7f' | '\u{80}'..='\u{9f}')
 }
 
-/// One row as it may reach the terminal: only the escapes the interface
-/// itself writes survive, SGR (`ESC [ … m`) and an OSC 8 link to an
-/// `http(s)` or `mailto` target (or the link's end); every other control
-/// and sequence is removed.
 pub(crate) fn scrub(row: &str) -> std::borrow::Cow<'_, str> {
     if row.contains(is_control) {
         scrub_slow(row, false).into()
@@ -714,7 +603,6 @@ pub(crate) fn scrub(row: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// A commit: rows separated by `\n`, each scrubbed.
 fn scrub_keeping_newlines(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains(|c| c != '\n' && is_control(c)) {
         scrub_slow(text, true).into()
@@ -749,8 +637,6 @@ fn scrub_slow(text: &str, keep_newlines: bool) -> String {
     out
 }
 
-/// The sequence after an ESC at the start of `rest`: the text to keep (the
-/// whole sequence with its ESC, or nothing) and what follows it.
 fn escape_sequence(rest: &str) -> (&str, &str) {
     let Some(kind) = rest.chars().next() else {
         return ("", rest);
@@ -786,7 +672,6 @@ fn escape_sequence(rest: &str) -> (&str, &str) {
     }
 }
 
-/// A CSI body up to and including its final byte (`@`..`~`).
 fn csi(rest: &str) -> (&str, &str) {
     let end = rest
         .char_indices()
@@ -795,8 +680,6 @@ fn csi(rest: &str) -> (&str, &str) {
     (&rest[..end], &rest[end..])
 }
 
-/// An OSC body (without its terminator) and what follows the BEL or ST
-/// that ends it.
 fn osc(rest: &str) -> (&str, &str) {
     let mut end = rest.len();
     let mut skip = 0;
@@ -815,12 +698,10 @@ fn osc(rest: &str) -> (&str, &str) {
     (&rest[..end], &rest[end + skip..])
 }
 
-/// CUP with 0-based (column, row).
 fn push_move(out: &mut Vec<u8>, column: u16, row: u16) {
     let _ = write!(out, "\x1b[{};{}H", row + 1, column + 1);
 }
 
-/// The vendored scrollback emitter writes through this view of the screen.
 struct OutTerm<'a> {
     out: &'a mut Vec<u8>,
     size: (u16, u16),
@@ -872,7 +753,6 @@ mod tests {
         }
     }
 
-    /// A frame whose first `tail` live rows are the transcript's live tail.
     fn docked(live: &[&str], tail: usize, cursor: Option<(u16, u16)>) -> Frame {
         Frame {
             dock: tail,
@@ -1012,8 +892,6 @@ mod tests {
         }
     }
 
-    /// Tool and shell output reaches rows verbatim: only the escapes the
-    /// interface writes itself (SGR, an http(s)/mailto OSC 8 link) survive.
     #[test]
     fn only_the_interfaces_own_escapes_reach_the_terminal() {
         let row = concat!(
@@ -1296,8 +1174,6 @@ mod tests {
         }
     }
 
-    /// Opens and closes a panel under the composer `times` times; returns
-    /// the rows scrolled into history meanwhile.
     fn open_and_close(
         screen: &mut Screen,
         emu: &mut Emu,
@@ -1429,7 +1305,6 @@ mod tests {
         assert!(joined.contains(&wide), "{rows:?}");
     }
 
-    /// Every row of a commit taller than the screen appears, live region intact.
     #[test]
     fn long_commit_wraps_softly_and_appears_once() {
         let (mut screen, mut emu) = setup(true);
@@ -1477,9 +1352,6 @@ mod tests {
         assert!(emu.cursor_visible, "cursor shown again after the paint");
     }
 
-    /// The frame's cursor row indexes the whole live region; the rows the
-    /// viewport cuts from its top are not on screen, so they must not push
-    /// the caret down off its row.
     #[test]
     fn caret_stays_on_its_row_when_the_live_region_is_cut_at_the_top() {
         let size = (40, 5);
@@ -1500,8 +1372,6 @@ mod tests {
         assert_eq!((emu.cx, emu.cy), (2, 2), "{rows:?}");
     }
 
-    /// A caret whose own row was cut away has nowhere on screen to go: it
-    /// waits hidden instead of dropping onto the rows below.
     #[test]
     fn caret_above_the_cut_rows_waits_hidden() {
         let size = (40, 2);
@@ -1539,8 +1409,6 @@ mod tests {
         assert_eq!(joined.matches("docs link").count(), 1);
     }
 
-    /// A small deterministic generator, so a failing case can be replayed
-    /// from its seed.
     struct Rng(u64);
     impl Rng {
         fn next(&mut self) -> u64 {
@@ -1562,16 +1430,12 @@ mod tests {
         }
     }
 
-    /// One step of a session: the tail, the dock (composer or the question
-    /// in its place, a panel under it, the status row) and what it commits.
     struct Session {
         rng: Rng,
         cols: u16,
         next: u64,
         tail: Vec<String>,
-        /// Queued messages shown above the composer.
         queue: usize,
-        /// Background task rows shown above the composer.
         tasks: usize,
         panel: usize,
         replaced: bool,
@@ -1583,9 +1447,6 @@ mod tests {
             format!("{kind}{}", self.next)
         }
 
-        /// The next frame: the tail grows, folds or is committed, a panel
-        /// opens, changes or closes, a question takes the composer's place,
-        /// or the background task row appears, changes and leaves.
         fn step(&mut self) -> Frame {
             let mut commits = Vec::new();
             match self.rng.below(10) {

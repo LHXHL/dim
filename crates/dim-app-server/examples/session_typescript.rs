@@ -1,4 +1,3 @@
-//! Public embedding example: isolated native storage and a protected Unix connection.
 #[cfg(unix)]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

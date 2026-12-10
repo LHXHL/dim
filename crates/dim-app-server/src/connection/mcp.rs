@@ -1,9 +1,8 @@
-//! Local product wire projections over native MCP owners.
 use super::*;
 pub(super) use crate::mcp::management::error;
 use crate::{
     agents::AgentHost,
-    mcp::{McpSession, McpSessionState},
+    mcp::{McpSession, McpSessionState, McpStateChanged, session_state_changes},
 };
 use dim_agent_capabilities::tool_registry::{ToolSourcesState, ToolSourcesView};
 use rutis::host::{FiberState, FiberStatusChanged};
@@ -37,8 +36,6 @@ fn project_state(id: &str, state: McpSessionState, tools: ToolSourcesState) -> M
         closed: state.closed,
     }
 }
-/// The refusal vocabulary of `session.mcp.app` (MCP Apps §4.3). A refusal and
-/// an unknown outcome are separate codes: only the first may be retried.
 pub(super) fn app_error(error: crate::mcp::McpAppError) -> RpcError {
     let kind = match error {
         crate::mcp::McpAppError::Absent => "mcp_app_absent",
@@ -60,7 +57,6 @@ pub(super) fn session_state(session: &Session) -> Result<McpStateResult, RpcErro
     ))
 }
 
-/// Reacquire services when their Plugins become active; never poll readiness.
 pub(super) struct Availability(pub(super) watch::Sender<()>);
 impl Availability {
     pub(super) async fn on_event(
@@ -96,8 +92,24 @@ impl Connection {
         }) else {
             return;
         };
+        let (mcp_signal, mut mcp_changed) = watch::channel(());
+        let Ok(state_listener) = host
+            .ctx
+            .listen::<McpStateChanged>()
+            .name(session_state_changes(session.id()))
+            .on(move |_, _| {
+                mcp_signal.send_replace(());
+                async { Ok(None) }
+            })
+        else {
+            let _ = listener.dispose().await;
+            return;
+        };
         let mut owners: Option<(Arc<McpSession>, Arc<ToolSourcesView>)> = None;
-        let mut watches = None;
+        let mut tools_watch: Option<(
+            watch::Receiver<ToolSourcesState>,
+            tokio::task::JoinHandle<()>,
+        )> = None;
         let mut last = None;
         loop {
             if let (Ok(mcp), Ok(tools)) = (
@@ -109,15 +121,16 @@ impl Connection {
                 })
             {
                 last = None;
-                watches = Some((mcp.subscribe(), tools.subscribe()));
+                let _ = mcp_changed.borrow_and_update();
+                if let Some((_, old_task)) = tools_watch.take() {
+                    old_task.abort();
+                }
+                tools_watch = Some(observe_tools(tools.clone(), host.ctx.clone()));
                 owners = Some((mcp, tools));
             }
-            if let Some((mcp, tools)) = &mut watches {
-                let state = project_state(
-                    session.id(),
-                    mcp.borrow_and_update().clone(),
-                    tools.borrow_and_update().clone(),
-                );
+            if let (Some((mcp, _)), Some((tools, _))) = (&owners, &mut tools_watch) {
+                let state =
+                    project_state(session.id(), mcp.state(), tools.borrow_and_update().clone());
                 let closed = state.closed;
                 if last.as_ref() != Some(&state) {
                     last = Some(state.clone());
@@ -126,7 +139,9 @@ impl Connection {
                     }
                 }
                 if closed {
-                    watches = None;
+                    if let Some((_, old_task)) = tools_watch.take() {
+                        old_task.abort();
+                    }
                     owners = None;
                     continue;
                 }
@@ -137,22 +152,54 @@ impl Connection {
                 _ = session.closed() => break,
                 result = active.changed() => if result.is_err() { break },
                 result = async {
-                    match &mut watches {
-                        Some((mcp, tools)) => tokio::select! {
-                            r = mcp.changed() => r,
+                    match &mut tools_watch {
+                        Some((tools, _)) => tokio::select! {
+                            r = mcp_changed.changed() => r,
                             r = tools.changed() => r,
                         },
                         None => std::future::pending().await,
                     }
                 } => {
                     if result.is_err() {
-                        watches = None;
+                        if let Some((_, old_task)) = tools_watch.take() {
+                            old_task.abort();
+                        }
                         owners = None;
                         continue;
                     }
                 }
             }
         }
+        if let Some((_, task)) = tools_watch.take() {
+            task.abort();
+        }
+        let _ = state_listener.dispose().await;
         let _ = listener.dispose().await;
     }
+}
+
+fn observe_tools(
+    view: Arc<ToolSourcesView>,
+    ctx: rutis::Ctx,
+) -> (
+    watch::Receiver<ToolSourcesState>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (sender, receiver) = watch::channel(view.get());
+    let task = tokio::spawn(async move {
+        let _ = view
+            .observe(&ctx, move |state| {
+                let sender = sender.clone();
+                Box::pin(async move {
+                    sender.send_if_modified(|current| {
+                        let modified = *current != state;
+                        *current = state;
+                        modified
+                    });
+                    Ok(())
+                })
+            })
+            .await;
+    });
+    (receiver, task)
 }

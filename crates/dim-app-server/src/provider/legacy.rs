@@ -1,4 +1,3 @@
-//! Explicit, read-only legacy configuration import. No sessions or OAuth grants.
 use super::*;
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde::de::DeserializeOwned;
@@ -9,7 +8,6 @@ const PROVIDER_COLUMNS: &str = "providerId source displayName driverKind default
 const SELECTION_COLUMNS: &str =
     "selectionId scope cwd providerId modelId createdAt updatedAt version";
 
-/// The legacy Provider columns the frozen mapping covers.
 pub const LEGACY_PROVIDER_FIELDS: &[&str] = &[
     "source",
     "displayName",
@@ -26,7 +24,6 @@ pub const LEGACY_PROVIDER_FIELDS: &[&str] = &[
     "modelsSource",
     "enabled",
 ];
-/// The legacy metadata keys the frozen mapping covers.
 pub const LEGACY_METADATA_FIELDS: &[&str] =
     &["enabledModelIds", "disabledModelIds", "modelPreferences"];
 
@@ -53,7 +50,6 @@ pub struct ImportResult {
     pub items: Vec<ImportItem>,
 }
 
-/// One legacy row, with its source identity and content digest.
 pub struct LegacyRow {
     pub id: String,
     pub version: i64,
@@ -242,7 +238,6 @@ fn retains(source: &Value, target: &Value) -> bool {
     }
 }
 
-/// The source fields of `source` the frozen mapping drops instead of rejecting.
 pub fn legacy_omitted_fields(source: &LegacyRow) -> Result<Vec<String>, String> {
     let fields = &source.fields;
     let mut omitted = Vec::new();
@@ -309,13 +304,11 @@ enum LegacyCredential {
     },
 }
 
-/// The native record a legacy row maps to, and the source fields it omits.
 pub struct LegacyConversion {
     pub record: StaticProviderRecord,
     pub omitted: Vec<String>,
 }
 
-/// Convert one legacy Provider row under the frozen mapping.
 pub fn convert_legacy_provider(
     source: &LegacyRow,
     previous: Option<StaticProviderRecord>,
@@ -501,17 +494,6 @@ pub fn convert_legacy_provider(
             }
         });
     }
-    // User-supplied entries declare what they state, unless the value may be
-    // the assumed pair the legacy schema and v24's probe filled in. The
-    // `models` of a `bundled` or `remote` row are listing output, so they keep
-    // the v26 rewrite's stricter rule: an unmarked limit that `metadata.raw`
-    // does not declare is dropped whatever its value. A `user` row's `models`
-    // is the seed the record starts from — the previous record's models or,
-    // without a target, the bundled definition's — and not the row's input, so
-    // it stays exactly as that seed states it.
-    // A legacy row predates the normalization mark (#2189): what it states is
-    // the server's own record of a normalized override, so a written file is
-    // not where the flag comes from.
     for model in models
         .iter_mut()
         .chain(&mut user_models)
@@ -593,8 +575,6 @@ pub fn convert_legacy_provider(
         endpoint_overrides: BTreeMap::new(),
         disabled_model_ids: disabled,
         enabled: enabled == 1,
-        // The legacy source states an endpoint and its credential, not a
-        // statement about the ids it lists.
         glued_prefix: None,
         model_aliases: BTreeMap::new(),
         definition_fingerprint: previous
@@ -606,8 +586,6 @@ pub fn convert_legacy_provider(
         if record.driver_kind != previous.driver_kind || record.auth != previous.auth {
             return Err("Legacy builtin definition differs from the current definition".into());
         }
-        // A builtin's name is the bundled definition's, so a catalog rename
-        // reaches the row and an older source name does not reject it.
         record.display_name = previous.display_name;
         record.endpoint_types = previous.endpoint_types;
     }
@@ -777,14 +755,12 @@ impl ProviderService {
     }
 }
 
-/// One native selection a legacy selection row maps to.
 pub struct LegacySelection {
     pub scope: String,
     pub provider_id: String,
     pub model_id: String,
 }
 
-/// Convert one legacy selection row under the frozen mapping.
 pub fn convert_legacy_selection(
     source: &LegacyRow,
     imported: &HashMap<String, StaticProviderRecord>,

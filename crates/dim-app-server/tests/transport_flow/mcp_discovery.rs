@@ -1,9 +1,3 @@
-//! Discovery of other clients' known MCP stores, and the `from` import input.
-//!
-//! The daemon is spawned with a disposable `HOME`, because the stores are
-//! resolved from the process environment; every fixture value is distinct so a
-//! reply that carried one would be caught.
-
 use super::*;
 use serde_json::Map;
 use std::{
@@ -34,8 +28,6 @@ struct Fixture {
 impl Fixture {
     fn new(_name: &str) -> Self {
         use std::os::unix::fs::PermissionsExt;
-        // The daemon's unix socket must fit in `sun_path`, so the fixture root
-        // stays short rather than nesting under the target directory.
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let root = std::env::temp_dir().join(format!("dim-disc-{}", &suffix[..8]));
         let home = root.join("home");
@@ -143,8 +135,6 @@ http_headers = {{ "X-Static" = "{CODEX_HEADER}" }}
         );
     }
 
-    /// A development model profile: protected, so the daemon serves its
-    /// management namespace; no turn ever reaches this provider.
     fn model_config(&self) -> PathBuf {
         let path = self.root.join("model.json");
         write(
@@ -284,11 +274,6 @@ fn entry_ids(preview: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// A preview's result without the store digest, so a `from` preview and the
-/// same converted text sent as `document` compare equal.
-/// The preview's result without the members that name its input: a `from`
-/// preview carries the store's digest and row, which a `document` preview of
-/// the same text does not.
 fn preview_result(mut preview: Value) -> Value {
     if let Some(result) = preview["result"].as_object_mut() {
         result.remove("sourceRevision");
@@ -444,9 +429,6 @@ async fn preview_and_apply_read_one_store_in_the_daemon() {
         .unwrap_or_else(|| panic!("no source revision: {preview}"))
         .to_owned();
 
-    // The Codex fixture's converted document, written out: previewing it as
-    // `document` answers exactly what the `from` preview answered, so the
-    // wire carries the mapping and not just the same ids.
     let converted = json!({
         "mcpServers": {
             "codex-user": {
@@ -475,8 +457,6 @@ async fn preview_and_apply_read_one_store_in_the_daemon() {
     assert_no_value(&document, &SECRETS);
     assert_eq!(preview_result(document), preview_result(preview.clone()));
 
-    // OMP converts its document as it stands, so its other top-level members
-    // are reported as unknown and the entries match the same text.
     let omp = client
         .rpc(
             "mcp.import.preview",
@@ -585,8 +565,6 @@ async fn preview_and_apply_read_one_store_in_the_daemon() {
     );
     assert_no_value(&remote, &SECRETS);
 
-    // A project-scoped store is read with the same authorized workspace and
-    // imported into the project source.
     let project = client
         .rpc(
             "mcp.import.preview",
@@ -745,8 +723,6 @@ async fn import_inputs_are_exactly_one_of_document_and_from() {
     }
 }
 
-/// A preview that read a store names it, with the row `mcp.import.sources`
-/// reports; a preview of the client's own document names none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_preview_names_the_store_it_read() {
     let fixture = Fixture::new("dm-discovery-preview-source");
@@ -775,8 +751,6 @@ async fn a_preview_names_the_store_it_read() {
     assert!(store.get("state").is_none(), "{store}");
     assert_no_value(&preview, &SECRETS);
 
-    // The local Claude row includes the `projects` record it matched, and the
-    // preview carries that same row.
     let local = row(&sources, "claude-code:local").clone();
     let preview = client
         .rpc(
@@ -809,8 +783,6 @@ async fn a_preview_names_the_store_it_read() {
     );
 }
 
-/// A preview reads only the store it names: a different store unreadable in
-/// the environment neither fails the preview nor changes the row it reports.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_preview_reads_only_the_store_it_names() {
     let fixture = Fixture::new("dm-discovery-preview-one");

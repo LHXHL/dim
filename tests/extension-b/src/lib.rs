@@ -7,8 +7,6 @@ use test_extension_a::Counter;
 pub struct Snapshot {
     pub inputs: usize,
 }
-/// Declares the Counter only when `declare` is set; otherwise it reads the
-/// Counter undeclared, which the runtime must reject.
 pub struct Consumer {
     dispatcher: Key<Dispatcher>,
     declared: Option<Key<Counter>>,
@@ -43,16 +41,21 @@ impl DynPlugin for Consumer {
             };
             let state = StateCell::new(Snapshot::default());
             ctx.provide_at(self.state.clone(), Arc::new(state.clone()))?;
-            dispatcher.subscribe(ctx, "ExternalConsumer", &["input/message"], move |_| {
-                let counter = counter.clone();
-                let state = state.clone();
-                Box::pin(async move {
-                    state.set(Snapshot {
-                        inputs: counter.increment(),
-                    });
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "ExternalConsumer".to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(move |_| {
+                    let counter = counter.clone();
+                    let state = state.clone();
+                    Box::pin(async move {
+                        state.set(Snapshot {
+                            inputs: counter.increment(),
+                        });
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }

@@ -1,5 +1,3 @@
-//! Exercise bubblewrap through existing process and PTY handles; no product policy.
-
 #[cfg(target_os = "linux")]
 mod linux {
     use dim_agent_capabilities::host_platform::{

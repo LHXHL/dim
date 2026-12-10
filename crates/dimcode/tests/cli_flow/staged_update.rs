@@ -1,21 +1,12 @@
-//! The staged update. The manager installs beside the live package; only a
-//! verified staged tree is switched in. Each flow builds a global npm
-//! installation whose command reports the version in its `package.json`, drives
-//! the real update path against a fake npm held at a gate, and reads the
-//! command afterwards to see which version the installation ends on.
-
 use super::*;
 use std::path::Path;
 
-/// The version the installation starts on.
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
-/// A version the update may install: one above the current number.
 fn next_version() -> String {
     bump(CURRENT)
 }
 
-/// `version` with its last component's number raised by one.
 fn bump(version: &str) -> String {
     let (head, tail) = version.rsplit_once('.').unwrap();
     format!("{head}.{}", tail.parse::<u64>().unwrap() + 1)
@@ -30,8 +21,6 @@ fn package_json(version: &str, bins: &[(&str, &str)]) -> String {
     format!("{{\"name\":\"dimcode-alpha\",\"version\":\"{version}\",\"bin\":{{{map}}}}}")
 }
 
-/// A command that reports the version of the package it belongs to, the way the
-/// installed command reports the version of its own installation.
 const REPORTS_VERSION: &str = r#"#!/bin/sh
 target=$0
 while [ -L "$target" ]; do
@@ -46,13 +35,8 @@ while [ ! -f "$directory/package.json" ] && [ "$directory" != / ]; do directory=
 sed -n 's/.*"version":"\([^"]*\)".*/\1/p' "$directory/package.json"
 "#;
 
-/// A command that fails, so the post-switch check has something to catch.
 const BREAKS: &str = "#!/bin/sh\nexit 1\n";
 
-/// A command that reports its package's version only after it has printed a
-/// marker and waited, so a flow can interrupt the update while it checks. The
-/// wait happens only for the CLI the flow gave `UPDATE_SLOW`, so the test's own
-/// version reads stay quick.
 const SLOW_VERSION: &str = r#"#!/bin/sh
 target=$0
 while [ -L "$target" ]; do
@@ -71,8 +55,6 @@ fi
 sed -n 's/.*"version":"\([^"]*\)".*/\1/p' "$directory/package.json"
 "#;
 
-/// A global npm installation of `dimcode-alpha` at `version`, with `commands`
-/// linked into its `bin` directory.
 struct Installed {
     updater: PathBuf,
     prefix: PathBuf,
@@ -80,9 +62,6 @@ struct Installed {
     _root: InstallRoot,
 }
 
-/// One flow's fake installation root, under the test target's temporary
-/// directory so it shares a filesystem with the built binary. It is removed
-/// when the flow ends, including while it is still being built.
 struct InstallRoot(PathBuf);
 
 impl InstallRoot {
@@ -100,10 +79,6 @@ impl Drop for InstallRoot {
     }
 }
 
-/// Puts this test's own `dimcode` at `destination`, inside the package the
-/// update runs from. The installation tree lives beside the built binary in
-/// the test target's temporary directory, so a link cannot cross a filesystem;
-/// one that still cannot be made installs a copy.
 fn install_updater(destination: &Path) {
     let source = Path::new(env!("CARGO_BIN_EXE_dimcode"));
     if fs::hard_link(source, destination).is_ok() {
@@ -134,8 +109,6 @@ impl Installed {
         fs::create_dir_all(package.join("bin")).unwrap();
         fs::create_dir_all(package.join("node_modules/dimcode-darwin-arm64/bin")).unwrap();
         fs::create_dir_all(prefix.join("bin")).unwrap();
-        // The update runs from inside the package, as the installed command
-        // does, so the file it runs from is how it finds the installation.
         let updater = package.join("bin/dimcode");
         install_updater(&updater);
         let launcher = package.join("bin/dimcode.mjs");
@@ -161,8 +134,6 @@ impl Installed {
         }
     }
 
-    /// Rewrites the live package's manifest so it declares `bins`, which is the
-    /// set the update may retire.
     fn declare(&self, bins: &[(&str, &str)]) {
         fs::write(
             self.prefix
@@ -172,14 +143,12 @@ impl Installed {
         .unwrap();
     }
 
-    /// npm is taken from `<prefix>/bin/npm`, so the fake one goes there.
     fn mock_npm(&self) {
         let npm = self.prefix.join("bin/npm");
         fs::write(&npm, MOCK_NPM).unwrap();
         fs::set_permissions(&npm, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    /// The real `update` command with the settings the fake npm reads.
     fn update(&self, version: &str, bins: &[(&str, &str)], settings: &[(&str, &str)]) -> Command {
         let mut command = Command::new(&self.updater);
         let links = bins
@@ -202,12 +171,10 @@ impl Installed {
         command
     }
 
-    /// Opens the gate every fake npm run waits at.
     fn release(&self) {
         fs::write(self.home.0.join("gate"), "go").unwrap();
     }
 
-    /// Waits until the fake npm reached its gate.
     fn until_waiting(&self) {
         let deadline = Instant::now() + HANG_GUARD;
         while !self.home.0.join("waiting").exists() {
@@ -219,8 +186,6 @@ impl Installed {
         }
     }
 
-    /// What an installed command reports for `--version`, or why it does not
-    /// run at all.
     fn try_version(&self, command: &str) -> Result<String, String> {
         let path = self.prefix.join("bin").join(command);
         let output = Command::new(&path)
@@ -242,7 +207,6 @@ impl Installed {
             .ok_or_else(|| format!("{} printed nothing", path.display()))
     }
 
-    /// What an installed command reports for `--version`.
     fn version(&self, command: &str) -> String {
         self.try_version(command).unwrap()
     }
@@ -255,8 +219,6 @@ impl Installed {
         self.prefix.join(".dimcode-staging").join("dimcode-alpha")
     }
 
-    /// The arguments of the last manager run, one per line. A flag's value
-    /// follows it on its own line, indented by a tab.
     fn recorded(&self) -> Vec<String> {
         fs::read_to_string(self.home.0.join("install-args"))
             .unwrap()
@@ -266,11 +228,6 @@ impl Installed {
     }
 }
 
-/// A fake npm. It records its arguments with the values of `--prefix` and
-/// `--globalconfig` after a tab, retires the package it replaces under that
-/// prefix the way arborist's reify does, writes a marker, then waits at its gate
-/// and writes the new package with a link for every command it declares. An
-/// empty `UPDATE_VERSION` exits 0 without writing anything.
 const MOCK_NPM: &str = r#"#!/bin/sh
 : > "$UPDATE_ARGS"
 prefix=
@@ -386,8 +343,6 @@ fn an_interrupted_staged_update_keeps_the_installed_command() {
             !installed.staging().exists(),
             "{case}: an interrupted update must clear its staging directory"
         );
-        // An update that dies before it can clean up leaves staging behind, and
-        // the next update clears it while it holds the exclusive lease.
         fs::create_dir_all(installed.staging().join("staging-1/lib/node_modules")).unwrap();
         installed.release();
         let output = installed
@@ -599,9 +554,6 @@ fn a_command_another_package_owns_is_never_taken() {
 
 #[test]
 fn one_packages_staging_survives_the_others_update() {
-    // A stable update interrupted in the two-rename window leaves its only copy
-    // at its own staging root. An alpha update of the same prefix must not read
-    // or remove it.
     let installed = Installed::new(CURRENT, &["dima"]);
     installed.mock_npm();
     installed.release();
@@ -638,10 +590,6 @@ fn one_packages_staging_survives_the_others_update() {
         "an alpha update must not remove the stable package's staging: {stderr}"
     );
 
-    // The stable update with the same residue still refuses, and names the one
-    // move that restores its package. It runs from a recognised installation
-    // whose `dimcode` package is the one the residue holds, so the live package
-    // is missing, as it is after the interrupted fallback.
     let stable_updater = installed.prefix.join("lib/node_modules/dimcode-alpha/bin");
     let updater = stable_updater.join("dim-stable");
     install_updater(&updater);
@@ -821,10 +769,6 @@ fn a_live_manifest_that_cannot_be_read_retires_nothing_and_the_update_goes_on() 
     );
 }
 
-/// A command that starts a child which records its pid and then, a second later,
-/// writes a marker if it is still alive. The command waits on it long past any
-/// bound the update has, so a flow can check that nothing the check started
-/// outlives the update.
 const CHECK_WITH_CHILD: &str = r#"#!/bin/sh
 target=$0
 while [ -L "$target" ]; do
@@ -892,8 +836,6 @@ fn an_interrupted_check_ends_every_process_it_started() {
         CURRENT,
         "the previous version must be live again: {stderr}"
     );
-    // The child writes its marker a second after it started, so a survivor
-    // would have written it by now.
     thread::sleep(Duration::from_millis(2000));
     assert!(
         !marker.exists(),
@@ -916,9 +858,6 @@ fn target_platform() -> Option<&'static str> {
     }
 }
 
-/// Startup recovery when the store format is newer than this daemon. Uses the
-/// debug-only `DIM_TEST_RELEASE_BUILD=1` override so these flows run against
-/// the already-compiled debug binary without recompiling the workspace.
 #[cfg(all(
     debug_assertions,
     feature = "dev-tests",
@@ -1171,8 +1110,6 @@ mod recovery {
         let Some(platform) = target_platform() else {
             return;
         };
-        // The lookup registry answers a version above the skipped one, and the
-        // manager's own registry resolves the channel tag to the skipped one.
         let skipped = next_version();
         let looked_up = bump(&skipped);
         let format = dim_app_server::storage::STORE_FORMAT;
@@ -1280,9 +1217,6 @@ mod recovery {
     }
 }
 
-/// `Update now` in the terminal UI. Uses the debug-only
-/// `DIM_TEST_RELEASE_BUILD=1` override so these flows run against the
-/// already-compiled debug binary without recompiling the workspace.
 #[cfg(all(
     debug_assertions,
     feature = "dev-tests",
@@ -1291,13 +1225,6 @@ mod recovery {
 mod tui_update {
     use super::*;
 
-    /// Leaving the interface, the CLI asks this home's daemon to stop only if
-    /// it is idle. An idle daemon stops, the installation updates and the new
-    /// version starts in the same mode on the same Session, without the first
-    /// message or image the interface opened with. A busy daemon or Ctrl+C
-    /// while the daemon is asked installs nothing, and every command the CLI
-    /// prints to finish keeps the selected home. A daemon that cannot decide
-    /// whether it is idle gets the manual command instead of `Update now`.
     fn assert_tui_update_case(case: &'static str) {
         let Some(platform) = target_platform() else {
             return;
@@ -1348,9 +1275,6 @@ mod tui_update {
                 json!({"events":[],"through":8,"nextAfter":8,"done":true}),
             );
             wire.no_context();
-            // The state report marks the context reading stale, so the host
-            // asks again before the providers read; this fixture reports the
-            // method as unknown every time.
             let providers = loop {
                 let request = wire.read_any();
                 if request["method"] == "account.providers" {
@@ -1510,12 +1434,6 @@ printf 'Updated launcher started\n'
         assert_tui_update_case("cancelled");
     }
 
-    /// With the real App Server, the interface's own leave ends its UI leaf
-    /// while the input history is still being written. A history lock held
-    /// by another process keeps that write waiting well past the exit budget:
-    /// `Update now` still installs and starts the new version once, after the
-    /// write lands, or, when the lock is never released, after a bounded wait
-    /// that says the entry may not be saved.
     fn assert_history_lock_update(released: bool) {
         let Some(platform) = target_platform() else {
             return;

@@ -6,6 +6,7 @@ import {
   readStructuredRecord,
   readParamsRecord,
   resultText,
+  toolTitleParam,
   previewLinesFromText,
   previewLinesFromRecord,
   readablePairLines,
@@ -31,6 +32,8 @@ export const genericRenderer: ToolCallRenderer = {
   },
 
   getPrimaryParameter(block): TimelineToolInlineParameter | null {
+    const titled = toolTitleParam(readParamsRecord(block))
+    if (titled) return titled
     const rawName = block.toolName?.trim()
     if (!rawName) return null
     // A mapped or category-recognized tool already has a localized label.

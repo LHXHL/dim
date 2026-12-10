@@ -1,14 +1,4 @@
-//! Persistent shell execution capability: one long-lived PTY shell per branch.
-//!
-//! Every command runs in the same interactive shell, wrapped with runtime
-//! marker pairs: the command text carries the fragments only, so echoes cannot
-//! forge a full marker. HostPlatform owns the PTY, reads it, parses the markers
-//! and records each command's and job's terminal. This part owns the queue and a
-//! foreground timeout moves the running command to BackgroundExec; explicit
-//! background jobs go there too. BackgroundExec publishes every shell task's
-//! terminal, its completion notice and its recovery.
-
-use crate::workspace_tools::background::{BackgroundExec, StartError, StartRequest, WaitError};
+use crate::workspace_tools::background::{AdoptError, AdoptRequest, BackgroundExec, WaitError};
 use crate::{
     host::{HostError, SessionFiles},
     host_platform::{
@@ -32,20 +22,18 @@ use std::{
 use tokio::sync::oneshot;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-const OUTPUT_LIMIT: usize = 16_000;
+const OUTPUT_LIMIT_BYTES: u64 = 16_000;
 const MAX_TIMEOUT_MS: u64 = 3_600_000;
+pub(crate) const INVALID_TITLE_REASON: &str =
+    "execute title must be a nonblank single-line string.";
 const DESCRIPTION_CHARS: usize = 200;
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long one init wrapper may take before another copy is written: a
-/// startup consumer can eat the first one.
 const INIT_RETRY: Duration = Duration::from_secs(1);
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
-/// Configuration for the shell session.
 #[derive(Clone)]
 pub struct ShellSessionConfig {
     pub cwd: PathBuf,
-    /// Collaboration members never run background jobs and interrupt on timeout.
     pub member: bool,
     pub output_dir: PathBuf,
 }
@@ -56,7 +44,6 @@ enum ShellDialect {
     Pwsh,
 }
 
-/// Identifies the call an event belongs to.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CallContext {
@@ -65,17 +52,16 @@ pub struct CallContext {
     pub call_id: String,
 }
 
-/// One command a caller runs on a line, through that line's shell.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShellCommandRequest {
     pub command: String,
+    pub title: Option<String>,
     pub context: CallContext,
     pub timeout_ms: u64,
     pub run_in_background: bool,
 }
 
-/// Why a shell command did not run: the session it belonged to is gone.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, thiserror::Error)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[error("{reason}")]
@@ -85,6 +71,7 @@ pub struct ShellCommandError {
 
 struct QueuedCommand {
     command: String,
+    title: Option<String>,
     timeout_ms: u64,
     run_in_background: bool,
     cancel: CancellationToken,
@@ -92,12 +79,8 @@ struct QueuedCommand {
     done: oneshot::Sender<Result<ToolResult, String>>,
 }
 
-/// The foreground call that outlived its timeout; the shell stays occupied
-/// until its terminal record arrives.
 struct OccupyingTask {
-    /// The branch-visible id BackgroundExec answers.
     task_id: String,
-    /// The owner's task id the command's output is read by.
     host_task_id: String,
     output_path: PathBuf,
     delivered: usize,
@@ -105,16 +88,13 @@ struct OccupyingTask {
 
 struct Inner {
     shell: Option<String>,
-    /// Counts spawned shells; an exit waiter serves only its own shell.
     generation: u64,
     dialect: ShellDialect,
     shell_exe: Option<PathBuf>,
     queue: VecDeque<QueuedCommand>,
     queue_running: bool,
     occupying: Option<OccupyingTask>,
-    /// Note for the call that was running when the shell exited.
     shell_exit: Option<String>,
-    /// The next call after a shell death reports the reset.
     had_reset: bool,
 }
 
@@ -124,22 +104,15 @@ pub struct ShellSession {
     config: ShellSessionConfig,
     lifecycle: CancellationToken,
     host: Arc<HostPlatform>,
-    /// SessionStore's output ownership (ADR 013); absent in hosts without
-    /// native storage, where shell output has no owner.
     owner: Option<Arc<SessionFiles>>,
     session_id: String,
-    /// Owns every shell task's terminal, notice and recovery.
     background: Arc<BackgroundExec>,
     tasks: Arc<tokio::sync::Mutex<TaskTracker>>,
-    /// This line's own session, for the operations that queue onto it: the
-    /// queue processor is a task over the shared instance.
     this: std::sync::OnceLock<std::sync::Weak<Self>>,
 }
 
 #[rutis::service]
 impl ShellSession {
-    /// The branch must mount BackgroundExec: it owns every shell task's
-    /// terminal, completion notice and recovery.
     pub fn new(
         config: ShellSessionConfig,
         host: Arc<HostPlatform>,
@@ -171,19 +144,22 @@ impl ShellSession {
         }
     }
 
-    /// Binds the shared instance, so an operation a caller reaches by id can
-    /// queue onto the same shell.
     fn bind(self: &Arc<Self>) {
         let _ = self.this.set(Arc::downgrade(self));
     }
 
-    /// Runs one command for a caller that reaches this line by id: the same
-    /// queue and timeout as [`Self::run`], cancelled when the caller drops the
-    /// call rather than by a token.
     pub async fn run_command(
         &self,
         request: ShellCommandRequest,
     ) -> Result<ToolResult, ShellCommandError> {
+        if request.title.as_deref().is_some_and(|title| {
+            title.trim().is_empty()
+                || title.contains(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'])
+        }) {
+            return Err(ShellCommandError {
+                reason: INVALID_TITLE_REASON.into(),
+            });
+        }
         let this = self
             .this
             .get()
@@ -202,6 +178,7 @@ impl ShellSession {
         let _dropped = cancel.clone().drop_guard();
         self.run(
             request.command,
+            request.title,
             request.context,
             request.timeout_ms,
             request.run_in_background,
@@ -211,10 +188,10 @@ impl ShellSession {
         .map_err(|reason| ShellCommandError { reason })
     }
 
-    /// Runs a command. Serialized through the queue.
     async fn run(
         self: &Arc<Self>,
         command: String,
+        title: Option<String>,
         context: CallContext,
         timeout_ms: u64,
         run_in_background: bool,
@@ -226,6 +203,7 @@ impl ShellSession {
             let mut inner = self.inner.lock().await;
             inner.queue.push_back(QueuedCommand {
                 command,
+                title,
                 timeout_ms,
                 run_in_background,
                 cancel: cancel.clone(),
@@ -283,11 +261,12 @@ impl ShellSession {
         }
         let reset_note = self.ensure_shell().await.map_err(|e| e.to_string())?;
         let mut result = if queued.run_in_background && !self.config.member {
-            self.run_background(&queued.command, &queued.context)
+            self.run_background(&queued.command, queued.title.as_deref(), &queued.context)
                 .await?
         } else {
             self.run_foreground(
                 &queued.command,
+                queued.title.as_deref(),
                 &queued.context,
                 queued.timeout_ms,
                 &queued.cancel,
@@ -301,10 +280,6 @@ impl ShellSession {
         Ok(result)
     }
 
-    /// While the shell is occupied: wait for the occupying task's terminal,
-    /// then report its output; the caller's command was never sent. A task the
-    /// owner already recorded as terminal no longer occupies the shell, so the
-    /// caller's command runs.
     async fn occupied_wait(
         self: &Arc<Self>,
         queued: &QueuedCommand,
@@ -358,7 +333,7 @@ impl ShellSession {
                     .output(OutputRequest {
                         task_id: host_task_id,
                         cursor: Some(delivered as u64),
-                        limit: Some(OUTPUT_LIMIT as u64),
+                        limit: Some(OUTPUT_LIMIT_BYTES),
                     })
                     .await
                     .ok();
@@ -394,7 +369,6 @@ impl ShellSession {
         }
     }
 
-    /// Drops the occupancy mark of a task whose terminal the owner recorded.
     async fn clear_occupancy(&self, task_id: &str) {
         let mut inner = self.inner.lock().await;
         if inner
@@ -437,8 +411,6 @@ impl ShellSession {
             .await;
     }
 
-    /// Spawns the shell on first use or after a death. Returns the reset
-    /// note when this spawn replaces a dead shell.
     async fn ensure_shell(self: &Arc<Self>) -> Result<Option<String>, HostError> {
         tokio::fs::create_dir_all(&self.config.output_dir)
             .await
@@ -616,16 +588,6 @@ impl ShellSession {
         Ok(reset_note)
     }
 
-    /// Writes the init wrapper until one copy's start marker and then its end
-    /// marker reach the shell's tail; a timeout terminates the shell and fails
-    /// the call.
-    ///
-    /// A shell can spend its first input on a startup consumer — zsh's newuser
-    /// wizard, for example — instead of the shell prompt, so the wrapper is
-    /// written again until one copy runs. Each copy carries its own markers, and
-    /// every copy is watched until the deadline, so an end marker from another
-    /// copy cannot complete one and a slow copy still counts; the typed line
-    /// carries the fragments separately, so its echo cannot satisfy the check.
     async fn send_initial(self: &Arc<Self>, command: &str) -> Result<(), String> {
         let dialect = {
             let inner = self.inner.lock().await;
@@ -633,8 +595,6 @@ impl ShellSession {
         };
         let deadline = tokio::time::Instant::now() + INIT_TIMEOUT;
         let mut write_at = tokio::time::Instant::now();
-        // Every written copy keeps its markers until the deadline: a copy
-        // slower than the retry interval still completes the initialization.
         let mut copies: Vec<(String, String)> = Vec::new();
         loop {
             let task_id = {
@@ -662,7 +622,6 @@ impl ShellSession {
                 Err(_) => false,
             };
             let now = tokio::time::Instant::now();
-            // A started copy is left to finish: another would only queue behind it.
             if now >= write_at && !started {
                 let (start, end) = marker_pair();
                 let wrapped = match dialect {
@@ -701,7 +660,6 @@ impl ShellSession {
         }
     }
 
-    /// Writes a wrapped command and starts its owner-side capture.
     async fn start_command(
         &self,
         command_id: &str,
@@ -730,10 +688,6 @@ impl ShellSession {
         Ok(())
     }
 
-    /// The shell of `generation` died: note the exit, drop the occupying mark
-    /// and release the owner's shell record. The owner has already swept every
-    /// command and job child to its terminal, so BackgroundExec publishes their
-    /// results and this part only waits for a new shell.
     async fn handle_shell_exit(self: &Arc<Self>, generation: u64, end: Option<WaitReply>) {
         let shell_task = {
             let mut inner = self.inner.lock().await;
@@ -756,11 +710,10 @@ impl ShellSession {
         }
     }
 
-    /// One foreground call: start its owner-side capture, wait for the
-    /// terminal record, and convert a timeout into an occupying task.
     async fn run_foreground(
         self: &Arc<Self>,
         command: &str,
+        title: Option<&str>,
         context: &CallContext,
         timeout_ms: u64,
         cancel: &CancellationToken,
@@ -853,7 +806,7 @@ impl ShellSession {
                         .await
                         .map(|result| ran(result, command, None))
                 } else {
-                    self.occupy_current(command, &command_id, &output_path, context)
+                    self.occupy_current(command, title, &command_id, &output_path, context)
                         .await
                         .map(|result| ran(result, command, None))
                 }
@@ -890,7 +843,7 @@ impl ShellSession {
             .output(OutputRequest {
                 task_id: command_id.to_owned(),
                 cursor: None,
-                limit: Some(OUTPUT_LIMIT as u64),
+                limit: Some(OUTPUT_LIMIT_BYTES),
             })
             .await
         {
@@ -911,14 +864,12 @@ impl ShellSession {
                 "\n[Output truncated: {} bytes omitted]",
                 reply
                     .output_bytes
-                    .saturating_sub((OUTPUT_LIMIT as u64).min(reply.output_bytes))
+                    .saturating_sub(OUTPUT_LIMIT_BYTES.min(reply.output_bytes))
             ));
         }
         text
     }
 
-    /// Turn stop and member timeout: Ctrl+C, bounded wait; without the
-    /// terminal record the shell tree is terminated and the session resets.
     async fn interrupt(self: &Arc<Self>, command_id: &str) -> Result<ToolResult, String> {
         {
             let inner = self.inner.lock().await;
@@ -966,7 +917,7 @@ impl ShellSession {
                         .output(OutputRequest {
                             task_id: command_id.to_owned(),
                             cursor: None,
-                            limit: Some(OUTPUT_LIMIT as u64),
+                            limit: Some(OUTPUT_LIMIT_BYTES),
                         })
                         .await
                     {
@@ -1006,9 +957,6 @@ impl ShellSession {
         }
     }
 
-    /// ADR 013 D2: a task log the model is given is registered before the
-    /// result leaves this part. The shell owns only paths under its own
-    /// output directory; a registration failure fails the call.
     async fn register_output(&self, path: &Path) -> Result<(), String> {
         let Some(owner) = &self.owner else {
             return Ok(());
@@ -1026,12 +974,10 @@ impl ShellSession {
             .map_err(|failure| failure.to_string())
     }
 
-    /// Hands the command that outlived its timeout to BackgroundExec and
-    /// reports it. BackgroundExec registers the task, publishes its terminal
-    /// and settles it; this part only keeps the occupancy for the queue.
     async fn occupy_current(
         self: &Arc<Self>,
         command: &str,
+        title: Option<&str>,
         command_id: &str,
         output_path: &Path,
         context: &CallContext,
@@ -1044,7 +990,7 @@ impl ShellSession {
             .output(OutputRequest {
                 task_id: command_id.to_owned(),
                 cursor: None,
-                limit: Some(OUTPUT_LIMIT as u64),
+                limit: Some(OUTPUT_LIMIT_BYTES),
             })
             .await
             .ok();
@@ -1055,20 +1001,20 @@ impl ShellSession {
         let omitted = page.as_ref().is_some_and(|page| page.truncated);
         let started = self
             .background
-            .start(StartRequest {
+            .adopt(AdoptRequest {
                 turn_id: context.turn_id.clone(),
                 request_id: context.request_id.clone(),
                 call_id: context.call_id.clone(),
                 task_id: command_id.to_owned(),
                 host_task_id: command_id.to_owned(),
                 description: describe(command),
-                title: None,
+                title: title.map(str::to_owned),
                 output_path: output_path.to_string_lossy().into_owned(),
             })
             .await
             .map_err(|error| match error {
-                StartError::Closing => "shell session closed".to_owned(),
-                StartError::Timeline(error) => error.to_string(),
+                AdoptError::Closing => "shell session closed".to_owned(),
+                AdoptError::Timeline { reason } => reason,
             })?;
         {
             let mut inner = self.inner.lock().await;
@@ -1097,10 +1043,10 @@ impl ShellSession {
         Ok(result)
     }
 
-    /// Starts an explicit background job and returns its task id at once.
     async fn run_background(
         self: &Arc<Self>,
         command: &str,
+        title: Option<&str>,
         context: &CallContext,
     ) -> Result<ToolResult, String> {
         let task_id = format!("exec-{}", uuid::Uuid::new_v4().simple());
@@ -1156,20 +1102,20 @@ impl ShellSession {
         .map_err(|error| error.to_string())?;
         let started = self
             .background
-            .start(StartRequest {
+            .adopt(AdoptRequest {
                 turn_id: context.turn_id.clone(),
                 request_id: context.request_id.clone(),
                 call_id: context.call_id.clone(),
                 task_id: task_id.clone(),
                 host_task_id: task_id,
                 description,
-                title: None,
+                title: title.map(str::to_owned),
                 output_path: output_path_text,
             })
             .await
             .map_err(|error| match error {
-                StartError::Closing => "shell session closed".to_owned(),
-                StartError::Timeline(error) => error.to_string(),
+                AdoptError::Closing => "shell session closed".to_owned(),
+                AdoptError::Timeline { reason } => reason,
             })?;
         let mut text = format!(
             "Background command started.\nTask ID: {started}\nOutput: {}",
@@ -1204,7 +1150,6 @@ impl ShellSession {
     }
 }
 
-/// The plugin.
 pub struct ShellSessionPlugin {
     background: Key<BackgroundExec>,
     facts: Key<crate::file_access::FileAccessFacts>,
@@ -1223,7 +1168,6 @@ impl ShellSessionPlugin {
         })
     }
 
-    /// Derive execution settings from the owning Session.
     pub fn session(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             background: names.key()?,
@@ -1262,6 +1206,7 @@ impl DynPlugin for ShellSessionPlugin {
                     .config,
             );
             let branch_lifecycle = ctx.require_at(&self.branch_lifecycle)?;
+            let identity = branch_lifecycle.identity();
             let owner = ctx.get::<SessionFiles>();
             let home = host
                 .info()
@@ -1275,12 +1220,12 @@ impl DynPlugin for ShellSessionPlugin {
                         == dim_agent_runtime::CollaborationRole::Member,
                     output_dir: Path::new(&home)
                         .join(".dim/exec")
-                        .join(branch_lifecycle.session_id())
-                        .join(branch_lifecycle.branch_id()),
+                        .join(&identity.session_id)
+                        .join(&identity.branch_id),
                 }),
                 host,
                 owner,
-                branch_lifecycle.session_id().clone(),
+                identity.session_id,
                 background,
             );
             session.facts = Some((ctx.clone(), self.facts.clone()));
@@ -1307,9 +1252,6 @@ impl DynPlugin for ShellSessionPlugin {
                 service.handle_shell_exit(generation, None).await;
                 Ok(())
             })?;
-            // The same face in the instance this copy runs in: the exposer
-            // serves a service type there as its name, which a `lineCall`
-            // reaches.
             ctx.provide_at(
                 rutis::host::Key::<ShellSession>::of()
                     .instance(rutis::host::CtxHost::instance(ctx)),
@@ -1321,16 +1263,11 @@ impl DynPlugin for ShellSessionPlugin {
     }
 }
 
-/// Whether `tail` holds `start` and `end` after it. An end marker a consumer
-/// printed for an earlier copy, or by itself, does not complete a copy.
 fn init_complete(tail: &str, start: &str, end: &str) -> bool {
     tail.find(start)
         .is_some_and(|at| tail[at + start.len()..].contains(end))
 }
 
-/// Declares the command the call sent to the shell (session boundary A.6):
-/// the exit status the end marker carried, or none while it was still
-/// running.
 fn ran(mut result: ToolResult, command: &str, exit_code: Option<i32>) -> ToolResult {
     result.effects = Some(vec![ToolEffect::CommandRun {
         command: command.to_owned(),
@@ -1354,8 +1291,6 @@ fn structured(value: serde_json::Value) -> JsonObject {
     value.as_object().cloned().unwrap_or_default()
 }
 
-/// Appends `output`, then a newline when it does not end with one, so the
-/// note that follows starts on its own line.
 fn push_output(text: &mut String, output: &str) {
     if output.is_empty() {
         return;
@@ -1397,7 +1332,6 @@ fn exit_line(code: &str) -> String {
     }
 }
 
-/// The model-readable text of a terminal record.
 fn ended_text(data: &ExecEndedData) -> String {
     match &data.result.content {
         ToolContent::Text(text) => text.clone(),
@@ -1483,10 +1417,6 @@ fn posix_command(command: &str, start: &MarkerPair, end: &MarkerPair) -> String 
     )
 }
 
-/// The POSIX background wrapper: the job writes to the output file and its
-/// completion marker back to the PTY; the parent reports the job pid. The
-/// job leaves the job table at once, so no job-status report reaches a
-/// later capture; it keeps its own process group.
 fn posix_background(
     command: &str,
     output_path: &Path,
@@ -1520,10 +1450,6 @@ fn pwsh_command(command: &str, start: &MarkerPair, end: &MarkerPair) -> String {
     )
 }
 
-/// The pwsh background wrapper: a detached child runs the command, appends
-/// its completion marker to the result file, and the parent reports the
-/// child pid. Composed piecewise: the nested single-quoted literals double
-/// their inner quotes.
 fn pwsh_background(
     command: &str,
     shell: &Path,

@@ -1,9 +1,3 @@
-//! `glob` and `grep` (TS `packages/plugin/src/builtin/grep-glob/`).
-//!
-//! The TS tools run ripgrep; these use ripgrep's libraries with the same
-//! traversal (`--hidden`, ignore files, the default exclusions), the same
-//! per-file and preview limits, and the same output.
-
 #[cfg(test)]
 use super::SearchHook;
 use super::{
@@ -27,7 +21,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// No search hook in a build without tests.
 #[cfg(not(test))]
 type SearchHook = std::convert::Infallible;
 
@@ -145,9 +138,7 @@ pub(super) fn grep_definition() -> Value {
 }
 
 enum SearchError {
-    /// Rejected input (TS `GrepGlobInputError` / `GrepGlobRegexError`).
     Input(String),
-    /// Search failure (TS `GrepGlobExecutorError` codes).
     Search(&'static str, String),
     Cancelled,
 }
@@ -166,7 +157,6 @@ async fn run(
     }
 }
 
-/// Deadline and cancellation checks inside a blocking search.
 struct Active {
     cancel: CancellationToken,
     deadline: Instant,
@@ -187,14 +177,11 @@ impl Active {
     }
 }
 
-/// TS `Number.isSafeInteger` over a JSON value.
 fn safe_integer(value: &Value) -> Option<i64> {
     let number = value.as_f64()?;
     (number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_991.0).then_some(number as i64)
 }
 
-/// Effective preview limit and the integer that had to be clamped into
-/// `1..=SEARCH_MAX_RESULTS` to get it.
 fn preview_limit(value: Option<&Value>) -> Result<(usize, Option<i64>), SearchError> {
     let Some(value) = value else {
         return Ok((SEARCH_MAX_RESULTS as usize, None));
@@ -204,7 +191,6 @@ fn preview_limit(value: Option<&Value>) -> Result<(usize, Option<i64>), SearchEr
     Ok((limit as usize, (limit != requested).then_some(requested)))
 }
 
-/// Leading line for a result whose requested limit was clamped into range.
 fn limit_notice(clamped: Option<i64>, limit: usize) -> String {
     clamped.map_or_else(String::new, |requested| {
         format!(
@@ -226,7 +212,6 @@ enum Scope {
     Directory(PathBuf),
 }
 impl Scope {
-    /// Root that result paths are relative to.
     fn output_root(&self) -> &Path {
         match self {
             Scope::File(path) => path.parent().unwrap_or(path),
@@ -235,12 +220,6 @@ impl Scope {
     }
 }
 
-/// TS `resolveSearchScope`; directory searches must not be the filesystem
-/// root or the user home. With `boundary` configured, `~` expands against
-/// the configured home through the file tools' one tilde rule
-/// (`expand_tilde`), and a scope outside the roots is refused; without one
-/// a leading `~` stays a literal component under the cwd, the product's
-/// long-standing behaviour.
 fn resolve_scope(
     cwd: &Path,
     home: &Path,
@@ -250,9 +229,6 @@ fn resolve_scope(
     let path = path.unwrap_or("");
     let expanded = match boundary {
         Some(_) => expand_tilde(path, home).unwrap_or_else(|| PathBuf::from(path)),
-        // Without a boundary the search tools have always taken a leading
-        // `~` as a literal component under the cwd (`<cwd>/~`, `main`'s
-        // `resolve_scope`); keep that product behaviour.
         None => PathBuf::from(path),
     };
     let absolute = lexical(&cwd.join(expanded));
@@ -270,8 +246,6 @@ fn resolve_scope(
             if !inside(boundary, &canonical, Access::Read) {
                 return Err(refused_scope(&canonical));
             }
-            // The bounded content read walks from the target's parent, so
-            // the scope is the admitted canonical file.
             return Ok(Scope::File(canonical));
         }
         return Ok(Scope::File(absolute));
@@ -293,14 +267,11 @@ fn resolve_scope(
         if !inside(boundary, &canonical, Access::Read) {
             return Err(refused_scope(&canonical));
         }
-        // The walk starts from the admitted canonical directory, not the
-        // lexical one.
         return Ok(Scope::Directory(canonical));
     }
     Ok(Scope::Directory(absolute))
 }
 
-/// The refusal for a search scope outside the configured roots.
 fn refused_scope(path: &Path) -> SearchError {
     SearchError::Search(
         "outside_file_roots",
@@ -325,7 +296,6 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Default exclusions of an explicit file target.
 fn excluded_file(path: &Path) -> bool {
     file_name(path).ends_with(".min.js")
         || path.parent().is_some_and(|parent| {
@@ -335,8 +305,6 @@ fn excluded_file(path: &Path) -> bool {
         })
 }
 
-/// A ripgrep-like walk: hidden files included, ignore files honored,
-/// `first` as the leading override glob, then the default exclusions.
 fn walk(
     root: &Path,
     first: Option<(&str, bool)>,
@@ -426,9 +394,6 @@ fn run_glob(
         path: relative(&root, path),
         fs_path: path.to_string_lossy().into_owned(),
     };
-    // `glob` returns names only: each result's canonical path is re-checked
-    // against the roots before it is returned, and a path that no longer
-    // canonicalizes inside is dropped.
     let keep = |path: &Path| match boundary {
         None => true,
         Some(boundary) => std::fs::canonicalize(path)
@@ -494,7 +459,6 @@ fn run_glob(
     ))
 }
 
-/// TS `isValidGlobPattern`: a safe, anchored git-style glob.
 fn is_valid_glob_pattern(value: &str) -> bool {
     let bytes = value.as_bytes();
     if !(1..=GLOB_QUERY_MAX_LENGTH).contains(&js_len(value))
@@ -531,7 +495,6 @@ fn is_valid_glob_pattern(value: &str) -> bool {
     last != "**" && has_literal_anchor(&last.chars().collect::<Vec<_>>())
 }
 
-/// End index of a well-formed character class starting at `start`.
 fn class_end(chars: &[char], start: usize) -> Option<usize> {
     let mut body_start = start + 1;
     let negated = matches!(chars.get(body_start), Some('!' | '^'));
@@ -568,7 +531,6 @@ fn has_valid_classes(chars: &[char]) -> bool {
     true
 }
 
-/// At least two consecutive literal characters in the final component.
 fn has_literal_anchor(chars: &[char]) -> bool {
     let mut consecutive = 0;
     let mut index = 0;
@@ -629,12 +591,10 @@ struct GrepRequest {
     multiline: bool,
     literal: bool,
     limit: usize,
-    /// The integer the caller asked for when `limit` was clamped into range.
     clamped_limit: Option<i64>,
     timeout_ms: u64,
 }
 
-/// TS `normalizeGrepInput`, aliases included.
 fn normalize_grep_input(input: &JsonObject) -> Result<GrepRequest, SearchError> {
     for removed in ["ignoreCase", "-i", "offset", "headLimit", "head_limit"] {
         if input.contains_key(removed) {
@@ -728,7 +688,6 @@ static CATASTROPHIC: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"\([^)]*[.|*+][^)]*\)[*+]{1,}|\([^)]*\|[^)]*\)[*+]{1,}").unwrap()
 });
 
-/// TS `validateRegexSafety`.
 fn validate_regex_safety(pattern: &str) -> Result<(), SearchError> {
     if js_len(pattern) > GREP_MAX_REGEX_LENGTH {
         return Err(input_error(format!(
@@ -803,7 +762,6 @@ fn json_len<T: Serialize>(value: &T) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
 }
 
-/// Serialized size of one result array: element bytes plus separators.
 #[derive(Default, Clone, Copy)]
 struct ArraySize {
     bytes: usize,
@@ -821,7 +779,6 @@ impl ArraySize {
     }
 }
 
-/// Collected results with the TS preview limits and byte budget.
 struct Results {
     limit: usize,
     base_bytes: usize,
@@ -829,9 +786,7 @@ struct Results {
     files: Vec<FileCount>,
     skipped: Vec<SkippedFile>,
     sizes: [ArraySize; 3],
-    /// The list reached the limit, so more records may exist.
     truncated: bool,
-    /// Stop the whole search.
     frozen: bool,
 }
 impl Results {
@@ -872,7 +827,6 @@ impl Results {
         self.frozen = true;
         Ok(true)
     }
-    /// Returns whether the search must stop.
     fn add_match(&mut self, record: ContentMatch) -> Result<bool, SearchError> {
         if self.matches.len() >= self.limit {
             self.truncated = true;
@@ -1046,10 +1000,6 @@ fn run_grep(
     })
 }
 
-/// Opens one walked file for its content through the same symlink-free
-/// walk `read` uses, so a path swapped for an outside symlink after the
-/// walk listed it is not read. `None` is a file whose path no longer walks
-/// cleanly; the caller skips it like any other unreadable file.
 fn open_bounded(path: &Path) -> Result<Option<std::fs::File>, std::io::Error> {
     let target = match Target::for_read(path, true) {
         Ok(target) => target,
@@ -1064,7 +1014,6 @@ fn open_bounded(path: &Path) -> Result<Option<std::fs::File>, std::io::Error> {
     }
 }
 
-/// The skip reason an unreadable file reports, as the search always has.
 fn unreadable(error: &std::io::Error) -> &'static str {
     if error.kind() == std::io::ErrorKind::PermissionDenied {
         "permission_denied"
@@ -1139,7 +1088,6 @@ impl FileSearch<'_> {
         sink.end()
     }
 
-    /// Multi-line matching over the whole file (the TS JavaScript path).
     fn multiline_file(
         &mut self,
         path: &Path,
@@ -1258,14 +1206,12 @@ impl FileSearch<'_> {
     }
 }
 
-/// Per-file consumer of line-oriented search events (TS ripgrep JSON consumer).
 struct FileSink<'a> {
     request: &'a GrepRequest,
     matcher: &'a RegexMatcher,
     active: &'a Active,
     results: &'a mut Results,
     file: String,
-    /// A match or context line was reported (ripgrep's `begin`).
     active_file: bool,
     raw: usize,
     eligible: usize,
@@ -1281,7 +1227,6 @@ impl FileSink<'_> {
         self.failure = Some(error);
         false
     }
-    /// Maps a stop decision to the sink's continue flag.
     fn step(&mut self, outcome: Result<bool, SearchError>) -> bool {
         match outcome {
             Ok(stop) => !stop,
@@ -1311,7 +1256,6 @@ impl FileSink<'_> {
             OutputMode::Files => self.commit_file(),
         }
     }
-    /// The per-file match ceiling was reached: keep the prefix, mark truncation.
     fn commit_prefix(&mut self) -> Result<bool, SearchError> {
         let stopped = self.commit()?;
         self.prefix_committed = true;

@@ -1,8 +1,3 @@
-//! The interactive process as a UI leaf (Tui design §3.6). `LeafNode`
-//! accepts the daemon's one connection on a private address and mounts the
-//! session with it once the running `Tui` attaches its first Session.
-//! The session is the leaf's lifetime: its end disposes the client tree.
-
 use std::sync::{Arc, Mutex};
 
 use rutis::host::{BoxFuture, DynPlugin, Effect, ErrorKind, FiberState};
@@ -13,11 +8,8 @@ use tokio::sync::oneshot;
 
 use crate::args::Options;
 
-/// The id the daemon greets with.
 const DAEMON_PEER: &str = "dim-daemon";
 
-/// The leaf of this process, before it is mounted: its id and the address
-/// `ui.open` names.
 pub(crate) struct Leaf {
     pub peer: String,
     pub address: String,
@@ -25,7 +17,6 @@ pub(crate) struct Leaf {
 }
 
 impl Leaf {
-    /// Binds the private address under the native home.
     pub fn bind(options: &Options) -> crate::Result<Self> {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let (accept, address) = Accept::bind(options)?;
@@ -36,7 +27,6 @@ impl Leaf {
         })
     }
 
-    /// The node plugin, signalling `ended` when its mounted session ends.
     pub fn node(self, ended: oneshot::Sender<()>) -> LeafNode {
         LeafNode {
             peer: self.peer,
@@ -45,9 +35,6 @@ impl Leaf {
     }
 }
 
-/// Mounted in the client tree: this process's `LocalId`, and the session
-/// with the daemon as its child once the daemon dials. It offers no plugin
-/// catalog, so the daemon runs nothing here.
 pub(crate) struct LeafNode {
     peer: String,
     accept: Mutex<Option<(Accept, oneshot::Sender<()>)>>,
@@ -93,7 +80,6 @@ impl DynPlugin for LeafNode {
     }
 }
 
-/// What `ui.open` replies.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Opened {
@@ -105,11 +91,6 @@ fn failed(error: impl std::fmt::Display) -> Error {
     Error::from(ErrorKind::PluginFailed(error.to_string().into()))
 }
 
-/// The leaf's side of its session: a private address that accepts exactly
-/// one connection, the daemon's. On Unix a socket in the private native
-/// home beside `daemon.sock`, with a name of the same length so any home the
-/// daemon can use fits the socket path limit, removed once accepted;
-/// elsewhere a loopback address whose first line must be a one-time token.
 struct Accept {
     listener: Option<Listener>,
 }
@@ -165,7 +146,6 @@ impl Accept {
         ))
     }
 
-    /// Accepts the one connection.
     async fn accept(mut self) -> std::io::Result<Channel> {
         let listener = self.listener.take().expect("an unaccepted leaf address");
         match listener {

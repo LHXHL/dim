@@ -1,6 +1,3 @@
-//! The `/resume` picker: a filterable list of stored sessions (port of
-//! `sessionsPanelItems` / `SessionsPanel`).
-
 use crate::model::session::{Command, DeleteOutcome, SessionItem, SessionsScope, stored_title};
 use crate::sanitize::safe_line;
 use crate::ui::i18n::{t, tf};
@@ -16,14 +13,9 @@ pub(crate) const HINT: &str =
 const TITLE_WORKSPACE: &str = "Sessions · This workspace";
 const TITLE_REPOSITORY: &str = "Sessions · This repository";
 const TITLE_ALL: &str = "Sessions · All workspaces";
-/// Shown by the empty list of the exact launch workspace and of a one-entry
-/// git set, which lists the same.
 const EMPTY_WORKSPACE: &str = "No saved sessions in this workspace. Ctrl+S shows more.";
 const EMPTY_OTHER: &str = "No saved sessions yet.";
 
-/// The row a pending confirmation names: its id and its name as the picker
-/// drew it, both captured when the key was pressed, so a page, a scope answer
-/// or a refresh cannot retarget the question.
 struct DeleteTarget {
     id: String,
     name: String,
@@ -39,17 +31,9 @@ pub struct SessionsPanel {
     next_cursor: Option<String>,
     show_acp: bool,
     scope: SessionsScope,
-    /// The launch workspace's git set, when git answered: the local scope
-    /// adopts it, and the cycle returns to it from `All`. A failed git read
-    /// leaves it `None`, and the local scope stays the exact launch
-    /// workspace.
     repository: Option<Vec<String>>,
-    /// The rows' names and closed flags, keyed by their durable id.
     names: std::collections::HashMap<String, (String, bool)>,
-    /// The row the pending question deletes; `None` while no question is up.
     confirming: Option<DeleteTarget>,
-    /// A delete is in flight: the rows stay drawn, and only Esc acts until
-    /// the reply arrives.
     busy: bool,
 }
 
@@ -115,9 +99,6 @@ impl SessionsPanel {
                     self.names.extend(names);
                     self.list.append_items(rows);
                 } else {
-                    // The rows a replacing page takes over are still drawn: a
-                    // widened scope keeps the selection on its row, and a row
-                    // the operator moved to while the wider page was read wins.
                     let selected = self.list.selected_id();
                     self.names = names;
                     self.list.set_items(Ok(rows), selected.as_deref());
@@ -150,8 +131,6 @@ impl SessionsPanel {
         })
     }
 
-    /// Adopts the resolved Git directories. A changed filter starts a fresh page
-    /// and keeps the current rows visible until the new page arrives.
     pub fn repository(&mut self, launch_workspace: &str, workspaces: Vec<String>) {
         if workspaces.is_empty() {
             return;
@@ -174,8 +153,6 @@ impl SessionsPanel {
         self.list.loading();
     }
 
-    /// Drops the page identity and asks for the first page again. The rows
-    /// stay drawn until its reply replaces them.
     fn drop_page(&mut self) {
         self.request_id = None;
         self.next_cursor = None;
@@ -189,7 +166,6 @@ impl SessionsPanel {
         }
     }
 
-    /// A paste goes into the filter.
     pub fn paste(&mut self, text: &str) {
         self.list.paste(text);
         self.filter_changed();
@@ -206,14 +182,10 @@ impl SessionsPanel {
     fn next_scope(&self) -> SessionsScope {
         match &self.scope {
             SessionsScope::Local(_) => SessionsScope::All,
-            // The local scope returns as it now is: the git set when git
-            // answered, the exact launch workspace otherwise.
             SessionsScope::All => SessionsScope::Local(self.repository.clone()),
         }
     }
 
-    /// Ctrl+S widens and narrows the list like a new query: the scope
-    /// changes and the first page is read again.
     fn cycle_scope(&mut self) {
         self.scope = self.next_scope();
         let (title, empty) = match &self.scope {
@@ -221,7 +193,6 @@ impl SessionsPanel {
             SessionsScope::Local(Some(workspaces)) if workspaces.len() > 1 => {
                 (TITLE_REPOSITORY, EMPTY_OTHER)
             }
-            // A one-entry local set lists exactly the launch workspace.
             SessionsScope::Local(Some(_)) => (TITLE_REPOSITORY, EMPTY_WORKSPACE),
             SessionsScope::All => (TITLE_ALL, EMPTY_OTHER),
         };
@@ -230,8 +201,6 @@ impl SessionsPanel {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Effect {
-        // The question takes every key: Enter deletes the row it names,
-        // anything else cancels and changes nothing.
         if let Some(target) = self.confirming.take() {
             self.restore_hint();
             if key.code != KeyCode::Enter {
@@ -243,9 +212,6 @@ impl SessionsPanel {
                 name: target.name,
             };
         }
-        // A delete is in flight: Esc still leaves, so a slow or wedged close
-        // cannot hold the operator in the picker; any other key waits for the
-        // reply, so no second delete or navigation starts.
         if self.busy {
             return match key.code {
                 KeyCode::Esc => Effect::Close,
@@ -299,14 +265,10 @@ impl SessionsPanel {
         }
     }
 
-    /// Gives the panel its key hint back, translated as it was drawn.
     fn restore_hint(&mut self) {
         self.list.set_hint(t(HINT).to_owned());
     }
 
-    /// What the delete of `session_id` came to: the row leaves the list, or
-    /// the list reads its first page again because nothing was removed. A
-    /// failure keeps the row. The panel takes keys again either way.
     pub fn settled(&mut self, session_id: &str, outcome: &DeleteOutcome) {
         self.busy = false;
         self.confirming = None;
@@ -322,6 +284,20 @@ impl SessionsPanel {
 
     pub fn cursor(&self, width: usize) -> Option<(usize, usize)> {
         self.list.cursor(width)
+    }
+
+    pub fn mouse_item(&self, row: usize) -> Option<(std::ops::Range<usize>, String)> {
+        if self.busy || self.confirming.is_some() {
+            return None;
+        }
+        self.list
+            .mouse_item(row)
+            .filter(|(_, id)| self.names.get(id).is_some_and(|(_, closed)| !closed))
+            .map(|(cells, id)| (cells, format!("{}/{}", self.id, id)))
+    }
+
+    pub fn select_mouse_item(&mut self, row: usize) -> bool {
+        self.mouse_item(row).is_some() && self.list.select_mouse_item(row)
     }
 
     pub fn render(&self, width: usize, rows: usize, p: &Palette) -> Vec<String> {
@@ -382,8 +358,6 @@ fn search_text(item: &SessionItem) -> String {
     .join(" ")
 }
 
-/// The row's class, by the origin the daemon reports. A fixed token, not
-/// prose: the three labels stay one column wide (#557).
 fn tag(origin: Option<&str>) -> Option<&'static str> {
     match origin {
         Some("acp") => Some("[ACP ]"),
@@ -393,14 +367,10 @@ fn tag(origin: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// The stored title unless it is the placeholder, else the first words, else
-/// the id.
 pub fn label(item: &SessionItem) -> String {
     session_label(item.title.as_deref(), item.preview.as_deref(), &item.id)
 }
 
-/// The same rule for a row that is not a [`SessionItem`]: the stored title,
-/// else the first words, else the id.
 pub(crate) fn session_label(title: Option<&str>, preview: Option<&str>, id: &str) -> String {
     if let Some(title) = stored_title(title) {
         return title.to_owned();
@@ -459,7 +429,6 @@ mod tests {
         }
     }
 
-    /// The panel's drawn text, title and empty line included.
     fn shown(panel: &SessionsPanel) -> String {
         let palette = terminal_palette(ColorMode::TrueColor, Appearance::Dark);
         panel
@@ -470,8 +439,6 @@ mod tests {
             .join("\n")
     }
 
-    /// Ctrl+S, followed by what the TUI does for `Effect::Refresh`: refresh
-    /// the panel and ask it for the next page.
     fn ctrl_s(panel: &mut SessionsPanel) -> SessionsScope {
         let effect = panel.handle_key(KeyEvent::new(KeyCode::Char('s'), Modifiers::CTRL));
         assert!(matches!(effect, Effect::Refresh));
@@ -559,8 +526,6 @@ mod tests {
         }
     }
 
-    /// Two stops whatever git answered: the exact launch workspace, a
-    /// one-worktree repository, sibling worktrees, or nothing at all.
     #[test]
     fn the_cycle_has_two_states_after_every_kind_of_git_answer() {
         let mut panel = SessionsPanel::new(false);
@@ -581,8 +546,6 @@ mod tests {
         assert_eq!(ctrl_s(&mut panel), SessionsScope::All);
         assert_eq!(ctrl_s(&mut panel), SessionsScope::Local(Some(set)));
 
-        // git answers while every workspace is shown: the local stop
-        // returns to the repository, without disturbing the list shown.
         let mut panel = SessionsPanel::new(false);
         ctrl_s(&mut panel);
         let set = vec!["/repo".to_owned(), "/repo-fix".to_owned()];
@@ -590,8 +553,6 @@ mod tests {
         assert_eq!(ctrl_s(&mut panel), SessionsScope::Local(Some(set)));
     }
 
-    /// The local title comes from git detection: any set, one entry
-    /// included, is the repository.
     #[test]
     fn the_title_names_the_repository_however_many_worktrees_git_found() {
         let mut panel = SessionsPanel::new(false);
@@ -679,9 +640,6 @@ mod tests {
         }
     }
 
-    /// The workspace line names the launch workspace only while the local
-    /// scope lists exactly it; a one-entry set lists the same, so the line
-    /// stays.
     #[test]
     fn the_empty_text_keeps_the_workspace_line_while_the_local_scope_lists_it() {
         let mut panel = SessionsPanel::new(false);
@@ -703,8 +661,6 @@ mod tests {
         assert!(!shown(&several).contains(EMPTY_WORKSPACE));
     }
 
-    /// A row names its workspace inside the local scope only when the scope
-    /// holds more than one, so a one-worktree repository adds no path.
     #[test]
     fn rows_name_their_workspace_only_when_the_local_scope_holds_more_than_one() {
         let rows = || vec![item("a", Some("Fix bug"), None)];
@@ -746,32 +702,25 @@ mod tests {
         panel
     }
 
-    /// The question takes every key: Enter deletes the row it names, and
-    /// anything else cancels it, Esc included, which neither clears the
-    /// filter nor closes the picker.
     #[test]
     fn the_delete_confirmation_cancels_on_any_key_but_enter() {
         let mut panel = two_rows();
-        panel.handle_key(key(KeyCode::Down)); // select "Update cache"
+        panel.handle_key(key(KeyCode::Down));
         assert_eq!(panel.handle_key(ctrl(KeyCode::Char('x'))), Effect::None);
         if !shown(&panel).contains("Delete \"Update cache\"? Enter confirm · Esc cancel") {
             panic!("confirmation not shown: {:?}", shown(&panel));
         }
 
-        // A typed character cancels the question and changes nothing else,
-        // the filter included.
         assert_eq!(panel.handle_key(key(KeyCode::Char('u'))), Effect::None);
         assert!(!shown(&panel).contains("Delete \"Update cache\"?"));
         assert!(shown(&panel).contains("Ctrl+X delete"));
         assert!(panel.list.query().is_empty());
 
-        // Esc cancels, and the picker stays open: the second Esc closes it.
         assert_eq!(panel.handle_key(ctrl(KeyCode::Char('x'))), Effect::None);
         assert_eq!(panel.handle_key(key(KeyCode::Esc)), Effect::None);
         assert!(shown(&panel).contains("Ctrl+X delete"));
         assert_eq!(panel.handle_key(key(KeyCode::Esc)), Effect::Close);
 
-        // Enter takes the pinned row and nothing else.
         let mut plain = two_rows();
         plain.handle_key(ctrl(KeyCode::Char('x')));
         assert_eq!(
@@ -783,9 +732,6 @@ mod tests {
         );
     }
 
-    /// The target is pinned when the key is pressed: a page or a scope answer
-    /// arriving while the question waits never retargets it, and Enter sends
-    /// the id captured at the key press.
     #[test]
     fn a_list_update_while_the_question_is_open_does_not_retarget_it() {
         let mut panel = two_rows();
@@ -811,7 +757,6 @@ mod tests {
             }
         );
 
-        // A whole list arrives too, as a scope's answer does.
         let mut replaced = two_rows();
         replaced.handle_key(ctrl(KeyCode::Char('x')));
         replaced.set_items(Ok(vec![item("b", Some("Update cache"), None)]));
@@ -823,8 +768,6 @@ mod tests {
             }
         );
 
-        // The scope's asynchronous answer retargets nothing either: the
-        // repository set arrives while the question waits.
         let mut scoped = two_rows();
         scoped.handle_key(ctrl(KeyCode::Char('x')));
         scoped.repository(
@@ -841,9 +784,6 @@ mod tests {
         );
     }
 
-    /// The reply settles the panel: the deleted row leaves with the selection
-    /// still on a row, nothing-removed reads the list again, and a failure
-    /// keeps its row. The keys work again either way.
     #[test]
     fn the_reply_drops_the_row_or_keeps_it() {
         let mut panel = two_rows();
@@ -855,7 +795,6 @@ mod tests {
                 name: "Fix bug".into(),
             }
         );
-        // The rows stay drawn until the reply, and only Esc acts meanwhile.
         assert!(shown(&panel).contains("Fix bug"));
         assert_eq!(panel.handle_key(ctrl(KeyCode::Char('s'))), Effect::None);
 
@@ -877,9 +816,6 @@ mod tests {
         assert_eq!(panel.handle_key(ctrl(KeyCode::Char('s'))), Effect::Refresh);
     }
 
-    /// A delete in flight ends in the daemon's own time, so Esc leaves and
-    /// nothing else does: a slow close cannot hold the operator in the picker,
-    /// and no second delete or navigation starts while it waits.
     #[test]
     fn esc_leaves_the_picker_while_a_delete_is_in_flight() {
         let mut panel = two_rows();

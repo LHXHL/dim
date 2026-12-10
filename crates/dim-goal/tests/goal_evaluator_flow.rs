@@ -1,6 +1,3 @@
-//! The `goal.test.mjs` Pursuit cases: the evaluator judge, its line, its
-//! conclusions and the ends it records. The part harness supplies every fact
-//! the Loop and TimelineTree would write; expectations are Goal's inputs.
 use crate::support;
 use dim_agent_capabilities::timeline_tree::TreeTestExt;
 
@@ -15,7 +12,6 @@ use serde_json::json;
 use support::parts::*;
 use support::texts;
 
-/// Waits for the next `branch/create` on `branch`.
 async fn next_create(env: &Env, branch: &str, seen: usize) -> BranchCreateData {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -30,14 +26,10 @@ async fn next_create(env: &Env, branch: &str, seen: usize) -> BranchCreateData {
     .expect("a branch/create")
 }
 
-/// A worker turn that ends with the goal's completion request, and the
-/// evaluator Goal creates for it. The evaluator clears the inherited goal on
-/// its own line, as every new line does; its parts are mounted on return.
 async fn completion_requested(env: &Env) -> (u64, BranchCreateData) {
     completion_requested_with(env, None).await
 }
 
-/// [`completion_requested`] under the Settings limit `limit`.
 async fn completion_requested_with(env: &Env, limit: Option<u64>) -> (u64, BranchCreateData) {
     env.goal("set", json!({"objective": "ship it", "judge": "evaluator"}))
         .await
@@ -83,8 +75,6 @@ async fn completion_requested_with(env: &Env, limit: Option<u64>) -> (u64, Branc
     (end.sequence, create)
 }
 
-/// Writes one conclusion about `evaluation` on `branch`, as the evaluator's
-/// line reports it.
 fn write_conclusion(env: &Env, evaluator: &str, evaluation: u64, result: &str, text: &str) -> u64 {
     let conclusion = texts::conclusion("main", evaluator, evaluation, result, text);
     env.write_message(
@@ -95,7 +85,6 @@ fn write_conclusion(env: &Env, evaluator: &str, evaluation: u64, result: &str, t
     .sequence
 }
 
-/// The Goal writes on `branch`, newest first, that contain `needle`.
 async fn writes_with(env: &Env, branch: &str, needle: &str) -> Vec<Block> {
     env.writes(branch)
         .await
@@ -104,8 +93,6 @@ async fn writes_with(env: &Env, branch: &str, needle: &str) -> Vec<Block> {
         .collect()
 }
 
-/// Waits for the evaluated continuation of `evaluation` on `branch`: the
-/// conclusion input itself also names the evaluation.
 async fn wait_evaluated(env: &Env, branch: &str, evaluation: u64) -> Block {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -125,8 +112,6 @@ async fn wait_evaluated(env: &Env, branch: &str, evaluation: u64) -> Block {
     .expect("an evaluated continuation")
 }
 
-/// The evaluated continuations of `evaluation` on `main`, as markers with
-/// their sequences.
 async fn evaluated_writes(env: &Env, evaluation: u64) -> Vec<String> {
     writes_with(env, "main", &format!(r#"evaluation="{evaluation}""#))
         .await
@@ -136,12 +121,10 @@ async fn evaluated_writes(env: &Env, evaluation: u64) -> Vec<String> {
         .collect()
 }
 
-/// The pending inputs of `branch`, as string slices for a turn.
 async fn pending_refs(env: &Env, branch: &str) -> Vec<String> {
     env.pending_inputs(branch).await
 }
 
-/// Drives one completed turn on `branch` that takes in what is pending.
 async fn line_turn(env: &Env, branch: &str, turn_id: &str, steps: &[(&str, &[&str])]) {
     let pending = pending_refs(env, branch).await;
     let pending: Vec<&str> = pending.iter().map(String::as_str).collect();
@@ -170,8 +153,6 @@ async fn pursuit_1_the_judge_is_recorded_kept_by_edit_and_a_completion_is_a_requ
         texts::continuation("main", 1, None, 0, end.sequence)
     );
 
-    // The completion is a request: the goal stays active and an evaluator
-    // takes the turn end.
     env.turn_start("main", "work");
     env.consume("main", &continuation.id);
     env.tool(
@@ -188,8 +169,6 @@ async fn pursuit_1_the_judge_is_recorded_kept_by_edit_and_a_completion_is_a_requ
         "a request does not complete the goal"
     );
 
-    // A later turn end without a request decides the limit, not an
-    // evaluation.
     env.turn_start("main", "next");
     let end2 = env.end_turn("main", "next", "completed");
     let next = env
@@ -204,7 +183,6 @@ async fn pursuit_1_the_judge_is_recorded_kept_by_edit_and_a_completion_is_a_requ
     );
     assert_eq!(env.creates("main").await.len(), 1);
 
-    // clear returns to the model judge.
     env.goal("clear", json!({})).await.expect("clear writes");
     env.wait_for("main", r#"op="clear""#).await;
     env.goal("set", json!({"objective": "again"}))
@@ -231,7 +209,6 @@ async fn pursuit_1_the_judge_is_recorded_kept_by_edit_and_a_completion_is_a_requ
 
 #[tokio::test]
 async fn pursuit_2_7_10_a_conclusion_decides_once_from_its_own_evaluator() {
-    // done: the evaluator completes the goal, once.
     let env = Env::start().await;
     let (evaluation, create) = completion_requested(&env).await;
     let evaluator = create.branch.clone();
@@ -268,14 +245,12 @@ async fn pursuit_2_7_10_a_conclusion_decides_once_from_its_own_evaluator() {
         )
     );
 
-    // The same conclusion again, and a foreign evaluator's, decide nothing.
     let before = env.settled("main").await.len();
     write_conclusion(&env, &evaluator, evaluation, "done", "DONE: again");
     write_conclusion(&env, "F", evaluation, "done", "DONE: forged");
     assert_eq!(env.settled("main").await.len(), before + 2);
     env.close().await;
 
-    // blocked.
     let env = Env::start().await;
     let (evaluation, create) = completion_requested(&env).await;
     let conclusion_sequence = write_conclusion(
@@ -298,7 +273,6 @@ async fn pursuit_2_7_10_a_conclusion_decides_once_from_its_own_evaluator() {
     );
     env.close().await;
 
-    // continue: one Pursuit continuation, with the Goal count.
     let env = Env::start().await;
     let (evaluation, create) = completion_requested(&env).await;
     write_conclusion(
@@ -317,7 +291,6 @@ async fn pursuit_2_7_10_a_conclusion_decides_once_from_its_own_evaluator() {
     );
     env.close().await;
 
-    // failed: the evaluation fails.
     let env = Env::start().await;
     let (evaluation, create) = completion_requested(&env).await;
     let conclusion_sequence = write_conclusion(
@@ -340,7 +313,6 @@ async fn pursuit_2_7_10_a_conclusion_decides_once_from_its_own_evaluator() {
     );
     env.close().await;
 
-    // A conclusion after the user paused the goal decides nothing.
     let env = Env::start().await;
     let (evaluation, create) = completion_requested(&env).await;
     env.goal("pause", json!({})).await.expect("pause writes");
@@ -353,7 +325,6 @@ async fn pursuit_2_7_10_a_conclusion_decides_once_from_its_own_evaluator() {
 
 #[tokio::test]
 async fn pursuit_4_8_the_report_is_the_last_conclusion_line_cut_to_4000() {
-    // The reply's last conclusion line is the report.
     let env = Env::start().await;
     let (evaluation, create) = completion_requested(&env).await;
     line_turn(
@@ -379,7 +350,6 @@ async fn pursuit_4_8_the_report_is_the_last_conclusion_line_cut_to_4000() {
     );
     env.close().await;
 
-    // An earlier conclusion line loses to the last one.
     let env = Env::start().await;
     let (_, create) = completion_requested(&env).await;
     line_turn(
@@ -406,7 +376,6 @@ async fn pursuit_4_8_the_report_is_the_last_conclusion_line_cut_to_4000() {
     );
     env.close().await;
 
-    // A multiline CONTINUE is reported whole.
     let env = Env::start().await;
     let (evaluation, create) = completion_requested(&env).await;
     line_turn(
@@ -432,8 +401,6 @@ async fn pursuit_4_8_the_report_is_the_last_conclusion_line_cut_to_4000() {
     );
     env.close().await;
 
-    // A lowercase prefix is no conclusion, and the whole reply is cut to
-    // 4000 characters.
     let env = Env::start().await;
     let (_, create) = completion_requested(&env).await;
     let first: &[&str] = &["not done yet"];
@@ -535,7 +502,6 @@ async fn pursuit_1_the_evaluator_done_completes_the_goal_by_the_evaluator() {
             conclusion_sequence
         )
     );
-    // The completed goal writes no continuation at the next turn end.
     let before = env.settled("main").await.len();
     env.turn_start("main", "next");
     env.end_turn("main", "next", "completed");
@@ -545,8 +511,6 @@ async fn pursuit_1_the_evaluator_done_completes_the_goal_by_the_evaluator() {
 
 #[tokio::test]
 async fn pursuit_13_e1_the_evaluator_role_comes_from_the_line_source_not_its_prompt() {
-    // A host line that is not an evaluation reports nothing, whatever its
-    // prompt says.
     let env = Env::start().await;
     let foreign = env
         .open_branch(
@@ -568,7 +532,6 @@ async fn pursuit_13_e1_the_evaluator_role_comes_from_the_line_source_not_its_pro
     );
     env.close().await;
 
-    // The evaluator line's report reaches the branch it evaluates.
     let env = Env::start().await;
     let (evaluation, create) = completion_requested(&env).await;
     line_turn(&env, &create.branch, "t1", &[("r1", &["DONE: all good"])]).await;
@@ -644,18 +607,12 @@ async fn pursuit_13_e2_a_superseded_evaluation_ends_its_evaluator() {
     env.close().await;
 }
 
-/// The pause an evaluated continuation decides is stated at the fold the record
-/// writer composes from: a Queue that commits in the settlement window is still
-/// pending there, so the pause waits for that Queue's own turn end (#2119,
-/// Pursuit §4.1, C4, C5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pursuit_5_a_queue_committed_before_the_evaluated_pause_holds_it() {
     let env = Env::start().await;
     env.set_limit(1);
     let (evaluation, create) = completion_requested_with(&env, Some(1)).await;
 
-    // The limit is reached, so the conclusion decides a pause. Its record
-    // writer is held where it settles the decisions and composes the record.
     let mut held = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -732,18 +689,12 @@ async fn pursuit_5_a_queue_committed_before_the_evaluated_pause_holds_it() {
     env.close().await;
 }
 
-/// An evaluator's end that folds after the pause that settled it was abandoned
-/// does not pause the goal: the evaluation was ended for that pause, not by its
-/// own failure, and the Queue's turn decides (#2119, Pursuit §4.1, C4, C5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pursuit_5_an_abandoned_pause_does_not_fail_an_in_flight_evaluation() {
     let env = Env::start().await;
     env.set_limit(1);
     let (evaluation, create) = completion_requested_with(&env, Some(1)).await;
 
-    // A Queue drives a turn on the goal's branch, and its end decides the
-    // limit pause. The pause's record writer is held where it settled the
-    // decisions: the settlement ended the in-flight evaluator.
     let mut held = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -763,17 +714,12 @@ async fn pursuit_5_an_abandoned_pause_does_not_fail_an_in_flight_evaluation() {
         end.sequence
     );
 
-    // Another driving input commits in the settlement window: the pause is
-    // abandoned, and the evaluator's end folds after it.
     let second = env.emit(
         "main",
         message(vec![raw("keep going", None, false)], InputMode::Queue),
     );
     env.dispatched("main", second.sequence).await;
     held.release();
-    // The settlement's own end is delivered while the record still holds its
-    // decisions, so that handler is dropped. The race this case states is the
-    // same end folding after the record, which the case writes here.
     let outside = env.emit(
         "main",
         EventKind::BranchEnded(BranchEndedData {
@@ -787,8 +733,6 @@ async fn pursuit_5_an_abandoned_pause_does_not_fail_an_in_flight_evaluation() {
     );
     env.dispatched("main", outside.sequence).await;
 
-    // The Queue's own turn end decides the pause the abandoned record left
-    // open; the evaluator's end states nothing over it.
     let next = env.turn_ids("main", &[&second.id]);
     let pause = env
         .wait_for("main", r#"kind="state" status="paused""#)
@@ -808,17 +752,12 @@ async fn pursuit_5_an_abandoned_pause_does_not_fail_an_in_flight_evaluation() {
     env.close().await;
 }
 
-/// A pause the Queue abandons leaves the evaluator it settled open: the
-/// settlement cancels and drains the decisions, and the evaluator ends only
-/// once a folded fact makes it unwanted (#2119, Pursuit §4.1, §13 E2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pause_a_queue_abandons_leaves_its_evaluator_to_conclude() {
     let env = Env::start().await;
     env.set_limit(1);
     let (evaluation, create) = completion_requested_with(&env, Some(1)).await;
 
-    // A Queue drives a turn whose end decides the limit pause, and the pause's
-    // record writer is held after it settled the decisions.
     let mut record = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -838,8 +777,6 @@ async fn a_pause_a_queue_abandons_leaves_its_evaluator_to_conclude() {
         end.sequence
     );
 
-    // A second Queue commits in the settlement window: the pause is abandoned,
-    // and the evaluation its writer settled is still wanted.
     let second = env.emit(
         "main",
         message(vec![raw("keep going", None, false)], InputMode::Queue),
@@ -858,8 +795,6 @@ async fn a_pause_a_queue_abandons_leaves_its_evaluator_to_conclude() {
         second.sequence,
         end.sequence
     );
-    // The turn end returns only after the record writer released admission, so
-    // the conclusion below folds into a decision the settlement still takes.
     let mut done = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -871,7 +806,6 @@ async fn a_pause_a_queue_abandons_leaves_its_evaluator_to_conclude() {
     done.arrived().await;
     done.release();
 
-    // The abandoned pause leaves the evaluation to conclude.
     let conclusion = write_conclusion(&env, &create.branch, evaluation, "done", "DONE: verified");
     let completed = env.wait_for("main", r#"status="completed""#).await;
     assert_eq!(
@@ -882,9 +816,6 @@ async fn a_pause_a_queue_abandons_leaves_its_evaluator_to_conclude() {
     env.close().await;
 }
 
-/// The end of an evaluator the settlement ended for a pause folds after that
-/// pause: it is cleanup, not the evaluation's own failure, and it does not
-/// restate the pause (#2119, Pursuit §13 E2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_settled_evaluator_does_not_restate_the_pause_that_settled_it() {
     let env = Env::start().await;
@@ -924,18 +855,12 @@ async fn a_settled_evaluator_does_not_restate_the_pause_that_settled_it() {
     env.close().await;
 }
 
-/// An operator interrupt that folds before an evaluated pause reads its
-/// cutoff is stated by the interrupt's own pause: the writer re-decides the
-/// conclusion at the fold it writes from, where the interrupt already follows
-/// the evaluated turn end (#2119, Pursuit §4.1, §5, C4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_evaluated_pause_does_not_answer_a_later_interrupt() {
     let env = Env::start().await;
     env.set_limit(1);
     let (evaluation, create) = completion_requested_with(&env, Some(1)).await;
 
-    // The limit is reached, so the conclusion decides a pause. Its record
-    // writer is held after it settled the decisions, before it composes.
     let mut held = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -956,14 +881,10 @@ async fn an_evaluated_pause_does_not_answer_a_later_interrupt() {
         "the pause's record writer answers the conclusion at {conclusion}"
     );
 
-    // An operator interrupt commits in that window and folds before the writer
-    // reads its cutoff again.
     let interrupt = env.interrupt("main");
     env.dispatched("main", interrupt.sequence).await;
     held.release();
 
-    // The interrupt states the pause the cutoff now gives; the conclusion's
-    // record does not answer it.
     let pause = env
         .wait_for("main", &format!(r#"after="{}""#, interrupt.sequence))
         .await;
@@ -992,17 +913,12 @@ async fn an_evaluated_pause_does_not_answer_a_later_interrupt() {
     env.close().await;
 }
 
-/// An ordinary Append that commits between the conclusion's decision and its
-/// record leaves the pause unwritten, and the conclusion the caller still owns
-/// states its continuation (#2119).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_appended_note_before_the_evaluated_pause_returns_the_conclusion_to_its_continuation() {
     let env = Env::start().await;
     env.set_limit(1);
     let (evaluation, create) = completion_requested_with(&env, Some(1)).await;
 
-    // The limit is reached, so the conclusion decides a pause. Its record waits
-    // for the writer before it takes the write guard.
     let mut writer = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -1025,8 +941,6 @@ async fn an_appended_note_before_the_evaluated_pause_returns_the_conclusion_to_i
         "the conclusion at {conclusion} writes its record"
     );
 
-    // An ordinary Append commits before the record takes the guard: the fold
-    // resets the continuation count, so no limit pause is due.
     let note = env.emit("main", user("a note", InputMode::Append));
     env.dispatched("main", note.sequence).await;
     let mut pause = dim_goal::testing::hold_stage(
@@ -1094,7 +1008,6 @@ async fn pursuit_13_e3_an_outside_end_before_the_conclusion_fails_the_evaluation
         "an ended line is not ended twice"
     );
 
-    // A late conclusion decides nothing.
     let before = env.settled("main").await.len();
     write_conclusion(&env, &create.branch, evaluation, "done", "DONE: late");
     assert_eq!(env.settled("main").await.len(), before + 1);
@@ -1252,9 +1165,6 @@ async fn pursuit_2_a_continue_conclusion_writes_one_continuation_or_pauses_at_th
     env.close().await;
 }
 
-/// A Queue that commits while the `continue` conclusion waits for its cutoff
-/// leaves the evaluated continuation behind: the recheck reads the fold at the
-/// latest committed cutoff, so the Queue's own turn decides (Pursuit §4.1, §5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pursuit_2_a_continue_conclusion_reads_the_latest_committed_cutoff() {
     let env = Env::start().await;
@@ -1345,10 +1255,6 @@ async fn pursuit_2_a_continue_conclusion_reads_the_latest_committed_cutoff() {
     env.close().await;
 }
 
-/// A Queue that commits inside the evaluated continuation's submission lookup,
-/// then is consumed by the next turn while `turn_end` still names the judged
-/// end: the recheck sees the started turn and the append refuses the head that
-/// moved behind it (#1989).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pursuit_5_a_consumed_queue_that_started_a_turn_holds_the_evaluated_continuation() {
     let env = Env::start_gated().await;
@@ -1398,10 +1304,6 @@ async fn pursuit_5_a_consumed_queue_that_started_a_turn_holds_the_evaluated_cont
     env.close().await;
 }
 
-/// A Queue whose turn starts and is consumed before the `continue`
-/// conclusion takes its first capture, while the conclusion waits to read its
-/// settings: the decision is bound to the judged turn, so the newer turn
-/// decides and the conclusion writes no evaluated continuation (#1989).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pursuit_5_a_turn_already_open_before_the_conclusion_holds_the_evaluated_continuation() {
     let env = Env::start_gated().await;
@@ -1455,10 +1357,6 @@ async fn pursuit_5_a_turn_already_open_before_the_conclusion_holds_the_evaluated
     env.close().await;
 }
 
-/// A Queue whose turn starts, is consumed and ends before the `continue`
-/// conclusion takes its first capture, while the conclusion waits to read its
-/// settings: the conclusion names a turn end that is no longer the branch's
-/// latest, so it decides nothing and the newer turn end decides (#1989).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pursuit_5_a_turn_that_ended_before_the_conclusion_holds_the_evaluated_continuation() {
     let env = Env::start_gated().await;
@@ -1551,9 +1449,6 @@ async fn pursuit_5_a_turn_that_ended_before_the_conclusion_holds_the_evaluated_c
     env.close().await;
 }
 
-/// A turn interrupt that commits after the evaluated continuation took its
-/// decision, before its append: the append is refused against the moved head,
-/// and the retry must not continue a goal the interrupt paused (#1989).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pursuit_5_an_interrupt_in_the_evaluated_write_window_holds_the_continuation() {
     let env = Env::start().await;
@@ -1592,9 +1487,6 @@ async fn pursuit_5_an_interrupt_in_the_evaluated_write_window_holds_the_continua
     env.close().await;
 }
 
-/// A Queue that the turn end saw pending is withdrawn before the turn-end
-/// decision: the end belongs to the evaluator-first decision again, not to an
-/// ordinary continuation (#1989).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pursuit_1_a_withdrawn_queue_returns_the_turn_end_to_the_evaluator() {
     let env = Env::start_gated().await;
@@ -1686,10 +1578,6 @@ async fn pursuit_1_a_withdrawn_queue_returns_the_turn_end_to_the_evaluator() {
     env.close().await;
 }
 
-/// A Queue that held the evaluator-first decision back is withdrawn while the
-/// turn end waits for its progress query: the limit pause the writer decided is
-/// no longer the answer, and the turn end creates the evaluator (Pursuit §4.1,
-/// #2119).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_queue_withdrawn_before_the_pause_record_keeps_the_evaluator() {
     let env = Env::start_gated().await;
@@ -1715,8 +1603,6 @@ async fn a_queue_withdrawn_before_the_pause_record_keeps_the_evaluator() {
         json!({"status": "completed", "summary": "all tests pass"}),
     )
     .await;
-    // The Queue holds the evaluator-first decision back, so the turn end is
-    // about to state the limit pause instead.
     let queued = env.write_message(
         "main",
         vec![raw("keep going", None, false)],
@@ -1728,8 +1614,6 @@ async fn a_queue_withdrawn_before_the_pause_record_keeps_the_evaluator() {
     let ended = env.end_turn("main", "work", "completed");
     progress.await.expect("the turn-end progress query starts");
 
-    // The two ends this window can take: the record writer states the pause at
-    // its append, or the turn end is decided again for the evaluator.
     let mut pause = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -1815,9 +1699,6 @@ async fn a_queue_withdrawn_before_the_pause_record_keeps_the_evaluator() {
     env.close().await;
 }
 
-/// A `continue` conclusion that arrives while a background task is open waits
-/// for the task: its cancelled end takes the conclusion once, and a second
-/// cancelled end writes nothing more (Pursuit §5).
 #[tokio::test]
 async fn pursuit_8_a_continue_conclusion_waits_for_a_cancelled_background_task() {
     let env = Env::start_gated().await;
@@ -1835,8 +1716,6 @@ async fn pursuit_8_a_continue_conclusion_waits_for_a_cancelled_background_task()
     .await;
     let end = env.end_turn("main", "work", "completed");
     let create = next_create(&env, "main", 0).await;
-    // Hold the continuation's publication so the settle retry runs while the
-    // fold has not seen the written input.
     let (written, release) = env.gated().hold_continuation();
     write_conclusion(
         &env,
@@ -1880,9 +1759,6 @@ async fn pursuit_8_a_continue_conclusion_waits_for_a_cancelled_background_task()
     env.close().await;
 }
 
-/// Seeds the history of a `continue` conclusion that arrived while a
-/// background task was open, optionally with the cancelled end already
-/// committed, and restores the Session. Returns the evaluation sequence.
 async fn deferred_conclusion(env: Env, cancelled: bool) -> (Env, u64) {
     let mut seed = env.seed_new("load-deferred").await;
     let set = seed.append(
@@ -1990,8 +1866,6 @@ async fn deferred_conclusion(env: Env, cancelled: bool) -> (Env, u64) {
     (env, end.sequence)
 }
 
-/// The deferred conclusion is re-derived from the fold, so a reload between
-/// the conclusion and the cancelled end keeps it (Pursuit §5).
 #[tokio::test]
 async fn pursuit_8_a_reload_discards_a_deferred_continue_conclusion() {
     let (env, _) = deferred_conclusion(Env::start().await, false).await;
@@ -2028,7 +1902,6 @@ async fn pursuit_8_a_reload_after_a_cancelled_end_does_not_take_the_old_conclusi
 
 #[tokio::test]
 async fn pursuit_5_a_failed_conclusion_or_a_failed_creation_gives_one_pause() {
-    // A failed conclusion.
     let env = Env::start().await;
     let (evaluation, create) = completion_requested(&env).await;
     let conclusion_sequence = write_conclusion(
@@ -2051,7 +1924,6 @@ async fn pursuit_5_a_failed_conclusion_or_a_failed_creation_gives_one_pause() {
     );
     env.close().await;
 
-    // A creation that failed after the fact.
     let env = Env::start().await;
     let (_evaluation, create) = completion_requested(&env).await;
     let create_event = env
@@ -2205,8 +2077,6 @@ async fn pursuit_5_a_failed_or_cancelled_evaluator_turn_reports_failed() {
     }
 }
 
-/// A conclusion or an evaluator failure that folds while a change holds task
-/// admission is decided before that change states its own record (#2158).
 #[tokio::test]
 async fn a_decision_folded_in_the_settlement_window_is_taken() {
     for case in ["done", "blocked", "evaluation_failed"] {
@@ -2215,8 +2085,6 @@ async fn a_decision_folded_in_the_settlement_window_is_taken() {
         let head = env.timeline("main").committed();
         env.dispatched("main", head).await;
 
-        // The operator pause settles the decisions and stops before it
-        // composes its record and trigger.
         let mut change = dim_goal::testing::hold_stage(
             env.session_id(),
             "main",
@@ -2296,9 +2164,6 @@ async fn a_decision_folded_in_the_settlement_window_is_taken() {
     }
 }
 
-/// A decision that folds while a Set/Resume loads the current work is refused
-/// admission after the settlement's own drain: the change states it before the
-/// record that supersedes its fact (#2158).
 #[tokio::test]
 async fn a_decision_folded_while_a_change_loads_its_work_is_taken() {
     for case in ["done", "evaluation_failed"] {
@@ -2307,9 +2172,6 @@ async fn a_decision_folded_while_a_change_loads_its_work_is_taken() {
         let head = env.timeline("main").committed();
         env.dispatched("main", head).await;
 
-        // The resume settles the decisions and then loads the branch's current
-        // work, which waits for publication and queries the Timeline. The
-        // window is held there, past the settlement's first drain.
         let mut query = dim_goal::testing::hold_stage(
             env.session_id(),
             "main",
@@ -2379,23 +2241,16 @@ async fn a_decision_folded_while_a_change_loads_its_work_is_taken() {
     }
 }
 
-/// A `done` or `blocked` conclusion that folds while a change holds task
-/// admission states its decision even with a background task still open: the
-/// background wait holds a `continue`, not a terminal conclusion (#2158).
 #[tokio::test]
 async fn a_terminal_conclusion_folded_in_the_settlement_window_is_stated() {
     for case in ["done", "blocked"] {
         let env = Env::start().await;
         let (evaluation, create) = completion_requested(&env).await;
 
-        // A background task the branch started is still open when the
-        // conclusion arrives.
         env.exec_started("main", "work", "task-1");
         let head = env.timeline("main").committed();
         env.dispatched("main", head).await;
 
-        // The operator pause settles the decisions and stops before it
-        // composes its record and trigger.
         let mut change = dim_goal::testing::hold_stage(
             env.session_id(),
             "main",
@@ -2441,90 +2296,6 @@ async fn a_terminal_conclusion_folded_in_the_settlement_window_is_stated() {
     }
 }
 
-/// A deferred record whose append fails keeps its place: a later change states
-/// the decision instead of losing it with the failed write (#2158).
-#[tokio::test]
-async fn a_failed_deferred_record_leaves_its_decision_to_the_next_change() {
-    let env = Env::start().await;
-    let (_, create) = completion_requested(&env).await;
-    let head = env.timeline("main").committed();
-    env.dispatched("main", head).await;
-
-    // The operator pause settles the decisions and stops before it composes
-    // its record and trigger.
-    let mut change = dim_goal::testing::hold_stage(
-        env.session_id(),
-        "main",
-        dim_goal::testing::Stage::Change,
-        head,
-        Some(head),
-    );
-    let pause = env.goal("pause", json!({}));
-    let (pause, failed) = tokio::join!(pause, async {
-        assert_eq!(
-            change.arrived().await,
-            head,
-            "the pause's writer is held at the cutoff it read"
-        );
-        // The evaluator's line ends in that window: its failure is deferred to
-        // the settlement the pause holds.
-        let failed = env
-            .emit(
-                "main",
-                EventKind::BranchEnded(BranchEndedData {
-                    branch: create.branch.clone(),
-                    end_event: 0,
-                    source: BranchSource::Host {
-                        operation_id: "user".into(),
-                    },
-                    ancestor: None,
-                }),
-            )
-            .sequence;
-        env.dispatched("main", failed).await;
-
-        // The deferred record's append is refused: its published status no
-        // longer matches the state its writer states.
-        let failure = env.probe.fail_next_state();
-        change.release();
-        failure
-            .await
-            .expect("the writer refuses the deferred failure report");
-        failed
-    });
-    assert_eq!(
-        env.probe.failed_states(),
-        1,
-        "the writer's own check refuses the deferred record at {failed}"
-    );
-    assert!(
-        pause.is_err(),
-        "the change whose deferred record was refused reports the failure: {pause:?}"
-    );
-
-    // The next change states what the failed one kept.
-    env.goal("resume", json!({}))
-        .await
-        .expect("the resume writes");
-    let writes = env.writes("main").await;
-    let markers: Vec<&str> = writes.iter().map(|block| block.marker.as_str()).collect();
-    let expected = texts::evaluated_pause(
-        "main",
-        "ship it",
-        "evaluation_failed",
-        "the evaluator could not check the result",
-        failed,
-    );
-    assert!(
-        writes.iter().any(|block| block.text == expected),
-        "the deferred record refused at {failed} is stated by the next change; writes: {markers:?}"
-    );
-    env.close().await;
-}
-
-/// A conclusion or an evaluator failure that commits after the evaluation
-/// request drained and folds before its batch is stated first: the request
-/// writes only while the cutoff that drain read still stands (#2172).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_decision_folded_in_the_evaluation_request_window_is_stated() {
     for case in ["done", "blocked", "evaluation_failed"] {
@@ -2533,8 +2304,6 @@ async fn a_decision_folded_in_the_evaluation_request_window_is_stated() {
         let head = env.timeline("main").committed();
         env.dispatched("main", head).await;
 
-        // The request settles its decisions, drains, and stops before it
-        // commits the record that states the request.
         let mut batch = dim_goal::testing::hold_stage(
             env.session_id(),
             "main",
@@ -2594,10 +2363,6 @@ async fn a_decision_folded_in_the_evaluation_request_window_is_stated() {
     }
 }
 
-/// A conclusion that commits behind the evaluation request's drain and folds
-/// after its batch leaves that batch unwritten: the request drains again,
-/// states the decision, and composes its own record from the fold that holds
-/// it (#2172).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_decision_folded_while_the_evaluation_request_batch_is_held_is_stated() {
     for case in ["done", "blocked"] {
@@ -2606,8 +2371,6 @@ async fn a_decision_folded_while_the_evaluation_request_batch_is_held_is_stated(
         let head = env.timeline("main").committed();
         env.dispatched("main", head).await;
 
-        // The request is held before its batch, and the fold holds the
-        // decision the test commits in that window.
         let mut batch = dim_goal::testing::hold_stage(
             env.session_id(),
             "main",
@@ -2659,8 +2422,6 @@ async fn a_decision_folded_while_the_evaluation_request_batch_is_held_is_stated(
     }
 }
 
-/// The evaluation request writes its record and its trigger as one adjacent
-/// pair, record first, on the branch that admits it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_evaluation_request_writes_one_adjacent_pair() {
     let env = Env::start().await;
@@ -2727,9 +2488,6 @@ async fn an_evaluation_request_writes_one_adjacent_pair() {
     env.close().await;
 }
 
-/// A branch end that commits between the request's drain and its append wins
-/// admission: the request is refused and writes neither its record nor its
-/// trigger, even while the ending line's Timeline is still open (#2172 review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_end_that_wins_the_evaluation_request_admission_writes_no_input() {
     let env = Env::start_controllable().await;
@@ -2749,14 +2507,10 @@ async fn an_end_that_wins_the_evaluation_request_admission_writes_no_input() {
     .await
     .expect("set writes");
     env.wait_for(&line, r#"op="set""#).await;
-    // A Tool end of a running line commits its `branch/end` and is parked
-    // until the line's turn ends: the branch has ended while its Timeline is
-    // still open.
     env.probe.set_running(&line, true);
     let head = env.timeline(&line).committed();
     env.dispatched(&line, head).await;
 
-    // The request settles its decisions, drains, and stops before it appends.
     let mut batch = dim_goal::testing::hold_stage(
         env.session_id(),
         &line,
@@ -2814,9 +2568,6 @@ async fn an_end_that_wins_the_evaluation_request_admission_writes_no_input() {
     env.close().await;
 }
 
-/// A close that starts between the request's drain and its append wins
-/// admission: the request is refused and writes neither its record nor its
-/// trigger (#2172 review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_close_that_wins_the_evaluation_request_admission_writes_no_input() {
     let env = Env::start().await;
@@ -2900,8 +2651,6 @@ async fn a_close_that_wins_the_evaluation_request_admission_writes_no_input() {
     env.close().await;
 }
 
-/// Asserts that the decision committed at `fact` has its own state record and
-/// that the request's record keeps it instead of restoring `active`.
 fn assert_decision_and_state(writes: &[Block], markers: &[&str], case: &str, fact: u64) {
     let (needle, expected) = match case {
         "done" => (

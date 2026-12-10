@@ -1,19 +1,3 @@
-//! The update dialog: a newer version on this build's channel. A recognised
-//! installation whose server this client manages updates with `Update now`,
-//! which leaves the interface first; any other names the command to run.
-//!
-//! ```text
-//! ╭──────────────────────────────────────────────────────────────╮
-//! │ Update available                                             │
-//! │                                                              │
-//! │ Version 0.1.0-alpha.2 is available (you have 0.1.0-alpha.1). │
-//! │                                                              │
-//! │ › Update now   Skip this version   Close                     │
-//! │                                                              │
-//! │ ←→ move · Enter confirm · Esc close                          │
-//! ╰──────────────────────────────────────────────────────────────╯
-//! ```
-
 use std::cell::Cell;
 
 use crate::ui::i18n::{t, tf};
@@ -44,23 +28,15 @@ impl Choice {
 
 pub struct UpgradeDialog {
     pub offer: Offer,
-    /// `Update now` was refused; the dialog says why for as long as it still
-    /// cannot leave.
     blocked: bool,
     focused: usize,
     offset: Cell<usize>,
 }
 
-/// Why `Update now` cannot leave yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Blocked {
-    /// Work in the shown Session, or a prompt waiting for an answer.
     Busy,
-    /// A Session was just switched to; the daemon has not reported every
-    /// live line's state yet.
     Session,
-    /// A Session switch the user asked for has not resolved: the target
-    /// Session's activity is not known yet.
     Switch,
 }
 
@@ -74,7 +50,6 @@ impl UpgradeDialog {
         }
     }
 
-    /// Says why `Update now` cannot leave yet; the dialog stays open.
     pub fn block(&mut self) {
         self.blocked = true;
     }
@@ -107,7 +82,6 @@ impl UpgradeDialog {
         Effect::None
     }
 
-    /// `blocked`: why `Update now` cannot leave yet, while that holds.
     pub fn render(
         &self,
         width: usize,

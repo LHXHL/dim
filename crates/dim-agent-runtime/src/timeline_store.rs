@@ -3,7 +3,6 @@ use dim_agent_types::{AgentEvent, RecoverySnapshot};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// Storage address of one Timeline inside an Agent's shared store.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TimelineKey {
@@ -11,7 +10,6 @@ pub struct TimelineKey {
     pub branch_id: String,
 }
 
-/// A complete logical scope, captured by the Timeline before storage I/O.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TimelineReadScope {
@@ -21,7 +19,6 @@ pub struct TimelineReadScope {
 }
 
 impl TimelineReadScope {
-    /// Binds continuation data to logical facts, independently of tail persistence progress.
     pub fn query_binding(&self, query: &crate::QuerySpec) -> Result<String> {
         let intervals: Vec<_> = self
             .segments
@@ -38,8 +35,6 @@ impl TimelineReadScope {
         .map_err(|error| crate::AgentError::InvalidInput(error.to_string()))
     }
 
-    /// Ensures every segment's tail contiguously covers any unpublished range
-    /// `max(from, stored_through + 1)..=through`.
     pub fn validate_tails(&self) -> Result<()> {
         for segment in &self.segments {
             if segment.through == 0
@@ -74,8 +69,6 @@ impl TimelineReadScope {
     }
 }
 
-/// One inclusive branch interval. Stored events stop at `stored_through`;
-/// the tail supplies the remaining committed events without overlap.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TimelineReadSegment {
@@ -86,7 +79,6 @@ pub struct TimelineReadSegment {
     pub tail: Vec<Arc<AgentEvent>>,
 }
 
-/// One stored event and its atomic publication boundary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StoredEvent {
@@ -104,18 +96,7 @@ pub struct StoredBranch {
 
 pub type PublishCallback = Box<dyn FnOnce(Result<()>) + Send + 'static>;
 
-/// Agent-shared event storage. Append queues a complete atomic batch without
-/// waiting for I/O; an accepted batch's callback runs once after durable commit
-/// or failure.
-/// Callbacks for one branch run in sequence order. A failed Session rejects
-/// subsequent batches, while other Sessions continue. `head` and each `query`
-/// segment require an existing Session and branch, even for an empty range;
-/// missing keys return a storage error. `append` rejects missing keys
-/// immediately or through its publish callback and never creates a directory.
-/// Each Session id has at most one live load per store; callers serialize
-/// closing and restoring that id, including when Agents share a store.
 pub trait TimelineStore: Send + Sync + 'static {
-    /// Computes a validated query over the complete fixed scope and its disjoint tail.
     fn query<'a>(
         &'a self,
         scope: &'a TimelineReadScope,
@@ -128,26 +109,12 @@ pub trait TimelineStore: Send + Sync + 'static {
         session_id: &'a str,
         config: &'a SessionConfig,
     ) -> BoxFuture<'a, Result<()>>;
-    /// Removes a newly committed Session after initialization has failed.
-    /// The caller first stops its producers; completion drains prior writes and
-    /// removes its directory, ownership, events, branches, and content atomically.
-    /// Never used for restore failures or ordinary Session close.
     fn rollback_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<()>>;
-    /// Releases runtime admission state after all Session producers stop.
-    /// A running store drains prior writes and clears this load's failure state
-    /// without deleting stored history, so a later restore can write again.
-    /// A closing or stopped store treats release as already settled; shutdown
-    /// remains responsible for pending writes and faults. Append failures remain
-    /// observable through their own results.
-    /// Idempotent: a Session with no admission state is already released.
     fn release_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<()>>;
     fn session_config<'a>(
         &'a self,
         session_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<SessionConfig>>>;
-    /// Returns the Session's branch directory without reading event history.
-    /// Persisted directory metadata is checked here; event and content decoding
-    /// errors are reported by the operations that read them.
     fn branches<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<Vec<StoredBranch>>>;
     fn head<'a>(&'a self, key: &'a TimelineKey) -> BoxFuture<'a, Result<u64>>;
     fn append(
@@ -156,14 +123,7 @@ pub trait TimelineStore: Send + Sync + 'static {
         events: Vec<StoredEvent>,
         publish: PublishCallback,
     ) -> Result<()>;
-    /// Checks that `sequence` ends an atomic batch, without reading the event:
-    /// whether a sequence closes a batch is the stored row's structure, not
-    /// event content (ADR 020 D4). Zero, before the branch's first event, ends
-    /// a batch. An interior sequence is invalid input; a sequence the branch
-    /// does not store is a storage error.
     fn batch_end<'a>(&'a self, key: &'a TimelineKey, sequence: u64) -> BoxFuture<'a, Result<()>>;
-    /// Returns the end of the batch containing `sequence`, without decoding event content.
-    /// Zero denotes the position before the first event.
     fn batch_end_at<'a>(
         &'a self,
         key: &'a TimelineKey,
@@ -189,8 +149,6 @@ pub trait TimelineStore: Send + Sync + 'static {
         key: &'a TimelineKey,
         sequence: u64,
     ) -> BoxFuture<'a, Result<Option<TimelineTrace>>>;
-    /// Optional acceleration only. Save after the anchoring fact commits;
-    /// failures must not roll back or poison the fact stream.
     fn save_snapshot<'a>(
         &'a self,
         _key: &'a TimelineKey,
@@ -198,8 +156,6 @@ pub trait TimelineStore: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Ok(()) })
     }
-    /// Return the latest compatible candidate without interpreting its state.
-    /// The caller validates the decoded resume position before trimming history.
     fn latest_snapshot<'a>(
         &'a self,
         _key: &'a TimelineKey,

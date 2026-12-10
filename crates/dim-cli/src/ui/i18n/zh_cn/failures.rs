@@ -1,4 +1,3 @@
-//! Model failures, retries and their details.
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
         "This period's credits are used up." => "本期额度已用完。",

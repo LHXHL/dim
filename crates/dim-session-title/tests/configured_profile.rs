@@ -1,7 +1,3 @@
-//! The model-config profile titles a Session: the configured catalog owns the
-//! auxiliary model, the SessionTitle part injects it, and the request reaches
-//! the configured model ([AuxiliaryModel](../../../docs/design/appserver/auxiliary-model.md)
-//! §11.8, [SessionTitle](../../../docs/design/plugins/SessionTitle.md)).
 use crate::support;
 use axum::{Router, routing::post};
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
@@ -41,8 +37,6 @@ async fn titled(client: &mut Client, id: &str, text: &str, source: &str) {
     .await;
 }
 
-/// Creates an interactive Session and waits for the built-in SessionTitle part
-/// to serve `session.rename`.
 async fn create(client: &mut Client, home: &std::path::Path) -> String {
     let created = client
         .rpc(
@@ -87,8 +81,6 @@ async fn submit(client: &mut Client, id: &str, text: &str) {
         .unwrap();
 }
 
-/// The title request carries the SessionTitle system prompt and no tools; the
-/// turn's request carries the Session's tools.
 fn title_request(body: &Value) -> bool {
     body.get("tools").is_none()
         && body["messages"].as_array().is_some_and(|messages| {
@@ -101,7 +93,6 @@ fn title_request(body: &Value) -> bool {
         })
 }
 
-/// The profile's model file: one provider with one model and no credential.
 fn models_file(directory: &Path, base_url: &str) -> PathBuf {
     let path = directory.join("models.json");
     std::fs::write(
@@ -195,9 +186,6 @@ async fn configured_profile_titles_a_session_and_renames_it() {
     let id = create(&mut client, &directory).await;
     let first = "hello from the configured profile";
     submit(&mut client, &id, first).await;
-    // The turn and the title run at the same time against this endpoint, in
-    // either order. Tell them apart by shape and answer both: the turn ends on
-    // its own once its request is answered.
     let (mut title, mut turn) = (false, false);
     tokio::time::timeout(Duration::from_secs(10), async {
         while !title || !turn {

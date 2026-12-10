@@ -1,23 +1,7 @@
-//! Keyboard protocol negotiation and the teardown fence.
-//!
-//! Startup asks the terminal whether it speaks the kitty keyboard protocol
-//! (`CSI ? u`), the kitty clipboard protocol (DECRQM of mode 5522) and the
-//! program status protocol (`OSC 7501`, see `ui::status`), and follows with a
-//! DA1 query (`CSI c`) as a sentinel: every terminal answers DA1, and replies
-//! arrive in order, so an answer that is not there when DA1 arrives means
-//! "unsupported". Teardown pops the flags
-//! and then uses DA1 again as a fence, so key-release reports the terminal
-//! emitted before it applied the pop are drained instead of reaching the
-//! user's shell (fish reads `ESC [ 100 ; 5 : 3 u` as Ctrl-D and exits).
-
-/// Which key encoding the terminal was switched to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyboardProtocol {
-    /// Kitty flags 1|4 pushed; modified keys arrive as `CSI u`.
     Kitty,
-    /// xterm modifyOtherKeys level 2.
     ModifyOtherKeys,
-    /// Neither answered; legacy encoding only.
     Legacy,
 }
 
@@ -25,15 +9,8 @@ const KITTY_QUERY: &[u8] = b"\x1b[?u";
 const BACKGROUND_QUERY: &[u8] = b"\x1b]11;?\x07";
 const PROGRAM_STATUS_QUERY: &[u8] = b"\x1b]7501;?\x1b\\";
 const CLIPBOARD_QUERY: &[u8] = b"\x1b[?5522$p";
-/// The DA1 sentinel alone, used as the teardown fence.
 pub const FENCE_QUERY: &[u8] = b"\x1b[c";
 
-/// Queries sent at startup, in the order their replies arrive: kitty flags,
-/// the background colour (OSC 11), the program status (OSC 7501, see
-/// `ui::status`), the kitty clipboard mode (DECRQM 5522), then the DA1
-/// sentinel, so DA1 proves the others are either here or never coming. The
-/// program status query is left out where no report is written: a run with
-/// `DIM_TERMINAL_STATUS=off` asks for nothing it will not use.
 pub fn probe_query() -> Vec<u8> {
     let mut query = [KITTY_QUERY, BACKGROUND_QUERY].concat();
     if crate::ui::status::reports() {
@@ -44,24 +21,14 @@ pub fn probe_query() -> Vec<u8> {
     query
 }
 
-/// Result of scanning the bytes read after [`probe_query`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct ProbeScan {
-    /// A `CSI ? <flags> u` report was seen.
     pub kitty: bool,
-    /// The terminal answered the program status query (`OSC 7501`): it keeps
-    /// a record of the run (`ui::status`).
     pub program_status: bool,
-    /// Mode 5522 was reported as known: the terminal reads its clipboard
-    /// for the application (`clipboard::terminal`).
     pub clipboard: bool,
-    /// The DA1 reply arrived; nothing more is coming.
     pub complete: bool,
-    /// The body of an OSC 11 report (`rgb:RRRR/GGGG/BBBB`), if one arrived.
     pub background_report: Option<String>,
-    /// Bytes before the DA1 reply that are neither reply: user typeahead.
     pub typeahead: Vec<u8>,
-    /// Bytes after the DA1 reply.
     pub rest: Vec<u8>,
 }
 
@@ -122,7 +89,6 @@ pub fn scan_probe(bytes: &[u8]) -> ProbeScan {
     }
 }
 
-/// A complete OSC string at the start of `bytes`: its length and body.
 fn osc_at(bytes: &[u8]) -> Option<(usize, String)> {
     let body = &bytes[2..];
     for (i, &b) in body.iter().enumerate() {
@@ -139,16 +105,10 @@ fn osc_at(bytes: &[u8]) -> Option<(usize, String)> {
 enum ReplyKind {
     KittyFlags,
     Da1,
-    /// A DECRPM report `CSI ? mode ; value $ y`.
-    Mode {
-        mode: u32,
-        value: u32,
-    },
+    Mode { mode: u32, value: u32 },
     Other,
 }
 
-/// A complete private reply at the start of `bytes`:
-/// `ESC [ ? params [$] final`.
 fn reply_at(bytes: &[u8]) -> Option<(usize, ReplyKind)> {
     if bytes.get(2) != Some(&b'?') {
         return None;
@@ -177,9 +137,6 @@ fn reply_at(bytes: &[u8]) -> Option<(usize, ReplyKind)> {
     Some((index + 1, kind))
 }
 
-/// `Some(len)` when `tail` ends with a complete DA1 reply `ESC [ ? [0-9;]* c`.
-/// DA2 (`CSI >`), kitty reports and key events never match, so a key report
-/// cannot end the drain early.
 pub fn da1_reply_len(tail: &[u8]) -> Option<usize> {
     let (&last, before) = tail.split_last()?;
     if last != b'c' {

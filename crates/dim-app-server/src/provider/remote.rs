@@ -1,4 +1,3 @@
-//! Remote catalog I/O belongs to Provider; parsing happens once at this boundary.
 use super::*;
 use reqwest::{Url, header::HeaderMap};
 
@@ -72,9 +71,6 @@ impl ProviderService {
         } else {
             client(&record.network)?
         };
-        // Discovery writes the ids the provider reports, so it reads the
-        // bundle without the record's prefix: a prefix is the user's statement
-        // about the ids they see, not something a listing may infer.
         let projection = ProviderProjection {
             provider_id: provider_id.to_owned(),
             source: Some(if record.kind == StaticRecordKind::Builtin {
@@ -330,9 +326,6 @@ fn project(
     if let Some(value) = output.first() {
         descriptor.insert("maxOutputTokens".into(), (*value).clone());
     }
-    // An empty `modalities.input` states nothing about the model's input, the
-    // same way an empty descriptor `modalities` array does (#1980), so the
-    // listing writes neither the set nor a `vision` flag it would infer.
     if let Some(Value::Array(modalities)) =
         item.get("modalities").and_then(|value| value.get("input"))
         && !modalities.is_empty()

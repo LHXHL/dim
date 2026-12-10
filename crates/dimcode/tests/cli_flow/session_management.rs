@@ -1,6 +1,3 @@
-//! `dimcode session rename|delete|cleanup` and `/rename`, over the scripted
-//! daemon, with title behavior covered by the SessionTitle plugin's public
-//! flows (`crates/dim-session-title/tests/native_flow.rs`).
 use super::*;
 use std::sync::mpsc;
 
@@ -94,7 +91,6 @@ fn the_product_profile_installs_native_titles_without_a_foreign_runtime() {
     );
 }
 
-/// The `session.rename` reply for the title the call carried.
 fn renamed(request: &Value) -> Value {
     json!({
         "title": request["params"]["title"],
@@ -103,7 +99,6 @@ fn renamed(request: &Value) -> Value {
     })
 }
 
-/// Starts the interface on one Session, as the TUI does without `ui.leaf.2`.
 fn startup(wire: &mut Wire, extra: &[&str]) {
     wire.hello(extra);
     let attach = wire.read("session.attach");
@@ -118,9 +113,6 @@ fn startup(wire: &mut Wire, extra: &[&str]) {
     wire.reply(&providers, json!([]));
 }
 
-/// Answers what the interface asks after its start until it leaves, checking
-/// that no input carries `forbidden`; returns the titles `session.rename`
-/// carried, in order.
 fn serve_until_exit(wire: &mut Wire, forbidden: &str) -> Vec<Value> {
     let mut titles = Vec::new();
     let mut line = String::new();
@@ -254,8 +246,6 @@ fn session_rename_calls_the_method_and_reports_unknown_method_as_unsupported() {
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         wire.hello(&[]);
-        // The rename itself is the first request: there is no
-        // `session.methods` probe in front of it.
         let rename = wire.read("session.rename");
         assert_eq!(
             rename["params"],
@@ -486,10 +476,6 @@ fn tui_rename_without_a_session_sends_nothing() {
         let mut terminal = Terminal::resume_tui(command);
         terminal.until("test / model");
         terminal.write(b"/new\r");
-        // The palette lists `/new` as "start a new session" while it is
-        // typed, so "new session" is on screen before the command runs; the
-        // rule the boundary commits is painted only after `switch_session`
-        // cleared the composer.
         terminal.until("─ new session ─");
         terminal.write(b"/rename Foo\r");
         terminal.until("/rename needs a session");
@@ -576,8 +562,6 @@ fn help_lists_the_session_commands() {
     assert!(!home.0.join("rust/daemon.sock").exists());
 }
 
-/// A stored Session as `session.summaries` reports it, `ago` milliseconds
-/// before now.
 fn summary(id: &str, title: Option<&str>, ago: u64) -> Value {
     json!({
         "sessionId": id,
@@ -593,7 +577,6 @@ fn summary(id: &str, title: Option<&str>, ago: u64) -> Value {
     })
 }
 
-/// `summary` with the closed and activity fields the cleanup preview reads.
 fn state(mut session: Value, closed: bool, running: bool, clients: usize) -> Value {
     session["closed"] = json!(closed);
     session["running"] = json!(running);
@@ -601,14 +584,11 @@ fn state(mut session: Value, closed: bool, running: bool, clients: usize) -> Val
     session
 }
 
-/// `summary` with the creation origin the selection reads.
 fn origin(mut session: Value, origin: &str) -> Value {
     session["origin"] = json!(origin);
     session
 }
 
-/// The params of a cleanup delete: it always asks the owner to refuse a
-/// Session in use.
 fn require_inactive(id: &str) -> Value {
     json!({"sessionId": id, "requireInactive": true})
 }
@@ -622,8 +602,6 @@ fn now_ms() -> u64 {
 
 const HOUR: u64 = 60 * 60 * 1000;
 
-/// Three stored Sessions, the newest first as the panel shows them: `c` was
-/// active an hour ago, `b` a day ago and `a` three days ago.
 fn three_sessions() -> Value {
     json!([
         summary("c", Some("Newest"), HOUR),
@@ -634,8 +612,6 @@ fn three_sessions() -> Value {
 
 #[test]
 fn session_delete_reports_a_deleted_session() {
-    // The Session the daemon deletes is not in its summaries, as a Session
-    // it closed is not: the command must delete without reading them.
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         wire.hello(&["session.delete", "session.summaries"]);
@@ -754,8 +730,6 @@ fn session_delete_and_cleanup_report_a_daemon_without_the_method() {
     );
 }
 
-/// #1421: a launched Session belongs to its plugin, so cleanup never selects
-/// an origin it does not know — `automation` included.
 #[test]
 fn session_cleanup_never_selects_a_launched_session() {
     let home = Home::new();
@@ -774,8 +748,6 @@ fn session_cleanup_never_selects_a_launched_session() {
             ));
         }
         wire.reply(&listed, sessions);
-        // The conversation is the only row selected: a run that selected a
-        // launched class asks to delete one of those ids first.
         let delete = wire.read("session.delete");
         assert_eq!(delete["params"], require_inactive("a"));
         wire.reply(&delete, json!({}));
@@ -806,7 +778,6 @@ fn session_cleanup_selects_by_age_and_keeps_nothing_without_a_terminal() {
         wire.hello(&["session.summaries", "session.delete"]);
         let listed = wire.read("session.summaries");
         wire.reply(&listed, three_sessions());
-        // No `session.delete`: the run refuses before deleting anything.
         wire.hold();
     });
     let output = home
@@ -906,8 +877,6 @@ fn session_cleanup_names_a_failed_id_and_prints_its_retry() {
     );
 }
 
-/// A selector that keeps every Session says what it kept, and names the
-/// selector, instead of claiming nothing matched.
 #[test]
 fn session_cleanup_says_what_the_selector_kept() {
     for (args, expected) in [
@@ -1218,9 +1187,6 @@ fn session_cleanup_reports_every_failed_delete() {
     );
 }
 
-/// `requireInactive` and `includeClosed` land together, so a server that
-/// refuses the summaries read is too old to check a delete: cleanup stops
-/// before any delete and exits 1.
 #[test]
 fn session_cleanup_stops_when_the_app_server_is_too_old() {
     let home = Home::new();
@@ -1255,8 +1221,6 @@ fn session_cleanup_stops_when_the_app_server_is_too_old() {
     assert!(output.stdout.is_empty(), "no preview and no delete");
 }
 
-/// A `requireInactive` the server does not know is the same too-old case:
-/// the first delete is the one refused, so nothing was deleted.
 #[test]
 fn session_cleanup_stops_when_a_delete_refuses_require_inactive() {
     let home = Home::new();
@@ -1292,9 +1256,6 @@ fn session_cleanup_stops_when_a_delete_refuses_require_inactive() {
     );
 }
 
-/// A `deleted: false` reply means another caller removed the Session
-/// first: it is reported as already gone, counts as neither a delete nor a
-/// failure, and the run still exits 0.
 #[test]
 fn session_cleanup_reports_a_session_already_gone() {
     let home = Home::new();
@@ -1345,8 +1306,6 @@ fn session_cleanup_reports_a_session_already_gone() {
     );
 }
 
-/// The owner refuses a Session the preview read as idle: cleanup keeps it
-/// with the owner's reason, deletes the rest and still exits 0.
 #[test]
 fn session_cleanup_keeps_a_session_the_owner_refuses() {
     let home = Home::new();
@@ -1399,7 +1358,6 @@ fn session_cleanup_keeps_a_session_the_owner_refuses() {
     assert!(output.stderr.is_empty(), "a refusal is not a failure");
 }
 
-/// Every selected Session refused: the run says so and exits 0.
 #[test]
 fn session_cleanup_says_nothing_to_delete_when_the_owner_refuses_every_session() {
     let home = Home::new();
@@ -1435,8 +1393,6 @@ fn session_cleanup_says_nothing_to_delete_when_the_owner_refuses_every_session()
     );
 }
 
-/// The preview's own partition keeps every match: it says nothing is
-/// deletable instead of claiming nothing matched.
 #[test]
 fn session_cleanup_says_nothing_to_delete_when_every_match_is_active() {
     let home = Home::new();
@@ -1474,8 +1430,6 @@ fn session_cleanup_says_nothing_to_delete_when_every_match_is_active() {
     );
 }
 
-/// Cleanup selects only what `/resume` lists by default: `internal` and
-/// `acp` Sessions neither consume `--keep N` nor appear in the preview.
 #[test]
 fn session_cleanup_selects_only_sessions_resume_lists() {
     let home = Home::new();

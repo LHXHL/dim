@@ -1,34 +1,21 @@
-//! The daemon side of UI leaves (Tui design §3.6). A leaf is the interactive
-//! `dimcode` process: a rutis kernel waiting on a private address, which runs
-//! its own `Tui`. `UiLeaf` dials that address, greets from a context where
-//! the daemon's plugin catalog is isolated, and mounts the session; the
-//! session's end is the leaf's. The daemon starts no process, writes no
-//! terminal and runs no UI-specific control protocol.
-
 use dim_agent_capabilities::methods::RpcError;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberState, FiberView};
 use rutis::{Ctx, Error, Plugin};
 use rutis_bridge::{Channel, Close, PeerId, Session, catalog_key, channel::Closer, pipe::framed};
 use std::sync::{Arc, Mutex};
 
-/// What runs once when a mounted leaf session ends.
 pub(crate) type Ended = Box<dyn FnOnce() + Send>;
 
-/// Mounts leaves under `UiHostPlugin`.
 pub(crate) struct UiLeaves {
     ctx: Ctx,
 }
 
-/// One leaf: its id (the `uiId`) and where it waits.
 pub(crate) struct LeafSpec {
     pub ui_id: String,
     pub address: String,
 }
 
 impl UiLeaves {
-    /// Mounts one `UiLeaf` and resolves once its session is mounted; a dial
-    /// or handshake failure is `ui_leaf_failed`. `ended` runs when that
-    /// session ends.
     pub async fn start(&self, spec: LeafSpec, ended: Ended) -> Result<FiberView, RpcError> {
         let peer = PeerId::new(spec.ui_id.clone()).map_err(leaf_failed)?;
         let view = self.ctx.plugin(UiLeaf {
@@ -47,8 +34,6 @@ impl UiLeaves {
     }
 }
 
-/// One leaf: the session with it, as a child, so disposing the leaf closes
-/// the session and its channel.
 struct UiLeaf {
     name: String,
     peer: PeerId,
@@ -99,9 +84,6 @@ impl DynPlugin for UiLeaf {
     }
 }
 
-/// Dials the address a leaf waits on: `unix:<path>` on Unix, or
-/// `tcp:<host>:<port>#<token>` (loopback, the token sent as the first line,
-/// before the handshake) elsewhere. The leaf accepts one connection.
 async fn dial(address: &str) -> std::io::Result<Channel> {
     if let Some(rest) = address.strip_prefix("tcp:") {
         let (host, token) = rest.split_once('#').ok_or_else(|| incompatible(address))?;
@@ -151,8 +133,6 @@ impl Closer for UnixCloser {
     }
 }
 
-/// The process capability owning UI leaves: `UiHost`, the registry. Its
-/// disposal waits for every leaf to close.
 #[derive(Default)]
 pub(crate) struct UiHostPlugin;
 

@@ -37,11 +37,23 @@ export function fileLink(label: string, path: string): string {
 
 /**
  * The message with each inserted file's `@path` replaced by its link. A label
- * counts only where the text still has it as a whole word, so a file whose
- * name is a prefix of another's is not linked by mistake.
+ * counts only where the text still has it as a whole word: it starts the text
+ * or follows a boundary, and no path character follows it, so `foo@a.ts` is not
+ * a mention and a file whose name is a prefix of another's is not linked by
+ * mistake.
  */
 export function linkMentions(text: string, mentions: readonly FileMention[]): string {
-  const spans: Array<{ start: number; end: number; link: string }> = []
+  let out = ""
+  let cursor = 0
+  for (const { start, end, mention } of fileMentionSpans(text, mentions)) {
+    out += text.slice(cursor, start) + fileLink(mention.label, mention.path)
+    cursor = end
+  }
+  return out + text.slice(cursor)
+}
+
+export function fileMentionSpans(text: string, mentions: readonly FileMention[]) {
+  const spans: Array<{ start: number; end: number; mention: FileMention }> = []
   for (const mention of mentions) {
     let from = 0
     for (;;) {
@@ -49,17 +61,16 @@ export function linkMentions(text: string, mentions: readonly FileMention[]): st
       if (start === -1) break
       const end = start + mention.label.length
       const next = text[end]
-      if (next === undefined || !QUERY_CHAR.test(next)) spans.push({ start, end, link: fileLink(mention.label, mention.path) })
+      const leads = start === 0 || BOUNDARY.test(text[start - 1]!)
+      if (leads && (next === undefined || !QUERY_CHAR.test(next))) spans.push({ start, end, mention })
       from = end
     }
   }
   spans.sort((left, right) => left.start - right.start || right.end - left.end)
-  let out = ""
   let cursor = 0
-  for (const span of spans) {
-    if (span.start < cursor) continue
-    out += text.slice(cursor, span.start) + span.link
-    cursor = span.end
-  }
-  return out + text.slice(cursor)
+  return spans.filter(({ start, end }) => {
+    if (start < cursor) return false
+    cursor = end
+    return true
+  })
 }

@@ -1,10 +1,8 @@
-//! `session.model.get`: one line's adopted configuration at that line's own
-//! cutoff.
 use super::*;
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::SessionLines;
-use dim_agent_runtime::{BranchLifecycle, ConfigureUpdate, Dispatcher, Timeline};
+use dim_agent_runtime::{BranchLifecycle, Dispatcher, Timeline};
 use dim_agent_types::{
     ContextConfiguredData, EventKind, ModelConfiguration, PromptChange, PromptChangeReason,
     PromptChangedData, PromptDelivery, PromptEntry, PromptScope,
@@ -41,7 +39,6 @@ fn configured(model: &str) -> ContextConfiguredData {
     }
 }
 
-/// The line's last published rest point, as `session.history` reads it.
 async fn head(client: &mut Client, session: &str, branch: &str) -> u64 {
     let page = client
         .rpc(
@@ -53,7 +50,6 @@ async fn head(client: &mut Client, session: &str, branch: &str) -> u64 {
     page["result"]["through"].as_u64().unwrap()
 }
 
-/// Opens a child of `parent` at its last rest point.
 async fn open_line(client: &mut Client, session: &str, parent: &str, prompt: &str) -> String {
     let at = head(client, session, parent).await;
     let created = client
@@ -85,24 +81,23 @@ fn row<'a>(rows: &'a [Value], id: &str) -> &'a Value {
 
 async fn adopt(session: &dim_agent_runtime::Session, branch: &str, model: &str) {
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(dim_agent_types::ModelSelection {
-                    provider_id: "mock".into(),
-                    model_id: model.into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-                ..Default::default()
-            },
-            branch,
-        )
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(dim_agent_types::ModelSelection {
+                provider_id: "mock".into(),
+                model_id: model.into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
 }
 
-/// `session.model.get` at an open line's current head, or at a cutoff.
 async fn read(client: &mut Client, session: &str, branch: &str, through: Option<u64>) -> Value {
     let mut params = json!({"sessionId":session,"branchId":branch});
     if let Some(through) = through {
@@ -141,8 +136,6 @@ async fn a_line_answers_its_own_configuration_and_its_own_cutoff() {
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let session = agent.get_session(&id).unwrap();
     session.idle("main").await.unwrap();
-    // Grow the root well past the child's own sequence range, so a cutoff
-    // borrowed from the parent would visibly swallow the child's facts.
     for turn in 0..4 {
         assert_ok(
             &client
@@ -191,8 +184,6 @@ async fn a_line_answers_its_own_configuration_and_its_own_cutoff() {
         "the root's head only moves forward"
     );
 
-    // A client that applies only this line's `Configuration` events above the
-    // returned cutoff still takes the next change.
     adopt(&session, &child, "gamma").await;
     let changed = read(&mut client, &id, &child, None).await;
     assert_eq!(model_of(&changed), "gamma");
@@ -271,8 +262,6 @@ async fn an_ended_line_reads_at_its_fixed_head_and_an_unknown_line_is_an_error()
     server.join().await.unwrap();
 }
 
-/// A test branch part that hands each branch's Timeline to the test, so it
-/// can commit facts without waiting for a producer.
 struct TimelineProbePart {
     timeline: Key<Timeline>,
     identity: Key<BranchLifecycle>,
@@ -288,7 +277,7 @@ impl DynPlugin for TimelineProbePart {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
-            let branch = ctx.require_at(&self.identity)?.branch_id().clone();
+            let branch = ctx.require_at(&self.identity)?.identity().branch_id;
             self.probe.lock().unwrap().insert(branch, timeline);
             Ok(Effect::Done)
         })
@@ -312,8 +301,6 @@ fn timeline_probe(
     }
 }
 
-/// A server whose store is SQLite, so `storage::timeline_testing` can hold a
-/// publication; the returned directory is the test's to remove.
 async fn launch_with_sqlite(
     probe: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Arc<Timeline>>>>,
     extra: impl FnOnce(&mut AgentBuilder),
@@ -349,8 +336,6 @@ async fn launch_with_sqlite(
     (server, directory)
 }
 
-/// A published prompt change the owner has not replayed, so a read that
-/// replays sources writes a `prompt-state/recovered` checkpoint.
 fn pending_prompt_change(timeline: &Timeline, branch: &str) -> Arc<dim_agent_types::AgentEvent> {
     timeline
         .append(
@@ -378,9 +363,6 @@ fn pending_prompt_change(timeline: &Timeline, branch: &str) -> Arc<dim_agent_typ
         .unwrap()
 }
 
-/// Stops the Dispatcher before a committed `context/configured` reaches the
-/// owner, so a read can be taken while the fact is committed and not yet
-/// dispatched.
 struct DispatchGate {
     armed: AtomicBool,
     arrived: tokio::sync::mpsc::UnboundedSender<()>,
@@ -406,12 +388,9 @@ impl HeldDispatch {
             released,
         }
     }
-    /// Stops the Dispatcher at the next committed `context/configured` or
-    /// `prompt/changed`.
     fn arm(&self) {
         self.gate.armed.store(true, Ordering::SeqCst);
     }
-    /// Resolves when the Dispatcher is stopped.
     async fn arrived(&mut self) {
         let _ = self.arrived.recv().await;
     }
@@ -435,11 +414,11 @@ impl DynPlugin for HoldDispatchPart {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let gate = self.gate.clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "HoldDispatch",
-                &["context/configured", "prompt/changed"],
-                move |_| {
+                "HoldDispatch".to_owned(),
+                vec!["context/configured".to_owned(), "prompt/changed".to_owned()],
+                Arc::new(move |_| {
                     let gate = gate.clone();
                     Box::pin(async move {
                         if gate.armed.swap(false, Ordering::SeqCst) {
@@ -453,7 +432,7 @@ impl DynPlugin for HoldDispatchPart {
                         }
                         Ok(())
                     })
-                },
+                }),
             )?;
             Ok(Effect::Done)
         })
@@ -476,8 +455,6 @@ fn hold_dispatch(
     }
 }
 
-/// The owner can apply a later adoption while a read is in flight. The read
-/// must then answer that adoption at that adoption's own cutoff.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_read_answers_the_adoption_it_reports_as_its_cutoff() {
     let probe = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
@@ -495,8 +472,6 @@ async fn a_live_read_answers_the_adoption_it_reports_as_its_cutoff() {
     session.idle("main").await.unwrap();
     adopt(&session, "main", "alpha").await;
 
-    // The read stops after it has captured its cutoff and before it takes the
-    // owner's answer, so a later adoption lands in that window.
     let mut held = dim_agent_capabilities::prompt::testing::hold_read(&id, "main");
     let mut reading = Client::new_version(&server, false, 3).await;
     let reading_id = id.clone();
@@ -512,15 +487,16 @@ async fn a_live_read_answers_the_adoption_it_reports_as_its_cutoff() {
         .cloned()
         .expect("the root's Timeline");
     let adopted = timeline
-        .append_batch_registered(
-            vec![EventKind::ContextConfigured(configured("beta")).into()],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            EventKind::ContextConfigured(configured("beta")).into(),
+        ])
         .unwrap();
     let cutoff = adopted.last().unwrap().sequence;
-    // Let the owner apply the adoption, so the read meets it whatever it does
-    // next instead of racing the Dispatcher.
-    let mut snapshot = session.on::<PromptSnapshot>("main").unwrap().unwrap();
+    let mut snapshot = session
+        .line("main")
+        .map(|owner| owner.on::<PromptSnapshot>())
+        .unwrap()
+        .unwrap();
     while snapshot
         .borrow()
         .configuration
@@ -547,8 +523,6 @@ async fn a_live_read_answers_the_adoption_it_reports_as_its_cutoff() {
     server.join().await.unwrap();
 }
 
-/// An adoption can be committed before the Dispatcher reaches it. The read
-/// must wait for it and answer it at its own cutoff.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_read_waits_for_a_committed_adoption_the_dispatcher_has_not_reached() {
     let probe = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
@@ -581,13 +555,10 @@ async fn a_live_read_waits_for_a_committed_adoption_the_dispatcher_has_not_reach
     let mut held = dim_agent_capabilities::prompt::testing::hold_read(&id, "main");
     dispatch.arm();
     let committed = timeline
-        .append_batch_registered(
-            vec![
-                EventKind::ContextConfigured(configured("hot-1")).into(),
-                EventKind::ContextConfigured(configured("hot-2")).into(),
-            ],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            EventKind::ContextConfigured(configured("hot-1")).into(),
+            EventKind::ContextConfigured(configured("hot-2")).into(),
+        ])
         .unwrap();
     let cutoff = committed.last().unwrap().sequence;
     dispatch.arrived().await;
@@ -635,8 +606,6 @@ async fn a_live_read_waits_for_a_committed_adoption_the_dispatcher_has_not_reach
     server.join().await.unwrap();
 }
 
-/// A line's scope closes before its parent records the end. The read of that
-/// closing line must answer its own facts instead of a reload error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closing_line_answers_its_adopted_configuration() {
     let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
@@ -685,8 +654,6 @@ async fn a_closing_line_answers_its_adopted_configuration() {
     server.join().await.unwrap();
 }
 
-/// A closing line commits its interrupt before the store publishes it. The read
-/// of that line must answer at a published cutoff instead of passing it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closing_line_answers_at_its_published_cutoff() {
     use std::os::unix::fs::DirBuilderExt;
@@ -726,9 +693,6 @@ async fn a_closing_line_answers_at_its_published_cutoff() {
     session.idle(&child).await.unwrap();
     adopt(&session, &child, "beta").await;
 
-    // The store commits the close's interrupt, then this holds its publication:
-    // the line is closing, its Prompt is still mounted, and the interrupt is a
-    // sequence no read may pass yet.
     let mut held =
         dim_app_server::storage::timeline_testing::hold_publication(&id, &child, "stop/interrupt");
     let mut ending = Client::new_version(&server, false, 3).await;
@@ -764,9 +728,6 @@ async fn a_closing_line_answers_at_its_published_cutoff() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
-/// A configuration read that has passed its phase check must not become a
-/// writer when its line starts closing before it advances: it answers the
-/// line's published facts and commits nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_read_whose_line_starts_closing_before_it_advances_commits_nothing() {
     let probe = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
@@ -791,16 +752,12 @@ async fn a_read_whose_line_starts_closing_before_it_advances_commits_nothing() {
         .cloned()
         .expect("the line's Timeline");
 
-    // A change is committed and published while the Dispatcher is stopped
-    // before it, so the owner's projection still ends below it and a replay
-    // would have to write a checkpoint.
     dispatch.arm();
     pending_prompt_change(&timeline, &child);
     tokio::time::timeout(std::time::Duration::from_secs(10), dispatch.arrived())
         .await
         .expect("the Dispatcher stopped at the change");
 
-    // The read stops after its phase check passed and before it advances.
     let mut held = dim_agent_capabilities::prompt::testing::hold_read_after_check(&id, &child);
     let mut reading = Client::new_version(&server, false, 3).await;
     let reading_id = id.clone();
@@ -813,8 +770,6 @@ async fn a_read_whose_line_starts_closing_before_it_advances_commits_nothing() {
         .await
         .expect("the read stopped after its phase check");
 
-    // The close runs until its own interrupt is committed and its publication
-    // is held: the line's phase is closing and its Timeline has not closed.
     let mut held_interrupt =
         dim_app_server::storage::timeline_testing::hold_publication(&id, &child, "stop/interrupt");
     let closing_session = session.clone();
@@ -855,11 +810,6 @@ async fn a_read_whose_line_starts_closing_before_it_advances_commits_nothing() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
-/// A closing line answers from its published facts without waiting for the
-/// recovery checkpoint the owner writes when it consumes a change. The close
-/// is stopped after its own end is committed and before its Timeline closes;
-/// the change lands above that end, so the owner applies it and writes the
-/// checkpoint the hold stops.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closing_line_answers_without_waiting_for_its_recovery_checkpoint() {
     let probe = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
@@ -900,10 +850,6 @@ async fn a_closing_line_answers_without_waiting_for_its_recovery_checkpoint() {
             .await
     });
 
-    // The close is stopped after the line's own end is committed and before
-    // its Timeline closes: the line is closing, its head is live, and it still
-    // accepts appends. The change lands above that end, so the owner applies
-    // it and writes the checkpoint the hold stops.
     tokio::time::timeout(std::time::Duration::from_secs(10), held_close.arrived())
         .await
         .expect("the close stopped after the line's end was committed");
@@ -940,8 +886,6 @@ async fn a_closing_line_answers_without_waiting_for_its_recovery_checkpoint() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
-/// A live read that waits for a recovery result stops waiting when its line
-/// starts closing, and answers from the tree instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_live_read_ends_when_its_line_starts_closing() {
     let probe = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
@@ -973,9 +917,6 @@ async fn a_live_read_ends_when_its_line_starts_closing() {
     });
     held.arrived().await;
 
-    // The read has captured its cutoff. The change lands above it; the owner
-    // applies the change and writes a checkpoint whose publication is held, so
-    // the read has to wait for a write it did not capture.
     let mut held_recovered = dim_app_server::storage::timeline_testing::hold_publication(
         &id,
         &child,
@@ -1014,8 +955,6 @@ async fn a_live_read_ends_when_its_line_starts_closing() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
-/// A reload of a line's owner is not a closing line: the read keeps the reload
-/// error instead of answering from the tree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reloading_active_line_keeps_its_error() {
     let tools = ToolReload::default();
@@ -1050,8 +989,6 @@ async fn a_reloading_active_line_keeps_its_error() {
     session.idle("main").await.unwrap();
     adopt(&session, "main", "alpha").await;
 
-    // Hold the reloaded provider's start, so the line stays unloaded until a
-    // read has observed it.
     let gate = tools.hold_next();
     let restart = tokio::spawn({
         let tools = tools.clone();
@@ -1078,13 +1015,6 @@ async fn a_reloading_active_line_keeps_its_error() {
     server.join().await.unwrap();
 }
 
-/// A rebuild cancelled because its line is closing is not a build failure:
-/// the close supersedes the remount, so the shutdown must join without an
-/// error. The remount captures its restore cutoff before it reaches the
-/// rebuild hold, so the change it replays into a recovery write is committed
-/// before the reload is released; the close is then held past its Closing
-/// phase while the remount is parked, so the write and its publication land
-/// in a line that is already closing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rebuild_cancelled_by_shutdown_is_not_an_error() {
     let tools = ToolReload::default();
@@ -1145,21 +1075,10 @@ async fn a_rebuild_cancelled_by_shutdown_is_not_an_error() {
         .get("main")
         .cloned()
         .expect("the line's Timeline");
-    // The change the remount's restore replays. Capture happens after the
-    // provider start the gate holds, so the fact must be durable before the
-    // gate opens; publication is what the restore's replay reads.
     let change = pending_prompt_change(&timeline, "main");
-    let mut publication = timeline.watch();
-    if tokio::time::timeout(FLOW_GUARD, async {
-        while publication.borrow_and_update().0 < change.sequence {
-            publication
-                .changed()
-                .await
-                .expect("the line's publication feed");
-        }
-    })
-    .await
-    .is_err()
+    if tokio::time::timeout(FLOW_GUARD, timeline.published(change.sequence))
+        .await
+        .is_err()
     {
         gate.notify_one();
         held.release();
@@ -1192,8 +1111,6 @@ async fn a_rebuild_cancelled_by_shutdown_is_not_an_error() {
     held_close.release();
     server.join().await.unwrap();
 
-    // The replayed change wrote one recovery record whose publication the
-    // mount waited on; the line's published facts carry it past the close.
     let recovered = recovered_records(&timeline).await;
     let record = recovered
         .iter()
@@ -1208,8 +1125,6 @@ async fn a_rebuild_cancelled_by_shutdown_is_not_an_error() {
     assert_eq!(record["schema"], "prompt-state/v2");
 }
 
-/// The `prompt-state/recovered` records published on the line's own branch,
-/// in commit order.
 async fn recovered_records(timeline: &Timeline) -> Vec<Value> {
     let mut records = Vec::new();
     let through = timeline.sequence();
@@ -1252,7 +1167,6 @@ async fn recovered_records(timeline: &Timeline) -> Vec<Value> {
     }
 }
 
-/// `session.history` over the main line, paged through.
 async fn history_events(client: &mut Client, session: &str) -> Vec<Value> {
     let mut events = Vec::new();
     let mut after = 0;
@@ -1280,8 +1194,6 @@ fn is_kind(event: &Value, kind: &str) -> bool {
     ) == kind
 }
 
-/// An adoption carrying startup metadata, the shape a `--autocompact`
-/// launch writes (#2235 PR 1b).
 async fn adopt_with_startup(
     session: &dim_agent_runtime::Session,
     branch: &str,
@@ -1290,35 +1202,30 @@ async fn adopt_with_startup(
     explicit: bool,
 ) {
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(dim_agent_types::ModelSelection {
-                    provider_id: "mock".into(),
-                    model_id: model.into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: Some(dim_agent_types::RequestMetadata {
-                        startup: Some(dim_agent_types::ModelStartup {
-                            connection: None,
-                            auto_compact_window: window,
-                            auto_compact_window_explicit: explicit,
-                        }),
-                        ..Default::default()
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(dim_agent_types::ModelSelection {
+                provider_id: "mock".into(),
+                model_id: model.into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: Some(dim_agent_types::RequestMetadata {
+                    startup: Some(dim_agent_types::ModelStartup {
+                        connection: None,
+                        auto_compact_window: window,
+                        auto_compact_window_explicit: explicit,
                     }),
+                    ..Default::default()
                 }),
-                ..Default::default()
-            },
-            branch,
-        )
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
 }
 
-/// The startup compaction choice is part of the adopted configuration on
-/// every face a client reads it from (#2235 PR 1b E7): `session.model.get`
-/// and `session.attach` spell it camelCase, the durable `context/configured`
-/// event snake_case, and both are absent from an adoption that never made
-/// the choice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_startup_compaction_choice_reaches_every_configuration_face() {
     let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
@@ -1345,7 +1252,6 @@ async fn the_startup_compaction_choice_reaches_every_configuration_face() {
         "a token window carries its own explicitness: {got}"
     );
 
-    // The durable event spells the same two fields snake_case.
     let events = history_events(&mut client, &id).await;
     let configured = events
         .iter()
@@ -1364,7 +1270,6 @@ async fn the_startup_compaction_choice_reaches_every_configuration_face() {
         "false stays out of the fact: {configured}"
     );
 
-    // An explicit `auto` holds no value, yet the fact of it projects.
     adopt_with_startup(&session, "main", "alpha", None, true).await;
     let got = read(&mut client, &id, "main", None).await;
     assert_ok(&got);
@@ -1391,7 +1296,6 @@ async fn the_startup_compaction_choice_reaches_every_configuration_face() {
         "context/configured: {configured}"
     );
 
-    // A second terminal attaching reads the same choice on the reply.
     let attached = client.rpc("session.attach", json!({"sessionId":id})).await;
     assert_ok(&attached);
     assert_eq!(
@@ -1400,8 +1304,6 @@ async fn the_startup_compaction_choice_reaches_every_configuration_face() {
         "session.attach: {attached}"
     );
 
-    // An adoption without a startup compaction choice projects neither
-    // field anywhere.
     adopt(&session, "main", "alpha").await;
     let got = read(&mut client, &id, "main", None).await;
     assert_ok(&got);
@@ -1442,10 +1344,6 @@ async fn the_startup_compaction_choice_reaches_every_configuration_face() {
     server.join().await.unwrap();
 }
 
-/// A model-only switch keeps the adopted startup compaction choice (#2235
-/// PR 1b E6): the explicit auto an `--autocompact auto` launch adopted
-/// survives a switch that names no startup of its own, and a configuration
-/// without either field gains no startup record from the same switch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_model_switch_carries_over_the_startup_compaction_choice_it_replaces() {
     let directory =
@@ -1500,7 +1398,6 @@ async fn a_model_switch_carries_over_the_startup_compaction_choice_it_replaces()
         "the explicit auto carries over the model-only switch: {got}"
     );
 
-    // A token window carries over with its value.
     adopt_with_startup(&session, "main", "other", Some(48_000), false).await;
     let switched = client
         .rpc(
@@ -1518,8 +1415,6 @@ async fn a_model_switch_carries_over_the_startup_compaction_choice_it_replaces()
         "the token window carries over: {got}"
     );
 
-    // A configuration without either field gains no startup record from a
-    // switch: neither window field appears on the face.
     adopt(&session, "main", "fixture").await;
     let switched = client
         .rpc(

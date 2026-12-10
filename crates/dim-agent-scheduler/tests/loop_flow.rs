@@ -1,12 +1,3 @@
-//! Loops through a real App Server (design §12): a start delivers round 1 at
-//! once with the loop marker; a self-paced `next` clamps its delay and delivers
-//! round 2; a round without `next` leaves the loop `waiting` and delivers
-//! nothing more; `stop` is idempotent; expiry settles `expired`; a gone branch
-//! settles `stopped`; a restart with a delivered round settles by lookup and
-//! never writes a second one; a `next` or `stop` reply carries a prompt only
-//! for a loop of the calling branch. A row that waits for a window names one an
-//! hour out and crosses it with the clock; one that waits for a pass crosses a tick
-//! (#1536).
 use dim_agent_capabilities::{defaults, history::HistoryRenderer, host::*};
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
@@ -23,9 +14,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Replies with queued tool batches, then with text; keeps every request. A
-/// request whose rendered text contains `hold` waits until `release`, the way
-/// `support::Script` does (support/mod.rs).
 #[derive(Default)]
 struct Script {
     batches: Mutex<VecDeque<Vec<ToolCall>>>,
@@ -41,7 +29,6 @@ impl Script {
     fn count(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
-    /// Holds every request whose rendered text contains `marker`.
     fn hold(&self, marker: &str) {
         *self.held.lock().unwrap() = Some(marker.to_owned());
     }
@@ -49,7 +36,6 @@ impl Script {
         *self.held.lock().unwrap() = None;
         self.release.notify_waiters();
     }
-    /// The text and error flag of the result for `id`, as the model reads them.
     fn tool_result(&self, id: &str) -> Option<(String, bool)> {
         self.requests.lock().unwrap().iter().find_map(|request| {
             request.messages.iter().find_map(|message| {
@@ -137,8 +123,6 @@ async fn start(home: &Path, model: Arc<Script>) -> RunningServer {
     start_armed(home, model, |_| {}).await
 }
 
-/// [`start`] with the server's hooks armed before it starts, so a startup pass
-/// cannot run before the test's seam is in force.
 async fn start_armed(
     home: &Path,
     model: Arc<Script>,
@@ -173,8 +157,6 @@ async fn start_armed(
     .unwrap()
 }
 
-/// A connected client with the fixture model selected; a restarted server
-/// keeps the selection.
 async fn connect(server: &RunningServer) -> Client {
     let config = ConnectionConfig {
         endpoint: server.unix_path.clone().unwrap(),
@@ -211,8 +193,6 @@ async fn connect(server: &RunningServer) -> Client {
     client
 }
 
-/// An interactive leader Session (unless `interactive` is false) mounting
-/// exactly `tools`, in the project at `cwd`.
 async fn create_session(
     client: &mut Client,
     cwd: &Path,
@@ -238,7 +218,6 @@ async fn history(client: &mut Client, session_id: &str) -> Vec<Value> {
     history_on(client, session_id, "main").await
 }
 
-/// Every event of one named branch, in order.
 async fn history_on(client: &mut Client, session_id: &str, branch_id: &str) -> Vec<Value> {
     let page: Value = client
         .rpc(
@@ -250,7 +229,6 @@ async fn history_on(client: &mut Client, session_id: &str, branch_id: &str) -> V
     page["events"].as_array().cloned().unwrap_or_default()
 }
 
-/// The loop rounds the branch has recorded, in order.
 fn loop_rounds(events: &[Value]) -> Vec<Value> {
     events
         .iter()
@@ -269,7 +247,6 @@ fn loop_rounds(events: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// The `<dim-scheduler kind="loop" ...>` marker of one round's input.
 fn marker_of(event: &Value) -> String {
     event["data"]["blocks"]
         .as_array()
@@ -280,7 +257,6 @@ fn marker_of(event: &Value) -> String {
         .to_owned()
 }
 
-/// The stored loop records, as the file holds them.
 fn stored_loops(home: &Path) -> Vec<Value> {
     let path = home.join("scheduler/loops.json");
     let Ok(bytes) = std::fs::read(&path) else {
@@ -291,7 +267,6 @@ fn stored_loops(home: &Path) -> Vec<Value> {
     inner["loops"].as_array().cloned().unwrap_or_default()
 }
 
-/// Rewrites the loop store as a crash or another process would leave it.
 fn edit_loops(home: &Path, change: impl FnOnce(&mut Vec<Value>)) {
     let path = home.join("scheduler/loops.json");
     let mut inner: Value = match std::fs::read(&path) {
@@ -319,8 +294,6 @@ async fn wait_for(description: &str, mut check: impl FnMut() -> bool) {
     .await
     .unwrap_or_else(|_| panic!("timed out waiting for {description}"));
 }
-/// A loop's round 1 is delivered at once, through the delivery path, with the
-/// marker that names the loop and round 1. It is not a plain user message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_delivers_round_one_with_the_loop_marker() {
     let home = home();
@@ -354,8 +327,6 @@ async fn start_delivers_round_one_with_the_loop_marker() {
     );
 }
 
-/// A delivered self-paced round names no following one: the loop waits. `list`
-/// shows it, nothing more is delivered, and `stop` settles it idempotently.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_round_without_next_waits_and_stop_is_idempotent() {
     let home = home();
@@ -414,8 +385,6 @@ async fn a_round_without_next_waits_and_stop_is_idempotent() {
     assert_eq!(second["settled"], json!(false));
 }
 
-/// `next` arms the following round; an hour past the ceiling is clamped to it.
-/// The tool is the model's path, so the test drives it as a tool call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn next_clamps_its_delay_to_the_ceiling() {
     let home = home();
@@ -442,7 +411,6 @@ async fn next_clamps_its_delay_to_the_ceiling() {
         .unwrap()
         .to_owned();
 
-    // The model answers with one `loop` call: next, an hour past the ceiling.
     model.push(vec![ToolCall {
         id: "call-1".into(),
         name: "loop".into(),
@@ -477,7 +445,6 @@ async fn next_clamps_its_delay_to_the_ceiling() {
     );
 }
 
-/// An expired loop settles `expired` and delivers nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_expired_loop_settles_expired() {
     let home = home();
@@ -494,8 +461,6 @@ async fn an_expired_loop_settles_expired() {
         .unwrap();
     wait_for("the loop file", || !stored_loops(home.path()).is_empty()).await;
 
-    // An hour out, so the expiry below is reached by the advance and by no real
-    // wait the row could take.
     let past = (dim_agent_scheduler::testing::clock(home.path()).now()
         + jiff::SignedDuration::from_secs(3600))
     .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -513,7 +478,6 @@ async fn an_expired_loop_settles_expired() {
     .await;
 }
 
-/// A loop whose branch is gone settles `stopped` and records the code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gone_branch_settles_stopped() {
     let home = home();
@@ -535,8 +499,6 @@ async fn a_gone_branch_settles_stopped() {
     })
     .await;
 
-    // A branch that does not exist answers `branch_missing`, as a deleted
-    // target would. The window is an hour out, so only the advance reaches it.
     let at = (dim_agent_scheduler::testing::clock(home.path()).now()
         + jiff::SignedDuration::from_secs(3600))
     .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -564,9 +526,6 @@ async fn a_gone_branch_settles_stopped() {
     );
 }
 
-/// A restart settles a round a previous process left `delivering` by lookup,
-/// and writes no second round: the ablation that writes again would deliver a
-/// duplicate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_settles_a_delivering_round_by_lookup() {
     let home = home();
@@ -590,7 +549,6 @@ async fn a_restart_settles_a_delivering_round_by_lookup() {
     let delivered = loop_rounds(&history(&mut client, &session).await).len();
     assert_eq!(delivered, 1);
 
-    // The state a crash between the input write and the settle leaves.
     edit_loops(home.path(), |loops| {
         loops[0]["round"] = json!(1);
         loops[0]["delivering_round"] = json!(1);
@@ -617,9 +575,6 @@ async fn a_restart_settles_a_delivering_round_by_lookup() {
     );
 }
 
-/// A restart whose one startup lookup answers nothing settles the round on the
-/// timer's next pass, not a minute later: while the round is unsettled the
-/// loop writes nothing, so a minute of waiting is a minute without a round.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_retries_an_unanswered_lookup_on_the_next_tick() {
     let home = home();
@@ -643,7 +598,6 @@ async fn a_restart_retries_an_unanswered_lookup_on_the_next_tick() {
     let delivered = loop_rounds(&history(&mut client, &session).await).len();
     assert_eq!(delivered, 1);
 
-    // The state a crash between the input write and the settle leaves.
     edit_loops(home.path(), |loops| {
         loops[0]["round"] = json!(1);
         loops[0]["delivering_round"] = json!(1);
@@ -663,10 +617,6 @@ async fn a_restart_retries_an_unanswered_lookup_on_the_next_tick() {
     let mut client = connect(&server).await;
     dim_agent_scheduler::testing::loop_lookup(home.path(), lookups).await;
 
-    // The startup pass's lookup was lost, so the round stays `delivering` and
-    // the per-tick pass asks again. One crossed tick is that retry — far short
-    // of the minute a one-shot startup pass would leave it unsettled for — and
-    // the record is read once after it.
     dim_agent_scheduler::testing::step(home.path(), 1).await;
     assert!(
         stored_loops(home.path())
@@ -682,7 +632,6 @@ async fn a_restart_retries_an_unanswered_lookup_on_the_next_tick() {
     );
 }
 
-/// `session.loop.list` answers on a cold Session: Rpc restores it for the call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_works_on_a_cold_session() {
     let home = home();
@@ -716,16 +665,6 @@ async fn list_works_on_a_cold_session() {
     );
 }
 
-/// A fixed loop's window is skipped while the round it delivered is still
-/// pending: the skip writes nothing, and releasing the branch delivers the next
-/// round at the following window.
-///
-/// `input/consumed` is written when a turn consumes an input
-/// (`crates/dim-agent-capabilities/src/input_queue.rs:86-96`), so a held model
-/// request does not by itself keep the round pending — the round's turn has
-/// started and consumed it. The branch is therefore held by a *first* plain
-/// Queue input, which the loop's round queues behind and which stays pending
-/// until the hold is released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fixed_loop_skips_a_window_while_its_round_is_pending() {
     let home = home();
@@ -735,8 +674,6 @@ async fn a_fixed_loop_skips_a_window_while_its_round_is_pending() {
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path(), &[], true).await;
 
-    // The first input's turn is held inside the model request, so the branch
-    // is busy and the loop's round waits behind it, applied but unconsumed.
     client
         .rpc(
             "session.submit",
@@ -771,9 +708,6 @@ async fn a_fixed_loop_skips_a_window_while_its_round_is_pending() {
     let rounds = loop_rounds(&history(&mut client, &session).await).len();
     assert_eq!(rounds, 1, "round one is delivered");
 
-    // Bring the next window an hour forward while that round is still pending:
-    // the pass must skip it rather than queue a second round. The window is far
-    // enough that only the advance below reaches it.
     let due = (dim_agent_scheduler::testing::clock(home.path()).now()
         + jiff::SignedDuration::from_secs(3600))
     .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -796,11 +730,6 @@ async fn a_fixed_loop_skips_a_window_while_its_round_is_pending() {
         "a skipped window writes nothing"
     );
 
-    // Releasing the branch consumes the held round, so a later pass delivers
-    // round 2. A pass that finds the branch still pending rewrites the window a
-    // whole cadence ahead, so the window is re-armed due at each tick: the
-    // delivery lands at the first tick whose pass finds the branch free, and
-    // every tick here is crossed by the clock, not by a real second.
     model.release();
     let clock = dim_agent_scheduler::testing::clock(home.path());
     let mut delivered = false;
@@ -816,8 +745,6 @@ async fn a_fixed_loop_skips_a_window_while_its_round_is_pending() {
         }
     }
     assert!(delivered, "round two is delivered");
-    // The input write precedes the settle, so a round read straight after the
-    // history shows it can still be the round before the settle.
     wait_for("the round to settle", || {
         stored_loops(home.path())[0]["round"] == json!(3)
     })
@@ -829,15 +756,6 @@ async fn a_fixed_loop_skips_a_window_while_its_round_is_pending() {
     );
 }
 
-/// A `next` accepted while the delivery pass holds the loop lock keeps its
-/// deadline: the pass settles first and the next writes over the settled
-/// record, so the loop stays running with the deadline the model chose.
-///
-/// The pass persists `delivering_round` before its input write and settles
-/// after it, so holding the store's write connection keeps it between those two
-/// points with the loop lock taken. Without that lock the next would write
-/// inside the pass and the settle would overwrite the deadline with the state
-/// the pass computed before it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_next_accepted_while_the_pass_holds_the_lock_keeps_its_deadline() {
     let home = home();
@@ -860,9 +778,6 @@ async fn a_next_accepted_while_the_pass_holds_the_lock_keeps_its_deadline() {
     })
     .await;
 
-    // The next window is an hour out, so the pass reaches its input write only
-    // once the advance below brings it there, while the store's write
-    // connection is held.
     let clock = dim_agent_scheduler::testing::clock(home.path());
     let due = (clock.now() + jiff::SignedDuration::from_secs(3600))
         .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -873,16 +788,12 @@ async fn a_next_accepted_while_the_pass_holds_the_lock_keeps_its_deadline() {
         loops[0]["delivering_round"] = Value::Null;
     });
 
-    // The connection is held before the clock moves, so the woken pass cannot
-    // finish its input write before the hold exists.
     let lock = rusqlite::Connection::open(home.path().join("dimcode.sqlite")).unwrap();
     lock.busy_timeout(std::time::Duration::from_secs(30))
         .unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     clock.advance(jiff::SignedDuration::from_secs(3610));
 
-    // The pass marks the round delivering, then waits on the held connection
-    // while it holds the loop lock.
     wait_for("the pass to reach its input write", || {
         stored_loops(home.path())
             .first()
@@ -890,9 +801,6 @@ async fn a_next_accepted_while_the_pass_holds_the_lock_keeps_its_deadline() {
     })
     .await;
 
-    // A next accepted now is accepted well inside the pass. In the serialized
-    // order it waits for the loop lock, so it lands after the settle write; an
-    // unserialized one would land before it and be overwritten.
     let loops = server
         .service::<dim_agent_scheduler::Loops>()
         .expect("the Scheduler process part provides its loop service");
@@ -910,8 +818,6 @@ async fn a_next_accepted_while_the_pass_holds_the_lock_keeps_its_deadline() {
     let armed = arming.await.unwrap();
     assert_eq!(armed.state.name(), "running", "{armed:?}");
 
-    // The deadline the next stored is the one the file holds: the settle wrote
-    // first, so it cannot have replaced this deadline with the waiting state.
     let record = &stored_loops(home.path())[0];
     assert_eq!(record["state"], json!("running"), "{record}");
     let at = record["next_at"]
@@ -926,16 +832,6 @@ async fn a_next_accepted_while_the_pass_holds_the_lock_keeps_its_deadline() {
     );
 }
 
-/// A `start` that races a pass expiring the line's last live loop waits for it,
-/// so its record write and its live-loop refresh land after the pass settled:
-/// the flag stores the file no later write supersedes, and the new loop's round
-/// 1 goes out on the next pass instead of waiting for another mutation.
-///
-/// An expiry writes no input, so the pass is held at the input write of a
-/// second Session's due loop in the same snapshot: it has read the snapshot,
-/// holds the loop lock and has the expiry change uncommitted while it waits on
-/// the held store connection. That is the seam
-/// `a_next_accepted_while_the_pass_holds_the_lock_keeps_its_deadline` uses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_racing_an_expiry_pass_waits_and_delivers_round_one() {
     let home = home();
@@ -973,10 +869,6 @@ async fn a_start_racing_an_expiry_pass_waits_and_delivers_round_one() {
     })
     .await;
 
-    // The first loop is past its expiry, and the second is due again, so one
-    // pass both expires the first and reaches an input write for the second.
-    // The second window is an hour out, so only the advance after the edit
-    // brings the pass to it.
     let clock = dim_agent_scheduler::testing::clock(home.path());
     let past = (clock.now() - jiff::SignedDuration::from_secs(5))
         .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -997,17 +889,12 @@ async fn a_start_racing_an_expiry_pass_waits_and_delivers_round_one() {
         }
     });
 
-    // The connection is held before the clock moves, so the woken pass cannot
-    // finish its input write before the hold exists.
     let lock = rusqlite::Connection::open(home.path().join("dimcode.sqlite")).unwrap();
     lock.busy_timeout(std::time::Duration::from_secs(30))
         .unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     clock.advance(jiff::SignedDuration::from_secs(3610));
 
-    // The pass has read the snapshot with the loop lock taken, marked the
-    // second loop's round delivering, and waits on the held connection with
-    // the expiry change still uncommitted.
     wait_for("the pass to reach its input write", || {
         stored_loops(home.path()).iter().any(|record| {
             record["session_id"] == json!(other) && record["delivering_round"] == json!(2)
@@ -1050,8 +937,6 @@ async fn a_start_racing_an_expiry_pass_waits_and_delivers_round_one() {
         "the start stored its record after the settle: {records:?}"
     );
 
-    // The refresh left the flag true, so the next pass delivers the new loop's
-    // round 1 rather than taking the early return.
     let marker =
         format!("<dim-scheduler kind=\"loop\" loop=\"{new_id}\" round=\"1\"></dim-scheduler>");
     wait_for("the new loop's round 1", || {
@@ -1067,9 +952,6 @@ async fn a_start_racing_an_expiry_pass_waits_and_delivers_round_one() {
     );
 }
 
-/// A loop started without `branchId` reaches the line the Session's
-/// conversation is on, and its rounds are delivered there, not on the root
-/// (timeline branches §20.22).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_loop_started_without_a_branch_follows_the_default_branch() {
     let home = home();
@@ -1131,8 +1013,6 @@ async fn a_loop_started_without_a_branch_follows_the_default_branch() {
     );
 }
 
-/// The tool's `start` never delivers at the call: its first round is due after
-/// the delay it was given, and its result names that due time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_start_waits_its_delay_and_delivers_one_round() {
     let home = home();
@@ -1171,7 +1051,6 @@ async fn a_tool_start_waits_its_delay_and_delivers_one_round() {
         "the first round is 600 s after the call, got {delay}: {record}"
     );
 
-    // A pass just before the delay writes nothing.
     let clock = dim_agent_scheduler::testing::clock(home.path());
     clock.advance_to(due - jiff::SignedDuration::from_secs(2));
     dim_agent_scheduler::testing::step(home.path(), 1).await;
@@ -1180,7 +1059,6 @@ async fn a_tool_start_waits_its_delay_and_delivers_one_round() {
         "nothing is delivered at the call or before the delay"
     );
 
-    // The due time delivers exactly one round.
     clock.advance_to(due);
     dim_agent_scheduler::testing::step(home.path(), 1).await;
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -1210,7 +1088,6 @@ async fn a_tool_start_waits_its_delay_and_delivers_one_round() {
     assert!(text.contains("not delivered now"), "{text}");
 }
 
-/// A tool `start` without `delay_seconds` is refused and writes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_start_without_a_delay_is_refused_and_writes_nothing() {
     let home = home();
@@ -1247,7 +1124,6 @@ async fn a_tool_start_without_a_delay_is_refused_and_writes_nothing() {
     assert!(loop_rounds(&history(&mut client, &session).await).is_empty());
 }
 
-/// A `next` before the first round replaces the pending round's due time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_next_before_the_first_round_replaces_its_due_time() {
     let home = home();
@@ -1339,8 +1215,6 @@ async fn a_next_before_the_first_round_replaces_its_due_time() {
     );
 }
 
-/// A tool-started loop keeps its round across a restart: it neither fires
-/// early nor loses the round.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_start_keeps_its_round_across_a_restart() {
     let home = home();
@@ -1401,8 +1275,6 @@ async fn a_tool_start_keeps_its_round_across_a_restart() {
     );
 }
 
-/// `session.loop.list` carries the whole prompt, including one longer than a
-/// client's display bound: truncation belongs to the reader.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_carries_the_whole_prompt() {
     let home = home();
@@ -1433,9 +1305,6 @@ async fn list_carries_the_whole_prompt() {
     );
 }
 
-/// Tool results bound the prompt to a preview and say so, while the record
-/// keeps the whole prompt: a long self-paced prompt must not repeat in every
-/// `next` reply.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_replies_bound_the_loop_prompt() {
     let home = home();
@@ -1512,9 +1381,6 @@ async fn tool_replies_bound_the_loop_prompt() {
     check("call-3");
 }
 
-/// A loop belongs to one branch: `next` and `stop` reach a record by its
-/// Session-wide id, so a reply from another branch carries that record's state
-/// and timing only, while the owning branch still reads its prompt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_reply_carries_the_prompt_of_the_calling_branch_only() {
     let home = home();
@@ -1523,8 +1389,6 @@ async fn a_tool_reply_carries_the_prompt_of_the_calling_branch_only() {
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path(), &["loop", "branch"], true).await;
 
-    // The child's opening turn waits at the model, so the child's first round
-    // stays queued and the batches below reach the turn on `main`.
     model.hold("Child work.");
     let agent = server.agent().expect("the default Agent");
     let at = agent
@@ -1625,6 +1489,198 @@ async fn a_tool_reply_carries_the_prompt_of_the_calling_branch_only() {
         "list names the calling branch's loop and its prompt: {listed}"
     );
     model.release();
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn next_loop_notice(client: &mut Client, session_id: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let dim_client::Message::Notice { method, params } = client.next().await.unwrap()
+                && method == "session.notice"
+                && params["sessionId"] == session_id
+                && params["source"] == "Scheduler"
+                && params["kind"] == "loop"
+            {
+                break params["data"].clone();
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for a Scheduler loop notice")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_state_changes_emit_scheduler_session_notices() {
+    let home = home();
+    let model = Arc::new(Script::default());
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path(), &["loop"], true).await;
+    client
+        .rpc("session.attach", json!({"sessionId": session}))
+        .await
+        .unwrap();
+
+    model.push(vec![ToolCall {
+        id: "call-start".into(),
+        name: "loop".into(),
+        input: json!({"action": "start", "delay_seconds": 600, "prompt": "check the deploy"})
+            .as_object()
+            .cloned()
+            .unwrap(),
+    }]);
+    client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": "main", "text": "start the loop"}),
+        )
+        .await
+        .unwrap();
+    let started = next_loop_notice(&mut client, &session).await;
+    let loop_id = started["loopId"].as_str().unwrap().to_owned();
+    assert_eq!(started["branchId"], json!("main"), "{started}");
+    assert_eq!(started["state"], json!("running"), "{started}");
+    assert_eq!(started["round"], json!(1), "{started}");
+    let first_due = started["nextAt"]
+        .as_str()
+        .expect("start notice carries nextAt")
+        .parse::<jiff::Timestamp>()
+        .unwrap();
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+
+    model.push(vec![ToolCall {
+        id: "call-next".into(),
+        name: "loop".into(),
+        input: json!({"action": "next", "delay_seconds": 120})
+            .as_object()
+            .cloned()
+            .unwrap(),
+    }]);
+    client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": "main", "text": "run it sooner"}),
+        )
+        .await
+        .unwrap();
+    let updated = next_loop_notice(&mut client, &session).await;
+    assert_eq!(updated["branchId"], json!("main"), "{updated}");
+    assert_eq!(updated["loopId"], json!(loop_id), "{updated}");
+    assert_eq!(updated["state"], json!("running"), "{updated}");
+    assert_eq!(updated["round"], json!(1), "{updated}");
+    let updated_due = updated["nextAt"]
+        .as_str()
+        .expect("next notice carries nextAt")
+        .parse::<jiff::Timestamp>()
+        .unwrap();
+    assert!(
+        updated_due < first_due,
+        "next notice moves nextAt earlier: {updated}"
+    );
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+
+    let clock = dim_agent_scheduler::testing::clock(home.path());
+    clock.advance_to(updated_due);
+    dim_agent_scheduler::testing::step(home.path(), 1).await;
+    let delivered = next_loop_notice(&mut client, &session).await;
+    assert_eq!(
+        delivered,
+        json!({
+            "branchId": "main",
+            "loopId": loop_id,
+            "state": "waiting",
+            "round": 2,
+            "nextAt": Value::Null,
+        })
+    );
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+
+    client
+        .rpc(
+            "session.loop.stop",
+            json!({"sessionId": session, "loopId": loop_id}),
+        )
+        .await
+        .unwrap();
+    let stopped = next_loop_notice(&mut client, &session).await;
+    assert_eq!(
+        stopped,
+        json!({
+            "branchId": "main",
+            "loopId": loop_id,
+            "state": "stopped",
+            "round": 2,
+            "nextAt": Value::Null,
+        })
+    );
+
+    model.push(vec![ToolCall {
+        id: "call-expire".into(),
+        name: "loop".into(),
+        input: json!({"action": "start", "delay_seconds": 600, "prompt": "expire check"})
+            .as_object()
+            .cloned()
+            .unwrap(),
+    }]);
+    client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": "main", "text": "start expiring loop"}),
+        )
+        .await
+        .unwrap();
+    let expiring = next_loop_notice(&mut client, &session).await;
+    let expiring_id = expiring["loopId"].as_str().unwrap().to_owned();
+    assert_eq!(expiring["state"], json!("running"), "{expiring}");
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+    let expires_at = stored_loops(home.path())
+        .into_iter()
+        .find(|record| record["loop_id"] == json!(expiring_id))
+        .expect("expiring loop is persisted")["expires_at"]
+        .as_str()
+        .unwrap()
+        .parse::<jiff::Timestamp>()
+        .unwrap();
+    clock.advance_to(expires_at);
+    dim_agent_scheduler::testing::step(home.path(), 1).await;
+    let expired = next_loop_notice(&mut client, &session).await;
+    assert_eq!(
+        expired,
+        json!({
+            "branchId": "main",
+            "loopId": expiring_id,
+            "state": "expired",
+            "round": 1,
+            "nextAt": Value::Null,
+        })
+    );
+
     drop(client);
     server.shutdown();
     server.join().await.unwrap();

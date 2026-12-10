@@ -1,5 +1,3 @@
-//! `session.fork` through the wire (S5c §6, acceptance 3 to 8) on
-//! disposable native stores.
 use super::deletion::{Store, eventually, session, turn};
 use super::*;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
@@ -8,7 +6,6 @@ use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
 use dim_agent_types::AgentEvent;
 
-/// Kinds that would mean the fork ran work on its own.
 const WORK: [&str; 6] = [
     "turn/start",
     "step/model-start",
@@ -18,9 +15,6 @@ const WORK: [&str; 6] = [
     "collaboration/request",
 ];
 
-/// How long a flow waits for one `session.fork` to answer before it fails
-/// instead of hanging. A hang guard, not a performance bound: the largest
-/// fixture a flow forks (2,050 turns) copies in about 4 s on a quiet machine.
 const FORK_ANSWER: Duration = Duration::from_secs(120);
 
 async fn branch(client: &mut Client, session: &str, at: u64, prompt: &str) -> String {
@@ -49,8 +43,6 @@ fn forked(reply: &Value) -> String {
 async fn history(session: &Session, branch: &str) -> Vec<Arc<AgentEvent>> {
     chain_events(session, branch, ..).await.unwrap()
 }
-/// A line's stored events as a client reads them: an ended line has no live
-/// history, so the read goes through `session.history`.
 async fn line_events(client: &mut Client, session: &str, branch: &str) -> Vec<Value> {
     let page = client
         .rpc(
@@ -61,7 +53,6 @@ async fn line_events(client: &mut Client, session: &str, branch: &str) -> Vec<Va
     assert_ok(&page);
     page["result"]["events"].as_array().unwrap().clone()
 }
-/// The end the stored `branch/end` records for a copied line.
 fn line_end(events: &[Value]) -> dim_agent_types::BranchEndData {
     let end = events
         .iter()
@@ -69,7 +60,6 @@ fn line_end(events: &[Value]) -> dim_agent_types::BranchEndData {
         .unwrap_or_else(|| panic!("the line holds its end: {events:?}"));
     serde_json::from_value(end["data"].clone()).expect("a stored end")
 }
-/// The sequence of the stored `branch/end`, as the directory names it.
 fn end_sequence(events: &[Value]) -> Value {
     events
         .iter()
@@ -115,11 +105,6 @@ fn error(reply: &Value) -> (String, String) {
     )
 }
 
-/// Acceptance 3, 4 and 5: a fork at a rest point copies `main` through the
-/// cut byte for byte with the content rows its events reference, copies no
-/// line still open at the cut, and runs nothing until a client sends it
-/// input, while the source's children go on unaffected. A restart reloads it
-/// without a second failed creation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
     let store = Store::new();
@@ -174,8 +159,6 @@ async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
     let children = vec![done.clone(), running.clone(), steered.clone()];
     let fork = agent.get_session(&fid).unwrap();
     let reply_sequence = reply["result"]["sequence"].as_u64().unwrap();
-    // The reply is read from the published fork after its build returns; branch/resume at at + 2
-    // is the floor, and nothing else follows it.
     assert!(
         (at + 2..=fork.sequence("main").unwrap()).contains(&reply_sequence),
         "the reply names the fork's main head when it is read: {reply_sequence}"
@@ -225,8 +208,8 @@ async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
     assert_eq!(
         rows(
             "SELECT COUNT(*) FROM timeline_content c WHERE c.session_id=?1 AND ?2<>'' AND NOT EXISTS \
-             (SELECT 1 FROM timeline_events e WHERE e.session_id=?1 AND instr(e.body, c.hash) > 0) AND NOT EXISTS \
-             (SELECT 1 FROM timeline_content n WHERE n.session_id=?1 AND n.kind='node' AND instr(n.body, c.hash) > 0)"
+             (SELECT 1 FROM timeline_events e WHERE e.session_id=?1 AND instr(e.body, lower(hex(c.hash))) > 0) AND NOT EXISTS \
+             (SELECT 1 FROM timeline_content n WHERE n.session_id=?1 AND n.kind='node' AND instr(coalesce(n.refs,n.body), lower(hex(c.hash))) > 0)"
         ),
         0,
         "every copied content row is referenced by a copied event or is the parent of a copied node"
@@ -281,8 +264,6 @@ async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
                 [dim_agent_types::ContentBlock::Text { text }] if text == "steer after the cut")))
     }));
     assert!(source.state(&running).unwrap().running);
-    // A turn the fork accepts is ordered after everything its opening wrote, so
-    // reading once the turn ends settles the opening.
     turn(&mut client, &fid, "in the fork").await;
     let settled = history(&fork, "main").await;
     let tail = &settled[at as usize..];
@@ -307,8 +288,6 @@ async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
         "{:?}",
         keys(opening)
     );
-    // Every copied child was open at the cut, so the fork ends it: `branch/ended`
-    // on main names the child and the source's own end fact, with no final message.
     let mut ends: Vec<&str> = opening
         .iter()
         .filter_map(|event| match &event.kind {
@@ -424,8 +403,6 @@ async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
     let mut client = Client::new_version(&server, false, 3).await;
     assert_ok(&client.rpc("session.attach", json!({"sessionId":fid})).await);
     let fork = agent.get_session(&fid).unwrap();
-    // As above, a turn accepted after the reload is ordered after everything the
-    // reload wrote.
     turn(&mut client, &fid, "after the reload").await;
     let reloaded = history(&fork, "main").await;
     assert_eq!(
@@ -474,9 +451,6 @@ async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
     server.join().await.unwrap();
 }
 
-/// A fork copies every child line `main` created by its cut and ends the ones
-/// still open there, so nothing is reported as a failed creation and the source
-/// keeps its work (S5c §6.3, #1978).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fork_ends_the_child_branches_that_were_open_at_its_cut() {
     let store = Store::new();
@@ -520,8 +494,6 @@ async fn a_fork_ends_the_child_branches_that_were_open_at_its_cut() {
 
     let fid = forked(&fork(&mut client, &sid, at).await);
     let fork = agent.get_session(&fid).unwrap();
-    // The fork's opening writes its facts before it accepts input, so a turn
-    // that ends here settles everything the opening wrote.
     turn(&mut client, &fid, "in the fork").await;
     let copied = history(&fork, "main").await;
     assert_eq!(
@@ -532,8 +504,6 @@ async fn a_fork_ends_the_child_branches_that_were_open_at_its_cut() {
     );
     let opening = &copied[at as usize..];
     assert_eq!(opening[0].kind.key(), "session/forked");
-    // The line open at the cut is ended by the fork itself; the line already over
-    // keeps the end the source recorded.
     assert_eq!(
         ended_source(opening, &open),
         dim_agent_types::BranchSource::Host {
@@ -581,8 +551,6 @@ async fn a_fork_ends_the_child_branches_that_were_open_at_its_cut() {
         "every copied line is listed: {listed}"
     );
 
-    // The source keeps its work: its line is still open, has no end, and takes
-    // input after the fork.
     assert!(
         source.state(&open).is_ok_and(|state| !state.running),
         "the source's line is still open"
@@ -606,7 +574,6 @@ async fn a_fork_ends_the_child_branches_that_were_open_at_its_cut() {
     assert!(grown.len() > before, "the source's line runs its input");
     assert!(!keys(&grown).contains(&"branch/end"));
 
-    // A reload keeps the ends it wrote and writes no second one.
     drop((client, fork, source, agent));
     server.shutdown();
     server.join().await.unwrap();
@@ -640,7 +607,6 @@ async fn a_fork_ends_the_child_branches_that_were_open_at_its_cut() {
     server.join().await.unwrap();
 }
 
-/// The source `main` recorded for `line`'s end.
 fn ended_source(events: &[Arc<AgentEvent>], line: &str) -> dim_agent_types::BranchSource {
     events
         .iter()
@@ -651,8 +617,6 @@ fn ended_source(events: &[Arc<AgentEvent>], line: &str) -> dim_agent_types::Bran
         .unwrap_or_else(|| panic!("{line} has an end on main"))
 }
 
-/// A fork of a fork copies the ends the first fork wrote: the line stays over
-/// with the same `endEvent` and neither fork writes a second one (S5c §6.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fork_of_a_fork_keeps_the_ends_it_copied() {
     let store = Store::new();
@@ -723,8 +687,6 @@ async fn a_fork_of_a_fork_keeps_the_ends_it_copied() {
     server.join().await.unwrap();
 }
 
-/// A branch's cut is at most its parent's published head: `session.branch_create`
-/// checks it before any read and creates nothing when the cut is a future one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_branch_create_at_a_future_sequence_is_refused() {
     let store = Store::new();
@@ -764,12 +726,6 @@ async fn a_branch_create_at_a_future_sequence_is_refused() {
     server.join().await.unwrap();
 }
 
-/// Acceptance 6: cuts that are beyond the head, inside a batch, outside a
-/// context boundary or not a rest point, unknown sources and other
-/// protocols are refused and create nothing. The inputs D1 lets rest at a
-/// cut, a withdrawn Queue input and a Steer input stopped before it was
-/// consumed, do not refuse it, and the fork runs neither. `at` 0 forks a
-/// Session with the source's configuration and no event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fork_is_refused_unless_the_cut_is_a_rest_point() {
     let store = Store::new();
@@ -863,9 +819,6 @@ async fn a_fork_is_refused_unless_the_cut_is_a_rest_point() {
     let rested = forked(&fork(&mut client, &sid, withdrawn_at).await);
     let rested = agent.get_session(&rested).unwrap();
 
-    // A Steer input applied before a stop and not consumed may stay at the
-    // cut (D1): a reload does not run it, and it joins the next request a
-    // client's input starts in the fork.
     let calls = |events: &[Arc<AgentEvent>]| {
         keys(events)
             .into_iter()
@@ -1090,9 +1043,7 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
             ]);
         }
         for batch in facts.chunks(256) {
-            timeline
-                .append_batch_registered(batch.to_vec(), |_| Ok(()))
-                .unwrap();
+            timeline.append_batch(batch.to_vec()).unwrap();
         }
         let retained = timeline
             .append(
@@ -1126,21 +1077,18 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
             .unwrap();
         let ended = timeline.append(ended_task("pending-task").into()).unwrap();
         timeline
-            .append_batch_registered(
-                vec![
-                    wake("pending-wake", &ended.id),
-                    EventKind::InputApplied(InputAppliedData {
-                        input_id: "pending-wake".into(),
-                        mode: Some(InputMode::Steer),
-                    })
-                    .into(),
-                    EventKind::InputConsumed(InputConsumedData {
-                        input_id: "pending-wake".into(),
-                    })
-                    .into(),
-                ],
-                |_| Ok(()),
-            )
+            .append_batch(vec![
+                wake("pending-wake", &ended.id),
+                EventKind::InputApplied(InputAppliedData {
+                    input_id: "pending-wake".into(),
+                    mode: Some(InputMode::Steer),
+                })
+                .into(),
+                EventKind::InputConsumed(InputConsumedData {
+                    input_id: "pending-wake".into(),
+                })
+                .into(),
+            ])
             .unwrap();
         let rested_at = timeline.committed();
         native.close().await.unwrap();
@@ -1210,9 +1158,6 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
     );
 }
 
-/// Acceptance 7 (#127): a fork of a leader whose request to a member is
-/// open at the cut records a failed result and starts no turn; the source's
-/// member keeps working and its result reaches the source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fork_of_a_leader_does_not_stop_the_source_member() {
     let store = Store::new();
@@ -1323,10 +1268,6 @@ async fn a_fork_of_a_leader_does_not_stop_the_source_member() {
     server.join().await.unwrap();
 }
 
-/// Acceptance 8: a fork owns its source's Session files, keeps them after
-/// the source is deleted, and its own delete releases them. A delete and a
-/// fork of the same source either leave the fork with the files or refuse
-/// the fork; never a fork without them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fork_shares_session_files_and_outlives_its_source() {
     let store = Store::new();
@@ -1407,9 +1348,6 @@ async fn a_fork_shares_session_files_and_outlives_its_source() {
     server.join().await.unwrap();
 }
 
-/// A configured-model daemon with the local execution tools, the mock model
-/// and its store in `store`'s directory: the daemon gives WorkspaceTools
-/// `command-output/` there, as the product does.
 pub(super) async fn launch_configured(
     store: &Store,
     work: &std::path::Path,
@@ -1483,12 +1421,6 @@ pub(super) async fn launch_configured(
     (server, agent)
 }
 
-/// Acceptance 4, 5 and 6 with the real BackgroundExec: cuts with a task
-/// running, its wake not posted or its wake not consumed are refused; a
-/// child's running task does not keep `main` from resting, and the fork gets
-/// that child as a directory without events; at a rest point the fork keeps
-/// the source's permission preset and model and starts no command. Deleting
-/// the source removes its real command output.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fork_waits_for_background_work_and_keeps_preset_and_model() {
     let store = Store::new();
@@ -1614,8 +1546,6 @@ async fn a_fork_waits_for_background_work_and_keeps_preset_and_model() {
             .await["result"],
         policy["result"]
     );
-    // A turn the fork accepts is ordered after everything its opening wrote, so
-    // the tail read once the turn ends settles the opening.
     turn(&mut client, &fid, "in the fork").await;
     let tail = history(&fork, "main").await.split_off(at as usize);
     assert!(!store.output(&fid).exists(), "the fork ran no command");
@@ -1722,9 +1652,6 @@ async fn a_fork_waits_for_background_work_and_keeps_preset_and_model() {
     let _ = std::fs::remove_dir_all(socket.parent().unwrap());
 }
 
-/// A v3 connection reads the fork's own opening after the copied facts
-/// (fork §6.5, Goal A11). v2 has no history method to read it with; the
-/// boundary test in `tree_protocol.rs` pins that v2 does not deliver it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fork_opening_reaches_v3_clients_after_the_copied_facts() {
     let store = Store::new();
@@ -1778,8 +1705,6 @@ async fn a_fork_opening_reaches_v3_clients_after_the_copied_facts() {
     server.join().await.unwrap();
 }
 
-/// `session.fork` restores an unloaded source before copying it. A source
-/// awaiting prompt migration returns its actionable refusal (#1666).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fork_of_a_branch_awaiting_prompt_migration_answers_its_instruction() {
     use dim_agent_capabilities::prompt::Prompt;
@@ -1791,13 +1716,11 @@ async fn a_fork_of_a_branch_awaiting_prompt_migration_answers_its_instruction() 
     let mut client = Client::new_version(&server, false, 3).await;
     let sid = forked(&client.rpc("session.create", create(json!(["wait"]))).await);
     turn(&mut client, &sid, "first").await;
-    // Two adoptions of one source: the branch's first `prompt/changed` now
-    // differs from its last, which is the history the guard refuses to
-    // replay without a saved reference (`prompt-state-read.md` §7).
     let prompt = agent
         .get_session(&sid)
         .unwrap()
-        .service::<Prompt>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Prompt>())
         .unwrap();
     let scope = PromptScope::Branch {
         timeline: "main".into(),
@@ -1816,13 +1739,17 @@ async fn a_fork_of_a_branch_awaiting_prompt_migration_answers_its_instruction() 
             order: 0,
         };
         assert_eq!(
-            dim_agent_capabilities::prompt::configure_loaded(
-                prompt.clone(),
-                None,
-                vec![(target.clone(), Some(entry))]
-            )
-            .await
-            .unwrap(),
+            prompt
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target: target.clone(),
+                        entry: Some(entry),
+                        version: None,
+                    }],
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
             ConfigureOutcome::Adopted
         );
     }
@@ -1830,8 +1757,6 @@ async fn a_fork_of_a_branch_awaiting_prompt_migration_answers_its_instruction() 
     drop((client, prompt, agent));
     server.shutdown();
     server.join().await.unwrap();
-    // The store a branch written before `prompt-state/v2` leaves: its
-    // adoptions remain and no saved reference does.
     let connection = store.connection();
     let removed = connection
         .execute(
@@ -1842,8 +1767,6 @@ async fn a_fork_of_a_branch_awaiting_prompt_migration_answers_its_instruction() 
     assert!(removed > 0, "the seed saved references to drop");
     drop(connection);
 
-    // A daemon that starts on that store: the fork is the first thing asked
-    // of the source, as it is after an upgrade.
     let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let refused = fork(&mut client, &sid, at).await;
@@ -1868,8 +1791,6 @@ async fn a_fork_of_a_branch_awaiting_prompt_migration_answers_its_instruction() 
     server.join().await.unwrap();
 }
 
-/// A fork copies the root through its cut, so its `expectedConfig` checks the
-/// root even when the Session's conversation is on another line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fork_checks_its_expected_configuration_on_the_root() {
     let store = Store::new();
@@ -1911,19 +1832,19 @@ async fn a_fork_checks_its_expected_configuration_on_the_root() {
 
 async fn adopt(session: &Session, branch: &str, model: &str) {
     session
-        .configure(
-            dim_agent_runtime::ConfigureUpdate {
-                model: Some(dim_agent_types::ModelSelection {
-                    provider_id: "mock".into(),
-                    model_id: model.into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-                ..Default::default()
-            },
-            branch,
-        )
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(dim_agent_types::ModelSelection {
+                provider_id: "mock".into(),
+                model_id: model.into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
 }

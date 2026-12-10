@@ -1,5 +1,3 @@
-//! PluginManager (docs/design/plugins/PluginManager.md): `plugins.json`,
-//! the `plugin.*` methods and the loader rows they command.
 use super::runtime_manager::FixtureNode;
 use super::session_typescript::{fixture, setup, start, submit, when_served};
 use super::*;
@@ -18,8 +16,6 @@ pub(super) fn home() -> PathBuf {
     ))
 }
 
-/// A server on `home` whose default configuration locks the protocol rows
-/// and PluginManager.
 pub(super) fn config(home: &Path) -> ServerConfig {
     std::fs::create_dir_all(home).unwrap();
     let defaults = home.join("defaults.json");
@@ -84,9 +80,6 @@ pub(super) fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-/// Makes `ssh://fixture/<path>` reach the repository at `<path>` on this
-/// machine: Git runs this stand-in for ssh, which runs the remote command
-/// locally. Only Git child processes read these variables.
 pub(super) fn ssh_stand_in() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -113,12 +106,10 @@ fn plugins_entries(home: &Path) -> Vec<String> {
     }
 }
 
-/// The record `plugins.json` holds.
 fn record(home: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(home.join("plugins.json")).unwrap()).unwrap()
 }
 
-/// The directory the record names for `id`.
 fn recorded_dir(home: &Path, id: &str) -> PathBuf {
     let record = record(home);
     let entry = record["installed"]
@@ -130,7 +121,6 @@ fn recorded_dir(home: &Path, id: &str) -> PathBuf {
     PathBuf::from(entry["dir"].as_str().unwrap())
 }
 
-/// The name of every directory under `<home>/plugins/<id>`, sorted.
 fn copies(home: &Path, id: &str) -> Vec<String> {
     match std::fs::read_dir(home.join("plugins").join(id)) {
         Ok(entries) => {
@@ -145,13 +135,10 @@ fn copies(home: &Path, id: &str) -> Vec<String> {
     }
 }
 
-/// The last path component of `dir`.
 fn name_of(dir: &Path) -> String {
     dir.file_name().unwrap().to_string_lossy().into_owned()
 }
 
-/// `<key>+<16 lowercase hex>`: one acquisition's own directory (§3.2); the
-/// key is a Git commit or an optional plugin's version.
 fn acquisition_name(name: &str) -> bool {
     let Some((key, suffix)) = name.split_once('+') else {
         return false;
@@ -168,7 +155,6 @@ fn acquisition_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// A Git repository holding the `git-notes` skills plugin, committed once.
 fn git_notes_repo(home: &Path) -> PathBuf {
     let repo = home.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -185,7 +171,6 @@ fn git_notes_repo(home: &Path) -> PathBuf {
     repo
 }
 
-/// One more commit in `repo`; returns its hash.
 fn second_commit(repo: &Path) -> String {
     std::fs::write(repo.join("skills/two.md"), "two").unwrap();
     git(repo, &["add", "-A"]);
@@ -271,9 +256,6 @@ async fn plugin_client_replies_hide_git_credentials_and_runtime_errors() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Acceptance 6–9 for plugins without code, and the record surviving a
-/// restart (acceptance 5): built-ins turned off and back on, refusals that
-/// change nothing, and a Git plugin installed and updated over ssh.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_configuration_installs_switches_and_survives_a_restart() {
     ssh_stand_in();
@@ -291,7 +273,6 @@ async fn plugin_configuration_installs_switches_and_survives_a_restart() {
     let listed = list["result"].as_array().unwrap();
     assert!(listed.iter().all(|item| item["name"] != "agent"), "{list}");
 
-    // Acceptance 7.
     let refused = call(
         &mut client,
         "plugin.disable",
@@ -300,7 +281,6 @@ async fn plugin_configuration_installs_switches_and_survives_a_restart() {
     .await;
     assert_eq!(app_error(&refused), "plugin_locked", "{refused}");
 
-    // Acceptance 8.
     let refused = call(
         &mut client,
         "plugin.install",
@@ -347,7 +327,6 @@ async fn plugin_configuration_installs_switches_and_survives_a_restart() {
     .await;
     assert_eq!(app_error(&again), "plugin_exists", "{again}");
 
-    // Acceptance 6.
     let replacement = plugin_dir(&home.join("src"), "PermissionRules");
     let installed = call(
         &mut client,
@@ -373,7 +352,6 @@ async fn plugin_configuration_installs_switches_and_survives_a_restart() {
     assert_eq!(back["result"]["status"], "running", "{back}");
     assert_ok(&call(&mut client, "permission.rules", json!({})).await);
 
-    // Acceptance 9.
     let repo = home.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
@@ -435,7 +413,6 @@ async fn plugin_configuration_installs_switches_and_survives_a_restart() {
         .await,
     );
 
-    // Acceptance 5.
     assert_ok(
         &call(
             &mut client,
@@ -507,7 +484,6 @@ async fn plugin_configuration_installs_switches_and_survives_a_restart() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A Python plugin directory named `name`: its entry is `plugin.py`.
 fn python_plugin(root: &Path, name: &str) -> PathBuf {
     let dir = root.join(name);
     std::fs::create_dir_all(&dir).unwrap();
@@ -520,10 +496,6 @@ fn python_plugin(root: &Path, name: &str) -> PathBuf {
     dir
 }
 
-/// A server on `home` whose default configuration file is `defaults` and
-/// whose RuntimeManager supplies the runtimes found on `search`: nothing is
-/// acquired at startup, and acquiring the Node runtime runs no npm because
-/// its packages are already there.
 fn runtime_config(home: &Path, defaults: Value, search: std::ffi::OsString) -> ServerConfig {
     std::fs::create_dir_all(home).unwrap();
     let path = home.join("default-plugins.json");
@@ -549,9 +521,6 @@ fn runtime_config(home: &Path, defaults: Value, search: std::ffi::OsString) -> S
     }
 }
 
-/// §2.5: `plugin.remove` never requests a runtime, even when the
-/// removed plugin's name falls back to a Python default plugin; only a
-/// client call that turns a plugin on asks for one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_remove_never_requests_a_runtime() {
     let home = home();
@@ -609,7 +578,6 @@ async fn a_remove_never_requests_a_runtime() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The names in `dir`, sorted.
 fn entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
@@ -619,8 +587,6 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
-/// The default configuration file's content for a test: the two plugin
-/// maps, the locked rows and the fixture runtimes.
 fn defaults_file(plugins: Value, optional: Value) -> Value {
     json!({
         "plugins": plugins,
@@ -634,7 +600,6 @@ fn defaults_file(plugins: Value, optional: Value) -> Value {
     })
 }
 
-/// The plain server on `home`, its default configuration file replaced.
 fn config_with(home: &Path, defaults: Value) -> ServerConfig {
     let config = config(home);
     std::fs::write(
@@ -645,8 +610,6 @@ fn config_with(home: &Path, defaults: Value) -> ServerConfig {
     config
 }
 
-/// Writes an optional fixture plugin at `<root>/<name>`; `npm` adds the
-/// `dependencies` declaration and the package files its lock needs.
 fn optional_plugin(root: &Path, name: &str, version: &str, npm: bool) -> PathBuf {
     let dir = root.join(name);
     std::fs::create_dir_all(dir.join("skills")).unwrap();
@@ -680,12 +643,6 @@ fn optional_plugin(root: &Path, name: &str, version: &str, npm: bool) -> PathBuf
     dir
 }
 
-/// §3.2: `plugin.install {source: {optional}}` copies the shipped
-/// directory without `node_modules` into `<version>+<suffix>` and installs
-/// its locked dependencies there; the record becomes version 3 with a
-/// version 2 backup, removing the last optional entry writes version 2
-/// again, and a later optional install replaces the backup with that current
-/// version 2 record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_optional_install_copies_its_directory_and_installs_its_dependencies() {
     let home = home();
@@ -767,7 +724,6 @@ async fn an_optional_install_copies_its_directory_and_installs_its_dependencies(
         "the first version 3 write keeps the exact version 2 bytes"
     );
 
-    // §3.6: once installed, the item is a normal one that keeps the marker.
     let list = call(&mut client, "plugin.list", json!({})).await;
     let item = item(&list, "ocr-fixture");
     assert_eq!(item["use"], "ocr-fixture", "{list}");
@@ -780,16 +736,12 @@ async fn an_optional_install_copies_its_directory_and_installs_its_dependencies(
     );
     assert!(item.get("update").is_none(), "{list}");
 
-    // §2.2: removing the last optional entry writes version 2 again.
     assert_ok(&call(&mut client, "plugin.remove", json!({"id": "ocr-fixture"})).await);
     let record: Value =
         serde_json::from_slice(&std::fs::read(home.join("plugins.json")).unwrap()).unwrap();
     assert_eq!(record["version"], 2, "{record}");
     assert_eq!(record["installed"], json!([]), "{record}");
 
-    // §2.2: a later version 3 write replaces the backup with the version 2
-    // record current at that moment, so a second optional install works
-    // after the record went back to version 2.
     let other = plugin_dir(&home.join("src"), "notes");
     assert_ok(
         &call(
@@ -822,8 +774,6 @@ async fn an_optional_install_copies_its_directory_and_installs_its_dependencies(
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.2: a shipped optional entry is the plugin its key names; a manifest
-/// naming another is refused, and nothing is installed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_optional_plugin_whose_manifest_names_another_is_refused() {
     let home = home();
@@ -844,8 +794,6 @@ async fn an_optional_plugin_whose_manifest_names_another_is_refused() {
     .await;
     assert_eq!(app_error(&refused), "name_changed", "{refused}");
     assert!(!home.join("plugins.json").exists(), "nothing is recorded");
-    // Only the directories startup itself makes (`.python`, and a staging
-    // parent a failure removes again) may remain.
     let leftovers: Vec<String> = plugins_entries(&home)
         .into_iter()
         .filter(|entry| entry != ".python" && entry != ".staging")
@@ -864,9 +812,6 @@ async fn an_optional_plugin_whose_manifest_names_another_is_refused() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.2 step 1, A.2: a name the default configuration file does not ship is
-/// `optional_not_found` before anything is acquired; the client sees the
-/// static description and nothing is created.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_optional_name_creates_nothing() {
     let home = home();
@@ -898,9 +843,6 @@ async fn an_unknown_optional_name_creates_nothing() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.6: an uninstalled optional plugin has exactly its own item, with no
-/// status; installing it turns the item into a normal one that keeps the
-/// marker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_uninstalled_optional_plugin_has_its_own_item() {
     let home = home();
@@ -946,8 +888,6 @@ async fn an_uninstalled_optional_plugin_has_its_own_item() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.6: `update` follows the entry a re-acquisition would act on, so an
-/// installed optional plugin that is off still offers the shipped version.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_installed_optional_plugin_that_is_off_offers_its_update() {
     let home = home();
@@ -981,7 +921,6 @@ async fn an_installed_optional_plugin_that_is_off_offers_its_update() {
         )
         .await,
     );
-    // The shipped version changes while the name is off.
     let manifest_path = shipped.join("dim-plugin.json");
     let mut manifest: Value =
         serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
@@ -997,8 +936,6 @@ async fn an_installed_optional_plugin_that_is_off_offers_its_update() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.6: the `optional` marker is the entry's provenance, so it stays when
-/// a later release drops the name from the shipped map.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_installed_optional_plugin_keeps_its_marker_after_the_map_drops_it() {
     let home = home();
@@ -1028,8 +965,6 @@ async fn an_installed_optional_plugin_keeps_its_marker_after_the_map_drops_it() 
     server.shutdown();
     server.join().await.unwrap();
 
-    // The restart's default configuration still installs the plugin but no
-    // longer lists its name as optional.
     let config = runtime_config(
         &home,
         defaults_file(json!({}), json!({})),
@@ -1047,9 +982,6 @@ async fn an_installed_optional_plugin_keeps_its_marker_after_the_map_drops_it() 
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.3: `plugin.enable`, `plugin.disable` and `plugin.reload` of an
-/// uninstalled optional name keep answering `plugin_not_found` with today's
-/// client description; nothing is installed and no runtime is requested.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_uninstalled_optional_name_is_refused_as_a_missing_plugin() {
     let home = home();
@@ -1090,9 +1022,6 @@ async fn an_uninstalled_optional_name_is_refused_as_a_missing_plugin() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §2.5, acceptance 14: `plugin.install` and `plugin.enable` of a plugin
-/// with code request its runtime and reply `pending` waiting for the
-/// runtime's connection row; a plain start and a reload request nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_install_or_enable_requests_the_runtime_but_a_reload_does_not() {
     let home = home();
@@ -1111,13 +1040,10 @@ async fn an_install_or_enable_requests_the_runtime_but_a_reload_does_not() {
         search.clone().into(),
     );
 
-    // A plain start requests nothing.
     let (server, _, _) = start(config.clone()).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let listed = client.rpc("runtime.list", json!({})).await;
     assert_eq!(listed["result"][0]["status"], "off", "{listed}");
-    // Installing asks for Node: the plugin row waits for the connection row
-    // while the acquisition runs, and Node no longer reads off.
     let installed = call(
         &mut client,
         "plugin.install",
@@ -1139,8 +1065,6 @@ async fn an_install_or_enable_requests_the_runtime_but_a_reload_does_not() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // A plain start of the same configuration and a reload request nothing;
-    // enabling asks for Node again.
     let dir = source.canonicalize().unwrap();
     std::fs::write(
         home.join("plugins.json"),
@@ -1185,9 +1109,6 @@ async fn an_install_or_enable_requests_the_runtime_but_a_reload_does_not() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.5: `plugin.update` of an optional plugin at an unchanged version
-/// copies it into a new `<version>+<suffix>` directory and switches the
-/// record; a failing dependency install keeps the old copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_optional_update_draws_its_own_directory_and_keeps_the_old_copy() {
     let home = home();
@@ -1220,8 +1141,6 @@ async fn an_optional_update_draws_its_own_directory_and_keeps_the_old_copy() {
     assert!(next.join("node_modules/fixture-dep").is_dir(), "{next:?}");
     assert_eq!(record(&home)["installed"][0]["version"], "1.0.0");
 
-    // A failing dependency install keeps the old copy and reports npm's
-    // failure as `dependencies_failed`.
     fixture.npm("echo refused >&2\nexit 1");
     let refused = call(&mut client, "plugin.update", json!({"id": "ocr-fixture"})).await;
     assert_eq!(app_error(&refused), "dependencies_failed", "{refused}");
@@ -1242,8 +1161,6 @@ async fn an_optional_update_draws_its_own_directory_and_keeps_the_old_copy() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A Git repository holding a `git-notes` skills plugin that declares its
-/// npm dependencies; `lock` writes its `package-lock.json` too.
 fn git_dependency_repo(home: &Path, lock: bool) -> PathBuf {
     let repo = home.join("repo");
     std::fs::create_dir_all(repo.join("skills")).unwrap();
@@ -1272,9 +1189,6 @@ fn git_dependency_repo(home: &Path, lock: bool) -> PathBuf {
     repo
 }
 
-/// §3.2 step 3, §3.5: a Git plugin declaring dependencies gets them
-/// installed in its clone before the record changes; a manifest declaring
-/// them without `package-lock.json` is `invalid_manifest`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_git_plugin_installs_its_dependencies_before_the_record_changes() {
     ssh_stand_in();
@@ -1349,10 +1263,6 @@ async fn a_git_plugin_installs_its_dependencies_before_the_record_changes() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §4, §3.2: every file system change for a plugin runs one at a time, and
-/// a copy and its record appear only after the dependency install finishes.
-/// The gated npm holds an install between staging and rename while a remove
-/// of another plugin waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_file_system_queue_holds_a_remove_until_the_install_finishes() {
     let home = home();
@@ -1396,8 +1306,6 @@ async fn the_file_system_queue_holds_a_remove_until_the_install_finishes() {
         assert!(tokio::time::Instant::now() < deadline, "npm never started");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // §3.2 step 3 before step 4: the copy is not renamed into place and the
-    // record does not name it while its dependencies are installed.
     assert!(
         copies(&home, "ocr-fixture").is_empty(),
         "{:?}",
@@ -1412,8 +1320,6 @@ async fn the_file_system_queue_holds_a_remove_until_the_install_finishes() {
         "the record is written after the rename"
     );
 
-    // The remove of another plugin waits for the install's file system
-    // changes (§4).
     let removing = client.send("plugin.remove", json!({"id": "notes"})).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
@@ -1447,8 +1353,6 @@ async fn the_file_system_queue_holds_a_remove_until_the_install_finishes() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §2.2: a record below version 3 that holds an `{optional}` source is
-/// refused at startup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_version_2_record_with_an_optional_source_is_refused() {
     let home = home();
@@ -1484,8 +1388,6 @@ async fn a_version_2_record_with_an_optional_source_is_refused() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §2.3: an optional plugin's name cannot also be a default plugin's,
-/// and it cannot be a built-in plugin's either; both are startup errors.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_optional_name_colliding_with_another_map_is_refused() {
     let home = home();
@@ -1522,9 +1424,6 @@ async fn an_optional_name_colliding_with_another_map_is_refused() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.2 step 4: a Git acquisition renames into `<id>/<commit>+<16 lowercase
-/// hex>`, drawn for that acquisition; an update draws its own directory
-/// instead of replacing the one in use.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_git_acquisition_gets_its_own_suffixed_directory() {
     ssh_stand_in();
@@ -1559,7 +1458,6 @@ async fn a_git_acquisition_gets_its_own_suffixed_directory() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.1 step 3, §7: the next start deletes the copies no entry refers to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_next_start_deletes_the_copies_no_entry_names() {
     ssh_stand_in();
@@ -1591,7 +1489,6 @@ async fn the_next_start_deletes_the_copies_no_entry_names() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.6, §7: remove leaves the copy in place until the next start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remove_keeps_the_copy_until_the_next_start() {
     ssh_stand_in();
@@ -1628,8 +1525,6 @@ async fn remove_keeps_the_copy_until_the_next_start() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §2.2: a record written before suffixes names its directory without one.
-/// Nothing migrates it, and the cleanup keeps the directory it names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_record_from_before_suffixes_still_loads() {
     let home = home();
@@ -1685,8 +1580,6 @@ async fn a_record_from_before_suffixes_still_loads() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §7: the startup cleanup deletes a copy no entry names when its name has
-/// one of the two copy shapes, and keeps a name the path rule refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_cleanup_deletes_only_a_copy_shaped_directory() {
     let home = home();
@@ -1714,8 +1607,6 @@ async fn the_cleanup_deletes_only_a_copy_shaped_directory() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §7, G8: the cleanup runs once per process. Reloading the PluginManager
-/// row deletes no copy; the next start does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reloading_the_plugin_manager_row_keeps_a_replaced_copy() {
     ssh_stand_in();
@@ -1753,10 +1644,6 @@ async fn reloading_the_plugin_manager_row_keeps_a_replaced_copy() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The path rule holds when a directory PluginManager would create under
-/// lies below a symbolic link: a Git install is refused and nothing is
-/// created outside `<home>/plugins`, with the link at `.staging` or at
-/// `plugins` itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_storage_refuses_directories_below_symbolic_links() {
     ssh_stand_in();
@@ -1805,8 +1692,6 @@ async fn plugin_storage_refuses_directories_below_symbolic_links() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A TypeScript plugin of one tool, importing the SDK from where the tests
-/// find it; `text` is what its tool answers.
 fn write_tool_plugin(dir: &Path, name: &str, tool: &str, text: &str) {
     std::fs::create_dir_all(dir).unwrap();
     let sdk = std::env::var("DIM_TEST_RUTIS_SDK").expect("DIM_TEST_RUTIS_SDK");
@@ -1847,7 +1732,6 @@ async fn last_tool_text(server: &RunningServer, session: &str) -> String {
     last_tool_result(server, session).await.0
 }
 
-/// The text of the last tool result in `session` and whether it is an error.
 async fn last_tool_result(server: &RunningServer, session: &str) -> (String, bool) {
     let session = server.agent().unwrap().get_session(session).unwrap();
     let history = chain_events(&session, "main", ..).await.unwrap();
@@ -1865,7 +1749,6 @@ async fn last_tool_result(server: &RunningServer, session: &str) -> (String, boo
     (content.clone(), result.result.is_error == Some(true))
 }
 
-/// Runs `command` through the `plugin` tool in `session`.
 async fn plugin(
     client: &mut Client,
     server: &RunningServer,
@@ -1877,7 +1760,6 @@ async fn plugin(
     last_tool_result(server, session).await
 }
 
-/// The JSON reply of a `plugin` command that succeeded.
 async fn plugin_reply(
     client: &mut Client,
     server: &RunningServer,
@@ -1893,12 +1775,6 @@ fn session_with(policy: Value, cwd: &Path) -> Value {
     json!({"cwd": cwd, "permissionPolicy": policy, "tools": ["plugin"]})
 }
 
-/// §6: the `plugin` tool routes each command to the `plugin.*` method of
-/// its name with the same result and errors; `help` and a malformed command
-/// give usage; Permission decides each call, admitting `list` and `help`
-/// under the read-only preset and not `config`, whose documents may hold
-/// secrets; the default plugin-authoring Skill
-/// is listed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_tool_runs_plugin_commands() {
     let home = home();
@@ -2057,9 +1933,6 @@ async fn plugin_tool_runs_plugin_commands() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Acceptance 2, 3, 5 and 6 with code: a TypeScript plugin installed from
-/// a local path, its tool used, edited and reloaded in the open Session,
-/// replacing a built-in, turned off and on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_plugin_manager_installs_reloads_and_replaces_typescript_plugins() {
@@ -2090,7 +1963,6 @@ async fn node_plugin_manager_installs_reloads_and_replaces_typescript_plugins() 
     assert!(requests.recv().await.unwrap().contains(&"my_echo".into()));
     assert_eq!(last_tool_text(&server, &session).await, "version one");
 
-    // Acceptance 3.
     write_tool_plugin(&source, "my-tool", "my_echo", "the second version");
     let reloaded = call(&mut client, "plugin.reload", json!({"name":"my-tool"})).await;
     assert_eq!(reloaded["result"]["status"], "running", "{reloaded}");
@@ -2101,7 +1973,6 @@ async fn node_plugin_manager_installs_reloads_and_replaces_typescript_plugins() 
         "the second version"
     );
 
-    // Acceptance 5.
     assert_ok(&call(&mut client, "plugin.disable", json!({"name":"my-tool"})).await);
     submit(&mut client, &session, "plain").await;
     let tools = requests.recv().await.unwrap();
@@ -2114,7 +1985,6 @@ async fn node_plugin_manager_installs_reloads_and_replaces_typescript_plugins() 
     let list = call(&mut client, "plugin.list", json!({})).await;
     assert_eq!(item(&list, "my-tool")["status"], "running", "{list}");
 
-    // Acceptance 4.
     let agent_source = home.join("src/agent-tool");
     write_tool_plugin(&agent_source, "agent-tool", "agent_echo", "first");
     let tools = json!(["plugin", "agent_echo"]);
@@ -2136,7 +2006,6 @@ async fn node_plugin_manager_installs_reloads_and_replaces_typescript_plugins() 
     server.shutdown();
     server.join().await.unwrap();
 
-    // Acceptance 6.
     let mut config = self::config(&home);
     let mut parts = fixture();
     parts.rows.clear();
@@ -2194,7 +2063,6 @@ async fn node_plugin_manager_installs_reloads_and_replaces_typescript_plugins() 
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Polls `plugin.list` until every name in `names` is running.
 async fn running(client: &mut Client, names: &[&str]) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
@@ -2213,8 +2081,6 @@ async fn running(client: &mut Client, names: &[&str]) -> Value {
     }
 }
 
-/// A `writeOnly` member is a secret toward the agent: the `plugin` tool's
-/// `config` command neither returns it nor writes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_plugin_tool_config_never_shows_or_writes_a_write_only_member() {
@@ -2234,8 +2100,6 @@ async fn node_plugin_tool_config_never_shows_or_writes_a_write_only_member() {
     assert_ok(&created);
     let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
 
-    // A `writeOnly` member (web's search key and proxy) is a secret toward
-    // the agent: never returned, never written through the tool.
     let read = json!({"source": "web", "scope": "user"});
     let current = call(&mut client, "settings.read", read.clone()).await;
     assert_eq!(current["result"]["document"]["proxyDns"], true, "{current}");
@@ -2259,6 +2123,7 @@ async fn node_plugin_tool_config_never_shows_or_writes_a_write_only_member() {
     );
     let shown: Value = serde_json::from_str(&shown).unwrap();
     let web = &shown["sources"][0];
+    assert!(web.get("revision").is_none(), "{shown}");
     assert_eq!(
         web["document"]["searchService"],
         json!({"kind": "brave"}),
@@ -2286,6 +2151,108 @@ async fn node_plugin_tool_config_never_shows_or_writes_a_write_only_member() {
     assert!(error && refused.contains("/proxyDns"), "{refused}");
     let stored = call(&mut client, "settings.read", read).await;
     assert_eq!(stored["result"]["document"], document, "{stored}");
+
+    let (help, error) = plugin(&mut client, &server, &session, "help config").await;
+    assert!(!error && !help.contains("revision"), "{help}");
+
+    let slash_dir = home.join("src/slash-keys");
+    std::fs::create_dir_all(&slash_dir).unwrap();
+    let sdk = std::env::var("DIM_TEST_RUTIS_SDK").expect("DIM_TEST_RUTIS_SDK");
+    std::fs::write(
+        slash_dir.join("dim-plugin.json"),
+        json!({"name": "slash-keys", "code": {"entry": "index.ts", "inject": ["settings"]}})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        slash_dir.join("index.ts"),
+        format!(
+            r#"import {{ definePlugin }} from {sdk:?}
+export default definePlugin({{
+  name: 'slash-keys',
+  inject: ['settings'],
+  async apply(ctx: any) {{
+    await ctx.use('settings').register({{
+      source: 'slash-keys',
+      userFile: 'slash-keys.json',
+      schema: {{
+        type: 'object',
+        additionalProperties: false,
+        properties: {{
+          'display/theme': {{ type: 'string', default: 'light' }},
+          'tilde~key': {{ type: 'string', default: 'off' }},
+          'tilde~1key': {{ type: 'string', default: 'no' }},
+          display: {{
+            type: 'object',
+            additionalProperties: false,
+            properties: {{
+              theme: {{ type: 'string', default: 'nested' }},
+            }},
+          }},
+        }},
+      }},
+    }})
+  }},
+}})
+"#
+        ),
+    )
+    .unwrap();
+    let installed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": slash_dir}}),
+    )
+    .await;
+    assert_eq!(installed["result"]["status"], "running", "{installed}");
+    let slash_read = json!({"source": "slash-keys", "scope": "user"});
+    let initial = call(&mut client, "settings.read", slash_read.clone()).await;
+    assert_ok(
+        &call(
+            &mut client,
+            "settings.update",
+            json!({
+                "source": "slash-keys",
+                "scope": "user",
+                "expectedRevision": initial["result"]["revision"],
+                "document": {
+                    "display/theme": "light",
+                    "tilde~key": "off",
+                    "tilde~1key": "no",
+                    "display": {"theme": "nested"}
+                }
+            }),
+        )
+        .await,
+    );
+    for (command, key, value) in [
+        (
+            "config slash-keys set display/theme dark",
+            "display/theme",
+            "dark",
+        ),
+        ("config slash-keys set tilde~key on", "tilde~key", "on"),
+        ("config slash-keys set tilde~1key yes", "tilde~1key", "yes"),
+    ] {
+        let updated = plugin_reply(&mut client, &server, &session, command).await;
+        assert!(updated.get("revision").is_none(), "{updated}");
+        assert_eq!(
+            updated["document"][key],
+            json!(value),
+            "{command}: {updated}"
+        );
+    }
+    let final_doc = call(&mut client, "settings.read", slash_read).await;
+    assert_eq!(
+        final_doc["result"]["document"],
+        json!({
+            "display/theme": "dark",
+            "tilde~key": "on",
+            "tilde~1key": "yes",
+            "display": {"theme": "nested"},
+        }),
+        "{final_doc}"
+    );
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
@@ -2365,7 +2332,6 @@ async fn a_former_default_plugin_uses_its_builtin_and_preserves_source_choices()
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The tools offered to the model in a new turn of `session`.
 async fn offered(
     client: &mut Client,
     requests: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<String>>,
@@ -2384,9 +2350,6 @@ async fn web_session(client: &mut Client) -> String {
     created["result"]["sessionId"].as_str().unwrap().to_owned()
 }
 
-/// Acceptance 5: `disable web` removes web's tools from the next turn of an
-/// open Session; `enable web` offers them again there and in a new Session,
-/// and the state survives a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn web_tools_follow_disable_enable_and_restart() {
     let home = home();
@@ -2435,7 +2398,6 @@ async fn web_tools_follow_disable_enable_and_restart() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A Python plugin of one tool answering `text`, in one module.
 fn write_python_plugin(dir: &Path, text: &str) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(
@@ -2452,7 +2414,6 @@ fn write_python_plugin(dir: &Path, text: &str) {
 inject = ["partRegistry"]
 provides = {{}}
 
-
 async def part_apply(ctx, config):
     async def execute(call, cancelled):
         return {{"content": {text:?}}}
@@ -2462,9 +2423,7 @@ async def part_apply(ctx, config):
         "source": "extension", "risk": "session",
     }}, execute)
 
-
 part = define_plugin(part_apply, inject=["toolRegistry"], name="PyToolPart")
-
 
 async def apply(ctx, config):
     await ctx.use("partRegistry").registerDefinition("session", "PyToolPart", part)
@@ -2474,9 +2433,6 @@ async def apply(ctx, config):
     .unwrap();
 }
 
-/// Acceptance 11: a Python plugin installed from a local path is imported
-/// through its link under `<home>/plugins/.python/`, the Python runtime's
-/// import path, registers its tool, and reload picks up an edit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE, DIM_TEST_JS_RUNTIME and DIM_TEST_PYTHON"]
 async fn python_plugin_installs_and_reloads_through_its_link() {
@@ -2538,8 +2494,6 @@ async fn python_plugin_installs_and_reloads_through_its_link() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The product's local execution profile with mock model hosts: Sessions
-/// mount Skills and MCP.
 pub(super) fn product_builder() -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install_local_execution(
@@ -2556,8 +2510,6 @@ pub(super) fn product_builder() -> AgentBuilder {
     builder
 }
 
-/// Creates and selects a model, so a Session can be created; the mock
-/// model host answers its requests.
 async fn select_fixture_model(client: &mut Client) {
     let provider = "018ec73f-0000-7000-8000-000000000493";
     let capabilities = dim_agent_types::CatalogCapabilities::with_limits(32000, 128);
@@ -2584,8 +2536,6 @@ async fn select_fixture_model(client: &mut Client) {
     );
 }
 
-/// A plugin carrying `skills/<skill>/SKILL.md` for each of `skills` and an
-/// `mcp.json` with `mcp` as its `mcpServers`.
 fn write_content_plugin(dir: &Path, name: &str, skills: &[&str], mcp: Value) {
     let _ = std::fs::remove_dir_all(dir.join("skills"));
     for skill in skills {
@@ -2606,8 +2556,6 @@ fn write_content_plugin(dir: &Path, name: &str, skills: &[&str], mcp: Value) {
     .unwrap();
 }
 
-/// A `write_content_plugin` at `<root>/<name>` whose `mcp.json` PluginManager
-/// cannot read: a document that is not JSON, or a directory in its place.
 fn write_unreadable_mcp_plugin(root: &Path, name: &str, directory: bool) -> PathBuf {
     let dir = root.join(name);
     write_content_plugin(
@@ -2625,8 +2573,6 @@ fn write_unreadable_mcp_plugin(root: &Path, name: &str, directory: bool) -> Path
     dir
 }
 
-/// What a new Session on `work` sees: the names of its plugin Skills and its
-/// MCP server ids, once its MCP selection has settled.
 async fn new_session_content(client: &mut Client, work: &Path) -> (Vec<String>, Vec<String>) {
     let created = client.rpc("session.create", json!({"cwd": work})).await;
     assert_ok(&created);
@@ -2669,11 +2615,6 @@ async fn new_session_content(client: &mut Client, work: &Path) -> (Vec<String>, 
     }
 }
 
-/// §3.7 and R2: a plugin installed from a local path brings its Skills and
-/// MCP servers to a new Session without a restart; turning it off removes
-/// them and on restores them; reload picks up an edit; content an owner
-/// refuses is reported while the rest registers; an absent owner skips
-/// only its kind and gets it when turned on; owners keep it over a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_content_reaches_sessions_through_its_owners() {
     let home = home();
@@ -2832,7 +2773,6 @@ async fn plugin_content_reaches_sessions_through_its_owners() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The server ids of `mcp.catalog`.
 async fn mcp_ids(client: &mut Client) -> Vec<String> {
     let catalog = when_served(client, "mcp.catalog", json!({})).await;
     catalog["result"]["servers"]
@@ -2843,7 +2783,6 @@ async fn mcp_ids(client: &mut Client) -> Vec<String> {
         .collect()
 }
 
-/// The ids of the plugin Skills `skills.catalog` lists.
 async fn plugin_skill_ids(client: &mut Client) -> Vec<String> {
     let catalog = when_served(client, "skills.catalog", json!({})).await;
     catalog["result"]["entries"]
@@ -2855,9 +2794,6 @@ async fn plugin_skill_ids(client: &mut Client) -> Vec<String> {
         .collect()
 }
 
-/// A plugin stdio entry runs inside its plugin directory: a `cwd` that is
-/// absolute, climbs with `..`, or leaves through a symbolic link refuses
-/// the plugin's MCP document, which is reported and not published.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_mcp_cwd_stays_inside_the_plugin() {
     let home = home();
@@ -2905,10 +2841,6 @@ async fn plugin_mcp_cwd_stays_inside_the_plugin() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Startup brings the owners to the record (§3.7): content of a plugin
-/// removed while its owner was off, or left behind when the process stopped
-/// between writing `plugins.json` and commanding the owner, is withdrawn,
-/// and an MCP refusal is reported again after a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_content_follows_the_record_over_restarts() {
     let home = home();
@@ -2985,17 +2917,13 @@ async fn plugin_content_follows_the_record_over_restarts() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The product's local execution profile with mock model hosts, with Hooks
-/// installed: a Session mounts the Hooks parts and reads its hook sources.
-fn hooks_builder(home: &Path) -> AgentBuilder {
+fn hooks_builder(_home: &Path) -> AgentBuilder {
     let mut builder = product_builder();
-    dim_app_server::hooks_settings::install(&mut builder, Some(home.to_owned()));
+    dim_app_server::hooks_settings::install(&mut builder);
     dim_agent_capabilities::hooks::install(&mut builder);
     builder
 }
 
-/// A plugin carrying a Skill and a `hooks.json` whose `Stop` handler appends
-/// `<tag> <DIM_PLUGIN_ROOT> <CLAUDE_PLUGIN_ROOT or unset>` to `runs`.
 fn write_hook_plugin(dir: &Path, name: &str, runs: &Path, tag: &str) {
     let skill = dir.join("skills/review");
     std::fs::create_dir_all(&skill).unwrap();
@@ -3029,7 +2957,6 @@ fn lines(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Waits until `path` holds `count` lines and returns them.
 async fn wait_lines(path: &Path, count: usize) -> Vec<String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -3046,23 +2973,16 @@ async fn wait_lines(path: &Path, count: usize) -> Vec<String> {
     }
 }
 
-/// Creates a Session in `cwd`.
 async fn session_in(client: &mut Client, cwd: &Path) -> String {
     let created = client.rpc("session.create", json!({"cwd": cwd})).await;
     assert_ok(&created);
     created["result"]["sessionId"].as_str().unwrap().to_owned()
 }
 
-/// Runs one turn on `session`; its completed `turn/end` is the `Stop` point.
 async fn turn(client: &mut Client, session: &str) {
     submit(client, session, "hello").await;
 }
 
-/// Hooks A.2 and PluginManager §3.7: a plugin's hook document reaches
-/// Sessions through Hooks under the source `plugin:<id>`; its commands read
-/// `DIM_PLUGIN_ROOT` and never `CLAUDE_PLUGIN_ROOT`; turning it off, switching
-/// the name to another plugin and removing that plugin withdraw its handlers;
-/// the registration survives a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_hooks_run_with_their_plugin_root_and_follow_the_record() {
     let home = home();
@@ -3072,8 +2992,6 @@ async fn plugin_hooks_run_with_their_plugin_root_and_follow_the_record() {
     std::fs::create_dir_all(&work).unwrap();
     let runs = home.join("hook-runs");
     let barrier = home.join("hook-points");
-    // The user's own `Stop` handler marks each point that ran; the branch
-    // drains points in order, so a later mark means earlier points finished.
     std::fs::write(
         home.join("hooks.json"),
         json!({"hooks": {"Stop": [{"hooks": [{
@@ -3130,9 +3048,6 @@ async fn plugin_hooks_run_with_their_plugin_root_and_follow_the_record() {
     );
     wait_lines(&barrier, 1).await;
 
-    // One branch drains its hook points in order, so a later mark is written
-    // only after an earlier point, which would have run a withdrawn handler,
-    // completed.
     assert_ok(&call(&mut client, "plugin.disable", json!({"name":"kit"})).await);
     let catalog = when_served(&mut client, "hooks.catalog", json!({})).await;
     assert_eq!(
@@ -3157,8 +3072,6 @@ async fn plugin_hooks_run_with_their_plugin_root_and_follow_the_record() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // The registration is kept in `hooks-plugins`, so a new process restores
-    // it without being told again.
     let server = serve(hooks_builder(&home), config).await.unwrap();
     let mut client = Client::new_version(&server, false, 3).await;
     when_served(&mut client, "plugin.list", json!({})).await;
@@ -3171,8 +3084,6 @@ async fn plugin_hooks_run_with_their_plugin_root_and_follow_the_record() {
     );
     wait_lines(&barrier, 5).await;
 
-    // The name switches to another plugin: the old plugin's handler is
-    // withdrawn, so the next two points write the new one's line only.
     let before = written.len();
     let second = home.join("src/kit-two");
     write_hook_plugin(&second, "kit", &runs, "second");
@@ -3199,8 +3110,6 @@ async fn plugin_hooks_run_with_their_plugin_root_and_follow_the_record() {
     );
     let written = lines(&runs);
 
-    // Removing the plugin the name uses leaves nothing under that name, and
-    // its handler no longer runs.
     assert_ok(&call(&mut client, "plugin.remove", json!({"id":"kit2"})).await);
     let catalog = when_served(&mut client, "hooks.catalog", json!({})).await;
     assert_eq!(
@@ -3218,9 +3127,6 @@ async fn plugin_hooks_run_with_their_plugin_root_and_follow_the_record() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// PluginManager §3.7: a `hooks` document that does not parse is reported
-/// under `refused` and stops none of the plugin's other content; a later
-/// reload of a valid document registers it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_plugin_hook_document_stops_only_its_own_kind() {
     let home = home();
@@ -3266,8 +3172,6 @@ async fn a_refused_plugin_hook_document_stops_only_its_own_kind() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // Startup registers every plugin in use again, so a refused document is
-    // reported again after a restart.
     let server = serve(hooks_builder(&home), config).await.unwrap();
     let mut client = Client::new_version(&server, false, 3).await;
     let list = call(&mut client, "plugin.list", json!({})).await;
@@ -3291,12 +3195,6 @@ async fn a_refused_plugin_hook_document_stops_only_its_own_kind() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// PluginManager §3.7: a `hooks` content file PluginManager cannot read is
-/// its own refusal, not only the reply's. A file that is not there fails the
-/// manifest read (`invalid_manifest`), so the persisted case is a document
-/// that is there and does not parse: `plugin.list` shows the refusal right
-/// after the install and after a restart, the plugin's Skill is registered
-/// throughout, and a reload of the fixed file clears it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_plugin_hooks_document_that_cannot_be_read_stays_refused() {
     let home = home();
@@ -3309,8 +3207,6 @@ async fn a_plugin_hooks_document_that_cannot_be_read_stays_refused() {
     let mut client = Client::new_version(&server, false, 3).await;
     select_fixture_model(&mut client).await;
 
-    // A declared hooks file that is not there is refused at install, before
-    // any owner sees the plugin.
     let absent = home.join("src/absent");
     std::fs::create_dir_all(&absent).unwrap();
     std::fs::write(
@@ -3326,8 +3222,6 @@ async fn a_plugin_hooks_document_that_cannot_be_read_stays_refused() {
     .await;
     assert_eq!(app_error(&refused), "invalid_manifest", "{refused}");
 
-    // A hooks file that is there and does not parse is kept as PluginManager's
-    // refusal of the kind: the reply names it, and `plugin.list` shows it.
     let source = home.join("src/kit");
     write_hook_plugin(&source, "kit", &runs, "kit");
     std::fs::write(source.join("hooks.json"), r#"{"hooks": [],}"#).unwrap();
@@ -3361,8 +3255,6 @@ async fn a_plugin_hooks_document_that_cannot_be_read_stays_refused() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // Startup registers every plugin in use again, so the refusal and the
-    // plugin's other content survive a restart.
     let server = serve(hooks_builder(&home), config).await.unwrap();
     let mut client = Client::new_version(&server, false, 3).await;
     let list = call(&mut client, "plugin.list", json!({})).await;
@@ -3375,7 +3267,6 @@ async fn a_plugin_hooks_document_that_cannot_be_read_stays_refused() {
         "{catalog}"
     );
 
-    // The document reads on reload, is handed over, and its handler runs.
     write_hook_plugin(&source, "kit", &runs, "kit");
     let reloaded = call(&mut client, "plugin.reload", json!({"name":"kit"})).await;
     assert!(reloaded["result"].get("refused").is_none(), "{reloaded}");
@@ -3395,9 +3286,6 @@ async fn a_plugin_hooks_document_that_cannot_be_read_stays_refused() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// PluginManager §3.3 and §3.7: an absent Hooks owner skips only its kind of
-/// content, and turning HooksSettings on registers that kind for every plugin
-/// in use.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_hooks_follow_the_hooks_owner() {
     let home = home();
@@ -3454,8 +3342,6 @@ async fn plugin_hooks_follow_the_hooks_owner() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// #951: a plugin's MCP document is one unit; one broken entry refuses the
-/// whole document, so its valid sibling registers nothing either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_mcp_document_with_one_broken_entry_registers_nothing() {
     let home = home();
@@ -3504,11 +3390,6 @@ async fn plugin_mcp_document_with_one_broken_entry_registers_nothing() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.7: a content file PluginManager cannot read — not JSON, or a directory
-/// in its place — is its own refusal, not only the reply's: `plugin.list`
-/// shows it right after the install and after a restart, while a reload of
-/// the fixed file clears it. A missing file is still refused at install as
-/// `invalid_manifest`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_mcp_document_that_cannot_be_read_stays_refused() {
     let home = home();
@@ -3592,10 +3473,6 @@ async fn plugin_mcp_document_that_cannot_be_read_stays_refused() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.1: a used plugin whose manifest cannot be read runs nothing: neither
-/// its row nor its content of any kind. It shows as failed, and reloading
-/// after the fix brings both back; a reload while it is broken changes
-/// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_broken_manifest_runs_none_of_its_content() {
     let home = home();
@@ -3643,9 +3520,6 @@ async fn plugin_broken_manifest_runs_none_of_its_content() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §A.2: a refusal whose cause has a static reason reaches the client
-/// with that reason, in the mutation reply and in `plugin.list`; a
-/// refusal without one keeps the generic message at the client boundary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refusal_named_from_the_closed_set_reaches_the_client() {
     let home = home();
@@ -3678,8 +3552,6 @@ async fn a_refusal_named_from_the_closed_set_reaches_the_client() {
         "{list}"
     );
 
-    // A document-shape cause with a static reason: the client reads the
-    // owner's reason, never the `reason` member that carries it inside.
     std::fs::write(source.join("mcp.json"), r#"{"mcpServers": 5}"#).unwrap();
     let reloaded = call(&mut client, "plugin.reload", json!({"name":"kit"})).await;
     assert_eq!(
@@ -3689,9 +3561,6 @@ async fn a_refusal_named_from_the_closed_set_reaches_the_client() {
     );
     assert!(!reloaded.to_string().contains("\"reason\""), "{reloaded}");
 
-    // A content file that is not JSON is PluginManager's own refusal, for
-    // both kinds: the client reads its static reason, never the path, in
-    // the mutation reply and in `plugin.list`.
     std::fs::write(source.join("mcp.json"), r#"{"mcpServers": {},}"#).unwrap();
     std::fs::write(source.join("hooks.json"), r#"{"hooks": {},}"#).unwrap();
     std::fs::write(
@@ -3728,9 +3597,6 @@ async fn a_refusal_named_from_the_closed_set_reaches_the_client() {
     assert!(!refused.contains("hooks.json"), "{list}");
     assert!(!refused.contains(home.to_str().unwrap()), "{list}");
 
-    // A refusal whose cause carries no static reason keeps the generic
-    // message at the client, in the mutation reply and in `plugin.list`:
-    // a broken MCP entry refuses the document with the entry's own error.
     std::fs::write(source.join("mcp.json"), r#"{"mcpServers": {"leaky": 5}}"#).unwrap();
     std::fs::write(source.join("hooks.json"), r#"{"hooks": {}}"#).unwrap();
     let reloaded = call(&mut client, "plugin.reload", json!({"name":"kit"})).await;
@@ -3748,8 +3614,6 @@ async fn a_refusal_named_from_the_closed_set_reaches_the_client() {
     );
     assert!(!list.to_string().contains("leaky"), "{list}");
 
-    // A content path that resolves to a directory passes `Manifest::read`
-    // and fails the read itself: the client reads that reason, not the path.
     std::fs::remove_file(source.join("mcp.json")).unwrap();
     std::fs::create_dir(source.join("mcp.json")).unwrap();
     let reloaded = call(&mut client, "plugin.reload", json!({"name":"kit"})).await;
@@ -3772,9 +3636,6 @@ async fn a_refusal_named_from_the_closed_set_reaches_the_client() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.7: with the owner off a kind is skipped and no refusal is kept;
-/// turning the owner on reads the file, and `plugin.list` shows the
-/// refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_refusal_is_kept_once_its_owner_is_present() {
     let home = home();
@@ -3802,9 +3663,6 @@ async fn plugin_refusal_is_kept_once_its_owner_is_present() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.7: dropping a refused kind from the manifest withdraws it, and the
-/// refusal goes with it, so re-adding the kind while its owner is off keeps
-/// nothing to show.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_refusal_is_cleared_when_the_kind_is_withdrawn() {
     let home = home();
@@ -3855,8 +3713,6 @@ async fn plugin_refusal_is_cleared_when_the_kind_is_withdrawn() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.7: a kind skipped because its owner is absent keeps no refusal — nothing
-/// was read — and `plugin.list` shows none while that owner is off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_refusal_is_dropped_while_its_owner_is_off() {
     let home = home();
@@ -3911,9 +3767,6 @@ async fn plugin_refusal_is_dropped_while_its_owner_is_off() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.1 and §3.4: a reload refused for its manifest changes nothing, and the
-/// next change of the record, from any command, reads the manifest again and
-/// runs none of the plugin's content while it cannot be read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_broken_manifest_content_stops_on_the_next_change() {
     let home = home();
@@ -3972,8 +3825,6 @@ async fn plugin_broken_manifest_content_stops_on_the_next_change() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.7: removing a refused plugin drops its entry and its refusal; the same
-/// id installed again with a readable document shows none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_refusal_goes_with_the_removed_plugin() {
     let home = home();
@@ -4021,9 +3872,6 @@ async fn plugin_refusal_goes_with_the_removed_plugin() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.7: switching a name away from a refused plugin withdraws its content
-/// and its refusal; the plugin switched to shows none, and switching back
-/// while the owner is off reads nothing and shows none either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_refusal_does_not_follow_a_switch() {
     let home = home();
@@ -4081,10 +3929,6 @@ async fn plugin_refusal_does_not_follow_a_switch() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.7: an owner's refusal shows while the document the owner read stands;
-/// once the file cannot be read, PluginManager's own refusal replaces it.
-/// The client boundary masks both texts, so the `plugin` tool's `list`
-/// result names them; a readable document clears both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_refusal_replaces_the_owner_refusal() {
     let home = home();
@@ -4148,7 +3992,6 @@ async fn plugin_refusal_replaces_the_owner_refusal() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Rewrites the shipped optional fixture's manifest version.
 fn set_shipped_version(dir: &Path, version: &str) {
     let path = dir.join("dim-plugin.json");
     let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -4156,15 +3999,8 @@ fn set_shipped_version(dir: &Path, version: &str) {
     std::fs::write(&path, manifest.to_string()).unwrap();
 }
 
-/// The npm body a re-acquisition's dependency install runs: it leaves
-/// `node_modules` behind.
 const INSTALL_FIXTURE_DEP: &str = "mkdir -p node_modules/fixture-dep\necho 'export default 1' > node_modules/fixture-dep/index.js";
 
-/// §3.1 step 4: a shipped optional plugin whose version changed between two
-/// starts is re-acquired in the background after content startup, behind the
-/// file system queue. The old copy keeps serving until the new one is
-/// recorded, clients are not blocked meanwhile, and the next start deletes
-/// the replaced copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_changed_shipped_version_is_re_acquired_after_startup() {
     let home = home();
@@ -4191,7 +4027,6 @@ async fn a_changed_shipped_version_is_re_acquired_after_startup() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // The shipped version changes, and the re-acquisition's npm waits.
     set_shipped_version(&shipped, "1.1.0");
     let started = home.join("npm-started");
     let release = home.join("npm-release");
@@ -4215,8 +4050,6 @@ async fn a_changed_shipped_version_is_re_acquired_after_startup() {
         assert!(tokio::time::Instant::now() < deadline, "npm never started");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // While npm waits, the old copy is in use, the row runs, the update is
-    // offered, and clients are not blocked (§3.1 step 4).
     assert_eq!(
         recorded_dir(&home, "ocr-fixture"),
         old,
@@ -4224,9 +4057,6 @@ async fn a_changed_shipped_version_is_re_acquired_after_startup() {
     );
     let list = call(&mut client, "plugin.list", json!({})).await;
     let listed = item(&list, "ocr-fixture");
-    // The fixture Node supplies the runtime service but cannot start the
-    // session bridge, so a code row waits on `session-node` rather than
-    // running; it is up and not failed.
     assert_eq!(listed["status"], "pending", "{list}");
     assert_eq!(listed["waitingFor"], json!(["session-node"]), "{list}");
     assert_eq!(listed["update"]["version"], "1.1.0", "{list}");
@@ -4258,7 +4088,6 @@ async fn a_changed_shipped_version_is_re_acquired_after_startup() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // The next start's cleanup deletes the copy no entry names.
     let config = runtime_config(
         &home,
         defaults_file(json!({}), json!({"ocr-fixture": "shipped/ocr-fixture"})),
@@ -4274,10 +4103,6 @@ async fn a_changed_shipped_version_is_re_acquired_after_startup() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.1 step 4, §3.5: a failed re-acquisition keeps the old copy and records
-/// `update.error`, which the client reads as the A.2 description of the
-/// failure; fixing the fixture and calling `plugin.update` repairs it and
-/// clears the error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_re_acquisition_keeps_the_old_copy_until_an_update_repairs_it() {
     let home = home();
@@ -4325,7 +4150,6 @@ async fn a_failed_re_acquisition_keeps_the_old_copy_until_an_update_repairs_it()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    // A.2: the client reads the static description, not npm's message.
     assert_eq!(
         listed["update"]["error"],
         "The plugin's locked dependencies could not be installed; check network access",
@@ -4343,8 +4167,6 @@ async fn a_failed_re_acquisition_keeps_the_old_copy_until_an_update_repairs_it()
         "a failed re-acquisition leaves no new copy"
     );
 
-    // Fixing the fixture and updating repairs the plugin and clears the
-    // error (§3.5, §3.6).
     broken.npm(INSTALL_FIXTURE_DEP);
     let updated = call(&mut client, "plugin.update", json!({"id": "ocr-fixture"})).await;
     assert_ok(&updated);
@@ -4360,9 +4182,6 @@ async fn a_failed_re_acquisition_keeps_the_old_copy_until_an_update_repairs_it()
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.1 step 4, §3.6: re-acquisition acts on an installed optional plugin
-/// whether or not its name is in use, so a failure on a name that is off is
-/// still reported as `update.error` on that name's item.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_re_acquisition_while_the_plugin_is_off_shows_its_error() {
     let home = home();
@@ -4421,7 +4240,6 @@ async fn a_failed_re_acquisition_while_the_plugin_is_off_shows_its_error() {
     assert_eq!(listed["off"], true, "{listed}");
     assert_eq!(listed["use"], Value::Null, "{listed}");
     assert_eq!(listed["update"]["version"], "1.1.0", "{listed}");
-    // A.2: the client reads the static description, not npm's message.
     assert_eq!(
         listed["update"]["error"],
         "The plugin's locked dependencies could not be installed; check network access",
@@ -4443,8 +4261,6 @@ async fn a_failed_re_acquisition_while_the_plugin_is_off_shows_its_error() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.1 step 4, §3.6: an unchanged shipped version starts no re-acquisition
-/// and offers no `update`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unchanged_shipped_version_is_not_re_acquired() {
     let home = home();
@@ -4477,8 +4293,6 @@ async fn an_unchanged_shipped_version_is_not_re_acquired() {
     );
     let (server, _, _) = start(config).await;
     let mut client = Client::new_version(&server, false, 3).await;
-    // A re-acquisition of an unchanged version would draw a second copy and
-    // switch the record; give the background task a window to (not) do it.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline {
         assert_eq!(
@@ -4501,9 +4315,6 @@ async fn an_unchanged_shipped_version_is_not_re_acquired() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §2.3, §3.1 step 4: a shipped directory that cannot be read is left alone
-/// at startup: nothing is re-acquired, no `update` is offered, and the start
-/// is normal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unreadable_shipped_directory_is_not_re_acquired() {
     let home = home();
@@ -4537,9 +4348,6 @@ async fn an_unreadable_shipped_directory_is_not_re_acquired() {
     );
     let (server, _, _) = start(config).await;
     let mut client = Client::new_version(&server, false, 3).await;
-    // The absence is the assertion: startup's re-acquisition attempt, if it ran,
-    // has no committed signal to fence it, so a 300 ms quiet window precedes the
-    // listing.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let list = call(&mut client, "plugin.list", json!({})).await;
     let listed = item(&list, "ocr-fixture");
@@ -4552,10 +4360,6 @@ async fn an_unreadable_shipped_directory_is_not_re_acquired() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// §3.5: a cancelled attempt records no `update.error`. Reloading
-/// PluginManager's row cancels the background re-acquisition in flight,
-/// which kills npm; `plugin.list` still offers the update without a
-/// failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_re_acquisition_records_no_error() {
     let home = home();
@@ -4605,8 +4409,6 @@ async fn a_cancelled_re_acquisition_records_no_error() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Reloading the row ends the generation the task belongs to: the token
-    // fires, npm is killed, and the staging directory is deleted.
     let loader = server.service::<rutis_loader::Loader>().unwrap();
     loader.restart("PluginManager").await.unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -4623,7 +4425,6 @@ async fn a_cancelled_re_acquisition_records_no_error() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // Give the cancelled call's Err a moment to reach the error map.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let list = call(&mut client, "plugin.list", json!({})).await;
     let listed = item(&list, "ocr-fixture");
@@ -4643,10 +4444,6 @@ async fn a_cancelled_re_acquisition_records_no_error() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Hooks A.6.2: a `UserPromptSubmit` hook that fails with the default
-/// `onFailure` proceeds, and the reply names the hook and its reason while the
-/// input carries neither. This drives a real command through the product's
-/// Hooks installation and a real `session.submit`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_prompt_hook_proceeds_and_the_reply_names_it() {
     let home = home();

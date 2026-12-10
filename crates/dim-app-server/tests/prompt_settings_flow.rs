@@ -1,13 +1,11 @@
-//! The `prompts` Settings source: the three texts it accepts, the schema that
-//! refuses an empty one, and the host ports each capability reads.
 use dim_agent_capabilities::{
-    prompt_sources::BasePromptSettingsHost, skills::SkillsInstructionsSettingsHost,
-    summary_strategy::SummaryPromptSettingsHost,
+    host::cancelled_on,
+    prompt_settings::{PromptSettings, PromptSettingsError},
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_app_server::{
     ServerConfig, serve,
-    settings::{SettingsError, SettingsScope, SettingsService, Writer},
+    settings::{AgentSet, ReadUser, ReplaceUser, Settings, SettingsFaceError, SettingsScope},
 };
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -34,74 +32,92 @@ async fn the_prompts_source_serves_the_three_texts() {
     )
     .await
     .unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let cancel = CancellationToken::new();
     let initial = settings
-        .read_declared("prompts", SettingsScope::User, &cancel)
+        .read_user(
+            ReadUser {
+                source: "prompts".into(),
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&cancel),
+        )
         .await
         .unwrap();
     assert_eq!(initial.document, json!({}));
     let updated = settings
-        .update_declared(
-            "prompts",
-            SettingsScope::User,
-            &initial.revision,
-            json!({"base": "B", "summary": "S", "skills": "K"}),
-            Writer::Client,
-            &cancel,
+        .replace_user(
+            ReplaceUser {
+                source: "prompts".into(),
+                scope: SettingsScope::User,
+                expected_revision: initial.revision,
+                document: json!({"base": "B", "summary": "S", "skills": "K"}),
+            },
+            cancelled_on(&cancel),
         )
         .await
         .unwrap();
     assert_eq!(updated.document["base"], "B");
     let refused = settings
-        .update_declared(
-            "prompts",
-            SettingsScope::User,
-            &updated.revision,
-            json!({"base": ""}),
-            Writer::Client,
-            &cancel,
+        .replace_user(
+            ReplaceUser {
+                source: "prompts".into(),
+                scope: SettingsScope::User,
+                expected_revision: updated.revision.clone(),
+                document: json!({"base": ""}),
+            },
+            cancelled_on(&cancel),
         )
         .await
         .unwrap_err();
-    assert!(matches!(refused, SettingsError::Document(_)), "{refused}");
+    assert!(
+        matches!(refused, SettingsFaceError::InvalidDocument { .. }),
+        "{refused}"
+    );
     for document in [json!({"unknown": "x"}), json!({"base": "   "})] {
         let refused = settings
-            .update_declared(
-                "prompts",
-                SettingsScope::User,
-                &updated.revision,
-                document,
-                Writer::Client,
-                &cancel,
+            .replace_user(
+                ReplaceUser {
+                    source: "prompts".into(),
+                    scope: SettingsScope::User,
+                    expected_revision: updated.revision.clone(),
+                    document,
+                },
+                cancelled_on(&cancel),
             )
             .await
             .unwrap_err();
-        assert!(matches!(refused, SettingsError::Document(_)), "{refused}");
+        assert!(
+            matches!(refused, SettingsFaceError::InvalidDocument { .. }),
+            "{refused}"
+        );
     }
 
-    let base = server.service::<BasePromptSettingsHost>().unwrap();
+    let prompts = server.service::<PromptSettings>().unwrap();
     assert_eq!(
-        base.0.base(cancel.child_token()).await.unwrap().as_deref(),
-        Some("B")
-    );
-    let instructions = server.service::<SkillsInstructionsSettingsHost>().unwrap();
-    assert_eq!(
-        instructions
-            .0
-            .instructions(cancel.child_token())
+        prompts
+            .base(cancelled_on(&cancel))
             .await
             .unwrap()
+            .text
+            .as_deref(),
+        Some("B")
+    );
+    assert_eq!(
+        prompts
+            .skills(cancelled_on(&cancel))
+            .await
+            .unwrap()
+            .text
             .as_deref(),
         Some("K")
     );
-    let summary = server.service::<SummaryPromptSettingsHost>().unwrap();
     assert_eq!(
-        summary
-            .0
-            .system_prompt(cancel.child_token())
+        prompts
+            .summary(cancelled_on(&cancel))
             .await
             .unwrap()
+            .text
             .as_deref(),
         Some("S")
     );
@@ -109,36 +125,30 @@ async fn the_prompts_source_serves_the_three_texts() {
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     for error in [
-        base.0.base(cancelled.clone()).await.unwrap_err(),
-        instructions
-            .0
-            .instructions(cancelled.clone())
-            .await
-            .unwrap_err(),
-        summary.0.system_prompt(cancelled).await.unwrap_err(),
+        prompts.base(cancelled_on(&cancelled)).await.unwrap_err(),
+        prompts.skills(cancelled_on(&cancelled)).await.unwrap_err(),
+        prompts.summary(cancelled_on(&cancelled)).await.unwrap_err(),
     ] {
         assert!(
-            matches!(
-                error,
-                dim_agent_capabilities::host::HostError::Failed { .. }
-            ),
-            "the product owner preserves its settings error mapping: {error}"
+            matches!(error, PromptSettingsError::Cancelled { .. }),
+            "cancelled prompt reads report cancelled: {error}"
         );
     }
 
     let owner = settings
-        .update_declared(
-            "prompts",
-            SettingsScope::User,
-            &updated.revision,
-            json!({"base": "OWNER", "summary": "S", "skills": "K"}),
-            Writer::Owner,
-            &cancel,
+        .agent_set(
+            AgentSet {
+                source: "prompts".into(),
+                scope: SettingsScope::User,
+                pointer: "/base".into(),
+                value: json!("OWNER"),
+            },
+            cancelled_on(&cancel),
         )
         .await
         .unwrap_err();
     assert!(
-        matches!(owner, SettingsError::UserOnlyField(ref pointer) if pointer == "/base"),
+        matches!(owner, SettingsFaceError::UserOnly { ref pointer } if pointer == "/base"),
         "{owner}"
     );
 

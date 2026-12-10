@@ -1,16 +1,9 @@
-//! OSC 8 hyperlinks. Both the link target and the visible text are stripped
-//! of control characters first: an unsanitized target could end the sequence
-//! early and inject arbitrary terminal commands.
-
-/// Longest target accepted; terminals commonly cap URIs around 2 KiB.
 const MAX_TARGET: usize = 2048;
 
 fn sanitize(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
-/// `text` as a hyperlink to `target`, or plain sanitized text when the target
-/// is empty or too long after sanitizing.
 pub fn hyperlink(target: &str, text: &str) -> String {
     let target = sanitize(target);
     let text = sanitize(text);

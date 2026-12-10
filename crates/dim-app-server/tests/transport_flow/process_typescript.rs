@@ -136,8 +136,6 @@ fn source_repository(home: &std::path::Path) -> PathBuf {
     repo
 }
 
-/// A real Node plugin reads the same `storageReport` the public client gets
-/// from `storage.report` on one temporary database.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_storage_report_matches_the_plugin_face() {
@@ -160,9 +158,6 @@ async fn node_storage_report_matches_the_plugin_face() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
-
-/// A real Node process plugin returns the documented `{result, discard}` object
-/// through `managedWorktrees.create`; the result and branch cross back.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
@@ -194,11 +189,6 @@ async fn node_managed_worktree_callback_returns_result() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A caller that leaves after a real Node callback returned `{result,
-/// discard}` while the plugin stays reachable: the owner reads `discard` from
-/// the Node object and calls it, then removes the checkout and branch
-/// (#2018). A Node caller itself cannot give up its wait (a JS Promise is not
-/// cancelled), so the test makes the caller leave at the handoff hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_managed_worktree_discard_runs_when_the_caller_leaves() {
@@ -248,11 +238,6 @@ async fn node_managed_worktree_discard_runs_when_the_caller_leaves() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A real Node plugin calls the generated `store` service with its positional
-/// arguments (#2564, #2606): a catalog read selected by one workspace returns
-/// the Rust owner's page, a removal of a directory a Session uses is refused
-/// before its callback runs, and a removal of an unused one runs the plugin's
-/// callback on the checked path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_store_calls_the_generated_service() {
@@ -783,8 +768,12 @@ async fn node_process_typescript_owner_reload_keeps_native_session_work_running(
                 .await,
         );
     }
-    let (_, _, loader, registry) = controls.recv().await.unwrap();
-    let retained = registry.contributed("ts_echo").unwrap();
+    let (_, ctx, loader, registry) = controls.recv().await.unwrap();
+    let declarations = registry.declarations();
+    let retained = registry
+        .adopt(&ctx, declarations.tools, declarations.sources)
+        .unwrap()
+        .adoption;
     assert_ok(
         &client
             .rpc(
@@ -806,20 +795,22 @@ async fn node_process_typescript_owner_reload_keeps_native_session_work_running(
     assert_ne!(current["generation"], process["generation"]);
     let retired_error = "tool provider generation is unloading; this call was not made. The tool is offered again once its provider is active; a later request uses the current provider.";
     assert_eq!(
-        retained
-            .handler
-            .execute(
-                ToolCall {
-                    id: "retained".into(),
-                    name: "ts_echo".into(),
-                    input: serde_json::from_value(json!({"text":"must not execute"})).unwrap(),
+        registry
+            .run(
+                dim_agent_capabilities::tool_registry::RunCall {
+                    adoption: retained,
+                    call: ToolCall {
+                        id: "retained".into(),
+                        name: "ts_echo".into(),
+                        input: serde_json::from_value(json!({"text":"must not execute"})).unwrap(),
+                    },
+                    caller: ToolExecutionContext {
+                        turn_id: "retained".into(),
+                        request_id: "retained".into(),
+                        branch_id: "main".into(),
+                    },
                 },
-                ToolExecutionContext {
-                    turn_id: "retained".into(),
-                    request_id: "retained".into(),
-                    branch_id: "main".into(),
-                },
-                CancellationToken::new(),
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
             )
             .await
             .unwrap_err()
@@ -863,8 +854,6 @@ async fn node_process_typescript_owner_reload_keeps_native_session_work_running(
                 && result.result.is_error != Some(true)
         }))
     }), "the admitted native tool must finish across the optional owner's reload");
-    // The existing Session adopts the replacement owner's tool for its next
-    // request; only the retained old handler stays retired (#241).
     session_typescript::submit(
         &mut client,
         &sessions[0],
@@ -1127,9 +1116,10 @@ async fn node_process_typescript_held_apply_does_not_hold_native_startup() {
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_reads_the_five_host_ports_through_the_product_owners() {
     use dim_agent_capabilities::{
-        execution_settings::ExecutionSettingsHost,
-        host::{ModelSelectionHost, ModelSelectionRequest, SelectableModelsHost},
-        prompt_suggestion::PromptSuggestionSettingsHost,
+        execution_settings::ExecutionSettings,
+        host::cancelled_on,
+        prompt_suggestion::PromptSuggestionSettings,
+        provider_service::{ProviderService, ResolveRequest, SelectableRequest},
         toolchain::ToolchainSourceHost,
     };
     let home = home();
@@ -1148,30 +1138,31 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
     };
     let mut reply = files_available(&mut client, "hostports.read", json!({"model":model})).await;
     let cancel = CancellationToken::new();
-    let models = server.service::<SelectableModelsHost>().unwrap();
+    let models = server.service::<ProviderService>().unwrap();
     let selection: dim_agent_types::ModelSelection =
         serde_json::from_value(reply.as_object_mut().unwrap().remove("selection").unwrap())
             .unwrap();
     assert_eq!(
         selection,
         server
-            .service::<ModelSelectionHost>()
+            .service::<ProviderService>()
             .unwrap()
-            .resolve(
-                ModelSelectionRequest::at(Some(model), None).unwrap(),
-                cancel.clone()
-            )
+            .resolve(ResolveRequest {
+                explicit: Some(model),
+                cwd: None,
+                reasoning_effort: None,
+            })
             .await
             .unwrap()
     );
     assert_eq!(
         reply,
         json!({
-            "execution": server.service::<ExecutionSettingsHost>().unwrap().read(cancel.clone()).await.unwrap(),
+            "execution": server.service::<ExecutionSettings>().unwrap().read(cancelled_on(&cancel)).await.unwrap(),
             "toolchains": server.service::<ToolchainSourceHost>().unwrap().list(dim_agent_capabilities::Empty {}).unwrap(),
-            "suggestions": server.service::<PromptSuggestionSettingsHost>().unwrap().read(cancel.clone()).await.unwrap(),
-            "models": models.selectable_models(cancel.clone()).await.unwrap(),
-            "modalities": models.selectable_for_modality(cancel).await.unwrap()
+            "suggestions": server.service::<PromptSuggestionSettings>().unwrap().read(cancelled_on(&cancel)).await.unwrap(),
+            "models": models.selectable(SelectableRequest {}).await.unwrap().models,
+            "modalities": models.selectable(SelectableRequest {}).await.unwrap().modality
         })
     );
     drop(client);
@@ -1343,7 +1334,10 @@ async fn node_timeline_store_observes_native_commits_without_blocking_other_sess
         })
         .await
         .unwrap();
-        assert!(observed.iter().all(|item| item["result"] == "committed"));
+        assert!(
+            observed.iter().all(|item| item["failure"].is_null()),
+            "{observed:?}"
+        );
         observed_sessions.push(json!(observed));
         let through: Vec<_> = observed
             .iter()
@@ -1646,12 +1640,12 @@ async fn node_timeline_store_observes_native_commits_without_blocking_other_sess
         assert_eq!(observed[0]["through"], 1);
         if let Err(error) = result {
             assert_eq!(
-                observed[0]["result"],
-                json!({"code":"storage","message":error.to_string()})
+                observed[0]["failure"],
+                json!({"storage": error.to_string()})
             );
             assert_eq!(native.head(&key).await.unwrap(), 0);
         } else {
-            assert_eq!(observed[0]["result"], "committed");
+            assert!(observed[0]["failure"].is_null(), "{observed:?}");
             assert_eq!(native.head(&key).await.unwrap(), 1);
         }
         native.rollback_session(id).await.unwrap();
@@ -1683,7 +1677,7 @@ async fn node_timeline_store_observes_native_commits_without_blocking_other_sess
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_mcp_registration_uses_the_native_content_owner() {
-    use dim_app_server::mcp::{McpService, McpServiceBinding};
+    use dim_app_server::mcp::{McpFaceError, McpPluginRequest, McpService};
     let home = home();
     let mut parts = session_typescript::fixture();
     parts.rows = vec![json!({
@@ -1696,25 +1690,25 @@ async fn node_mcp_registration_uses_the_native_content_owner() {
         files_available(&mut client, "mcpprobe.read", json!({})).await,
         json!({"plugins":[], "refusal":null})
     );
-    assert!(server.service::<McpService>().is_none());
-    let mcp = server.service::<McpServiceBinding>().unwrap();
+    let mcp = server.service::<McpService>().unwrap();
+    let mcp_face = server.host_dispatch("mcpService").unwrap();
     for method in ["resolved", "server", "catalog", "editable"] {
         assert!(
-            rutis_bridge::session::HostDispatch::invoke(
-                mcp.as_ref(),
-                method,
-                rutis_bridge::session::Value::List(vec![json!({}).into()]),
-            )
-            .is_err()
+            mcp_face
+                .invoke(
+                    method,
+                    rutis_bridge::session::Value::List(vec![json!({}).into()]),
+                )
+                .is_err()
         );
     }
-    let malformed = rutis_bridge::session::HostDispatch::invoke(
-        mcp.as_ref(),
-        "plugins",
-        rutis_bridge::session::Value::List(vec![json!({"extra":true}).into()]),
-    )
-    .unwrap_err();
-    assert_eq!(malformed.code(), Some("invalid_request"));
+    let malformed = mcp_face
+        .invoke(
+            "refusal",
+            rutis_bridge::session::Value::List(vec![json!({"extra":true}).into()]),
+        )
+        .unwrap_err();
+    assert!(malformed.to_string().contains("plugin"), "{malformed}");
     let document = json!({"mcpServers":{"fixture":{"command":"fixture-command"}}});
     let registered = client
         .rpc(
@@ -1725,7 +1719,7 @@ async fn node_mcp_registration_uses_the_native_content_owner() {
     assert_ok(&registered);
     assert_eq!(
         registered["result"]["plugins"],
-        json!(mcp.plugins(&CancellationToken::new()).await.unwrap())
+        json!(mcp.plugins().await.unwrap())
     );
     let refused = client
         .rpc(
@@ -1737,18 +1731,28 @@ async fn node_mcp_registration_uses_the_native_content_owner() {
         refused["error"]["data"]["appError"], "mcp_invalid_config",
         "{refused}"
     );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("MCP plugin cwd")),
+        "{refused}"
+    );
     let read = files_available(&mut client, "mcpprobe.read", json!({})).await;
     assert_eq!(
         read,
-        json!({"plugins":[], "refusal":mcp.plugin_refusal("foreign-kit")})
+        json!({"plugins":[], "refusal":mcp.refusal(McpPluginRequest { plugin: "foreign-kit".into() })})
     );
-    assert!(mcp.plugin_refusal("foreign-kit").is_some());
-    mcp.register_plugin(
-        "foreign-kit".into(),
-        home.clone(),
+    assert!(
+        mcp.refusal(McpPluginRequest {
+            plugin: "foreign-kit".into()
+        })
+        .is_some()
+    );
+    mcp.register(dim_app_server::mcp::RegisterMcpPlugin {
+        plugin: "foreign-kit".into(),
+        dir: home.to_string_lossy().into_owned(),
         document,
-        &CancellationToken::new(),
-    )
+    })
     .await
     .unwrap();
     assert_eq!(
@@ -1761,17 +1765,16 @@ async fn node_mcp_registration_uses_the_native_content_owner() {
         json!({"plugins":["foreign-kit"], "refusal":null})
     );
     assert!(matches!(
-        mcp.plugins(&CancellationToken::new()).await,
-        Err(dim_app_server::mcp::McpError::Closed)
+        mcp.plugins().await,
+        Err(McpFaceError::ServiceReloading)
     ));
-    let mcp = server.service::<McpServiceBinding>().unwrap();
+    let retired_wire = mcp_face
+        .invoke("plugins", rutis_bridge::session::Value::List(vec![]))
+        .unwrap_err();
+    assert_eq!(retired_wire.code(), Some("unavailable"), "{retired_wire}");
+    let mcp = server.service::<McpService>().unwrap();
     assert_ok(&client.rpc("mcpprobe.withdraw", json!({})).await);
-    assert!(
-        mcp.plugins(&CancellationToken::new())
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(mcp.plugins().await.unwrap().is_empty());
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
@@ -1781,7 +1784,7 @@ async fn node_mcp_registration_uses_the_native_content_owner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_skills_registration_uses_the_native_catalog_owner() {
-    use dim_agent_capabilities::skills::{SkillsCatalog, SkillsCatalogBinding, SkillsError};
+    use dim_agent_capabilities::skills::{PluginRoot, SkillRoot, SkillsCatalog, SkillsFaceError};
     let home = home();
     let package = home.join("foreign-kit");
     let root = package.join("skills");
@@ -1819,23 +1822,28 @@ async fn node_skills_registration_uses_the_native_catalog_owner() {
         files_available(&mut client, "skillprobe.read", json!({})).await,
         json!({"plugins":[],"issues":[]})
     );
-    assert!(server.service::<SkillsCatalog>().is_none());
-    let catalog = server.service::<SkillsCatalogBinding>().unwrap();
+    let catalog = server.service::<SkillsCatalog>().unwrap();
+    let catalog_face = server.host_dispatch("skillsCatalog").unwrap();
     for method in ["query", "install", "preview", "refresh"] {
         assert!(
-            rutis_bridge::session::HostDispatch::invoke(
-                catalog.as_ref(),
-                method,
-                rutis_bridge::session::Value::List(vec![json!({}).into()]),
-            )
-            .is_err()
+            catalog_face
+                .invoke(
+                    method,
+                    rutis_bridge::session::Value::List(vec![json!({}).into()]),
+                )
+                .is_err()
         );
     }
     let registered = client
         .rpc("skillprobe.register", json!({"root":root}))
         .await;
     assert_ok(&registered);
-    let issues = catalog.plugin_issues("foreign-kit").await.unwrap();
+    let issues = catalog
+        .issues(PluginRoot {
+            plugin: "foreign-kit".into(),
+        })
+        .await
+        .unwrap();
     assert_eq!(issues.len(), 1);
     assert_eq!(registered["result"], json!(issues));
     assert_eq!(registered["result"][0]["kind"], "invalidManifest");
@@ -1847,12 +1855,51 @@ async fn node_skills_registration_uses_the_native_catalog_owner() {
         files_available(&mut client, "skillprobe.read", json!({})).await,
         json!({"plugins":catalog.plugins().await.unwrap(),"issues":issues})
     );
-    catalog.withdraw_plugin("foreign-kit").await.unwrap();
+    catalog
+        .withdraw(PluginRoot {
+            plugin: "foreign-kit".into(),
+        })
+        .await
+        .unwrap();
     assert_eq!(
         files_available(&mut client, "skillprobe.read", json!({})).await,
         json!({"plugins":[],"issues":[]})
     );
-    catalog.register_plugin("foreign-kit", root).await.unwrap();
+    catalog
+        .register(SkillRoot {
+            plugin: "foreign-kit".into(),
+            root: root.display().to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        files_available(&mut client, "skillprobe.instructions", json!({})).await,
+        json!(catalog.instructions().await)
+    );
+    let prompts_read = client
+        .rpc("settings.read", json!({"source":"prompts","scope":"user"}))
+        .await;
+    assert_ok(&prompts_read);
+    assert_ok(
+        &client
+            .rpc(
+                "settings.update",
+                json!({
+                    "source":"prompts", "scope":"user",
+                    "expectedRevision":prompts_read["result"]["revision"],
+                    "document":{"skills":"NODE-SKILLS-OVERRIDE"}
+                }),
+            )
+            .await,
+    );
+    assert_eq!(
+        catalog.instructions().await.as_deref(),
+        Some("NODE-SKILLS-OVERRIDE")
+    );
+    assert_eq!(
+        files_available(&mut client, "skillprobe.instructions", json!({})).await,
+        json!("NODE-SKILLS-OVERRIDE")
+    );
     assert_ok(
         &client
             .rpc("plugin.install", json!({"source":{"path":package}}))
@@ -1867,11 +1914,18 @@ async fn node_skills_registration_uses_the_native_catalog_owner() {
         files_available(&mut client, "skillprobe.read", json!({})).await,
         json!({"plugins":["foreign-kit"],"issues":issues})
     );
-    assert!(matches!(catalog.plugins().await, Err(SkillsError::Closed)));
+    assert!(matches!(
+        catalog.plugins().await,
+        Err(SkillsFaceError::Closed)
+    ));
+    let retired_wire = catalog_face
+        .invoke("plugins", rutis_bridge::session::Value::List(vec![]))
+        .unwrap_err();
+    assert_eq!(retired_wire.code(), Some("unavailable"), "{retired_wire}");
     assert_ok(&client.rpc("skillprobe.withdraw", json!({})).await);
     assert!(
         server
-            .service::<SkillsCatalogBinding>()
+            .service::<SkillsCatalog>()
             .unwrap()
             .plugins()
             .await
@@ -1887,10 +1941,7 @@ async fn node_skills_registration_uses_the_native_catalog_owner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
-    use dim_agent_capabilities::{
-        prompt_sources::BasePromptSettingsHost, skills::SkillsInstructionsSettingsHost,
-        summary_strategy::SummaryPromptSettingsHost,
-    };
+    use dim_agent_capabilities::{host::cancelled_on, prompt_settings::PromptSettings};
     let home = home();
     let mut parts = session_typescript::fixture();
     parts.rows = vec![json!({
@@ -1902,7 +1953,7 @@ async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
     let mut client = Client::new_version(&server, false, 3).await;
     assert_eq!(
         files_available(&mut client, "promptsettingsprobe.read", json!({})).await,
-        json!({"base":null,"skills":null,"summary":null})
+        json!({"base":{"text":null},"skills":{"text":null},"summary":{"text":null}})
     );
     for document in [json!({"base":"B","skills":"K","summary":"S"}), json!({})] {
         let current = client
@@ -1921,20 +1972,23 @@ async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
                 .await,
         );
         let read = files_available(&mut client, "promptsettingsprobe.read", json!({})).await;
-        let base = server.service::<BasePromptSettingsHost>().unwrap();
-        let skills = server.service::<SkillsInstructionsSettingsHost>().unwrap();
-        let summary = server.service::<SummaryPromptSettingsHost>().unwrap();
+        let prompts = server.service::<PromptSettings>().unwrap();
+        let cancel = CancellationToken::new();
         assert_eq!(
             read,
             json!({
-                "base":base.0.base(CancellationToken::new()).await.unwrap(),
-                "skills":skills.0.instructions(CancellationToken::new()).await.unwrap(),
-                "summary":summary.0.system_prompt(CancellationToken::new()).await.unwrap()
+                "base": prompts.base(cancelled_on(&cancel)).await.unwrap(),
+                "skills": prompts.skills(cancelled_on(&cancel)).await.unwrap(),
+                "summary": prompts.summary(cancelled_on(&cancel)).await.unwrap()
             })
         );
         assert_eq!(
             read,
-            json!({"base":document["base"],"skills":document["skills"],"summary":document["summary"]})
+            json!({
+                "base": { "text": document["base"] },
+                "skills": { "text": document["skills"] },
+                "summary": { "text": document["summary"] }
+            })
         );
     }
     drop(client);
@@ -1946,7 +2000,13 @@ async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_hooks_registration_uses_the_native_content_owner() {
-    use dim_app_server::hooks_settings::HooksService;
+    use dim_app_server::hooks_settings::{HooksPluginRequest as HooksPlugin, HooksService};
+
+    fn hooks_plugin(name: &str) -> HooksPlugin {
+        HooksPlugin {
+            plugin: name.into(),
+        }
+    }
     let home = home();
     let mut parts = session_typescript::fixture();
     parts.rows = vec![json!({
@@ -1971,7 +2031,7 @@ async fn node_hooks_registration_uses_the_native_content_owner() {
     assert_ok(&registered);
     assert_eq!(
         registered["result"]["plugins"],
-        json!(hooks.plugins(&CancellationToken::new()).await.unwrap())
+        json!(hooks.plugins().await.unwrap())
     );
     let catalog = client.rpc("hooks.catalog", json!({})).await;
     assert_ok(&catalog);
@@ -1990,44 +2050,49 @@ async fn node_hooks_registration_uses_the_native_content_owner() {
             json!({"dir":home, "document":{"hooks":[]}}),
         )
         .await;
-    assert!(refused.get("error").is_some(), "{refused}");
+    assert_eq!(
+        refused["error"]["data"]["appError"], "invalid_document",
+        "{refused}"
+    );
     let read = files_available(&mut client, "hooksprobe.read", json!({})).await;
     assert_eq!(
         read,
-        json!({"plugins":[], "refusal":hooks.plugin_refusal("foreign-kit")})
+        json!({"plugins":[], "refusal":hooks.refusal(hooks_plugin("foreign-kit"))})
     );
-    assert!(hooks.plugin_refusal("foreign-kit").is_some());
+    assert!(hooks.refusal(hooks_plugin("foreign-kit")).is_some());
     hooks
-        .register_plugin(
-            "foreign-kit".into(),
-            home.clone(),
+        .register(dim_app_server::hooks_settings::RegisterHooksPlugin {
+            plugin: "foreign-kit".into(),
+            dir: home.to_string_lossy().into_owned(),
             document,
-            &CancellationToken::new(),
-        )
+        })
         .await
         .unwrap();
     assert_eq!(
         files_available(&mut client, "hooksprobe.read", json!({})).await,
         json!({"plugins":["foreign-kit"], "refusal":null})
     );
-    assert_ok(&client.rpc("hooksprobe.withdraw", json!({})).await);
-    assert!(
-        hooks
-            .plugins(&CancellationToken::new())
-            .await
-            .unwrap()
-            .is_empty()
+    let with_sources = files_available(&mut client, "hooksprobe.read", json!({"cwd": home})).await;
+    assert_eq!(
+        with_sources["sources"],
+        serde_json::to_value(
+            hooks
+                .sources(dim_app_server::hooks_settings::HookSourcesRequest {
+                    cwd: home.to_string_lossy().into_owned(),
+                })
+                .await
+                .unwrap()
+        )
+        .unwrap(),
+        "hooksService.sources matches across the Node bridge"
     );
+    assert_ok(&client.rpc("hooksprobe.withdraw", json!({})).await);
+    assert!(hooks.plugins().await.unwrap().is_empty());
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
-
-// ---------------------------------------------------------------------------
-// A TypeScript process part submits through `modalityTasks` (#1878): the one
-// 100 MiB raw-byte budget holds across the bridge, which chunks a large frame.
-// ---------------------------------------------------------------------------
 
 use dim_agent_capabilities::host::ModalityConnection;
 use dim_agent_types::{ModelId, ModelProtocol};
@@ -2040,8 +2105,6 @@ use rutis::Ctx;
 
 const MODALITY_PROVIDER: &str = "018ec73f-0000-7000-8000-0000000000dd";
 
-/// Serves `image.generate` for the fixture model and settles every job with no
-/// result file: the flow only reads the stored input and the terminal state.
 struct BudgetAdapter;
 
 impl ModalityAdapter for BudgetAdapter {
@@ -2279,4 +2342,72 @@ async fn node_modality_submits_share_the_one_submission_budget() {
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_process_activity_keep_holds_admission_and_settles_on_error_and_unload() {
+    let home = home();
+    let mut parts = session_typescript::fixture();
+    parts.rows = vec![json!({
+        "id": "process-activity",
+        "name": parts.anchor.parent().unwrap().join("fixtures/process-activity.ts"),
+        "provides": {},
+        "config": {},
+    })];
+    let (server, _requests, _) = session_typescript::start(config(&home, parts)).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let introspect = files_available(&mut client, "activityprobe.introspect", json!({})).await;
+    assert_eq!(introspect["activated"], true, "{introspect}");
+    assert_eq!(introspect["holdsMethod"], true, "{introspect}");
+    assert_eq!(introspect["listed"], true, "{introspect}");
+
+    let value = client.rpc("activityprobe.value", json!({})).await;
+    assert_eq!(value["result"]["kept"], json!({"kept": 42}), "{value}");
+    assert!(
+        value["result"]["during"].as_u64().unwrap_or(0) >= 1,
+        "{value}"
+    );
+    let activity = server.service::<dim_app_server::ProcessActivity>().unwrap();
+    assert_eq!(activity.holds(), 0);
+
+    let void_reply = client.rpc("activityprobe.void", json!({})).await;
+    assert_eq!(void_reply["result"]["kept"], json!(null), "{void_reply}");
+    assert_eq!(activity.holds(), 0);
+
+    let failed = client.rpc("activityprobe.fail", json!({})).await;
+    assert_eq!(failed["result"]["failed"], true, "{failed}");
+    assert_eq!(failed["result"]["code"], "work_failed", "{failed}");
+    assert_eq!(failed["result"]["causeCode"], "boom", "{failed}");
+    assert_eq!(activity.holds(), 0);
+
+    let started = client.rpc("activityprobe.hold_start", json!({})).await;
+    assert_eq!(started["result"]["entered"], true, "{started}");
+    assert_eq!(activity.holds(), 1);
+    let busy = client.rpc("daemon.shutdown", json!({"ifIdle": true})).await;
+    assert_eq!(busy["error"]["data"]["appError"], "daemon_busy", "{busy}");
+    let released = client.rpc("activityprobe.hold_release", json!({})).await;
+    assert_eq!(released["result"]["settled"], true, "{released}");
+    assert_eq!(activity.holds(), 0);
+
+    let hung = client.rpc("activityprobe.hold_hang", json!({})).await;
+    assert_eq!(hung["result"]["entered"], true, "{hung}");
+    assert_eq!(activity.holds(), 1);
+    server
+        .service::<rutis_loader::Loader>()
+        .unwrap()
+        .restart("process-activity")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while activity.holds() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("restarting the TypeScript row releases its hanging keep");
+
+    assert_ok(&client.rpc("daemon.shutdown", json!({"ifIdle": true})).await);
+    assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
+    let _ = std::fs::remove_dir_all(home);
 }

@@ -668,8 +668,6 @@ fn configured_api_key_model_uses_production_tools_and_restores_the_same_session(
     terminal.paste(url::Url::from_file_path(&reference).unwrap().as_str());
     terminal.until("[File: outside reference.txt]");
     terminal.write(b"\n");
-    // The referenced file is outside the Session workspace, so the read asks
-    // (ADR 014 D2); the user answers the ordinary approval.
     terminal.until("Allow once? [y/N]");
     terminal.write(b"y\n");
     terminal.until("files read completed");
@@ -776,8 +774,6 @@ fn configured_api_key_model_uses_production_tools_and_restores_the_same_session(
     model.join().unwrap();
 }
 
-/// Loopback model endpoint that answers each request with HTTP 400 so
-/// `exec` fails immediately instead of sleeping through transport retries.
 fn rejecting_model_config(home: &Home, requests: usize) -> (PathBuf, thread::JoinHandle<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -847,8 +843,6 @@ fn rejecting_model_config(home: &Home, requests: usize) -> (PathBuf, thread::Joi
     (config, server)
 }
 
-/// `dimcode export` (Timeline export design §7, §13 item 6): the sibling
-/// App Server's read-only export, live and after stop, without a daemon.
 #[test]
 #[ignore = "requires DIM_TEST_APP_SERVER pointing to the built production App Server"]
 fn export_writes_the_timeline_without_starting_a_daemon() {

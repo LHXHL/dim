@@ -1,34 +1,21 @@
-//! The tool calls of one model response drawn as one group (port of
-//! `blocks/tool-group.ts` and `tool-group-render.ts`).
-//!
-//! Collapsed, the default, keeps the group header and member cards. Summary
-//! adds one truncated row per call, without output, diffs or script bodies.
-//! Expanded adds the full calls, command output and edit diffs. `/tools`
-//! cycles these forms. The live region and the committed block both draw
-//! through [`render_group`], so a group that settles lands on exactly the rows
-//! it occupied while it ran.
-
 use std::collections::HashMap;
 
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::model::view::{MemberCard, MemberConversationState, MemberTarget, TaskKind, ViewRow};
+use crate::model::view::{
+    MemberCard, MemberConversationState, MemberTarget, RowKind, TaskKind, ViewRow,
+};
 use crate::ui::i18n::{t, tf};
 use crate::ui::text::{DONE_MARK, FAILED_MARK, RUNNING_MARK, SHELL_MARK, display_width};
 use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::{Paint, fg, paint};
 
-/// Source lines of one edit's diff before the rest is counted, not shown.
 const DIFF_MAX_LINES: usize = 40;
-/// Line numbers take at least this many columns.
 const LINE_NUMBER_MIN_WIDTH: usize = 3;
-/// Rows one wrapped line may take before the rest is cut.
 const WRAP_MAX_ROWS: usize = 4;
-/// Screen rows of a command's output: its end, unmarked.
 const TAIL_MAX_ROWS: usize = 15;
 
-/// How much of a group is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Detail {
     Collapsed,
@@ -43,8 +30,6 @@ pub enum State {
     Failed,
 }
 
-/// Roles a span is painted in. Command roles follow a shell highlighter: the
-/// program bold, flags and quoted strings coloured, operators dimmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tone {
     Text,
@@ -77,8 +62,6 @@ fn span(text: impl Into<String>, tone: Tone) -> Span {
     }
 }
 
-/// What sits in front of a row; the `*Muted` outcomes are a child call's,
-/// recessive under its header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
     Running,
@@ -90,11 +73,6 @@ enum Mark {
     CommandFailed,
 }
 
-/// `Truncate` keeps one row. `Wrap` continues under the text column and keeps
-/// the text's own line breaks, up to [`WRAP_MAX_ROWS`] (`Rows` up to its
-/// own count), ending the last in `…`; `Whole` keeps every row, however long the command.
-/// `Tail` keeps the last [`TAIL_MAX_ROWS`] rows, as a command's output is
-/// shown, under a `… +N lines` row when there are more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Overflow {
     Truncate,
@@ -106,14 +84,11 @@ enum Overflow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Line {
-    /// Columns before the mark (or before the text when there is none).
     indent: usize,
     mark: Option<Mark>,
     spans: Vec<Span>,
     overflow: Overflow,
-    /// Wrapped rows start this many columns further in than `indent`.
     hang: usize,
-    /// A member card's line: the delegation (request event id) it opens.
     action: Option<String>,
     disclosure: Option<(String, bool)>,
     body_of: Option<String>,
@@ -145,14 +120,12 @@ fn body_line(indent: usize, text: impl Into<String>, tone: Tone, overflow: Overf
     }
 }
 
-/// A tool batch in collapsed, summary and expanded forms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolGroup {
     pub state: State,
     pub detail: Detail,
     pub id: String,
     interactive: bool,
-    /// The delegations its member cards show, by request event id.
     pub cards: Vec<String>,
     pub(crate) source: String,
     pub(crate) awaiting_origins: bool,
@@ -208,7 +181,6 @@ impl Detail {
     }
 }
 
-/// The fields of a call row the group reads.
 struct Call<'a> {
     name: String,
     input: Option<&'a Value>,
@@ -245,12 +217,16 @@ impl<'a> Call<'a> {
         self.input?.get(key)?.as_str().filter(|s| !s.is_empty())
     }
 
-    /// The model-written title, first line only and trimmed; `None` when the
-    /// call has no title or only whitespace.
     fn title(&self) -> Option<String> {
         let title = first_line(self.string("title"));
         let title = title.trim();
         (!title.is_empty()).then(|| title.to_owned())
+    }
+
+    fn agent_name(&self) -> Option<String> {
+        let name = first_line(self.input?.get("profile")?.get("name")?.as_str());
+        let name = name.trim();
+        (!name.is_empty()).then(|| name.to_owned())
     }
 
     fn path(&self) -> &'a str {
@@ -307,7 +283,6 @@ enum Item<'a> {
     Check {
         call: Call<'a>,
     },
-    /// The `agent` tool: delegating, messaging or looking at a member.
     Agent {
         call: Call<'a>,
         detail: String,
@@ -349,19 +324,15 @@ impl<'a> Item<'a> {
         }
     }
 
-    /// A `request` the server refused before a member Session existed.
     fn rejected(&self) -> bool {
         self.call().member.is_some_and(rejected)
     }
 }
 
-/// A delegation the server refused before a member Session existed: its
-/// delivery carries an error and its target never became a member.
 fn rejected(card: &MemberCard) -> bool {
     card.task.finished.is_some() && card.task.kind == TaskKind::Member(MemberTarget::Starting)
 }
 
-/// One batch of calls as a group.
 pub fn project_group(rows: &[&ViewRow], detail: Detail) -> ToolGroup {
     project(rows, detail, None, false)
 }
@@ -416,7 +387,7 @@ fn project(
             Tone::Danger,
         ));
     }
-    let title = single_card_title(&roots, &children);
+    let label = single_label(&roots, &children);
 
     let id = group_id(rows[0]);
     let cards = items
@@ -453,6 +424,7 @@ fn project(
                 rows,
                 detail,
                 choices,
+                headline: label.as_deref(),
             },
             parent,
             &id,
@@ -469,8 +441,8 @@ fn project(
                 line.body_of = Some(id.clone());
             }
         }
-        let header = match &title {
-            Some(title) => titled_header(title, &header),
+        let header = match &label {
+            Some(label) => labelled_header(label, &header),
             None => header,
         };
         let mut first = header_line(0, mark, header);
@@ -494,27 +466,32 @@ fn project(
         };
     }
 
+    let headline = label.as_deref();
     let mut expanded_header = header.clone();
-    if let Some(title) = &title {
-        expanded_header = titled_header(title, &header);
+    if let Some(label) = &label {
+        expanded_header = labelled_header(label, &header);
     }
     let mut expanded = vec![header_line(0, mark, expanded_header.clone())];
     for run in section_runs(&roots) {
-        if run[0].section() == Section::Program {
-            continue;
-        }
-        append_section(&mut expanded, run[0].section(), &run, roots.len() > 1);
+        append_section(
+            &mut expanded,
+            run[0].section(),
+            &run,
+            roots.len() > 1,
+            headline,
+        );
     }
     for run in section_runs(&children) {
-        append_section(&mut expanded, run[0].section(), &run, true);
+        append_section(&mut expanded, run[0].section(), &run, true, headline);
     }
 
-    let mut summary = vec![header_line(0, mark, header.clone())];
+    let mut summary_header = header.clone();
+    if let Some(label) = &label {
+        summary_header = labelled_header(label, &header);
+    }
+    let mut summary = vec![header_line(0, mark, summary_header)];
     for item in roots.iter().chain(children.iter()) {
-        if item.section() == Section::Program {
-            continue;
-        }
-        append_summary(&mut summary, item);
+        append_summary(&mut summary, item, headline);
     }
 
     let mut programs: Vec<(String, usize)> = Vec::new();
@@ -531,7 +508,7 @@ fn project(
         }
     }
     let mut collapsed_header = expanded_header;
-    if title.is_some() {
+    if label.is_some() {
         if let Some((program, _)) = programs.first() {
             collapsed_header.push(span(format!(" · {program}"), Tone::Muted));
         }
@@ -578,6 +555,7 @@ struct Interactive<'a> {
     rows: &'a [&'a ViewRow],
     detail: Detail,
     choices: Option<&'a HashMap<String, bool>>,
+    headline: Option<&'a str>,
 }
 
 fn append_interactive(
@@ -592,6 +570,7 @@ fn append_interactive(
         rows,
         detail,
         choices,
+        headline,
     } = *ctx;
     for (item, row) in items.iter().zip(rows) {
         let belongs = match parent {
@@ -665,12 +644,20 @@ fn append_interactive(
                 }
             }
             Item::Command { command, .. } => {
-                append_command(&mut content, call, &first_line(Some(command)));
-                if let Some(header) = content.first_mut() {
+                if let Some(label) = row_label(item, headline) {
+                    content.push(header_line(
+                        2,
+                        state_mark(call.state),
+                        vec![span(label, Tone::Text)],
+                    ));
+                }
+                let at = content.len();
+                append_command(&mut content, call, &first_line(Some(command)), 2);
+                if let Some(header) = content.get_mut(at) {
                     header.overflow = Overflow::Truncate;
                 }
                 if command.lines().count() > 1 {
-                    content.insert(1, body_line(4, command, Tone::Text, Overflow::Rows(8)));
+                    content.insert(at + 1, body_line(4, command, Tone::Text, Overflow::Rows(8)));
                 }
                 if call.state == State::Running {
                     let output = output_lines(call.result);
@@ -696,7 +683,21 @@ fn append_interactive(
                 }
             }
             _ => {
-                append_summary(&mut content, item);
+                if matches!(item, Item::Program { .. }) {
+                    let mut spans = match row_label(item, headline) {
+                        Some(label) => vec![span(label, Tone::Text)],
+                        None => phrase(PhraseKey::Program, &[item]),
+                    };
+                    if children > 0 {
+                        spans.push(span(
+                            format!(" · {}", counted(children, TOOL_CALL)),
+                            Tone::Muted,
+                        ));
+                    }
+                    content.push(header_line(2, state_mark(call.state), spans));
+                } else {
+                    append_summary(&mut content, item, headline);
+                }
                 if let Some(header) = content.first_mut() {
                     header.action = None;
                     if let Item::Explore { label, detail, .. } = item {
@@ -736,14 +737,6 @@ fn append_interactive(
                                     span(detail, Tone::Text),
                                 ];
                             }
-                        }
-                    } else if matches!(item, Item::Program { .. }) {
-                        header.spans = phrase(PhraseKey::Program, &[item]);
-                        if children > 0 {
-                            header.spans.push(span(
-                                format!(" · {}", counted(children, TOOL_CALL)),
-                                Tone::Muted,
-                            ));
                         }
                     }
                 }
@@ -845,39 +838,27 @@ fn append_interactive(
     }
 }
 
-fn append_summary(lines: &mut Vec<Line>, item: &Item<'_>) {
+fn append_summary(lines: &mut Vec<Line>, item: &Item<'_>, headline: Option<&str>) {
     let call = item.call();
+    let label = row_label(item, headline);
+    if matches!(item, Item::Program { .. }) && label.is_none() {
+        return;
+    }
     let mut spans = match item {
         Item::Edit { .. } => edit_header(&[item]),
+        Item::Agent { detail, .. } => {
+            let (lead, detail) = agent_row(call, detail);
+            let mut spans = vec![span(lead, Tone::Text)];
+            if !detail.is_empty() {
+                spans.push(span(
+                    format!(" · {}", first_line(Some(&detail))),
+                    Tone::Muted,
+                ));
+            }
+            spans
+        }
         _ => {
-            let detail = if let Item::Agent { detail, .. } = item {
-                detail.clone()
-            } else {
-                match call.name.as_str() {
-                    "exec" | "execute" | "bash" => call.title().unwrap_or_else(|| {
-                        let command = normalize(call.string("command").unwrap_or(""));
-                        let mut preview = first_line(Some(&command));
-                        if command.trim().lines().count() > 1 {
-                            preview.push_str(" …");
-                        }
-                        preview
-                    }),
-                    "read" => call.path().to_owned(),
-                    "grep" => [
-                        call.path().to_owned(),
-                        quote(
-                            call.string("pattern")
-                                .or_else(|| call.string("query"))
-                                .unwrap_or(""),
-                        ),
-                    ]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                    _ => summarize_input(call.input),
-                }
-            };
+            let detail = label.unwrap_or_else(|| summary_detail(item));
             let mut spans = vec![span(normalize(&call.name), Tone::Text)];
             if !detail.is_empty() {
                 spans.push(span(
@@ -897,6 +878,34 @@ fn append_summary(lines: &mut Vec<Line>, item: &Item<'_>) {
             .then(|| card.task.id.clone())
     });
     lines.push(line);
+}
+
+fn summary_detail(item: &Item<'_>) -> String {
+    let call = item.call();
+    match call.name.as_str() {
+        "exec" | "execute" | "bash" => {
+            let command = normalize(call.string("command").unwrap_or(""));
+            let mut preview = first_line(Some(&command));
+            if command.trim().lines().count() > 1 {
+                preview.push_str(" …");
+            }
+            preview
+        }
+        "read" => call.path().to_owned(),
+        "grep" => [
+            call.path().to_owned(),
+            quote(
+                call.string("pattern")
+                    .or_else(|| call.string("query"))
+                    .unwrap_or(""),
+            ),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" "),
+        _ => summarize_input(call.input),
+    }
 }
 
 fn classify(call: Call<'_>) -> Item<'_> {
@@ -948,7 +957,7 @@ fn classify(call: Call<'_>) -> Item<'_> {
             let detail = call.string("skill_name").unwrap_or("").to_owned();
             explore(call, ExploreKind::Skill, "Read skill", detail)
         }
-        "exec" | "bash" => {
+        "exec" | "execute" | "bash" => {
             let command = call.string("command").unwrap_or("").to_owned();
             let output = call.exit_code.filter(|code| *code != 0).and_then(|code| {
                 let note = format!("Command exited with code {code}.");
@@ -999,10 +1008,6 @@ fn classify(call: Call<'_>) -> Item<'_> {
     }
 }
 
-/// A plain read-only command reads as the exploring it is, counting
-/// `ls`, `wc` and `git log` among the files and searches. Anything with shell
-/// operators, redirection, substitution or a second line stays a command:
-/// what it does is no longer one program's.
 fn explore_command(
     command: &str,
     result: Option<&str>,
@@ -1010,9 +1015,8 @@ fn explore_command(
     if command.contains(['|', '&', ';', '<', '>', '`', '$', '(', ')', '{', '}', '\n']) {
         return None;
     }
-    let mut words = command.split_whitespace();
-    let program = words.next().unwrap_or("");
-    let args: Vec<&str> = words.filter(|word| !word.starts_with('-')).collect();
+    let program = command.split_whitespace().next().unwrap_or("");
+    let args = command_args(command);
     match program {
         "ls" | "tree" | "find" | "fd" => {
             let listed = output_lines(result);
@@ -1041,6 +1045,29 @@ fn explore_command(
         )),
         _ => None,
     }
+}
+
+fn command_args(command: &str) -> Vec<&str> {
+    let mut words = command.split_whitespace();
+    let program = words.next().unwrap_or("");
+    let value_flags: &[&str] = match program {
+        "head" | "tail" => &["-n", "-c", "--lines", "--bytes"],
+        _ => &[],
+    };
+    let mut args = Vec::new();
+    let mut skip_value = false;
+    for word in words {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if word.starts_with('-') {
+            skip_value = value_flags.contains(&word);
+            continue;
+        }
+        args.push(word);
+    }
+    args
 }
 
 fn header_spans(items: &[&Item<'_>], sections: &[Section]) -> Vec<Span> {
@@ -1107,7 +1134,6 @@ fn running(members: &[&Item<'_>]) -> bool {
         .any(|item| item.call().state == State::Running)
 }
 
-/// `ran 2 commands`: the verb in the progressive while any member runs.
 fn phrase(key: PhraseKey, members: &[&Item<'_>]) -> Vec<Span> {
     let verb = |past: &'static str, progressive: &'static str| {
         t(if running(members) { progressive } else { past })
@@ -1123,11 +1149,11 @@ fn phrase(key: PhraseKey, members: &[&Item<'_>]) -> Vec<Span> {
         PhraseKey::Search => format!("{} {}", verb("ran", "running"), counted(n, SEARCH)),
         PhraseKey::Skill => format!("{} {}", verb("read", "reading"), counted(n, SKILL)),
         PhraseKey::Explore => {
-            let files = members
+            let files = explore_file_count(members);
+            let pages = members
                 .iter()
-                .filter(|item| item.explore_kind() == Some(ExploreKind::File))
+                .filter(|item| item.explore_kind() == Some(ExploreKind::Page))
                 .count();
-            let pages = n - files;
             let items = match (files, pages) {
                 (0, pages) => counted(pages, WEB_PAGE),
                 (files, 0) => counted(files, FILE),
@@ -1174,36 +1200,113 @@ fn phrase(key: PhraseKey, members: &[&Item<'_>]) -> Vec<Span> {
     vec![span(text, Tone::Text)]
 }
 
-/// `Explored 2 files, 2 searches`: the verb, then the counts muted.
+fn explore_file_paths(members: &[&Item<'_>]) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for item in members {
+        if item.explore_kind() != Some(ExploreKind::File) {
+            continue;
+        }
+        let call = item.call();
+        let path = call.path();
+        if !path.is_empty() {
+            if !paths.iter().any(|seen| seen.as_str() == path) {
+                paths.push(path.to_owned());
+            }
+        } else if matches!(call.name.as_str(), "exec" | "execute" | "bash") {
+            for arg in command_args(call.string("command").unwrap_or("")) {
+                if !paths.iter().any(|seen| seen.as_str() == arg) {
+                    paths.push(arg.to_owned());
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn explore_file_count(members: &[&Item<'_>]) -> usize {
+    let named = explore_file_paths(members).len();
+    let unnamed = members
+        .iter()
+        .filter(|item| item.explore_kind() == Some(ExploreKind::File))
+        .filter(|item| {
+            let call = item.call();
+            call.path().is_empty()
+                && (!matches!(call.name.as_str(), "exec" | "execute" | "bash")
+                    || command_args(call.string("command").unwrap_or("")).is_empty())
+        })
+        .count();
+    named + unnamed
+}
+
+fn explore_file_names(members: &[&Item<'_>]) -> Vec<String> {
+    let paths = explore_file_paths(members);
+    let bases: Vec<&str> = paths.iter().map(|path| base_name(path)).collect();
+    let mut names: Vec<String> = Vec::new();
+    for path in &paths {
+        let base = base_name(path);
+        let name = if bases.iter().filter(|seen| **seen == base).count() > 1 {
+            let parent = path.trim_end_matches('/').rsplit('/').nth(1).unwrap_or("");
+            if parent.is_empty() {
+                base.to_owned()
+            } else {
+                format!("{parent}/{base}")
+            }
+        } else {
+            base.to_owned()
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 fn explore_header(members: &[&Item<'_>]) -> Vec<Span> {
+    explore_spans(members, true)
+}
+
+fn explore_section_header(members: &[&Item<'_>]) -> Vec<Span> {
+    explore_spans(members, false)
+}
+
+fn explore_spans(members: &[&Item<'_>], names: bool) -> Vec<Span> {
     let count = |kind| {
         members
             .iter()
             .filter(|item| item.explore_kind() == Some(kind))
             .count()
     };
+    let files = explore_file_count(members);
     let parts: Vec<String> = [
-        (ExploreKind::File, FILE),
-        (ExploreKind::Page, WEB_PAGE),
-        (ExploreKind::Skill, SKILL),
-        (ExploreKind::Search, SEARCH),
+        (ExploreKind::File, FILE, files),
+        (ExploreKind::Page, WEB_PAGE, count(ExploreKind::Page)),
+        (ExploreKind::Skill, SKILL, count(ExploreKind::Skill)),
+        (ExploreKind::Search, SEARCH, count(ExploreKind::Search)),
     ]
     .into_iter()
-    .filter(|(kind, _)| count(*kind) > 0)
-    .map(|(kind, noun)| counted(count(kind), noun))
+    .filter(|(_, _, total)| *total > 0)
+    .map(|(_, noun, total)| counted(total, noun))
     .collect();
     let verb = if running(members) {
         "Exploring"
     } else {
         "Explored"
     };
-    vec![
+    let mut spans = vec![
         span(t(verb), Tone::Text),
         span(format!(" {}", parts.join(t(", "))), Tone::Muted),
-    ]
+    ];
+    if names {
+        let names = explore_file_names(members);
+        if !names.is_empty() {
+            spans.push(span(" (", Tone::Muted));
+            spans.extend(names.into_iter().map(|name| span(name, Tone::Path)));
+            spans.push(span(")", Tone::Muted));
+        }
+    }
+    spans
 }
 
-/// File paths and total line changes, using `changed` when a write is among them.
 fn edit_header(members: &[&Item<'_>]) -> Vec<Span> {
     let verb = match (all_edits(members), running(members)) {
         (true, false) => "edited",
@@ -1252,21 +1355,37 @@ fn edit_header(members: &[&Item<'_>]) -> Vec<Span> {
     spans
 }
 
-fn append_section(lines: &mut Vec<Line>, section: Section, items: &[&Item<'_>], nested: bool) {
+fn append_section(
+    lines: &mut Vec<Line>,
+    section: Section,
+    items: &[&Item<'_>],
+    nested: bool,
+    headline: Option<&str>,
+) {
     let members: Vec<&Item<'_>> = items
         .iter()
         .copied()
         .filter(|item| item.section() == section)
         .collect();
     match section {
-        Section::Program => {}
+        Section::Program => {
+            for item in &members {
+                if let Some(label) = row_label(item, headline) {
+                    lines.push(header_line(
+                        2,
+                        state_mark(item.call().state),
+                        vec![span(label, Tone::Text)],
+                    ));
+                }
+            }
+        }
         Section::Explore => {
             if nested {
                 let states: Vec<State> = members.iter().map(|i| i.call().state).collect();
                 lines.push(header_line(
                     2,
                     state_mark(group_state(&states)),
-                    explore_header(&members),
+                    explore_section_header(&members),
                 ));
             }
             for item in &members {
@@ -1304,7 +1423,17 @@ fn append_section(lines: &mut Vec<Line>, section: Section, items: &[&Item<'_>], 
         Section::Command => {
             for item in &members {
                 if let Item::Command { call, command } = item {
-                    append_command(lines, call, command);
+                    match row_label(item, headline) {
+                        Some(label) => {
+                            lines.push(header_line(
+                                2,
+                                state_mark(call.state),
+                                vec![span(label, Tone::Text)],
+                            ));
+                            append_command(lines, call, command, 4);
+                        }
+                        None => append_command(lines, call, command, 2),
+                    }
                 }
             }
         }
@@ -1336,14 +1465,13 @@ fn append_section(lines: &mut Vec<Line>, section: Section, items: &[&Item<'_>], 
     }
 }
 
-/// A call to the team: the action and its words; a failure's first line.
-/// A request that started a delegation is drawn as its card.
 fn append_agent(lines: &mut Vec<Line>, call: &Call<'_>, detail: &str) {
     if call.member.is_some() {
         append_card(lines, call, now_ms(), Detail::Expanded);
         return;
     }
-    let mut spans = vec![span(t("Agent"), Tone::Text)];
+    let (lead, detail) = agent_row(call, detail);
+    let mut spans = vec![span(lead, Tone::Text)];
     if !detail.is_empty() {
         spans.push(span(format!(" · {detail}"), Tone::Muted));
     }
@@ -1360,7 +1488,6 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// `<1s`, `42s`, `3m07s`.
 fn elapsed_text(ms: u64) -> String {
     match ms {
         0..1000 => "<1s".to_owned(),
@@ -1369,11 +1496,6 @@ fn elapsed_text(ms: u64) -> String {
     }
 }
 
-/// A delegation card: who took the task, the task, the member's observed
-/// model and activity, the delegation's own state and time, and its result —
-/// or, for a request the server refused before a member existed, that
-/// refusal's own text as the reason. Externally supplied text is sanitized
-/// before it is styled.
 fn append_card(lines: &mut Vec<Line>, call: &Call<'_>, now: u64, detail: Detail) {
     use crate::sanitize::safe;
     let Some(card) = call.member else {
@@ -1514,13 +1636,13 @@ fn append_card(lines: &mut Vec<Line>, call: &Call<'_>, now: u64, detail: Detail)
     });
 }
 
-fn append_command(lines: &mut Vec<Line>, call: &Call<'_>, command: &str) {
+fn append_command(lines: &mut Vec<Line>, call: &Call<'_>, command: &str, indent: usize) {
     let mut spans = highlight_command(command);
     if call.background() {
         spans.push(span(t(" (detached)"), Tone::Muted));
     }
     lines.push(Line {
-        indent: 2,
+        indent,
         mark: Some(match call.state {
             State::Running => Mark::Running,
             State::Failed => Mark::CommandFailed,
@@ -1543,7 +1665,12 @@ fn append_command(lines: &mut Vec<Line>, call: &Call<'_>, command: &str) {
         } else {
             Tone::Muted
         };
-        lines.push(body_line(4, output.join("\n"), tone, Overflow::Tail));
+        lines.push(body_line(
+            indent + 2,
+            output.join("\n"),
+            tone,
+            Overflow::Tail,
+        ));
     }
 }
 
@@ -1605,7 +1732,6 @@ fn append_edit(lines: &mut Vec<Line>, call: &Call<'_>, write: bool, single: bool
     }
 }
 
-/// `Checked on background task` and how the wait ended.
 fn append_check(lines: &mut Vec<Line>, call: &Call<'_>) {
     lines.push(header_line(
         2,
@@ -1622,7 +1748,6 @@ fn append_check(lines: &mut Vec<Line>, call: &Call<'_>) {
     }
 }
 
-/// A tool without a phrase of its own: its label and first argument.
 fn append_tool(lines: &mut Vec<Line>, call: &Call<'_>) {
     let detail = summarize_input(call.input);
     let mut spans = vec![span(capitalize(&call.name), Tone::Text)];
@@ -1635,8 +1760,6 @@ fn append_tool(lines: &mut Vec<Line>, call: &Call<'_>) {
     }
 }
 
-/// The failure's first line under the call. A call the run ended on top of
-/// has no result to quote; its `✗` says enough.
 fn append_error(lines: &mut Vec<Line>, call: &Call<'_>, indent: usize) {
     let text = first_line(call.result);
     if !text.is_empty() {
@@ -1646,7 +1769,6 @@ fn append_error(lines: &mut Vec<Line>, call: &Call<'_>, indent: usize) {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DiffLine {
-    /// The unchanged stretch a hunk skips.
     Gap(usize),
     Line {
         marker: char,
@@ -1656,8 +1778,6 @@ enum DiffLine {
     },
 }
 
-/// The diff as printed: `...` for each skipped stretch, then every hunk
-/// line behind its file line number, changes coloured whole, context plain.
 fn append_diff(lines: &mut Vec<Line>, diff: &[DiffLine], compare: bool) {
     let shown = if diff.len() <= DIFF_MAX_LINES + 1 {
         diff
@@ -1772,9 +1892,6 @@ fn append_diff(lines: &mut Vec<Line>, diff: &[DiffLine], compare: bool) {
     }
 }
 
-/// Every hunk line, context included, each behind its file line number; a gap
-/// opens every hunk. Only hunk bodies are read, so `---`/`+++` inside one are
-/// content.
 fn read_diff_lines(diff: &str) -> Vec<DiffLine> {
     let mut lines = Vec::new();
     let mut numbers: Option<(usize, usize)> = None;
@@ -1812,7 +1929,6 @@ fn post_increment(value: &mut usize) -> usize {
     *value - 1
 }
 
-/// `@@ -a[,b] +c[,d] @@`: the old and new start lines.
 fn hunk_header(line: &str) -> Option<(usize, usize)> {
     let rest = line.strip_prefix("@@ -")?;
     let (old, rest) = rest.split_once(" +")?;
@@ -1887,7 +2003,6 @@ fn section_runs<'b, 'a>(items: &[&'b Item<'a>]) -> Vec<Vec<&'b Item<'a>>> {
     runs
 }
 
-/// A counted noun's `(one, other)` forms, English keys of [`t`].
 type Noun = (&'static str, &'static str);
 
 const FILE: Noun = ("1 file", "{count} files");
@@ -1942,9 +2057,7 @@ fn command_program(command: &str) -> Option<String> {
     }
 }
 
-/// The title that stands for a batch of one card: a command with no child
-/// calls, or a program over the children it collects.
-fn single_card_title(roots: &[&Item<'_>], children: &[&Item<'_>]) -> Option<String> {
+fn single_label(roots: &[&Item<'_>], children: &[&Item<'_>]) -> Option<String> {
     let [item] = roots else {
         return None;
     };
@@ -1955,16 +2068,31 @@ fn single_card_title(roots: &[&Item<'_>], children: &[&Item<'_>]) -> Option<Stri
     }
 }
 
-/// The title in place of the phrase, keeping the counts that follow it.
-fn titled_header(title: &str, header: &[Span]) -> Vec<Span> {
-    let mut spans = vec![span(title.to_owned(), Tone::Text)];
+fn row_label(item: &Item<'_>, headline: Option<&str>) -> Option<String> {
+    if !matches!(item, Item::Command { .. } | Item::Program { .. }) {
+        return None;
+    }
+    item.call()
+        .title()
+        .filter(|label| Some(label.as_str()) != headline)
+}
+
+fn agent_row(call: &Call<'_>, detail: &str) -> (String, String) {
+    match call.agent_name() {
+        Some(name) => (name, call.title().unwrap_or_default()),
+        None => (
+            t("Agent").to_owned(),
+            call.title().unwrap_or_else(|| detail.to_owned()),
+        ),
+    }
+}
+
+fn labelled_header(label: &str, header: &[Span]) -> Vec<Span> {
+    let mut spans = vec![span(label.to_owned(), Tone::Text)];
     spans.extend(header.iter().skip(1).cloned());
     spans
 }
 
-/// Shell words in the roles a highlighter gives them: the program after every
-/// operator bold, flags and quoted strings coloured, operators recessive.
-/// Every character of the command lands in some span.
 fn highlight_command(command: &str) -> Vec<Span> {
     let mut spans = Vec::new();
     let mut expect_program = true;
@@ -2020,8 +2148,6 @@ fn highlight_command(command: &str) -> Vec<Span> {
     spans
 }
 
-/// Length of the shell operator `text` starts with: `2>&1`, `&&`, `||`, `|`,
-/// `;`, `&`, `>`, `>>`, `2>`, `<`.
 fn operator_len(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let digit = bytes[0].is_ascii_digit();
@@ -2041,8 +2167,6 @@ fn normalize(text: &str) -> String {
     crate::sanitize::safe(&text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
-/// The text's lines, trailing blanks trimmed and blank lines at either end
-/// dropped.
 fn output_lines(text: Option<&str>) -> Vec<String> {
     let Some(text) = text else {
         return Vec::new();
@@ -2083,8 +2207,6 @@ fn grep_matches(result: Option<&str>) -> impl Iterator<Item = &str> {
         .map(str::trim)
 }
 
-/// First string among the well-known input keys, else the first string
-/// value, whitespace collapsed.
 fn summarize_input(input: Option<&Value>) -> String {
     let Some(object) = input.and_then(Value::as_object) else {
         return String::new();
@@ -2133,10 +2255,23 @@ fn capitalize(text: &str) -> String {
     }
 }
 
-/// The group's rows at `width`. `spinner` is the glyph of running marks.
-///
-/// Interactive headers show `▸` (collapsed) or `▾` (expanded). Non-interactive
-/// groups have no disclosure markers in any detail mode.
+pub fn activity_label(row: &ViewRow) -> Option<String> {
+    if row.kind != RowKind::ToolCall {
+        return None;
+    }
+    let call = Call::of(row);
+    if let Some(title) = call.title() {
+        return Some(title);
+    }
+    Some(match call.name.as_str() {
+        "read" => t("Reading file").to_owned(),
+        "grep" | "glob" | "websearch" | "web_search" => t("Searching").to_owned(),
+        "edit" | "write" => t("Editing file").to_owned(),
+        "exec" | "bash" | "execute" => t("Running command").to_owned(),
+        _ => t("Running tool").to_owned(),
+    })
+}
+
 pub fn render_group(group: &ToolGroup, width: usize, p: &Palette, spinner: &str) -> Vec<String> {
     lay_out_group(group, width, p, spinner).0
 }
@@ -2164,8 +2299,6 @@ pub fn disclosure_rows(group: &ToolGroup, width: usize, p: &Palette) -> Vec<usiz
         .collect()
 }
 
-/// The nearest enclosing open node and its header row (in group coordinates)
-/// for a detail/body row of an interactive group.
 pub fn body_disclosure_at<'a>(
     group: &'a ToolGroup,
     width: usize,
@@ -2187,7 +2320,6 @@ pub fn body_disclosure_at<'a>(
     Some((node, starts[header]))
 }
 
-/// The delegation a row of the drawn group opens: a member card's line.
 pub fn action_at<'a>(
     group: &'a ToolGroup,
     width: usize,
@@ -2204,7 +2336,6 @@ pub fn action_at<'a>(
     group.lines()[line].action.as_deref()
 }
 
-/// The Session cards a keyboard pick can stop on, in drawing order.
 pub fn card_actions(group: &ToolGroup) -> Vec<&str> {
     let mut actions: Vec<&str> = Vec::new();
     for action in group
@@ -2219,7 +2350,6 @@ pub fn card_actions(group: &ToolGroup) -> Vec<&str> {
     actions
 }
 
-/// Rows `[start, end)` of the drawn group that a card's lines take.
 pub fn card_rows(
     group: &ToolGroup,
     width: usize,
@@ -2238,7 +2368,6 @@ pub fn card_rows(
     Some((starts[first], end))
 }
 
-/// The group's rows and the first row of each of its lines.
 fn lay_out_group(
     group: &ToolGroup,
     width: usize,
@@ -2320,7 +2449,6 @@ fn mark_text(mark: Mark, spinner: &str, p: &Palette) -> String {
     )
 }
 
-/// One grapheme of a row with its tone and width.
 type Cell = (String, Tone, usize);
 
 fn paint_cells(cells: &[Cell], p: &Palette) -> String {
@@ -2362,9 +2490,6 @@ fn paint_cells(cells: &[Cell], p: &Palette) -> String {
     out
 }
 
-/// Spans cut into rows by cell width, laid out only as far as the rows that
-/// will be shown: a command's output can run to megabytes, and its budget is
-/// fifteen rows.
 fn layout(
     spans: &[Span],
     first_width: usize,
@@ -2528,9 +2653,6 @@ fn layout_paths(spans: &[Span], width: usize) -> Vec<Cell> {
     row
 }
 
-/// Source lines of the spans wholly above the last [`TAIL_MAX_ROWS`] rows at
-/// `width`, without laying them out: each line takes its width over the row,
-/// at least one.
 fn hidden_lines(spans: &[Span], width: usize) -> usize {
     let text: String = spans.iter().map(|s| s.text.as_str()).collect();
     let text = normalize(&text);
@@ -2552,7 +2674,6 @@ fn cells_of(text: &str, tone: Tone) -> Vec<Cell> {
         .collect()
 }
 
-/// The row cut to fit `width` with a closing `…`, on grapheme boundaries.
 fn ellipsize(cells: &[Cell], width: usize) -> Vec<Cell> {
     let budget = width.saturating_sub(1);
     let mut used = 0;
@@ -2569,9 +2690,6 @@ fn ellipsize(cells: &[Cell], width: usize) -> Vec<Cell> {
     row
 }
 
-/// Rows of one line: a row breaks at its last space when it has one — the
-/// space itself is dropped — and mid-word only when a word is wider than the
-/// row.
 fn wrap(cells: &[Cell], first_width: usize, rest_width: usize) -> Vec<Vec<Cell>> {
     let mut rows = Vec::new();
     let mut start = 0;

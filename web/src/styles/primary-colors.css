@@ -1,0 +1,16 @@
+:root {
+  --primary: #557f00;
+  --primary-foreground: #182400;
+  --primary-fill: #8ace00;
+  --primary-fill-top: color-mix(in oklab, var(--primary-fill) 88%, white);
+  --primary-fill-hover: color-mix(in oklab, var(--primary-fill) 92%, black);
+  --primary-fill-hover-top: var(--primary-fill);
+  --primary-fill-press: color-mix(in oklab, var(--primary-fill) 84%, black);
+  --primary-ink: #3d5c00;
+  --primary-soft: color-mix(in oklab, var(--primary-fill) 12%, transparent);
+}
+
+.dark {
+  --primary: var(--primary-fill);
+  --primary-ink: #b0e74d;
+}

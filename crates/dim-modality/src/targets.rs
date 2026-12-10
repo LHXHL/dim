@@ -1,12 +1,11 @@
 use crate::{OcrLookup, Reason, catalog_category, engine::Shared, evaluate};
+use dim_agent_capabilities::host::{CancelledFn, call_until_cancelled};
 use dim_agent_capabilities::methods::RpcError;
 use dim_agent_types::ModelId;
-use rutis_bridge::session::{Error as BridgeError, HostDispatch, Reply, Value, arg};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// One operation's target, optionally overriding its configured default.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TargetRequest {
@@ -16,7 +15,6 @@ pub struct TargetRequest {
     pub model: Option<ModelId>,
 }
 
-/// The current target or the snapshot's reasons it cannot be used.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum TargetReply {
@@ -24,16 +22,41 @@ pub enum TargetReply {
     Unavailable { reasons: Vec<Reason> },
 }
 
-/// A malformed target query, failed owner read, cancellation or ended generation.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TargetError {
-    pub code: String,
-    pub message: String,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum TargetError {
+    InvalidParams { message: String },
+    ModalityUnknownOperation { message: String },
+    ModalityFailed { message: String },
+    OperationInterrupted { message: String },
+    ServiceReloading { message: String },
+}
+
+impl TargetError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidParams { .. } => "invalid_params",
+            Self::ModalityUnknownOperation { .. } => "modality_unknown_operation",
+            Self::ModalityFailed { .. } => "modality_failed",
+            Self::OperationInterrupted { .. } => "operation_interrupted",
+            Self::ServiceReloading { .. } => "service_reloading",
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::InvalidParams { message }
+            | Self::ModalityUnknownOperation { message }
+            | Self::ModalityFailed { message }
+            | Self::OperationInterrupted { message }
+            | Self::ServiceReloading { message } => message,
+        }
+    }
 }
 
 impl std::fmt::Display for TargetError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
+        formatter.write_str(self.message())
     }
 }
 
@@ -41,17 +64,22 @@ impl std::error::Error for TargetError {}
 
 impl From<RpcError> for TargetError {
     fn from(error: RpcError) -> Self {
-        Self {
-            code: error
-                .data
-                .expect("Modality owner errors carry an application code")
-                .app_error,
-            message: error.message,
+        let code = error
+            .data
+            .as_ref()
+            .map(|data| data.app_error.as_str())
+            .unwrap_or("");
+        let message = error.message;
+        match code {
+            "invalid_params" => Self::InvalidParams { message },
+            "modality_unknown_operation" => Self::ModalityUnknownOperation { message },
+            "operation_interrupted" => Self::OperationInterrupted { message },
+            "service_reloading" => Self::ServiceReloading { message },
+            _ => Self::ModalityFailed { message },
         }
     }
 }
 
-/// The process `modalityTargets` data face; native and wire reads use the same owner.
 #[derive(Clone)]
 pub struct ModalityTargets {
     shared: Arc<Shared>,
@@ -62,10 +90,7 @@ impl ModalityTargets {
         Self { shared }
     }
 
-    /// Resolves from current Settings and Provider reads without creating a task
-    /// or resolving a credential. An unavailable default never selects another
-    /// model. Cancelling or dropping this read releases only this call's work.
-    pub async fn resolve(
+    async fn resolve_inner(
         &self,
         request: TargetRequest,
         cancel: CancellationToken,
@@ -91,8 +116,7 @@ impl ModalityTargets {
             _ = cancel.cancelled() => return Err(RpcError::interrupted().into()),
             result = evaluate(
                 &self.shared.settings,
-                &self.shared.selectable,
-                &self.shared.selection,
+                &self.shared.model,
                 &self.shared.ctx,
                 self.shared.ocr_helper.as_deref(),
                 &cancel,
@@ -158,42 +182,20 @@ impl ModalityTargets {
     }
 }
 
-impl HostDispatch for ModalityTargets {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({"resolve": "async"}))
-    }
-
-    fn invoke(&self, method: &str, args: Value) -> Reply {
-        if method != "resolve" {
-            return Err(BridgeError::value(format!(
-                "unknown modalityTargets method {method}"
-            )));
-        }
-        let invalid = |message: String| {
-            rutis_bridge::exports::failure("modalityTargets", "invalid_params", message, None)
-        };
-        let args = args.list().map_err(|error| invalid(error.to_string()))?;
-        let [request] = args.as_slice() else {
-            return Err(invalid("resolve expects one request object".into()));
-        };
-        let request: TargetRequest = serde_json::from_value(
-            request
-                .clone()
-                .json()
-                .map_err(|error| invalid(error.to_string()))?,
+#[rutis::service(name = "modalityTargets")]
+impl ModalityTargets {
+    pub async fn resolve(
+        &self,
+        request: TargetRequest,
+        cancelled: CancelledFn,
+    ) -> Result<TargetReply, TargetError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(
+            cancelled,
+            cancel.clone(),
+            self.resolve_inner(request, cancel),
         )
-        .map_err(|error| invalid(error.to_string()))?;
-        let targets = self.clone();
-        Ok(Value::cancellable_future(async move {
-            match targets.resolve(request, CancellationToken::new()).await {
-                Ok(reply) => arg(&reply),
-                Err(error) => Err(rutis_bridge::exports::failure(
-                    "modalityTargets",
-                    &error.code,
-                    error.message,
-                    None,
-                )),
-            }
-        }))
+        .await
     }
 }

@@ -2,7 +2,6 @@ use super::deletion::Store;
 use super::*;
 use dim_agent_runtime::SessionLines;
 
-/// A Session that can open lines through the `branch` tool.
 fn with_branch() -> Value {
     json!({
         "cwd": std::env::temp_dir(),
@@ -11,7 +10,6 @@ fn with_branch() -> Value {
     })
 }
 
-/// `agent.create` for a profile; `model` is `None` for a prompt-only profile.
 async fn profile(client: &mut Client, name: &str, model: Option<(&str, &str)>) -> String {
     let model =
         model.map(|(provider_id, model_id)| json!({"providerId":provider_id,"modelId":model_id}));
@@ -31,7 +29,6 @@ async fn profile(client: &mut Client, name: &str, model: Option<(&str, &str)>) -
     created["result"]["agentId"].as_str().unwrap().to_owned()
 }
 
-/// The profile `session.agent.get` answers for `branch`; `None` when absent.
 async fn adopted(client: &mut Client, session: &str, branch: &str) -> Option<String> {
     let reply = client
         .rpc(
@@ -54,7 +51,6 @@ async fn adopt(client: &mut Client, session: &str, agent: &str) -> Value {
     reply["result"].clone()
 }
 
-/// The last rest point of `branch`, as a cut for a child.
 async fn through(client: &mut Client, session: &str, branch: &str) -> u64 {
     let page = client
         .rpc(
@@ -81,10 +77,6 @@ async fn open_line(client: &mut Client, session: &str, parent: &str, prompt: &st
         .to_owned()
 }
 
-/// #1172: the read answers the profile the branch's configuration was adopted
-/// from — from another client, for a child cut after the adoption but not one
-/// before it, after a restart — and names the existing errors for an ended or
-/// unknown branch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_get_reads_the_adopted_profile_by_branch_and_after_a_restart() {
     let store = Store::new();
@@ -123,7 +115,8 @@ async fn agent_get_reads_the_adopted_profile_by_branch_and_after_a_restart() {
     );
     assert_eq!(
         session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap()
             .unwrap()
             .configuration
@@ -219,8 +212,6 @@ async fn agent_get_reads_the_adopted_profile_by_branch_and_after_a_restart() {
     server.join().await.unwrap();
 }
 
-/// #1172: a preference-only update and a model selection keep the recorded
-/// profile; both replace the model, not the prompt the branch runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_preference_update_and_a_model_selection_keep_the_profile() {
     use dim_agent_capabilities::{

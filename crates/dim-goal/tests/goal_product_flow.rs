@@ -1,8 +1,3 @@
-//! The pinned Node Goal flows (transport_flow/goal.rs) against the native
-//! Goal in the product profile: `serve` with the defaults and
-//! `dim_goal::install`, no TypeScript row. Each flow keeps its scenario and
-//! compares Goal's writes with the literal texts of support/texts.rs byte for
-//! byte.
 use crate::support;
 use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TreeTestExt};
 
@@ -29,7 +24,6 @@ use support::texts;
 use support::*;
 use tokio_util::sync::CancellationToken;
 
-/// Text with `<`, `&`, quotes, an entity-like run and a blank line.
 const SPECIAL: &str = "ship <it> & \"now\"\n\nthen &amp; done";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -95,8 +89,6 @@ async fn goals_on_main_are_isolated_between_loaded_sessions() {
     fixture.close().await;
 }
 
-/// Whether the request is the evaluator's: its prompt carries Goal's
-/// evaluate marker (Pursuit §5).
 fn is_evaluator(request: &ModelRequest) -> bool {
     request.messages.iter().any(|message| {
         matches!(&message.content, MessageContent::Text(text)
@@ -104,7 +96,6 @@ fn is_evaluator(request: &ModelRequest) -> bool {
     })
 }
 
-/// The `count` attribute of a Goal write's marker.
 fn count_of(marker: &str) -> Option<usize> {
     marker
         .split("count=\"")
@@ -115,7 +106,6 @@ fn count_of(marker: &str) -> Option<usize> {
         .ok()
 }
 
-/// The sequence of the newest evaluator conclusion input on `branch`.
 async fn conclusion_sequence(session: &Session, branch: &str) -> u64 {
     branch_events(session, branch, ..)
         .await
@@ -133,7 +123,6 @@ async fn conclusion_sequence(session: &Session, branch: &str) -> u64 {
         .unwrap_or_else(|| panic!("no conclusion input on {branch}"))
 }
 
-/// The `after` attribute of a Goal write's marker.
 fn after_of(marker: &str) -> Option<u64> {
     marker
         .split("after=\"")
@@ -144,7 +133,6 @@ fn after_of(marker: &str) -> Option<u64> {
         .ok()
 }
 
-/// Answers the evaluator's prompt with a DONE conclusion; echoes otherwise.
 struct EvaluatingModel;
 impl ModelDriver for EvaluatingModel {
     fn invoke(
@@ -174,7 +162,6 @@ impl ModelDriver for EvaluatingModel {
     }
 }
 
-/// Holds the evaluator's turn in a long tool wait; echoes otherwise.
 struct WaitingModel;
 impl ModelDriver for WaitingModel {
     fn invoke(
@@ -210,8 +197,6 @@ impl ModelDriver for WaitingModel {
     }
 }
 
-/// Answers the evaluator's first turn without a conclusion and its second
-/// with CONTINUE; echoes otherwise.
 #[derive(Default)]
 struct RevisingModel {
     evaluator_turns: AtomicUsize,
@@ -248,7 +233,6 @@ impl ModelDriver for RevisingModel {
     }
 }
 
-/// Answers the evaluator's turn with BLOCKED; echoes otherwise.
 struct BlockedModel;
 impl ModelDriver for BlockedModel {
     fn invoke(
@@ -278,7 +262,6 @@ impl ModelDriver for BlockedModel {
     }
 }
 
-/// Fails the evaluator's turn; echoes every other request.
 struct FailingEvaluator;
 impl ModelDriver for FailingEvaluator {
     fn invoke(
@@ -294,7 +277,6 @@ impl ModelDriver for FailingEvaluator {
     }
 }
 
-/// Fails a turn whose last operator text is `fail`; echoes otherwise.
 struct FailingModel;
 impl ModelDriver for FailingModel {
     fn invoke(
@@ -321,8 +303,6 @@ async fn goal_continues_to_the_limit_and_stops_on_completion() {
     let mut fixture = Fixture::start().await;
     fixture.set_limit(2).await;
 
-    // Limit (Appendix D 1, 2): set drives a turn; each normal end writes a
-    // continuation until the third decision pauses with `limit`.
     let id = fixture.new_session(&["goal_update", "wait"]).await;
     let session = fixture.agent.get_session(&id).unwrap();
     let sequence = fixture
@@ -373,8 +353,6 @@ async fn goal_continues_to_the_limit_and_stops_on_completion() {
             .contains(r#"kind="state" status="paused" reason="limit""#)),
         "{writes:#?}"
     );
-    // Every model-facing text, byte for byte. The three turns are the set's,
-    // and the two continuations'.
     let ends = turn_ends(&session, "main").await;
     assert_eq!(ends.len(), 3, "three turns: {ends:?}");
     assert_eq!(
@@ -407,8 +385,6 @@ async fn goal_continues_to_the_limit_and_stops_on_completion() {
     );
     assert_goal_tool(&session, "main").await;
 
-    // A child branch cut after the goal starts with none: Goal retires the
-    // inherited keys once (§3.4, Appendix D 7).
     let child = session
         .branch(
             "main".into(),
@@ -441,8 +417,6 @@ async fn goal_continues_to_the_limit_and_stops_on_completion() {
         "the new-branch clear is one retired record"
     );
 
-    // Completion (Appendix D 1): the model's goal_update records `completed`
-    // and no continuation follows it.
     fixture.set_limit(5).await;
     let id = fixture.new_session(&["goal_update", "wait"]).await;
     let session = fixture.agent.get_session(&id).unwrap();
@@ -575,7 +549,6 @@ async fn goal_continues_to_the_limit_and_stops_on_completion() {
         "the record that answers it"
     );
 
-    // The tool's rejection text, and a `blocked` report.
     fixture
         .submit_on(
             &id,
@@ -642,8 +615,6 @@ async fn goal_restore_refolds_without_repeating_decisions() {
         goal_block(&session, "main", r#"op="edit""#).await,
         texts::edit("main", &edited)
     );
-    // The edit is a trigger: its record states the new objective and the
-    // status the goal actually has, still the limit pause.
     let _ = edit;
     wait_goal(
         &session,
@@ -699,9 +670,6 @@ async fn goal_pending_input_and_interrupts() {
     let mut fixture = Fixture::start().await;
     fixture.set_limit(1).await;
 
-    // Appendix D 4: the goal is set while a turn runs, and the operator
-    // queues more input. The turn's end finds Queue input pending, so it
-    // decides nothing; the turn that consumes them decides.
     let id = fixture.new_session(&["goal_update", "wait"]).await;
     let session = fixture.agent.get_session(&id).unwrap();
     fixture
@@ -753,8 +721,6 @@ async fn goal_pending_input_and_interrupts() {
         texts::continuation("main", 1, Some(1), 0, deciding)
     );
 
-    // Appendix D 3: an interrupt after the goal starts pauses it, and no
-    // continuation follows.
     fixture.set_limit(5).await;
     let id = fixture.new_session(&["goal_update", "wait"]).await;
     let session = fixture.agent.get_session(&id).unwrap();
@@ -833,9 +799,6 @@ async fn goal_settings_resume_unload_and_fork() {
     wait_goal(&session, "main", r#"reason="limit""#).await;
     fixture.idle_on(&id, "main").await;
 
-    // Appendix D 11: completed, then resume reopens the goal with the count
-    // restarted. Appendix D 8: read the committed limit at the next decision,
-    // without reloading Goal or waiting for a settings.changed callback.
     fixture.submit_report_on(&id, "completed", "done").await;
     wait_goal(&session, "main", r#"op="completed""#).await;
     fixture.idle_on(&id, "main").await;
@@ -862,8 +825,6 @@ async fn goal_settings_resume_unload_and_fork() {
     );
     fixture.idle_on(&id, "main").await;
 
-    // Appendix D 8: an unloaded Session is restored by a goal method, which
-    // writes.
     assert!(session.unload_if_idle().await.unwrap());
     drop(session);
     fixture.goal_on(&id, "pause", json!({})).await.unwrap();
@@ -871,9 +832,6 @@ async fn goal_settings_resume_unload_and_fork() {
     wait_goal(&session, "main", r#"op="pause" reason="user""#).await;
     fixture.idle_on(&id, "main").await;
 
-    // Appendix D 7: a fork writes `session/forked` after the copied facts.
-    // The forked `main`'s goal starts empty: one start `clear` after that
-    // fact, and no continuation.
     let at = session.sequence("main").unwrap();
     let fork_id = fixture.fork_on(&id, at).await;
     let forked = fixture.agent.get_session(&fork_id).unwrap();
@@ -910,7 +868,6 @@ async fn goal_settings_resume_unload_and_fork() {
     );
     fixture.close().await;
 
-    // Appendix D 8: an assembly without Goal has no goal methods.
     let mut fixture = Fixture::start_without_goal().await;
     let id = fixture.new_session(&[]).await;
     let error = fixture
@@ -1172,9 +1129,6 @@ async fn goal_evaluator_judge_creates_an_evaluator_and_completes_on_done() {
         ),
         "the evaluator's completion"
     );
-    // The conclusion it decides on is one input of one block, and that
-    // block's marker is the report of this evaluation and evaluator
-    // (Pursuit §5).
     let conclusions: Vec<(usize, String)> = branch_events(&session, "main", ..)
         .await
         .unwrap()
@@ -1363,8 +1317,6 @@ async fn goal_evaluator_asks_again_and_continues() {
     let evaluation: u64 = evaluation_of(&session, "main").await.parse().unwrap();
     let child = branch_creates(&session, "main").await[0].1.branch.clone();
 
-    // The first evaluator turn ends without a conclusion: Goal asks again on
-    // the evaluator's own line.
     wait_goal(&session, &child, r#"kind="evaluate-again""#).await;
     let first_end = turn_ends(&session, &child).await[0];
     assert_eq!(
@@ -1373,8 +1325,6 @@ async fn goal_evaluator_asks_again_and_continues() {
         "the evaluator's follow-up"
     );
 
-    // The second ends with CONTINUE: its report decides the evaluation, and
-    // the working branch continues.
     let needle = format!(r#"evaluation="{evaluation}""#);
     wait_goal(&session, "main", &needle).await;
     fixture.idle_on(&id, "main").await;
@@ -1408,7 +1358,6 @@ async fn goal_evaluator_asks_again_and_continues() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn goal_evaluator_blocks_or_fails_the_evaluation() {
-    // An evaluator that reports BLOCKED completes the goal as blocked.
     let mut fixture = Fixture::start_with(Arc::new(BlockedModel)).await;
     fixture.set_limit(5).await;
     let id = fixture.new_session(&["goal_update", "wait"]).await;
@@ -1449,7 +1398,6 @@ async fn goal_evaluator_blocks_or_fails_the_evaluation() {
     );
     fixture.close().await;
 
-    // An evaluator whose turn fails pauses the goal with `evaluation_failed`.
     let mut fixture = Fixture::start_with(Arc::new(FailingEvaluator)).await;
     fixture.set_limit(5).await;
     let id = fixture.new_session(&["goal_update", "wait"]).await;
@@ -1541,7 +1489,6 @@ async fn goal_registers_the_entry_for_the_marker_it_writes() {
     let mut fixture = Fixture::start().await;
     fixture.set_limit(1).await;
 
-    // `session.goal.set` writes the `<dim-goal` input and drives a turn.
     let id = fixture.new_session(&["goal_update", "wait"]).await;
     let session = fixture.agent.get_session(&id).unwrap();
     fixture
@@ -1551,9 +1498,6 @@ async fn goal_registers_the_entry_for_the_marker_it_writes() {
     wait_goal(&session, "main", r#"reason="limit""#).await;
     fixture.idle_on(&id, "main").await;
 
-    // The request that carries the `<dim-goal` input carries the entry too
-    // (A.5.1): the Session part registers it for the Session, so every
-    // branch's System holds it while the row is loaded.
     let request = last_request(&session, "main").await;
     assert!(
         serde_json::to_string(&request.messages)
@@ -1567,8 +1511,6 @@ async fn goal_registers_the_entry_for_the_marker_it_writes() {
     fixture.close().await;
 }
 
-/// Records every request and echoes, so a change's first request can be read
-/// once the branch settles.
 struct RecordingModel {
     requests: Mutex<Vec<Arc<ModelRequest>>>,
 }
@@ -1593,11 +1535,6 @@ impl ModelDriver for RecordingModel {
     }
 }
 
-/// R5: a change and the record that answers it commit as one atomic batch,
-/// the record first, so the change's first turn starts with the record
-/// already ahead of its trigger. `set` on a goal-free branch and `resume`
-/// from paused; twenty runs each, because the guarantee is the order of the
-/// batch's two inputs, not one timing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn goal_a_changes_first_request_holds_its_record_before_the_trigger() {
     let mut runs = 0;
@@ -1628,8 +1565,6 @@ async fn goal_a_changes_first_request_holds_its_record_before_the_trigger() {
                 .unwrap_or_else(|error| panic!("{case} run {run}: {error}"));
             fixture.idle_on(&id, "main").await;
 
-            // The trigger event names itself by submission id; the record the
-            // change wrote names that id in its `trigger` attribute.
             let events = fixture.events("main", sequence - 1).await;
             let trigger = events
                 .iter()
@@ -1681,7 +1616,6 @@ async fn goal_a_changes_first_request_holds_its_record_before_the_trigger() {
     assert_eq!(runs, 40, "every case ran twenty times");
 }
 
-/// The text of a request's messages, as one string: the inputs the model read.
 fn request_text(request: &ModelRequest) -> String {
     request
         .messages
@@ -1694,8 +1628,6 @@ fn request_text(request: &ModelRequest) -> String {
         .join("\n")
 }
 
-/// Records every request; the first holds until the flow releases it, then
-/// asks for the `wait` tool, and the later ones answer with text.
 struct OrderingModel {
     requests: Mutex<Vec<Arc<ModelRequest>>>,
     requests_built: tokio::sync::watch::Sender<usize>,
@@ -1765,8 +1697,6 @@ impl ModelDriver for OrderingModel {
     }
 }
 
-/// Holds the calls whose index is in `hold`; a held call asks for the `wait`
-/// tool once released, and the others answer with text.
 struct ScheduledModel {
     hold: Vec<usize>,
     requests: Mutex<Vec<Arc<ModelRequest>>>,
@@ -1842,10 +1772,6 @@ impl ModelDriver for ScheduledModel {
     }
 }
 
-/// D1/D3: a Queue `set` held behind a running turn is overtaken by an Append
-/// `pause`. The record Goal writes for the pause is the newest state the next
-/// request, the fold and the clients read; the held `set` trigger is consumed
-/// later but states no status, so nothing contradicts the record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn goal_a_queued_set_overtaken_by_a_pause_reads_as_paused_everywhere() {
     let model = Arc::new(OrderingModel::default());
@@ -1859,8 +1785,6 @@ async fn goal_a_queued_set_overtaken_by_a_pause_reads_as_paused_everywhere() {
         .await
         .expect("the first request");
 
-    // The Queue `set` is held while the turn runs; the Append `pause` passes
-    // it and is released at once.
     let set = fixture
         .goal_on(&id, "set", json!({"objective": "ship it"}))
         .await
@@ -1889,8 +1813,6 @@ async fn goal_a_queued_set_overtaken_by_a_pause_reads_as_paused_everywhere() {
         )
     );
 
-    // The request the running turn builds next reads the paused record last,
-    // and the held `set` is not in it.
     model.release.notify_one();
     let mut built = model.requests_built.subscribe();
     tokio::time::timeout(Duration::from_secs(15), built.wait_for(|built| *built >= 2))
@@ -1917,8 +1839,6 @@ async fn goal_a_queued_set_overtaken_by_a_pause_reads_as_paused_everywhere() {
         );
     }
 
-    // The fold and the clients read the same state: one live record, paused,
-    // and the held set's turn end continues nothing.
     fixture.idle_on(&id, "main").await;
     let reply = fixture
         .client
@@ -1942,8 +1862,6 @@ async fn goal_a_queued_set_overtaken_by_a_pause_reads_as_paused_everywhere() {
     fixture.close().await;
 }
 
-/// D3: a compaction inside a turn with a goal active carries the state record
-/// from the compaction baseline, and Goal writes nothing for the compaction.
 #[tokio::test]
 async fn goal_a_compaction_inside_a_turn_carries_the_record_from_the_baseline() {
     let model = Arc::new(ScheduledModel::new(vec![0, 2, 3]));
@@ -1952,8 +1870,6 @@ async fn goal_a_compaction_inside_a_turn_carries_the_record_from_the_baseline() 
     let id = fixture.new_session(&["goal_update", "wait"]).await;
     let session = fixture.agent.get_session(&id).unwrap();
 
-    // Turn 1: the Queue `set` drives it, Goal answers inside it, and the
-    // turn's second request consumes the record.
     let set = fixture
         .goal_on(&id, "set", json!({"objective": "ship it"}))
         .await
@@ -1973,14 +1889,10 @@ async fn goal_a_compaction_inside_a_turn_carries_the_record_from_the_baseline() 
     )
     .await;
     model.release.notify_one();
-    // The turn ends with the record behind it; Goal continues the goal and
-    // turn 2's first request is held.
     tokio::time::timeout(Duration::from_secs(15), model.entered.notified())
         .await
         .expect("the continuation's request");
 
-    // Turn 2 runs whole: the cut is inside it and the record is behind it, so
-    // only the baseline carries the record.
     let step = fixture
         .probe
         .emit("main", EventKind::ContextCompact(ContextCompactData {}));
@@ -2021,8 +1933,6 @@ async fn goal_a_compaction_inside_a_turn_carries_the_record_from_the_baseline() 
         .map(|block| (block.sequence, block.text))
         .collect();
 
-    // The next request of the turn is rendered from the compaction and
-    // carries the snapshot from the baseline, exactly once.
     model.release.notify_one();
     let mut built = model.requests_built.subscribe();
     tokio::time::timeout(Duration::from_secs(15), built.wait_for(|built| *built >= 4))
@@ -2037,7 +1947,6 @@ async fn goal_a_compaction_inside_a_turn_carries_the_record_from_the_baseline() 
         "the record is carried from the baseline once: {request}"
     );
 
-    // Nothing about the compaction is Goal's to answer.
     let after: Vec<(u64, String)> = goal_writes(&session, "main")
         .await
         .into_iter()
@@ -2051,8 +1960,6 @@ async fn goal_a_compaction_inside_a_turn_carries_the_record_from_the_baseline() 
         "every Goal write precedes the compaction: {after:#?}"
     );
 
-    // Turn 2 ends; the limit pauses the goal, and the test closes on a
-    // settled branch.
     model.release.notify_one();
     wait_goal(
         &session,
@@ -2063,8 +1970,6 @@ async fn goal_a_compaction_inside_a_turn_carries_the_record_from_the_baseline() 
     fixture.close().await;
 }
 
-/// D3: every change Goal answers leaves exactly one record, naming the change
-/// it answers, and `session.keys` shows that record as the newest state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn goal_each_change_answers_with_one_newest_state_record() {
     let mut fixture = Fixture::start().await;
@@ -2112,7 +2017,6 @@ async fn goal_each_change_answers_with_one_newest_state_record() {
         assert_eq!(states[0]["text"].as_str(), Some(latest.text.as_str()));
     }
 
-    // The worker's report is a change too, and its record states the result.
     fixture.submit_report_on(&id, "completed", "done").await;
     let report = wait_goal(&session, "main", r#"op="completed""#).await;
     let record = wait_goal(
@@ -2135,7 +2039,6 @@ async fn goal_each_change_answers_with_one_newest_state_record() {
         )
     );
 
-    // The user's clear retires the record; the key holds no live entry after.
     let clear = fixture.goal_on(&id, "clear", json!({})).await.unwrap();
     let clear_trigger = wait_goal(&session, "main", r#"op="clear""#).await;
     let record = wait_goal(
@@ -2165,8 +2068,6 @@ async fn goal_each_change_answers_with_one_newest_state_record() {
     fixture.close().await;
 }
 
-/// §20.22: `session.goal.*` with no `branchId` follows the line the Session's
-/// conversation is on, and a goal on the root is untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_goal_change_without_a_branch_reaches_the_default_branch() {
     let mut fixture = Fixture::start().await;
@@ -2225,9 +2126,6 @@ async fn a_goal_change_without_a_branch_reaches_the_default_branch() {
     fixture.close().await;
 }
 
-/// #1989: Goal decides to continue on the set turn's end, the report's input
-/// and turn commit behind that decision, and the stale continuation is not
-/// written after the request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_continuation_is_not_written_after_the_report_turn_starts() {
     let (model, held) = HeldEvaluator::held();
@@ -2287,8 +2185,6 @@ async fn a_continuation_is_not_written_after_the_report_turn_starts() {
     fixture.close().await;
 }
 
-/// Echoes every turn but keeps the evaluator's answer open, so main's
-/// continuations run while the evaluation is still waiting.
 struct HeldEvaluator(tokio::sync::watch::Receiver<bool>);
 impl HeldEvaluator {
     fn held() -> (Arc<Self>, tokio::sync::watch::Sender<bool>) {
@@ -2330,7 +2226,6 @@ impl ModelDriver for HeldEvaluator {
     }
 }
 
-/// Waits until a turn starts on `main` after `after`.
 async fn wait_turn_start_after(session: &Session, after: u64) {
     wait_facts(session, "main", |events| {
         events

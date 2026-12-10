@@ -2,10 +2,10 @@ use super::*;
 use crate::mcp_identity::ToolIdentities;
 use crate::session_tree::ended_head;
 use crate::tree_protocol as wire;
-use dim_agent_capabilities::host::{SessionFileErrorCode, SessionFiles};
+use dim_agent_capabilities::host::{SessionFileErrorCode, SessionFiles, cancelled_on};
 use dim_agent_capabilities::images::RequestImageBudget;
 use dim_agent_capabilities::input_queue::{
-    CheckInterrupted, SubmitCheckRequest, SubmitChecks, SubmitDecision, SubmitEntry, append_blocks,
+    SubmitCheckAnswer, SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry,
 };
 use dim_agent_capabilities::prompt::Prompt;
 use dim_agent_capabilities::timeline_tree::TimelineTree;
@@ -28,21 +28,26 @@ fn publication_unknown() -> RpcError {
 }
 
 impl Connection {
-    /// Runs the Session's submit checks before writing operator input (Hooks
-    /// A.6.2); `Err` is the error the call answers with.
     async fn submit_check(
         &self,
         rpc: &RpcService,
         session: &Session,
         request: SubmitCheckRequest,
-    ) -> Result<SubmitDecision, RpcError> {
+    ) -> Result<SubmitCheckAnswer, RpcError> {
         let checks = session
             .session_service::<SubmitChecks>()
             .map_err(RpcError::from)?;
         checks
-            .check(&request, &rpc.unloading.child_token())
+            .check(request, cancelled_on(&rpc.unloading.child_token()))
             .await
-            .map_err(|CheckInterrupted| RpcError::reloading())
+            .map_err(|error| match error {
+                SubmitCheckError::Blocked { message } => {
+                    RpcError::app(-32000, "input_blocked", message)
+                }
+                SubmitCheckError::Interrupted { .. } | SubmitCheckError::Closed { .. } => {
+                    RpcError::reloading()
+                }
+            })
     }
 
     pub(super) async fn submit(&self, rpc: &RpcService, params: Submit) -> Result<Reply, RpcError> {
@@ -50,10 +55,6 @@ impl Connection {
             return Err(RpcError::invalid("text and user are mutually exclusive"));
         }
         let session = self.session(rpc, &params.session_id)?;
-        // A request that names no line goes to the line the Session's
-        // conversation is on, read once for everything this call does, and to
-        // the root on a connection whose stream carries the root alone (design
-        // §9, §14, §15, §20.22).
         let branch = match params.branch_id {
             Some(branch) => branch,
             None => self.unnamed_branch(&session).map_err(RpcError::from)?,
@@ -62,7 +63,8 @@ impl Connection {
             .line_ended_aware(&session, &branch)
             .map(|line| line.publication())?;
         let adopted = session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch)?
+            .line(&branch)
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())?
             .and_then(|state| state.configuration);
         let selected = &session.config().model;
         let (provider_id, model_id, metadata, snapshot) = match &adopted {
@@ -94,10 +96,6 @@ impl Connection {
             web_search: params.web_search,
             ..InputMessageData::default()
         };
-        // The checks' contexts are appended to the operator's own content, so
-        // an input that carries none must be refused before the checks run:
-        // otherwise a check's context would be the only content, and the input
-        // it made valid would be written and titled after all.
         data.validate()
             .map_err(|reason| RpcError::from(AgentError::InvalidInput(reason.into())))?;
         if let Some(user) = &data.user {
@@ -234,18 +232,8 @@ impl Connection {
                 },
             )
             .await?;
-        // A warning is the caller's, never the model's: it names work the
-        // checks did not do, and the input is written without it. Version 1
-        // and 2 encodings are frozen, so they carry no warnings.
-        let checked = match checked {
-            SubmitDecision::Block { message } => {
-                return Err(RpcError::app(-32000, "input_blocked", message));
-            }
-            SubmitDecision::Proceed { blocks, warnings } => {
-                append_blocks(&mut data.user, blocks);
-                warnings
-            }
-        };
+        data.user = checked.user;
+        let checked = checked.warnings;
         let written = self
             .line_ended_aware(&session, &branch)?
             .context()
@@ -260,9 +248,6 @@ impl Connection {
                 InputCommit::Existing
             },
         );
-        // A warning describes the write of this call. A resubmission of a
-        // `submissionId` the branch already holds wrote nothing, so it answers
-        // the first input's receipt with none of this attempt's warnings.
         let warnings = match commit {
             InputCommit::Written => checked,
             InputCommit::Existing => Vec::new(),
@@ -333,9 +318,23 @@ impl Connection {
         rpc: &RpcService,
         params: History,
         display: bool,
-        tail: bool,
-        transcript: bool,
+        options: crate::protocol::DisplayOptions,
     ) -> Result<Reply, RpcError> {
+        let crate::protocol::DisplayOptions {
+            tail,
+            transcript,
+            entries,
+        } = options;
+        if let Some(entries) = entries {
+            if !tail || !transcript {
+                return Err(RpcError::invalid("entries requires tail and transcript"));
+            }
+            if !(1..=HISTORY_ENTRY_LIMIT).contains(&entries) {
+                return Err(RpcError::invalid(format!(
+                    "entries must be between 1 and {HISTORY_ENTRY_LIMIT}"
+                )));
+            }
+        }
         if transcript && !tail {
             return Err(RpcError::invalid("transcript requires tail"));
         }
@@ -383,9 +382,7 @@ impl Connection {
         let session = self.session(rpc, &params.session_id)?;
         let branch = params.branch_id.as_deref().expect("validated branchId");
         let line = self.line(&session, branch).ok();
-        let mut dispatched = line.as_ref().map(|line| line.dispatch_watch());
-        // A line that ended between the selection and the read is served at
-        // its fixed head, which only the tree knows.
+        let dispatched = line.as_ref().map(|line| line.dispatch());
         let head = match &line {
             Some(line) => line.sequence(),
             None => ended_head(&session, branch)
@@ -394,7 +391,7 @@ impl Connection {
         };
         let position = dispatched
             .as_ref()
-            .map_or(head, |dispatched| dispatched.borrow().sequence);
+            .map_or(head, |dispatched| dispatched.sequence);
         let through = match params.through {
             Some(through) => {
                 if through > position {
@@ -411,30 +408,31 @@ impl Connection {
         if params.before.is_some_and(|before| before > through) {
             return Err(RpcError::invalid("History cursor exceeds fixed position"));
         }
-        if let Some(dispatched) = &mut dispatched {
-            loop {
-                let state = dispatched.borrow().clone();
-                if let Some(error) = state.failure {
-                    // Dispatch is already faulted. Retrying the read cannot advance it.
-                    return Err(RpcError::from(error).for_failed_read());
-                }
-                if state.sequence >= through {
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    _ = self.closed.cancelled() => return Err(RpcError::wire(-32000, "Connection closed")),
-                    _ = rpc.unloading.cancelled() => return Err(RpcError::reloading()),
-                    changed = dispatched.changed() => {
-                        if changed.is_err() {
-                            // The line ended while the call waited: its stored
-                            // head is complete and a read of it serves that.
-                            let ended = ended_head(&session, branch)
-                                .map_err(RpcError::from_session_read)?;
-                            if ended.is_none() {
-                                return Err(RpcError::closed());
-                            }
-                            break;
+        if let Some(line) = &line
+            && dispatched.as_ref().is_some_and(|dispatched| {
+                dispatched.sequence < through || dispatched.failure.is_some()
+            })
+        {
+            tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => return Err(RpcError::wire(-32000, "Connection closed")),
+                _ = rpc.unloading.cancelled() => return Err(RpcError::reloading()),
+                reached = line.reached(through) => match reached {
+                    Ok(()) => {}
+                    Err(error) => {
+                        if let Some(failure) = line.dispatch().failure {
+                            return Err(
+                                RpcError::from(dim_agent_runtime::AgentError::from(failure))
+                                    .for_failed_read(),
+                            );
+                        }
+                        let ended = ended_head(&session, branch)
+                            .map_err(RpcError::from_session_read)?;
+                        if ended.is_none() {
+                            return Err(
+                                RpcError::from(dim_agent_runtime::AgentError::from(error))
+                                    .for_failed_read(),
+                            );
                         }
                     }
                 }
@@ -453,9 +451,6 @@ impl Connection {
                 }
             };
             let before = params.before.unwrap_or_else(|| through.saturating_add(1));
-            // The line selected above serves the read, also once it is
-            // closing; selecting it again could miss a line that is ending
-            // ([#2227]).
             let open = match ended_head(&session, branch).map_err(RpcError::from_session_read)? {
                 Some(_) => None,
                 None => match &line {
@@ -478,15 +473,12 @@ impl Connection {
                 ),
             };
             let reply = if transcript {
-                display_transcript(&read, branch, before, limit, through).await
+                display_transcript(&read, branch, before, limit, through, entries).await
             } else if tail {
                 display_tail(&read, branch, before, limit, through).await
             } else {
                 window_at(&read, branch, before, limit, through, turn, display).await
             };
-            // The owner is chosen before the read: a line that ends in between
-            // answers `BranchEnded`, and the tree serves the same request at its
-            // fixed head.
             let reply = match reply {
                 Err(error)
                     if error
@@ -501,7 +493,7 @@ impl Connection {
                         self.web_search_input(),
                     );
                     if transcript {
-                        display_transcript(&ended, branch, before, limit, through).await
+                        display_transcript(&ended, branch, before, limit, through, entries).await
                     } else if tail {
                         display_tail(&ended, branch, before, limit, through).await
                     } else {
@@ -588,8 +580,6 @@ impl Connection {
         }
         let session = self.session(rpc, &params.session_id)?;
         let branch = params.branch_id.as_deref().expect("validated branchId");
-        // An ended line is read at its fixed head: the user ended it, and the
-        // archive of it stays readable ([#2227]).
         let head = match self.line(&session, branch) {
             Ok(line) => line.sequence(),
             Err(error) => ended_head(&session, branch)
@@ -683,13 +673,6 @@ impl Connection {
         Ok(Reply::HistoryDetail(encoded))
     }
 
-    /// The branch's live keyed blocks at `through` (keyed-blocks §2.2): the
-    /// newest live block of each key on the branch's own segment, or the
-    /// published head when `through` is absent. A position past the head is
-    /// invalid input, not a clamp: the client's overlay was built from a
-    /// different view of the branch. A serialized reply above
-    /// `REPLY_FRAME_BYTES` fails `keys_too_large` rather than produce a frame
-    /// the transport would drop.
     pub(super) async fn keys(&self, rpc: &RpcService, params: Keys) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
         let branch = params.branch_id.as_deref().expect("validated branchId");
@@ -723,8 +706,6 @@ impl Connection {
             )
             .await
             {
-                // The line ended while the scan ran: the tree serves the same
-                // read at its fixed head (ADR 021 D2).
                 Err(error)
                     if error
                         .data
@@ -780,16 +761,11 @@ impl Connection {
         params: Branches,
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
-        // Feature `testing`: a test holds the read before its snapshot, moves
-        // the default away and ends the former default, then releases it.
         #[cfg(feature = "testing")]
         if let Some(hold) = self.hub.take_branches_hold() {
             hold.entered.notify_one();
             hold.release.notified().await;
         }
-        // The default and the rows come from one tree snapshot: the advertised
-        // default is an open identity in the directory the same answer carries
-        // (design §14).
         let directory = crate::session_tree::directory(&session).map_err(RpcError::from)?;
         Ok(Reply::Branches(wire::BranchesResult {
             branches: directory.lines.into_iter().map(Into::into).collect(),
@@ -816,11 +792,6 @@ impl Connection {
         Ok(Reply::BranchGet(entry))
     }
 
-    /// `session.model.get`: the configuration the requested line adopted at
-    /// that line's own cutoff. An open line answers from its owner; a line
-    /// whose own end is committed, or an explicit earlier cutoff, reads the
-    /// tree's chain at its fixed, published or requested head. The App Server
-    /// owns none of the answer.
     pub(super) async fn model_get(
         &self,
         rpc: &RpcService,
@@ -833,27 +804,19 @@ impl Connection {
             .map_err(RpcError::from)?;
         let live = match params.through {
             Some(_) => None,
-            // A line that committed its own end is closing or ended. Its
-            // closing scope may still hold its owner, and that owner may be
-            // waiting on a publication the close holds back, so this read is
-            // answered from the tree at the published head without replaying
-            // or waiting.
             None if tree.end_committed(branch.clone()).map_err(RpcError::from)? => None,
-            None => match session.service::<Prompt>(&branch) {
+            None => match session
+                .line(&branch)
+                .and_then(|owner| owner.service::<Prompt>())
+            {
                 Ok(prompt) => {
                     match dim_agent_capabilities::prompt::adopted_configuration(&prompt).await {
-                        // The line ended or began closing after the check above:
-                        // its own facts still answer at its fixed head.
                         Err(AgentError::BranchEnded(_))
                         | Err(AgentError::Cancelled(_))
                         | Err(AgentError::Closed(_)) => None,
                         read => Some(read),
                     }
                 }
-                // A line that is ending has already lost its scope when the
-                // parent has not recorded the end yet: its own facts still
-                // answer at its head. An active line that is reloading keeps
-                // its error instead of being answered from the tree.
                 Err(error) => match tree.end_committed(branch.clone()) {
                     Ok(true) => None,
                     _ => return Err(RpcError::from(error)),
@@ -920,10 +883,6 @@ impl Connection {
         Ok(Reply::empty())
     }
 
-    /// The user's entry to the default branch (design §14): the tree admits the
-    /// target and writes one `branch/default` on the root, and this call
-    /// answers the line the Session's conversation is on now. A refusal writes
-    /// nothing, and the tree's own codes reach the client unchanged.
     pub(super) async fn set_default_branch(
         &self,
         rpc: &RpcService,
@@ -992,9 +951,6 @@ impl Connection {
             };
             provider.scoped_connection_owner(&self.id, metadata, false)?;
         }
-        // A blocked prompt creates no branch (Hooks A.6.2). A branch's first
-        // input is built from the prompt alone, so the checks' contexts are
-        // dropped and their warnings ride on the reply.
         let checked = self
             .submit_check(
                 rpc,
@@ -1011,26 +967,11 @@ impl Connection {
                 },
             )
             .await?;
-        let warnings = match checked {
-            SubmitDecision::Block { message } => {
-                return Err(RpcError::app(-32000, "input_blocked", message));
-            }
-            SubmitDecision::Proceed { blocks, warnings } => {
-                if !blocks.is_empty() {
-                    tracing::warn!(
-                        contexts = blocks.len(),
-                        "submit check contexts dropped: a branch's first input is its prompt"
-                    );
-                }
-                // `session.branch_create` is served from protocol v2 on
-                // (`connection.rs`'s `validate_call`), and the v2 encoding is
-                // frozen, so only v3 and later carry the warnings.
-                warnings
-                    .into_iter()
-                    .filter(|_| self.protocol_version() >= 3)
-                    .collect()
-            }
-        };
+        let warnings = checked
+            .warnings
+            .into_iter()
+            .filter(|_| self.protocol_version() >= 3)
+            .collect();
         let tree = crate::session_tree::tree(&session)?;
         let id = tree
             .create(
@@ -1055,8 +996,6 @@ impl Connection {
             .map(|entry| entry.info)
             .map_err(RpcError::from)?;
         let mut branch: wire::BranchInfo = branch.into();
-        // `session.branch_create` is served from v2 on, and the v2 reply
-        // encoding is frozen: only v3 and later carry a title.
         if self.protocol_version() < 3 {
             branch.title = None;
         }
@@ -1064,25 +1003,27 @@ impl Connection {
     }
 }
 
-/// The default page of a `session.history` read without `latestTurn`.
 const HISTORY_PAGE_LIMIT: usize = 256;
-/// The default and largest page of a `latestTurn` read.
+const HISTORY_ENTRY_LIMIT: u32 = 64;
+const DISPLAY_ANCHOR_KINDS: [&str; 13] = [
+    "input/message",
+    "input/withdraw",
+    "input/deleted",
+    "step/model-output-end",
+    "step/tool-result",
+    "turn/end",
+    "exec/ended",
+    "collaboration/result",
+    "branch/create",
+    "branch/create-failed",
+    "branch/end",
+    "branch/ended",
+    "context/compaction",
+];
 const HISTORY_TURN_LIMIT: usize = 4096;
-/// Encoded `ProductEvent` bytes a history reply aims for, in a `latestTurn`
-/// window and in forward paging alike. A Timeline batch is the smallest unit a
-/// page can trim, so a batch above this is returned whole rather than split.
 const HISTORY_TURN_BYTES: usize = 4 * 1024 * 1024;
-/// The largest reply a built-in read may produce: below the transport's
-/// 16 MiB frame, with room for the envelope. The first batch of any history
-/// page above it fails `history_too_large`; a `session.keys` reply above it
-/// fails `keys_too_large`.
 const REPLY_FRAME_BYTES: usize = crate::outbound::MAX_FRAME_BYTES - 64 * 1024;
-/// Facts one page of the `session.keys` scan keeps.
 const KEYS_PAGE: u64 = 256;
-/// The most live keyed blocks one `session.keys` reply carries. The key is
-/// writer-chosen and unchecked (session-access A.2), so the entry count is
-/// bounded here rather than by the producers' key sets; a reply above it
-/// fails `too_many_keys` instead of truncating live state.
 const KEYS_ENTRY_LIMIT: usize = 1024;
 
 fn history_error(error: AgentError) -> RpcError {
@@ -1117,10 +1058,6 @@ fn keys_too_large(bytes: usize) -> RpcError {
     )
 }
 
-/// The newest turn at `through` and the first sequence a window over it
-/// includes (session-history-window §4.2): the turn's start, and the messages
-/// its first request consumed or, when it has yet to take one, the newest
-/// message at or below the start.
 async fn turn_window(
     tree: &TimelineTree,
     branch: &str,
@@ -1322,9 +1259,6 @@ async fn turn_window(
     })
 }
 
-/// Where a history read's facts and batch edges come from: a live line's own
-/// Timeline, through its Session, or an ended line's stored history, through
-/// the tree that owns its fixed head (ADR 021 D2).
 enum HistoryRead<'a> {
     Open(&'a dim_agent_runtime::Line, u32, bool, bool),
     Ended(&'a TimelineTree, u32, bool, bool),
@@ -1362,8 +1296,6 @@ impl HistoryRead<'_> {
     }
 }
 
-/// The latest live blocks in this branch's own segment, excluding deleted inputs.
-/// The opening excludes the inherited prefix and a fork's copied facts.
 async fn scan_keys(
     read: &HistoryRead<'_>,
     branch: &str,
@@ -1577,6 +1509,7 @@ async fn display_transcript(
     before: u64,
     limit: usize,
     through: u64,
+    entries: Option<u32>,
 ) -> Result<wire::HistoryResult, RpcError> {
     let top = before.saturating_sub(1).min(through);
     if top == 0 {
@@ -1595,6 +1528,59 @@ async fn display_transcript(
         },
         values: values.iter().map(|value| (*value).into()).collect(),
     };
+    let mut template = TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from: None,
+        through: Some(top),
+        include_publishing: false,
+        query: QuerySpec {
+            filter: None,
+            select: QuerySelect::Fields {
+                fields: vec!["position.sequence".into()],
+            },
+            group_by: Vec::new(),
+            pick: None,
+            order_by: vec![QueryOrder {
+                key: QueryOrderKey::Position,
+                direction: TimelineQueryDirection::Descending,
+            }],
+        },
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::new(limit as u64).unwrap(),
+            after: None,
+        }),
+    };
+    let mut more = false;
+    if let Some(entries) = entries {
+        let anchor_limit = u64::from(entries) + 1;
+        let mut anchor_query = template.clone();
+        anchor_query.query.filter = Some(kinds(&DISPLAY_ANCHOR_KINDS));
+        anchor_query.page = Some(QueryPage {
+            limit: std::num::NonZeroU64::new(anchor_limit).unwrap(),
+            after: None,
+        });
+        let page = read
+            .read(branch, anchor_query)
+            .await
+            .map_err(history_error)?;
+        let QueryOutput::Rows { rows } = page.result else {
+            unreachable!("entry anchor positions")
+        };
+        if rows.len() == anchor_limit as usize {
+            let [QueryValue::Value { value }] =
+                <[_; 1]>::try_from(rows.into_iter().last().expect("anchor").values)
+                    .expect("one anchor position")
+            else {
+                unreachable!("anchor position value")
+            };
+            let boundary = value.as_u64().expect("anchor event position");
+            template.from = Some(TimelinePosition {
+                branch_id: branch.to_owned(),
+                sequence: boundary + 1,
+            });
+            more = true;
+        }
+    }
     let filters = [
         (
             false,
@@ -1613,6 +1599,7 @@ async fn display_transcript(
                 "step/tool-completed",
                 "step/tool-result",
                 "step/model-output-end",
+                "turn/start",
                 "turn/end",
                 "exec/started",
                 "exec/ended",
@@ -1628,30 +1615,7 @@ async fn display_transcript(
         ),
         (true, kinds(&["context/compaction"])),
     ];
-    let template = TimelineQuery {
-        scope: TimelineQueryScope::Branch,
-        from: None,
-        through: Some(top),
-        include_publishing: false,
-        query: QuerySpec {
-            filter: None,
-            select: QuerySelect::Fields {
-                fields: vec!["position.sequence".into()],
-            },
-            group_by: Vec::new(),
-            pick: None,
-            order_by: vec![QueryOrder {
-                key: QueryOrderKey::Position,
-                direction: dim_agent_runtime::TimelineQueryDirection::Descending,
-            }],
-        },
-        page: Some(QueryPage {
-            limit: std::num::NonZeroU64::new(limit as u64).unwrap(),
-            after: None,
-        }),
-    };
     let mut candidates = std::collections::BTreeMap::new();
-    let mut more = false;
     for (compaction, filter) in filters {
         let mut query = template.clone();
         query.query.filter = Some(filter);
@@ -1822,11 +1786,6 @@ async fn display_tail(
     })
 }
 
-/// The newest events below `before` inside `window_start..=through`
-/// (session-history-window §4.2), read through the loaded line's query or the
-/// tree's stored read. The page ends at the newest batch end at or below
-/// `before - 1` and starts at a batch start; `batch_end` settles both ends
-/// because a query page may begin and end inside an atomic batch (ADR 020 D4).
 async fn window_page(
     read: &HistoryRead<'_>,
     branch: &str,
@@ -1857,8 +1816,6 @@ async fn window_page(
     window_items(read, branch, low, end, display, true, &mut resolver).await
 }
 
-/// The greatest atomic-batch end at or below `top`, searching no lower than
-/// `floor`; `None` when the window holds none.
 async fn batch_end_at_or_below(
     read: &HistoryRead<'_>,
     branch: &str,
@@ -1876,8 +1833,6 @@ async fn batch_end_at_or_below(
     Ok(None)
 }
 
-/// The first sequence of the batch holding `sequence`, searching no lower
-/// than `floor`, which is where a window that begins inside the batch starts.
 async fn batch_start(
     read: &HistoryRead<'_>,
     branch: &str,
@@ -1895,7 +1850,6 @@ async fn batch_start(
     Ok(floor)
 }
 
-/// `low..=end` through the source query.
 async fn window_items(
     read: &HistoryRead<'_>,
     branch: &str,
@@ -2158,15 +2112,12 @@ async fn compaction_items(
     Ok(visible)
 }
 
-/// One event of a history page with its encoded form, built once, and size.
 struct HistoryItem {
     sequence: u64,
     bytes: usize,
     event: Option<Box<serde_json::value::RawValue>>,
 }
 
-/// The page's events as reply items, each visible form encoded once to size it
-/// and carried in that same form.
 fn history_items(
     events: Vec<Arc<AgentEvent>>,
     version: u32,
@@ -2200,18 +2151,17 @@ fn history_items(
     Ok(items)
 }
 
-/// The adopted tool identities at each projected tool event's own sequence:
-/// the last `context/configured` at or before it on the branch chain.
-/// `v2` and earlier project none.
+enum InitialConfig {
+    Unloaded,
+    Loaded(Option<ResolvedConfiguration>),
+}
+
 struct IdentityResolver {
     low: u64,
-    start: Option<ResolvedConfiguration>,
-    loaded: bool,
+    start: InitialConfig,
     resolved: BTreeMap<u64, Option<ResolvedConfiguration>>,
 }
 
-/// One `context/configured` row of the chain: where it sits and what tools it
-/// declares.
 #[derive(Clone)]
 struct ResolvedConfiguration {
     branch: String,
@@ -2223,18 +2173,11 @@ impl IdentityResolver {
     fn new(low: u64) -> Self {
         Self {
             low,
-            start: None,
-            loaded: false,
+            start: InitialConfig::Unloaded,
             resolved: BTreeMap::new(),
         }
     }
 
-    /// Resolves each identity-naming event of one read at its own sequence.
-    /// The configuration adopted at the read's start is read once; a later
-    /// lookup starts from the nearest resolved call and reads at most the one
-    /// configuration row the call adopted. Calls sharing a predecessor reuse
-    /// it, so a gap of hidden configurations never expands a tool table no
-    /// selected call uses.
     async fn resolve(
         &mut self,
         read: &HistoryRead<'_>,
@@ -2252,15 +2195,15 @@ impl IdentityResolver {
         if version < 3 || !read.mcp_identity() || tool_sequences.is_empty() {
             return Ok(HashMap::new());
         }
-        if !self.loaded {
-            self.start = self
+        if matches!(self.start, InitialConfig::Unloaded) {
+            let loaded = self
                 .configuration(
                     read,
                     branch,
                     configured_query(TimelineQueryScope::Chain, branch, None, Some(self.low)),
                 )
                 .await?;
-            self.loaded = true;
+            self.start = InitialConfig::Loaded(loaded);
         }
         for sequence in &tool_sequences {
             if !self.resolved.contains_key(sequence) {
@@ -2277,7 +2220,6 @@ impl IdentityResolver {
         Ok(identities)
     }
 
-    /// The configuration adopted at the read's start, on the branch chain.
     async fn configuration(
         &self,
         read: &HistoryRead<'_>,
@@ -2291,11 +2233,6 @@ impl IdentityResolver {
         Ok(rows.into_iter().next().map(configured_configuration))
     }
 
-    /// The configuration adopted by `sequence`: the nearest resolved call below
-    /// or above it bounds the lookup; a shared predecessor costs no second read.
-    /// A resolved call without a configuration only proves that none existed at
-    /// its position, so the lookup still reads the one adopted between it and
-    /// `sequence`.
     async fn predecessor(
         &self,
         read: &HistoryRead<'_>,
@@ -2334,16 +2271,17 @@ impl IdentityResolver {
         self.first_at_or_before(read, branch, sequence).await
     }
 
-    /// The newest configuration at or before `sequence`, read from the one
-    /// adopted at the read's start when the branch has no configuration after
-    /// it.
     async fn first_at_or_before(
         &self,
         read: &HistoryRead<'_>,
         branch: &str,
         sequence: u64,
     ) -> Result<Option<ResolvedConfiguration>, RpcError> {
-        match &self.start {
+        let start = match &self.start {
+            InitialConfig::Loaded(start) => start.as_ref(),
+            InitialConfig::Unloaded => None,
+        };
+        match start {
             Some(start) if start.branch == branch => Ok(self
                 .branch_between(read, branch, start.sequence, sequence)
                 .await?
@@ -2351,7 +2289,7 @@ impl IdentityResolver {
             _ => Ok(self
                 .branch_through(read, branch, sequence)
                 .await?
-                .or_else(|| self.start.clone())),
+                .or_else(|| start.cloned())),
         }
     }
 
@@ -2501,17 +2439,6 @@ fn names_identity(kind: &EventKind) -> bool {
     )
 }
 
-/// Trims a page to whole batches within `HISTORY_TURN_BYTES`, walking the
-/// batches the reply carries first: newest first for a window, oldest first
-/// for a forward page. The first batch is always kept, and one above
-/// `REPLY_FRAME_BYTES` fails `history_too_large` rather than produce a frame
-/// the transport could drop. A page within the target asks for no batch edge.
-///
-/// The result is a suffix for a newest-first page and a prefix for a forward
-/// one. `items` must be batch-complete at both ends for a forward read and at
-/// its newer end for a window read. The byte budget names the last event that
-/// fits; only the two batches around it are walked, so the store's `batch_end`
-/// is asked for the batch edges the reply needs, not once per event.
 async fn bounded_batches(
     read: &HistoryRead<'_>,
     branch: &str,
@@ -2544,8 +2471,6 @@ async fn bounded_batches(
         ));
     }
     if newest_first {
-        // The smallest start whose suffix fits; then the batch started at or
-        // above it. With no such batch the page starts at its first batch.
         let mut start = items.len();
         let mut bytes = 0;
         for index in (0..items.len()).rev() {
@@ -2565,8 +2490,6 @@ async fn bounded_batches(
         }
         return Ok(first..items.len());
     }
-    // The most events whose prefix fits; then the batch ended at or below
-    // them. Keeping fewer events than the first batch cannot fit starts at it.
     let mut end = 0;
     let mut bytes = 0;
     for item in items {
@@ -2589,8 +2512,6 @@ async fn bounded_batches(
     }
 }
 
-/// The end of the batch that starts at `items[start]`: the first event from
-/// there whose `batch_end` check passes.
 async fn batch_end_from(
     read: &HistoryRead<'_>,
     branch: &str,
@@ -2607,10 +2528,6 @@ async fn batch_end_from(
     }
 }
 
-/// Builds a forward reply: the page's whole batches from its start within the
-/// byte target. A trimmed page is a short page, not the end: `done` is false
-/// and `nextAfter` is its last returned sequence, so the client continues as
-/// it does today.
 async fn forward_page(
     read: &HistoryRead<'_>,
     branch: &str,
@@ -2658,10 +2575,6 @@ async fn forward_page(
     })
 }
 
-/// Builds a newest-first window reply: the newest whole batches within the
-/// event and byte limits. A page within the byte target needs no batch edges
-/// beyond its own ends; a larger one walks batches down from the newest, so
-/// the store's `batch_end` is asked only for the events the trim inspects.
 async fn history_window(
     read: &HistoryRead<'_>,
     branch: &str,
@@ -2684,10 +2597,6 @@ async fn history_window(
     })
 }
 
-/// Where the batch ending at `items[end - 1]` begins. `end - 1` ends a batch;
-/// walking down one event at a time, the batch-end check says whether the
-/// event below starts a batch of its own, and every event above it shares this
-/// one.
 async fn batch_begin(
     read: &HistoryRead<'_>,
     branch: &str,

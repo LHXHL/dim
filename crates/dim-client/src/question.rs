@@ -1,26 +1,3 @@
-//! Questions on the client side (Questions design A.5): which `ask_user`
-//! calls of the attached Session wait for an answer, what they ask, the
-//! `session.question.respond` params of an answer, and what a reply means.
-//! Nothing here reads the terminal or prints, so the line mode in [`line`]
-//! and a full-screen client share it.
-//!
-//! A call waits from its `step/tool-call` until its batch's `step/tool-result`
-//! (the pending-question rule). Events of one branch arrive live and from
-//! `session.history`, in either order and possibly twice, so the projection
-//! reads each event once by its identity:
-//!
-//! ```text
-//! step/tool-call {id: e41, request_id: r1, calls: [ask_user c1]}
-//!     ──> pending (branch, r1, c1)
-//! step/tool-result {call_event_id: e41, request_id: r1, results: [c1]}
-//!     ──> settled: answered or cancelled
-//! the same events again, or the result first ──> no change
-//! ```
-//!
-//! A call id may come back in a later model request, so a call is named by
-//! its branch, the `request_id` of its batch and its call id, both when it
-//! settles and when it is answered.
-
 use crate::RpcError;
 use dim_agent_types::{ToolCallBatchView, ToolCallView, ToolResultData};
 use serde::Deserialize;
@@ -50,17 +27,14 @@ pub struct Choice {
     pub description: Option<String>,
 }
 
-/// A waiting `ask_user` call: answered with its branch, request and call id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
     pub branch_id: String,
-    /// The `request_id` of the call's `step/tool-call`.
     pub request_id: String,
     pub call_id: String,
     pub questions: Vec<Question>,
 }
 
-/// One question's answer: offered labels and, where allowed, typed text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
     pub question_id: String,
@@ -68,8 +42,6 @@ pub struct Answer {
     pub custom: Option<String>,
 }
 
-/// Reads an `ask_user` input as the handler does (A.1). `None`: the handler
-/// rejects it at once, so nothing is asked.
 pub fn parse(input: &Map<String, Value>) -> Option<Vec<Question>> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -126,8 +98,6 @@ pub fn parse(input: &Map<String, Value>) -> Option<Vec<Question>> {
         .collect()
 }
 
-/// `session.question.respond` params: the answers in question order, or a
-/// decline when `answers` is `None`.
 pub fn respond(session_id: &str, call: &Call, answers: Option<&[Answer]>) -> Value {
     let mut params = json!({"sessionId":session_id,"branchId":call.branch_id,
         "requestId":call.request_id,"callId":call.call_id});
@@ -150,17 +120,11 @@ pub fn respond(session_id: &str, call: &Call, answers: Option<&[Answer]>) -> Val
     params
 }
 
-/// What a `session.question.respond` reply means for the prompt (A.3).
 #[derive(Debug, PartialEq)]
 pub enum Reply {
-    /// The waiting call took the answer.
     Accepted,
-    /// Nothing waits under that key: not registered yet, or already settled.
-    /// The batch's `step/tool-result` tells which.
     NotPending,
-    /// The answers do not fit the call's questions; the call keeps waiting.
     Rejected(String),
-    /// Any other failure; the answer may be sent again.
     Failed(String),
 }
 
@@ -180,38 +144,30 @@ pub fn reply(result: &std::result::Result<Value, RpcError>) -> Reply {
     }
 }
 
-/// A call whose batch settled while it was pending.
 #[derive(Debug, PartialEq)]
 pub struct Settled {
     pub call: Call,
-    /// Answered or declined; otherwise cancelled, reloaded or not executed.
     pub answered: bool,
 }
 
-/// The waiting `ask_user` calls of one Session's branches.
 #[derive(Default)]
 pub struct Pending {
     calls: VecDeque<Call>,
-    /// `step/tool-call` events already read, by branch and event id.
     seen: HashSet<(String, String)>,
-    /// Batches whose `step/tool-result` was read, by branch and call event.
     settled: HashSet<(String, String)>,
 }
 
 impl Pending {
-    /// Discards a branch's old inventory before a new fixed-cut read and live merge.
     pub fn clear_branch(&mut self, branch_id: &str) {
         self.calls.retain(|call| call.branch_id != branch_id);
         self.seen.retain(|(branch, _)| branch != branch_id);
         self.settled.retain(|(branch, _)| branch != branch_id);
     }
 
-    /// Waiting calls in arrival order.
     pub fn calls(&self) -> impl Iterator<Item = &Call> {
         self.calls.iter()
     }
 
-    /// Reads one event of `branch_id`, live or from history.
     pub fn event(&mut self, branch_id: &str, event: &Value) -> Vec<Settled> {
         if event["type"] != "step" {
             return Vec::new();
@@ -233,7 +189,6 @@ impl Pending {
         }
     }
 
-    /// The TUI's wire boundary already decoded the batch.
     pub fn asked(
         &mut self,
         branch_id: &str,
@@ -258,7 +213,6 @@ impl Pending {
     }
 
     pub fn answered(&mut self, branch_id: &str, data: &ToolResultData) -> Vec<Settled> {
-        // Results without a call event close calls that were never dispatched.
         let Some(event_id) = &data.call_event_id else {
             return Vec::new();
         };
@@ -281,7 +235,6 @@ impl Pending {
         settled
     }
 
-    /// A successful respond closes this client's prompt before the batch settles.
     pub fn remove(&mut self, call: &Call) {
         if let Some(index) = self.calls.iter().position(|pending| pending == call) {
             self.calls.remove(index);

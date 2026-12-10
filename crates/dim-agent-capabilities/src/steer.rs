@@ -5,16 +5,8 @@ use dim_agent_runtime::{
 use dim_agent_types::*;
 use std::num::NonZeroU64;
 
-/// Reason of the Cancelled terminal written for a request that a steer input
-/// replaced before it had any model output (ADR agent-029 decision 5).
 pub const REPLACED_BY_STEER: &str = "replaced by steer";
 
-/// Folded by the owners of a request's preparation and model call from the
-/// events they consume: the latest `step/model-start` and whether an input
-/// that drives the Loop was applied after it. Such an input is never part of
-/// that request: inputs a request consumes are applied before its
-/// `step/model-start`. A request handed over after such an input was
-/// replaced while its previous owner still held it.
 #[derive(Default)]
 pub(crate) struct SteerMark(Option<(String, bool)>);
 impl SteerMark {
@@ -127,7 +119,6 @@ impl SteerMark {
             _ => {}
         }
     }
-    /// A driving input was applied after `request_id` started.
     pub fn steered(&self, request_id: &str) -> bool {
         matches!(&self.0, Some((request, true)) if request == request_id)
     }

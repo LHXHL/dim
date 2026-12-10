@@ -65,13 +65,11 @@ fn context_read(
     }
 }
 
-/// One page consumed by the context projection, with its chain positions.
 pub(crate) struct ContextPage {
     pub events: Vec<Arc<AgentEvent>>,
     pub positions: Vec<TimelinePosition>,
 }
 
-/// Continuation of one context projection at a fixed cutoff; holds no events.
 pub(crate) struct FoldRead<'a> {
     reads: ContextReads<'a>,
     begin: Option<String>,
@@ -126,7 +124,7 @@ impl<'a> FoldRead<'a> {
             events: Vec::new(),
             positions: Vec::new(),
         };
-        while let Some(page) = self.next(FOLD_PAGE).await? {
+        while let Some(page) = self.next(FOLD_PAGE_EVENTS.get()).await? {
             context.events.extend(page.events);
             context.positions.extend(page.positions);
         }
@@ -219,14 +217,10 @@ impl<'a> FoldRead<'a> {
     }
 }
 
-/// Whether a read could not begin at the resume its checkpoint names: the
-/// store holds no event with that id, so no fact lies after it.
 fn resume_unread(context: &ContextHistory) -> bool {
     context.checkpoint.is_some() && context.events.is_empty()
 }
 
-/// One page split where its branch changes, in read order: a chain page may
-/// hold the end of one branch and the start of the next.
 fn runs<'a>(
     events: &'a [Arc<AgentEvent>],
     positions: &'a [TimelinePosition],
@@ -247,47 +241,28 @@ fn runs<'a>(
     })
 }
 
-/// An ephemeral view of a fixed timeline prefix, never a second history store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryEntry {
-    /// This entry carries the operator content of an adopted input.
     pub operator: bool,
-    /// The per-turn provider web-search switch its input stated, if any.
     pub web_search: Option<bool>,
     pub id: String,
     pub message: Arc<Message>,
     pub tool_context: bool,
-    /// Deterministic state immediately after this entry's source event.
     pub baseline: Arc<[ContextBaselineEntry]>,
-    /// Id of the Timeline event that placed this entry; compaction cuts are
-    /// event ids, so they do not depend on the entry id scheme.
     pub event_id: String,
-    /// Position of that event: the Timeline primary key's two columns.
     pub position: TimelinePosition,
 }
 
-/// A stateless transformation of a fixed event prefix. Implementations must be
-/// deterministic and keep each entry's `source` event.
 pub type RenderHistory = fn(&ContextHistory) -> Result<Vec<HistoryEntry>, String>;
 pub type BuildProjectionCheckpoint =
     fn(&ContextHistory, &str) -> Result<ProjectionCheckpoint, String>;
 pub type EncodeProjectionCheckpoint =
     fn(&RecoverySnapshot, &ProjectionCheckpoint) -> Result<String, String>;
 pub struct HistoryRenderer {
-    /// Explicit readers only; the prepare path always folds with the default
-    /// projection.
     pub render: RenderHistory,
     pub checkpoint: BuildProjectionCheckpoint,
-    /// Identifies the saved projection semantics, independently of store format.
     pub checkpoint_interpreter: &'static str,
-    /// Paired codec owned by the interpreter. The encoder receives snapshot
-    /// identity with empty state; custom formats must override both callbacks.
-    /// Builders are trusted to produce replay-equivalent state. Integrity checks
-    /// detect persisted corruption, not incorrect or malicious trusted producers.
     pub encode_checkpoint: EncodeProjectionCheckpoint,
-    /// Decodes a snapshot given its anchor event, which Timeline has matched
-    /// structurally; the interpreter decides whether the anchor carries the
-    /// state. `None` is a cache miss.
     pub decode_checkpoint: DecodeProjectionCheckpoint,
 }
 pub type DecodeProjectionCheckpoint =
@@ -322,8 +297,6 @@ fn encode_checkpoint(
     .map_err(|error| error.to_string())
 }
 
-/// Accepts only state anchored at its own completed compaction, cut where
-/// the state says, from a preparation boundary before the anchor.
 fn decode_checkpoint(
     snapshot: &RecoverySnapshot,
     anchor: &AgentEvent,
@@ -358,7 +331,77 @@ impl Default for HistoryRenderer {
 }
 
 impl HistoryRenderer {
-    /// Encode optional state only after the final compaction fact is adopted.
+    /// The newest checkpoint this renderer can read at or before `through`,
+    /// from the line itself back through its ancestors.
+    ///
+    /// The timeline returns each segment's newest snapshot with its anchor;
+    /// one this renderer cannot decode, or whose resume point lies outside
+    /// the history before its anchor, is skipped for an older segment.
+    pub async fn checkpoint(
+        &self,
+        timeline: &Timeline,
+        through: u64,
+    ) -> dim_agent_runtime::Result<Option<ProjectionCheckpoint>> {
+        let through = timeline.bound(through)?;
+        let segments: Vec<_> = timeline
+            .ancestors()
+            .into_iter()
+            .chain(std::iter::once((timeline.branch_id(), through)))
+            .collect();
+        for (index, (branch, cut)) in segments.iter().enumerate().rev() {
+            if *cut == 0 {
+                continue;
+            }
+            let Some(anchored) = timeline
+                .snapshot(branch.clone(), *cut, self.checkpoint_interpreter.into())
+                .await?
+            else {
+                continue;
+            };
+            let Some(mut checkpoint) =
+                (self.decode_checkpoint)(&anchored.snapshot, &anchored.anchor)
+            else {
+                continue;
+            };
+            let resume = timeline
+                .query(chain_by_id(
+                    &checkpoint.resume.event_id,
+                    through.min(timeline.sequence()),
+                    QuerySelect::Fields {
+                        fields: vec!["position".into()],
+                    },
+                ))
+                .await?;
+            let QueryOutput::Rows { rows } = resume.result else {
+                unreachable!("field selection returns rows")
+            };
+            if let Some(row) = rows.into_iter().next() {
+                let [QueryValue::Value { value }] = row.values.as_slice() else {
+                    unreachable!("event has a position")
+                };
+                let position: TimelinePosition = serde_json::from_value(value.clone())
+                    .expect("position follows the query contract");
+                checkpoint.resume.branch_id = position.branch_id;
+                checkpoint.resume.sequence = position.sequence;
+            }
+            let Some(resume_index) = segments[..=index]
+                .iter()
+                .position(|(id, _)| *id == checkpoint.resume.branch_id)
+            else {
+                continue;
+            };
+            if checkpoint.resume.sequence == 0
+                || checkpoint.resume.sequence > segments[resume_index].1
+                || (resume_index == index
+                    && checkpoint.resume.sequence >= anchored.snapshot.sequence)
+            {
+                continue;
+            }
+            return Ok(Some(checkpoint));
+        }
+        Ok(None)
+    }
+
     pub fn snapshot(
         &self,
         context: &ContextHistory,
@@ -412,9 +455,6 @@ impl HistoryRenderer {
         Ok(snapshot)
     }
 
-    /// Builds the checkpoint for `retain_from` by folding the fixed prefix up
-    /// to that event, beginning where a usable checkpoint resumes. Used once per
-    /// completed compaction to save its snapshot.
     pub async fn stream_checkpoint(
         &self,
         timeline: &Timeline,
@@ -459,9 +499,7 @@ impl HistoryRenderer {
                     "Compaction cut is outside the branch chain".to_owned(),
                 )
             })?;
-        let checkpoint = timeline
-            .checkpoint(through, self.checkpoint_interpreter, self.decode_checkpoint)
-            .await?;
+        let checkpoint = self.checkpoint(timeline, through).await?;
         let (begin, mut state) = match &checkpoint {
             Some(checkpoint) => {
                 let index = segments
@@ -528,10 +566,6 @@ impl HistoryRenderer {
         })
     }
 
-    /// The context at `through` alone, for readers that inspect events instead
-    /// of rendering them. A checkpoint is validated by rendering it once and
-    /// discarding that render; without one no render is made, and a checkpoint
-    /// that does not apply is a cache miss that yields the full replay.
     pub async fn context(
         &self,
         timeline: &Timeline,
@@ -544,8 +578,6 @@ impl HistoryRenderer {
         self.replay_context(timeline, through).await
     }
 
-    /// The context at `through` from its facts alone: no checkpoint is
-    /// selected, so the fold begins at the chain's start.
     pub async fn replay_context(
         &self,
         timeline: &Timeline,
@@ -554,11 +586,6 @@ impl HistoryRenderer {
         self.fold(timeline, through, None).await
     }
 
-    /// The context at `through` with its rendering, for callers that use it. A
-    /// read renders once: the render that validates a checkpoint is the one
-    /// returned, and without a checkpoint the context is rendered here too. A
-    /// checkpoint that does not apply is a cache miss and yields the full
-    /// replay with its rendering.
     pub async fn rendered_context(
         &self,
         timeline: &Timeline,
@@ -575,27 +602,20 @@ impl HistoryRenderer {
         }
     }
 
-    /// The context at `through` from the checkpoint that applies, if one does.
     async fn read_context_at(
         &self,
         timeline: &Timeline,
         through: u64,
     ) -> dim_agent_runtime::Result<ContextHistory> {
-        let checkpoint = timeline
-            .checkpoint(through, self.checkpoint_interpreter, self.decode_checkpoint)
-            .await?;
+        let checkpoint = self.checkpoint(timeline, through).await?;
         self.fold(timeline, through, checkpoint).await
     }
 
-    /// Whether the checkpoint this read selected applies: it names no resume,
-    /// or the facts after its resume were read and its state renders. An
-    /// interpreter's cache is disposable; the facts it stands for are not.
     fn checkpoint_applies(&self, context: &ContextHistory) -> bool {
         context.checkpoint.is_none()
             || (!context.events.is_empty() && (self.render)(context).is_ok())
     }
 
-    /// The context at `through` from the chain's start with its rendering.
     async fn replayed(
         &self,
         timeline: &Timeline,
@@ -607,12 +627,6 @@ impl HistoryRenderer {
         Ok((context, history))
     }
 
-    /// The facts from where a checkpoint resumes, or from the chain's start
-    /// without one, in pages the projection folds.
-    ///
-    /// A resume on this branch is read from its sequence; one in an ancestor is
-    /// read from the event the checkpoint names, the only start a chain read
-    /// accepts, and an event the store holds no id for leaves the fold empty.
     async fn fold(
         &self,
         timeline: &Timeline,
@@ -637,8 +651,6 @@ impl HistoryRenderer {
         read.collect(checkpoint, ancestry).await
     }
 
-    /// Streams the branch chain in pages and returns only the projection. A
-    /// checkpoint's resume event is where the fold begins.
     pub async fn rendered_stream(
         &self,
         timeline: &Timeline,
@@ -650,10 +662,6 @@ impl HistoryRenderer {
             .map(StreamedFold::into_context)
     }
 
-    /// Extends a previous streamed projection from the same timeline to
-    /// `through` by reading only `(previous.through + 1)..=through`. Falls
-    /// back to a full streamed fold when branch identity, ancestry, sequence
-    /// monotonicity, compaction, or page replay invalidates continuation.
     pub async fn rendered_stream_incremental(
         &self,
         timeline: &Timeline,
@@ -719,9 +727,7 @@ impl HistoryRenderer {
                 "a stream needs a positive batch size".into(),
             ));
         }
-        let checkpoint = timeline
-            .checkpoint(through, self.checkpoint_interpreter, self.decode_checkpoint)
-            .await?;
+        let checkpoint = self.checkpoint(timeline, through).await?;
         let segments = timeline.segments(through)?;
         let mut state = None;
         let mut begin = None;
@@ -838,8 +844,6 @@ impl HistoryRenderer {
     }
 }
 
-/// A streamed branch projection together with the fold state needed to extend
-/// it incrementally to a later sequence on the same branch.
 #[derive(Debug, Clone)]
 pub struct StreamedFold {
     branch: String,
@@ -859,7 +863,6 @@ impl StreamedFold {
     }
 }
 
-/// The projection of a streamed branch. The events are not retained.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamedContext {
     pub history: Vec<HistoryEntry>,
@@ -867,14 +870,11 @@ pub struct StreamedContext {
     pub prompt: Option<PromptReference>,
     pub ancestry: Vec<String>,
     pub compaction: Option<Arc<AgentEvent>>,
-    /// Root first, the segments the stream read.
     pub branches: Vec<String>,
-    /// The position of the cut in effect.
     pub compaction_cut: Option<dim_agent_types::TimelinePosition>,
 }
 
 impl StreamedContext {
-    /// Locates an operator image carried across a cut when the retained suffix contains no operator input.
     pub(crate) async fn pinned_operator(
         &self,
         timeline: &Timeline,
@@ -939,19 +939,19 @@ impl StreamedContext {
 
 impl HistoryRenderer {}
 
-/// One message an input or the projection places, with the in-effect
-/// state it changes: `Some((key, None))` ends a key.
+enum BaselineChange {
+    Set(ContextBaselineEntry),
+    Retire(String),
+}
+
 pub(crate) struct ProjectionEntry {
     operator: bool,
     pub(crate) id: String,
     pub(crate) message: Arc<Message>,
-    /// The per-turn provider web-search switch this input states, when it
-    /// carries the operator's words.
     web_search: Option<bool>,
-    state: Option<(String, Option<ContextBaselineEntry>)>,
+    state: Option<BaselineChange>,
 }
 
-/// Raw blocks in order, then the operator's words; each is one message.
 pub(crate) fn render_input<'a>(
     consumed_id: &'a str,
     input: &'a InputMessageData,
@@ -968,14 +968,15 @@ pub(crate) fn render_input<'a>(
                 id: format!("{consumed_id}:block:{index}"),
                 web_search: None,
                 state: key.as_ref().map(|key| {
-                    (
-                        key.clone(),
-                        (!retire).then(|| ContextBaselineEntry {
+                    if *retire {
+                        BaselineChange::Retire(key.clone())
+                    } else {
+                        BaselineChange::Set(ContextBaselineEntry {
                             key: key.clone(),
                             source_event: consumed_id.to_owned(),
                             message: message.clone(),
-                        }),
-                    )
+                        })
+                    }
                 }),
                 message,
             }
@@ -989,10 +990,8 @@ pub(crate) fn render_input<'a>(
         }))
 }
 
-/// Keeps about `keep` bytes of `text`, half from the start and half from
-/// the end, cut on UTF-8 character boundaries around a marker.
-pub(crate) fn truncate_middle(text: &str, keep: usize) -> String {
-    let half = keep / 2;
+pub(crate) fn truncate_middle(text: &str, keep_bytes: usize) -> String {
+    let half = keep_bytes / 2;
     let mut head = half.min(text.len());
     while !text.is_char_boundary(head) {
         head -= 1;
@@ -1051,13 +1050,10 @@ fn planned(events: &[Arc<AgentEvent>], branch: &str) -> Vec<TimelinePosition> {
         .collect()
 }
 
-/// Verifies that a fixed prefix can be inherited without splitting a causal
-/// model/tool block or leaving a consumed input without its source.
 pub fn validate_history_boundary(events: &[Arc<AgentEvent>], branch: &str) -> Result<(), String> {
     boundary(&replay(events, None, &planned(events, branch))?.state)
 }
 
-/// Every started call has its closing result and no model output is open.
 fn boundary(state: &ProjectionCheckpointState) -> Result<(), String> {
     if !state.open_tools.is_empty() {
         return Err("branch position leaves tool proposals without results".into());
@@ -1080,9 +1076,6 @@ pub struct ProjectedBatch {
     pub compaction: Option<Arc<AgentEvent>>,
 }
 
-/// Projects one contiguous event batch from `initial` without retaining the
-/// events. Callers concatenate `history` and pass `state` to the next batch;
-/// a batch that contains compaction requires a full replay.
 pub fn project_batch(
     events: &[Arc<AgentEvent>],
     initial: Option<&ProjectionCheckpointState>,
@@ -1096,8 +1089,6 @@ pub fn project_batch(
     })
 }
 
-/// Projects one page of a fold, one branch run at a time: the entries it
-/// places and the state after them.
 fn project_page(
     events: &[Arc<AgentEvent>],
     positions: &[TimelinePosition],
@@ -1113,7 +1104,6 @@ fn project_page(
     Ok((history, state.unwrap_or_default()))
 }
 
-/// The last completed compaction in `events`.
 fn completed_compaction(events: &[Arc<AgentEvent>]) -> Option<Arc<AgentEvent>> {
     events
         .iter()
@@ -1182,7 +1172,6 @@ fn replay(
                         data.request_id
                     ));
                 }
-                // Calls close before a later request starts (ADR agent-029).
                 if !open_tools.is_empty() {
                     return Err(format!(
                         "Tool calls {} have no closing result before request {}",
@@ -1260,7 +1249,6 @@ fn replay(
                     open_tools.retain(|id| *id != item.call_id);
                 }
             }
-            // Every call is closed before its turn ends (ADR agent-029).
             EventKind::TurnEnd(data) if !open_tools.is_empty() => {
                 return Err(format!(
                     "Tool calls {} have no closing result before turn {} ends",
@@ -1309,9 +1297,6 @@ fn initial_state(context: &ContextHistory) -> Option<&ProjectionCheckpointState>
         .map(|checkpoint| &checkpoint.state)
 }
 
-/// Compression is a durable fact, not a side effect of selecting a snapshot.
-/// The snapshot resumes before its anchoring fact; the suffix retains every
-/// subsequent compression, including completions without a saved snapshot.
 pub(crate) fn context_compaction(context: &ContextHistory) -> Option<&ContextCompactionData> {
     context
         .events
@@ -1327,9 +1312,6 @@ pub(crate) fn context_compaction(context: &ContextHistory) -> Option<&ContextCom
         })
 }
 
-/// Position of the first entry a cut keeps: the first entry placed by
-/// `retain_from` or a later event of the fixed context. A cut before the
-/// replayed suffix keeps every entry when the resumed state records it.
 pub(crate) fn retained_entry(
     context: &ContextHistory,
     history: &[HistoryEntry],
@@ -1375,8 +1357,6 @@ pub fn project_context_history(context: &ContextHistory) -> Result<Vec<HistoryEn
     Ok(history)
 }
 
-/// The replay rule of every strategy: the stored replacement, the keyed
-/// baseline, then the entries the cut keeps.
 fn segments<'a>(
     compaction: Option<&'a ContextCompactionData>,
     history: &'a [HistoryEntry],
@@ -1395,7 +1375,6 @@ fn segments<'a>(
     }
 }
 
-/// The number of messages the replay rule returns, without building them.
 pub(crate) fn projected_messages_len(
     compaction: Option<&ContextCompactionData>,
     history: &[HistoryEntry],
@@ -1416,7 +1395,6 @@ pub(crate) fn projected_messages(
     messages
 }
 
-/// The replay rule applied to a whole `ContextHistory`.
 pub fn context_messages(context: &ContextHistory, history: &[HistoryEntry]) -> Vec<Arc<Message>> {
     projected_messages(context_compaction(context), history)
 }
@@ -1475,10 +1453,6 @@ pub fn validate_context_boundary(context: &ContextHistory) -> Result<(), String>
     boundary(&replay(&context.events, initial_state(context), &context.positions)?.state)
 }
 
-/// Folds one streamed output event into the parts history builds for that
-/// output: a delta appends to a trailing part of its own kind, a tool call
-/// starts a `ToolUse` part, and `model/content` replaces them all. Other
-/// kinds leave the parts as they are.
 pub fn fold_output_parts(parts: &mut Vec<MessagePart>, kind: &EventKind) -> Result<(), String> {
     match kind {
         EventKind::Thinking(data) => match parts.last_mut() {
@@ -1524,17 +1498,13 @@ pub fn fold_output_parts(parts: &mut Vec<MessagePart>, kind: &EventKind) -> Resu
     Ok(())
 }
 
-/// The event limit one page of a context fold asks for.
-const FOLD_PAGE: u64 = 256;
+const FOLD_PAGE_EVENTS: NonZeroU64 = NonZeroU64::new(256).unwrap();
 
-/// The paged read a context fold takes: one branch's Timeline.
 enum ContextReads<'a> {
     Timeline(&'a Timeline),
 }
 
 impl ContextReads<'_> {
-    /// Locates a cut omitted by the context flags, within this replay's fixed
-    /// suffix. The next projection row places it even across a fork boundary.
     async fn missing_cut(
         &self,
         context: &ContextHistory,
@@ -1604,8 +1574,6 @@ impl ContextReads<'_> {
         Ok(Some((index, row)))
     }
 
-    /// The cut ends an atomic batch, as it must for a branch prefix: batch
-    /// structure is the store's check, not a query (ADR 020 D4).
     async fn batch_end(&self, through: u64) -> dim_agent_runtime::Result<()> {
         match self {
             Self::Timeline(timeline) => timeline.batch_end(through).await,
@@ -1616,12 +1584,6 @@ impl ContextReads<'_> {
             Self::Timeline(timeline) => timeline.query(request).await,
         }
     }
-    /// The latest completed compaction at or below `through`, when its cut is
-    /// one of this branch's own events before the fact that names it. A
-    /// completed compaction's cut is a validated context boundary, so a read
-    /// may start there. A cut that names another branch's event or a later one
-    /// is ignored: a read then replays from the segment start instead of
-    /// folding a tail that never covered `through`.
     async fn cut(&self, through: u64) -> dim_agent_runtime::Result<Option<u64>> {
         if through == 0 {
             return Ok(None);
@@ -1724,13 +1686,11 @@ impl ContextReads<'_> {
                 .expect("position sequence is an unsigned integer")
         }))
     }
-    /// The line's published head, which a cut may not pass.
     fn head(&self) -> dim_agent_runtime::Result<u64> {
         match self {
             Self::Timeline(timeline) => Ok(timeline.sequence()),
         }
     }
-    /// One page of the branch's context events from `from`.
     async fn page(
         &self,
         from: u64,
@@ -1749,7 +1709,7 @@ impl ContextReads<'_> {
                 through,
                 false,
                 QueryPage {
-                    limit: NonZeroU64::new(FOLD_PAGE).unwrap(),
+                    limit: FOLD_PAGE_EVENTS,
                     after: None,
                 },
             ))
@@ -1771,8 +1731,6 @@ impl ContextReads<'_> {
     }
 }
 
-/// Folds one branch's context pages from `start` to `through`. The inner error
-/// is the projection's: the pages alone cannot be folded from that start.
 async fn folded(
     reads: &ContextReads<'_>,
     start: u64,
@@ -1788,7 +1746,7 @@ async fn folded(
             Ok((_, folded)) => state = Some(folded),
             Err(error) => return Ok(Err(error)),
         }
-        if (page.events.len() as u64) < FOLD_PAGE {
+        if (page.events.len() as u64) < FOLD_PAGE_EVENTS.get() {
             break;
         }
         from = page.positions.last().map_or(from, |last| last.sequence + 1);
@@ -1816,25 +1774,6 @@ async fn boundary_at(
     Ok(projection.and_then(|state| boundary(&state)))
 }
 
-/// Verifies that the cut at `through` splits no tool call from its result and
-/// leaves no model output open, folding pages from the branch's last completed
-/// compaction instead of materializing the whole prefix. The outer error is the
-/// cut's (an unknown branch, a cut past the line's head or inside an atomic
-/// batch); the inner one is the verdict [`validate_context_boundary`] returns.
-///
-/// A completed compaction replaces the entries before its `retain_from` from a
-/// validated boundary, so the projection's open calls and output are empty at
-/// that cut and the tail alone gives the state at `through`.
-///
-/// A cut outside this branch's own events (such as one on an ancestor), a cut
-/// at or after the compaction fact that names it, and a cut whose pages cannot
-/// fold on their own (it replaced the input a later `input/consumed` names) are
-/// not resume points here: the fold starts at the branch's segment start
-/// instead, which always replays because the branch's `branch/start` resets
-/// that state. A malformed reference therefore never leaves the tail unread, so
-/// the check cannot accept the empty state of an unfolded prefix. Read errors
-/// are returned as they are; the verdict is the one a replay of the whole prefix
-/// gives.
 pub async fn validate_context_boundary_at(
     timeline: &Timeline,
     through: u64,
@@ -1842,9 +1781,6 @@ pub async fn validate_context_boundary_at(
     boundary_at(ContextReads::Timeline(timeline), through).await
 }
 
-/// Completed output keeps all parts, including an empty assistant message.
-/// Interrupted output discards thinking and omits an empty message. The
-/// provider's replay record is kept only on a completed assistant message.
 pub(crate) fn settled_output_message(
     output: Vec<MessagePart>,
     response_output: Option<ProviderResponseOutput>,
@@ -1908,14 +1844,23 @@ fn apply(
     delivered_state: &mut Vec<ContextBaselineEntry>,
     projection: ProjectionEntry,
 ) {
-    if let Some((key, value)) = projection.state {
-        let position = delivered_state.iter().position(|entry| entry.key == key);
-        match (position, value) {
-            (Some(index), Some(value)) => delivered_state[index] = value,
-            (Some(index), None) => {
-                delivered_state.remove(index);
+    if let Some(change) = projection.state {
+        match change {
+            BaselineChange::Set(value) => {
+                if let Some(index) = delivered_state
+                    .iter()
+                    .position(|entry| entry.key == value.key)
+                {
+                    delivered_state[index] = value;
+                } else {
+                    delivered_state.push(value);
+                }
             }
-            (None, value) => delivered_state.extend(value),
+            BaselineChange::Retire(key) => {
+                if let Some(index) = delivered_state.iter().position(|entry| entry.key == key) {
+                    delivered_state.remove(index);
+                }
+            }
         }
     }
     let mut entry = entry(
@@ -1943,8 +1888,6 @@ pub fn summary_message(summary: &str) -> Message {
     )
 }
 
-/// The digest's one message (ContextCompaction §5.10): one line per entry,
-/// in order, rendered from the record's data and never read back.
 pub fn digest_message(entries: &[ToolEffect], dropped: bool) -> Message {
     let mut lines: Vec<String> = entries.iter().map(digest_line).collect();
     if dropped {
@@ -1959,10 +1902,6 @@ pub fn digest_message(entries: &[ToolEffect], dropped: bool) -> Message {
     )
 }
 
-/// One digest entry: `wrote <path>`, or `ran <status>: <command>` with the
-/// status the latest declaration recorded. The status has a fixed grammar at
-/// the start, so no command text can read as one, and every line terminator
-/// is escaped so that no text can start a line of its own.
 fn digest_line(entry: &ToolEffect) -> String {
     let text = |value: &str| {
         let mut escaped = String::with_capacity(value.len());

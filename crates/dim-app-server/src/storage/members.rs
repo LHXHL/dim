@@ -31,6 +31,11 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     ),
 ];
 
+pub(super) const INDEXES: &[(&str, &str)] = &[(
+    "timeline_member_nodes_by_session",
+    "CREATE INDEX timeline_member_nodes_by_session ON timeline_member_nodes(session_id)",
+)];
+
 struct Terminal {
     kind: &'static str,
     key: &'static [&'static str],
@@ -361,6 +366,7 @@ fn wake_eligible(
     sequence: u64,
     value: &impl Fn(&str) -> Result<QueryValue>,
     tail: &[std::sync::Arc<AgentEvent>],
+    branch_interrupt_column: bool,
 ) -> Result<bool> {
     if !matches!(value("data.status")?, QueryValue::Value { value: Value::String(status) } if status == "completed" || status == "failed")
     {
@@ -379,8 +385,12 @@ fn wake_eligible(
             .map_err(error)?;
         opening = opening.max(position.unwrap_or(0));
     }
-    let mut statement = connection.prepare_cached("SELECT coalesce(max(sequence),0) FROM timeline_events WHERE session_id=?1 AND branch_id=?2 AND kind='stop/interrupt' AND json_extract(body,'$.record.event.data.scope')='branch' AND sequence<=?3")
-        .map_err(error)?;
+    let closing_sql = if branch_interrupt_column {
+        "SELECT coalesce(max(sequence),0) FROM timeline_events WHERE session_id=?1 AND branch_id=?2 AND branch_interrupt=1 AND sequence<=?3"
+    } else {
+        "SELECT coalesce(max(sequence),0) FROM timeline_events WHERE session_id=?1 AND branch_id=?2 AND kind='stop/interrupt' AND json_extract(body,'$.record.event.data.scope')='branch' AND sequence<=?3"
+    };
+    let mut statement = connection.prepare_cached(closing_sql).map_err(error)?;
     let mut closing: i64 = statement
         .query_row(params![session, branch, sequence as i64], |row| row.get(0))
         .map_err(error)?;
@@ -585,9 +595,14 @@ pub(super) fn event(
         event.sequence,
         &|path| event_property(event, branch, path),
         PROFILES,
+        true,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threads schema flag for legacy v61 backfill"
+)]
 fn event_profiles(
     connection: &Connection,
     session: &str,
@@ -596,6 +611,7 @@ fn event_profiles(
     sequence: u64,
     value: &impl Fn(&str) -> Result<QueryValue>,
     profiles: &[Profile],
+    branch_interrupt_column: bool,
 ) -> Result<()> {
     let sequence = i64::try_from(sequence).map_err(error)?;
     let tree = Tree::new(
@@ -607,7 +623,15 @@ fn event_profiles(
     for profile in profiles {
         if profile.origins.contains(&kind) {
             if profile.wake
-                && !wake_eligible(connection, session, branch, sequence as u64, value, &[])?
+                && !wake_eligible(
+                    connection,
+                    session,
+                    branch,
+                    sequence as u64,
+                    value,
+                    &[],
+                    branch_interrupt_column,
+                )?
             {
                 continue;
             }
@@ -734,6 +758,16 @@ fn event_profiles(
     Ok(())
 }
 
+pub(super) fn needs_kind(kind: &str) -> bool {
+    PROFILES.iter().any(|profile| {
+        profile.origins.contains(&kind)
+            || profile
+                .terminals
+                .iter()
+                .any(|terminal| terminal.kind == kind)
+    })
+}
+
 pub(super) fn row(
     connection: &Connection,
     session: &str,
@@ -741,20 +775,22 @@ pub(super) fn row(
     kind: &str,
     encoded: &str,
 ) -> Result<()> {
-    if !PROFILES.iter().any(|profile| {
-        profile.origins.contains(&kind)
-            || profile
-                .terminals
-                .iter()
-                .any(|terminal| terminal.kind == kind)
-    }) {
+    if !needs_kind(kind) {
         return Ok(());
     }
     let super::timeline::Row::Event { record } = serde_json::from_str(encoded).map_err(error)?
     else {
         return Err(error("member origin or terminal has an output encoding"));
     };
-    raw_event(connection, session, branch, kind, &record.event, PROFILES)
+    raw_event(
+        connection,
+        session,
+        branch,
+        kind,
+        &record.event,
+        PROFILES,
+        true,
+    )
 }
 
 fn raw_event(
@@ -764,6 +800,7 @@ fn raw_event(
     kind: &str,
     event: &Value,
     profiles: &[Profile],
+    branch_interrupt_column: bool,
 ) -> Result<()> {
     let sequence = event
         .get("sequence")
@@ -792,6 +829,7 @@ fn raw_event(
             project_property(event, path)
         },
         profiles,
+        branch_interrupt_column,
     )
 }
 
@@ -852,6 +890,7 @@ fn backfill_profiles(connection: &Connection, profiles: &[Profile]) -> Result<()
             &row.get::<_, String>(3).map_err(error)?,
             &record.event,
             profiles,
+            false,
         )?;
     }
     Ok(())
@@ -861,8 +900,6 @@ pub(super) fn backfill(connection: &Connection) -> Result<()> {
     backfill_profiles(connection, &PROFILES[..10])
 }
 
-/// Builds member indexes for imported events inside their insertion transaction.
-/// The Session's fact rows must not already have been indexed.
 pub fn initialize_session_member_index(connection: &Connection, session: &str) -> Result<()> {
     let mut branches = connection
         .prepare("SELECT session_id,branch_id FROM timeline_branches WHERE session_id=?1")
@@ -1441,6 +1478,7 @@ fn candidates_for<'a>(
                         event.sequence,
                         &value,
                         &segment.tail,
+                        true,
                     )?)
                 && (all_groups
                     || groups(profile, &value)?
@@ -1541,7 +1579,7 @@ fn stored_key(
         .key
         .iter()
         .map(|field| match *field {
-            "id" => "json_array('text',event_id)".to_owned(),
+            "id" => "json_array('text',compact_decode_id(uuid_id,event_id))".to_owned(),
             "position.sequence" => "json_array('integer',sequence)".to_owned(),
             field => {
                 let path = format!("$.record.event.{field}");

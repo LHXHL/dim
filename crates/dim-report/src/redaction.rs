@@ -400,7 +400,6 @@ struct Init {
     kept: Vec<String>,
 }
 
-/// Serves a local JSONL pipe. Errors never contain request data.
 pub fn serve(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     let mut lines = input.lines();
     let invalid = || io::Error::other("invalid evidence-redact request");

@@ -439,8 +439,6 @@ async fn migration_retains_unsafe_objects_and_cleans_interrupted_snapshots() {
     }
     let native = Connection::open(target.join("rust/dimcode.sqlite")).unwrap();
     assert_eq!(native.query_row("SELECT count(*) FROM agent_sessions s LEFT JOIN session_catalog c USING(session_id) WHERE c.session_id IS NULL", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
-    // #557: an import records no creation provenance, so the catalogs list
-    // what it stored as `unknown` rather than guessing one.
     assert_eq!(
         native
             .query_row(
@@ -455,8 +453,6 @@ async fn migration_retains_unsafe_objects_and_cleans_interrupted_snapshots() {
             })
             .unwrap()
     );
-    // #1099: the catalog's activity time is the newest activity event on
-    // `main`, or the Session's creation time when there is none.
     assert_eq!(native.query_row("SELECT count(*) FROM session_catalog c WHERE c.updated_at_ms!=COALESCE((SELECT json_extract(e.body,'$.record.event.create_at') FROM timeline_events e WHERE e.session_id=c.session_id AND e.branch_id='main' AND e.kind IN ('input/message','turn/end','branch/create','session/forked') AND NOT (e.kind='input/message' AND json_extract(e.body,'$.record.event.data.user') IS NULL) ORDER BY e.sequence DESC LIMIT 1), (SELECT a.created_at_ms FROM agent_sessions a WHERE a.session_id=c.session_id))", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
     assert_eq!(
         native
@@ -994,6 +990,10 @@ async fn offline_import_reopens_with_unchanged_native_consumers_and_preserves_co
              CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0));
              INSERT INTO agent_sessions(session_id, config, created_at_ms) SELECT session_id, config, created_at_ms FROM sessions_rows;
              DROP TABLE sessions_rows;
+             DROP TABLE timeline_content;
+             CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id));
+             DROP TABLE timeline_snapshots;
+             CREATE TABLE timeline_snapshots (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), interpreter TEXT NOT NULL, event_id TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (session_id, branch_id, interpreter, sequence), FOREIGN KEY (session_id, branch_id, sequence) REFERENCES timeline_events(session_id, branch_id, sequence));
              CREATE TEMP TABLE events_rows AS SELECT session_id, branch_id, sequence, last_sequence, kind, body, event_id FROM timeline_events;
              DROP TABLE timeline_events;
              CREATE TABLE timeline_events (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= sequence), kind TEXT NOT NULL, body TEXT NOT NULL, event_id TEXT, PRIMARY KEY (session_id, branch_id, sequence), FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id));
@@ -1015,7 +1015,7 @@ async fn offline_import_reopens_with_unchanged_native_consumers_and_preserves_co
              DROP TRIGGER timeline_text_delete;
              DROP TABLE timeline_text;
              DROP TABLE timeline_text_fts;
-             DROP TABLE timeline_text_tails;
+             DROP TABLE timeline_text_watermarks;
              DROP TABLE timeline_array_elements;
                  DROP TABLE timeline_output_ids;
              DROP TABLE timeline_member_roots;
@@ -1644,8 +1644,6 @@ async fn migration_writes_supported_provider_settings_accounts_and_schedule_as_n
     root.shutdown().await.unwrap();
 }
 
-/// #951: a legacy entry that does not decode stays in the legacy home and is
-/// recorded on its own, while a decodable entry imports beside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn migration_imports_decodable_mcp_entries_and_records_broken_ones() {
     let directory = tempfile::tempdir().unwrap();
@@ -1709,7 +1707,6 @@ async fn migration_imports_decodable_mcp_entries_and_records_broken_ones() {
     assert!(!stored.to_string().contains(marker));
 }
 
-/// #951: a legacy file whose entries all decode imports exactly as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn migration_imports_a_fully_valid_mcp_file_as_before() {
     let directory = tempfile::tempdir().unwrap();
@@ -1768,8 +1765,6 @@ async fn migration_imports_a_fully_valid_mcp_file_as_before() {
     let stored: Value = serde_json::from_str(&stored).unwrap();
     assert_eq!(stored["mcpServers"], servers);
 }
-/// #953: a `timeout` imports as written, with no unit conversion, and an
-/// invalid value makes only its own entry an import error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn migration_imports_a_tool_call_timeout_as_written_and_rejects_an_invalid_one() {
     let directory = tempfile::tempdir().unwrap();
@@ -1834,8 +1829,6 @@ async fn migration_imports_a_tool_call_timeout_as_written_and_rejects_an_invalid
     assert!(stored["mcpServers"].get("fraction").is_none());
 }
 
-/// #952: a variable reference imports exactly as written; the migrated entry
-/// is user text and expands only when it connects.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn migration_imports_an_entry_with_a_variable_reference_as_written() {
     let directory = tempfile::tempdir().unwrap();
@@ -1898,10 +1891,6 @@ async fn migration_imports_an_entry_with_a_variable_reference_as_written() {
     assert_eq!(stored["mcpServers"], servers);
 }
 
-/// #522: a legacy limit equal to the assumed pair imports as undeclared,
-/// while a typed or `metadata.raw`-declared value imports as a declaration;
-/// the `models` of a `bundled` or `remote` row are listing output, so an
-/// unmarked limit no raw item declares is dropped whatever its value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn migration_declares_only_the_limits_the_source_does() {
     let directory = tempfile::tempdir().unwrap();
@@ -3071,9 +3060,6 @@ fn provider_record(connection: &Connection, id: &str) -> String {
     .unwrap()
 }
 
-/// The import's output as a reviewer reads it: kinds, source times, batches and tags. A write
-/// changes one of them and this test fails; the writer mints the ids, so only their relation is
-/// pinned.
 #[tokio::test]
 async fn the_imported_legacy_session_keeps_its_facts_times_batches_and_tags() {
     let directory = tempfile::tempdir().unwrap();
@@ -3152,8 +3138,6 @@ async fn the_imported_legacy_session_keeps_its_facts_times_batches_and_tags() {
         vec![1, 4, 4, 4, 7, 7, 7, 10, 10, 10, 13, 13, 13, 14, 15, 16]
     );
 
-    // The legacy messages carry the source time; the adapter's own summary and metadata records
-    // are written at import time.
     let source_time = 1_767_225_600_000;
     for row in &rows[4..10] {
         assert_eq!(row.2, source_time, "{} keeps the source time", row.0);
@@ -3175,7 +3159,6 @@ async fn the_imported_legacy_session_keeps_its_facts_times_batches_and_tags() {
     );
     assert!(rows[7].3.contains("legacy-message:tail"), "{}", rows[7].3);
 
-    // The compaction names its own id as the cut it keeps, so a reader can find it.
     let body: String = stored
         .query_row(
             "SELECT body FROM timeline_events WHERE session_id=?1 AND kind='context/compaction'",

@@ -134,7 +134,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "That message has already left the queue." => "Ese mensaje ya ha salido de la cola.",
         "Exported {format}: {path}" => "Exportado {format}: {path}",
-        // tui.rs
         "Enter output / interrupt member · x stop command · Esc close" => {
             "Enter salida / interrumpir miembro · x parar comando · Esc cerrar"
         }
@@ -489,8 +488,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thought" => "Pensado",
         "Thought for {duration}" => "Pensó {duration}",
         "Welcome to DIM {version}!" => "¡Bienvenido a DIM {version}!",
-        "Type / for commands · Ctrl+O for the palette" => {
-            "Escribe / para comandos · Ctrl+O paleta"
+        "Type / for commands · Ctrl+P for the palette" => {
+            "Escribe / para comandos · Ctrl+P paleta"
         }
         "Workspace" => "Área de trabajo",
         "Git branch" => "Rama de Git",
@@ -509,7 +508,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "To resume this session:" => "Para reanudar esta sesión:",
 
-        // commands.rs: descriptions
         "start a new session" => "iniciar nueva sesión",
         "show or set the reasoning effort" => "ver o ajustar esfuerzo de razonamiento",
         "show or set the priority service tier (on|off)" => {
@@ -544,7 +542,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "open settings" => "abrir ajustes",
         "exit" => "salir",
 
-        // composer/palette.rs
         "Default for new sessions in {folder}: {model}" => {
             "Modelo por defecto para sesiones nuevas en {folder}: {model}"
         }
@@ -563,14 +560,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No matches" => "Sin coincidencias",
         " (unavailable)" => " (no disponible)",
 
-        // composer/mod.rs
         "[Text: {preview} ({count} chars)]" => "[Texto: {preview} ({count} caracteres)]",
         "[... {count} lines]" => "[… {count} líneas]",
         "pasted text" => "texto pegado",
 
-        // list_panel.rs
-
-        // settings_panel.rs
         "on" => "sí",
         "off" => "no",
         "Interface" => "Interfaz",
@@ -594,20 +587,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "↑↓ mover · Enter elegir · ←→/Space cambiar · Esc cerrar"
         }
 
-        // language_panel.rs
         "↑↓ preview · Enter save · Esc restore" => {
             "↑↓ vista previa · Enter guardar · Esc restaurar"
         }
         "System default ({locale})" => "Del sistema ({locale})",
 
-        // theme_panel.rs
         "↑↓ preview · Enter apply · Esc cancel" => {
             "↑↓ vista previa · Enter aplicar · Esc cancelar"
         }
         "System" => "Sistema",
         "Could not save the theme: {error}" => "No se pudo guardar el tema: {error}",
 
-        // sessions_panel.rs
         "Sessions" => "Sesiones",
         "Recent sessions unavailable: {error}" => "Sesiones recientes no disponibles: {error}",
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
@@ -633,7 +623,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count}h ago" => "hace {count} h",
         "{count}d ago" => "hace {count} d",
 
-        // models_panel.rs
         "Select a model" => "Elige un modelo",
         "Loading models..." => "Cargando modelos…",
         "No models available. Connect a provider first." => {
@@ -732,7 +721,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Subagent model policy: {error}" => "Política de modelos de subagentes: {error}",
         "drawing diagram… {count} lines" => "dibujando diagrama… {count} líneas",
-        // notify.rs
         "Task complete" => "Tarea completada",
         "Background task finished: {label}" => "Tarea en segundo plano completada: {label}",
         "Background task failed: {label}" => "Tarea en segundo plano fallida: {label}",
@@ -749,7 +737,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Suggestions are paused in this session because offers went unused. Turn them off and on in /settings to resume." => {
             "Las sugerencias están en pausa en esta sesión porque algunas propuestas quedaron sin usar. Desactívalas y vuelve a activarlas en /settings para reanudar."
         }
-        // keys.rs
         "show the key bindings" => "ver atajos de teclado",
         "check for a newer version" => "buscar una versión más reciente",
         "Application keys" => "Atajos de la app",
@@ -762,9 +749,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Empty draft: {keys} steer first queued" => {
             "Borrador vacío: {keys} dirige la primera de la cola a la ejecución"
         }
-        "Ctrl+O or Ctrl+P commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O o Ctrl+P comandos · Esc interrumpir, los mensajes en cola vuelven · Shift+← editar la última en cola"
+        "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+P comandos · Ctrl+O expandir o contraer herramientas y pensamiento · Esc interrumpir, los mensajes en cola vuelven · Shift+← editar la última en cola"
         }
+        "Reading file" => "Leyendo archivo",
+        "Searching" => "Buscando",
+        "Editing file" => "Editando archivo",
+        "Running command" => "Ejecutando comando",
+        "Running tool" => "Ejecutando herramienta",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter interrumpe y envía ya: el borrador y todos los mensajes retenidos como uno solo"
         }
@@ -896,11 +888,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc volver · ↑↓ PgUp PgDn desplazar · Home/End saltar"
         }
-        "Email text only · the purpose choice does not change the saved ZIP" => {
-            "Solo el texto del correo · la finalidad no cambia el ZIP guardado"
-        }
-        "[x] Sensitive values are redacted" => "[x] Los valores sensibles están ocultos",
-        "[ ] Sensitive values are not redacted" => "[ ] Los valores sensibles no están ocultos",
         "[x] Include chat context (redacted)" => "[x] Incluir contexto del chat (oculto)",
         "[x] Include chat context (not redacted)" => "[x] Incluir contexto del chat (sin ocultar)",
         "[ ] Include chat context" => "[ ] Incluir contexto del chat",
@@ -910,10 +897,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] Omitir códigos de error",
         "[x] Omit correlation IDs" => "[x] Omitir IDs de correlación",
         "[ ] Omit correlation IDs" => "[ ] Omitir IDs de correlación",
-        "Save the report ZIP locally" => "Guardar el ZIP del informe localmente",
-        "Open an email draft (saves the ZIP first)" => {
-            "Abrir un borrador de correo (guarda el ZIP antes)"
-        }
+        "Save report ZIP locally" => "Guardar ZIP localmente",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "Incluye versión de la app, sistema, diagnósticos de la sesión y actividad reciente si disponible."
         }
@@ -987,6 +971,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Refresh report plan" => "Actualizar el plan del informe",
         "Report ready" => "Informe listo",
         "Create an error report" => "Crear un informe de error",
+        "More options…" => "Más opciones…",
+        "Collapse extra options" => "Ocultar las demás opciones",
+        "[x] Sensitive values are redacted (off = keep originals for evaluation)" => {
+            "[x] Los valores sensibles están ocultos (desactívalo para conservar los originales al evaluar)"
+        }
+        "[ ] Not redacted — originals kept for evaluation" => {
+            "[ ] Sin ocultar — se conservan los originales para la evaluación"
+        }
+        "Save ZIP + email draft" => "Guardar ZIP + borrador",
+        "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
+            "Los valores sensibles se ocultan automáticamente; el informe se genera en tu equipo y no se envía nada hasta que decidas compartirlo."
+        }
+        "The email draft is for investigating this issue only." => {
+            "El borrador de correo es solo para investigar este problema."
+        }
+        "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
+            "El ocultamiento está desactivado — se conservan los originales para la evaluación; no se envía nada hasta que decidas compartirlo."
+        }
         "Create a session report" => "Crear un informe de la sesión",
         "Resetting {field}; the old text is kept in {path}" => {
             "Restableciendo {field}; el texto antiguo se conserva en {path}"
@@ -1034,20 +1036,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Email unavailable without matching plan and ZIP previews." => {
             "El correo no está disponible sin vistas previas coincidentes del plan y del ZIP."
         }
-        "(o) Investigation only" => "(o) Solo investigación",
-        "( ) Investigation only" => "( ) Solo investigación",
-        "(o) Allow team-internal regression testing" => {
-            "(o) Permitir pruebas de regresión internas del equipo"
-        }
-        "( ) Allow team-internal regression testing" => {
-            "( ) Permitir pruebas de regresión internas del equipo"
-        }
         "Preview report files" => "Vista previa de los archivos del informe",
         "Email is for investigating this report only, not regression testing." => {
             "El correo solo sirve para investigar este informe, no para pruebas de regresión."
-        }
-        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
-            "Este ZIP puede usarse para pruebas de regresión internas del equipo. No se compartirá con proveedores externos, no se usará para entrenamiento ni se publicará."
         }
         "Open email draft" => "Abrir borrador de correo",
         "Email details" => "Datos del correo",

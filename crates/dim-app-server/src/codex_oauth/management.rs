@@ -1,4 +1,3 @@
-//! Codex OAuth account wire boundary.
 use super::OpenAICodexOAuthService;
 use crate::{
     managed_provider::management::{
@@ -26,7 +25,8 @@ pub(super) fn provide(
     methods: &ManagementMethods,
     oauth: Arc<OpenAICodexOAuthService>,
 ) -> Result<(), Error> {
-    methods.register(
+    ManagementMethods::register_handler(
+        methods,
         ctx,
         "account.codex",
         [

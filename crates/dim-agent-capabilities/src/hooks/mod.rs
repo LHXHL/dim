@@ -1,10 +1,3 @@
-//! Hooks: the documents, their sources and the commands they run
-//! (`docs/design/plugins/Hooks.md`).
-//!
-//! This module holds what both owners need: the document format and its
-//! validation, the effective catalog of one hook point, and the Session port
-//! that reads the sources. The configuration owner is HooksSettings in App
-//! Server; it registers the documents and binds [`HookSourcesHost`].
 pub mod document;
 mod runner;
 mod sources;
@@ -21,8 +14,6 @@ pub use sources::{
     NoHookSources, ReadHookSources,
 };
 
-/// The settle signal flow tests wait on before an unload. Feature `testing`
-/// only: a production build has no watch, no event and no state cell.
 #[cfg(feature = "testing")]
 pub mod testing {
     use super::runner::HookResult;
@@ -33,19 +24,12 @@ pub mod testing {
     };
     use tokio::sync::oneshot;
     type Watch = (PathBuf, String, oneshot::Sender<String>);
-    /// The watches armed for a run, by working directory and handler source:
-    /// the tests of one process run in parallel, so the key is what tells
-    /// them apart.
     static WATCHES: Mutex<Vec<Watch>> = Mutex::new(Vec::new());
 
-    /// Waits for the runner to take one run's result.
     pub struct SettledRun {
         settled: oneshot::Receiver<String>,
     }
     impl SettledRun {
-        /// Resolves with the run's reason once the runner has taken its
-        /// result. The runner has taken this run's result: an unload after
-        /// this cannot replace it.
         pub async fn settled(&mut self) -> String {
             (&mut self.settled)
                 .await
@@ -53,7 +37,6 @@ pub mod testing {
         }
     }
 
-    /// Watches the next `source` run in the Session working in `cwd`.
     pub fn watch_settled(cwd: &Path, source: &str) -> SettledRun {
         let (settle, settled) = oneshot::channel();
         WATCHES.lock().unwrap().push((
@@ -64,8 +47,6 @@ pub mod testing {
         SettledRun { settled }
     }
 
-    /// Settles the watch armed for this run, if there is one; a watch whose
-    /// run never reaches this point never resolves.
     pub(super) fn settle(cwd: &Path, source: &HookSourceId, result: &HookResult) {
         let Ok(cwd) = cwd.canonicalize() else {
             return;
@@ -89,7 +70,6 @@ pub mod testing {
     }
 }
 
-/// Registers the Hooks parts in every Session and branch.
 pub fn install(builder: &mut dim_agent_runtime::AgentBuilder) {
     crate::register_names(builder);
     builder.require_feature(

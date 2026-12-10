@@ -1,4 +1,3 @@
-//! Authenticated Windows pipe transport for clients without native handle access.
 use std::io::{self, Write};
 
 pub fn run(name: &str) -> io::Result<()> {

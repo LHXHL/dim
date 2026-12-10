@@ -3,8 +3,6 @@ use dim_agent_types::{AgentEvent, TimelinePosition};
 use serde::{Serialize, Serializer, ser};
 use serde_json::Value;
 
-/// Projects one public event property without serializing unrelated data.
-/// The caller validates the path as part of the query contract.
 pub fn event_property(event: &AgentEvent, branch_id: &str, path: &str) -> Result<QueryValue> {
     let value = match path {
         "kind" => QueryValue::Value {
@@ -54,13 +52,10 @@ pub fn event_property(event: &AgentEvent, branch_id: &str, path: &str) -> Result
     Ok(value)
 }
 
-/// Projects fields from a typed value, preserving absent fields and array positions.
-/// An empty path selects the value itself; only selected values are serialized.
 pub fn project_property(value: &impl Serialize, path: &str) -> Result<QueryValue> {
     select(value, path).map_err(|error| AgentError::fault("event property", error.to_string()))
 }
 
-/// Checks a validated event property path without serializing the property's value.
 pub fn event_property_present(event: &AgentEvent, path: &str) -> Result<bool> {
     if path.starts_with("tags[") {
         return select_mode(&event.tags, &path[4..], Leaf::Presence)

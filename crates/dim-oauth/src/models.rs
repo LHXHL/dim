@@ -1,5 +1,3 @@
-//! Projects the relay's `/v1/models?type=dim` list into catalog models. Server
-//! metadata wins; the bundled catalog fills what the server omits.
 use crate::http::{Body, MAX_SAFE_INTEGER, text};
 use dim_agent_capabilities::host::ModelProtocol;
 use dim_app_server::{
@@ -18,7 +16,6 @@ type Object = Map<String, Value>;
 
 const PROVIDER_ID: &str = crate::PROVIDER_ID;
 const INVALID: ManagedError = ManagedError::InvalidResponse;
-/// Reasoning switches for relay models whose upstream default is on.
 const REASONING_OFF: &str = r#"{"deepseek-v4-flash":{"kind":"chat_template_kwargs","keys":["thinking","enable_thinking"]},"deepseek-v4-pro":{"kind":"chat_template_kwargs","keys":["thinking","enable_thinking"]}}"#;
 
 fn object(value: Option<&Value>) -> Object {
@@ -57,7 +54,6 @@ fn safe_positive(value: Option<&Value>) -> Option<u64> {
         .and_then(Value::as_u64)
         .filter(|n| (1..=MAX_SAFE_INTEGER).contains(n))
 }
-/// The id forms used to match bundled metadata.
 fn variants(id: &str) -> Vec<String> {
     static SEPARATORS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[_:\s]+").unwrap());
     let lower = id.trim().to_lowercase();
@@ -291,8 +287,6 @@ fn apply_dim_rules(entry: &mut Object, explicit_context: bool) {
     let ids = variants(entry["modelId"].as_str().unwrap_or_default());
     if !explicit_context && ids.iter().any(|id| GPT5.is_match(id)) {
         entry["capabilities"]["contextWindow"] = json!(258000);
-        // The managed catalog declares this value itself, so a later format
-        // upgrade keeps it as a declaration.
         if let Some(fields) = entry
             .get_mut("metadata")
             .and_then(|metadata| metadata.get_mut("capabilityOverrideFields"))
@@ -348,11 +342,6 @@ fn project(
     let declared = object(input.get("capabilities"));
     let limit = object(input.get("limit"));
     let raw_metadata = object(input.get("raw"));
-    // The relay list is read before the account's record exists, so nothing
-    // here states a prefix or an alias: the record's own statements apply
-    // when it serves the models, through the provider's one derivation.
-    // The kind is read before the lookup, so the lookup and the published
-    // `type` both answer from the values that `type` is read from.
     let listed = label(input.get("type")).or(label(raw_metadata.get("type")));
     let image_override = input.get("imageGeneration") == Some(&json!(true))
         && !input.contains_key("modalityCapabilities");
@@ -415,8 +404,6 @@ fn project(
         ))
     });
     let found_limit = |key: &str| found_caps.as_ref().and_then(|c| c.get(key)).cloned();
-    // A limit the relay neither declares nor the bundled catalog supplies
-    // stays absent; the model is then listed as undeclared, never given one.
     for (key, declared) in [("contextWindow", context), ("maxOutputTokens", output)] {
         if let Some(declared) = declared {
             caps.insert(key.into(), Value::from(declared));
@@ -483,7 +470,6 @@ fn project(
         .and_then(Value::as_str)
         .filter(|s| matches!(*s, "active" | "beta" | "deprecated" | "unavailable"))
         .unwrap_or("active");
-    // Publish only known non-secret metadata, never the unfiltered relay response.
     let mut model_raw = found_raw;
     model_raw.extend([
         ("id".into(), json!(id)),
@@ -529,7 +515,6 @@ fn project(
     if image_override {
         model_raw.insert("type".into(), json!("image-generation"));
     }
-    // Missing or empty output metadata is unspecified; text may coexist with other outputs.
     let output_modalities: Vec<String> = strings(object(model_raw.get("modalities")).get("output"))
         .into_iter()
         .map(|v| v.trim().to_lowercase())
@@ -538,7 +523,6 @@ fn project(
     let actions = present(model_raw.get("modalityCapabilities"))
         .or(present(model_raw.get("modality_capabilities")))
         .cloned();
-    // Explicit image policy wins; otherwise image output identifies an image-generation resource.
     let image_generation = match model_raw.get("imageGeneration") {
         Some(Value::Bool(b)) => *b,
         _ => match &actions {
@@ -558,9 +542,6 @@ fn project(
             .any(|v| v != "chat")
         || strings(actions.as_ref()).iter().any(|v| v != "chat")
         || (!output_modalities.is_empty() && !output_modalities.iter().any(|m| m == "text"));
-    // The server's status wins over the kind: a media model the relay marks
-    // unavailable serves no use at all, while the chat-kind reason leaves a
-    // non-conversational use open.
     let mut unavailable_reason = if route.is_none() {
         Some("unsupported_endpoint")
     } else if status == "unavailable" {

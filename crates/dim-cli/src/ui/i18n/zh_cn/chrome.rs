@@ -433,7 +433,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thought" => "已思考",
         "Thought for {duration}" => "已思考 {duration}",
         "Welcome to DIM {version}!" => "欢迎使用 DIM {version}！",
-        "Type / for commands · Ctrl+O for the palette" => "输入 / 查看命令 · Ctrl+O 打开命令面板",
+        "Type / for commands · Ctrl+P for the palette" => "输入 / 查看命令 · Ctrl+P 打开命令面板",
         "Workspace" => "工作区",
         "Git branch" => "Git 分支",
         "Bye!" => "再见！",
@@ -477,6 +477,20 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Run /report to create a report." => "输入 /report 生成本地诊断报告。",
         "No session to report." => "当前没有可生成报告的会话。",
         "Usage: /report" => "用法：/report",
+        "More options…" => "更多选项…",
+        "Collapse extra options" => "收起更多选项",
+        "[x] Sensitive values are redacted (off = keep originals for evaluation)" => {
+            "[x] 信息已脱敏（关闭可保留原文，用于评测）"
+        }
+        "[ ] Not redacted — originals kept for evaluation" => "[ ] 未脱敏 — 保留原文，用于评测",
+        "Save ZIP + email draft" => "保存 ZIP 并打开邮件草稿",
+        "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
+            "敏感信息会自动脱敏；报告在你电脑上生成，在你选择分享之前不会发送给任何人。"
+        }
+        "The email draft is for investigating this issue only." => "邮件草稿仅用于排查这个问题。",
+        "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
+            "未开启脱敏 — 保留原文用于评测；在你选择分享之前，不会发送给任何人。"
+        }
         "Create a session report" => "生成本会话报告",
         "Create an error report" => "生成错误报告",
         "Report ready" => "报告已生成",
@@ -524,11 +538,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Generate report" => "生成报告",
         "Refresh report plan" => "更新报告预览",
         "Prepare report again" => "重新准备报告",
-        "Email text only · the purpose choice does not change the saved ZIP" => {
-            "只影响邮件正文 · 用途选择不改变保存的 ZIP"
-        }
-        "[x] Sensitive values are redacted" => "[x] 信息已脱敏",
-        "[ ] Sensitive values are not redacted" => "[ ] 信息未脱敏，可能包含敏感内容",
         "[x] Include chat context (redacted)" => "[x] 包含近期对话（已脱敏）",
         "[x] Include chat context (not redacted)" => "[x] 包含近期对话（未脱敏）",
         "[ ] Include chat context" => "[ ] 包含近期对话",
@@ -538,8 +547,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] 不包含错误码",
         "[x] Omit correlation IDs" => "[x] 不包含关联 ID",
         "[ ] Omit correlation IDs" => "[ ] 不包含关联 ID",
-        "Save the report ZIP locally" => "保存报告 ZIP 到本地",
-        "Open an email draft (saves the ZIP first)" => "保存 ZIP 并打开邮件草稿",
+        "Save report ZIP locally" => "生成报告并保存到本地",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "包含应用版本、系统信息和会话诊断信息，以及可用的最近活动记录。"
         }
@@ -592,16 +600,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Email unavailable without matching plan and ZIP previews." => {
             "预览与生成的 ZIP 一致后才能起草邮件。"
         }
-        "(o) Investigation only" => "(o) 仅排查问题",
-        "( ) Investigation only" => "( ) 仅排查问题",
-        "(o) Allow team-internal regression testing" => "(o) 允许团队内部进行回归测试",
-        "( ) Allow team-internal regression testing" => "( ) 允许团队内部进行回归测试",
         "Preview report files" => "预览报告文件",
         "Email is for investigating this report only, not regression testing." => {
             "这封邮件只用于排查本报告的问题，不用于回归测试。"
-        }
-        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
-            "本 ZIP 可用于团队内部回归测试；不会交给外部模型供应商，也不会用于训练或公开。"
         }
         "Open email draft" => "打开邮件草稿",
         "Email details" => "邮件信息",
@@ -853,9 +854,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "运行中有草稿：Enter {default} · Ctrl+S {alternate}"
         }
         "Empty draft: {keys} steer first queued" => "草稿为空时按 {keys} steer 第一条排队消息",
-        "Ctrl+O or Ctrl+P commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O 或 Ctrl+P 命令 · Esc 中断，排队消息回到输入框 · Shift+← 编辑最后一条排队消息"
+        "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+P 命令 · Ctrl+O 展开或收起工具与思考 · Esc 中断，排队消息回到输入框 · Shift+← 编辑最后一条排队消息"
         }
+        "Reading file" => "正在读取文件",
+        "Searching" => "正在搜索",
+        "Editing file" => "正在编辑文件",
+        "Running command" => "正在运行命令",
+        "Running tool" => "正在运行工具",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter 中断并立即发送：草稿与所有暂存消息合成一条发出"
         }

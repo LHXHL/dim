@@ -1,5 +1,3 @@
-//! `/loop` at the line-mode prompt: reads and writes the loops Scheduler owns
-//! through the methods its Session part registers (cli-commands.md).
 use crate::{
     Result,
     client::Client,
@@ -8,10 +6,8 @@ use crate::{
     session::{Interrupts, settle},
 };
 
-/// What the prompt says when Ctrl+C arrives while a form is in flight.
 const NOTICE: &str = "Waiting for the loop command before accepting more input.";
 
-/// Runs one `/loop`; `text` is the whole command line.
 pub async fn command(
     client: &mut Client,
     session_id: &str,
@@ -96,8 +92,6 @@ enum Reply {
     NoSingleLoop,
 }
 
-/// The `session.loop.start` request: a named interval starts a fixed loop, and
-/// its absence a self-paced one.
 pub fn start_request(
     session_id: &str,
     branch_id: &str,
@@ -115,7 +109,6 @@ pub fn start_request(
     request
 }
 
-/// The loops of the branch the client shows.
 pub(crate) async fn list(
     client: &mut Client,
     session_id: &str,
@@ -148,7 +141,6 @@ pub(crate) fn read_loops(reply: &serde_json::Value) -> impl Iterator<Item = loop
         .filter_map(loop_view::Loop::from_wire)
 }
 
-/// The branch's only live loop, when it has exactly one.
 pub(crate) async fn only_live(
     client: &mut Client,
     session_id: &str,
@@ -162,7 +154,6 @@ pub(crate) async fn only_live(
     Ok((live.len() == 1).then(|| live[0].loop_id.clone()))
 }
 
-/// Whether this daemon serves `session.loop.start`.
 pub(crate) async fn available(client: &mut Client, session_id: &str) -> bool {
     if !client.offers("session.methods") {
         return true;
@@ -186,9 +177,6 @@ pub(crate) async fn available(client: &mut Client, session_id: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// The form a client sends: a named interval is a fixed loop, and its
-    /// absence is a self-paced one. `5m` reaches the owner as 300 seconds, so
-    /// `/loop 5m ...` never starts a self-paced loop.
     #[test]
     fn a_start_request_carries_the_interval_only_when_one_is_named() {
         let fixed = start_request("s1", "main", "check the deploy", Some(300));
@@ -217,7 +205,6 @@ mod tests {
         );
     }
 
-    /// The interval a parsed request carries is the one the wire gets.
     #[test]
     fn the_parsed_interval_reaches_the_request() {
         let Some(loop_view::Request::Start {

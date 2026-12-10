@@ -1,14 +1,8 @@
-//! A Skill installation is not a plugin: the `skills.*` methods preview a
-//! local directory or Git repository, install a selection into the user
-//! root, update it and remove it
-//! ([docs/design/plugins/Skills.md](../../../../docs/design/plugins/Skills.md)).
 use super::plugin_manager::{config, git, home, product_builder, ssh_stand_in};
 use super::session_typescript::{start, when_served};
 use super::*;
 use std::path::{Path, PathBuf};
 
-/// A server whose platform home, and so its user Skill root, is inside the
-/// disposable home.
 fn skills_config(home: &Path) -> ServerConfig {
     ServerConfig {
         unix_path: Some(home.join("ipc/server.sock")),
@@ -42,7 +36,6 @@ fn skill_doc(name: &str, description: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n")
 }
 
-/// A source tree with two Skills and no manifest.
 fn source_tree(root: &Path) {
     std::fs::create_dir_all(root.join("writing/review")).unwrap();
     std::fs::write(
@@ -256,7 +249,6 @@ async fn skills_preview_install_update_and_remove_a_repository() {
     assert_eq!(third["revision"], second["revision"]);
     assert_ne!(third["instanceId"], second["instanceId"]);
 
-    // A locally added sibling is visible in the catalog but absent from the installation receipt.
     let extra = user_root(&home).join("acme-skills/extra");
     std::fs::create_dir(&extra).unwrap();
     std::fs::write(extra.join("SKILL.md"), skill_doc("extra", "local", "EXTRA")).unwrap();
@@ -281,7 +273,6 @@ async fn skills_preview_install_update_and_remove_a_repository() {
     assert_eq!(app_error(&unowned), "skills_install_stale", "{unowned}");
     let installed_file = user_root(&home).join("acme-skills/writing/review/checklist.md");
     std::fs::write(&installed_file, "operator edit").unwrap();
-    // A stale update must also be recognizable when the source is offline.
     let offline = repo.with_extension("offline");
     std::fs::rename(&repo, &offline).unwrap();
     for method in ["skills.update", "skills.remove"] {
@@ -649,7 +640,10 @@ async fn node_skill_lists_share_the_session_view_with_native_calls() {
         assert_ok(&created);
         let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
         let session = server.agent().unwrap().get_session(&id).unwrap();
-        let native = session.service::<SkillsBranch>("main").unwrap();
+        let native = session
+            .line("main")
+            .and_then(|owner| owner.service::<SkillsBranch>())
+            .unwrap();
         let reply = when_served(
             &mut client,
             "session.skillface.main.list",

@@ -1,8 +1,10 @@
+use crate::support;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     agent_loop::AgentLoop,
     defaults,
     host::*,
+    model_provider::{ModelProgress, ToolProgress},
     tool_registry::definition,
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -25,19 +27,13 @@ use std::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-/// Bounds a flow step that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 const FLOW_GUARD: Duration = Duration::from_secs(60);
-
-// Two paused-clock tests keep their own bounds: a virtual timer must stay
-// above the flow's virtual budget, so 600 s and 30 s are not interchangeable
-// with a 60 s wall-clock guard.
 
 fn builder(model: Arc<dyn ModelDriver>, tools: Arc<dyn ToolDriver>) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(tools)))
+        .session_value(Arc::new(ToolHost::new(tools)))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -73,21 +69,24 @@ impl DynPlugin for Rewrite {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
-            timeline.before(ctx, "rewrite-model", &["model/call"], |mut draft| {
-                if let EventKind::ModelCall(call) = &mut draft.kind {
-                    Arc::make_mut(&mut call.request).model_id = "final-model".into();
-                }
-                Ok(draft)
-            })?;
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                "rewrite-model",
+                &["model/call"],
+                |mut draft| {
+                    if let EventKind::ModelCall(call) = &mut draft.kind {
+                        Arc::make_mut(&mut call.request).model_id = "final-model".into();
+                    }
+                    Ok(draft)
+                },
+            )?;
             Ok(Effect::Done)
         })
     }
 }
 struct RecordingModel(Arc<Mutex<Vec<Arc<ModelRequest>>>>);
 
-/// Hands the test its branch Timeline, so a flow can write a fact only a
-/// later capability writes today, such as a continuation's
-/// `input/consumed`.
 struct TimelineHandle {
     timeline: Key<Timeline>,
     slot: Arc<Mutex<Option<Timeline>>>,
@@ -135,26 +134,17 @@ impl ModelDriver for OutputLimitedModel {
     }
 }
 
-/// How [`TruncatingModel`] cuts the reply it is asked for: the first request
-/// is cut, and every later request echoes, so a turn that continued at all
-/// shows as a second start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cut {
-    /// A `write` call is in flight when the provider stops at max_tokens.
     CallAtMaxTokens,
-    /// The stream reports unparseable arguments for the call it announced.
     UnparseableCall,
-    /// The stream stops normally while the announced arguments are partial.
     IncompleteCallAtStop,
-    /// max_tokens with no call and no answer text.
     NothingAtMaxTokens,
-    /// max_tokens after partial answer text.
     TextAtMaxTokens,
 }
 
 struct TruncatingModel {
     cut: Cut,
-    /// How many requests are cut before the model answers normally.
     cuts: usize,
     seen: std::sync::atomic::AtomicUsize,
 }
@@ -262,7 +252,6 @@ async fn run_cut(cut: Cut) -> (Vec<std::sync::Arc<AgentEvent>>, MinimalHost) {
     run_cuts(cut, 1).await
 }
 
-/// One turn against a model that cuts its first `cuts` requests.
 async fn run_cuts(cut: Cut, cuts: usize) -> (Vec<std::sync::Arc<AgentEvent>>, MinimalHost) {
     let model = TruncatingModel {
         cut,
@@ -285,9 +274,6 @@ async fn run_cuts(cut: Cut, cuts: usize) -> (Vec<std::sync::Arc<AgentEvent>>, Mi
     (events, agent)
 }
 
-/// A model whose first reply waits until the test says so, then fails with a
-/// truncated call; later requests echo. It signals when the first request has
-/// arrived, so an input can be applied while that request is in flight.
 struct BlockingModel {
     arrived: Arc<tokio::sync::Notify>,
     gate: Arc<tokio::sync::Notify>,
@@ -338,8 +324,6 @@ async fn a_steer_applied_before_a_failed_step_takes_over_instead_of_continuing()
         .await
         .unwrap();
     waiting.await;
-    // The reply is in flight. A steer applied now must take over the turn
-    // rather than be read as consent to continue the failed reply.
     session
         .submit("instead".into(), InputMode::Steer, "main")
         .await
@@ -359,8 +343,6 @@ async fn a_steer_applied_before_a_failed_step_takes_over_instead_of_continuing()
     agent.close().await.unwrap();
 }
 
-/// Records every request's messages, then cuts the first one like
-/// `TruncatingModel`.
 struct RecordingCutModel {
     cut: Cut,
     requests: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
@@ -435,9 +417,6 @@ async fn the_continuation_reads_the_closure_result_of_the_announced_call() {
 
 #[tokio::test]
 async fn an_incomplete_call_reports_a_malformed_response() {
-    // A stream that stops normally with partial arguments is the same
-    // user-visible defect as one that reports unparseable arguments, so it
-    // carries the same failure kind instead of `unknown`.
     let (events, agent) = run_cuts(Cut::IncompleteCallAtStop, 2).await;
     let failure = events
         .iter()
@@ -477,8 +456,6 @@ async fn a_call_announced_and_never_executed_continues_the_turn_once() {
             turn_outcome(&events),
             Some(TurnOutcome::Completed { .. })
         ));
-        // The batch that closed the announced call is committed before the
-        // second request starts, and its error text is what the model reads.
         let closed = events
             .iter()
             .position(|event| {
@@ -515,9 +492,6 @@ async fn a_call_announced_and_never_executed_continues_the_turn_once() {
     }
 }
 
-/// A model that announces one call and fails before its arguments complete, so
-/// nothing reaches a tool. Its provider policy decides whether retrying that
-/// failure is forbidden, and every later request echoes.
 #[derive(Clone)]
 struct AnnouncingFailure {
     failure: ModelFailureKind,
@@ -607,8 +581,6 @@ impl Plugin for AnnouncingHosts {
     }
 }
 
-/// One turn against [`AnnouncingFailure`], with its policy on the invocation
-/// path as in production.
 async fn run_announcing_failure(
     failure: ModelFailureKind,
     vetoed: bool,
@@ -620,7 +592,7 @@ async fn run_announcing_failure(
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -657,7 +629,6 @@ async fn a_vetoed_failure_does_not_continue_the_turn() {
         turn_outcome(&events),
         Some(TurnOutcome::Failed { .. })
     ));
-    // The veto does not change how the announced call is closed.
     let closed = events
         .iter()
         .find_map(|event| match &event.kind {
@@ -706,12 +677,6 @@ async fn a_failure_a_new_request_can_settle_continues_the_turn() {
     }
 }
 
-/// A model whose first request spends three attempts with no output and then
-/// announces a call and fails, so that request ends with part of the chain
-/// spent. Every later request fails with no output at all, so a continuation
-/// carrying the remainder stops sooner than one with a fresh budget. While
-/// `hold` is set, the announcing attempt waits in flight until released, so a
-/// test can write a manual compaction command against it.
 #[derive(Clone)]
 struct QuietThenAnnounced {
     announced: Arc<AtomicBool>,
@@ -721,7 +686,6 @@ struct QuietThenAnnounced {
     release: Arc<Notify>,
 }
 impl QuietThenAnnounced {
-    /// The announcing attempt: one started call, then the failure.
     fn announced_stream() -> ModelStream {
         let error = Self::failure();
         Box::pin(futures_util::stream::iter(vec![
@@ -825,7 +789,7 @@ async fn a_continuation_spends_the_rest_of_the_failed_request_chain() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -858,9 +822,6 @@ async fn a_continuation_spends_the_rest_of_the_failed_request_chain() {
     session.idle("main").await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
     assert_eq!(starts(&events), 2, "the turn continues once");
-    // 4 calls ended the failed request: three quiet ones and the announced
-    // one. The continuation carries those four attempts, so it has four of
-    // the eight left; a fresh chain would have given it eight.
     assert_eq!(calls.load(Ordering::SeqCst), 8, "one shared chain");
     let ends: Vec<_> = events
         .iter()
@@ -893,7 +854,7 @@ async fn a_compaction_step_before_the_continuation_keeps_its_chain() {
     let release = Arc::new(Notify::new());
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -924,9 +885,12 @@ async fn a_compaction_step_before_the_continuation_keeps_its_chain() {
         .await
         .unwrap();
     entered.notified().await;
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     release.notify_one();
     session.idle("main").await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1029,7 +993,6 @@ async fn an_output_limit_with_no_call_completes_the_turn() {
             "{cut:?}: {:?}",
             turn_outcome(&events)
         );
-        // The failure fact stays for diagnostics.
         assert!(
             events.iter().any(|event| matches!(&event.kind,
             EventKind::ModelOutputEnd(data) if matches!(
@@ -1085,13 +1048,13 @@ async fn a_max_tokens_turn_keeps_the_session_usable_with_a_larger_output_limit()
     ));
     model.config.as_mut().unwrap().max_tokens = Some(128.0);
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(model),
-                ..Default::default()
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(model),
+            ..Default::default()
+        })
         .await
         .unwrap();
     session
@@ -1572,8 +1535,6 @@ struct RecoveryProbe {
     recovered: Arc<std::sync::atomic::AtomicUsize>,
     rejected: Arc<std::sync::atomic::AtomicUsize>,
     drained: Arc<AtomicBool>,
-    /// Holds the second attempt at the driver so a test can observe the
-    /// progress between attempts.
     resume: Option<Arc<Notify>>,
 }
 impl RecoveryProbe {
@@ -1885,7 +1846,6 @@ impl Plugin for RecoveryHosts {
     }
 }
 
-/// Attaches `chain` to the committed request of `kind`.
 struct ChainHook {
     timeline: Key<Timeline>,
     kind: &'static str,
@@ -1911,7 +1871,8 @@ impl DynPlugin for ChainHook {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let chain = self.chain.clone();
-            timeline.before(
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
                 ctx,
                 "attach-failure-chain",
                 &[self.kind],
@@ -1929,7 +1890,6 @@ impl DynPlugin for ChainHook {
     }
 }
 
-/// A Session whose only model host is a [`RecoveryProbe`] in `mode`.
 async fn recovery_agent(
     mode: u8,
     resume: Option<Arc<Notify>>,
@@ -1937,7 +1897,6 @@ async fn recovery_agent(
     recovery_agent_with(mode, resume, None).await
 }
 
-/// A Session whose committed requests of the named kind carry a chain.
 async fn recovery_agent_with(
     mode: u8,
     resume: Option<Arc<Notify>>,
@@ -1953,7 +1912,7 @@ async fn recovery_agent_with(
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -1983,7 +1942,6 @@ async fn recovery_agent_with(
     (agent, session, probe)
 }
 
-/// The facts on the Session's failed terminal model output.
 async fn model_failure(session: &dim_agent_runtime::Session) -> ModelFailure {
     let events = chain_events(session, "main", ..).await.unwrap();
     events
@@ -2220,7 +2178,7 @@ async fn process_model_recovery_respects_output_cleanup_and_cancellation() {
             };
             let mut builder = AgentBuilder::new(AgentConfig::default());
             builder
-                .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+                .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
                 .session_value(Arc::new(
                     dim_agent_capabilities::history::HistoryRenderer::default(),
                 ))
@@ -2297,10 +2255,6 @@ async fn process_model_recovery_respects_output_cleanup_and_cancellation() {
 #[tokio::test(start_paused = true)]
 async fn transient_retries_are_bounded_and_stop_after_irreversible_output() {
     tokio::time::timeout(Duration::from_secs(600), async {
-        // `continues`: mode 11 announces a call before it fails, so its tool
-        // start closes replay, the retry budget stops, and the turn takes its
-        // one continuation. `expected_calls` counts the failed request's own
-        // calls in every row.
         for (mode, expected_calls, expected_refresh, expected_rejected, completed, continues) in [
             (7, 8, 0, 0, false, false),
             (8, 8, 1, 0, false, false),
@@ -2324,7 +2278,7 @@ async fn transient_retries_are_bounded_and_stop_after_irreversible_output() {
             };
             let mut builder = AgentBuilder::new(AgentConfig::default());
             builder
-                .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+                .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
                 .session_value(Arc::new(
                     dim_agent_capabilities::history::HistoryRenderer::default(),
                 ))
@@ -2431,11 +2385,11 @@ async fn transient_retries_are_bounded_and_stop_after_irreversible_output() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn waiting_to_retry_obeys_stop_steer_and_provider_reload() {
+async fn waiting_to_retry_obeys_stop_and_provider_reload() {
     tokio::time::timeout(FLOW_GUARD, async {
         for (mode, action) in [14, 22]
             .into_iter()
-            .flat_map(|mode| ["stop", "steer", "reload"].map(|action| (mode, action)))
+            .flat_map(|mode| ["stop", "reload"].map(|action| (mode, action)))
         {
             let probe = RecoveryProbe {
                 mode,
@@ -2447,7 +2401,7 @@ async fn waiting_to_retry_obeys_stop_steer_and_provider_reload() {
             };
             let mut builder = AgentBuilder::new(AgentConfig::default());
             builder
-                .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+                .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
                 .session_value(Arc::new(
                     dim_agent_capabilities::history::HistoryRenderer::default(),
                 ))
@@ -2476,20 +2430,9 @@ async fn waiting_to_retry_obeys_stop_steer_and_provider_reload() {
             }
             tokio::task::yield_now().await;
 
-            let mut steered = None;
             match action {
                 "stop" => {
                     session.stop("main", "user stopped".into()).await.unwrap();
-                }
-                "steer" => {
-                    steered = Some(
-                        session
-                            .submit("replacement".into(), InputMode::Steer, "main")
-                            .await
-                            .unwrap()
-                            .id
-                            .clone(),
-                    );
                 }
                 "reload" => agent.loader().restart("test.recovery.hosts").await.unwrap(),
                 _ => unreachable!(),
@@ -2526,25 +2469,6 @@ async fn waiting_to_retry_obeys_stop_steer_and_provider_reload() {
                             outcome: TurnOutcome::Cancelled { reason },
                             ..
                         }) if reason == "user stopped"
-                    ));
-                }
-                "steer" => {
-                    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
-                    assert!(events.iter().any(|event| matches!(
-                        &event.kind,
-                        EventKind::InputConsumed(data) if Some(&data.input_id) == steered.as_ref()
-                    )));
-                    assert!(matches!(
-                        &events
-                            .iter()
-                            .rev()
-                            .find(|event| matches!(event.kind, EventKind::TurnEnd(_)))
-                            .unwrap()
-                            .kind,
-                        EventKind::TurnEnd(TurnEndData {
-                            outcome: TurnOutcome::Completed { .. },
-                            ..
-                        })
                     ));
                 }
                 "reload" => {
@@ -2650,7 +2574,6 @@ async fn stop_during_native_drain_keeps_an_already_completed_model_result() {
 
 #[tokio::test(start_paused = true)]
 async fn retry_after_sets_the_delay_and_the_budget() {
-    // 45 s is the delay as given, above the 30 s backoff cap.
     let (agent, session, probe) = recovery_agent(28, None).await;
     session
         .submit("retry after".into(), InputMode::Queue, "main")
@@ -2669,7 +2592,6 @@ async fn retry_after_sets_the_delay_and_the_budget() {
     session.idle("main").await.unwrap();
     agent.close().await.unwrap();
 
-    // 400 s does not fit the 300 s budget: the first attempt stops at once.
     let (agent, session, probe) = recovery_agent(29, None).await;
     session
         .submit("retry after".into(), InputMode::Queue, "main")
@@ -2683,8 +2605,6 @@ async fn retry_after_sets_the_delay_and_the_budget() {
     assert_eq!(failure.retry_after_ms, Some(400_000));
     agent.close().await.unwrap();
 
-    // Three 100 s waits fit in the budget and end exactly at 300 s; the
-    // fourth does not fit and stops.
     let (agent, session, probe) = recovery_agent(30, None).await;
     let started = tokio::time::Instant::now();
     session
@@ -2703,8 +2623,6 @@ async fn retry_after_sets_the_delay_and_the_budget() {
 
 #[tokio::test(start_paused = true)]
 async fn a_rejected_credential_recovers_without_waiting() {
-    // The rejection carries `Retry-After: 30`; recovery still runs at once,
-    // and the terminal rejection after it leaves the wait at zero.
     let (agent, session, probe) = recovery_agent(31, None).await;
     let started = tokio::time::Instant::now();
     session
@@ -2725,8 +2643,6 @@ async fn a_rejected_credential_recovers_without_waiting() {
 
 #[tokio::test(start_paused = true)]
 async fn the_backoff_counts_every_retry() {
-    // A hinted first retry (5 s) is retry one; the unhinted second one is
-    // retry two and waits 2 s × jitter, not 1 s × jitter.
     let (agent, session, probe) = recovery_agent(32, None).await;
     session
         .submit("mixed hints".into(), InputMode::Queue, "main")
@@ -2753,8 +2669,6 @@ async fn the_backoff_counts_every_retry() {
 
 #[tokio::test(start_paused = true)]
 async fn transient_failures_retry_for_about_ninety_seconds() {
-    // Seven network failures, then a successful attempt: the wait is the
-    // nominal 91 s of backoff with the 0.8-1.0 jitter.
     let (agent, session, probe) = recovery_agent(24, None).await;
     let started = tokio::time::Instant::now();
     session
@@ -2775,7 +2689,6 @@ async fn transient_failures_retry_for_about_ninety_seconds() {
     )));
     agent.close().await.unwrap();
 
-    // A server error every time stops at the eighth attempt.
     let (agent, session, probe) = recovery_agent(25, None).await;
     session
         .submit("server outage".into(), InputMode::Queue, "main")
@@ -2807,7 +2720,6 @@ async fn malformed_responses_are_retried_once() {
     assert_eq!(failure.attempts, 2);
     agent.close().await.unwrap();
 
-    // A network failure does not make a second malformed response retryable.
     let (agent, session, probe) = recovery_agent(27, None).await;
     session
         .submit("mixed".into(), InputMode::Queue, "main")
@@ -2829,15 +2741,12 @@ async fn a_running_retry_is_progress_and_clears_when_the_attempt_starts() {
         .submit("retry progress".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+    let mut progress = support::observe_progress(&session, "main").await;
     progress
         .wait_for(|progress| progress.retry.is_some())
         .await
         .unwrap();
-    let retry = session
-        .get::<ModelProgress>("main")
-        .unwrap()
-        .unwrap()
+    let retry = support::model_progress(&session, "main")
         .retry
         .expect("a retry while sleeping");
     assert_eq!((retry.attempt, retry.max_attempts), (2, 8));
@@ -2857,37 +2766,22 @@ async fn a_running_retry_is_progress_and_clears_when_the_attempt_starts() {
     resume.notify_one();
     session.stop("main", "done".into()).await.unwrap();
     session.idle("main").await.unwrap();
-    assert!(
-        session
-            .get::<ModelProgress>("main")
-            .unwrap()
-            .unwrap()
-            .retry
-            .is_none()
-    );
+    assert!(support::model_progress(&session, "main").retry.is_none());
     agent.close().await.unwrap();
 
-    // A cancelled wait leaves no retry behind.
     let (agent, session, _) = recovery_agent(25, None).await;
     session
         .submit("cancelled retry".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+    let mut progress = support::observe_progress(&session, "main").await;
     progress
         .wait_for(|progress| progress.retry.is_some())
         .await
         .unwrap();
     session.stop("main", "user stopped".into()).await.unwrap();
     session.idle("main").await.unwrap();
-    assert!(
-        session
-            .get::<ModelProgress>("main")
-            .unwrap()
-            .unwrap()
-            .retry
-            .is_none()
-    );
+    assert!(support::model_progress(&session, "main").retry.is_none());
     agent.close().await.unwrap();
 }
 
@@ -2898,8 +2792,6 @@ async fn an_interrupt_cancels_a_thirty_second_sleep_promptly() {
         .submit("slow retry".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    // Five waits of 1, 2, 4, 8 and 16 s, jittered, end within 31 s; the
-    // sixth attempt then sleeps for the 30 s cap.
     while probe.calls.load(Ordering::SeqCst) < 6 {
         tokio::time::advance(Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
@@ -2919,8 +2811,6 @@ async fn an_interrupt_cancels_a_thirty_second_sleep_promptly() {
     agent.close().await.unwrap();
 }
 
-/// An append input written while idle starts no turn; the next driving
-/// input's turn consumes it with that input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_append_starts_no_turn_and_joins_the_next_one() {
     tokio::time::timeout(FLOW_GUARD, async {
@@ -2942,7 +2832,7 @@ async fn an_idle_append_starts_no_turn_and_joins_the_next_one() {
             EventKind::InputApplied(data) if data.input_id == appended.id && data.mode == Some(InputMode::Append))));
         assert!(!events.iter().any(|event| matches!(event.kind, EventKind::TurnStart(_))));
         assert_eq!(
-            session.get::<InputSnapshot>("main").unwrap().unwrap().queued,
+            session.line("main").map(|owner| owner.get::<InputSnapshot>()).unwrap().unwrap().queued,
             1,
             "the appended input waits for a driving turn"
         );
@@ -2964,8 +2854,6 @@ async fn an_idle_append_starts_no_turn_and_joins_the_next_one() {
     }).await.unwrap();
 }
 
-/// Streams one text chunk, then holds the end of its first output until
-/// released; later calls echo.
 struct HeldOutput {
     requests: Arc<Mutex<Vec<Arc<ModelRequest>>>>,
     release: Arc<Notify>,
@@ -3007,9 +2895,6 @@ impl ModelDriver for HeldOutput {
     }
 }
 
-/// A steer applied while the model is outputting waits for the output to
-/// end; an output without tool calls then does not end the turn: the same
-/// turn calls the model again with the steer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_during_output_continues_the_turn_instead_of_ending_it() {
     tokio::time::timeout(FLOW_GUARD, async {
@@ -3069,7 +2954,6 @@ async fn a_steer_during_output_continues_the_turn_instead_of_ending_it() {
     }).await.unwrap();
 }
 
-/// Streams the chunks a test sends to its first call; later calls echo.
 struct ChannelModel(Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<ModelChunk>>>);
 impl ModelDriver for ChannelModel {
     fn invoke(
@@ -3090,10 +2974,6 @@ impl ModelDriver for ChannelModel {
     }
 }
 
-/// Output reaches the Timeline per fact: text once per block (split when a
-/// block grows past the threshold), thinking once per whole block, a tool
-/// call at its start and when complete. Until then it is progress state,
-/// cleared as it is committed and when the request ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() {
     tokio::time::timeout(FLOW_GUARD, async {
@@ -3112,7 +2992,7 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         let outputs = |events: &[Arc<AgentEvent>]| -> Vec<String> {
             events
                 .iter()
@@ -3141,7 +3021,7 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             .wait_for(|progress| progress.thinking == "deep thought")
             .await
             .unwrap();
-        let open = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let open = support::model_progress(&session, "main");
         let thinking_part = open
             .thinking_part_id
             .clone()
@@ -3159,7 +3039,7 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             .wait_for(|progress| progress.text == "Hello" && progress.thinking.is_empty())
             .await
             .unwrap();
-        let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let shown = support::model_progress(&session, "main");
         assert_eq!((shown.text_offset, shown.thinking_offset), (0, 12));
         let first_text_part = shown.text_part_id.clone().expect("first text part id");
         for id in [&thinking_part, &first_text_part] {
@@ -3210,7 +3090,7 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
                 "start:call"
             ]
         );
-        let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let shown = support::model_progress(&session, "main");
         assert_eq!((shown.text_offset, shown.thinking_offset), (9005, 12));
         assert!(shown.thinking_started_at.is_none());
         send(vec![
@@ -3264,7 +3144,7 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             "only the first event carries the block id"
         );
         assert_eq!(
-            session.get::<ModelProgress>("main").unwrap().unwrap(),
+            support::model_progress(&session, "main"),
             ModelProgress::default()
         );
         agent.close().await.unwrap();
@@ -3273,10 +3153,6 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
     .unwrap();
 }
 
-/// A thinking block's start is one producer-owned fact: progress keeps it
-/// across deltas and the durable first event carries it, so clients can show
-/// the same elapsed time while streaming and from history. A block that ends
-/// and a new one that starts each own their start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
     tokio::time::timeout(FLOW_GUARD, async {
@@ -3295,7 +3171,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         let send = |list: Vec<ModelChunk>| {
             for chunk in list {
                 chunks.send(chunk).unwrap();
@@ -3311,7 +3187,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking == "first")
             .await
             .unwrap();
-        let open = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let open = support::model_progress(&session, "main");
         let part_id = open
             .thinking_part_id
             .clone()
@@ -3324,7 +3200,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking == "first second")
             .await
             .unwrap();
-        let open = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let open = support::model_progress(&session, "main");
         assert_eq!(open.thinking_part_id.as_deref(), Some(part_id.as_str()));
         assert_eq!(open.thinking_started_at, Some(started_at));
 
@@ -3336,7 +3212,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking_offset == 12 && progress.thinking.is_empty())
             .await
             .unwrap();
-        let open = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let open = support::model_progress(&session, "main");
         assert_eq!(
             open.thinking_part_id.as_deref(),
             Some(part_id.as_str()),
@@ -3349,7 +3225,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.text == "answer")
             .await
             .unwrap();
-        let open = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let open = support::model_progress(&session, "main");
         assert_eq!(open.thinking_started_at, None);
 
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3358,7 +3234,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking == "again")
             .await
             .unwrap();
-        let next = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let next = support::model_progress(&session, "main");
         let next_part_id = next.thinking_part_id.clone().expect("next part id");
         let next_started_at = next.thinking_started_at.expect("next start");
         assert_ne!(next_part_id, part_id);
@@ -3380,7 +3256,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.tools.iter().any(|tool| tool.call_id == "call"))
             .await
             .unwrap();
-        let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let shown = support::model_progress(&session, "main");
         assert!(
             shown.thinking_part_id.is_none(),
             "a tool start ends the thought"
@@ -3435,8 +3311,6 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
     .unwrap();
 }
 
-/// Provider end markers are not durable events: adjacent text or thinking
-/// events stay one block, and progress keeps the block id history exposes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn end_markers_do_not_split_adjacent_blocks() {
     tokio::time::timeout(FLOW_GUARD, async {
@@ -3455,7 +3329,7 @@ async fn end_markers_do_not_split_adjacent_blocks() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         let send = |list: Vec<ModelChunk>| {
             for chunk in list {
                 chunks.send(chunk).unwrap();
@@ -3471,10 +3345,7 @@ async fn end_markers_do_not_split_adjacent_blocks() {
             .wait_for(|progress| progress.thinking == "first")
             .await
             .unwrap();
-        let thinking_id = session
-            .get::<ModelProgress>("main")
-            .unwrap()
-            .unwrap()
+        let thinking_id = support::model_progress(&session, "main")
             .thinking_part_id
             .expect("open thinking part id");
         send(vec![
@@ -3500,10 +3371,7 @@ async fn end_markers_do_not_split_adjacent_blocks() {
             .wait_for(|progress| progress.text == "a")
             .await
             .unwrap();
-        let text_id = session
-            .get::<ModelProgress>("main")
-            .unwrap()
-            .unwrap()
+        let text_id = support::model_progress(&session, "main")
             .text_part_id
             .expect("open text part id");
         send(vec![ModelChunk::TextEnd, ModelChunk::Text("b".into())]);
@@ -3554,11 +3422,6 @@ async fn end_markers_do_not_split_adjacent_blocks() {
     .unwrap();
 }
 
-/// Text buffered under the size threshold is committed once its oldest part
-/// is a second old, checked when the next text arrives; the progress offset
-/// then counts the published text in Unicode scalar values. Under paused time
-/// the timeout is the only liveness guard: time advances to the deadline only
-/// when the flow is stuck, so a stuck flow fails instead of hanging the suite.
 #[tokio::test(start_paused = true)]
 async fn buffered_text_is_committed_once_a_second_old() {
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -3577,7 +3440,7 @@ async fn buffered_text_is_committed_once_a_second_old() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         let texts = async || -> Vec<String> {
             chain_events(&session, "main", ..)
                 .await
@@ -3674,7 +3537,10 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
             .submit("applied steer".into(), InputMode::Steer, "main")
             .await
             .unwrap();
-        let queue = session.service::<InputQueue>("main").unwrap();
+        let queue = session
+            .line("main")
+            .and_then(|owner| owner.service::<InputQueue>())
+            .unwrap();
         let withdraw = |input_id: &str| InputWithdrawData {
             input_id: input_id.into(),
             reason: Some("user removed it".into()),
@@ -3813,7 +3679,6 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
     .unwrap();
 }
 
-/// One input addressed to the continuation of `turn_id`'s handover.
 fn handover_input(text: &str, turn_id: &str, request_id: &str) -> InputMessageData {
     InputMessageData {
         user: Some(UserInput {
@@ -3828,7 +3693,6 @@ fn handover_input(text: &str, turn_id: &str, request_id: &str) -> InputMessageDa
     }
 }
 
-/// The id of the last turn this branch started.
 async fn open_turn(session: &dim_agent_runtime::Session) -> String {
     chain_events(session, "main", ..)
         .await
@@ -3849,7 +3713,6 @@ async fn queue_consumed_through(session: &dim_agent_runtime::Session, sequence: 
     }
 }
 
-/// Waits until InputQueue commits `input/deleted` for `id`.
 async fn deleted(session: &dim_agent_runtime::Session, id: &str) -> Vec<Arc<AgentEvent>> {
     let mut dispatch = session.dispatch_watch("main").unwrap();
     loop {
@@ -3883,8 +3746,6 @@ async fn boundary_session(agent: &MinimalHost) -> dim_agent_runtime::Session {
         .unwrap()
 }
 
-/// A handover input waits for the turn it names: InputQueue writes no
-/// `input/applied` and the published queue size does not count it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handover_input_is_held_without_being_applied_or_counted() {
     tokio::time::timeout(FLOW_GUARD, async {
@@ -3914,7 +3775,8 @@ async fn a_handover_input_is_held_without_being_applied_or_counted() {
         queue_consumed_through(&session, queued.sequence).await;
         assert_eq!(
             session
-                .get::<InputSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<InputSnapshot>())
                 .unwrap()
                 .unwrap()
                 .queued,
@@ -3927,7 +3789,8 @@ async fn a_handover_input_is_held_without_being_applied_or_counted() {
         queue_consumed_through(&session, handover.sequence).await;
         assert_eq!(
             session
-                .get::<InputSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<InputSnapshot>())
                 .unwrap()
                 .unwrap()
                 .queued,
@@ -3949,8 +3812,6 @@ async fn a_handover_input_is_held_without_being_applied_or_counted() {
     .unwrap();
 }
 
-/// A handover input its turn ends without consuming is deleted exactly
-/// once, and no later request carries its text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handover_input_is_deleted_at_its_turn_end_and_never_reaches_the_model() {
     tokio::time::timeout(FLOW_GUARD, async {
@@ -4014,7 +3875,6 @@ async fn a_handover_input_is_deleted_at_its_turn_end_and_never_reaches_the_model
     .unwrap();
 }
 
-/// A handover input with no open turn of its own is deleted on arrival.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handover_input_for_no_open_turn_is_deleted_on_arrival() {
     tokio::time::timeout(FLOW_GUARD, async {
@@ -4052,7 +3912,8 @@ async fn a_handover_input_for_no_open_turn_is_deleted_on_arrival() {
         );
         assert_eq!(
             session
-                .get::<InputSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<InputSnapshot>())
                 .unwrap()
                 .unwrap()
                 .queued,
@@ -4082,7 +3943,6 @@ async fn a_handover_input_for_no_open_turn_is_deleted_on_arrival() {
     .unwrap();
 }
 
-/// A handover input its continuation consumes is not deleted at turn end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_consumed_handover_input_is_not_deleted_at_turn_end() {
     tokio::time::timeout(FLOW_GUARD, async {
@@ -4144,8 +4004,6 @@ async fn a_consumed_handover_input_is_not_deleted_at_turn_end() {
     .unwrap();
 }
 
-/// A held handover input neither steals the turn-end release from an
-/// operator's queued input nor starts a turn by itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_handover_input_does_not_steal_the_next_queued_input() {
     tokio::time::timeout(FLOW_GUARD, async {
@@ -4210,7 +4068,6 @@ async fn a_held_handover_input_does_not_steal_the_next_queued_input() {
     .unwrap();
 }
 
-/// A handover input written while idle starts no turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handover_input_written_while_idle_starts_no_turn() {
     tokio::time::timeout(FLOW_GUARD, async {
@@ -4242,7 +4099,8 @@ async fn a_handover_input_written_while_idle_starts_no_turn() {
             EventKind::InputApplied(data) if data.input_id == handover.id)));
         assert_eq!(
             session
-                .get::<InputSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<InputSnapshot>())
                 .unwrap()
                 .unwrap()
                 .queued,
@@ -4255,8 +4113,6 @@ async fn a_handover_input_written_while_idle_starts_no_turn() {
     .unwrap();
 }
 
-/// A withdrawn handover input is deleted once, by the withdrawal; its
-/// turn's end writes no second deletion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdrawn_handover_input_is_deleted_once() {
     use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
@@ -4285,7 +4141,10 @@ async fn a_withdrawn_handover_input_is_deleted_once() {
             .await
             .unwrap();
         queue_consumed_through(&session, handover.sequence).await;
-        let queue = session.service::<InputQueue>("main").unwrap();
+        let queue = session
+            .line("main")
+            .and_then(|owner| owner.service::<InputQueue>())
+            .unwrap();
         let outcome = queue
             .withdraw(InputWithdrawData {
                 input_id: handover.id.clone(),
@@ -4467,7 +4326,13 @@ async fn vision_and_text_models_route_images_without_changing_history() {
             .await
             .unwrap();
         session
-            .configure(ConfigureUpdate { model: Some(model_with_vision("seeing", true)), ..Default::default() }, "main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(model_with_vision("seeing", true)),
+                ..Default::default()
+            })
             .await
             .unwrap();
         let png = TOOL_IMAGE;
@@ -4502,7 +4367,13 @@ async fn vision_and_text_models_route_images_without_changing_history() {
         );
 
         session
-            .configure(ConfigureUpdate { model: Some(model_with_vision("text-only", false)), ..Default::default() }, "main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(model_with_vision("text-only", false)),
+                ..Default::default()
+            })
             .await
             .unwrap();
         session.submit("next".into(), InputMode::Queue, "main").await.unwrap();
@@ -4521,7 +4392,16 @@ async fn vision_and_text_models_route_images_without_changing_history() {
             EventKind::ModelCall(call) if call.request.model_id == "text-only"
                 && call.request.messages.iter().any(|message| matches!(&message.content,
                     MessageContent::Parts(parts) if parts.iter().any(|part| matches!(part, MessagePart::Image { .. })))))));
-        session.configure(ConfigureUpdate { model: Some(model_with_vision("seeing-again", true)), ..Default::default() }, "main").await.unwrap();
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(model_with_vision("seeing-again", true)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         session.submit("look again".into(), InputMode::Queue, "main").await.unwrap();
         session.idle("main").await.unwrap();
         let restored = requests.lock().unwrap().last().unwrap().clone();
@@ -4667,13 +4547,13 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
         model
     };
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(model("vision", true)),
-                ..Default::default()
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(model("vision", true)),
+            ..Default::default()
+        })
         .await
         .unwrap();
     session
@@ -4729,13 +4609,13 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
             ..Default::default()
         });
         session
-            .configure(
-                ConfigureUpdate {
-                    model: Some(selected),
-                    ..Default::default()
-                },
-                "main",
-            )
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(selected),
+                ..Default::default()
+            })
             .await
             .unwrap();
         session
@@ -4807,7 +4687,6 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
     agent.close().await.unwrap();
 }
 
-/// The Gemini connection every request resolves to in the budget test below.
 struct GeminiConnection;
 impl ResolveModelConnection for GeminiConnection {
     fn resolve(
@@ -4833,9 +4712,6 @@ impl ResolveModelConnection for GeminiConnection {
     }
 }
 
-/// Gemini turns a GIF into its reference, so the GIF never becomes pixels and
-/// never consumes the encoded-image budget; the PNGs in the same request stay
-/// pixels even when the three images together exceed the budget.
 #[tokio::test]
 async fn a_gemini_request_does_not_charge_a_gif_against_the_encoded_image_budget() {
     use base64::Engine;
@@ -4853,7 +4729,7 @@ async fn a_gemini_request_does_not_charge_a_gif_against_the_encoded_image_budget
     let requests = Arc::new(Mutex::new(Vec::new()));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -4942,7 +4818,6 @@ async fn a_gemini_request_does_not_charge_a_gif_against_the_encoded_image_budget
     agent.close().await.unwrap();
 }
 
-/// The connection a native xAI request resolves to in the test below.
 struct NativeConnection(ModelProtocol);
 impl ResolveModelConnection for NativeConnection {
     fn resolve(
@@ -4969,10 +4844,6 @@ impl ResolveModelConnection for NativeConnection {
     }
 }
 
-/// Both native xAI routes take PNG and JPEG only, so the WebP and GIF in the
-/// same request become their references and never join the encoded-image
-/// budget, while the PNG stays pixels even though the three files together
-/// exceed the budget.
 #[tokio::test]
 async fn a_native_xai_request_turns_an_unsupported_image_into_its_reference() {
     use base64::Engine;
@@ -4991,7 +4862,7 @@ async fn a_native_xai_request_turns_an_unsupported_image_into_its_reference() {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder
-            .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+            .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
             .session_value(Arc::new(
                 dim_agent_capabilities::history::HistoryRenderer::default(),
             ))
@@ -5087,8 +4958,6 @@ async fn a_native_xai_request_turns_an_unsupported_image_into_its_reference() {
     }
 }
 
-/// The connection a built-in xAI route resolves to in the test below: the
-/// compatible protocol with the preset that names the vendor package.
 struct CompatibleXaiConnection;
 impl ResolveModelConnection for CompatibleXaiConnection {
     fn resolve(
@@ -5114,10 +4983,6 @@ impl ResolveModelConnection for CompatibleXaiConnection {
     }
 }
 
-/// The compatible protocol with the `xai` preset takes PNG and JPEG only, so
-/// the WebP and GIF in the same request become their references and never join
-/// the encoded-image budget, while the PNG stays pixels even though the three
-/// files together exceed the budget.
 #[tokio::test]
 async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference() {
     use base64::Engine;
@@ -5135,7 +5000,7 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
     let requests = Arc::new(Mutex::new(Vec::new()));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -5500,8 +5365,6 @@ async fn runtime_updates_preserve_the_operator_image_on_a_tool_follow_up_and_ret
     agent.close().await.unwrap();
 }
 
-/// A vision model within the encoded-image budget receives a stored
-/// attachment and a stored tool image as their pixels.
 #[tokio::test]
 async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
     use base64::Engine;
@@ -5559,13 +5422,13 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
         ..Default::default()
     });
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(model),
-                ..Default::default()
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(model),
+            ..Default::default()
+        })
         .await
         .unwrap();
     session
@@ -6023,8 +5886,6 @@ impl ToolDriver for Screenshot {
     }
 }
 
-/// The compaction strategy resolves a connection only when it compacts; this
-/// turn never does.
 struct NoConnection;
 impl ResolveModelConnection for NoConnection {
     fn resolve(
@@ -6042,16 +5903,16 @@ impl ResolveModelConnection for NoConnection {
     }
 }
 
-/// The turn's context estimates, one per model call, for a tool that returns a
-/// text block with or without an image.
 async fn tool_result_estimates(with_image: bool) -> Vec<f64> {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(Screenshot(if with_image {
-            vec![tool_image("image/png", Some(TOOL_IMAGE), None)]
-        } else {
-            vec![]
-        })))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(Screenshot(
+            if with_image {
+                vec![tool_image("image/png", Some(TOOL_IMAGE), None)]
+            } else {
+                vec![]
+            },
+        )))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))

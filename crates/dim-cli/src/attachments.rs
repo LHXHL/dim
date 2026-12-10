@@ -1,6 +1,3 @@
-//! Local input both clients attach to a message: the limits a draft keeps
-//! to, and the files a paste names.
-
 use std::path::{Path, PathBuf};
 
 pub const COMPLETION_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(60);
@@ -81,15 +78,10 @@ pub async fn resolve_file(
     Ok(stored.into_content(text, label.into(), None, source_references))
 }
 
-/// A paste longer than this is stored as a session attachment
-/// (`attachment.put`) instead of being sent inline.
 pub const INLINE_PASTE: usize = 16 * 1024;
-/// Longest paste a draft accepts.
 pub const MAX_PASTE: usize = 10 * 1024 * 1024;
-/// Images one submission accepts.
 pub const MAX_IMAGES: usize = 20;
 
-/// The local path a `file:` URL names, if it is local.
 pub fn file_url(value: &str) -> Option<PathBuf> {
     let url = url::Url::parse(value).ok()?;
     if url.scheme() != "file" || !matches!(url.host_str(), None | Some("localhost")) {
@@ -129,16 +121,10 @@ fn local_path(value: &str, base: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The local files a paste names: one path, or several quoted or
-/// backslash-escaped ones, `file:` URLs included; `None` unless every one
-/// is an existing file.
 pub fn pasted_paths(text: &str, base: &Path) -> Option<Vec<PathBuf>> {
     pasted(text, base, Path::is_file)
 }
 
-/// The local files and directories a paste names, as a terminal pastes a
-/// drag: one path or several per line, one line per path or group;
-/// `None` unless every one exists.
 pub fn pasted_entries(text: &str, base: &Path) -> Option<Vec<PathBuf>> {
     pasted(text, base, Path::exists)
 }
@@ -159,8 +145,6 @@ fn pasted(text: &str, base: &Path, exists: fn(&Path) -> bool) -> Option<Vec<Path
     Some(paths)
 }
 
-/// One line: the whole line as a path (raw spaces included), else its
-/// shell words, each of which must be a path.
 fn pasted_line(value: &str, base: &Path, exists: fn(&Path) -> bool) -> Option<Vec<PathBuf>> {
     let whole = strip_quotes(value);
     if let Some(path) = local_path(whole, base).filter(|path| exists(path)) {
@@ -176,7 +160,6 @@ fn pasted_line(value: &str, base: &Path, exists: fn(&Path) -> bool) -> Option<Ve
         .collect()
 }
 
-/// `value` without one pair of matching quotes or backticks around it.
 fn strip_quotes(value: &str) -> &str {
     for quote in ['\'', '"', '`'] {
         if let Some(inner) = value
@@ -189,10 +172,6 @@ fn strip_quotes(value: &str) -> &str {
     value
 }
 
-/// Words split at unquoted whitespace, with quotes and escapes removed. A
-/// backslash escapes any character, as a POSIX shell's drag does, except
-/// on Windows, where it separates path components and escapes only
-/// whitespace or a quote.
 fn shell_words(value: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut token = String::new();
@@ -226,8 +205,6 @@ fn shell_words(value: &str) -> Option<Vec<String>> {
     Some(tokens)
 }
 
-/// A Markdown link to a local file: `[label](path)`, the path in angle
-/// brackets when it has spaces or parentheses.
 pub fn file_link(label: &str, path: &Path) -> String {
     let mut text = String::with_capacity(label.len());
     for ch in label.chars() {

@@ -7,8 +7,6 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
 pub(crate) const MODES: [&str; 3] = ["read-only", "workspace-write", "full-access"];
-/// A permission preset as the ACP mode id that names it: the same spelling
-/// `MODES` lists and `session/set_mode` accepts.
 pub(crate) fn mode(preset: PermissionPreset) -> &'static str {
     match preset {
         PermissionPreset::ReadOnly => "read-only",
@@ -16,9 +14,6 @@ pub(crate) fn mode(preset: PermissionPreset) -> &'static str {
         PermissionPreset::FullAccess => "full-access",
     }
 }
-/// The `effort` value that says the Session sends no reasoning effort, so the
-/// model's own default stays in force. It is not a native effort name, and
-/// choosing it clears the Session's effort.
 pub(crate) const PROVIDER_DEFAULT: &str = "provider-default";
 
 #[derive(Clone, Deserialize)]
@@ -32,8 +27,6 @@ pub(crate) struct Model {
     pub id: String,
     pub name: String,
 }
-/// The configuration part of a session response: the options every response
-/// states, and the modes a Session with a permission policy has.
 #[derive(Clone, Default)]
 pub(crate) struct ConfigResponse {
     pub config_options: Vec<acp::SessionConfigOption>,
@@ -46,10 +39,6 @@ pub(crate) struct Config {
     pub policy: Option<Policy>,
     pub model: Option<Configuration>,
     pub models: Vec<Model>,
-    /// Whether the Session offers `session.model.update` and the daemon
-    /// advertises the selectable-model query, which only the product provider assembles.
-    /// Effort choices come from the adopted declaration, so the option needs no
-    /// catalog read, but a preference write needs a product provider.
     pub catalog: bool,
 }
 
@@ -88,7 +77,6 @@ pub(crate) async fn models(rpc: &Rpc) -> Result<Vec<Model>, Error> {
             break;
         }
     }
-    // ACP model values retain native IDs. Ambiguous IDs cannot select a provider.
     let mut counts = HashMap::new();
     for choice in &choices {
         *counts.entry(choice.id.clone()).or_insert(0) += 1;
@@ -97,10 +85,6 @@ pub(crate) async fn models(rpc: &Rpc) -> Result<Vec<Model>, Error> {
     Ok(choices)
 }
 
-/// The configuration `branch` adopted at `through`, or at its head when
-/// omitted, with that line's own committed cutoff. Callers ask a server that
-/// offers the read: one without it cannot name this line's configuration, and
-/// the attach reply's is the root's (design §14).
 pub(crate) async fn adopted(
     rpc: &Rpc,
     session_id: &str,
@@ -119,8 +103,6 @@ pub(crate) async fn adopted(
 }
 
 impl Config {
-    /// Reads the Session's configuration for `branch`, the line its
-    /// conversation is on: its policy and its model are that line's (design §4).
     pub(crate) async fn read(
         rpc: &Rpc,
         id: &str,
@@ -141,7 +123,6 @@ impl Config {
                 .map(|method| method.name)
                 .collect();
         }
-        // Built-ins are advertised by hello, outside the contributed method table.
         config.methods.extend(
             [
                 "session.permission.get",
@@ -195,10 +176,6 @@ impl Config {
         }
     }
 
-    /// The Session's configuration options and, when it has a permission
-    /// policy, its modes: what `session/new`, `session/load`, `session/resume`
-    /// and `session/set_config_option` answer, and what an update carries when
-    /// the configuration changes.
     pub(crate) fn response(&self) -> ConfigResponse {
         let modes = self.policy.as_ref().map(|policy| {
             acp::SessionModeState::new(
@@ -284,13 +261,6 @@ impl Config {
         options
     }
 
-    /// The effort choices the adopted model declares, and the effort the
-    /// adopted configuration carries, which may be one the declaration does not
-    /// list. A display-only value like that is shown so the option stays
-    /// truthful; `set` validates against the declared choices alone.
-    ///
-    /// `None` when the model declares no reasoning effort, or when the Session
-    /// cannot update it.
     fn effort(&self) -> Option<(Vec<String>, Option<&str>)> {
         let current = self.model.as_ref()?;
         if !self.catalog {
@@ -324,8 +294,6 @@ impl Config {
             ROOT_BRANCH_ID.to_owned()
         };
         let mut config = Self::read(rpc, id, &branch, None).await?;
-        // `session.attach` checks its route against the root and `session.submit`
-        // against the line it targets: restore an expired route on both.
         let root = config.set_model(rpc, id, ROOT_BRANCH_ID, value, true).await;
         if branch == ROOT_BRANCH_ID {
             root?;

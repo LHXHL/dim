@@ -63,7 +63,6 @@ struct Code {
     delegation_code: String,
 }
 
-/// Serves the local sharing process a login snapshot or a single-use host delegation.
 pub fn run(
     home: Option<OsString>,
     account_build: bool,
@@ -183,7 +182,7 @@ async fn operation(
                 .map_err(|_| "The account service is unavailable.")?;
             if res.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
                 grant = store
-                    .resolve(Some(&grant))
+                    .resolve(Some(&grant.reference()))
                     .await
                     .map_err(|err| format!("Dim account: {err:?}"))?;
                 continue;

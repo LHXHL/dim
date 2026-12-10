@@ -1,25 +1,13 @@
-//! Reading the clipboard through the terminal with the kitty clipboard
-//! protocol (OSC 5522, <https://sw.kovidgoyal.net/kitty/clipboard/>). It
-//! reaches the clipboard of the machine the terminal runs on, so Ctrl+V
-//! pastes a local screenshot into a session running over SSH, where the
-//! native readers see the remote host's clipboard or none.
-//!
-//! A read lists the clipboard's types first (no permission prompt), then
-//! asks for the one it inserts; the terminal may ask the user to allow it.
-
 use super::{IMAGE_READ_LIMIT, Source};
 use crate::{Result, images};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::time::{Duration, Instant};
 
-/// How long the terminal may take to answer, its permission prompt included.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 const TEXT_LIMIT: usize = 10 * 1024 * 1024;
 const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
 
-/// The native readers would not see the terminal's clipboard: the session
-/// runs over SSH, or on Linux without a display server to ask.
 pub fn native_unreachable() -> bool {
     let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     set("SSH_CONNECTION")
@@ -27,11 +15,8 @@ pub fn native_unreachable() -> bool {
         || (cfg!(target_os = "linux") && !set("DISPLAY") && !set("WAYLAND_DISPLAY"))
 }
 
-/// One `type=read` reply of the terminal, decoded where it leaves the input
-/// stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
-    /// The request id echoed back; absent from a terminal that drops it.
     pub id: Option<String>,
     pub status: Status,
 }
@@ -39,17 +24,11 @@ pub struct Reply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     Ok,
-    Data {
-        mime: String,
-        data: Vec<u8>,
-    },
+    Data { mime: String, data: Vec<u8> },
     Done,
-    /// `EPERM`, `ENOSYS`, `EBUSY`, `EIO` or another error code.
     Error(String),
 }
 
-/// The reply in the body of an OSC string (between `ESC ]` and its
-/// terminator), or `None` when it is not a well-formed OSC 5522 read reply.
 pub fn parse(body: &[u8]) -> Option<Reply> {
     let body = std::str::from_utf8(body.strip_prefix(b"5522;")?).ok()?;
     let (metadata, payload) = body.split_once(';').unwrap_or((body, ""));
@@ -81,26 +60,20 @@ pub fn parse(body: &[u8]) -> Option<Reply> {
     Some(Reply { id, status })
 }
 
-/// A clipboard read in flight.
 pub struct Read {
     id: String,
-    /// The type being read; `None` while the types are listed.
     mime: Option<String>,
     data: Vec<u8>,
     deadline: Instant,
 }
 
-/// What a reply moved the read to.
 pub enum Step {
     Pending,
-    /// Write these bytes to the terminal and keep waiting.
     Send(Vec<u8>),
     Done(Result<Source>),
 }
 
 impl Read {
-    /// Starts a read with request `id` (`[A-Za-z0-9-_+.]`); the returned
-    /// bytes go to the terminal.
     pub fn start(id: String, now: Instant) -> (Self, Vec<u8>) {
         let request = request(&id, ".");
         let read = Self {
@@ -112,7 +85,6 @@ impl Read {
         (read, request)
     }
 
-    /// The terminal has not finished answering in time.
     pub fn expired(&self, now: Instant) -> bool {
         now >= self.deadline
     }
@@ -172,9 +144,6 @@ impl Read {
     }
 }
 
-/// The type a paste inserts: an attachable image before text, as the native
-/// readers do. Files are left out, since their paths name the terminal's
-/// machine.
 fn choose(listed: &[String]) -> Option<String> {
     let has = |wanted: &str| listed.iter().any(|mime| mime == wanted);
     IMAGE_TYPES
@@ -189,9 +158,6 @@ fn choose(listed: &[String]) -> Option<String> {
         })
 }
 
-/// A read request for `mimes` (space separated; `.` lists the types). The
-/// name and per-process password let the terminal remember the user's
-/// permission for the rest of the run.
 fn request(id: &str, mimes: &str) -> Vec<u8> {
     static PASSWORD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let password = PASSWORD.get_or_init(|| uuid::Uuid::new_v4().to_string());
@@ -236,7 +202,6 @@ mod tests {
         bytes.into_inner()
     }
 
-    /// A screenshot wider than the shared edge limit is scaled, not refused.
     #[test]
     fn a_wide_terminal_image_is_scaled() {
         use dim_agent_capabilities::images::MAX_EDGE;

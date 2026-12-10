@@ -1,19 +1,12 @@
-//! A Session recorded at another protocol version: a newer connection opens
-//! it, deletes it and lists it, and an older one is refused (#1459).
 use super::deletion::Store;
 use super::*;
 
-/// A Session created by a v3 connection, so its recorded version is 3 while
-/// the server speaks 4.
 async fn v3_session(client: &mut Client) -> String {
     let created = client.rpc("session.create", create(json!(["wait"]))).await;
     assert_ok(&created);
     created["result"]["sessionId"].as_str().unwrap().to_owned()
 }
 
-/// The events of the page a client reads for `session` up to `through`, as
-/// the wire carries them, so two connections' projections of one history can
-/// be compared.
 async fn page(client: &mut Client, session: &str, through: u64) -> Vec<Value> {
     let history = client
         .rpc(
@@ -46,15 +39,11 @@ async fn a_newer_connection_opens_an_older_session_as_the_older_one_does() {
         .await["result"]["sequence"]
         .as_u64()
         .unwrap();
-    // Both clients read the same window, cut before the v4 attach appends its
-    // own client-state input, so only the version differs between the reads.
     let before = page(&mut v3, &session, through).await;
     let mut v4 = Client::new_version(&server, false, 4).await;
     let attached = v4.rpc("session.attach", json!({"sessionId":session})).await;
     assert_ok(&attached);
     assert_eq!(attached["result"]["sessionId"], json!(session));
-    // The two projections of one v3 history are the same bytes: v4 only adds
-    // an optional field, and a v3 Session has no parented events.
     let after_v4 = page(&mut v4, &session, through).await;
     assert_eq!(
         after_v4, before,
@@ -69,15 +58,10 @@ async fn a_newer_connection_opens_an_older_session_as_the_older_one_does() {
     server.join().await.unwrap();
 }
 
-/// A delete reads none of the Session's records, so it works in both
-/// directions across the version bound, and a Session whose recorded version
-/// is unreadable is removable too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_delete_removes_a_session_of_any_recorded_version() {
     let store = Store::new();
     let (server, _agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
-    // The v3 connection creates one Session; the v4 connection creates the
-    // other, so deleting each from the other's connection crosses the bound.
     let mut v3 = Client::new_version(&server, false, 3).await;
     let older = v3_session(&mut v3).await;
     let mut v4 = Client::new_version(&server, false, 4).await;
@@ -129,8 +113,6 @@ async fn a_newer_connection_lists_an_older_session_and_an_older_one_does_not() {
             .collect();
         assert!(ids.contains(&older.as_str()), "{method}: {listed}");
         assert!(ids.contains(&current.as_str()), "{method}: {listed}");
-        // The older connection speaks exactly the older Session's version, so
-        // it lists that one and not the newer Session.
         let listed = v3.rpc(method, params).await;
         assert!(listed.get("error").is_none(), "{method} from v3: {listed}");
         let rows = match listed["result"].as_array() {
@@ -161,8 +143,6 @@ async fn a_fork_of_an_older_session_keeps_its_version() {
         .await;
     assert_ok(&forked);
     let fork = forked["result"]["sessionId"].as_str().unwrap().to_owned();
-    // The fork records the source's version, so the v3 connection opens it and
-    // a hypothetical v2 connection would not.
     let mut v3_again = Client::new_version(&server, false, 3).await;
     assert_ok(
         &v3_again
@@ -179,8 +159,6 @@ async fn a_fork_of_an_older_session_keeps_its_version() {
     server.join().await.unwrap();
 }
 
-/// A Session recorded at a version the store still admits below v3 opens from
-/// a v4 connection, including after the daemon reloads it from storage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_newer_connection_opens_a_session_recorded_below_v3() {
     let store = Store::new();
@@ -219,8 +197,6 @@ async fn a_newer_connection_opens_a_session_recorded_below_v3() {
         "the page carries the v2 Session's events: {page}"
     );
     drop((v2, v4));
-    // A restart makes the daemon reload the Session from the store, so the
-    // restore path reads the recorded version too.
     server.shutdown();
     server.join().await.unwrap();
     let (server, _agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;

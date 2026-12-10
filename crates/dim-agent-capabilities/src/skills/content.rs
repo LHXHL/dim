@@ -1,4 +1,3 @@
-//! Immutable content services owned by real Session loader instances.
 use super::{CatalogView, SkillDefinition, SkillStatus, SkillView, SkillsError};
 use dim_agent_runtime::{
     Names, SESSION_GROUP, SessionInstance, SessionInstanceDefinition, SessionLoader,

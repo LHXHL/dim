@@ -1,24 +1,17 @@
-//! Contrast floors for colours written onto a background the app does not
-//! paint (port of `contrast.ts`): a role is held to both a WCAG 2 ratio and an
-//! APCA lightness contrast, because no terminal protects 24-bit foregrounds.
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Floor {
     pub ratio: f64,
     pub lc: f64,
 }
 
-/// Secondary text: WCAG AA for body text, APCA body-text level.
 pub const TEXT: Floor = Floor {
     ratio: 4.5,
     lc: 60.0,
 };
-/// Coloured text (accent, status, syntax).
 pub const COLORED_TEXT: Floor = Floor {
     ratio: 4.5,
     lc: 45.0,
 };
-/// Control boundaries and recessive marks (WCAG 1.4.11).
 pub const NON_TEXT: Floor = Floor {
     ratio: 3.0,
     lc: 0.0,
@@ -72,14 +65,12 @@ fn blend(from: Rgb, to: Rgb, amount: f64) -> Rgb {
     ]
 }
 
-/// WCAG 2 contrast ratio.
 pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
     let (la, lb) = (relative_luminance(a), relative_luminance(b));
     let (light, dark) = if la > lb { (la, lb) } else { (lb, la) };
     (light + 0.05) / (dark + 0.05)
 }
 
-/// Absolute APCA-W3 (0.0.98G-4g) lightness contrast, text on background.
 pub fn apca_lightness_contrast(text: Rgb, background: Rgb) -> f64 {
     let clamp = |y: f64| {
         if y > 0.022 {
@@ -110,9 +101,6 @@ fn target_for(background: Rgb) -> Rgb {
     }
 }
 
-/// `color` when it already clears `floor` against `background`; otherwise
-/// moved toward white (dark background) or black (light) in 1% steps until it
-/// does.
 pub fn lift_to_contrast(color: Rgb, background: Rgb, floor: Floor) -> Rgb {
     let target = target_for(background);
     for step in 0..=100 {
@@ -135,7 +123,6 @@ const SURFACE_RATIO_MIN: f64 = 1.12;
 const SURFACE_RATIO_MAX: f64 = 1.5;
 const SURFACE_RATIO_TARGET: f64 = 1.18;
 
-/// Keeps `surface` a visible step off `background`.
 pub fn surface_for_background(surface: Rgb, background: Rgb) -> Rgb {
     let ratio = contrast_ratio(surface, background);
     if (SURFACE_RATIO_MIN..=SURFACE_RATIO_MAX).contains(&ratio) {

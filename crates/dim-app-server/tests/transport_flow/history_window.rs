@@ -34,6 +34,25 @@ async fn display_windows_and_live_compaction_use_one_typed_detail_with_a_frame_b
     assert_eq!(unavailable["error"]["code"], -32601);
     drop(v2);
     turn(&mut reader, &model, id, "seed", Plan::Chunks(1)).await;
+    let transcript = reader
+        .rpc(
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true}),
+        )
+        .await;
+    assert_ok(&transcript);
+    let items = transcript["result"]["items"].as_array().unwrap();
+    let start = items
+        .iter()
+        .find(|event| event["type"] == "turn" && event["name"] == "start")
+        .expect("indexed transcript keeps the turn start");
+    let end = items
+        .iter()
+        .find(|event| event["type"] == "turn" && event["name"] == "end")
+        .expect("indexed transcript keeps the turn end");
+    assert!(start["data"]["turn_id"].is_string());
+    assert_eq!(start["data"]["turn_id"], end["data"]["turn_id"]);
+    assert!(start["sequence"].as_u64().unwrap() < end["sequence"].as_u64().unwrap());
     let timeline = probe.timeline.lock().unwrap().clone().unwrap();
     let input = timeline
         .append(
@@ -217,7 +236,7 @@ async fn display_tail_pages_inside_a_batch() {
     let id = created["result"]["sessionId"].as_str().unwrap();
     let timeline = probe.timeline.lock().unwrap().clone().unwrap();
     let batch = timeline
-        .append_batch_registered(
+        .append_batch(
             (0..12)
                 .map(|i| {
                     EventKind::InputMessage(dim_agent_types::InputMessageData::text(
@@ -227,7 +246,6 @@ async fn display_tail_pages_inside_a_batch() {
                     .into()
                 })
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     assert_ok(
@@ -298,7 +316,7 @@ async fn display_tail_pages_inside_a_batch() {
         .await;
     assert_ok(&expected);
     let hidden = timeline
-        .append_batch_registered(
+        .append_batch(
             (0..100)
                 .map(|_| {
                     EventKind::Extension(
@@ -312,7 +330,6 @@ async fn display_tail_pages_inside_a_batch() {
                     .into()
                 })
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     assert_ok(
@@ -441,15 +458,13 @@ async fn hidden_model_requests_are_not_rebuilt_for_windows_or_forward_pages() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// What one model invocation streams: `chunks` thinking fragments, which are
-/// one durable event each, or one text fragment of `bytes`.
 #[derive(Clone, Copy)]
 pub(super) enum Plan {
     Chunks(usize),
     Huge(usize),
+    ToolCall { chunks: usize, id: usize },
 }
 
-/// Streams the next queued plan; a turn without a plan streams one chunk.
 #[derive(Default)]
 pub(super) struct StreamingModel(std::sync::Mutex<std::collections::VecDeque<Plan>>);
 
@@ -474,17 +489,43 @@ impl dim_agent_capabilities::host::ModelDriver for StreamingModel {
             .pop_front()
             .unwrap_or(Plan::Chunks(1));
         Box::pin(async move {
-            let chunks = match plan {
-                Plan::Chunks(count) => (0..count)
-                    .flat_map(|index| {
-                        let chunk = format!("chunk {index} ");
-                        [
-                            Ok(ModelChunk::Thinking(chunk.clone())),
-                            Ok(ModelChunk::ThinkingEnd { thinking: chunk }),
-                        ]
-                    })
-                    .collect(),
-                Plan::Huge(bytes) => vec![Ok(ModelChunk::Text("H".repeat(bytes)))],
+            let (chunks, stop_reason) = match plan {
+                Plan::Chunks(count) => (
+                    (0..count)
+                        .flat_map(|index| {
+                            let chunk = format!("chunk {index} ");
+                            [
+                                Ok(ModelChunk::Thinking(chunk.clone())),
+                                Ok(ModelChunk::ThinkingEnd { thinking: chunk }),
+                            ]
+                        })
+                        .collect(),
+                    ModelStopReason::EndTurn,
+                ),
+                Plan::Huge(bytes) => (
+                    vec![Ok(ModelChunk::Text("H".repeat(bytes)))],
+                    ModelStopReason::EndTurn,
+                ),
+                Plan::ToolCall { chunks, id } => {
+                    let call_id = format!("call-{id}");
+                    let mut items = Vec::with_capacity(chunks * 2 + 2);
+                    for index in 0..chunks {
+                        items.push(Ok(ModelChunk::Thinking(format!("plan {index} "))));
+                    }
+                    for index in 0..chunks {
+                        items.push(Ok(ModelChunk::Text(format!("step {index} "))));
+                    }
+                    items.push(Ok(ModelChunk::ToolStart {
+                        id: call_id.clone(),
+                        name: "echo".into(),
+                    }));
+                    items.push(Ok(ModelChunk::ToolUse(dim_agent_types::ToolCall {
+                        id: call_id,
+                        name: "echo".into(),
+                        input: serde_json::from_value(json!({"text": "ok"})).unwrap(),
+                    })));
+                    (items, ModelStopReason::ToolUse)
+                }
             };
             let mut stream = vec![Ok(ModelChunk::MessageStart {
                 message_id: "stream".into(),
@@ -492,15 +533,13 @@ impl dim_agent_capabilities::host::ModelDriver for StreamingModel {
             stream.extend(chunks);
             stream.push(Ok(ModelChunk::MessageStop {
                 message_id: "stream".into(),
-                reason: ModelStopReason::EndTurn,
+                reason: stop_reason,
             }));
             Ok(Box::pin(futures_util::stream::iter(stream)) as ModelStream)
         })
     }
 }
 
-/// Captures the current branch's Timeline for atomic batches and can hold
-/// the next thinking fact before dispatch completes.
 #[derive(Default)]
 pub(super) struct BatchProbe {
     timeline: std::sync::Mutex<Option<Arc<dim_agent_runtime::Timeline>>>,
@@ -535,11 +574,11 @@ impl rutis::host::DynPlugin for BatchProbePlugin {
         Box::pin(async move {
             *self.0.timeline.lock().unwrap() = Some(ctx.require_at(&self.1)?.clone());
             let probe = self.0.clone();
-            ctx.require_at(&self.2)?.subscribe(
+            ctx.require_at(&self.2)?.listen(
                 ctx,
-                "history-window-dispatch-gate",
-                &["step/thinking"],
-                move |_| {
+                "history-window-dispatch-gate".to_owned(),
+                vec!["step/thinking".to_owned()],
+                Arc::new(move |_| {
                     let probe = probe.clone();
                     Box::pin(async move {
                         if probe.hold.swap(false, Ordering::SeqCst) {
@@ -548,7 +587,7 @@ impl rutis::host::DynPlugin for BatchProbePlugin {
                         }
                         Ok(())
                     })
-                },
+                }),
             )?;
             Ok(rutis::host::Effect::Done)
         })
@@ -608,8 +647,6 @@ pub(super) async fn serve_streaming(
     (server, batch)
 }
 
-/// A short path under `/tmp`: a socket path must stay below `SUN_LEN`, which a
-/// runner's `temp_dir` can exceed.
 pub(super) fn new_directory(name: &str) -> std::path::PathBuf {
     std::path::PathBuf::from("/tmp").join(format!("dim-hw-{name}-{}", uuid::Uuid::new_v4()))
 }
@@ -660,8 +697,6 @@ pub(super) async fn turn(
     );
 }
 
-/// Pages a whole window with `latestTurn` and returns the reply sequence and
-/// the number of requests, encoded bytes and elapsed milliseconds.
 async fn read_window(client: &mut Client, id: &str) -> (Vec<Value>, usize, usize, u128) {
     let started = std::time::Instant::now();
     let mut requests = 0;
@@ -1006,7 +1041,6 @@ async fn the_latest_turn_window_bounds_a_large_turn_and_continues_with_before() 
     let created = client.rpc("session.create", create(json!([]))).await;
     assert_ok(&created);
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    // The turn holds more than one page; its first page has no turn/start.
     turn(
         &mut client,
         &model,
@@ -1212,8 +1246,6 @@ async fn a_branch_without_a_turn_returns_its_newest_events() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// A pinned `through` must end a batch: the window read answers the storage
-/// error the forward read gives, not a page that stops below the pin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_latest_turn_window_rejects_a_through_inside_a_batch() {
     let directory = new_directory("batch");
@@ -1225,7 +1257,7 @@ async fn the_latest_turn_window_rejects_a_through_inside_a_batch() {
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let timeline = batch.timeline.lock().unwrap().clone().unwrap();
     let inside = timeline
-        .append_batch_registered(
+        .append_batch(
             ["first in batch", "second in batch"]
                 .into_iter()
                 .map(|text| {
@@ -1236,7 +1268,6 @@ async fn the_latest_turn_window_rejects_a_through_inside_a_batch() {
                     .into()
                 })
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap()[0]
         .sequence;
@@ -1272,6 +1303,750 @@ async fn the_latest_turn_window_rejects_a_through_inside_a_batch() {
             .is_some_and(|message| message.contains("inside an atomic batch")),
         "{window}"
     );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+async fn walk_display_sequences(
+    client: &mut Client,
+    session_id: &str,
+    branch_id: &str,
+    through: u64,
+    entries: Option<u32>,
+    limit: usize,
+) -> (Vec<u64>, usize) {
+    let mut walked = Vec::new();
+    let mut before = None;
+    let mut pages = 0;
+    loop {
+        let mut params = json!({
+            "sessionId": session_id,
+            "branchId": branch_id,
+            "tail": true,
+            "transcript": true,
+            "through": through,
+            "limit": limit
+        });
+        if let Some(entries) = entries {
+            params["entries"] = json!(entries);
+        }
+        if let Some(cursor) = before {
+            params["before"] = json!(cursor);
+        }
+        let reply = client.rpc("session.history.display", params).await;
+        assert_ok(&reply);
+        let page = &reply["result"];
+        pages += 1;
+        let items = page["items"].as_array().unwrap();
+        if !items.is_empty() {
+            let next = page["nextBefore"].as_u64().unwrap();
+            assert!(
+                before.is_none_or(|prev| next < prev),
+                "{before:?} -> {next}"
+            );
+            walked.extend(items.iter().map(|item| item["sequence"].as_u64().unwrap()));
+            before = Some(next);
+        }
+        if page["done"].as_bool().unwrap() {
+            break;
+        }
+        assert!(
+            !items.is_empty(),
+            "non-terminal page must advance cursor: {page}"
+        );
+    }
+    walked.sort_unstable();
+    (walked, pages)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn display_entries_validates_parameters_and_preserves_complete_entry_boundaries() {
+    use dim_agent_types::{
+        CompactionTrigger, ContextCompactionData, ContextCompactionStartData, DeltaData,
+        ExecStartedData, ExtensionEvent, InputMessageData, InputMode,
+    };
+    let directory = new_directory("display-entries-boundaries");
+    let model = Arc::new(StreamingModel::default());
+    let (server, probe) = serve_streaming(&directory, model.clone()).await;
+    let v2 = Client::new_version(&server, false, 2).await;
+    assert!(
+        v2.features
+            .as_array()
+            .is_none_or(|features| !features.contains(&json!("session.history.display.entries")))
+    );
+    drop(v2);
+
+    let mut client = Client::new_version(&server, false, 3).await;
+    for feature in [
+        "session.history.display",
+        "session.history.detail",
+        "session.history.display.tail",
+        "session.history.display.transcript",
+        "session.history.display.entries",
+    ] {
+        assert!(
+            client
+                .features
+                .as_array()
+                .unwrap()
+                .contains(&json!(feature)),
+            "missing feature {feature}"
+        );
+    }
+    let created = client
+        .rpc("session.create", create(json!(["echo", "branch"])))
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    for (method, params) in [
+        (
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","transcript":true,"entries":16}),
+        ),
+        (
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","tail":true,"entries":16}),
+        ),
+        (
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"latestTurn":true,"entries":16}),
+        ),
+        (
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"after":0,"entries":16}),
+        ),
+        (
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"entries":0}),
+        ),
+        (
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"entries":65}),
+        ),
+        (
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"entries":null}),
+        ),
+        (
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"entries":"16"}),
+        ),
+        (
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"entries":16,"limit":0}),
+        ),
+        (
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"entries":16,"limit":257}),
+        ),
+        (
+            "session.history",
+            json!({"sessionId":id,"branchId":"main","entries":16}),
+        ),
+    ] {
+        let reply = client.rpc(method, params.clone()).await;
+        assert_eq!(reply["error"]["code"], -32602, "{method} {params}: {reply}");
+    }
+
+    let timeline = probe.timeline.lock().unwrap().clone().unwrap();
+    let hidden = || {
+        EventKind::Extension(ExtensionEvent::new("test-hidden", "noise", json!({"x":1})).unwrap())
+            .into()
+    };
+    let mut seq_hidden = Vec::new();
+    for _ in 0..4 {
+        seq_hidden.push(timeline.append(hidden()).unwrap().sequence);
+    }
+
+    model.push(Plan::ToolCall { chunks: 2, id: 1 });
+    turn(&mut client, &model, &id, "first ask", Plan::Chunks(2)).await;
+
+    let retained_input = timeline
+        .append(
+            EventKind::InputMessage(InputMessageData::text("retained", Some(InputMode::Append)))
+                .into(),
+        )
+        .unwrap();
+    let _compact_start = timeline
+        .append(
+            EventKind::ContextCompactionStart(ContextCompactionStartData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                through: retained_input.sequence,
+                trigger: CompactionTrigger::Threshold,
+                strategy: "summary".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    let compact_data: ContextCompactionData = serde_json::from_value(json!({
+        "through": retained_input.sequence,
+        "status": "completed",
+        "retain_from": retained_input.id,
+        "replacement": [{"role":"user","content":"R".repeat(400_000)}],
+        "strategy": "summary",
+        "diagnostics": {
+            "reason": "auto", "trigger": "threshold", "estimatedInputTokens": 200_000,
+            "entriesReplaced": 1, "modelCallCount": 1, "durationMs": 1,
+            "strategy": {"kind":"summary"}
+        },
+        "context_baseline": []
+    }))
+    .unwrap();
+    let compact = timeline
+        .append(EventKind::ContextCompaction(compact_data).into())
+        .unwrap();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+            .await,
+    );
+
+    let created_branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":compact.sequence,"prompt":"child work"}),
+        )
+        .await;
+    assert_ok(&created_branch);
+    let child = created_branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":child}))
+            .await,
+    );
+    let ended = client
+        .rpc(
+            "session.branch_end",
+            json!({"sessionId":id,"branchId":child}),
+        )
+        .await;
+    assert_ok(&ended);
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+            .await,
+    );
+    let last_anchor_seq = timeline.sequence();
+
+    seq_hidden.push(timeline.append(hidden()).unwrap().sequence);
+    let tail_think = timeline
+        .append(
+            EventKind::Thinking(DeltaData {
+                turn_id: "t-live".into(),
+                request_id: "r-live".into(),
+                delta: "streaming thought".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    let tail_text = timeline
+        .append(
+            EventKind::Text(DeltaData {
+                turn_id: "t-live".into(),
+                request_id: "r-live".into(),
+                delta: "partial reply".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    let tail_exec = timeline
+        .append(
+            EventKind::ExecStarted(ExecStartedData {
+                turn_id: "t-live".into(),
+                request_id: "r-live".into(),
+                call_id: "exec-1".into(),
+                task_id: "task-1".into(),
+                description: "cargo test".into(),
+                title: None,
+                output_path: "/tmp/exec-1.log".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    let tail_compact_start = timeline
+        .append(
+            EventKind::ContextCompactionStart(ContextCompactionStartData {
+                turn_id: Some("t-live".into()),
+                request_id: None,
+                command: None,
+                through: tail_exec.sequence,
+                trigger: CompactionTrigger::Manual,
+                strategy: "summary".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+            .await,
+    );
+    let through = tail_compact_start.sequence;
+
+    let one_entry = client
+        .rpc(
+            "session.history.display",
+            json!({
+                "sessionId":id,"branchId":"main","tail":true,"transcript":true,
+                "through":through,"entries":1,"limit":128
+            }),
+        )
+        .await;
+    assert_ok(&one_entry);
+    assert_eq!(one_entry["result"]["done"], false);
+    assert!(one_entry["result"]["turnStart"].is_null());
+    let one_seqs: Vec<u64> = one_entry["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["sequence"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        one_seqs,
+        vec![
+            last_anchor_seq,
+            tail_think.sequence,
+            tail_text.sequence,
+            tail_exec.sequence,
+            tail_compact_start.sequence,
+        ]
+    );
+    assert_eq!(one_entry["result"]["nextBefore"], last_anchor_seq);
+
+    let whole = client
+        .rpc(
+            "session.history.display",
+            json!({
+                "sessionId":id,"branchId":"main","tail":true,"transcript":true,
+                "through":through,"entries":64
+            }),
+        )
+        .await;
+    assert_ok(&whole);
+    assert_eq!(whole["result"]["done"], true);
+    assert!(
+        serde_json::to_vec(&whole).unwrap().len() < 32 * 1024,
+        "compaction replacement must not be transferred in entries mode"
+    );
+    let compact_item = whole["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["sequence"] == compact.sequence)
+        .expect("compaction summary present");
+    assert_eq!(compact_item["type"], "display");
+    assert_eq!(compact_item["name"], "compaction");
+    assert_eq!(compact_item["data"]["strategy"], "summary");
+
+    let (expected_seqs, _) =
+        walk_display_sequences(&mut client, &id, "main", through, None, 64).await;
+    let (walked, _) = walk_display_sequences(&mut client, &id, "main", through, Some(2), 128).await;
+    assert_eq!(walked, expected_seqs);
+    assert!(seq_hidden.iter().all(|seq| !walked.contains(seq)));
+
+    let ended_page = client
+        .rpc(
+            "session.history.display",
+            json!({
+                "sessionId":id,"branchId":child,"tail":true,"transcript":true,"entries":5,"limit":64
+            }),
+        )
+        .await;
+    assert_ok(&ended_page);
+    assert_eq!(ended_page["result"]["done"], true);
+    let ended_items = ended_page["result"]["items"].as_array().unwrap();
+    let ended_anchors: Vec<_> = ended_items
+        .iter()
+        .filter(|item| {
+            matches!(
+                (
+                    item["type"].as_str().unwrap(),
+                    item["name"].as_str().unwrap()
+                ),
+                ("input", "message")
+                    | ("step", "model-output-end")
+                    | ("turn", "end")
+                    | ("branch", "end")
+            )
+        })
+        .collect();
+    assert_eq!(ended_anchors.len(), 5, "{ended_page}");
+    assert_eq!(
+        ended_anchors
+            .iter()
+            .filter(|item| item["type"] == "input" && item["name"] == "message")
+            .count(),
+        2,
+        "{ended_page}"
+    );
+    assert!(
+        ended_anchors.iter().any(|item| {
+            item["type"] == "step"
+                && item["name"] == "model-output-end"
+                && item["data"]["status"] == "completed"
+        }),
+        "ended branch carries its completed model-output-end anchor: {ended_page}"
+    );
+    assert!(
+        ended_anchors.iter().any(|item| {
+            item["type"] == "turn" && item["name"] == "end" && item["data"]["status"] == "completed"
+        }),
+        "ended branch carries its completed turn/end anchor: {ended_page}"
+    );
+    assert!(
+        ended_items
+            .iter()
+            .any(|item| item["type"] == "branch" && item["name"] == "end"),
+        "ended branch carries its branch/end anchor: {ended_page}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn display_entries_converges_under_zero_anchors_event_limit_and_byte_budget() {
+    use dim_agent_types::{DeltaData, InputMessageData, InputMode};
+    let directory = new_directory("display-entries-truncation");
+    let (server, probe) = serve_streaming(&directory, Arc::new(StreamingModel::default())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let timeline = probe.timeline.lock().unwrap().clone().unwrap();
+
+    let empty_prefix = client
+        .rpc(
+            "session.history.display",
+            json!({
+                "sessionId":id,"branchId":"main","tail":true,"transcript":true,
+                "through":1,"entries":16,"limit":6
+            }),
+        )
+        .await;
+    assert_ok(&empty_prefix);
+    assert_eq!(empty_prefix["result"]["done"], true);
+    assert!(
+        empty_prefix["result"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(empty_prefix["result"]["nextBefore"].is_null());
+
+    let mut last_b_seq = 0;
+    for i in 0..20 {
+        last_b_seq = timeline
+            .append(
+                EventKind::Text(DeltaData {
+                    turn_id: "t0".into(),
+                    request_id: "r0".into(),
+                    delta: format!("chunk-{i}"),
+                })
+                .into(),
+            )
+            .unwrap()
+            .sequence;
+    }
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+            .await,
+    );
+    let (expected_b, _) =
+        walk_display_sequences(&mut client, &id, "main", last_b_seq, None, 256).await;
+    let (collected_b, pages) =
+        walk_display_sequences(&mut client, &id, "main", last_b_seq, Some(16), 6).await;
+    assert!(
+        pages >= 4,
+        "expected at least 4 limit-capped pages, got {pages}"
+    );
+    assert_eq!(collected_b, expected_b);
+
+    timeline
+        .append(
+            EventKind::InputMessage(InputMessageData::text("big turn", Some(InputMode::Append)))
+                .into(),
+        )
+        .unwrap();
+    for i in 0..18 {
+        timeline
+            .append(
+                EventKind::Text(DeltaData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    delta: format!("step-{i}"),
+                })
+                .into(),
+            )
+            .unwrap();
+    }
+    timeline
+        .append(
+            EventKind::InputMessage(InputMessageData::text("heavy", Some(InputMode::Append)))
+                .into(),
+        )
+        .unwrap();
+    let large_body = "B".repeat(1_500_000);
+    for _ in 0..4 {
+        timeline
+            .append(
+                EventKind::Text(DeltaData {
+                    turn_id: "t2".into(),
+                    request_id: "r2".into(),
+                    delta: large_body.clone(),
+                })
+                .into(),
+            )
+            .unwrap();
+    }
+    timeline
+        .append(
+            EventKind::InputMessage(InputMessageData::text("heavy end", Some(InputMode::Append)))
+                .into(),
+        )
+        .unwrap();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+            .await,
+    );
+    let through_heavy = timeline.sequence();
+
+    let first_heavy = client
+        .rpc(
+            "session.history.display",
+            json!({
+                "sessionId":id,"branchId":"main","tail":true,"transcript":true,
+                "through":through_heavy,"entries":16,"limit":128
+            }),
+        )
+        .await;
+    assert_ok(&first_heavy);
+    assert_eq!(first_heavy["result"]["done"], false);
+    let first_heavy_texts = first_heavy["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "step" && item["name"] == "text")
+        .count();
+    assert_eq!(
+        first_heavy_texts, 2,
+        "4 MiB byte cap must keep exactly 2 of the 4 x 1.5 MiB text items on page 1"
+    );
+
+    let (expected_heavy, _) =
+        walk_display_sequences(&mut client, &id, "main", through_heavy, None, 256).await;
+    for (entries, limit) in [(2_u32, 5_usize), (16, 128)] {
+        let (walked, _) = walk_display_sequences(
+            &mut client,
+            &id,
+            "main",
+            through_heavy,
+            Some(entries),
+            limit,
+        )
+        .await;
+        assert_eq!(walked, expected_heavy, "entries={entries} limit={limit}");
+    }
+
+    let single_mid = timeline
+        .append(
+            EventKind::Text(DeltaData {
+                turn_id: "t3".into(),
+                request_id: "r3".into(),
+                delta: "M".repeat(5 * 1024 * 1024),
+            })
+            .into(),
+        )
+        .unwrap();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+            .await,
+    );
+    let mid_page = client
+        .rpc(
+            "session.history.display",
+            json!({
+                "sessionId":id,"branchId":"main","tail":true,"transcript":true,
+                "through":single_mid.sequence,"entries":16,"limit":128
+            }),
+        )
+        .await;
+    assert_ok(&mid_page);
+    assert_eq!(mid_page["result"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        mid_page["result"]["items"][0]["sequence"],
+        single_mid.sequence
+    );
+    assert_eq!(mid_page["result"]["nextBefore"], single_mid.sequence);
+    assert_eq!(mid_page["result"]["done"], false);
+
+    let oversized = timeline
+        .append(
+            EventKind::Text(DeltaData {
+                turn_id: "t4".into(),
+                request_id: "r4".into(),
+                delta: "X".repeat(17 * 1024 * 1024),
+            })
+            .into(),
+        )
+        .unwrap();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+            .await,
+    );
+    let too_large = client
+        .rpc(
+            "session.history.display",
+            json!({
+                "sessionId":id,"branchId":"main","tail":true,"transcript":true,
+                "through":oversized.sequence,"entries":16,"limit":128
+            }),
+        )
+        .await;
+    assert_eq!(too_large["error"]["code"], -32000, "{too_large}");
+    assert_eq!(error_name(&too_large), "history_too_large", "{too_large}");
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn display_entries_reduces_multistep_tool_session_first_screen_rpcs() {
+    let directory = new_directory("display-entries-multistep");
+    let model = Arc::new(StreamingModel::default());
+    let (server, probe) = serve_streaming(&directory, model.clone()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create(json!(["echo"]))).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let timeline = probe.timeline.lock().unwrap().clone().unwrap();
+
+    let mut latest_turn_start = 0;
+    for turn_idx in 0..2 {
+        if turn_idx == 1 {
+            latest_turn_start = timeline.sequence() + 1;
+        }
+        for step in 0..6 {
+            model.push(Plan::ToolCall {
+                chunks: 3,
+                id: turn_idx * 10 + step,
+            });
+        }
+        turn(
+            &mut client,
+            &model,
+            &id,
+            &format!("solve task {turn_idx}"),
+            Plan::Chunks(3),
+        )
+        .await;
+    }
+    let through = timeline.sequence();
+
+    #[cfg(feature = "testing")]
+    let storage = server
+        .service::<dim_app_server::storage::SessionStore>()
+        .unwrap();
+    #[cfg(feature = "testing")]
+    storage.timeline_diagnostics().record_query_statistics();
+    let entries_started = std::time::Instant::now();
+    let entries_reply = client
+        .rpc(
+            "session.history.display",
+            json!({
+                "sessionId":id,"branchId":"main","tail":true,"transcript":true,
+                "through":through,"entries":16,"limit":128
+            }),
+        )
+        .await;
+    let entries_elapsed = entries_started.elapsed();
+    assert_ok(&entries_reply);
+    #[cfg(feature = "testing")]
+    let entries_stats = storage.timeline_diagnostics().take_query_statistics();
+    let entries_items = entries_reply["result"]["items"].as_array().unwrap();
+    let entries_first_seq = entries_items[0]["sequence"].as_u64().unwrap();
+    assert!(
+        entries_first_seq <= latest_turn_start,
+        "entries=16, limit=128 covers the entire latest multi-step turn in 1 RPC: first={entries_first_seq} latest_turn_start={latest_turn_start}"
+    );
+    #[cfg(feature = "testing")]
+    {
+        assert!(
+            entries_stats
+                .iter()
+                .filter(|statement| statement.stage == "kind_positions")
+                .all(|statement| {
+                    statement.full_scan_steps == 0
+                        && statement.sorts == 0
+                        && statement.automatic_index_rows == 0
+                }),
+            "anchor and display position queries must stay index-only: {entries_stats:?}"
+        );
+    }
+
+    #[cfg(feature = "testing")]
+    storage.timeline_diagnostics().record_query_statistics();
+    let transcript_started = std::time::Instant::now();
+    let mut transcript_rpcs = 0;
+    let mut transcript_items = 0;
+    let mut transcript_first_seq = u64::MAX;
+    let mut before = None;
+    while transcript_first_seq > latest_turn_start {
+        let limit = if transcript_rpcs == 0 { 32 } else { 64 };
+        let mut params = json!({
+            "sessionId":id,"branchId":"main","tail":true,"transcript":true,
+            "through":through,"limit":limit
+        });
+        if let Some(cursor) = before {
+            params["before"] = json!(cursor);
+        }
+        transcript_rpcs += 1;
+        let reply = client.rpc("session.history.display", params).await;
+        assert_ok(&reply);
+        transcript_items += reply["result"]["items"].as_array().unwrap().len();
+        let next = reply["result"]["nextBefore"].as_u64().unwrap();
+        transcript_first_seq = transcript_first_seq.min(next);
+        before = Some(next);
+    }
+    let transcript_elapsed = transcript_started.elapsed();
+    #[cfg(feature = "testing")]
+    let transcript_stats = storage.timeline_diagnostics().take_query_statistics();
+    #[cfg(feature = "testing")]
+    eprintln!(
+        "multistep first-screen: entries(1 RPC, {} items, {} SQL, {:?}) vs transcript({} RPCs, {} items, {} SQL, {:?})",
+        entries_items.len(),
+        entries_stats.len(),
+        entries_elapsed,
+        transcript_rpcs,
+        transcript_items,
+        transcript_stats.len(),
+        transcript_elapsed,
+    );
+    let _ = (entries_elapsed, transcript_elapsed, transcript_items);
+    assert!(
+        transcript_rpcs > 1,
+        "transcript mode needed multiple RPCs ({transcript_rpcs}) to cover the same turn that entries covered in 1 RPC"
+    );
+
+    let (all_entries, _) =
+        walk_display_sequences(&mut client, &id, "main", through, Some(16), 128).await;
+    let (all_transcript, _) =
+        walk_display_sequences(&mut client, &id, "main", through, None, 64).await;
+    assert_eq!(all_entries, all_transcript);
 
     server.shutdown();
     server.join().await.unwrap();

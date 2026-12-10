@@ -1,6 +1,5 @@
 use thiserror::Error;
 
-/// Where conversion of the export stopped.
 #[derive(Debug, PartialEq, Eq, Error)]
 pub enum ParseError {
     #[error("invalid OpenWebUI export: {0}")]
@@ -18,7 +17,6 @@ pub enum ParseError {
     },
 }
 
-/// The active message or output item that cannot be represented in a transcript.
 #[derive(Debug, PartialEq, Eq, Error)]
 pub enum MessageError {
     #[error("invalid message or output item: {0}")]

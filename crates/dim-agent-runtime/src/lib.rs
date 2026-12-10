@@ -27,7 +27,10 @@ pub use assembly::*;
 pub use branch::*;
 pub use config::*;
 pub use contracts::*;
-pub use core::{ContextHistory, Dispatcher, Timeline, TimelineTrace, TraceStep};
+pub use core::{
+    AnchoredSnapshot, ContextHistory, DispatchSnapshot, DispatchState, Dispatcher, Publication,
+    PublicationState, Timeline, TimelineTrace, TraceStep,
+};
 pub use dim_agent_types::{PermissionPolicy, PermissionPreset};
 pub use error::*;
 pub use event_property::{event_property, event_property_present, project_property};
@@ -49,6 +52,7 @@ pub use timeline_context::*;
 pub use timeline_query::*;
 pub use timeline_store::*;
 pub use timeline_store_face::{
-    CommitFailure, TimelineAppend, TimelineCreateRequest, TimelinePositionRequest,
-    TimelineSessionRequest, TimelineStoreBinding, failure as timeline_store_failure,
+    CommitFailure, CommitListener, CommitNotice, CommitSubscription, StoreFault, TimelineAppend,
+    TimelineCreateRequest, TimelinePositionRequest, TimelineSessionRequest, TimelineStoreBinding,
+    TimelineStoreFace,
 };

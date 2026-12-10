@@ -1,12 +1,3 @@
-//! The Session side of Modality (Modality §1, [#2242]): one `modality` tool
-//! that submits tasks through `modalityTasks`, reads their records and result
-//! paths, and never copies a result, and the branch advice that states
-//! billing and the non-cancellable video job in the approval prompt.
-//!
-//! Modality owns the task; this part owns no modality state. It records what a
-//! call did only as the tool call and its result, which the Loop writes.
-//!
-//! [#2242]: https://github.com/arcships/dim/issues/2242
 use crate::engine::{
     AdmittedInput, Caller, ModalityTasksError, TaskExport, cancel_as, export_as, status_as,
     submit_as, task_directory, wait_as,
@@ -17,9 +8,7 @@ use crate::task::TaskState;
 use crate::{ModalityTasks, TaskSubmit};
 use dim_agent_capabilities::file_access::{FileAccessFacts, FileFacts};
 use dim_agent_capabilities::host::{CancelledFn, HostFuture, ToolExecutionContext};
-use dim_agent_capabilities::permission::{
-    AdmissionDecision, AdviseTool, Permission, ToolAdviceReply, ToolAdviceRequest,
-};
+use dim_agent_capabilities::permission::{AdviceReply, AdviceRequest, Decision, Permission};
 use dim_agent_capabilities::tool_registry::{
     ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition,
 };
@@ -35,13 +24,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// The model-visible tool this part contributes.
 pub const TOOL: &str = "modality";
-/// The most text one reply carries; a longer transcript or OCR text stays in
-/// its result file, whose path the reply names.
 const MAX_REPLY_TEXT_BYTES: usize = 32 * 1024;
 
-/// The Session tool and the branch advice, in one feature (ADR 006 D3).
 pub fn feature() -> Feature {
     Feature::new("ModalitySession")
         .session(TOOL, |names| {
@@ -52,7 +37,6 @@ pub fn feature() -> Feature {
         })
 }
 
-/// The tool: one `modality` declaration, no state of its own.
 pub struct ModalitySessionPlugin {
     tools: Key<ToolRegistry>,
     scope: Key<SessionScope>,
@@ -79,9 +63,6 @@ impl DynPlugin for ModalitySessionPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let tools = ctx.require_at(&self.tools)?;
-            // The process plugin is optional (Modality §4): without it this
-            // Session declares no modality tool and otherwise behaves as
-            // before.
             if ctx.get_at(&self.tasks).is_none() {
                 return Ok(Effect::Done);
             }
@@ -91,7 +72,8 @@ impl DynPlugin for ModalitySessionPlugin {
                 facts: self.facts.clone(),
                 ctx: ctx.clone(),
             });
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: tool_definition(),
@@ -243,8 +225,6 @@ impl ToolHandler for ModalityTool {
                 Ok(input) => input,
                 Err(error) => return Ok(ToolResult::error(format!("invalid input: {error}"))),
             };
-            // The owner is resolved per call: a reload replaces the process
-            // service, and this Session keeps serving the live one (#2242).
             let Some(tasks) = self.ctx.get_at(&self.tasks) else {
                 return Ok(task_error(ModalityTasksError::ServiceReloading {
                     message: "the Modality owner is not loaded; the task methods are available once it is active".into(),
@@ -354,8 +334,6 @@ impl ModalityTool {
         }
     }
 
-    /// The caller for one task: this Session, or `Granted` when its file facts
-    /// admit the task directory for `mode` (Modality A.3, #2242).
     async fn caller(
         &self,
         tasks: &ModalityTasks,
@@ -393,15 +371,6 @@ impl ModalityTool {
         Caller::Session(self.scope.session_id().clone())
     }
 
-    /// One local input: its path is settled against the Session's working
-    /// directory and must fall inside the Session's file-access facts, so a
-    /// file outside the authorized roots (a symlink out included) is refused
-    /// before anything leaves this process (ADR 014). Where the platform can
-    /// compare the opened handle's identity with the file the facts were asked
-    /// about, the open is the one the authorization was decided on, so a file
-    /// replaced in between is refused instead of imported; a platform without
-    /// that comparison refuses the input after the facts answer (Modality
-    /// A.3.1).
     async fn input_file(
         &self,
         file: &FileInput,
@@ -448,10 +417,6 @@ impl ModalityTool {
         admit_authorized(path, file, before).await
     }
 
-    /// One task record as the model reads it: identity, state, executor,
-    /// remote facts, the result files' real paths and the transcription or
-    /// OCR text. The same identity and file list go to `structuredContent`,
-    /// which a client reads without parsing the text and without a shell.
     async fn describe(
         &self,
         tasks: &ModalityTasks,
@@ -557,11 +522,6 @@ impl ModalityTool {
     }
 }
 
-/// The admission after the read boundary answered: the file the boundary
-/// admitted is the file opened, on a platform whose opened handle carries an
-/// identity to compare. Windows has no stable way to compare that identity, so
-/// a Session file input is refused there before anything is opened or sent
-/// (Modality A.3.1).
 async fn admit_authorized(
     path: PathBuf,
     file: &FileInput,
@@ -600,7 +560,6 @@ async fn admit_authorized(
     }
 }
 
-/// A missing task id is invalid input, not an unknown task.
 fn missing_task_id(action: Action) -> ToolResult {
     ToolResult::error(format!(
         "invalid_input: {} needs taskId",
@@ -625,8 +584,6 @@ fn state_name(state: TaskState) -> String {
         .unwrap_or_default()
 }
 
-/// The transcription or OCR text a record carries: `data.text`, or the page
-/// texts `data.pages[]` keeps.
 fn result_text(data: Option<&Value>) -> Option<String> {
     let data = data?;
     if let Some(text) = data.get("text").and_then(Value::as_str) {
@@ -677,10 +634,6 @@ fn cancelled_when(token: &CancellationToken) -> CancelledFn {
     })
 }
 
-/// The branch advice that states what the permission prompt cannot know: a
-/// generation is billed and a submitted video job cannot be cancelled. It
-/// asks only where Permission's own decision already asks, so `full-access`
-/// still passes and `read-only` still denies.
 pub struct ModalityApprovalPlugin {
     permission: Key<Permission>,
 }
@@ -700,37 +653,27 @@ impl DynPlugin for ModalityApprovalPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.require_at(&self.permission)?.register_advice(
-                ctx,
-                TOOL,
-                Arc::new(ModalityAdvice),
-            )?;
+            ctx.require_at(&self.permission)?
+                .advise(ctx, TOOL.into(), modality_advice)?;
             Ok(Effect::Done)
         })
     }
 }
 
-struct ModalityAdvice;
-impl AdviseTool for ModalityAdvice {
-    fn advise(
-        &self,
-        request: ToolAdviceRequest,
-        _: CancellationToken,
-    ) -> HostFuture<'_, ToolAdviceReply> {
-        Box::pin(async move {
-            if request.call.name != TOOL
-                || request.risk.as_deref() != Some("network")
-                || request.decision != AdmissionDecision::Ask
-            {
-                return Ok(ToolAdviceReply::None);
-            }
-            Ok(ToolAdviceReply::Ask {
-                reason: format!(
-                    "Tool `{TOOL}` requires approval for network access; the provider bills each generation, and a submitted video job cannot be cancelled by the provider"
-                ),
-            })
+fn modality_advice(request: AdviceRequest) -> BoxFuture<'static, rutis::Result<AdviceReply>> {
+    Box::pin(async move {
+        if request.call.name != TOOL
+            || request.risk.as_deref() != Some("network")
+            || !matches!(request.decision, Decision::Ask { .. })
+        {
+            return Ok(AdviceReply::None);
+        }
+        Ok(AdviceReply::Ask {
+            reason: format!(
+                "Tool `{TOOL}` requires approval for network access; the provider bills each generation, and a submitted video job cannot be cancelled by the provider"
+            ),
         })
-    }
+    })
 }
 
 #[cfg(all(test, not(unix)))]

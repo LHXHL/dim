@@ -16,8 +16,6 @@ pub(crate) struct Ledger {
     progress: watch::Sender<Option<Progress>>,
 }
 
-/// Holds the system file lock for one migration run. The lock is released
-/// when the file closes, including when the process exits.
 pub(crate) struct RunGuard {
     _file: File,
 }
@@ -120,8 +118,6 @@ impl Ledger {
         Ok(())
     }
 
-    /// Declares this process as the run's owner. A declaration of a live
-    /// process refuses a second run; a dead one is reclaimed.
     pub async fn lock(&self, id: &str) -> Result<RunGuard> {
         let path = self.at(self.relative(id, "run")?);
         acquire_run(path).await

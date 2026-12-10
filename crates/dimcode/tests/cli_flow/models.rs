@@ -1,5 +1,3 @@
-//! `dimcode models ...`: one Provider's models through its adapter, over the
-//! public wire (cli-commands.md "The Models area").
 use super::*;
 
 #[test]
@@ -103,8 +101,6 @@ fn tui_connect_disabled_provider_refreshes_its_model_management_panel() {
         terminal.raw(b"\r");
         terminal.until("Enable provider");
         terminal.until("Edit models");
-        // From the API key: Down past the model id prefix and Enable
-        // provider to Edit models.
         terminal.raw(b"\x1b[B\x1b[B\x1b[B\r");
         terminal.until("Models · Fixture");
         terminal.raw(b"\x12");
@@ -116,7 +112,6 @@ fn tui_connect_disabled_provider_refreshes_its_model_management_panel() {
     }
 }
 
-/// One model as `provider.management` reports it.
 fn model(id: &str, name: &str, source: &str, enabled: bool, actions: &[&str]) -> Value {
     json!({
         "model": {
@@ -142,7 +137,6 @@ fn model(id: &str, name: &str, source: &str, enabled: bool, actions: &[&str]) ->
     })
 }
 
-/// The Provider as `provider.management` reports it.
 fn provider(models: Value, version: u64) -> Value {
     json!({"providers": [{
         "providerId": "fixture",
@@ -155,8 +149,6 @@ fn provider(models: Value, version: u64) -> Value {
     }]})
 }
 
-/// The models a read reports: a catalog model, a user model, and an
-/// override with its catalog entry.
 fn models(flash_enabled: bool) -> Value {
     json!([
         model(
@@ -185,7 +177,6 @@ fn models(flash_enabled: bool) -> Value {
 
 #[test]
 fn models_area_verbs_write_through_the_management_methods() {
-    // enable: the set is the complete enabled set with the model flipped.
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         hello(wire);
@@ -218,7 +209,6 @@ fn models_area_verbs_write_through_the_management_methods() {
         "Enabled Flash.\n"
     );
 
-    // disable names the set without the model.
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         hello(wire);
@@ -250,7 +240,6 @@ fn models_area_verbs_write_through_the_management_methods() {
         "Disabled Flash.\n"
     );
 
-    // remove deletes a user model.
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         hello(wire);
@@ -262,8 +251,6 @@ fn models_area_verbs_write_through_the_management_methods() {
             json!({"providerId": "fixture", "expectedVersion": 3, "modelId": "custom"})
         );
         wire.reply(&request, json!({"models": []}));
-        // The deleted model is gone from the read after it, so the line names
-        // the id the user typed.
         let request = wire.read("provider.management");
         let mut after = models(true);
         after
@@ -288,7 +275,6 @@ fn models_area_verbs_write_through_the_management_methods() {
         "Removed custom.\n"
     );
 
-    // remove resets an override to its catalog entry.
     let home = Home::new();
     let daemon = home.daemon(|wire| {
         hello(wire);
@@ -319,7 +305,6 @@ fn models_area_verbs_write_through_the_management_methods() {
         "Reset Tuned to its catalog entry.\n"
     );
 
-    // add sends the document at the version read first.
     let home = Home::new();
     let path = home.0.join("added.json");
     fs::write(
@@ -359,8 +344,6 @@ fn models_area_verbs_write_through_the_management_methods() {
     );
 }
 
-/// The models a read reports, with one the owner marked unavailable: the set
-/// keeps its enablement, so the owner offers no toggle for it.
 fn unavailable_models() -> Value {
     let mut models = models(true);
     models[0]["unavailableReason"] = json!("limits_undeclared");
@@ -368,8 +351,6 @@ fn unavailable_models() -> Value {
     models
 }
 
-/// A toggle on a model the set does not govern is refused before the write,
-/// naming the owner's reason: no `provider.models.set_enabled` is sent.
 #[test]
 fn models_area_refuses_a_toggle_the_set_does_not_govern() {
     let home = Home::new();
@@ -401,8 +382,6 @@ fn models_area_refuses_a_toggle_the_set_does_not_govern() {
     );
 }
 
-/// A Provider record the owner could not read shows the owner's message,
-/// not the not-found fallback.
 #[test]
 fn models_area_shows_the_owner_error_for_an_unreadable_provider() {
     let home = Home::new();
@@ -487,8 +466,6 @@ fn models_uses_each_saved_interface_language() {
     }
 }
 
-/// A daemon that serves the models catalog without the toggle's method
-/// refuses the change with the kind's sentence, which names models.
 #[test]
 fn models_names_the_kind_the_daemon_cannot_serve() {
     let home = Home::new();
@@ -517,8 +494,6 @@ fn models_names_the_kind_the_daemon_cannot_serve() {
 fn models_area_set_writes_the_revision_it_read_and_only_the_changed_fields() {
     let home = Home::new();
     let path = home.0.join("flash.json");
-    // The template the command builds from the read, with one field edited:
-    // the write carries that field alone.
     fs::write(
         &path,
         json!({
@@ -534,8 +509,6 @@ fn models_area_set_writes_the_revision_it_read_and_only_the_changed_fields() {
     .unwrap();
     let daemon = home.daemon(|wire| {
         hello(wire);
-        // The command reads the document, then the adapter reads the entry
-        // it diffs the draft against.
         for _ in 0..2 {
             let request = wire.read("provider.management");
             wire.reply(&request, provider(models(true), 3));
@@ -563,7 +536,6 @@ fn models_area_set_writes_the_revision_it_read_and_only_the_changed_fields() {
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "Saved Flash.\n");
 
-    // A conflict writes nothing, and the user's text keeps its file.
     let home = Home::new();
     let path = home.0.join("flash.json");
     let kept = path.display().to_string();
@@ -591,7 +563,6 @@ fn models_area_set_writes_the_revision_it_read_and_only_the_changed_fields() {
             "code":-32000,
             "message":"Provider version changed; reread before retrying",
             "data":{"appError":"provider_conflict"}}}));
-        // The conflict is classified by the version the fresh read reports.
         let request = wire.read("provider.management");
         wire.reply(&request, provider(models(true), 4));
     });
@@ -626,8 +597,6 @@ fn models_area_add_keeps_the_text_when_the_id_exists() {
         hello(wire);
         let request = wire.read("provider.management");
         wire.reply(&request, provider(models(true), 3));
-        // A duplicate id is the owner's own refusal: the version did not
-        // move, so this is not a stale-revision conflict.
         let request = wire.read("provider.models.create");
         wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
             "code":-32000,
@@ -649,9 +618,6 @@ fn models_area_add_keeps_the_text_when_the_id_exists() {
     assert!(output.stdout.is_empty());
 }
 
-/// A refresh the owner accepted is applied even when the read that reports
-/// the area fails: the panel shows the refresh note and the read error, not
-/// a refusal.
 #[test]
 fn tui_models_area_keeps_a_refresh_whose_read_fails() {
     let home = Home::new();
@@ -710,8 +676,6 @@ fn tui_models_area_keeps_a_refresh_whose_read_fails() {
         }]});
         let request = wire.read("provider.management");
         wire.reply(&request, area.clone());
-        // Ctrl+R reads, refreshes, then the read that reports the new
-        // catalog fails.
         let request = wire.read("provider.management");
         wire.reply(&request, area);
         let request = wire.read("provider.refresh");
@@ -739,7 +703,6 @@ fn tui_models_area_keeps_a_refresh_whose_read_fails() {
     daemon.join().unwrap();
 }
 
-/// The capabilities a picker catalog entry and a management entry share.
 fn capabilities() -> Value {
     json!({
         "modalities": ["text"],
@@ -754,7 +717,6 @@ fn capabilities() -> Value {
     })
 }
 
-/// `provider.catalog` as the picker reads it.
 fn picker_catalog() -> Value {
     json!({"catalog": {"version": 3, "disabledModelIds": [], "models": [
         {"id": "flash", "name": "Flash", "capabilities": capabilities()}]}})
@@ -863,8 +825,6 @@ fn picker_and_limit_declaration_read_the_same_catalog() {
     }
 }
 
-/// `provider.management` for the picker's Provider: a catalog model, an
-/// override and a user model.
 fn test_provider(models: Value, version: u64) -> Value {
     json!({"providers": [{
         "providerId": "test",
@@ -881,7 +841,6 @@ fn test_provider(models: Value, version: u64) -> Value {
     }]})
 }
 
-/// The three classes of model, with `flash_enabled` for the catalog one.
 fn area_models(flash_enabled: bool) -> Value {
     json!([
         model(
@@ -908,8 +867,6 @@ fn area_models(flash_enabled: bool) -> Value {
     ])
 }
 
-/// [`area_models`] with one catalog model the owner reports unusable: the
-/// set keeps its enablement, so the entry offers no toggle.
 fn area_models_unavailable() -> Value {
     let mut models = area_models(true);
     let mut limited = model("limited", "Limited", "default", true, &["edit"]);
@@ -918,8 +875,6 @@ fn area_models_unavailable() -> Value {
     models
 }
 
-/// [`area_models_unavailable`] after the toggle wrote the override model
-/// disabled.
 fn area_models_unavailable_after_toggle() -> Value {
     let mut models = area_models_unavailable();
     let tuned = models
@@ -932,10 +887,6 @@ fn area_models_unavailable_after_toggle() -> Value {
     models
 }
 
-/// `/models` → `Manage models` → a Provider opens that Provider's area: the
-/// title names the Provider, rows are grouped by source, Enter toggles with
-/// the complete enabled set at the read's version, Tab shows the descriptor,
-/// and Esc closes back to the Provider list and then the picker.
 #[test]
 fn tui_models_area_opens_and_toggles_a_model() {
     let home = Home::new();
@@ -959,13 +910,10 @@ fn tui_models_area_opens_and_toggles_a_model() {
             }
         }
         wait_shown.recv_timeout(PATIENCE).unwrap();
-        // The picker's own load.
         let request = wire.read("provider.models.query");
         wire.reply(&request, picker_page("test", "Test", picker_catalog()));
-        // Manage models, then the Provider, opens its area.
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models(true), 3));
-        // Enter: the toggle reads, writes the complete set, reads again.
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models(true), 3));
         let request = wire.read("provider.models.set_enabled");
@@ -977,10 +925,8 @@ fn tui_models_area_opens_and_toggles_a_model() {
         wire.reply(&request, json!({}));
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models(false), 4));
-        // Tab: the selected model's descriptor.
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models(false), 4));
-        // Closing the area returns to the picker, which reads its page again.
         let request = wire.read("provider.models.query");
         wire.reply(&request, picker_page("test", "Test", picker_catalog()));
         let mut line = String::new();
@@ -988,8 +934,6 @@ fn tui_models_area_opens_and_toggles_a_model() {
             line.clear();
         }
     });
-    // The three groups and the wrapped hint need more than 80 columns and
-    // 24 rows; the panel is the same at any size.
     let mut command = home.command();
     sized(&mut command, 100, 32);
     let mut terminal = Terminal::resume_tui(command);
@@ -998,7 +942,6 @@ fn tui_models_area_opens_and_toggles_a_model() {
     terminal.write(b"/models\r");
     terminal.until("Test / flash");
     terminal.until("Manage models");
-    // Tab to the management section, Enter on its entry, Enter on the Provider.
     terminal.raw(b"\t\r\r");
     terminal.until("Models · Test");
     terminal.until("catalog");
@@ -1009,8 +952,6 @@ fn tui_models_area_opens_and_toggles_a_model() {
     terminal.raw(b"\t");
     terminal.until("ID flash");
     terminal.raw(b"\x1b");
-    // The area closes to the Provider list, which closes to the picker, and
-    // the picker closes to the prompt.
     terminal.leave_command_bar();
     terminal.write(b"\x1b[27u");
     terminal.until("Ask anything...");
@@ -1019,9 +960,6 @@ fn tui_models_area_opens_and_toggles_a_model() {
     daemon.join().unwrap();
 }
 
-/// The area offers no toggle for a model the set does not govern: Enter on
-/// it sends nothing, while the model below it still toggles with the
-/// complete enabled set.
 #[test]
 fn tui_models_area_offers_no_toggle_for_an_unavailable_model() {
     let home = Home::new();
@@ -1047,14 +985,10 @@ fn tui_models_area_offers_no_toggle_for_an_unavailable_model() {
         wait_shown.recv_timeout(PATIENCE).unwrap();
         let request = wire.read("provider.models.query");
         wire.reply(&request, picker_page("test", "Test", picker_catalog()));
-        // Manage models, then the Provider, opens its area.
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models_unavailable(), 3));
-        // Tab on the unavailable model: an inspect reads the area. Had Enter
-        // toggled it, the toggle's own read would stand here instead.
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models_unavailable(), 3));
-        // Enter on an available model still toggles.
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models_unavailable(), 3));
         let request = wire.read("provider.models.set_enabled");
@@ -1069,7 +1003,6 @@ fn tui_models_area_offers_no_toggle_for_an_unavailable_model() {
             &request,
             test_provider(area_models_unavailable_after_toggle(), 4),
         );
-        // Closing the area returns to the picker, which reads its page again.
         let request = wire.read("provider.models.query");
         wire.reply(&request, picker_page("test", "Test", picker_catalog()));
         let mut line = String::new();
@@ -1086,18 +1019,12 @@ fn tui_models_area_offers_no_toggle_for_an_unavailable_model() {
     terminal.raw(b"\t\r\r");
     terminal.until("Models · Test");
     terminal.until("unavailable");
-    // The unavailable model is the row below the catalog's first one: Enter
-    // on it changes nothing.
     terminal.raw(b"\x1b[B\r");
-    // Tab still opens its descriptor, so the selection was on it.
     terminal.raw(b"\t");
     terminal.until("ID limited");
     terminal.raw(b"\x1b");
-    // The available override model below it toggles.
     terminal.raw(b"\x1b[B\r");
     terminal.until("Disabled Tuned.");
-    // The area closes to the Provider list, which closes to the picker, and
-    // the picker closes to the prompt.
     terminal.leave_command_bar();
     terminal.write(b"\x1b[27u");
     terminal.until("Ask anything...");
@@ -1106,8 +1033,6 @@ fn tui_models_area_offers_no_toggle_for_an_unavailable_model() {
     daemon.join().unwrap();
 }
 
-/// A write the owner refuses keeps the panel and its list, and shows the
-/// owner's message.
 #[test]
 fn tui_models_area_keeps_the_panel_on_a_refused_write() {
     let home = Home::new();
@@ -1135,8 +1060,6 @@ fn tui_models_area_keeps_the_panel_on_a_refused_write() {
         wire.reply(&request, picker_page("test", "Test", picker_catalog()));
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models(true), 3));
-        // Enter on the user model: its delete is refused, nothing is read
-        // again, and the list stays as it was.
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models(true), 3));
         let request = wire.read("provider.models.delete");
@@ -1160,7 +1083,6 @@ fn tui_models_area_keeps_the_panel_on_a_refused_write() {
     terminal.until("Test / flash");
     terminal.raw(b"\t\r\r");
     terminal.until("Models · Test");
-    // Down to the user model, then Ctrl+X and Enter.
     terminal.raw(b"\x1b[B");
     terminal.until("tuned");
     terminal.raw(b"\x1b[B");
@@ -1169,7 +1091,6 @@ fn tui_models_area_keeps_the_panel_on_a_refused_write() {
     terminal.until("Custom? Enter confirm");
     terminal.raw(b"\r");
     terminal.until("Only user models can be deleted");
-    // The panel still has its list: the next key moves within it.
     terminal.raw(b"\x1b[A");
     terminal.until("tuned");
     home.kill(&terminal);
@@ -1177,17 +1098,12 @@ fn tui_models_area_keeps_the_panel_on_a_refused_write() {
     daemon.join().unwrap();
 }
 
-/// The area after the owner's own write: the flash model carries a new name.
 fn area_models_later() -> Value {
     let mut models = area_models(true);
     models[0]["model"]["displayName"] = json!("Flash v4");
     models
 }
 
-/// A conflict on an edit rereads the area, shows the owner's sentence and
-/// the fresh rows, keeps the user's text where it is, and drops the link to
-/// the stale revision: the next Ctrl+E opens the current document and writes
-/// at the version it reports.
 #[test]
 fn tui_models_area_rereads_after_a_conflict() {
     let home = Home::new();
@@ -1230,11 +1146,8 @@ fn tui_models_area_rereads_after_a_conflict() {
         wait_shown.recv_timeout(PATIENCE).unwrap();
         let request = wire.read("provider.models.query");
         wire.reply(&request, picker_page("test", "Test", picker_catalog()));
-        // Manage models, then the Provider, opens its area.
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models(true), 3));
-        // Ctrl+E reads the fresh template, then writes at the revision the
-        // panel read; the owner moved the version in the meantime.
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models(true), 3));
         let request = wire.read("provider.models.edit");
@@ -1247,11 +1160,8 @@ fn tui_models_area_rereads_after_a_conflict() {
             "code":-32000,
             "message":"Provider version changed; reread before retrying",
             "data":{"appError":"provider_conflict"}}}));
-        // The conflict is classified by a fresh read, and that view is the
-        // one the panel shows.
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models_later(), 4));
-        // The next Ctrl+E opens the current document and writes at it.
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models_later(), 4));
         let request = wire.read("provider.models.edit");
@@ -1278,8 +1188,6 @@ fn tui_models_area_rereads_after_a_conflict() {
     terminal.raw(b"\t\r\r");
     terminal.until("Models · Test");
     terminal.raw(b"\x05");
-    // The fresh list is what the panel shows now, with the owner's sentence
-    // and the place the user's text is kept.
     terminal.until("Flash v4");
     terminal.until("The models changed since they were read");
     terminal.until("Your text is kept in");
@@ -1288,12 +1196,9 @@ fn tui_models_area_rereads_after_a_conflict() {
     home.kill(&terminal);
     terminal.wait();
     daemon.join().unwrap();
-    // The second editor was handed the current document, not the stale
-    // draft: the link to the old revision is gone.
     let document = fs::read_to_string(&captured).unwrap();
     assert!(document.contains("\"Flash v4\""), "{document}");
     assert!(!document.contains("Edited by hand"), "{document}");
-    // The user's text is still in the file the conflict named.
     let kept: Vec<std::path::PathBuf> = fs::read_dir(home.0.join("edit"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -1306,7 +1211,6 @@ fn tui_models_area_rereads_after_a_conflict() {
     );
 }
 
-/// Both surfaces report the conflict, then the failed re-read.
 #[test]
 fn tui_models_area_reports_a_conflict_whose_reread_fails() {
     let home = Home::new();
@@ -1345,11 +1249,8 @@ fn tui_models_area_reports_a_conflict_whose_reread_fails() {
         wait_shown.recv_timeout(PATIENCE).unwrap();
         let request = wire.read("provider.models.query");
         wire.reply(&request, picker_page("test", "Test", picker_catalog()));
-        // Manage models, then the Provider, opens its area.
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models(true), 3));
-        // Ctrl+E reads the fresh template, then writes at the revision the
-        // panel read; the owner moved the version in the meantime.
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models(true), 3));
         let request = wire.read("provider.models.edit");
@@ -1357,15 +1258,12 @@ fn tui_models_area_reports_a_conflict_whose_reread_fails() {
             "code":-32000,
             "message":"Provider version changed; reread before retrying",
             "data":{"appError":"provider_conflict"}}}));
-        // The read that would classify the conflict fails.
         let request = wire.read("provider.management");
         wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
             "code":-32000,
             "message":"the provider is unavailable"}}));
-        // Ctrl+R reads the area again, without the view the conflict lost.
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models_later(), 4));
-        // The next Ctrl+E opens the current document and writes at it.
         let request = wire.read("provider.management");
         wire.reply(&request, test_provider(area_models_later(), 4));
         let request = wire.read("provider.models.edit");
@@ -1392,16 +1290,11 @@ fn tui_models_area_reports_a_conflict_whose_reread_fails() {
     terminal.raw(b"\t\r\r");
     terminal.until("Models · Test");
     terminal.raw(b"\x05");
-    // The owner's sentence stands, the draft's link to the stale revision
-    // is gone, and the failed read is reported once after the message.
     terminal.until("The models changed since they were read");
-    // The sentence wraps inside the footer, so its halves are checked as
-    // the rows carry them.
     terminal.until("Your next");
     terminal.until("opens the current document.");
     terminal.until("Your text is kept in");
     terminal.until("the provider is unavailable");
-    // Ctrl+R reads the area again, without the view the conflict lost.
     terminal.raw(b"\x12");
     terminal.until("Flash v4");
     terminal.raw(b"\x05");
@@ -1409,11 +1302,9 @@ fn tui_models_area_reports_a_conflict_whose_reread_fails() {
     home.kill(&terminal);
     terminal.wait();
     daemon.join().unwrap();
-    // The next editor was handed the current document, not the stale draft.
     let document = fs::read_to_string(&captured).unwrap();
     assert!(document.contains("\"Flash v4\""), "{document}");
     assert!(!document.contains("Edited by hand"), "{document}");
-    // The user's text is still in a kept file.
     let kept: Vec<std::path::PathBuf> = fs::read_dir(home.0.join("edit"))
         .unwrap()
         .map(|entry| entry.unwrap().path())

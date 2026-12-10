@@ -1,30 +1,17 @@
-//! `/loop` forms and the words its replies use. The record, the rounds and the
-//! cadences belong to [Scheduler](../../../docs/design/plugins/Scheduler.md#12-loop);
-//! this module owns what the native client does with them.
-
-/// The words after `/loop`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    /// Usage, then the loops of the shown branch.
     Show,
-    /// A loop whose prompt runs now: a fixed one when an interval is named,
-    /// self-paced otherwise.
     Start {
         prompt: String,
-        /// The interval in seconds; `None` is a self-paced loop.
         every_seconds: Option<u64>,
     },
-    /// Stop one loop; absent, the branch's only live one.
     Stop(Option<String>),
 }
 
-/// An interval token: a number and one of `s`, `m`, `h`, `d`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interval(pub u64);
 
 impl Interval {
-    /// Reads `30s`, `5m`, `2h` or `1d`; anything else is `None`, so the token
-    /// stays part of the prompt.
     pub fn parse(token: &str) -> Option<Self> {
         let (digits, scale) = [("s", 1), ("m", 60), ("h", 3_600), ("d", 86_400)]
             .into_iter()
@@ -35,9 +22,6 @@ impl Interval {
     }
 }
 
-/// Reads the words after `/loop` (design §12.6). The interval counts only as
-/// the first token, and only when it parses; otherwise the whole line is the
-/// prompt. `None` is a usage error.
 pub fn request(words: &str) -> Option<Request> {
     let words = words.trim();
     if words.is_empty() {
@@ -76,7 +60,6 @@ pub fn request(words: &str) -> Option<Request> {
     })
 }
 
-/// `every 5 minutes`, or `self-paced`, as a reply spells a loop's cadence.
 pub fn cadence_text(every_seconds: Option<u64>) -> String {
     match every_seconds {
         None => "self-paced".into(),
@@ -90,13 +73,10 @@ pub fn cadence_text(every_seconds: Option<u64>) -> String {
     }
 }
 
-/// The words `/loop` prints for its forms.
 pub const USAGE: &str = "Usage: /loop [PROMPT | INTERVAL PROMPT | stop [ID]]";
 
-/// What `/loop` says when this daemon installs no Scheduler loops.
 pub const NOT_AVAILABLE: &str = "Loops are not available on this daemon.";
 
-/// One loop as `session.loop.list` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Loop {
     pub loop_id: String,
@@ -131,8 +111,6 @@ impl Loop {
     }
 }
 
-/// The report a request prints: usage and the branch's loops for `Show`, and a
-/// one-line result for a write.
 pub fn report(branch: &str, loops: &[Loop]) -> Vec<String> {
     let mut lines = vec![USAGE.to_owned()];
     if loops.is_empty() {
@@ -164,7 +142,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The four forms `/loop` accepts (design §12.6).
     #[test]
     fn the_four_forms_read_as_the_design_states() {
         assert_eq!(request(""), Some(Request::Show));
@@ -178,8 +155,6 @@ mod tests {
             })
         );
 
-        // An interval counts only as the first token, and only when it parses;
-        // the token itself is dropped from the prompt.
         assert_eq!(
             request("5m check the deploy"),
             Some(Request::Start {
@@ -214,7 +189,6 @@ mod tests {
         assert_eq!(request("stop two words"), None);
     }
 
-    /// A token that is not an interval stays part of the prompt.
     #[test]
     fn a_token_that_is_not_an_interval_is_prompt_text() {
         for words in ["check 5m later", "5x watch", "0m nothing", "5m", "stops"] {
@@ -229,9 +203,6 @@ mod tests {
         }
     }
 
-    /// A first token ending in a multibyte character has no ASCII unit, so it
-    /// is prompt text like any other; reading the unit from the last byte
-    /// would split inside that character.
     #[test]
     fn a_multibyte_first_token_is_prompt_text() {
         for words in ["检查 部署", "🙂 check", "5分 check"] {
@@ -265,7 +236,6 @@ mod tests {
         assert_eq!(Interval::parse(""), None);
     }
 
-    /// The report prefixes usage, then the branch's loops or that it has none.
     #[test]
     fn the_report_lists_the_branch_loops() {
         assert_eq!(
@@ -285,9 +255,6 @@ mod tests {
         assert!(lines[2].contains("7f2 waiting round 3"));
     }
 
-    /// The list line ends with the prompt on one line, at most 120
-    /// characters; a loop whose wire record carries no prompt ends at its
-    /// round and next due time, with no trailing separator.
     #[test]
     fn the_list_line_shows_the_prompt_on_one_line() {
         let records = [

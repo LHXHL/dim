@@ -1,6 +1,3 @@
-//! Attachments ([design](../../../docs/design/plugins/Attachments.md)): the
-//! Session attachment methods import files through SessionStore and return
-//! durable references. Reads verify the calling Session owns the file.
 mod sources;
 
 use dim_agent_capabilities::{
@@ -13,13 +10,9 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use std::{path::PathBuf, sync::Arc};
 
-/// The `sessionMethods` namespace Attachments provides.
 const NAMESPACE: &str = "attachment";
-/// The content limit of one put (A2); SessionStore's own cap is 16 MiB.
 const MAX_TEXT_BYTES: usize = 10 * 1024 * 1024;
 
-/// Installs Attachments in the profile. A host calls this only where
-/// SessionStore provides `sessionFiles` and the model has `read`.
 pub fn install(builder: &mut AgentBuilder) {
     builder.require_feature(
         dim_agent_runtime::Feature::new("Attachments").session("Attachments", |names| {
@@ -31,7 +24,6 @@ pub fn install(builder: &mut AgentBuilder) {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PutParams {
-    /// Read by Rpc to route the call; the provider stores for its own Session.
     #[serde(rename = "sessionId")]
     _session_id: String,
     name: Option<String>,
@@ -56,7 +48,6 @@ struct ReadParams {
     offset: u64,
 }
 
-/// SessionStore's reply passed through, with `attachmentId = fileId`.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PutReply {
@@ -65,7 +56,6 @@ struct PutReply {
     bytes: u64,
 }
 
-/// `attachment.put` errors for SessionStore's codes (design A.2).
 fn put_error(error: SessionFileError) -> RpcError {
     let code = match error.code {
         SessionFileErrorCode::NotFound => return RpcError::closed(),
@@ -153,7 +143,8 @@ impl DynPlugin for AttachmentsPlugin {
             let tree = ctx.require_at(&self.tree)?;
             let source_files = files.clone();
             let source_session = session_id.clone();
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 "session.sources",
                 vec![MethodDecl::new(
@@ -177,7 +168,8 @@ impl DynPlugin for AttachmentsPlugin {
                     })
                 }),
             )?;
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 NAMESPACE,
                 vec![

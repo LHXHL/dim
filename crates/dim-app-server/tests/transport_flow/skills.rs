@@ -1,5 +1,3 @@
-//! `skills.catalog` reports where each entry was found, so a client groups
-//! entries without reading the id (Skills page, management methods).
 use super::*;
 
 fn skill(name: &str, description: &str) -> String {
@@ -47,8 +45,6 @@ async fn the_catalog_reports_the_source_of_every_entry() {
             .is_some_and(|id| id.starts_with("workspace:")),
         "the id stays what the catalog reports: {reply}"
     );
-    // The user root is the host's own home; whatever it holds, every entry
-    // names the root it came from.
     for entry in entries {
         let source = entry["source"].as_str().unwrap_or_default();
         assert!(
@@ -60,11 +56,6 @@ async fn the_catalog_reports_the_source_of_every_entry() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
-/// The shipped `modality` plugin is content only: its Skill is listed with
-/// the manifest's description and the body teaches the CLI loop and the tool
-/// fallback ([#2242]).
-///
-/// [#2242]: https://github.com/arcships/dim/issues/2242
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_shipped_modality_plugin_lists_its_skill() {
     use std::os::unix::fs::PermissionsExt;

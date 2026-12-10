@@ -1,10 +1,3 @@
-//! `dimcode prompt ...`: the operator's overrides of the built-in policy texts
-//! through the App Server's `settings` methods ([prompt
-//! overrides](../../../docs/design/appserver/prompt-overrides.md)).
-//!
-//! The daemon owns the document and each capability reads its own field. This
-//! client presents one field as plain text: an empty draft writes nothing, and
-//! `reset` removes the override. Every write uses the revision it read.
 use crate::model::session::{PromptField, PromptSetting};
 use crate::{Result, args::Options, client::Client, management::editor};
 use serde_json::{Map, Value, json};
@@ -26,8 +19,6 @@ pub fn field(name: &str) -> Result<PromptField> {
         .ok_or_else(|| format!("Use base, summary or skills, not {name}").into())
 }
 
-/// The `skills` text replaces the protocol sentences that name the marker and
-/// call shape; the tool and the list are not changed.
 fn warn(field: PromptField) {
     if field == PromptField::Skills {
         eprintln!(

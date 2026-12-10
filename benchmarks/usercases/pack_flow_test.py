@@ -1,7 +1,7 @@
 """A Timeline export leaves the machine only as the pack the submitter read.
 
 The export here is built by the test: no real Session, no model. Its shape is
-the one `dimcode export` writes (docs/design/appserver/timeline-export.md §5):
+the one `dimcode export` writes (see docs/decisions/observability.md):
 event data are the Rust serializations, and `test_deltas_have_the_fields_rust_writes`
 pins the one whose shape the packer depends on.
 

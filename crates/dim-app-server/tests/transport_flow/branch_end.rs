@@ -231,10 +231,6 @@ async fn read_both_sides(config: ServerConfig) {
     server.join().await.unwrap();
 }
 
-/// #1862: an end the tree refuses keeps the code the caller corrects against.
-/// The root answers the input error its callers already handle, and a protected
-/// line — the default branch or an ancestor of it — answers the tree's own
-/// `branch_cannot_end` instead of falling through to a framework fault.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ending_the_default_branch_answers_the_tree_refusal() {
     let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;

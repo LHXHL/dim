@@ -1,7 +1,14 @@
 import { definePlugin } from '@arcships/rutis'
 import { partRow } from './part-row.ts'
-import type { PromptHost, PromptRegistry, PromptEntry, SessionMethods } from '../../npm/plugin.js'
-import type { InitialPromptConfiguration, PromptSourceTarget } from '../../npm/branch-services.js'
+import type { BridgeJsonValue, PromptSources, PromptEntry, SessionMethods } from '../../npm/plugin.js'
+import type { PromptSourceTarget } from '../../npm/branch-services.js'
+
+function isBridgeJson(value: unknown): value is BridgeJsonValue {
+  if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return true
+  if (Array.isArray(value)) return value.every(isBridgeJson)
+  if (typeof value === 'object') return Object.values(value).every(v => v === undefined || isBridgeJson(v))
+  return false
+}
 
 function isPromptSourceTarget(value: unknown): value is PromptSourceTarget {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
@@ -15,11 +22,9 @@ function isPromptSourceTarget(value: unknown): value is PromptSourceTarget {
 const part = definePlugin({
   name: 'PromptConsumerFixture',
   provides: {},
-  inject: ['promptHost', 'promptRegistry', 'initialPromptConfiguration', 'sessionMethods'],
+  inject: ['promptSources', 'sessionMethods'],
   async apply(ctx) {
-    const host = ctx.use<PromptHost>('promptHost')
-    const registry = ctx.use<PromptRegistry>('promptRegistry')
-    const initial = ctx.use<InitialPromptConfiguration>('initialPromptConfiguration')
+    const sources = ctx.use<PromptSources>('promptSources')
     let cancel: () => void = () => {}
     let finished = false
     let pending: Promise<PromptEntry | null> | undefined
@@ -30,24 +35,26 @@ const part = definePlugin({
       })),
       async call => {
         const action = call.method.slice('session.promptfixture.'.length)
-        if (action === 'snapshot') {
-          const names = registry.names()
-          if (!Array.isArray(names)) throw new Error('promptRegistry.names must return a plain array')
-          return { kind: 'value', value: { names, initial: await initial.get() } }
-        }
+        if (action === 'snapshot') return { kind: 'value', value: { initial: await sources.initial() } }
         if (action === 'cancel') { cancel(); return { kind: 'value', value: null } }
         if (action === 'state') return { kind: 'value', value: { finished } }
         if (action === 'result') {
           try { return { kind: 'value', value: await pending } }
           catch (error) {
             if (!(error instanceof Error) || !('code' in error) || typeof error.code !== 'string') throw error
-            return { kind: 'value', value: { error: { code: error.code, message: error.message } } }
+            const detail: Record<string, BridgeJsonValue> = { code: error.code, message: error.message }
+            if ('data' in error && error.data !== null && typeof error.data === 'object' && !Array.isArray(error.data)) {
+              const data = error.data as Record<string, unknown>
+              if (typeof data.causeCode === 'string') detail.causeCode = data.causeCode
+              if ('causeData' in data && data.causeData !== undefined && isBridgeJson(data.causeData)) detail.causeData = data.causeData
+            }
+            return { kind: 'value', value: { error: detail } }
           }
         }
         if (action === 'duplicate' || action === 'missing') {
           try {
-            if (action === 'duplicate') await registry.register('fixture', async () => null)
-            else await host.load({ source: 'missing', scope: { kind: 'branch', timeline: 'main' } }, () => new Promise(() => {}))
+            if (action === 'duplicate') await sources.register('fixture', async () => null)
+            else await sources.load({ source: 'missing', scope: { kind: 'branch', timeline: 'main' } }, () => new Promise(() => {}))
             throw new Error('the operation unexpectedly succeeded')
           } catch (error) {
             if (!(error instanceof Error) || !('code' in error) || typeof error.code !== 'string') throw error
@@ -57,14 +64,14 @@ const part = definePlugin({
         const target = call.params.target
         if (!isPromptSourceTarget(target)) throw new Error('invalid prompt target')
         if (action === 'abandon') {
-          void host.load(target, () => new Promise(() => {}))
+          void sources.load(target, () => new Promise(() => {}))
           return { kind: 'value', value: null }
         }
-        if (action === 'load') return { kind: 'value', value: await host.load(target, () => new Promise(() => {})) }
+        if (action === 'load') return { kind: 'value', value: await sources.load(target, () => new Promise(() => {})) }
         if (action === 'start') {
           finished = false
           const cancelled = new Promise<void>(resolve => { cancel = resolve })
-          pending = host.load(target, () => cancelled).finally(() => { finished = true })
+          pending = sources.load(target, () => cancelled).finally(() => { finished = true })
           void pending.catch(() => {})
           return { kind: 'value', value: null }
         }

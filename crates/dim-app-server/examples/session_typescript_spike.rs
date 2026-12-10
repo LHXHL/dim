@@ -1,4 +1,3 @@
-//! C4 transport probe. This example installs no product bridge or protocol.
 use dim_agent_capabilities::{defaults, session_broadcast::*};
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::{
@@ -30,7 +29,6 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// The Node runtime's connection row: its process, greeted, as a session.
 struct Node {
     launcher: Launcher,
     anchor: PathBuf,
@@ -64,7 +62,6 @@ impl DynPlugin for Node {
     }
 }
 
-/// Sends its context once the Node rows are up.
 struct Anchor {
     contexts: mpsc::UnboundedSender<Ctx>,
     rows: Key<SessionRows>,
@@ -100,7 +97,6 @@ struct Loaded {
     ctx: Ctx,
     closed: Arc<AtomicUsize>,
 }
-/// The probe of one Session, built for its instance.
 struct SessionProbe(
     InstanceId,
     mpsc::UnboundedSender<Loaded>,

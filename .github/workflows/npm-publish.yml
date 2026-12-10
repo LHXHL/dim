@@ -1,23 +1,30 @@
-name: Publish alpha npm packages
+name: Publish npm packages
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Published alpha GitHub Release tag (vX.Y.Z-alpha.N)
+        description: Published prerelease GitHub Release tag (vX.Y.Z-alpha.N or vX.Y.Z-beta.N)
         required: false
         type: string
       source_commit:
         description: Repair an already published main SHA instead of publishing packages
         required: false
         type: string
+      channel:
+        description: Channel to repair when using source_commit (alpha or beta; defaults to main Cargo.toml)
+        required: false
+        type: string
       publish:
-        description: Publish or repair nightly tags with npm OIDC
+        description: Publish or repair dist-tags with npm OIDC
         default: false
         type: boolean
   workflow_call:
     inputs:
       source_commit:
         required: true
+        type: string
+      channel:
+        required: false
         type: string
       publish:
         required: true
@@ -36,6 +43,7 @@ jobs:
       sha: ${{ steps.release.outputs.sha }}
       id: ${{ steps.release.outputs.id }}
       repair: ${{ steps.release.outputs.repair }}
+      channel: ${{ steps.release.outputs.channel }}
     steps:
       - name: Provision GitHub CLI
         shell: bash
@@ -57,28 +65,39 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - name: Download and verify the original alpha packages
+      - name: Download and verify the original release packages
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
         shell: bash
         run: |
           set -euo pipefail
           if [[ -n "$SOURCE_COMMIT" ]]; then
             [[ -z "$RELEASE_TAG" && "$SOURCE_COMMIT" == "$GITHUB_SHA" ]]
-            jq -n --arg sourceCommit "$SOURCE_COMMIT" '{sourceCommit: $sourceCommit}' > nightly-source.json
+            channel="${INPUT_CHANNEL:-$(node scripts/alpha-version.mjs --print-channel)}"
+            [[ "$channel" == alpha || "$channel" == beta ]]
+            jq -n --arg sourceCommit "$SOURCE_COMMIT" --arg channel "$channel" '{sourceCommit: $sourceCommit, channel: $channel}' > nightly-source.json
             node scripts/check-alpha-registry.mjs nightly-source.json source
             jq -e '.version != null' nightly-source.json >/dev/null
             {
               echo "sha=$SOURCE_COMMIT"
               echo 'repair=true'
+              echo "channel=$channel"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha\.(0|[1-9][0-9]*)$ ]]
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta)\.(0|[1-9][0-9]*)$ ]]
+          channel="${BASH_REMATCH[4]}"
+          [[ -z "$INPUT_CHANNEL" || "$INPUT_CHANNEL" == "$channel" ]]
+          if [[ "$channel" == beta ]]; then
+            major="${BASH_REMATCH[1]}"
+            minor="${BASH_REMATCH[2]}"
+            (( major > 0 || minor >= 6 )) || { echo "Beta release tag $RELEASE_TAG must be at least v0.6.0-beta.0." >&2; exit 1; }
+          fi
           mkdir -p staging
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > staging/github-release.json
           jq -e --arg tag "$RELEASE_TAG" '.draft == false and .prerelease == true and .published_at != null and .tag_name == $tag' staging/github-release.json > /dev/null
@@ -88,6 +107,7 @@ jobs:
           {
             echo "sha=$source_sha"
             echo "id=$(jq -er .id staging/github-release.json)"
+            echo "channel=$channel"
           } >> "$GITHUB_OUTPUT"
           gh release download "$RELEASE_TAG" --dir staging/npm --pattern '*.tgz' --pattern release-manifest.json
           node scripts/publish-npm.mjs staging/npm "${RELEASE_TAG#v}" "$source_sha" --check-release staging/github-release.json
@@ -100,20 +120,35 @@ jobs:
           retention-days: 1
       - name: Report publication status
         env:
+          CHANNEL: ${{ steps.release.outputs.channel }}
           PUBLISH_REQUESTED: ${{ inputs.publish }}
-          PUBLISH_ENABLED: ${{ vars.NPM_ALPHA_PUBLISH_ENABLED }}
+          ALPHA_ENABLED: ${{ vars.NPM_ALPHA_PUBLISH_ENABLED }}
+          BETA_ENABLED: ${{ vars.NPM_BETA_PUBLISH_ENABLED }}
         shell: bash
         run: |
-          if [[ "$PUBLISH_REQUESTED" != true || "$PUBLISH_ENABLED" != true ]]; then
-            echo 'Validated only. npm publication requires publish=true and NPM_ALPHA_PUBLISH_ENABLED=true.' >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          if [[ "$CHANNEL" == beta ]]; then
+            switch_name="NPM_BETA_PUBLISH_ENABLED"
+            publish_enabled="$BETA_ENABLED"
+          else
+            switch_name="NPM_ALPHA_PUBLISH_ENABLED"
+            publish_enabled="$ALPHA_ENABLED"
           fi
-          if [[ "$PUBLISH_REQUESTED" == true && "$PUBLISH_ENABLED" != true ]]; then
-            echo 'npm publication is disabled: configure the trusted publishers before enabling NPM_ALPHA_PUBLISH_ENABLED.' >&2
+          if [[ "$PUBLISH_REQUESTED" != true || "$publish_enabled" != true ]]; then
+            echo "Validated only. npm $CHANNEL publication requires publish=true and $switch_name=true." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "$PUBLISH_REQUESTED" == true && "$publish_enabled" != true ]]; then
+            echo "npm $CHANNEL publication is disabled: configure the trusted publishers before enabling $switch_name." >&2
             exit 1
           fi
   publish:
     needs: verify
-    if: inputs.publish && vars.NPM_ALPHA_PUBLISH_ENABLED == 'true' && github.repository == 'arcships/dim' && github.ref == 'refs/heads/main'
+    if: >-
+      inputs.publish &&
+      github.repository == 'arcships/dim' &&
+      github.ref == 'refs/heads/main' &&
+      ((needs.verify.outputs.channel == 'alpha' && vars.NPM_ALPHA_PUBLISH_ENABLED == 'true') ||
+       (needs.verify.outputs.channel == 'beta' && vars.NPM_BETA_PUBLISH_ENABLED == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: npm-release
@@ -136,7 +171,7 @@ jobs:
         with:
           name: nightly-source
           digest-mismatch: error
-      - name: Recheck the Release and publish dependencies before dimcode-alpha
+      - name: Recheck the Release and publish dependencies before the wrapper
         if: needs.verify.outputs.repair != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -148,7 +183,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha\.(0|[1-9][0-9]*)$ ]]
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta)\.(0|[1-9][0-9]*)$ ]]
           mkdir -p staging
           gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > staging/github-release.json
           jq -e '.prerelease == true' staging/github-release.json > /dev/null
@@ -169,12 +204,13 @@ jobs:
           const snapshot = JSON.parse(readFileSync('npm-publication.json'));
           writeFileSync('npm-publication.json', JSON.stringify({ ...snapshot, releaseId: release.id, releaseTag: process.env.RELEASE_TAG }));
           NODE
-      - name: Reuse the complete published nightly without rebuilding
+      - name: Reuse the complete published release without rebuilding
         if: needs.verify.outputs.repair == 'true'
         run: cp nightly-source.json npm-publication.json
-      - name: Verify provenance and align the nightly latest and alpha tags
+      - name: Verify provenance and promote channel dist-tags
         run: node scripts/check-alpha-registry.mjs npm-publication.json promote --apply
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && hashFiles('npm-publication.json') != ''
         with:
           name: npm-publication
           overwrite: true
@@ -198,15 +234,20 @@ jobs:
         with:
           name: npm-publication
           digest-mismatch: error
-      - name: Verify npm tags, protected tags and both fresh dima installations
+      - name: Verify npm tags, protected tags and fresh installations
         run: node scripts/check-alpha-registry.mjs npm-publication.json npm
-      - name: Sync the Alibaba mirror and verify both fresh dima installations
+      - name: Sync the Alibaba mirror and verify fresh installations
         run: node scripts/check-alpha-registry.mjs npm-publication.json mirror --apply
       - name: Record acceptance
         env:
+          CHANNEL: ${{ needs.verify.outputs.channel }}
           REPAIR: ${{ needs.verify.outputs.repair }}
         run: |
-          jq -r '"Verified nightly \(.version) from \(.sourceCommit). npm and npmmirror latest/alpha agree; default and @alpha installations both passed package-version and dima --version checks with fresh prefixes and caches. All protected dist-tags are unchanged."' npm-publication.json >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$CHANNEL" == beta ]]; then
+            jq -r '"Verified beta \(.version) from \(.sourceCommit). npm and npmmirror beta tags agree; dimcode@beta installation passed package-version and dim/dimcode --version checks with fresh prefixes and caches. All protected dist-tags (including dimcode latest and alpha) are unchanged."' npm-publication.json >> "$GITHUB_STEP_SUMMARY"
+          else
+            jq -r '"Verified alpha \(.version) from \(.sourceCommit). npm and npmmirror latest/alpha agree; default and @alpha installations both passed package-version and dima --version checks with fresh prefixes and caches. All protected dist-tags are unchanged."' npm-publication.json >> "$GITHUB_STEP_SUMMARY"
+          fi
           if [[ "$REPAIR" == true ]]; then
             echo 'No build is needed for this already published source.' >> "$GITHUB_STEP_SUMMARY"
           fi

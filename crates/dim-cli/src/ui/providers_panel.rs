@@ -1,7 +1,3 @@
-//! The `/connect` panel: the provider list and the credentials form of a
-//! static provider. The management snapshot supplies safe connection fields
-//! and the record version used for partial writes.
-
 use crate::model::session::{
     ACCOUNT_NAMESPACE, Account, Area, OauthEvent, ProviderAction, ProviderEntry, Usage,
 };
@@ -46,23 +42,15 @@ struct Form {
     provider_id: String,
     version: Option<u32>,
     original_base_url: String,
-    /// The prefix the record states, as it was read: a changed field is what
-    /// the patch sends.
     original_model_prefix: String,
-    /// `Add custom provider`: the display name field; the record does not
-    /// exist until its connection has been probed successfully.
     name: Option<LineInput>,
     connected: bool,
     enabled: bool,
-    /// Line editors, like the composer's: cursor keys, Home/End, Delete,
-    /// pastes; the hardware cursor sits in the focused one.
     base_url: LineInput,
     api_key: LineInput,
-    /// The prefix the Provider's listed ids carry, as the user states it.
     model_prefix: LineInput,
     api_key_preview: Option<String>,
     active: usize,
-    /// The last outcome: a notice, or an error shown in the danger colour.
     message: Option<Result<String, String>>,
     busy: bool,
 }
@@ -100,8 +88,6 @@ impl Form {
     }
 }
 
-/// The prefix the form asks for: `None` leaves the stored statement alone, and
-/// an emptied field clears it.
 fn prefix_change(form: &Form) -> Option<Option<String>> {
     let typed = form.model_prefix.text().trim();
     (typed != form.original_model_prefix).then(|| (!typed.is_empty()).then(|| typed.to_owned()))
@@ -178,7 +164,6 @@ impl ProvidersPanel {
         self.list.set_items(items, preselect);
     }
 
-    /// The outcome of an action: shown in the form, or a refreshed list.
     pub fn set_result(&mut self, result: Result<String, String>) {
         if let Some(form) = &mut self.form {
             let failed = result.is_err();
@@ -194,7 +179,6 @@ impl ProvidersPanel {
         }
     }
 
-    /// A sign-in update: shown by the OAuth step if it is the live attempt.
     pub fn oauth_event(&mut self, attempt: u64, event: OauthEvent) -> Effect {
         match &mut self.oauth {
             Some(view) => view.event(attempt, event),
@@ -206,7 +190,6 @@ impl ProvidersPanel {
         self.oauth.as_ref().is_some_and(OauthView::native_selection)
     }
 
-    /// The Dim account's state from the host, shown while its panel is open.
     pub fn set_account(&mut self, account: Result<Option<Account>, String>) {
         if let Some(view) = self.oauth.as_mut().filter(|view| view.dim_panel()) {
             view.set_account(account);
@@ -223,14 +206,12 @@ impl ProvidersPanel {
         Effect::None
     }
 
-    /// The Dim account's usage from the host.
     pub fn set_usage(&mut self, usage: Result<Usage, String>) {
         if let Some(view) = self.oauth.as_mut().filter(|view| view.dim_panel()) {
             view.set_usage(usage);
         }
     }
 
-    /// The provider id of the open Dim panel.
     pub fn dim_provider_id(&self) -> Option<&str> {
         self.oauth
             .as_ref()
@@ -457,7 +438,6 @@ impl ProvidersPanel {
         }
     }
 
-    /// A paste goes into the focused field.
     pub fn paste(&mut self, text: &str) {
         if let Some(view) = &mut self.oauth {
             view.paste(text);
@@ -480,8 +460,6 @@ impl ProvidersPanel {
         }
     }
 
-    /// The list's filter caret, or the form's focused field's; the OAuth
-    /// step draws its own.
     pub fn cursor(&self, width: usize, rows: usize) -> Option<(usize, usize)> {
         if let Some(view) = &self.oauth {
             return view.cursor(width, rows);
@@ -666,14 +644,12 @@ fn build_rows(providers: &[ProviderEntry]) -> Vec<Item> {
     rows
 }
 
-/// Cells a field's text may use: the row less the marker and the label.
 pub(crate) fn field_room(inner: usize, label: &str) -> usize {
     inner
         .saturating_sub(display_width(SELECTED_MARKER) + display_width(label) + 2)
         .max(1)
 }
 
-/// A secret's window: one bullet per character, the cursor among them.
 fn masked(input: &LineInput, room: usize) -> (String, usize) {
     let bullets = "•".repeat(input.text().chars().count());
     let before = input.text()[..input.cursor()].chars().count();
@@ -837,8 +813,6 @@ mod tests {
         assert!(rows[0].heading);
     }
 
-    /// A described account opens its sign-in step, signed in or not; a
-    /// provider without a descriptor keeps the connection form.
     #[test]
     fn a_described_account_opens_sign_in_and_others_keep_the_form() {
         let mut panel = ProvidersPanel::new();
@@ -881,8 +855,6 @@ mod tests {
         assert!(panel.form.is_some());
     }
 
-    /// The managed `account` namespace opens the Dim account's own panel;
-    /// every other namespace opens the generic sign-in step.
     #[test]
     fn the_account_namespace_opens_the_dim_panel() {
         let mut panel = ProvidersPanel::new();
@@ -1042,8 +1014,6 @@ mod tests {
         panel.paste("http://draft.test/v1");
         panel.handle_key(key(KeyCode::Enter));
         panel.paste("retry-key");
-        // The prefix field sits between the key and the actions, and it is
-        // untouched here, so the patch must not name it.
         panel.handle_key(key(KeyCode::Enter));
         panel.handle_key(key(KeyCode::Enter));
         assert!(matches!(
@@ -1072,9 +1042,6 @@ mod tests {
             if key == "retry-key" && url == "http://draft.test/v1"));
     }
 
-    /// A create that failed is reread as the new provider's own form: the
-    /// cursor keeps the field it was on, so the Apply the message names is
-    /// still under Enter, whatever rows the other form has.
     #[test]
     fn a_failed_create_reread_as_the_provider_keeps_the_cursor_on_apply() {
         let mut panel = ProvidersPanel::new();
@@ -1113,9 +1080,6 @@ mod tests {
         ));
     }
 
-    /// A typed prefix is the patch's own statement about the ids this Provider
-    /// lists, and emptying the field clears the stored one. A field the user
-    /// did not touch is not part of the patch.
     #[test]
     fn a_typed_prefix_travels_with_the_patch_and_an_emptied_one_clears_it() {
         let mut panel = ProvidersPanel::new();
@@ -1162,7 +1126,6 @@ mod tests {
             Some(Some("grp".into())),
             "the typed value is the patch's statement"
         );
-        // Arrow to the Apply row, which is where the write is asked for.
         form.active = 3;
         assert!(matches!(
             panel.handle_key(key(KeyCode::Enter)),
@@ -1171,7 +1134,6 @@ mod tests {
                 ..
             }) if prefix == "grp"
         ));
-        // An emptied field is the patch's "clear it".
         panel.form.as_mut().unwrap().model_prefix.clear();
         assert_eq!(
             prefix_change(panel.form.as_ref().unwrap()),

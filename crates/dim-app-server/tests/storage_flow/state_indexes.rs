@@ -148,17 +148,23 @@ async fn restore_field_reads_seek_the_complete_control_and_numeric_keys() {
                 }]
             );
             let statistics = store.take_query_statistics();
-            let equality_keys = match index {
-                "timeline_events_scopes" => 4,
-                "timeline_events_source_positions" => 2,
-                _ => 1,
+            let required_columns: &[&str] = match index {
+                "timeline_events_turns" => &["turn_id=?"],
+                "timeline_events_scopes" => &[
+                    "scope_kind=?",
+                    "scope_timeline=?",
+                    "scope_id=?",
+                    "scope_status=?",
+                ],
+                "timeline_events_source_positions" => &["epoch=?", "source_branch=?"],
+                _ => &[],
             };
             assert!(
                 statistics
                     .iter()
                     .flat_map(|stat| &stat.plan)
                     .any(|plan| plan.contains(index)
-                        && plan.matches("<expr>=?").count() >= equality_keys),
+                        && required_columns.iter().all(|col| plan.contains(col))),
                 "{index}: {statistics:#?}"
             );
             if index == "timeline_events_source_positions" {
@@ -166,7 +172,7 @@ async fn restore_field_reads_seek_the_complete_control_and_numeric_keys() {
                     statistics
                         .iter()
                         .flat_map(|stat| &stat.plan)
-                        .any(|plan| plan.contains(index) && plan.contains("<expr><?")),
+                        .any(|plan| plan.contains(index) && plan.contains("source_sequence<?")),
                     "the numeric predecessor must bound its source sequence: {statistics:#?}"
                 );
             }
@@ -619,6 +625,7 @@ async fn v40_output_identity_upgrade_is_atomic_and_directory_reads_do_not_audit_
         drop(connection);
         if invalid_identity {
             assert!(SqliteStorage::open(database.0.clone()).is_err());
+            assert!(dim_app_server::storage::migrate_store(database.0.clone()).is_err());
             let connection = Connection::open(&database.0).unwrap();
             assert_eq!(
                 connection
@@ -642,6 +649,9 @@ async fn v40_output_identity_upgrade_is_atomic_and_directory_reads_do_not_audit_
                 )
                 .unwrap();
         }
+        let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+        assert_eq!(migrated.from, 39);
+        assert_eq!(migrated.to, STORE_FORMAT);
         let db = SqliteStorage::open(database.0.clone()).unwrap();
         let store = SqliteTimelineStore::new(db.clone());
         let query = field_rows(equal("id", json!("event-1")));

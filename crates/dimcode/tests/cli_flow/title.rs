@@ -1,11 +1,6 @@
-//! The terminal window's title over the scripted daemon: the Session's stored
-//! title when it has one, else the first message's topic (`ui::title`).
-
 use super::*;
 use std::sync::mpsc;
 
-/// `session.attach`'s record for a Session whose stored title is `title`,
-/// with the revision that names it.
 fn titled_attach(request: &Value, title: Option<(&str, u64)>) -> Value {
     let mut record = attach_record(request);
     match title {
@@ -23,7 +18,6 @@ fn titled_attach(request: &Value, title: Option<(&str, u64)>) -> Value {
     record
 }
 
-/// A user's first message and the facts that settle it into the transcript.
 fn first_message(id: &str, text: &str) -> Vec<Value> {
     vec![
         json!({
@@ -44,9 +38,6 @@ fn first_message(id: &str, text: &str) -> Vec<Value> {
     ]
 }
 
-/// Answers the reads a resume-on-launch makes: the attach record carrying
-/// `title`, the history carrying `first` when there is one, and the startup
-/// reads after it.
 fn open(wire: &mut Wire, title: Option<(&str, u64)>, first: Option<(&str, &str)>) {
     let events = first.map_or_else(Vec::new, |(id, text)| first_message(id, text));
     open_history(wire, title, events);
@@ -69,7 +60,6 @@ fn open_history(wire: &mut Wire, title: Option<(&str, u64)>, events: Vec<Value>)
     wire.no_context();
 }
 
-/// A SessionStore title commit, as the server forwards it to attached clients.
 fn title_notice(wire: &mut Wire, title: &str, source: &str, revision: u64) {
     wire.notice(
         "session.notice",
@@ -80,7 +70,6 @@ fn title_notice(wire: &mut Wire, title: &str, source: &str, revision: u64) {
     );
 }
 
-/// A SessionStore commit that cleared the title.
 fn cleared_title_notice(wire: &mut Wire, revision: u64) {
     wire.notice(
         "session.notice",
@@ -346,9 +335,7 @@ fn a_title_notice_for_a_session_the_client_left_changes_nothing() {
     terminal.write(b"/new\r");
     terminal.until("\u{1b}]0;DIM\u{7}");
     proceed.send(()).unwrap();
-    // Open the palette: its draw happens after the notice was handled, so a
-    // title the notice had set would be in the transcript before it.
-    terminal.write(b"\x0f");
+    terminal.write(b"\x10");
     terminal.until("Commands");
     assert!(
         !terminal

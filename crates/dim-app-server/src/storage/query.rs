@@ -1,6 +1,8 @@
 use super::{
     codec::{Reader, WireEvent},
+    compact::{encode_event_id, encode_tagged_id},
     sqlite::error,
+    timeline::read_sequence,
 };
 use dim_agent_runtime::{
     AgentError, QueryComparison, QueryCursor, QueryEvent, QueryFilter, QueryOperand, QueryOrderKey,
@@ -9,8 +11,7 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::TimelinePosition;
 use rusqlite::{
-    Connection, OptionalExtension, functions::FunctionFlags, params, params_from_iter,
-    types::Value as SqlValue,
+    Connection, functions::FunctionFlags, params, params_from_iter, types::Value as SqlValue,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -21,23 +22,16 @@ use tokio_util::sync::CancellationToken;
 pub struct QueryStatementStats {
     pub stage: &'static str,
     pub plan: Vec<String>,
-    /// Placeholders the statement declares. The compiler numbers every parameter
-    /// it binds, so this counts the roles that reached the SQL.
     pub parameters: usize,
-    /// Rows the statement returned, when the caller records them.
     pub rows: usize,
     pub full_scan_steps: i32,
     pub vm_steps: i32,
     pub sorts: i32,
     pub automatic_index_rows: i32,
-    /// Process-wide SQLite allocation after execution, before plan diagnostics.
     pub sqlite_bytes: i64,
-    /// Process-wide high-water mark since the last explicit reset, not an isolated statement peak.
     pub sqlite_peak_bytes: i64,
 }
 
-/// SQLite's process-wide allocated bytes and high-water mark. Feature `testing` only.
-/// `reset_peak` resets the global high-water mark after reading it.
 #[cfg(feature = "testing")]
 pub fn sqlite_memory(reset_peak: bool) -> (i64, i64) {
     let (mut current, mut peak) = (0, 0);
@@ -107,8 +101,6 @@ fn record_statement_with_rows(
     Ok(())
 }
 
-/// Joins `parts` as a balanced binary tree, so the parser's depth grows with
-/// the logarithm of the count instead of the count.
 fn balanced(mut parts: Vec<String>, operator: &str) -> String {
     if parts.is_empty() {
         return "0".into();
@@ -127,8 +119,6 @@ fn balanced(mut parts: Vec<String>, operator: &str) -> String {
     format!("({})", parts.remove(0))
 }
 
-/// The set key a member binds, or `None` when it is not a scalar and so can
-/// never match.
 fn match_key(value: &Value) -> Option<Vec<u8>> {
     let value = QueryValue::Value {
         value: value.clone(),
@@ -138,8 +128,6 @@ fn match_key(value: &Value) -> Option<Vec<u8>> {
         .flatten()
 }
 
-/// The widest physical `IN` list bound one parameter per member. A longer list
-/// contributes no physical clause and the filter still decides the row.
 const PHYSICAL_MEMBERS: usize = 1000;
 
 fn property(text: Option<String>) -> rusqlite::Result<QueryValue> {
@@ -295,6 +283,18 @@ fn prefix_filters<'a>(filter: &'a QueryFilter, prefixes: &mut Vec<&'a QueryFilte
     }
 }
 
+fn has_present_field(filter: &QueryFilter, field: &str) -> bool {
+    match filter {
+        QueryFilter::Present {
+            value: QueryOperand::Field { path },
+        } => path == field,
+        QueryFilter::And { conditions } => conditions
+            .iter()
+            .any(|condition| has_present_field(condition, field)),
+        _ => false,
+    }
+}
+
 fn equality_values(filter: &QueryFilter, field: &str) -> Option<Vec<Value>> {
     match filter {
         QueryFilter::Compare {
@@ -387,7 +387,12 @@ impl<'a> Compiler<'a> {
                     && equality_values(filter, "data.current.at.branch").is_some_and(|values| values.len() == 1 && values[0].as_u64().is_some())
                     && query.order_by.first().is_some_and(|order| matches!(&order.key, QueryOrderKey::Field { path } if path == "data.current.at.sequence"))
             }) { "timeline_events_source_positions" }
-            else { [
+            else if query.filter.as_ref().is_some_and(|filter| {
+                kind_values(filter).is_some_and(|kinds| kinds == [Value::String("stop/interrupt".into())])
+                    && equality_values(filter, "data.scope")
+                        .is_some_and(|values| values == [Value::String("branch".into())])
+            }) { "timeline_events_branch_interrupts" }
+            else if let Some(index) = [
                 ("data.request_id", "timeline_events_requests"),
                 ("data.input_id", "timeline_events_inputs"),
                 ("data.turn_id", "timeline_events_turns"),
@@ -398,10 +403,21 @@ impl<'a> Compiler<'a> {
                     .filter
                     .as_ref()
                     .and_then(|filter| equality_values(filter, field))
-                    .filter(|values| !values.is_empty() && values.iter().all(Value::is_string))
+                    .filter(|values| {
+                        !values.is_empty()
+                            && values.len() <= PHYSICAL_MEMBERS
+                            && values.iter().all(Value::is_string)
+                    })
                     .map(|_| index)
-            })
-            .unwrap_or("timeline_events_by_kind") },
+            }) { index }
+            else if query
+                .filter
+                .as_ref()
+                .is_some_and(|filter| has_present_field(filter, "data.user"))
+            {
+                "timeline_events_users"
+            }
+            else { "timeline_events_by_kind" },
             resolved_relations: Vec::new(),
         }
     }
@@ -435,7 +451,7 @@ impl<'a> Compiler<'a> {
             .iter()
             .find(|(candidate, _)| *candidate == filter)
         {
-            let predicate = predicate
+            let mut predicate = predicate
                 .replace(
                     "$branch",
                     &format!("{row}.{}", if physical { "branch_id" } else { "branch" }),
@@ -443,7 +459,22 @@ impl<'a> Compiler<'a> {
                 .replace(
                     "$sequence",
                     &format!("{row}.{}", if physical { "sequence" } else { "seq" }),
+                )
+                .replace(
+                    "$last_sequence",
+                    &format!("{row}.{}", if physical { "last_sequence" } else { "seq" }),
                 );
+            if predicate.contains("$request_id") {
+                let req = if physical {
+                    format!("{row}.request_id")
+                } else {
+                    let col = self.column(row, "data.request_id");
+                    format!(
+                        "compact_encode_tagged(CASE WHEN json_type({col})='text' THEN json_extract({col},'$') END)"
+                    )
+                };
+                predicate = predicate.replace("$request_id", &req);
+            }
             let kind = if physical {
                 format!("{row}.kind")
             } else {
@@ -466,17 +497,6 @@ impl<'a> Compiler<'a> {
         else {
             return "1".into();
         };
-        let sequence = if physical {
-            format!("{row}.sequence")
-        } else {
-            format!("{row}.seq")
-        };
-        let ordinal = if physical {
-            "s.ord".into()
-        } else {
-            format!("{row}.ord")
-        };
-        let position = if physical { "physical" } else { "seq" };
         let kind = if physical {
             format!("{row}.kind")
         } else {
@@ -487,9 +507,15 @@ impl<'a> Compiler<'a> {
         } else {
             format!("NOT ({})", super::text::data_index_sql(&kind))
         };
-        let selected = format!(
-            "EXISTS(SELECT 1 FROM {table} hit WHERE hit.ord={ordinal} AND hit.{position}={sequence})"
-        );
+        let selected = if physical {
+            format!(
+                "EXISTS(SELECT 1 FROM {table} hit WHERE hit.ord=s.ord AND hit.seq={row}.sequence)"
+            )
+        } else {
+            format!(
+                "COALESCE((SELECT hit.last_seq FROM {table} hit WHERE hit.ord={row}.ord AND hit.seq<={row}.seq ORDER BY hit.seq DESC LIMIT 1),0)>={row}.seq"
+            )
+        };
         if indexed_only {
             selected
         } else {
@@ -630,28 +656,24 @@ impl<'a> Compiler<'a> {
                     .iter()
                     .find(|(candidate, _)| *candidate == condition.as_ref())
                 {
-                    let expression = expression.clone();
-                    let mut expression = expression;
-                    for (sql, path) in [
-                        ("e.event_id", "id"),
-                        (
-                            "coalesce(json_extract(e.body,'$.record.event.data.request_id'),json_extract(e.body,'$.request_id'))",
-                            "data.request_id",
-                        ),
-                        (
-                            "json_extract(e.body,'$.record.event.data.task_id')",
-                            "data.task_id",
-                        ),
-                        (
-                            "json_extract(e.body,'$.record.event.data.input_id')",
-                            "data.input_id",
-                        ),
+                    let mut expression = expression.clone();
+                    for (marker, path, tagged) in [
+                        ("$outer_tagged.id$", "id", true),
+                        ("$outer_tagged.input_id$", "data.input_id", true),
+                        ("$outer_tagged.request_id$", "data.request_id", true),
+                        ("$outer_text.request_id$", "data.request_id", false),
                     ] {
-                        if expression.contains(sql) {
-                            expression = expression.replace(
-                                sql,
-                                &format!("json_extract({},'$')", self.column(row, path)),
+                        if expression.contains(marker) {
+                            let col = self.column(row, path);
+                            let extracted = format!(
+                                "CASE WHEN json_type({col})='text' THEN json_extract({col},'$') END"
                             );
+                            let value = if tagged {
+                                format!("compact_encode_tagged({extracted})")
+                            } else {
+                                extracted
+                            };
+                            expression = expression.replace(marker, &value);
                         }
                     }
                     for (index, (path, _)) in self.fields.iter().enumerate() {
@@ -788,6 +810,19 @@ impl<'a> Compiler<'a> {
     }
 
     fn physical_outer(&mut self, mut expression: String) -> String {
+        for (marker, value) in [
+            ("$outer_tagged.id$", "compact_tag_id(e.uuid_id,e.event_id)"),
+            ("$outer_tagged.input_id$", "e.input_id"),
+            ("$outer_tagged.request_id$", "e.request_id"),
+            (
+                "$outer_text.request_id$",
+                "compact_decode_tagged(e.request_id)",
+            ),
+        ] {
+            if expression.contains(marker) {
+                expression = expression.replace(marker, value);
+            }
+        }
         let fields = self
             .fields
             .iter()
@@ -799,7 +834,7 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             let value = if field == "id" {
-                "json_quote(e.event_id)".to_owned()
+                "json_quote(compact_decode_id(e.uuid_id,e.event_id))".to_owned()
             } else {
                 let path = self.bind(format!("$.record.event{}", &json_path(field)[1..]));
                 format!("(e.body -> {path})")
@@ -867,30 +902,25 @@ impl<'a> Compiler<'a> {
                     .is_some_and(|kind| !matches!(kind, "step/text" | "step/thinking"))
             })
         };
-        let (inner, outer, index) = match (join.1, join.2) {
+        let (join_predicate, index) = match (join.1, join.2) {
             ("id", "data.input_id") if non_output(kinds) => (
-                "r.event_id",
-                "json_extract(e.body,'$.record.event.data.input_id')",
+                "r.event_id IS NOT NULL AND r.uuid_id=+compact_untag_flag($outer_tagged.input_id$) AND r.event_id=+compact_untag_bytes($outer_tagged.input_id$)",
                 " INDEXED BY timeline_events_by_id",
             ),
             ("data.input_id", "id") if known.is_some_and(non_output) => (
-                "json_extract(r.body,'$.record.event.data.input_id')",
-                "e.event_id",
+                "r.input_id IS NOT NULL AND r.input_id=+($outer_tagged.id$)",
                 "",
             ),
             ("data.input_id", "data.input_id") if known.is_some_and(non_output) => (
-                "json_extract(r.body,'$.record.event.data.input_id')",
-                "json_extract(e.body,'$.record.event.data.input_id')",
+                "r.input_id IS NOT NULL AND r.input_id=+($outer_tagged.input_id$)",
                 " INDEXED BY timeline_events_inputs",
             ),
             ("data.source.request_id", "data.request_id") if non_output(kinds) => (
-                "json_extract(r.body,'$.record.event.data.source.request_id')",
-                "coalesce(json_extract(e.body,'$.record.event.data.request_id'),json_extract(e.body,'$.request_id'))",
+                "json_extract(r.body,'$.record.event.data.source.request_id')=+($outer_text.request_id$)",
                 " INDEXED BY timeline_events_by_kind",
             ),
             ("data.request_id", "data.request_id") => (
-                "coalesce(json_extract(r.body,'$.record.event.data.request_id'),json_extract(r.body,'$.request_id'))",
-                "coalesce(json_extract(e.body,'$.record.event.data.request_id'),json_extract(e.body,'$.request_id'))",
+                "r.request_id IS NOT NULL AND r.request_id=+($outer_tagged.request_id$)",
                 " INDEXED BY timeline_events_requests",
             ),
             _ => return None,
@@ -930,7 +960,7 @@ impl<'a> Compiler<'a> {
             }
         }
         Some(format!(
-            "EXISTS(SELECT 1 FROM scope rs CROSS JOIN timeline_events r{index} WHERE r.session_id=e.session_id AND r.branch_id=rs.branch AND rs.lo<=rs.hi AND r.sequence<=rs.hi AND r.last_sequence>=rs.lo AND {inner}=+({outer}) AND ({}))",
+            "EXISTS(SELECT 1 FROM scope rs CROSS JOIN timeline_events r{index} WHERE r.session_id=e.session_id AND r.branch_id=rs.branch AND rs.lo<=rs.hi AND r.sequence<=rs.hi AND r.last_sequence>=rs.lo AND {join_predicate} AND ({}))",
             extra.join(") AND (")
         ))
     }
@@ -939,10 +969,6 @@ impl<'a> Compiler<'a> {
         self.physical_filter_for(filter, partial, None)
     }
 
-    /// Compiles a physical form only to learn whether one exists. Its result is
-    /// dropped, so the parameters it bound are dropped with it: a discarded
-    /// check leaves the binder exactly as it found it, both the vector and the
-    /// numbering of the parameters that follow.
     fn physical_form_exists(&mut self, filter: &QueryFilter, partial: bool) -> bool {
         let bound = self.parameters.len();
         let form = self.physical_filter(filter, partial);
@@ -957,10 +983,22 @@ impl<'a> Compiler<'a> {
         known: Option<&[Value]>,
     ) -> Option<String> {
         let known = kind_values(filter).or(known);
+        let is_kind = |expected: &str| {
+            known.is_some_and(|kinds| {
+                !kinds.is_empty() && kinds.iter().all(|kind| kind.as_str() == Some(expected))
+            })
+        };
+        let tagged_column = |field: &str| match field {
+            "data.request_id" => Some("e.request_id"),
+            "data.turn_id" => Some("e.turn_id"),
+            "data.input_id" => Some("e.input_id"),
+            "data.submission_id" if is_kind("input/message") => Some("e.submission_id"),
+            _ => None,
+        };
         let column = |field: &str| {
             let fixed = match field {
-                "kind" => Some(("e.kind", false)),
-                "position.branch_id" => Some(("e.branch_id", false)),
+                "kind" => Some(("e.kind", false, true)),
+                "position.branch_id" => Some(("e.branch_id", false, true)),
                 "position.sequence"
                     if known.is_some_and(|kinds| {
                         kinds.iter().all(|kind| {
@@ -969,50 +1007,71 @@ impl<'a> Compiler<'a> {
                         })
                     }) =>
                 {
-                    Some(("e.sequence", false))
+                    Some(("e.sequence", false, true))
                 }
                 "parent_call_id" => Some((
                     "json_extract(e.body,'$.record.event.parent_call_id')",
                     false,
-                )),
-                "context.render" => Some(("e.context_render", true)),
-                "context.state" => Some(("e.context_state", true)),
-                "data.request_id" => Some((
-                    "coalesce(json_extract(e.body,'$.record.event.data.request_id'),json_extract(e.body,'$.request_id'))",
                     false,
                 )),
-                "data.input_id" => {
-                    Some(("json_extract(e.body,'$.record.event.data.input_id')", false))
+                "context.render" => Some(("e.context_render", true, true)),
+                "context.state" => Some(("e.context_state", true, true)),
+                "data.scope.kind" if is_kind("context/scope") => {
+                    Some(("e.scope_kind", false, true))
                 }
-                "data.turn_id" => Some((
-                    "coalesce(json_extract(e.body,'$.record.event.data.turn_id'),json_extract(e.body,'$.turn_id'))",
-                    false,
-                )),
+                "data.scope.timeline" if is_kind("context/scope") => {
+                    Some(("e.scope_timeline", false, true))
+                }
+                "data.scope.id" if is_kind("context/scope") => Some(("e.scope_id", false, true)),
+                "data.status" if is_kind("context/scope") => Some(("e.scope_status", false, true)),
+                "data.epoch" if is_kind("context-usage/recovered") => {
+                    Some(("e.epoch", false, true))
+                }
+                "data.current.at.branch" if is_kind("context-usage/recovered") => {
+                    Some(("e.source_branch", false, true))
+                }
+                "data.current.at.sequence" if is_kind("context-usage/recovered") => {
+                    Some(("e.source_sequence", false, true))
+                }
                 "data.scope.kind" => Some((
                     "json_extract(e.body,'$.record.event.data.scope.kind')",
+                    false,
                     false,
                 )),
                 "data.scope.timeline" => Some((
                     "json_extract(e.body,'$.record.event.data.scope.timeline')",
                     false,
+                    false,
                 )),
-                "data.scope.id" => {
-                    Some(("json_extract(e.body,'$.record.event.data.scope.id')", false))
-                }
-                "data.status" => Some(("json_extract(e.body,'$.record.event.data.status')", false)),
-                "data.epoch" => Some(("json_extract(e.body,'$.record.event.data.epoch')", false)),
+                "data.scope.id" => Some((
+                    "json_extract(e.body,'$.record.event.data.scope.id')",
+                    false,
+                    false,
+                )),
+                "data.status" => Some((
+                    "json_extract(e.body,'$.record.event.data.status')",
+                    false,
+                    false,
+                )),
+                "data.epoch" => Some((
+                    "json_extract(e.body,'$.record.event.data.epoch')",
+                    false,
+                    false,
+                )),
                 "data.current.at.branch" => Some((
                     "json_extract(e.body,'$.record.event.data.current.at.branch')",
+                    false,
                     false,
                 )),
                 "data.current.at.sequence" => Some((
                     "json_extract(e.body,'$.record.event.data.current.at.sequence')",
                     false,
+                    false,
                 )),
                 _ => None,
             };
             fixed
-                .map(|(column, boolean)| (column.to_owned(), boolean))
+                .map(|(column, boolean, hot)| (column.to_owned(), boolean, hot))
                 .or_else(|| match field {
                     "data.call.id"
                     | "data.call.name"
@@ -1022,17 +1081,13 @@ impl<'a> Compiler<'a> {
                     | "data.call.input.to" => Some((
                         format!("json_extract(e.body,'$.record.event.{field}')"),
                         false,
+                        false,
                     )),
                     _ => None,
                 })
         };
         let type_guard = |path: &str, numeric: bool| {
-            let record = format!("json_type(e.body,'$.record.event.{path}')");
-            let kind = match path {
-                "data.request_id" => format!("coalesce({record},json_type(e.body,'$.request_id'))"),
-                "data.turn_id" => format!("coalesce({record},json_type(e.body,'$.turn_id'))"),
-                _ => record,
-            };
+            let kind = format!("json_type(e.body,'$.record.event.{path}')");
             if numeric {
                 format!("({kind} IS 'integer' OR {kind} IS 'real')")
             } else {
@@ -1126,30 +1181,40 @@ impl<'a> Compiler<'a> {
                     let Value::String(value) = value else {
                         return Some("0".into());
                     };
-                    let value = self.bind(value.clone());
+                    let (uuid_id, bytes) = encode_event_id(value);
+                    let flag = self.bind(uuid_id);
+                    let blob = self.bind(SqlValue::Blob(bytes));
                     return Some(format!(
-                        "(e.event_id={value} OR e.kind IN ('step/text','step/thinking'))"
+                        "((e.event_id IS NOT NULL AND e.uuid_id={flag} AND e.event_id={blob}) OR e.kind IN ('step/text','step/thinking'))"
                     ));
                 }
                 if *comparison == QueryComparison::Eq {
                     if path == "kind" && value.as_str() == Some("input/message") {
                         return Some("e.kind='input/message'".into());
                     }
-                    if path == "data.submission_id"
-                        && let Value::String(value) = value
+                    if path == "data.scope"
+                        && is_kind("stop/interrupt")
+                        && value.as_str() == Some("branch")
                     {
-                        let value = self.bind(value.clone());
-                        return Some(format!(
-                            "(json_type(e.body,'$.record.event.data.submission_id') IS 'text' AND json_extract(e.body,'$.record.event.data.submission_id')={value})"
-                        ));
+                        return Some("e.branch_interrupt=1".into());
                     }
                 }
-                if matches!(path.as_str(), "data.request_id" | "data.input_id")
-                    && (*comparison != QueryComparison::Eq || !value.is_string())
-                {
-                    return None;
+                if let Some(col) = tagged_column(path) {
+                    if !matches!(comparison, QueryComparison::Eq | QueryComparison::Ne) {
+                        return None;
+                    }
+                    let Value::String(text) = value else {
+                        return None;
+                    };
+                    let op = if *comparison == QueryComparison::Eq {
+                        "="
+                    } else {
+                        "!="
+                    };
+                    let encoded = self.bind(SqlValue::Blob(encode_tagged_id(text)));
+                    return Some(format!("({col} IS NOT NULL AND {col}{op}{encoded})"));
                 }
-                let (column, boolean) = column(path)?;
+                let (column, boolean, hot) = column(path)?;
                 if matches!(
                     path.as_str(),
                     "position.sequence" | "data.current.at.sequence" | "data.current.at.branch"
@@ -1180,19 +1245,30 @@ impl<'a> Compiler<'a> {
                     (QueryComparison::Gt, false) | (QueryComparison::Lt, true) => ">",
                     (QueryComparison::Ge, false) | (QueryComparison::Le, true) => ">=",
                 };
-                let guard = (path.starts_with("data.") || path == "parent_call_id")
-                    .then(|| type_guard(path, matches!(value, SqlValue::Integer(_))));
-                let comparison = format!("{column}{op}{}", self.bind(value));
-                Some(match guard {
-                    Some(guard) => format!("({guard} AND {comparison})"),
-                    None => comparison,
-                })
+                let comparison = format!("{column}{op}{}", self.bind(value.clone()));
+                if hot {
+                    if path.starts_with("data.") {
+                        Some(format!("({column} IS NOT NULL AND {comparison})"))
+                    } else {
+                        Some(comparison)
+                    }
+                } else {
+                    let guard = (path.starts_with("data.") || path == "parent_call_id")
+                        .then(|| type_guard(path, matches!(value, SqlValue::Integer(_))));
+                    Some(match guard {
+                        Some(guard) => format!("({guard} AND {comparison})"),
+                        None => comparison,
+                    })
+                }
             }
             QueryFilter::Present {
                 value: QueryOperand::Field { path },
-            } if matches!(path.as_str(), "data.user" | "parent_call_id") => Some(format!(
-                "json_type(e.body,'$.record.event.{path}') IS NOT NULL"
-            )),
+            } if path == "data.user" => Some("e.has_user=1".into()),
+            QueryFilter::Present {
+                value: QueryOperand::Field { path },
+            } if path == "parent_call_id" => {
+                Some("json_type(e.body,'$.record.event.parent_call_id') IS NOT NULL".into())
+            }
             QueryFilter::Present {
                 value: QueryOperand::Field { path },
             } if matches!(
@@ -1209,24 +1285,53 @@ impl<'a> Compiler<'a> {
                 if path == "kind" && values.len() == 1 && values[0] == "input/message" {
                     return Some("e.kind='input/message'".into());
                 }
+                if path == "data.scope"
+                    && is_kind("stop/interrupt")
+                    && values.len() == 1
+                    && values[0] == "branch"
+                {
+                    return Some("e.branch_interrupt=1".into());
+                }
                 if path == "id" && partial {
                     if values.len() > PHYSICAL_MEMBERS {
                         return None;
                     }
-                    let ids = values
-                        .iter()
-                        .filter_map(|value| value.as_str().map(|value| self.bind(value.to_owned())))
-                        .collect::<Vec<_>>();
-                    return Some(if ids.is_empty() {
+                    let mut uuid_blobs = Vec::new();
+                    let mut raw_blobs = Vec::new();
+                    for value in values {
+                        if let Some(text) = value.as_str() {
+                            let (flag, bytes) = encode_event_id(text);
+                            let bound = self.bind(SqlValue::Blob(bytes));
+                            if flag == 1 {
+                                uuid_blobs.push(bound);
+                            } else {
+                                raw_blobs.push(bound);
+                            }
+                        }
+                    }
+                    let mut branches = Vec::new();
+                    if !uuid_blobs.is_empty() {
+                        branches.push(format!(
+                            "(e.uuid_id=1 AND e.event_id IN ({}))",
+                            uuid_blobs.join(",")
+                        ));
+                    }
+                    if !raw_blobs.is_empty() {
+                        branches.push(format!(
+                            "(e.uuid_id=0 AND e.event_id IN ({}))",
+                            raw_blobs.join(",")
+                        ));
+                    }
+                    return Some(if branches.is_empty() {
                         "0".into()
                     } else {
                         format!(
-                            "(e.event_id IN ({}) OR e.kind IN ('step/text','step/thinking'))",
-                            ids.join(",")
+                            "((e.event_id IS NOT NULL AND ({})) OR e.kind IN ('step/text','step/thinking'))",
+                            branches.join(" OR ")
                         )
                     });
                 }
-                if path == "data.submission_id" {
+                if let Some(col) = tagged_column(path) {
                     if values.len() > PHYSICAL_MEMBERS
                         || values.iter().any(|value| !value.is_string())
                     {
@@ -1234,26 +1339,23 @@ impl<'a> Compiler<'a> {
                     }
                     let bound = values
                         .iter()
-                        .filter_map(|value| value.as_str().map(|value| self.bind(value.to_owned())))
+                        .filter_map(|value| {
+                            value
+                                .as_str()
+                                .map(|text| self.bind(SqlValue::Blob(encode_tagged_id(text))))
+                        })
                         .collect::<Vec<_>>();
                     return Some(if bound.is_empty() {
                         "0".into()
+                    } else if bound.len() == 1 {
+                        format!("({col} IS NOT NULL AND {col}={})", bound[0])
                     } else {
-                        format!(
-                            "(json_type(e.body,'$.record.event.data.submission_id') IS 'text' AND json_extract(e.body,'$.record.event.data.submission_id') IN ({}))",
-                            bound.join(",")
-                        )
+                        format!("({col} IS NOT NULL AND {col} IN ({}))", bound.join(","))
                     });
-                }
-                if matches!(path.as_str(), "data.request_id" | "data.input_id")
-                    && values.iter().any(|value| !value.is_string())
-                {
-                    return None;
                 }
                 if matches!(
                     path.as_str(),
-                    "data.turn_id"
-                        | "data.scope.kind"
+                    "data.scope.kind"
                         | "data.scope.timeline"
                         | "data.scope.id"
                         | "data.status"
@@ -1269,7 +1371,7 @@ impl<'a> Compiler<'a> {
                 {
                     return None;
                 }
-                let (column, boolean) = column(path)?;
+                let (column, boolean, hot) = column(path)?;
                 if values.len() > PHYSICAL_MEMBERS {
                     return None;
                 }
@@ -1301,7 +1403,13 @@ impl<'a> Compiler<'a> {
                     } else {
                         format!("{column} IN ({})", values.join(","))
                     };
-                    if path.starts_with("data.") || path == "parent_call_id" {
+                    if hot {
+                        if path.starts_with("data.") {
+                            format!("({column} IS NOT NULL AND {comparison})")
+                        } else {
+                            comparison
+                        }
+                    } else if path.starts_with("data.") || path == "parent_call_id" {
                         let numeric = matches!(
                             path.as_str(),
                             "data.current.at.sequence" | "data.current.at.branch"
@@ -1383,9 +1491,9 @@ impl<'a> Compiler<'a> {
                 .join("'");
             let limit = self.bind(limit.min(i64::MAX as u64) as i64);
             format!(
-                "AND e.sequence IN (SELECT bounded.physical FROM {table} bounded
+                "AND e.sequence IN (SELECT bounded.seq FROM {table} bounded
                  CROSS JOIN timeline_events candidate ON candidate.session_id={session}
-                 AND candidate.branch_id=s.branch AND candidate.sequence=bounded.physical
+                 AND candidate.branch_id=s.branch AND candidate.sequence=+bounded.seq
                  WHERE bounded.ord=s.ord AND bounded.seq BETWEEN s.lo AND s.hi
                  AND ({predicate}) ORDER BY bounded.seq {direction} LIMIT {limit})"
             )
@@ -1409,9 +1517,7 @@ impl<'a> Compiler<'a> {
             let ordering = match self.candidate_field_order {
                 Some(descending) => {
                     let direction = if descending { "DESC" } else { "ASC" };
-                    format!(
-                        "json_extract(candidate.body,'$.record.event.data.current.at.sequence') {direction},candidate.sequence {direction}"
-                    )
+                    format!("candidate.source_sequence {direction},candidate.sequence {direction}")
                 }
                 None => format!("candidate.sequence {direction}"),
             };
@@ -1424,6 +1530,15 @@ impl<'a> Compiler<'a> {
             });
             if let Some(kinds) = kinds.filter(|kinds| (1..=32).contains(&kinds.len())) {
                 let index = self.candidate_index;
+                let index_guard = match index {
+                    "timeline_input_submissions" => " AND candidate.submission_id IS NOT NULL",
+                    "timeline_events_requests" => " AND candidate.request_id IS NOT NULL",
+                    "timeline_events_inputs" => " AND candidate.input_id IS NOT NULL",
+                    "timeline_events_turns" => " AND candidate.turn_id IS NOT NULL",
+                    "timeline_events_users" => " AND candidate.has_user=1",
+                    "timeline_events_branch_interrupts" => " AND candidate.branch_interrupt=1",
+                    _ => "",
+                };
                 let candidates = kinds
                     .into_iter()
                     .map(|kind| {
@@ -1443,7 +1558,7 @@ impl<'a> Compiler<'a> {
                             "SELECT sequence FROM (SELECT candidate.sequence
                       FROM timeline_events candidate INDEXED BY {index}
                       WHERE candidate.session_id={session} AND candidate.branch_id=s.branch
-                      AND candidate.kind={kind} AND candidate.sequence BETWEEN {lower} AND s.hi
+                      AND candidate.kind={kind}{index_guard} AND candidate.sequence BETWEEN {lower} AND s.hi
                       AND candidate.last_sequence>=s.lo AND ({predicate})
                       ORDER BY {ordering} LIMIT {limit})"
                         )
@@ -1473,46 +1588,56 @@ impl<'a> Compiler<'a> {
             .physical_candidates
             .as_ref()
             .map_or(String::new(), |table| {
-                format!(
-                    " CROSS JOIN (SELECT DISTINCT ord,physical FROM {table}) hit ON hit.ord=s.ord"
-                )
+                format!(" CROSS JOIN (SELECT DISTINCT ord,seq FROM {table}) hit ON hit.ord=s.ord")
             });
         let location = if let Some(identities) = identities {
-            format!(" AND e.sequence IN (
-              SELECT sequence FROM timeline_events origin INDEXED BY timeline_events_by_id
-              WHERE origin.session_id={session} AND origin.branch_id=s.branch AND origin.sequence BETWEEN s.lo AND s.hi
-              AND origin.event_id IN (SELECT value FROM json_each({identities}))
-              UNION SELECT physical_sequence FROM timeline_output_ids locator INDEXED BY sqlite_autoindex_timeline_output_ids_1
-              WHERE locator.session_id={session} AND locator.branch_id=s.branch
-              AND locator.event_id IN (SELECT value FROM json_each({identities}))
-              AND locator.logical_sequence BETWEEN s.lo AND s.hi)")
+            format!(
+                " AND e.sequence IN (
+              SELECT origin.sequence FROM json_each({identities}) j
+              CROSS JOIN timeline_events origin INDEXED BY timeline_events_by_id
+                ON origin.session_id={session} AND origin.event_id IS NOT NULL
+                AND origin.uuid_id=compact_uuid_flag(j.value) AND origin.event_id=compact_uuid_bytes(j.value)
+              WHERE origin.branch_id=s.branch AND origin.sequence BETWEEN s.lo AND s.hi
+              UNION SELECT locator.physical_sequence FROM json_each({identities}) j
+              CROSS JOIN timeline_output_ids locator INDEXED BY sqlite_autoindex_timeline_output_ids_1
+                ON locator.session_id={session}
+                AND locator.uuid_id=compact_uuid_flag(j.value) AND locator.event_id=compact_uuid_bytes(j.value)
+              WHERE locator.branch_id=s.branch AND locator.logical_sequence BETWEEN s.lo AND s.hi)"
+            )
         } else if self.physical_candidates.is_some() {
-            " AND e.sequence=hit.physical".to_owned()
+            " AND e.sequence=hit.seq".to_owned()
         } else {
             String::new()
         };
-        format!("WITH scope(ord,branch,lo,hi) AS ({segments}){window}, physical AS NOT MATERIALIZED (
-          SELECT s.ord,s.branch,s.lo,s.hi,e.sequence,e.last_sequence,e.kind,e.event_id,json_type(e.body,'$.record.event.data.user') AS user_presence,e.body,e.context_render,e.context_state
+        format!(
+            "WITH scope(ord,branch,lo,hi) AS ({segments}){window}, physical AS NOT MATERIALIZED (
+          SELECT s.ord,s.branch,s.lo,s.hi,e.sequence,e.last_sequence,e.kind,e.uuid_id,e.event_id,CASE WHEN e.has_user=1 THEN 'true' END AS user_presence,e.body,e.context_render,e.context_state
           FROM {source} s{candidates} CROSS JOIN timeline_events e ON e.session_id={session} AND e.branch_id=s.branch{location}
           WHERE ({predicate}) AND s.lo<=s.hi AND e.sequence<=s.hi AND e.last_sequence>=s.lo
           AND e.sequence>={lower} {bound}
-        )")
+        )"
+        )
     }
 
     fn base(&mut self, scope: &TimelineReadScope, predicate: &str) -> String {
         let physical = self.physical(scope, predicate);
         if !self.expand_outputs {
-            return format!("{physical}, base AS NOT MATERIALIZED (
-                SELECT ord,branch,sequence AS seq,kind,coalesce(event_id,json_extract(body,'$.record.event.id')) AS event_id,user_presence,context_render,context_state,
-                body AS wire,0 AS output,NULL AS turn_id,NULL AS request_id FROM physical)");
+            return format!(
+                "{physical}, base AS NOT MATERIALIZED (
+                SELECT ord,branch,sequence AS seq,kind,coalesce(compact_decode_id(uuid_id,event_id),json_extract(body,'$.record.event.id')) AS event_id,user_presence,context_render,context_state,
+                body AS wire,0 AS output,NULL AS turn_id,NULL AS request_id FROM physical)"
+            );
         }
         let (outputs, value) = if let Some(ids) = &self.physical_ids {
             let ids = self.bind(serde_json::to_string(ids).expect("event identities are strings"));
             let session = self.bind(scope.key.session_id.clone());
-            (format!("timeline_output_ids locator INDEXED BY sqlite_autoindex_timeline_output_ids_1 CROSS JOIN physical p ON p.branch=locator.branch_id AND p.sequence=locator.physical_sequence
-              WHERE locator.session_id={session} AND locator.event_id IN (SELECT value FROM json_each({ids}))
-              AND locator.logical_sequence BETWEEN p.lo AND p.hi AND"),
-             "json_extract(p.body,'$.records['||(locator.logical_sequence-p.sequence)||']')")
+            (
+                format!(
+                    "json_each({ids}) j CROSS JOIN timeline_output_ids locator INDEXED BY sqlite_autoindex_timeline_output_ids_1 ON locator.session_id={session} AND locator.uuid_id=compact_uuid_flag(j.value) AND locator.event_id=compact_uuid_bytes(j.value) CROSS JOIN physical p ON p.branch=locator.branch_id AND p.sequence=locator.physical_sequence
+              WHERE locator.logical_sequence BETWEEN p.lo AND p.hi AND"
+                ),
+                "json_extract(p.body,'$.records['||(locator.logical_sequence-p.sequence)||']')",
+            )
         } else if scope
             .segments
             .iter()
@@ -1528,8 +1653,9 @@ impl<'a> Compiler<'a> {
                 "r.value",
             )
         };
-        format!("{physical}, base AS NOT MATERIALIZED (
-          SELECT ord,branch,sequence AS seq,kind,coalesce(event_id,json_extract(body,'$.record.event.id')) AS event_id,user_presence,context_render,context_state,
+        format!(
+            "{physical}, base AS NOT MATERIALIZED (
+          SELECT ord,branch,sequence AS seq,kind,coalesce(compact_decode_id(uuid_id,event_id),json_extract(body,'$.record.event.id')) AS event_id,user_presence,context_render,context_state,
             body AS wire,0 AS output,NULL AS turn_id,NULL AS request_id FROM physical
             WHERE CASE WHEN kind IN ('step/text','step/thinking') THEN json_extract(body,'$.encoding')='event' ELSE 1 END
           UNION ALL
@@ -1537,7 +1663,8 @@ impl<'a> Compiler<'a> {
             {value},1,json_extract(p.body,'$.turn_id'),json_extract(p.body,'$.request_id')
           FROM {outputs} p.kind IN ('step/text','step/thinking') AND json_extract(p.body,'$.encoding')='output'
             AND json_extract({value},'$.event.sequence') BETWEEN p.lo AND p.hi
-        )")
+        )"
+        )
     }
 
     fn inline(&mut self, field: &str, row: &str, presence: bool) -> String {
@@ -1644,8 +1771,11 @@ fn required_filter<'a>(filter: &'a QueryFilter, fields: &mut BTreeMap<&'a str, R
     }
     let mut operand = |value, required| operand_fields(value, required, fields);
     match filter {
-        QueryFilter::TextCandidate { .. } => {
+        QueryFilter::TextCandidate { field, .. } => {
             fields.entry("kind").or_default().value = true;
+            if field == "data.delta" {
+                fields.entry("data.request_id").or_default().value = true;
+            }
         }
         QueryFilter::Compare {
             left,
@@ -1793,25 +1923,53 @@ fn project_wire(
     }
 }
 
-fn wire_at(
-    connection: &Connection,
-    scope: &TimelineReadScope,
-    ordinal: usize,
-    sequence: u64,
-) -> Result<WireEvent> {
-    let branch = &scope.segments[ordinal].branch_id;
-    let encoded: Option<String> = connection.prepare_cached(
-        "SELECT CASE json_extract(body,'$.encoding') WHEN 'event' THEN json_remove(json_extract(body,'$.record'),'$.trace') ELSE
-          json_remove(json_set(json_extract(e.body,'$.records['||(?3-e.sequence)||']'),'$.event.data.turn_id',json_extract(e.body,'$.turn_id'),
-            '$.event.data.request_id',json_extract(e.body,'$.request_id')),'$.trace') END
-         FROM timeline_events e WHERE session_id=?1 AND branch_id=?2 AND sequence<=?3 AND last_sequence>=?3
-         ORDER BY sequence DESC LIMIT 1",
-    ).map_err(error)?.query_row(
-        params![scope.key.session_id,branch,sequence as i64], |row| row.get(0),
-    ).optional().map_err(error)?;
-    let encoded =
-        encoded.ok_or_else(|| error("selected event is missing from its stored interval"))?;
-    serde_json::from_str(&encoded).map_err(error)
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+enum QueryEncoding {
+    Event,
+    #[default]
+    Output,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryBody<'a> {
+    #[serde(default)]
+    encoding: QueryEncoding,
+    #[serde(borrow)]
+    record: Option<&'a serde_json::value::RawValue>,
+    #[serde(default, borrow)]
+    records: Vec<&'a serde_json::value::RawValue>,
+    turn_id: Option<String>,
+    request_id: Option<String>,
+    #[serde(rename = "started_at")]
+    _started_at: Option<u64>,
+}
+
+impl QueryBody<'_> {
+    fn selected(&self, offset: usize) -> Result<WireEvent> {
+        let record = match self.encoding {
+            QueryEncoding::Event if offset == 0 => self.record,
+            QueryEncoding::Event => None,
+            QueryEncoding::Output => self.records.get(offset).copied(),
+        }
+        .ok_or_else(|| error("selected event is missing from its stored interval"))?;
+        let mut wire: WireEvent<Value, serde::de::IgnoredAny> =
+            serde_json::from_str(record.get()).map_err(error)?;
+        if let QueryEncoding::Output = self.encoding {
+            let (Some(turn), Some(request)) = (&self.turn_id, &self.request_id) else {
+                return Err(error("output row is missing its turn or request id"));
+            };
+            let data = wire
+                .event
+                .get_mut("data")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| error("output data is missing"))?;
+            data.insert("turn_id".into(), turn.as_str().into());
+            data.insert("request_id".into(), request.as_str().into());
+        }
+        Ok(wire.into_wire())
+    }
 }
 
 fn selected_wires(
@@ -1820,49 +1978,74 @@ fn selected_wires(
     positions: &[(usize, u64)],
     #[cfg(feature = "testing")] statistics: &Statistics,
 ) -> Result<Vec<WireEvent>> {
-    let mut parameters = vec![SqlValue::Text(scope.key.session_id.clone())];
-    let wanted = positions
-        .iter()
-        .enumerate()
-        .map(|(index, &(ordinal, sequence))| {
-            parameters.push(SqlValue::Text(scope.segments[ordinal].branch_id.clone()));
-            parameters.push(SqlValue::Integer(sequence as i64));
-            format!("({index},?{},?{})", parameters.len() - 1, parameters.len())
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "WITH wanted(ord,branch,seq) AS (VALUES {wanted})
-         SELECT CASE json_extract(e.body,'$.encoding') WHEN 'event' THEN
-           json_remove(json_extract(e.body,'$.record'),'$.trace') ELSE
-           json_remove(json_set(json_extract(e.body,'$.records['||(w.seq-e.sequence)||']'),
-             '$.event.data.turn_id',json_extract(e.body,'$.turn_id'),
-             '$.event.data.request_id',json_extract(e.body,'$.request_id')),'$.trace') END
-         FROM wanted w JOIN timeline_events e ON e.session_id=?1 AND e.branch_id=w.branch
-           AND e.sequence=(SELECT p.sequence FROM timeline_events p
-             WHERE p.session_id=?1 AND p.branch_id=w.branch AND p.sequence<=w.seq
-               AND p.last_sequence>=w.seq ORDER BY p.sequence DESC LIMIT 1)
-         ORDER BY w.ord"
-    );
-    let mut statement = connection.prepare(&sql).map_err(error)?;
-    let wires = statement
-        .query_map(params_from_iter(&parameters), |row| row.get::<_, String>(0))
-        .map_err(error)?
-        .map(|encoded| serde_json::from_str(&encoded.map_err(error)?).map_err(error))
-        .collect::<Result<Vec<_>>>()?;
-    #[cfg(feature = "testing")]
-    record_statement(
-        statistics,
-        connection,
-        &statement,
-        &sql,
-        &parameters,
-        "selected_events",
-    )?;
-    if wires.len() != positions.len() {
-        return Err(error("selected event is missing from its stored interval"));
+    if positions.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(wires)
+    let wanted = serde_json::to_string(
+        &positions
+            .iter()
+            .map(|&(ordinal, sequence)| (scope.segments[ordinal].branch_id.as_str(), sequence))
+            .collect::<Vec<_>>(),
+    )
+    .expect("selected positions are JSON values");
+    let sql = "WITH wanted(slot,branch,seq) AS (
+           SELECT key,json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?2)
+         ), covering AS MATERIALIZED (
+           SELECT slot,(SELECT p.rowid FROM timeline_events p
+               WHERE p.session_id=?1 AND p.branch_id=w.branch AND p.sequence<=w.seq
+                 AND p.last_sequence>=w.seq ORDER BY p.sequence DESC LIMIT 1) AS physical_id
+           FROM wanted w
+         ), selected AS (
+           SELECT physical_id,json_group_array(slot) AS slots FROM covering GROUP BY physical_id
+         )
+         SELECT e.sequence,s.slots,e.body FROM selected s CROSS JOIN timeline_events e
+           WHERE e.rowid=s.physical_id";
+    let mut statement = connection.prepare_cached(sql).map_err(error)?;
+    let mut wires: Vec<Option<WireEvent>> = (0..positions.len()).map(|_| None).collect();
+    #[cfg(feature = "testing")]
+    let mut row_count = 0;
+    {
+        let mut rows = statement
+            .query(params![&scope.key.session_id, &wanted])
+            .map_err(error)?;
+        while let Some(row) = rows.next().map_err(error)? {
+            let first = read_sequence(row, 0).map_err(error)?;
+            let slots: Vec<usize> =
+                serde_json::from_slice(row.get_ref(1).map_err(error)?.as_bytes().map_err(error)?)
+                    .map_err(error)?;
+            let body: QueryBody<'_> =
+                serde_json::from_slice(row.get_ref(2).map_err(error)?.as_bytes().map_err(error)?)
+                    .map_err(error)?;
+            for slot in slots {
+                let offset = usize::try_from(positions[slot].1 - first).map_err(error)?;
+                wires[slot] = Some(body.selected(offset)?);
+            }
+            #[cfg(feature = "testing")]
+            {
+                row_count += 1;
+            }
+        }
+    }
+    #[cfg(feature = "testing")]
+    {
+        let parameters = [
+            SqlValue::Text(scope.key.session_id.clone()),
+            SqlValue::Text(wanted.clone()),
+        ];
+        record_statement_with_rows(
+            statistics,
+            connection,
+            &statement,
+            sql,
+            &parameters,
+            row_count,
+            "selected_events",
+        )?;
+    }
+    wires
+        .into_iter()
+        .map(|wire| wire.ok_or_else(|| error("selected event is missing from its stored interval")))
+        .collect()
 }
 
 fn safe_filter(filter: &QueryFilter) -> Option<QueryFilter> {
@@ -2026,59 +2209,150 @@ fn sources<'a>(
             && (partition_by.is_empty() || scope.segments.len() == 1)
             && let Some(grams) = super::text::trigrams(terms)
         {
+            let plan = super::text::candidate_plan(
+                &*temporary.connection,
+                scope,
+                field,
+                partition_by,
+                terms,
+                true,
+            )?;
+            if plan != super::text::CandidatePlan::Inline {
+                let table = temporary
+                    .table("ord INTEGER,seq INTEGER,last_seq INTEGER,PRIMARY KEY(ord,seq)")?;
+                let supported = if plan == super::text::CandidatePlan::Range {
+                    super::text::candidates_in_range(
+                        &*temporary.connection,
+                        scope,
+                        field,
+                        partition_by,
+                        terms,
+                        &table,
+                        #[cfg(feature = "testing")]
+                        statistics,
+                    )?
+                } else {
+                    super::text::populate_candidates(
+                        &*temporary.connection,
+                        scope,
+                        field,
+                        partition_by,
+                        terms,
+                        &table,
+                        #[cfg(feature = "testing")]
+                        statistics,
+                    )?
+                };
+                if supported {
+                    compiler.text_candidates.push((filter, Some(table)));
+                    continue;
+                }
+            }
             let session = compiler.bind(scope.key.session_id.clone());
-            let predicates = grams.into_iter().map(|grams| {
-                    let grams = compiler.bind(grams);
-                    if partition_by.is_empty() {
-                        format!("EXISTS(SELECT 1 FROM timeline_text_fts WHERE rowid=m.id AND timeline_text_fts MATCH {grams})")
-                    } else {
-                        format!("EXISTS(SELECT 1 FROM timeline_text hit WHERE hit.session_id=m.session_id AND hit.branch_id=m.branch_id AND hit.property=m.property AND hit.partition_key=m.partition_key AND EXISTS(SELECT 1 FROM timeline_text_fts WHERE rowid=hit.id AND timeline_text_fts MATCH {grams}))")
-                    }
-                }).collect::<Vec<_>>().join(" AND ");
-            let property = compiler.bind(field.clone());
-            compiler.inline_text.push((filter, format!("EXISTS(SELECT 1 FROM timeline_text m WHERE m.session_id={session} AND m.branch_id=$branch AND m.sequence=$sequence AND m.property={property} AND {predicates})")));
+            let expr = if partition_by.is_empty() {
+                let predicates = grams
+                    .into_iter()
+                    .map(|grams| {
+                        let grams = compiler.bind(grams);
+                        format!(
+                            "EXISTS(SELECT 1 FROM timeline_text_fts WHERE rowid=m.id AND timeline_text_fts MATCH {grams})"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                format!(
+                    "($last_sequence>COALESCE((SELECT w.indexed_through FROM timeline_text_watermarks w WHERE w.session_id={session} AND w.branch_id=$branch),0) OR EXISTS(SELECT 1 FROM timeline_text m WHERE m.session_id={session} AND m.branch_id=$branch AND m.property={} AND ((m.first_sequence=$sequence AND m.last_sequence=$sequence) OR ($request_id IS NOT NULL AND m.partition_key=$request_id AND m.first_sequence<=$sequence AND m.last_sequence>=$sequence)) AND {predicates}))",
+                    super::text::PROPERTY_DATA
+                )
+            } else {
+                let segment = &scope.segments[0];
+                let w_eff = super::text::watermark(
+                    &*temporary.connection,
+                    &scope.key.session_id,
+                    &segment.branch_id,
+                )?;
+                let tail_reqs = super::text::tail_request_ids(
+                    &*temporary.connection,
+                    &scope.key.session_id,
+                    segment,
+                    w_eff,
+                )?;
+                let w_param = compiler.bind(super::timeline::sql_sequence(w_eff)?);
+                let tail_req_clause = if tail_reqs.is_empty() {
+                    String::new()
+                } else {
+                    let bound = tail_reqs
+                        .into_iter()
+                        .map(|req| compiler.bind(SqlValue::Blob(req)))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!(" OR ($request_id IS NOT NULL AND $request_id IN ({bound}))")
+                };
+                let predicates = grams
+                    .into_iter()
+                    .map(|grams| {
+                        let grams = compiler.bind(grams);
+                        format!(
+                            "EXISTS(SELECT 1 FROM timeline_text hit WHERE hit.session_id={session} AND hit.branch_id=$branch AND hit.property={} AND hit.partition_key=$request_id AND EXISTS(SELECT 1 FROM timeline_text_fts WHERE rowid=hit.id AND timeline_text_fts MATCH {grams}))",
+                            super::text::PROPERTY_DELTA
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                format!(
+                    "($last_sequence>{w_param}{tail_req_clause} OR ($request_id IS NOT NULL AND ({predicates})))"
+                )
+            };
+            compiler.inline_text.push((filter, expr));
             continue;
         }
         let table =
-            temporary.table("ord INTEGER,seq INTEGER,physical INTEGER,PRIMARY KEY(ord,seq)")?;
-        let statement = super::text::candidates(scope, field, partition_by, terms, &table);
-        let supported = statement.is_some();
-        if let Some((sql, parameters)) = statement {
-            let connection = &*temporary.connection;
-            connection
-                .execute_batch(&format!(
-                    "CREATE INDEX {table}_physical ON {table}(ord,physical)"
-                ))
-                .map_err(error)?;
-            let mut statement = connection.prepare(&sql).map_err(error)?;
-            statement
-                .execute(params_from_iter(&parameters))
-                .map_err(error)?;
-            #[cfg(feature = "testing")]
-            record_statement(
+            temporary.table("ord INTEGER,seq INTEGER,last_seq INTEGER,PRIMARY KEY(ord,seq)")?;
+        let plan = super::text::candidate_plan(
+            &*temporary.connection,
+            scope,
+            field,
+            partition_by,
+            terms,
+            false,
+        )?;
+        let supported = if plan == super::text::CandidatePlan::Range {
+            let supported = super::text::candidates_in_range(
+                &*temporary.connection,
+                scope,
+                field,
+                partition_by,
+                terms,
+                &table,
+                #[cfg(feature = "testing")]
                 statistics,
-                connection,
-                &statement,
-                &sql,
-                &parameters,
-                "text_candidates",
             )?;
-            let mut insert = connection
-                .prepare(&format!("INSERT OR IGNORE INTO {table} VALUES(?1,?2,?2)"))
-                .map_err(error)?;
-            for (ordinal, segment) in scope.segments.iter().enumerate() {
-                for event in &segment.tail {
-                    if event.sequence > segment.stored_through
-                        && event.sequence >= segment.from
-                        && event.sequence <= segment.through
-                    {
-                        insert
-                            .execute(params![ordinal as i64, event.sequence as i64])
-                            .map_err(error)?;
-                    }
-                }
+            if supported {
+                true
+            } else {
+                super::text::populate_candidates(
+                    &*temporary.connection,
+                    scope,
+                    field,
+                    partition_by,
+                    terms,
+                    &table,
+                    #[cfg(feature = "testing")]
+                    statistics,
+                )?
             }
-        }
+        } else {
+            super::text::populate_candidates(
+                &*temporary.connection,
+                scope,
+                field,
+                partition_by,
+                terms,
+                &table,
+                #[cfg(feature = "testing")]
+                statistics,
+            )?
+        };
         compiler
             .text_candidates
             .push((filter, supported.then_some(table)));
@@ -2104,7 +2378,7 @@ fn sources<'a>(
             return Ok(None);
         }
         let table =
-            temporary.table("ord INTEGER,seq INTEGER,physical INTEGER,PRIMARY KEY(ord,seq)")?;
+            temporary.table("ord INTEGER,seq INTEGER,last_seq INTEGER,PRIMARY KEY(ord,seq)")?;
         let connection = &*temporary.connection;
         let mut insert = connection
             .prepare(&format!("INSERT INTO {table} VALUES(0,?1,?1)"))
@@ -2256,7 +2530,7 @@ fn sources<'a>(
                     .iter()
                     .map(|condition| {
                         necessary(condition, kinds, compiler)
-                            .map(|table| format!("SELECT ord,seq,physical FROM {table}"))
+                            .map(|table| format!("SELECT ord,seq,last_seq FROM {table}"))
                     })
                     .collect::<Option<Vec<_>>>()
                     .map(|sources| format!("({})", sources.join(" UNION "))),
@@ -3471,7 +3745,12 @@ pub(super) fn execute(
         }
     }
     let mut properties = properties.into_iter();
-    let stored_events = if matches!(query.select, QuerySelect::Events) {
+    let needs_wires = match &query.select {
+        QuerySelect::Events => true,
+        QuerySelect::Fields { fields } => fields.iter().any(|field| references(field)),
+        _ => false,
+    };
+    let stored_events = if needs_wires {
         positions
             .iter()
             .filter(|&&(ordinal, sequence, _, _)| {
@@ -3521,7 +3800,21 @@ pub(super) fn execute(
                         event_property(event, &segment.branch_id, field)?
                     } else if references(field) {
                         if wire.is_none() {
-                            wire = Some(wire_at(connection, scope, ordinal, sequence)?);
+                            if wires.len() == 0 {
+                                wires = selected_wires(
+                                    connection,
+                                    scope,
+                                    batches.next().expect("stored event batch"),
+                                    #[cfg(feature = "testing")]
+                                    statistics,
+                                )?
+                                .into_iter();
+                            }
+                            wire = Some(
+                                wires
+                                    .next()
+                                    .expect("selected wires preserve stored position order"),
+                            );
                         }
                         project_wire(
                             connection,

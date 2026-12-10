@@ -1,4 +1,3 @@
-//! Decode external New API route metadata once, when a provider record is admitted.
 use super::failure;
 use crate::model_catalog::{ModelEntry, NewApiEndpoint as Endpoint};
 use dim_agent_capabilities::host::{HostError, ModelProtocol};

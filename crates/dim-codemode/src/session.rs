@@ -1,10 +1,10 @@
-use crate::{CODEMODE_TOOL, runs::CodeModeRuns};
+use crate::{CODEMODE_TOOL, branch::RunProgram};
 use dim_agent_capabilities::{
     host::{HostError, HostFuture, ToolExecutionContext},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
-use dim_agent_runtime::{Names, SessionScope};
-use dim_agent_types::{ToolResult, ToolSource};
+use dim_agent_runtime::{LineCall, Names, RouteError, SessionScope};
+use dim_agent_types::{ToolCall, ToolResult, ToolSource};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use serde::Deserialize;
@@ -31,7 +31,6 @@ The returned value becomes the outer result content, serialized as JSON.
 Child results never enter the model context.";
 
 pub struct CodeModeSessionPlugin {
-    runs: Key<CodeModeRuns>,
     tools: Key<ToolRegistry>,
     identity: Key<SessionScope>,
 }
@@ -39,7 +38,6 @@ pub struct CodeModeSessionPlugin {
 impl CodeModeSessionPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
         Ok(Self {
-            runs: names.key()?,
             tools: names.key()?,
             identity: names.key()?,
         })
@@ -52,22 +50,19 @@ impl DynPlugin for CodeModeSessionPlugin {
     }
 
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.runs.erase(), self.tools.erase(), self.identity.erase()]
+        vec![self.tools.erase(), self.identity.erase()]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let runs = ctx.require_at(&self.runs)?;
             let tools = ctx.require_at(&self.tools)?;
             let identity = ctx.require_at(&self.identity)?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: codemode_definition(),
-                    handler: Arc::new(CodeModeTool {
-                        runs,
-                        session_id: identity.session_id().clone(),
-                    }),
+                    handler: Arc::new(CodeModeTool { identity }),
                 },
             )?;
             Ok(Effect::Done)
@@ -113,29 +108,57 @@ struct CodeModeInput {
 }
 
 struct CodeModeTool {
-    runs: Arc<CodeModeRuns>,
-    session_id: String,
+    identity: Arc<SessionScope>,
 }
 
 impl ToolHandler for CodeModeTool {
     fn execute(
         &self,
-        call: dim_agent_types::ToolCall,
+        call: ToolCall,
         context: ToolExecutionContext,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
         Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(HostError::Cancelled("Code Mode program cancelled".into()));
+            }
             let input: CodeModeInput =
                 serde_json::from_value(serde_json::Value::Object(call.input)).map_err(|error| {
                     HostError::failed(format!("Invalid codemode arguments: {error}"))
                 })?;
-            let runner = self
-                .runs
-                .get(&self.session_id, &context.branch_id)
-                .ok_or_else(|| {
-                    HostError::failed("Code Mode is not available on the calling branch")
-                })?;
-            runner.run(call.id, input.code, context, cancel).await
+            let line = context.branch_id.clone();
+            let request = RunProgram {
+                outer_call_id: call.id,
+                code: input.code,
+                context,
+            };
+            let reply = self
+                .identity
+                .line_call(LineCall::new(
+                    line,
+                    "codeModeLine",
+                    "run",
+                    vec![serde_json::to_value(&request).expect("Code Mode request is data")],
+                ))
+                .await
+                .map_err(routed)?;
+            serde_json::from_value::<ToolResult>(reply.unwrap_or_default())
+                .map_err(|error| HostError::failed(error.to_string()))
         })
+    }
+}
+
+fn routed(error: RouteError) -> HostError {
+    match error {
+        RouteError::NoLine { .. } | RouteError::LineEnded { .. } | RouteError::NoService { .. } => {
+            HostError::failed("Code Mode is not available on the calling line")
+        }
+        RouteError::Owner {
+            code: Some(code),
+            message,
+            ..
+        } if code == "cancelled" => HostError::Cancelled(message),
+        RouteError::Owner { message, .. } => HostError::failed(message),
+        other => HostError::failed(other.to_string()),
     }
 }

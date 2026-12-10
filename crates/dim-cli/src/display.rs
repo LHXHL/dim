@@ -12,18 +12,12 @@ struct TextPosition {
     printed: u64,
 }
 
-/// Where a request's text goes in `exec`'s text mode ([`Display::final_reply_only`]).
 #[derive(Clone, Copy, PartialEq)]
 enum TextRoute {
-    /// The turn's final reply: the last request of a turn that completed.
     Reply,
-    /// Words before or between tool calls, or a request that failed or was
-    /// cancelled: diagnostics, not the reply.
     Progress,
 }
 
-/// The current request's text while `exec` waits to learn whether the turn
-/// delivers it as the reply.
 struct HeldText {
     turn: String,
     request: String,
@@ -31,17 +25,11 @@ struct HeldText {
     route: Option<TextRoute>,
 }
 
-/// Which submitted input, and which turn consuming it, `exec`'s stdout may
-/// carry the reply of.
 #[derive(Clone, PartialEq)]
 enum Reply {
-    /// No submission of this invocation owns the stream.
     Closed,
-    /// `session.submit` is in flight for this submission id.
     Submitted { submission_id: String },
-    /// The branch wrote this input; the turn consuming it is not known yet.
     Accepted { input_id: String },
-    /// The turn consuming the submitted input.
     ActiveTurn { input_id: String, turn_id: String },
 }
 
@@ -49,8 +37,6 @@ pub struct Display {
     pub mcp_auth_required: HashSet<String>,
     pub model: Option<Configuration>,
     pub model_through: u64,
-    /// Local sequence of the last `permission/changed` of `main` already
-    /// reported, by a record or by the command that wrote it.
     pub permission_seen: u64,
     pub json: bool,
     pub cursor: u64,
@@ -64,38 +50,19 @@ pub struct Display {
     tools: HashMap<(String, String), String>,
     finished: HashSet<String>,
     completed_tools: HashSet<(String, String)>,
-    /// Requests that already showed output, for the incomplete prefix.
     showed: HashSet<String>,
-    /// The `error` of a model failure already shown this turn: the turn's
-    /// repeat of it prints nothing.
     shown_failure: Option<String>,
-    /// Whether retry waits are reported; exec keeps them quiet.
     pub retries: bool,
-    /// The last attempt a retry line reported, by request id.
     retry_seen: HashMap<String, u8>,
-    /// `exec`'s text mode: a request's text waits for the turn to end, so
-    /// stdout carries the turn's final reply alone.
     pub final_reply_only: bool,
-    /// The submitted input was deleted before its turn wrote a reply: the run
-    /// has no answer and exits as a failure.
     input_deleted: bool,
-    /// The submitted input and turn this invocation's stdout may carry.
     reply: Reply,
-    /// Whether the submission's input is known; a failed turn before this
-    /// cannot be told apart from the submitted turn's own failure.
     input_known: bool,
-    /// A fact and whether it is history, in arrival order, for a single
-    /// `session.submit` round trip.
     pending: VecDeque<(Event, bool)>,
-    /// The branch's running turn, from its `turn/start` to its `turn/end`.
     turn: Option<String>,
-    /// First sighting of each request, so a late end of an earlier request is
-    /// not mistaken for a newer one.
     request_order: HashMap<String, u64>,
     next_request: u64,
-    /// Text held per request until its route is known.
     held: Vec<HeldText>,
-    /// A diagnostic text line is open on stderr.
     progress_text_open: bool,
 }
 impl Display {
@@ -151,16 +118,12 @@ impl Display {
         io::stdout().flush()?;
         Ok(())
     }
-    /// Ends the text a run still holds: text the turn did not release as its
-    /// reply is diagnostics.
     pub fn finish_text(&mut self) -> Result<()> {
         if self.final_reply_only {
             self.flush_held(TextRoute::Progress)?;
         }
         self.end_lines()
     }
-    /// The CLI submits `submission_id`: stdout stays shut until the branch
-    /// names the input this submission wrote.
     pub fn submitting(&mut self, submission_id: String) {
         if !self.final_reply_only {
             return;
@@ -173,8 +136,6 @@ impl Display {
         self.turn = None;
         self.request_order.clear();
     }
-    /// The branch wrote the submitted input: replay the facts that arrived
-    /// before this submission named it.
     pub fn accepted(&mut self, input_id: String) -> Result<()> {
         if !self.final_reply_only
             || !matches!(self.reply, Reply::Submitted { .. } | Reply::Accepted { .. })
@@ -185,8 +146,6 @@ impl Display {
         self.reply = Reply::Accepted { input_id };
         self.replay()
     }
-    /// Closes the stream for good: text no turn released is diagnostics, and
-    /// the facts that arrived before the input was known are replayed in order.
     pub fn close_reply(&mut self) -> Result<()> {
         if !self.final_reply_only || self.reply == Reply::Closed {
             return Ok(());
@@ -198,20 +157,15 @@ impl Display {
         self.request_order.clear();
         Ok(())
     }
-    /// Whether the submitted input was deleted before a turn wrote its reply.
     pub fn reply_input_deleted(&self) -> bool {
         self.input_deleted
     }
-    /// Replays the facts held for the submission's unknown input, in arrival
-    /// order. A later fact sees the state every earlier one left behind.
     fn replay(&mut self) -> Result<()> {
         while let Some((event, history)) = self.pending.pop_front() {
             self.dispatch(event, history)?;
         }
         Ok(())
     }
-    /// Ends `turn_id`: the text of its last request is the reply when the turn
-    /// completed, and every other held request is diagnostics.
     fn settle(&mut self, turn_id: &str, outcome: &TurnOutcome) -> Result<()> {
         let completed = matches!(outcome, TurnOutcome::Completed { .. });
         let mut last: Option<(String, u64)> = None;
@@ -242,8 +196,6 @@ impl Display {
         self.request_order.clear();
         Ok(())
     }
-    /// Ends the lines this display has open, so the next one starts on its own.
-    /// It does not decide where held text goes.
     fn end_lines(&mut self) -> Result<()> {
         self.finish_progress()?;
         if self.text_open {
@@ -253,9 +205,6 @@ impl Display {
         io::stdout().flush()?;
         Ok(())
     }
-    /// Ends the line an interruption leaves open. `exec` releases its held text
-    /// to stderr; another mode writes the newline it has always written, even
-    /// when no text is open.
     pub fn finish_interrupt(&mut self) -> Result<()> {
         if self.final_reply_only {
             return self.finish_text();
@@ -274,7 +223,6 @@ impl Display {
         self.text_open = true;
         Ok(())
     }
-    /// Streams model text in the modes that show it as it arrives.
     fn live_text(&mut self, text: &str) -> Result<()> {
         if text.is_empty() || self.muted || self.json {
             return Ok(());
@@ -295,8 +243,6 @@ impl Display {
         io::stderr().flush()?;
         Ok(())
     }
-    /// Routes the text held for one request once its destination is known. A
-    /// request keeps the route once it is decided.
     fn route_request(&mut self, request: &str, route: TextRoute) -> Result<()> {
         if let Some(index) = self.held.iter().position(|held| held.request == request)
             && self.held[index].route.is_none()
@@ -306,7 +252,6 @@ impl Display {
         }
         Ok(())
     }
-    /// Writes the text an entry holds and keeps its route.
     fn flush(&mut self, index: usize) -> Result<()> {
         let text = std::mem::take(&mut self.held[index].text);
         if text.is_empty() {
@@ -325,8 +270,6 @@ impl Display {
         self.held.clear();
         Ok(())
     }
-    /// The order a request first appeared in, so a late end of an earlier
-    /// request is not mistaken for a newer request's end.
     fn note_request(&mut self, request: &str) -> u64 {
         if let Some(order) = self.request_order.get(request) {
             return *order;
@@ -336,9 +279,6 @@ impl Display {
         self.request_order.insert(request.to_owned(), order);
         order
     }
-    /// A request that first appears later makes the earlier held text of the
-    /// same turn diagnostics: the later request is where the turn's reply can
-    /// come from.
     fn demote_before(&mut self, turn: &str, order: u64) -> Result<()> {
         for index in 0..self.held.len() {
             if self.held[index].turn == turn
@@ -351,9 +291,6 @@ impl Display {
         }
         Ok(())
     }
-    /// `turn` reached `request`: every request marks the place the turn's reply
-    /// can come from, even one that writes no text, so the text it leaves
-    /// unsettled earlier in the turn is diagnostics.
     fn observe_request(&mut self, turn: &str, request: &str) -> Result<()> {
         let order = self.note_request(request);
         if self.owns(turn) == Some(false) || self.held.iter().any(|held| held.request == request) {
@@ -368,8 +305,6 @@ impl Display {
         });
         Ok(())
     }
-    /// Whether text of `turn` may be `exec`'s reply; `None` while the
-    /// submission is not bound to a turn yet.
     fn owns(&self, turn: &str) -> Option<bool> {
         match &self.reply {
             Reply::Closed => Some(false),
@@ -480,7 +415,6 @@ impl Display {
         }
         self.dispatch(event, history)
     }
-    /// One branch fact, in the order the branch wrote it.
     fn dispatch(&mut self, event: Event, history: bool) -> Result<()> {
         if let EventContent::Configuration(configuration) = &event.content
             && event.sequence > self.model_through
@@ -564,9 +498,6 @@ impl Display {
                         | ModelOutputOutcome::Cancelled { .. } => {
                             self.route_request(&data.request_id, TextRoute::Progress)?
                         }
-                        // A request that ended normally is the candidate
-                        // reply: the turn can still ask again, fail or be
-                        // cancelled before it ends.
                         ModelOutputOutcome::Completed { .. } => {}
                     }
                 }
@@ -578,10 +509,6 @@ impl Display {
                     ..
                 } = data.outcome
                 {
-                    // A failed model terminal is reported, but it does not by
-                    // itself make the run a failure: the turn that recovered
-                    // from it, or ended Completed at its output limit, is what
-                    // the caller acted on.
                     let presentation = presentation.filter(|value| {
                         crate::model::view::PlanRecovery::from_presentation(value).is_none()
                     });
@@ -667,9 +594,6 @@ impl Display {
                 if own || !matches!(self.reply, Reply::ActiveTurn { .. }) {
                     self.finish_text()?;
                 }
-                // Only the submitted input's turn decides the run: a turn that
-                // ended before the input was known cannot be told apart from
-                // it and stands in for the run's outcome.
                 let attributed = own || !self.input_known;
                 let presented = self.shown_failure.take();
                 match data.outcome {

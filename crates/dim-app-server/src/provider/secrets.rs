@@ -1,4 +1,3 @@
-//! External secret boundary. Storage retains references, never resolved values.
 use super::*;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -18,8 +17,6 @@ pub(super) enum StaticCredential {
     },
 }
 
-/// Implemented by the plugin that owns the host secret store. The future must
-/// be cancellation-safe; it must not detach work or return secrets in errors.
 pub trait ResolveProviderSecret: Send + Sync + 'static {
     fn resolve(
         &self,

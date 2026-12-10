@@ -1,5 +1,3 @@
-//! `read` (TS `read.ts`), and its image results.
-
 use super::super::file_reads::{FileReads, TextEncoding, TextFileBinding};
 use super::codec::{self, CodecError};
 use super::{
@@ -21,22 +19,14 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Maximum lines per read request (policy limit).
-const READ_LIMIT_MAX: u64 = 10_000;
-/// Lines returned when the caller gives no `limit`.
-const DEFAULT_READ_LIMIT: u64 = 2000;
-/// Maximum UTF-16 units in a single read result content.
-const READ_RESULT_MAX_CHARS: usize = 256 * 1024;
-/// Maximum UTF-16 units kept inline before the result is written to a file.
-const READ_INLINE_MAX_CHARS: usize = 30_000;
-/// UTF-16 units of preview returned after the result is written to a file.
-const READ_OFFLOAD_PREVIEW_CHARS: usize = 2_000;
-/// Bytes inspected for binary detection.
+const READ_MAX_LINES: u64 = 10_000;
+const DEFAULT_READ_LINES: u64 = 2000;
+const READ_RESULT_MAX_UTF16_UNITS: usize = 256 * 1024;
+const READ_INLINE_MAX_UTF16_UNITS: usize = 30_000;
+const READ_OFFLOAD_PREVIEW_UTF16_UNITS: usize = 2_000;
 const DETECT_BYTES: usize = 4096;
 const CHUNK_BYTES: usize = 64 * 1024;
 
-/// Known binary extensions, refused once the head shows the content is not an
-/// image.
 const BINARY_EXTENSIONS: &[&str] = &[
     "zip", "gz", "tar", "bz2", "xz", "7z", "rar", "exe", "dll", "so", "dylib", "bin", "wasm",
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "class", "pyc", "pyo", "o", "obj", "a",
@@ -52,7 +42,7 @@ pub(super) fn definition() -> Value {
             "properties": {
                 "path": { "type": "string", "description": "File path to read." },
                 "offset": { "type": "number", "description": "Starting line number (1-indexed). Default: 1." },
-                "limit": { "type": "number", "description": format!("Maximum number of lines to return. Default: {DEFAULT_READ_LIMIT}.") },
+                "limit": { "type": "number", "description": format!("Maximum number of lines to return. Default: {DEFAULT_READ_LINES}.") },
                 "encoding": { "type": "string" },
             },
             "required": ["path"],
@@ -64,15 +54,23 @@ pub(super) fn definition() -> Value {
 
 struct Input {
     path: String,
-    offset: u64,
-    limit: u64,
-    encoding: Option<String>,
-    /// The caller's `limit`, or `None` when the default window applied.
+    requested_offset: Option<u64>,
     requested_limit: Option<u64>,
-    /// Whether the caller gave `offset` or `limit`, which the image result
-    /// says do not apply. `requested_limit` covers a limit alone, so this
-    /// carries the offset-only case.
-    window_given: bool,
+    encoding: Option<String>,
+}
+
+impl Input {
+    fn offset(&self) -> u64 {
+        self.requested_offset.unwrap_or(1)
+    }
+
+    fn limit(&self) -> u64 {
+        self.requested_limit.unwrap_or(DEFAULT_READ_LINES)
+    }
+
+    fn window_given(&self) -> bool {
+        self.requested_offset.is_some() || self.requested_limit.is_some()
+    }
 }
 
 fn parse(input: &JsonObject) -> Result<Input, ToolResult> {
@@ -80,10 +78,12 @@ fn parse(input: &JsonObject) -> Result<Input, ToolResult> {
     else {
         return Err(invalid_input("read requires a non-empty string path."));
     };
-    let offset = match field(input, "offset") {
-        None => 1,
-        Some(value) => positive_integer(value)
-            .ok_or_else(|| invalid_input("read offset must be a positive integer (>= 1)."))?,
+    let requested_offset = match field(input, "offset") {
+        None => None,
+        Some(value) => Some(
+            positive_integer(value)
+                .ok_or_else(|| invalid_input("read offset must be a positive integer (>= 1)."))?,
+        ),
     };
     let requested_limit = match field(input, "limit") {
         None => None,
@@ -92,12 +92,11 @@ fn parse(input: &JsonObject) -> Result<Input, ToolResult> {
                 .ok_or_else(|| invalid_input("read limit must be a positive integer (>= 1)."))?,
         ),
     };
-    if requested_limit.is_some_and(|limit| limit > READ_LIMIT_MAX) {
+    if requested_limit.is_some_and(|limit| limit > READ_MAX_LINES) {
         return Err(invalid_input(format!(
-            "read limit must not exceed {READ_LIMIT_MAX}."
+            "read limit must not exceed {READ_MAX_LINES}."
         )));
     }
-    let limit = requested_limit.unwrap_or(DEFAULT_READ_LIMIT);
     let encoding = match field(input, "encoding") {
         None => None,
         Some(Value::String(name)) if !name.trim().is_empty() => Some(name.clone()),
@@ -109,15 +108,12 @@ fn parse(input: &JsonObject) -> Result<Input, ToolResult> {
     };
     Ok(Input {
         path: path.clone(),
-        offset,
-        limit,
-        encoding,
+        requested_offset,
         requested_limit,
-        window_given: field(input, "offset").is_some() || field(input, "limit").is_some(),
+        encoding,
     })
 }
 
-/// TS `Number(value)` followed by an integer >= 1 check; numeric strings count.
 fn positive_integer(value: &Value) -> Option<u64> {
     let number = match value {
         Value::Number(number) => number.as_f64()?,
@@ -169,10 +165,6 @@ pub(super) async fn run(
     Ok(result)
 }
 
-/// TS `offloadReadResultIfNeeded`: a successful text result longer than
-/// `READ_INLINE_MAX_CHARS` is written to the Session output directory and
-/// replaced by its path and a preview. Rust has no blob store; the file sits
-/// next to the exec output files and is named in `outputPath`.
 async fn offload(
     tools: &FileTools,
     call_id: &str,
@@ -181,7 +173,7 @@ async fn offload(
     let ToolContent::Text(content) = &result.content else {
         return Ok(result);
     };
-    if result.is_error == Some(true) || js_len(content) <= READ_INLINE_MAX_CHARS {
+    if result.is_error == Some(true) || js_len(content) <= READ_INLINE_MAX_UTF16_UNITS {
         return Ok(result);
     }
     let dir = tools.output_dir.clone();
@@ -206,13 +198,13 @@ async fn offload(
     .await?
     .map_err(|error| HostError::failed(format!("Failed to write read output: {error}")))?;
     let output_path = path.to_string_lossy().into_owned();
-    let preview = js_prefix(content, READ_OFFLOAD_PREVIEW_CHARS);
+    let preview = js_prefix(content, READ_OFFLOAD_PREVIEW_UTF16_UNITS);
     let mut structured = result.structured_content.clone().unwrap_or_default();
     structured.insert("offloaded".into(), Value::Bool(true));
     structured.insert("outputPath".into(), Value::String(output_path.clone()));
     Ok(ToolResult {
         content: ToolContent::Text(format!(
-            "Read output too large ({} bytes). Full output: {output_path}\n\nPreview (first {READ_OFFLOAD_PREVIEW_CHARS} chars):\n{preview}",
+            "Read output too large ({} bytes). Full output: {output_path}\n\nPreview (first {READ_OFFLOAD_PREVIEW_UTF16_UNITS} chars):\n{preview}",
             content.len()
         )),
         structured_content: Some(structured),
@@ -220,8 +212,6 @@ async fn offload(
     })
 }
 
-/// The longest prefix of at most `units` UTF-16 units (JS `slice(0, n)`
-/// without splitting a surrogate pair).
 fn js_prefix(text: &str, units: usize) -> &str {
     let mut used = 0;
     for (index, ch) in text.char_indices() {
@@ -289,14 +279,12 @@ fn read_text(
     if let Some(sniffed) = images::sniff(&head) {
         return match sniffed {
             Sniffed::Image(_) => Ok((
-                read_image(&mut file, display, stat.len, input, cancel)?,
+                read_image(&mut file, display, stat.size_bytes, input, cancel)?,
                 None,
             )),
             Sniffed::Unsupported(name) => done(unsupported_image(display, name)),
         };
     }
-    // The extension is a hint against content that is not an image: an image
-    // is recognized from its bytes whatever the file is called.
     let extension = path
         .extension()
         .map(|extension| extension.to_string_lossy().to_lowercase());
@@ -319,8 +307,8 @@ fn read_text(
         Err(error) => return done(open_failure(&error, display)),
     };
     let content_bytes = size.saturating_sub(codec::bom_bytes(resolved.bom).len() as u64);
-    if content_bytes > 0 && input.offset > content_bytes {
-        return done(offset_out_of_range(input.offset));
+    if content_bytes > 0 && input.offset() > content_bytes {
+        return done(offset_out_of_range(input.offset()));
     }
     let text = match stream_text(&mut file, &path, &resolved, input, cancel)? {
         Ok(text) => text,
@@ -336,7 +324,7 @@ fn read_text(
     };
     let mut structured = json!({
         "path": display,
-        "size": stat.len,
+        "size": stat.size_bytes,
         "revision": hex(&binding.raw_revision),
         "encoding": codec::encoding_json(&binding.encoding),
         "encodingSource": codec::source_str(binding.encoding_source),
@@ -346,8 +334,8 @@ fn read_text(
     if !text.has_content {
         return Ok((succeeded("", structured), Some((path, binding))));
     }
-    if input.offset > text.total_lines {
-        return done(offset_out_of_range(input.offset));
+    if input.offset() > text.total_lines {
+        return done(offset_out_of_range(input.offset()));
     }
     structured["kind"] = json!("text");
     let content = render_window(&text.window, input, text.total_lines);
@@ -355,8 +343,6 @@ fn read_text(
 }
 
 struct StreamedText {
-    /// Lines `offset..` of the window, without line ends; collection stops
-    /// once the read budget is exceeded and each line is cut at the budget.
     window: Vec<String>,
     has_content: bool,
     revision: [u8; 32],
@@ -364,9 +350,6 @@ struct StreamedText {
     eol: super::super::file_reads::Eol,
 }
 
-/// Hashes every byte and decodes strictly, keeping only the lines of the
-/// requested window within the read budget: lines before `offset` and after
-/// the window are counted, not kept.
 fn stream_text(
     file: &mut std::fs::File,
     path: &Path,
@@ -374,8 +357,8 @@ fn stream_text(
     input: &Input,
     cancel: &CancellationToken,
 ) -> Result<Result<StreamedText, ToolResult>, Cancelled> {
-    let first = input.offset;
-    let last_line = input.offset.saturating_add(input.limit - 1);
+    let first = input.offset();
+    let last_line = input.offset().saturating_add(input.limit() - 1);
     let read_error = |error: std::io::Error| {
         failed(
             format!("Failed to read file: {error}"),
@@ -403,7 +386,7 @@ fn stream_text(
             *kept += *units + 1;
             *units = 0;
             window.push(text);
-            *kept > READ_RESULT_MAX_CHARS
+            *kept > READ_RESULT_MAX_UTF16_UNITS
         };
     loop {
         Cancelled::check(cancel)?;
@@ -451,7 +434,7 @@ fn stream_text(
                 if line_no > last_line {
                     collecting = false;
                 }
-            } else if in_window && current_units <= READ_RESULT_MAX_CHARS {
+            } else if in_window && current_units <= READ_RESULT_MAX_UTF16_UNITS {
                 current.push(ch);
                 current_units += ch.len_utf16();
             }
@@ -509,10 +492,9 @@ fn invalid_bytes(encoding: &TextEncoding) -> CodecError {
     }
 }
 
-/// Numbered lines of the requested window, cut to the safe budget.
 fn render_window(window: &[String], input: &Input, total_lines: u64) -> String {
-    let start = input.offset;
-    let end = start.saturating_add(input.limit - 1).min(total_lines);
+    let start = input.offset();
+    let end = start.saturating_add(input.limit() - 1).min(total_lines);
     let records: Vec<String> = window
         .iter()
         .enumerate()
@@ -522,11 +504,11 @@ fn render_window(window: &[String], input: &Input, total_lines: u64) -> String {
     let mut budget = 0;
     for (index, record) in records.iter().enumerate() {
         budget += js_len(record) + usize::from(index > 0);
-        if budget > READ_RESULT_MAX_CHARS {
+        if budget > READ_RESULT_MAX_UTF16_UNITS {
             if index == 0 {
                 return format!(
                     "Line {start} exceeds the safe read budget and is truncated. The rest of this line is not included; a line-based offset cannot retrieve it. Use exec to inspect it in smaller chunks.\n\n{}",
-                    js_prefix(record, READ_RESULT_MAX_CHARS)
+                    js_prefix(record, READ_RESULT_MAX_UTF16_UNITS)
                 );
             }
             shown = index;
@@ -546,10 +528,10 @@ fn render_window(window: &[String], input: &Input, total_lines: u64) -> String {
         } else {
             match input.requested_limit {
                 None => format!(
-                    "The {DEFAULT_READ_LIMIT}-line default window was reached; a larger limit returns more."
+                    "The {DEFAULT_READ_LINES}-line default window was reached; a larger limit returns more."
                 ),
-                Some(READ_LIMIT_MAX) => {
-                    format!("The maximum limit of {READ_LIMIT_MAX} lines was reached.")
+                Some(READ_MAX_LINES) => {
+                    format!("The maximum limit of {READ_MAX_LINES} lines was reached.")
                 }
                 Some(_) => {
                     "The requested limit was reached; a larger limit returns more.".to_owned()
@@ -565,8 +547,6 @@ fn render_window(window: &[String], input: &Input, total_lines: u64) -> String {
     content
 }
 
-/// An image file's result: the image block and one line naming the path, the
-/// pixel size and, when the image was re-encoded, the size sent.
 fn read_image(
     file: &mut std::fs::File,
     display: &str,
@@ -578,8 +558,6 @@ fn read_image(
         return Ok(open_failure(&error, display));
     }
     Cancelled::check(cancel)?;
-    // The source is the file itself: `scale_image` reads the header, runs the
-    // pixel guard and only then decodes, so the file is never all in memory.
     let source = std::io::BufReader::new(&mut *file);
     Ok(match images::scale_image(source) {
         Ok(image) => image_result(display, size, input, image),
@@ -610,7 +588,7 @@ fn image_result(display: &str, size: u64, input: &Input, image: ScaledImage) -> 
             image.bytes.len()
         ));
     }
-    if input.window_given {
+    if input.window_given() {
         line.push_str(" Offset and limit do not apply to images.");
     }
     let mut structured = json!({
@@ -737,7 +715,6 @@ fn is_symlink_loop(error: &std::io::Error) -> bool {
     };
 }
 
-/// Case-insensitive siblings of a missing file, at most three.
 fn similar_files(path: &Path) -> Vec<String> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Vec::new();

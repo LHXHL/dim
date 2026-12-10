@@ -1595,3 +1595,183 @@ async fn recognized_credentials_are_withheld_from_both_conversation_modes() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_draft_holds_session_across_generation_cancel_until_report_ends() {
+    let home = report_home();
+    let mut builder = report_builder(home.path());
+    defaults::mock_hosts_with_model(
+        &mut builder,
+        HistoryRenderer::default(),
+        Arc::new(FailedModel::default()),
+    );
+    let server = serve(
+        builder,
+        ServerConfig {
+            platform_home: Some(home.path().into()),
+            database_path: Some(home.path().join("sessions.sqlite")),
+            unix_path: Some(home.path().join("server.sock")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut owner = connect(&server).await;
+    let created = owner
+        .rpc("session.create", json!({"cwd": home.path(), "tools":[]}))
+        .await
+        .unwrap();
+    let id = created["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+
+    let submitted = owner
+        .rpc("session.report.prepare", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert!(
+        !session.unload_if_idle().await.unwrap(),
+        "open report draft holds the Session against idle unload"
+    );
+    owner
+        .rpc(
+            "session.report.generate",
+            json!({
+                "sessionId": id,
+                "reportId": submitted["reportId"],
+                "planId": submitted["plan"]["planId"],
+            }),
+        )
+        .await
+        .unwrap();
+    drop(
+        session
+            .pause_if_idle()
+            .expect("generating the report releases its Session hold"),
+    );
+
+    let prepared = owner
+        .rpc("session.report.prepare", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert!(
+        !session.unload_if_idle().await.unwrap(),
+        "open report draft holds the Session against idle unload"
+    );
+
+    let cancel_gen = owner
+        .rpc(
+            "session.report.cancel",
+            json!({
+                "sessionId": id,
+                "reportId": prepared["reportId"],
+                "target": "generation",
+                "planId": prepared["plan"]["planId"],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_gen["cancelled"], false);
+    assert!(
+        !session.unload_if_idle().await.unwrap(),
+        "generation cancel leaves the draft and its hold intact"
+    );
+
+    let replaced = owner
+        .rpc("session.report.prepare", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert!(!session.unload_if_idle().await.unwrap());
+
+    let cancel_report = owner
+        .rpc(
+            "session.report.cancel",
+            json!({
+                "sessionId": id,
+                "reportId": replaced["reportId"],
+                "target": "report",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_report["cancelled"], true);
+    assert!(
+        session.unload_if_idle().await.unwrap(),
+        "cancelling the draft releases its Session hold"
+    );
+
+    drop(owner);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_methods_return_caller_required_without_a_live_client_connection() {
+    use dim_agent_capabilities::methods::SessionMethods;
+    use dim_app_server::methods::ManagementMethods;
+
+    let home = report_home();
+    let mut builder = report_builder(home.path());
+    defaults::mock_hosts(&mut builder);
+    let server = serve(
+        builder,
+        ServerConfig {
+            platform_home: Some(home.path().into()),
+            unix_path: Some(home.path().join("server.sock")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let management = server.service::<ManagementMethods>().unwrap();
+    let accepted = ManagementMethods::call(
+        &management,
+        "report.prepare".into(),
+        json!({}),
+        None,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    let error = accepted.reply.await.unwrap().unwrap_err();
+    let _ = accepted.settled.await;
+    assert_eq!(
+        error.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("caller_required")
+    );
+
+    let mut owner = connect(&server).await;
+    let created = owner
+        .rpc("session.create", json!({"cwd": home.path(), "tools":[]}))
+        .await
+        .unwrap();
+    let id = created["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let session_methods = session.session_service::<SessionMethods>().unwrap();
+    let accepted = SessionMethods::call(
+        &session_methods,
+        "session.report.prepare".into(),
+        json!({"sessionId": id}),
+        None,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    let session_error = accepted.reply.await.unwrap().unwrap_err();
+    let _ = accepted.settled.await;
+    assert_eq!(
+        session_error
+            .data
+            .as_ref()
+            .map(|data| data.app_error.as_str()),
+        Some("caller_required")
+    );
+
+    let invalid = owner.rpc("report.prepare", json!({})).await.unwrap_err();
+    assert_eq!(app_error(&invalid), Some("invalid_params"));
+
+    drop(owner);
+    server.shutdown();
+    server.join().await.unwrap();
+}
