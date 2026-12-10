@@ -2097,7 +2097,7 @@ fn acp_stdio_routes_modes_permissions_and_question_forms_through_native_owners()
                         "toolCall":{
                             "toolCallId":"[\"approval\",\"session\",\"child\",\"approval\",\"\"]",
                             "title":"Run command?",
-                            "kind":"other",
+                            "kind":"execute",
                             "status":"pending",
                             "rawInput":{"command":"echo test"},
                             "_meta":{"dim":{"tool":{"name":"exec"}}}
@@ -4495,7 +4495,12 @@ fn acp_stdio_approvals_name_mcp_sources_and_builtin_tools() {
     }
     assert_eq!(approvals.len(), 3, "{approvals:?}");
     for frame in &approvals {
-        assert_eq!(frame["params"]["toolCall"]["kind"], "other");
+        let kind = if frame["params"]["toolCall"]["_meta"]["dim"]["tool"]["name"] == "exec" {
+            "execute"
+        } else {
+            "other"
+        };
+        assert_eq!(frame["params"]["toolCall"]["kind"], kind);
         assert_eq!(frame["params"]["toolCall"]["status"], "pending");
         assert_eq!(frame["params"]["options"].as_array().unwrap().len(), 2);
     }
@@ -6074,6 +6079,379 @@ fn acp_stdio_names_each_tool_call_with_its_object_kind_and_location() {
 }
 
 #[test]
+fn acp_stdio_keeps_a_diff_for_whitespace_only_writes() {
+    let home = Home::new();
+    let cwd = fs::canonicalize(&home.0).unwrap();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(METHODS);
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(&history, json!({"events":[],"through":8,"nextAfter":8,"done":true}));
+        let submit = wire.read("session.submit");
+        let input = event(9,"input","input","message",json!({"submission_id":submit["params"]["submissionId"],"user":submit["params"]["user"],"mode":"queue"}));
+        wire.reply(&submit, json!({"event":input}));
+        let fact = |wire: &mut Wire, value: Value| wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":value}));
+        fact(wire, event(10,"start","turn","start",json!({"turn_id":"turn"})));
+        fact(wire, event(11,"consumed","input","consumed",json!({"input_id":"input"})));
+        fact(wire, event(12,"newline","step","tool-use",json!({"turn_id":"turn","request_id":"model","call":{"id":"newline","name":"write","input":{"path":"newline.txt","content":"\n"}}})));
+        fact(wire, event(13,"newline-done","step","tool-result",json!({"turn_id":"turn","request_id":"model","call_event_id":"newline","results":[{"call_id":"newline","result":{"content":"Wrote newline.txt","structuredContent":{"path":"newline.txt","bytesWritten":1,"revision":"r1","diff":"--- /dev/null\n+++ newline.txt\n@@ -0,0 +1 @@\n+\n"}}}]})));
+        fact(wire, event(14,"spaces","step","tool-use",json!({"turn_id":"turn","request_id":"model","call":{"id":"spaces","name":"write","input":{"path":"spaces.txt","content":"   "}}})));
+        fact(wire, event(15,"spaces-done","step","tool-result",json!({"turn_id":"turn","request_id":"model","call_event_id":"spaces","results":[{"call_id":"spaces","result":{"content":"Wrote spaces.txt","structuredContent":{"path":"spaces.txt","bytesWritten":3,"revision":"r1","diff":"--- /dev/null\n+++ spaces.txt\n@@ -0,0 +1 @@\n+   \n"}}}]})));
+        fact(wire, event(16,"end","turn","end",json!({"turn_id":"turn","status":"completed","reason":"end_turn"})));
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    peer.response(2);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"write blank files"}]}),
+    );
+    let response = peer.response(3);
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let updates: Vec<_> = peer
+        .updates
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| update["toolCallId"].is_string())
+        .collect();
+    let id = |name: &str| json!(["main", "model", name]).to_string();
+    let result = |name: &str| {
+        updates
+            .iter()
+            .find(|update| {
+                update["toolCallId"] == json!(id(name)) && update["status"] == "completed"
+            })
+            .unwrap_or_else(|| panic!("no result for {name}: {updates:?}"))
+    };
+    assert_eq!(
+        result("newline")["content"],
+        json!([
+            {"type":"diff","path":cwd.join("newline.txt").to_str().unwrap(),"newText":"\n"},
+            {"type":"content","content":{"type":"text","text":"Wrote newline.txt"}}
+        ]),
+        "a newline-only write keeps its diff"
+    );
+    assert_eq!(
+        result("spaces")["content"],
+        json!([
+            {"type":"diff","path":cwd.join("spaces.txt").to_str().unwrap(),"newText":"   "},
+            {"type":"content","content":{"type":"text","text":"Wrote spaces.txt"}}
+        ]),
+        "a space-only write keeps its diff"
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
+    let home = Home::new();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(METHODS);
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(&history, json!({"events":[],"through":8,"nextAfter":8,"done":true}));
+        let submit = wire.read("session.submit");
+        let input = event(9,"input","input","message",json!({"submission_id":submit["params"]["submissionId"],"user":submit["params"]["user"],"mode":"queue"}));
+        wire.reply(&submit, json!({"event":input}));
+        let fact = |wire: &mut Wire, value: Value| wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":value}));
+        fact(wire, event(10,"start","turn","start",json!({"turn_id":"turn"})));
+        fact(wire, event(11,"consumed","input","consumed",json!({"input_id":"input"})));
+        let calls = [
+            ("agent", "agent", json!({"action":"request","title":"Review parser","prompt":"Review the parser","agentId":"reviewer"}), Value::Null),
+            ("skill", "skill", json!({"skill_name":"test-audit"}), Value::Null),
+            ("skill-multiline", "skill", json!({"skill_name":"test-audit\nreview"}), Value::Null),
+            ("codemode", "codemode", json!({"title":"Check the CLI","code":"return 1"}), Value::Null),
+            ("wait", "wait", json!({"taskId":"task-1"}), Value::Null),
+            ("exec_stop", "exec_stop", json!({"taskId":"task-2"}), Value::Null),
+            ("schedule", "schedule", json!({"action":"create","job":{"name":"nightly","schedule":{"every_minutes":30}}}), Value::Null),
+            ("goal_update", "goal_update", json!({"status":"completed","summary":"done"}), Value::Null),
+            ("recall", "recall", json!({"about":"parser"}), Value::Null),
+            ("recall-multiline", "recall", json!({"about":"parser\ntypes"}), Value::Null),
+            ("mcp_ops_disk_usage_h0123456789ab", "mcp_ops_disk_usage_h0123456789ab", json!({}), json!({"serverId":"ops","toolName":"disk_usage"})),
+            ("mcp_docs_lookup_item_hfedcba987654", "mcp_docs_lookup_item_hfedcba987654", json!({}), json!({"serverId":"docs","toolName":"lookup/item"})),
+            ("mcp_offline_tool_habcdef123456", "mcp_offline_tool_habcdef123456", json!({}), Value::Null),
+            ("mcp_colon_my_server_tool_h000000000001", "mcp_colon_my_server_tool_h000000000001", json!({}), json!({"serverId":"temporary:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:my:server","toolName":"disk_usage"})),
+            ("mcp_temporary_like_server_tool_h000000000002", "mcp_temporary_like_server_tool_h000000000002", json!({}), json!({"serverId":"temporary:a:b","toolName":"disk_usage"})),
+            ("exec", "exec", json!({"command":"echo blank","title":"   "}), Value::Null),
+            ("codemode-blank", "codemode", json!({"title":" \n ","code":"return 1"}), Value::Null),
+            ("agent-blank", "agent", json!({"action":"request","title":" \n ","prompt":"Review"}), Value::Null),
+            ("read-spaces", "read", json!({"path":" src/parser.rs "}), Value::Null),
+            ("read-blank-path", "read", json!({"path":"   "}), Value::Null),
+            ("web-fetch-spaces", "web_fetch", json!({"url":" https://example.com/page "}), Value::Null),
+            ("exec-spaces", "exec", json!({"command":"  echo spaced  ","title":"   "}), Value::Null),
+            ("exec-blank-command", "exec", json!({"command":"   "}), Value::Null),
+        ];
+        for (index, (id, name, input, mcp)) in calls.iter().enumerate() {
+            let sequence = 12 + index as u64;
+            let mut call = json!({"id":id,"name":name,"input":input});
+            if !mcp.is_null() {
+                call["mcp"] = mcp.clone();
+            }
+            fact(wire, event(sequence, id, "step", "tool-use", json!({"turn_id":"turn","request_id":"model","call":call})));
+        }
+        let end = 12 + calls.len() as u64;
+        fact(wire, event(end, "end", "turn", "end", json!({"turn_id":"turn","status":"completed","reason":"end_turn"})));
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    peer.response(2);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"title every tool"}]}),
+    );
+    let response = peer.response(3);
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let updates: Vec<_> = peer
+        .updates
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| update["toolCallId"].is_string())
+        .collect();
+    let id = |name: &str| json!(["main", "model", name]).to_string();
+    let announced = |name: &str| {
+        updates
+            .iter()
+            .find(|update| {
+                update["toolCallId"] == json!(id(name)) && update["rawInput"].is_object()
+            })
+            .unwrap_or_else(|| panic!("no announced call for {name}: {updates:?}"))
+    };
+    assert_eq!(announced("agent")["title"], "Review parser · reviewer");
+    assert_eq!(announced("skill")["title"], "Skill: test-audit");
+    assert_eq!(
+        announced("skill-multiline")["title"],
+        "Skill: test-audit review",
+        "a skill name with a newline stays on one line"
+    );
+    assert_eq!(announced("codemode")["title"], "Check the CLI");
+    assert_eq!(announced("codemode")["kind"], "execute");
+    assert_eq!(announced("wait")["title"], "Wait for task task-1");
+    assert_eq!(announced("exec_stop")["title"], "Stop task task-2");
+    assert_eq!(announced("schedule")["title"], "Create schedule nightly");
+    assert_eq!(
+        announced("goal_update")["title"],
+        "Update goal to completed"
+    );
+    assert_eq!(announced("recall")["title"], "Recall parser");
+    assert_eq!(
+        announced("recall-multiline")["title"],
+        "Recall parser types",
+        "a recall topic with a newline stays on one line"
+    );
+    assert_eq!(
+        announced("mcp_ops_disk_usage_h0123456789ab")["title"],
+        "ops/disk_usage"
+    );
+    assert_eq!(
+        announced("mcp_ops_disk_usage_h0123456789ab")["kind"],
+        "other"
+    );
+    assert_eq!(
+        announced("mcp_docs_lookup_item_hfedcba987654")["title"],
+        "docs/lookup/item"
+    );
+    assert_eq!(
+        announced("mcp_docs_lookup_item_hfedcba987654")["kind"],
+        "other"
+    );
+    assert_eq!(
+        announced("mcp_offline_tool_habcdef123456")["title"],
+        "mcp_offline_tool_habcdef123456",
+        "a call without MCP identity keeps the name it was announced with"
+    );
+    assert_eq!(
+        announced("mcp_colon_my_server_tool_h000000000001")["title"],
+        "my:server/disk_usage"
+    );
+    assert_eq!(
+        announced("mcp_temporary_like_server_tool_h000000000002")["title"],
+        "temporary:a:b/disk_usage"
+    );
+    assert_eq!(announced("exec")["title"], "echo blank");
+    assert_eq!(announced("exec")["kind"], "execute");
+    assert_eq!(announced("codemode-blank")["title"], "Run code");
+    assert_eq!(announced("agent-blank")["title"], "request");
+    assert_eq!(
+        announced("read-spaces")["title"],
+        "Read  src/parser.rs ",
+        "a read path keeps its surrounding spaces"
+    );
+    assert_eq!(
+        announced("read-blank-path")["title"],
+        "read",
+        "a blank read path is absent"
+    );
+    assert_eq!(
+        announced("web-fetch-spaces")["title"],
+        " https://example.com/page ",
+        "a fetch URL keeps its surrounding spaces"
+    );
+    assert_eq!(
+        announced("exec-spaces")["title"],
+        "echo spaced",
+        "a blank exec title falls back to the command"
+    );
+    assert_eq!(
+        announced("exec-blank-command")["title"],
+        "exec",
+        "a blank command is absent, so the exec title falls back to the name"
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_permission_requests_name_the_tool_title_kind_and_location() {
+    let home = Home::new();
+    let cwd = fs::canonicalize(&home.0).unwrap();
+    let daemon = home.daemon(move |wire| {
+        let mut methods = METHODS.to_vec();
+        methods.push("session.collaboration.approval.get");
+        wire.hello(&methods);
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(&history, json!({"events":[],"through":8,"nextAfter":8,"done":true}));
+        let submit = wire.read("session.submit");
+        let input = event(9,"input","input","message",json!({"submission_id":submit["params"]["submissionId"],"user":submit["params"]["user"],"mode":"queue"}));
+        wire.reply(&submit, json!({"event":input}));
+        let fact = |wire: &mut Wire, value: Value| wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":value}));
+        fact(wire, event(10,"start","turn","start",json!({"turn_id":"turn"})));
+        fact(wire, event(11,"consumed","input","consumed",json!({"input_id":"input"})));
+        let approval = |wire: &mut Wire, request: &str, call: Value, reason: &str| {
+            wire.notice("approval.request", json!({"sessionId":"session","branchId":"main","requestId":request,"call":call,"reason":reason}));
+            let response = wire.read("approval.respond");
+            assert_eq!(response["params"]["decision"], "deny");
+            wire.reply(&response, json!({}));
+            wire.notice("approval.resolved", json!({"sessionId":"session","branchId":"main","requestId":request,"decision":"deny"}));
+        };
+        approval(wire, "exec-title", json!({"name":"exec","input":{"command":"echo test","title":"Run tests"}}), "Run command?");
+        approval(wire, "read", json!({"name":"read","input":{"path":"src/parser.rs","offset":42,"limit":20}}), "Read file?");
+        approval(wire, "edit", json!({"name":"edit","input":{"path":"src/parser.rs"}}), "Edit file?");
+        approval(wire, "exec-reason", json!({"name":"exec","input":{"command":"echo test"}}), "Run command?");
+        wire.notice("approval.request", json!({"sessionId":"session","branchId":"review","requestId":"member","call":{"name":"member_approval_allow","input":{"approvalId":"route"}},"reason":"Leader admission"}));
+        let detail = wire.read("session.collaboration.approval.get");
+        assert_eq!(detail["params"], json!({"sessionId":"session","branchId":"review","requestId":"member"}));
+        wire.reply(&detail, json!({"state":"pending","approvalId":"route","descriptor":{"delegationId":"delegation","member":{"agentId":"reviewer","sessionId":"member","branchId":"main"},"requestId":"original","call":{"name":"exec","input":{"command":"cargo test original action"}},"reason":"Member process request"}}));
+        let response = wire.read("approval.respond");
+        assert_eq!(response["params"]["decision"], "deny");
+        wire.reply(&response, json!({}));
+        wire.notice("approval.resolved", json!({"sessionId":"session","branchId":"review","requestId":"member","decision":"deny"}));
+        wire.notice("approval.request", json!({"sessionId":"session","branchId":"review","requestId":"member-error","call":{"name":"member_approval_allow","input":{"approvalId":"route"}},"reason":"Leader admission"}));
+        let detail = wire.read("session.collaboration.approval.get");
+        wire.send(json!({"jsonrpc":"2.0","id":detail["id"],"error":{"code":-32000,"message":"Details unavailable","data":{"appError":"service_reloading"}}}));
+        let response = wire.read("approval.respond");
+        assert_eq!(response["params"]["decision"], "deny");
+        wire.reply(&response, json!({}));
+        wire.notice("approval.resolved", json!({"sessionId":"session","branchId":"review","requestId":"member-error","decision":"deny"}));
+        fact(wire, event(12,"end","turn","end",json!({"turn_id":"turn","status":"completed","reason":"end_turn"})));
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    peer.response(2);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"ask for approval"}]}),
+    );
+    let mut approvals = Vec::new();
+    loop {
+        let frame = peer.frame();
+        match frame["method"].as_str() {
+            Some("session/request_permission") => {
+                approvals.push(frame.clone());
+                peer.answer(
+                    &frame,
+                    json!({"outcome":{"outcome":"selected","optionId":"reject_once"}}),
+                );
+            }
+            Some("session/update") => peer.updates.push(frame),
+            Some("$/cancel_request") => {}
+            _ => {
+                assert_eq!(frame["id"], 3, "{frame}");
+                assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                break;
+            }
+        }
+    }
+    assert_eq!(approvals.len(), 6, "{approvals:?}");
+    let titled = approvals
+        .iter()
+        .find(|frame| frame["params"]["toolCall"]["title"] == "Run tests")
+        .expect("the titled exec approval");
+    assert_eq!(titled["params"]["toolCall"]["kind"], "execute");
+    assert!(
+        titled["params"]["toolCall"].get("locations").is_none()
+            || titled["params"]["toolCall"]["locations"] == json!([])
+    );
+    let path = cwd.join("src/parser.rs").to_str().unwrap().to_owned();
+    let read = approvals
+        .iter()
+        .find(|frame| frame["params"]["toolCall"]["title"] == "Read src/parser.rs:42-61")
+        .expect("the read approval");
+    assert_eq!(read["params"]["toolCall"]["kind"], "read");
+    assert_eq!(
+        read["params"]["toolCall"]["locations"],
+        json!([{"path":path,"line":42}])
+    );
+    let edit = approvals
+        .iter()
+        .find(|frame| frame["params"]["toolCall"]["title"] == "Edit src/parser.rs")
+        .expect("the edit approval");
+    assert_eq!(edit["params"]["toolCall"]["kind"], "edit");
+    assert_eq!(
+        edit["params"]["toolCall"]["locations"],
+        json!([{"path":path}])
+    );
+    let reason = approvals
+        .iter()
+        .find(|frame| frame["params"]["toolCall"]["title"] == "Run command?")
+        .expect("the untitled exec approval");
+    assert_eq!(reason["params"]["toolCall"]["kind"], "execute");
+    let member = approvals
+        .iter()
+        .find(|frame| {
+            frame["params"]["toolCall"]["rawInput"]
+                .get("member")
+                .is_some()
+        })
+        .expect("the member approval");
+    assert!(
+        member["params"]["toolCall"]["title"]
+            .as_str()
+            .unwrap()
+            .contains("review / reviewer / main: exec")
+    );
+    assert_eq!(member["params"]["toolCall"]["kind"], "execute");
+    let failed = approvals
+        .iter()
+        .find(|frame| {
+            frame["params"]["toolCall"]["title"]
+                .as_str()
+                .is_some_and(|title| title.contains("Cannot review"))
+        })
+        .expect("the failed member approval");
+    assert_eq!(failed["params"]["toolCall"]["kind"], "other");
+    assert_eq!(failed["params"]["options"].as_array().unwrap().len(), 1);
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
 fn acp_stdio_names_its_own_temporary_mcp_approval() {
     let home = Home::new();
     let _daemon = OwnedDaemon(home.0.join("rust/daemon.sock"));
@@ -6176,6 +6554,122 @@ fn acp_stdio_names_its_own_temporary_mcp_approval() {
     assert!(
         tool(user)["mcp"].get("owner").is_none(),
         "a configured entry carries no owner: {user}"
+    );
+    peer.close();
+}
+
+#[test]
+fn acp_stdio_titles_keep_the_real_mcp_server_and_tool_names() {
+    let home = Home::new();
+    let _daemon = OwnedDaemon(home.0.join("rust/daemon.sock"));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mcp = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let mcp_address = mcp.local_addr().unwrap();
+    let model = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let model_address = model.local_addr().unwrap();
+    let (listed, listed_rx) = mpsc::channel();
+    runtime.spawn(serve_mcp(mcp, listed));
+    runtime.spawn(serve_model(model));
+    let document =
+        json!({"mcpServers":{"docs":{"type":"http","url":format!("http://{mcp_address}/docs")}}})
+            .to_string();
+    fs::write(home.0.join("rust/mcp.json"), &document).unwrap();
+    let config = home.0.join("model.json");
+    fs::write(&config, json!({"defaultModel":{"providerId":"local","modelId":"fixture-model"},"providers":[{"id":"local","kind":"openai-compatible","baseUrl":format!("http://{model_address}/v1"),"models":[{"id":"fixture-model","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":256}}]}]}).to_string()).unwrap();
+    let mut command = home.command();
+    command
+        .args(["acp", "--model-config", config.to_str().unwrap()])
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .env_remove("RUST_LOG");
+    let mut peer = Peer::spawn(&mut command);
+    peer.initialize();
+    peer.send(2,"session/new",json!({"cwd":home.0,"mcpServers":[{"name":"ops","type":"http","url":format!("http://{mcp_address}/ops"),"headers":[]}]}));
+    let created = peer.response(2);
+    assert!(created.get("error").is_none(), "{created}");
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let mut listed = Vec::new();
+    while !(listed.iter().any(|path| path == "/ops") && listed.iter().any(|path| path == "/docs")) {
+        listed.push(listed_rx.recv_timeout(PATIENCE).unwrap());
+    }
+    peer.send(
+        3,
+        "session/set_mode",
+        json!({"sessionId":id,"modeId":"workspace-write"}),
+    );
+    let mode = peer.response(3);
+    assert!(mode.get("error").is_none(), "{mode}");
+    peer.send(
+        4,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Warm up"}]}),
+    );
+    assert_eq!(peer.response(4)["result"]["stopReason"], "end_turn");
+    peer.send(
+        5,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Run the tools"}]}),
+    );
+    let mut approvals = Vec::new();
+    loop {
+        let frame = peer.frame();
+        match frame["method"].as_str() {
+            Some("session/request_permission") => {
+                approvals.push(frame.clone());
+                peer.answer(
+                    &frame,
+                    json!({"outcome":{"outcome":"selected","optionId":"reject_once"}}),
+                );
+            }
+            Some("session/update") => peer.updates.push(frame),
+            Some("$/cancel_request") => {}
+            _ => {
+                assert_eq!(frame["id"], 5, "{frame}");
+                assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                break;
+            }
+        }
+    }
+    assert_eq!(approvals.len(), 3, "{approvals:?}");
+    let tool = |frame: &Value| frame["params"]["toolCall"]["_meta"]["dim"]["tool"].clone();
+    let temporary = approvals
+        .iter()
+        .find(|frame| tool(frame)["mcp"]["source"] == "temporary")
+        .expect("the temporary MCP tool asks");
+    assert_eq!(
+        temporary["params"]["toolCall"]["title"], "ops/disk_usage",
+        "{temporary}"
+    );
+    let user = approvals
+        .iter()
+        .find(|frame| tool(frame)["mcp"]["source"] == "user")
+        .expect("the configured MCP tool asks");
+    assert_eq!(
+        user["params"]["toolCall"]["title"], "docs/lookup/item",
+        "{user}"
+    );
+    let announced = |title: &str| {
+        peer.updates
+            .iter()
+            .any(|frame| frame["params"]["update"]["title"] == title)
+    };
+    assert!(
+        announced("ops/disk_usage"),
+        "the transcript names the temporary MCP tool: {:?}",
+        peer.updates
+    );
+    assert!(
+        announced("docs/lookup/item"),
+        "the transcript keeps the slash in the configured MCP tool name: {:?}",
+        peer.updates
     );
     peer.close();
 }

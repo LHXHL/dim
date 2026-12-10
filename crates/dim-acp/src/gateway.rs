@@ -2654,12 +2654,10 @@ impl Gateway {
             }
             "approval.request" => {
                 let approval: crate::interaction::Approval = decode_native(params)?;
-                if !matches!(
-                    self.sessions.get(&approval.session_id),
-                    Some(Slot::Ready(_))
-                ) {
-                    return Ok(());
-                }
+                let cwd = match self.sessions.get(&approval.session_id) {
+                    Some(Slot::Ready(session)) => session.cwd.clone(),
+                    _ => return Ok(()),
+                };
                 let key = crate::interaction::key(
                     "approval",
                     &approval.session_id,
@@ -2700,7 +2698,8 @@ impl Gateway {
                     Work::Answer {
                         key,
                         method: "approval.respond",
-                        args: crate::interaction::approval(cx, outbox, token, approval, rpc).await,
+                        args: crate::interaction::approval(cx, outbox, token, approval, cwd, rpc)
+                            .await,
                     }
                 });
             }

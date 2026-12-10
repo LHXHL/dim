@@ -14,14 +14,31 @@ assert(receipt && ['source', 'snapshot', 'promote', 'npm', 'mirror'].includes(mo
   'Usage: node scripts/check-alpha-registry.mjs RECEIPT source|snapshot|promote|npm|mirror [--apply|--dry-run]');
 assert(flag !== '--apply' || ['promote', 'mirror'].includes(mode), 'Only promotion and mirror sync write remote state');
 const state = JSON.parse(readFileSync(receipt));
-const wrapper = 'dimcode-alpha';
-/** The dist-tag a CI alpha holds until every package is verified; `promote` drops it and a repair reads it. */
-const stagingTag = 'alpha-staging';
+const versionChannel = (value) => {
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-(alpha|beta)\.(0|[1-9]\d*)$/.exec(value ?? '');
+  return match?.[4];
+};
+const inferredChannel = versionChannel(state.version);
+assert(state.version === undefined || state.version === null || inferredChannel !== undefined,
+  `Expected X.Y.Z-alpha.N or X.Y.Z-beta.N: ${state.version}`);
+assert(state.channel === undefined || state.channel === 'alpha' || state.channel === 'beta',
+  `Expected channel alpha or beta: ${state.channel}`);
+assert(state.channel === undefined || inferredChannel === undefined || state.channel === inferredChannel,
+  `Receipt channel ${state.channel} disagrees with version ${state.version}`);
+const channel = state.channel ?? inferredChannel ?? 'alpha';
+const isAlpha = channel === 'alpha';
+const wrapper = isAlpha ? 'dimcode-alpha' : 'dimcode';
+const otherWrapper = isAlpha ? 'dimcode' : 'dimcode-alpha';
+const stagingTag = `${channel}-staging`;
+const promotedTags = isAlpha ? ['alpha', 'latest'] : ['beta'];
+const installSpecs = isAlpha ? [wrapper, `${wrapper}@alpha`] : [`${wrapper}@beta`];
+const expectedBins = isAlpha ? ['dima'] : ['dim', 'dimcode'];
 const names = state.npmPackages?.map(({ name }) => name)
   ?? [...Object.keys(JSON.parse(readFileSync(new URL('../npm/package.json', import.meta.url))).optionalDependencies), wrapper];
 const upstream = 'https://registry.npmjs.org';
 const registry = mode === 'mirror' ? 'https://registry.npmmirror.com' : 'https://registry.npmjs.org';
-const alpha = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-alpha\.(0|[1-9]\d*)$/;
+const channelVersion = new RegExp(`^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)-${channel}\\.(0|[1-9]\\d*)$`);
+const MIN_BETA_VERSION = '0.6.0-beta.0';
 
 /**
  * A registry response whose body has already arrived, or null when the read
@@ -79,11 +96,12 @@ async function tags(name, deadline) {
 }
 
 const protectedTags = (name, values) => Object.fromEntries(Object.entries(values)
-  .filter(([tag]) => name === 'dimcode' || (name === wrapper ? !['latest', 'alpha', stagingTag].includes(tag) : tag !== 'alpha')));
+  .filter(([tag]) => name === otherWrapper
+    || (name === wrapper ? ![...promotedTags, stagingTag].includes(tag) : tag !== channel)));
 
 async function snapshot() {
   const deadline = Date.now() + settleMilliseconds;
-  const all = Object.fromEntries(await Promise.all(['dimcode', ...names].map(async name => [name, await tags(name, deadline)])));
+  const all = Object.fromEntries(await Promise.all([otherWrapper, ...names].map(async name => [name, await tags(name, deadline)])));
   state.npmPackages ??= names.map(name => ({ name }));
   state.protectedTags = Object.fromEntries(Object.entries(all).map(([name, values]) => [name, protectedTags(name, values)]));
   state.wrapperTags = all[wrapper];
@@ -101,7 +119,11 @@ async function checkProtectedTags() {
 function checkWrapper(metadata, version) {
   assert.equal(metadata.name, wrapper);
   assert.equal(metadata.version, version);
-  assert.deepEqual(Object.keys(metadata.bin), ['dima']);
+  assert.deepEqual(Object.keys(metadata.bin ?? {}).sort(), expectedBins);
+  if (!isAlpha) {
+    assert.equal(typeof metadata.bin.dim, 'string');
+    assert(metadata.bin.dim.length > 0 && metadata.bin.dimcode === metadata.bin.dim);
+  }
   assert.deepEqual(metadata.optionalDependencies, Object.fromEntries(names.filter(name => name !== wrapper).map(name => [name, version])));
 }
 
@@ -162,7 +184,8 @@ async function provenance(name, version, sourceCommit) {
  * which package the registry never served instead of only the version.
  */
 async function complete(version, sourceCommit) {
-  assert(alpha.test(version), `Expected X.Y.Z-alpha.N: ${version}`);
+  assert(channelVersion.test(version), `Expected X.Y.Z-${channel}.N: ${version}`);
+  if (!isAlpha) assert(compare(version, MIN_BETA_VERSION) >= 0, `Expected beta >= ${MIN_BETA_VERSION}: ${version}`);
   assert(/^[a-f0-9]{40}$/.test(sourceCommit), 'Invalid source commit');
   for (const name of names) {
     const outcome = await provenance(name, version, sourceCommit);
@@ -215,9 +238,9 @@ async function settledTags(name, expected, replaced = {}) {
 }
 
 function compare(left, right) {
-  assert(alpha.test(left) && alpha.test(right), `Unexpected nightly version: ${left}, ${right}`);
-  const a = left.match(alpha).slice(1).map(BigInt);
-  const b = right.match(alpha).slice(1).map(BigInt);
+  assert(channelVersion.test(left) && channelVersion.test(right), `Unexpected ${channel} version: ${left}, ${right}`);
+  const a = left.match(channelVersion).slice(1).map(BigInt);
+  const b = right.match(channelVersion).slice(1).map(BigInt);
   const index = a.findIndex((part, index) => part !== b[index]);
   return index === -1 ? 0 : a[index] < b[index] ? -1 : 1;
 }
@@ -229,11 +252,17 @@ function command(args, timeout = 120_000) {
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
 }
 
+const reusableCandidate = (version) => channelVersion.test(version)
+  && (isAlpha || compare(version, MIN_BETA_VERSION) >= 0);
+
 if (mode === 'snapshot' || mode === 'source') {
   await snapshot();
   if (mode === 'source') {
     assert(/^[a-f0-9]{40}$/.test(state.sourceCommit), 'Invalid source commit');
-    const candidates = [...new Set(['latest', 'alpha', stagingTag].map(tag => state.wrapperTags[tag]).filter(Boolean))].sort(compare).reverse();
+    const candidates = [...new Set([...promotedTags, stagingTag].map(tag => state.wrapperTags[tag]).filter(Boolean))]
+      .filter(reusableCandidate)
+      .sort(compare)
+      .reverse();
     state.version = null;
     for (const version of candidates) {
       const { outcome, name } = await settle(version, state.sourceCommit, [UNSERVED, UNKNOWN]);
@@ -244,7 +273,7 @@ if (mode === 'snapshot' || mode === 'source') {
       assert(outcome === ABSENT || outcome === FOREIGN,
         `Cannot tell whether ${version} is reusable after ${settleMilliseconds} ms (${name}: ${outcome}); dispatch again instead of rebuilding`);
     }
-    console.log(state.version ? `Reuse ${state.version}; repair and acceptance are required before skipping the build.` : 'No complete nightly for this source; a new build is required.');
+    console.log(state.version ? `Reuse ${state.version}; repair and acceptance are required before skipping the build.` : `No complete ${channel} publication for this source; a new build is required.`);
   }
   writeFileSync(receipt, `${JSON.stringify(state, null, 2)}\n`);
 } else if (mode === 'promote') {
@@ -254,7 +283,7 @@ if (mode === 'snapshot' || mode === 'source') {
     `${name}@${state.version} is ${outcome} on ${upstream}, expected a complete publication from ${state.sourceCommit}`);
   await checkProtectedTags();
   const expected = await tags(wrapper);
-  for (const tag of ['latest', 'alpha']) {
+  for (const tag of promotedTags) {
     if (expected[tag] !== undefined) assert(compare(expected[tag], state.version) <= 0, `${tag} already points to newer ${expected[tag]}`);
     assert(expected[tag] === state.wrapperTags[tag] || expected[tag] === state.version, `Concurrent publication changed ${tag}`);
   }
@@ -263,32 +292,30 @@ if (mode === 'snapshot' || mode === 'source') {
     assert.equal(staging, state.version, `Concurrent publication changed ${stagingTag}: ${staging} is not ${state.version}`);
   }
   const replaced = {};
-  try {
-    for (const tag of ['alpha', 'latest']) {
-      const current = await settledTags(wrapper, expected, replaced);
-      if (current[tag] === state.version) continue;
-      if (flag !== '--apply') {
-        console.log(`Would set ${wrapper}@${state.version} ${tag}; no registry write performed.`);
-        continue;
-      }
-      command(['dist-tag', 'add', `${wrapper}@${state.version}`, tag, '--registry', upstream]);
-      replaced[tag] = current[tag];
-      expected[tag] = state.version;
-      await settledTags(wrapper, expected, replaced);
+  for (const tag of promotedTags) {
+    const current = await settledTags(wrapper, expected, replaced);
+    if (current[tag] === state.version) continue;
+    if (flag !== '--apply') {
+      console.log(`Would set ${wrapper}@${state.version} ${tag}; no registry write performed.`);
+      continue;
     }
-  } finally {
-    if (staging !== undefined) {
-      if (flag !== '--apply') {
-        console.log(`Would drop ${wrapper}@${stagingTag}; no registry write performed.`);
-      } else {
-        command(['dist-tag', 'rm', wrapper, stagingTag, '--registry', upstream]);
-      }
-    }
+    command(['dist-tag', 'add', `${wrapper}@${state.version}`, tag, '--registry', upstream]);
+    replaced[tag] = current[tag];
+    expected[tag] = state.version;
   }
   await checkProtectedTags();
+  if (flag === '--apply') await settledTags(wrapper, expected, replaced);
+  if (staging !== undefined) {
+    if (flag !== '--apply') {
+      console.log(`Would drop ${wrapper}@${stagingTag}; no registry write performed.`);
+    } else {
+      command(['dist-tag', 'rm', wrapper, stagingTag, '--registry', upstream]);
+    }
+  }
 } else {
   const { version } = state;
-  assert(alpha.test(version), 'Expected X.Y.Z-alpha.N');
+  assert(channelVersion.test(version), `Expected X.Y.Z-${channel}.N`);
+  if (!isAlpha) assert(compare(version, MIN_BETA_VERSION) >= 0, `Expected beta >= ${MIN_BETA_VERSION}: ${version}`);
   if (mode === 'mirror' && flag === '--apply') {
     for (const name of names) {
       const response = await fetch(`${registry}/-/package/${name}/syncs`, {
@@ -300,8 +327,8 @@ if (mode === 'snapshot' || mode === 'source') {
       assert(response.ok && (await response.json()).ok, `Mirror sync failed for ${name} (HTTP ${response.status})`);
     }
   }
-  const refs = names.flatMap(name => name === wrapper ? ['latest', 'alpha'].map(tag => [name, tag])
-    : (mode === 'npm' ? [[name, version], [name, 'alpha']] : [[name, version]]));
+  const refs = names.flatMap(name => name === wrapper ? promotedTags.map(tag => [name, tag])
+    : (mode === 'npm' ? [[name, version], [name, channel]] : [[name, version]]));
   const pending = new Set(refs);
   const deadline = Date.now() + (flag === '--dry-run' ? 0 : settleMilliseconds);
   while (pending.size) {
@@ -330,7 +357,7 @@ if (mode === 'snapshot' || mode === 'source') {
     }
   }
   await checkProtectedTags();
-  for (const spec of [wrapper, `${wrapper}@alpha`]) {
+  for (const spec of installSpecs) {
     const temporary = mkdtempSync(path.join(os.tmpdir(), 'dim-nightly-install-'));
     try {
       const prefix = path.join(temporary, 'prefix');
@@ -338,18 +365,20 @@ if (mode === 'snapshot' || mode === 'source') {
         '--ignore-scripts', '--no-audit', '--no-fund', '--registry', registry, spec], 300_000);
       const metadata = JSON.parse(readFileSync(path.join(prefix, 'lib/node_modules', wrapper, 'package.json')));
       checkWrapper(metadata, version);
-      const binary = spawnSync(path.join(prefix, 'bin/dima'), ['--version'], {
-        encoding: 'utf8', timeout: 30_000, env: { ...process.env, DIMCODE_HOME: path.join(temporary, 'home') },
-      });
-      assert.ifError(binary.error);
-      assert.equal(binary.status, 0, binary.stderr);
-      assert.equal(binary.stdout.trim(), `dimcode ${version}`);
-      console.log(`Installed ${spec} from ${registry}: ${binary.stdout.trim()}`);
+      for (const binName of expectedBins) {
+        const binary = spawnSync(path.join(prefix, 'bin', binName), ['--version'], {
+          encoding: 'utf8', timeout: 30_000, env: { ...process.env, DIMCODE_HOME: path.join(temporary, 'home') },
+        });
+        assert.ifError(binary.error);
+        assert.equal(binary.status, 0, binary.stderr);
+        assert.equal(binary.stdout.trim(), `dimcode ${version}`);
+        console.log(`Installed ${spec} (${binName}) from ${registry}: ${binary.stdout.trim()}`);
+      }
     } finally {
       rmSync(temporary, { recursive: true, force: true });
     }
   }
   const finalTags = await json(`${registry}/-/package/${wrapper}/dist-tags`);
-  for (const tag of ['latest', 'alpha']) assert.equal(finalTags[tag], version, `${tag} changed during installation`);
+  for (const tag of promotedTags) assert.equal(finalTags[tag], version, `${tag} changed during installation`);
   await checkProtectedTags();
 }
