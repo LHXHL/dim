@@ -239,6 +239,9 @@ impl QueueState {
         decisions
     }
     fn withdraw(&mut self, id: &str, steer: Option<InputMessageData>) -> Vec<Decision> {
+        if self.ending && steer.is_some() {
+            return Vec::new();
+        }
         match self.entries.iter().position(|entry| {
             entry.id == id && !matches!(entry.kind, EntryKind::Input { released: true, .. })
         }) {
@@ -265,6 +268,9 @@ impl QueueState {
         vec![Decision::Apply(entry.id.clone(), mode)]
     }
     fn held_queue_suffix(&self, id: &str) -> Option<Vec<(String, u64)>> {
+        if self.ending {
+            return None;
+        }
         let index = self.entries.iter().position(|entry| {
             entry.id == id
                 && matches!(
