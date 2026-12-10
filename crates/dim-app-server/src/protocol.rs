@@ -540,6 +540,8 @@ pub struct Create {
     pub tool_mode: Option<dim_agent_runtime::ToolMode>,
     #[serde(default, deserialize_with = "optional_worktree")]
     pub worktree: Option<CreateWorktree>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub launch_id: Option<String>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
