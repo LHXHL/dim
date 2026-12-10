@@ -200,6 +200,7 @@ async fn retries_return_the_same_session(postgres: Option<PathBuf>) {
     let third = reconnected.rpc("session.create", request(&cwd, &key)).await;
     assert_ok(&third);
     assert_same_creation(&third["result"], &first);
+    assert_eq!(catalog_count(&mut reconnected, &cwd).await, 1);
 
     drop(client);
     let agent = server.agent().unwrap();
@@ -224,6 +225,7 @@ async fn retries_return_the_same_session(postgres: Option<PathBuf>) {
     let fifth = restarted.rpc("session.create", request(&cwd, &key)).await;
     assert_ok(&fifth);
     assert_same_creation(&fifth["result"], &first);
+    assert_eq!(catalog_count(&mut restarted, &cwd).await, 1);
     assert!(
         server.agent().unwrap().get_session(&session_id).is_none(),
         "a retry after restart must not load the Session"
@@ -608,6 +610,7 @@ async fn startup_retries_and_secret_digests(postgres: Option<PathBuf>) {
     let retried = client.rpc("session.create", request.clone()).await;
     assert_ok(&retried);
     assert_same_creation(&retried["result"], &first);
+    assert_eq!(catalog_count(&mut client, &cwd).await, 1);
     let mut changed = request.clone();
     changed["startup"]["contextWindow"] = json!(32000);
     let conflict = client.rpc("session.create", changed).await;
