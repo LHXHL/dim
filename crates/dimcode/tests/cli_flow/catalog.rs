@@ -1090,7 +1090,7 @@ fn tui_resume_deletes_the_shown_session_and_returns_home() {
         let mut terminal = Terminal::resume_tui(command);
         terminal.until("test / model");
         terminal.write(b"draft before the delete");
-        terminal.write(b"\x0f");
+        terminal.write(b"\x10");
         terminal.write(b"resume\r");
         terminal.until("Shown session");
         terminal.write(b"\x18");

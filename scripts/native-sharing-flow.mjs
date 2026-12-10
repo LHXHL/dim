@@ -1128,7 +1128,7 @@ test('account device lifecycle isolates two active computers', {
         waitForComposer: true, cols: 110, rows: 40,
       });
       async function computers() {
-        term.key('C-o');
+        term.key('C-p');
         await term.waitFor(/Commands|Suggestions|Command Palette/);
         term.send('devices');
         term.key('Enter');

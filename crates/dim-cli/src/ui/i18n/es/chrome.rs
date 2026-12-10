@@ -488,8 +488,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thought" => "Pensado",
         "Thought for {duration}" => "Pensó {duration}",
         "Welcome to DIM {version}!" => "¡Bienvenido a DIM {version}!",
-        "Type / for commands · Ctrl+O for the palette" => {
-            "Escribe / para comandos · Ctrl+O paleta"
+        "Type / for commands · Ctrl+P for the palette" => {
+            "Escribe / para comandos · Ctrl+P paleta"
         }
         "Workspace" => "Área de trabajo",
         "Git branch" => "Rama de Git",
@@ -749,9 +749,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Empty draft: {keys} steer first queued" => {
             "Borrador vacío: {keys} dirige la primera de la cola a la ejecución"
         }
-        "Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O comandos · Esc interrumpir, los mensajes en cola vuelven · Shift+← editar la última en cola"
+        "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+P comandos · Ctrl+O expandir o contraer herramientas y pensamiento · Esc interrumpir, los mensajes en cola vuelven · Shift+← editar la última en cola"
         }
+        "Reading file" => "Leyendo archivo",
+        "Searching" => "Buscando",
+        "Editing file" => "Editando archivo",
+        "Running command" => "Ejecutando comando",
+        "Running tool" => "Ejecutando herramienta",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter interrumpe y envía ya: el borrador y todos los mensajes retenidos como uno solo"
         }

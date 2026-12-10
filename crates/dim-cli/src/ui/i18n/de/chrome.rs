@@ -488,7 +488,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thought" => "Gedacht",
         "Thought for {duration}" => "{duration} nachgedacht",
         "Welcome to DIM {version}!" => "Willkommen bei DIM {version}!",
-        "Type / for commands · Ctrl+O for the palette" => "/ Befehle · Ctrl+O Palette",
+        "Type / for commands · Ctrl+P for the palette" => "/ Befehle · Ctrl+P Palette",
         "Workspace" => "Workspace",
         "Git branch" => "Git-Branch",
         "Bye!" => "Tschüss!",
@@ -745,9 +745,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Empty draft: {keys} steer first queued" => {
             "Leerer Entwurf: {keys} steuert mit der ersten Nachricht in der Warteschlange"
         }
-        "Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O Befehle · Esc unterbrechen, eingereihte Nachrichten kommen zurück · Shift+← letzte eingereihte bearbeiten"
+        "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+P Befehle · Ctrl+O Werkzeuge und Denken aus- oder einklappen · Esc unterbrechen, eingereihte Nachrichten kommen zurück · Shift+← letzte eingereihte bearbeiten"
         }
+        "Reading file" => "Datei wird gelesen",
+        "Searching" => "Suche läuft",
+        "Editing file" => "Datei wird bearbeitet",
+        "Running command" => "Befehl wird ausgeführt",
+        "Running tool" => "Werkzeug wird ausgeführt",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter sofort senden: Entwurf und alle zurückgehaltenen Nachrichten als eine Nachricht"
         }

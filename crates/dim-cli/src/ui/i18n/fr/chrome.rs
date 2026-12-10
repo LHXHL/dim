@@ -482,8 +482,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thought" => "Réflexion",
         "Thought for {duration}" => "Réflexion de {duration}",
         "Welcome to DIM {version}!" => "Bienvenue dans DIM {version}!",
-        "Type / for commands · Ctrl+O for the palette" => {
-            "Tapez / pour les commandes · Ctrl+O pour la palette"
+        "Type / for commands · Ctrl+P for the palette" => {
+            "Tapez / pour les commandes · Ctrl+P pour la palette"
         }
         "Workspace" => "Espace de travail",
         "Git branch" => "Branche Git",
@@ -741,9 +741,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Empty draft: {keys} steer first queued" => {
             "Brouillon vide : {keys} transmet le premier message en attente à l’exécution"
         }
-        "Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O commandes · Esc interrompre, les messages en file reviennent · Shift+← modifier la dernière en file"
+        "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+P commandes · Ctrl+O déplier ou replier outils et réflexion · Esc interrompre, les messages en file reviennent · Shift+← modifier la dernière en file"
         }
+        "Reading file" => "Lecture du fichier",
+        "Searching" => "Recherche en cours",
+        "Editing file" => "Modification du fichier",
+        "Running command" => "Commande en cours",
+        "Running tool" => "Outil en cours",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter interrompt et envoie aussitôt : le brouillon et tous les messages retenus en un seul"
         }

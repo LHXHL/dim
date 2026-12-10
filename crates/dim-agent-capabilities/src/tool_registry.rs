@@ -1476,8 +1476,8 @@ pub(crate) fn source_key_matches(key: &str, server: &str) -> bool {
 }
 
 fn temporary_source_key(server: &str) -> Option<String> {
-    let (uuid, _) = server.strip_prefix("temporary:")?.split_once(':')?;
-    let id = uuid::Uuid::parse_str(uuid).ok()?;
+    let (binding, _) = temporary_mcp_server(server)?;
+    let id = uuid::Uuid::parse_str(binding).ok()?;
     Some(format!("temporary_mcp_{}:{}", id.simple(), server))
 }
 
@@ -1485,7 +1485,7 @@ pub(crate) fn minted_for_source(key: &str, server: &str, original: &str) -> Opti
     if key == format!("mcp:{server}") {
         return Some(crate::mcp_names::mint(server, server, original));
     }
-    let (_, display) = server.strip_prefix("temporary:")?.split_once(':')?;
+    let (_, display) = temporary_mcp_server(server)?;
     Some(crate::mcp_names::mint(display, server, original))
 }
 

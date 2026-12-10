@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::model::view::{MemberCard, MemberConversationState, MemberTarget, TaskKind, ViewRow};
+use crate::model::view::{
+    MemberCard, MemberConversationState, MemberTarget, RowKind, TaskKind, ViewRow,
+};
 use crate::ui::i18n::{t, tf};
 use crate::ui::text::{DONE_MARK, FAILED_MARK, RUNNING_MARK, SHELL_MARK, display_width};
 use crate::ui::theme::Palette;
@@ -955,7 +957,7 @@ fn classify(call: Call<'_>) -> Item<'_> {
             let detail = call.string("skill_name").unwrap_or("").to_owned();
             explore(call, ExploreKind::Skill, "Read skill", detail)
         }
-        "exec" | "bash" => {
+        "exec" | "execute" | "bash" => {
             let command = call.string("command").unwrap_or("").to_owned();
             let output = call.exit_code.filter(|code| *code != 0).and_then(|code| {
                 let note = format!("Command exited with code {code}.");
@@ -1013,9 +1015,8 @@ fn explore_command(
     if command.contains(['|', '&', ';', '<', '>', '`', '$', '(', ')', '{', '}', '\n']) {
         return None;
     }
-    let mut words = command.split_whitespace();
-    let program = words.next().unwrap_or("");
-    let args: Vec<&str> = words.filter(|word| !word.starts_with('-')).collect();
+    let program = command.split_whitespace().next().unwrap_or("");
+    let args = command_args(command);
     match program {
         "ls" | "tree" | "find" | "fd" => {
             let listed = output_lines(result);
@@ -1044,6 +1045,29 @@ fn explore_command(
         )),
         _ => None,
     }
+}
+
+fn command_args(command: &str) -> Vec<&str> {
+    let mut words = command.split_whitespace();
+    let program = words.next().unwrap_or("");
+    let value_flags: &[&str] = match program {
+        "head" | "tail" => &["-n", "-c", "--lines", "--bytes"],
+        _ => &[],
+    };
+    let mut args = Vec::new();
+    let mut skip_value = false;
+    for word in words {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if word.starts_with('-') {
+            skip_value = value_flags.contains(&word);
+            continue;
+        }
+        args.push(word);
+    }
+    args
 }
 
 fn header_spans(items: &[&Item<'_>], sections: &[Section]) -> Vec<Span> {
@@ -1125,11 +1149,11 @@ fn phrase(key: PhraseKey, members: &[&Item<'_>]) -> Vec<Span> {
         PhraseKey::Search => format!("{} {}", verb("ran", "running"), counted(n, SEARCH)),
         PhraseKey::Skill => format!("{} {}", verb("read", "reading"), counted(n, SKILL)),
         PhraseKey::Explore => {
-            let files = members
+            let files = explore_file_count(members);
+            let pages = members
                 .iter()
-                .filter(|item| item.explore_kind() == Some(ExploreKind::File))
+                .filter(|item| item.explore_kind() == Some(ExploreKind::Page))
                 .count();
-            let pages = n - files;
             let items = match (files, pages) {
                 (0, pages) => counted(pages, WEB_PAGE),
                 (files, 0) => counted(files, FILE),
@@ -1176,32 +1200,111 @@ fn phrase(key: PhraseKey, members: &[&Item<'_>]) -> Vec<Span> {
     vec![span(text, Tone::Text)]
 }
 
+fn explore_file_paths(members: &[&Item<'_>]) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for item in members {
+        if item.explore_kind() != Some(ExploreKind::File) {
+            continue;
+        }
+        let call = item.call();
+        let path = call.path();
+        if !path.is_empty() {
+            if !paths.iter().any(|seen| seen.as_str() == path) {
+                paths.push(path.to_owned());
+            }
+        } else if matches!(call.name.as_str(), "exec" | "execute" | "bash") {
+            for arg in command_args(call.string("command").unwrap_or("")) {
+                if !paths.iter().any(|seen| seen.as_str() == arg) {
+                    paths.push(arg.to_owned());
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn explore_file_count(members: &[&Item<'_>]) -> usize {
+    let named = explore_file_paths(members).len();
+    let unnamed = members
+        .iter()
+        .filter(|item| item.explore_kind() == Some(ExploreKind::File))
+        .filter(|item| {
+            let call = item.call();
+            call.path().is_empty()
+                && (!matches!(call.name.as_str(), "exec" | "execute" | "bash")
+                    || command_args(call.string("command").unwrap_or("")).is_empty())
+        })
+        .count();
+    named + unnamed
+}
+
+fn explore_file_names(members: &[&Item<'_>]) -> Vec<String> {
+    let paths = explore_file_paths(members);
+    let bases: Vec<&str> = paths.iter().map(|path| base_name(path)).collect();
+    let mut names: Vec<String> = Vec::new();
+    for path in &paths {
+        let base = base_name(path);
+        let name = if bases.iter().filter(|seen| **seen == base).count() > 1 {
+            let parent = path.trim_end_matches('/').rsplit('/').nth(1).unwrap_or("");
+            if parent.is_empty() {
+                base.to_owned()
+            } else {
+                format!("{parent}/{base}")
+            }
+        } else {
+            base.to_owned()
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 fn explore_header(members: &[&Item<'_>]) -> Vec<Span> {
+    explore_spans(members, true)
+}
+
+fn explore_section_header(members: &[&Item<'_>]) -> Vec<Span> {
+    explore_spans(members, false)
+}
+
+fn explore_spans(members: &[&Item<'_>], names: bool) -> Vec<Span> {
     let count = |kind| {
         members
             .iter()
             .filter(|item| item.explore_kind() == Some(kind))
             .count()
     };
+    let files = explore_file_count(members);
     let parts: Vec<String> = [
-        (ExploreKind::File, FILE),
-        (ExploreKind::Page, WEB_PAGE),
-        (ExploreKind::Skill, SKILL),
-        (ExploreKind::Search, SEARCH),
+        (ExploreKind::File, FILE, files),
+        (ExploreKind::Page, WEB_PAGE, count(ExploreKind::Page)),
+        (ExploreKind::Skill, SKILL, count(ExploreKind::Skill)),
+        (ExploreKind::Search, SEARCH, count(ExploreKind::Search)),
     ]
     .into_iter()
-    .filter(|(kind, _)| count(*kind) > 0)
-    .map(|(kind, noun)| counted(count(kind), noun))
+    .filter(|(_, _, total)| *total > 0)
+    .map(|(_, noun, total)| counted(total, noun))
     .collect();
     let verb = if running(members) {
         "Exploring"
     } else {
         "Explored"
     };
-    vec![
+    let mut spans = vec![
         span(t(verb), Tone::Text),
         span(format!(" {}", parts.join(t(", "))), Tone::Muted),
-    ]
+    ];
+    if names {
+        let names = explore_file_names(members);
+        if !names.is_empty() {
+            spans.push(span(" (", Tone::Muted));
+            spans.extend(names.into_iter().map(|name| span(name, Tone::Path)));
+            spans.push(span(")", Tone::Muted));
+        }
+    }
+    spans
 }
 
 fn edit_header(members: &[&Item<'_>]) -> Vec<Span> {
@@ -1282,7 +1385,7 @@ fn append_section(
                 lines.push(header_line(
                     2,
                     state_mark(group_state(&states)),
-                    explore_header(&members),
+                    explore_section_header(&members),
                 ));
             }
             for item in &members {
@@ -2150,6 +2253,23 @@ fn capitalize(text: &str) -> String {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
+}
+
+pub fn activity_label(row: &ViewRow) -> Option<String> {
+    if row.kind != RowKind::ToolCall {
+        return None;
+    }
+    let call = Call::of(row);
+    if let Some(title) = call.title() {
+        return Some(title);
+    }
+    Some(match call.name.as_str() {
+        "read" => t("Reading file").to_owned(),
+        "grep" | "glob" | "websearch" | "web_search" => t("Searching").to_owned(),
+        "edit" | "write" => t("Editing file").to_owned(),
+        "exec" | "bash" | "execute" => t("Running command").to_owned(),
+        _ => t("Running tool").to_owned(),
+    })
 }
 
 pub fn render_group(group: &ToolGroup, width: usize, p: &Palette, spinner: &str) -> Vec<String> {

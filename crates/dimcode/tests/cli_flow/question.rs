@@ -965,7 +965,7 @@ fn tui_commands_run_over_a_pending_question() {
         terminal.write(b"/mcp list\r");
         terminal.until("No MCP server is configured.");
 
-        terminal.write(b"\x0f");
+        terminal.write(b"\x10");
         terminal.until(if fullscreen {
             "Command Palette"
         } else {
@@ -974,7 +974,7 @@ fn tui_commands_run_over_a_pending_question() {
         terminal.write(&[0x1b]);
         terminal.until("Review your answers");
 
-        terminal.write(b"\x0f");
+        terminal.write(b"\x10");
         terminal.write(b"permissions\r");
         terminal.until("Process isolation");
         terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");

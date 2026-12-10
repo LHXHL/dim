@@ -468,7 +468,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thought" => "Berpikir",
         "Thought for {duration}" => "Berpikir {duration}",
         "Welcome to DIM {version}!" => "Selamat datang di DIM {version}!",
-        "Type / for commands · Ctrl+O for the palette" => "Ketik / untuk perintah · Ctrl+O palet",
+        "Type / for commands · Ctrl+P for the palette" => "Ketik / untuk perintah · Ctrl+P palet",
         "Workspace" => "Workspace",
         "Git branch" => "Cabang Git",
         "Bye!" => "Sampai jumpa!",
@@ -725,9 +725,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Empty draft: {keys} steer first queued" => {
             "Draf kosong: {keys} mengirim antrean pertama ke proses yang sedang berjalan"
         }
-        "Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O perintah · Esc interupsi, pesan antrean kembali · Shift+← edit antrean terakhir"
+        "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+P perintah · Ctrl+O bentangkan atau lipat alat dan pemikiran · Esc interupsi, pesan antrean kembali · Shift+← edit antrean terakhir"
         }
+        "Reading file" => "Membaca file",
+        "Searching" => "Mencari",
+        "Editing file" => "Mengedit file",
+        "Running command" => "Menjalankan perintah",
+        "Running tool" => "Menjalankan alat",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter hentikan dan kirim sekarang: draf dan semua pesan tertahan sebagai satu pesan"
         }

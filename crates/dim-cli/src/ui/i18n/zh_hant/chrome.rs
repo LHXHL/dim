@@ -422,7 +422,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thought" => "已思考",
         "Thought for {duration}" => "已思考 {duration}",
         "Welcome to DIM {version}!" => "歡迎使用 DIM {version}！",
-        "Type / for commands · Ctrl+O for the palette" => "輸入 / 查看指令 · Ctrl+O 開啟命令面板",
+        "Type / for commands · Ctrl+P for the palette" => "輸入 / 查看指令 · Ctrl+P 開啟命令面板",
         "Workspace" => "工作區",
         "Git branch" => "Git 分支",
         "Bye!" => "再見！",
@@ -661,9 +661,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "執行中有草稿：Enter {default} · Ctrl+S {alternate}"
         }
         "Empty draft: {keys} steer first queued" => "草稿為空時按 {keys} steer 第一則佇列訊息",
-        "Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O 指令 · Esc 中斷，佇列訊息回到輸入框 · Shift+← 編輯最後一則佇列訊息"
+        "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+P 指令 · Ctrl+O 展開或收合工具與思考 · Esc 中斷，佇列訊息回到輸入框 · Shift+← 編輯最後一則佇列訊息"
         }
+        "Reading file" => "正在讀取檔案",
+        "Searching" => "正在搜尋",
+        "Editing file" => "正在編輯檔案",
+        "Running command" => "正在執行指令",
+        "Running tool" => "正在執行工具",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter 中斷並立即傳送：草稿與所有暫存訊息合成一則送出"
         }

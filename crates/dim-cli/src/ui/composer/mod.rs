@@ -600,12 +600,21 @@ impl Composer {
         }
         self.palette.set_query(&query);
         let rows = self.palette_rows();
+        let ctrl_only = key.mods.contains(Modifiers::CTRL) && key.mods.0 == Modifiers::CTRL.0;
         match key.code {
             KeyCode::Up if key.mods.0 == 0 => {
                 self.palette.step(-1, &rows);
                 Some(Outcome::Handled)
             }
             KeyCode::Down if key.mods.0 == 0 => {
+                self.palette.step(1, &rows);
+                Some(Outcome::Handled)
+            }
+            KeyCode::Char('p') if ctrl_only => {
+                self.palette.step(-1, &rows);
+                Some(Outcome::Handled)
+            }
+            KeyCode::Char('n') if ctrl_only => {
                 self.palette.step(1, &rows);
                 Some(Outcome::Handled)
             }
@@ -2432,6 +2441,24 @@ mod tests {
                 Outcome::Submit(text) if text == format!("/{draft}")
             ));
         }
+    }
+
+    #[test]
+    fn ctrl_p_and_ctrl_n_step_the_palette_without_closing_it() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/");
+        let rows = c.palette_rows();
+        assert!(rows.len() > 2, "the palette lists several commands");
+        let start = c.palette.current(&rows);
+        let ctrl = |code| KeyEvent::new(code, Modifiers::CTRL);
+        c.handle_key(ctrl(KeyCode::Char('n')));
+        assert!(c.palette_open());
+        assert_eq!(c.text(), "/", "Ctrl+N does not type into the query");
+        assert!(c.palette.current(&rows) > start, "Ctrl+N moves down");
+        c.handle_key(ctrl(KeyCode::Char('p')));
+        assert!(c.palette_open());
+        assert_eq!(c.text(), "/", "Ctrl+P does not type into the query");
+        assert_eq!(c.palette.current(&rows), start, "Ctrl+P moves back up");
     }
 
     #[test]

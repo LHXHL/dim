@@ -1,4 +1,4 @@
-use crate::projection::tool_id;
+use crate::projection::{approval_presentation, presentation, tool_id};
 use agent_client_protocol::{Client, ConnectionTo, schema::v1 as acp};
 use dim_agent_types::{
     ApprovalCallView, ApprovalToolMeta, MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_GET,
@@ -7,6 +7,7 @@ use dim_agent_types::{
 use dim_client::question::{self, Answer, Call};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Deserialize)]
@@ -43,6 +44,7 @@ pub(crate) async fn approval(
     outbox: crate::outbox::Outbox,
     stop: CancellationToken,
     approval: Approval,
+    cwd: String,
     rpc: crate::rpc::Rpc,
 ) -> Option<Value> {
     let args = |decision: &str| json!({"sessionId":approval.session_id,"branchId":approval.branch_id,"requestId":approval.request_id,"decision":decision});
@@ -56,36 +58,64 @@ pub(crate) async fn approval(
     } else {
         None
     };
+    let call_input = Value::Object(approval.call.input.clone());
+    let cwd = Path::new(&cwd);
     loop {
-        let (title, input, can_allow) = match &detail {
-            Some(Ok(MemberApprovalDetail::Pending { descriptor, .. })) => (
-                format!(
-                    "{} / {} / {}: {} — {}",
-                    approval.branch_id,
-                    descriptor.member.agent_id,
-                    descriptor.member.branch_id,
-                    descriptor.call.name,
-                    descriptor.reason
-                ),
-                serde_json::to_value(descriptor).ok()?,
-                true,
-            ),
+        let (title, input, kind, locations, can_allow) = match &detail {
+            Some(Ok(MemberApprovalDetail::Pending { descriptor, .. })) => {
+                let action = presentation(
+                    cwd,
+                    &descriptor.call.name,
+                    &Value::Object(descriptor.call.input.clone()),
+                    descriptor.call.mcp.as_ref(),
+                );
+                (
+                    format!(
+                        "{} / {} / {}: {} — {}",
+                        approval.branch_id,
+                        descriptor.member.agent_id,
+                        descriptor.member.branch_id,
+                        descriptor.call.name,
+                        descriptor.reason
+                    ),
+                    serde_json::to_value(descriptor).ok()?,
+                    action.kind,
+                    action.locations,
+                    true,
+                )
+            }
             Some(Ok(MemberApprovalDetail::Ended)) => return Some(args("deny")),
             Some(Err(error)) => (
                 format!("Cannot review the original member action: {error}. Reject this request."),
                 json!({"error":error.to_string()}),
+                acp::ToolKind::Other,
+                Vec::new(),
                 false,
             ),
-            None => (
-                approval.reason.clone(),
-                Value::Object(approval.call.input.clone()),
-                true,
-            ),
+            None => {
+                let action = approval_presentation(
+                    cwd,
+                    &approval.call.name,
+                    &call_input,
+                    &approval.reason,
+                    approval.call.mcp.as_ref(),
+                );
+                (
+                    action.title,
+                    call_input.clone(),
+                    action.kind,
+                    action.locations,
+                    true,
+                )
+            }
         };
         let mut fields = acp::ToolCallUpdateFields::new()
-            .kind(acp::ToolKind::Other)
+            .kind(kind)
             .status(acp::ToolCallStatus::Pending)
             .title(title);
+        if !locations.is_empty() {
+            fields = fields.locations(locations);
+        }
         if member {
             let detail = serde_json::to_string_pretty(&input).ok()?;
             fields = fields.content(vec![acp::ToolCallContent::from(acp::ContentBlock::Text(

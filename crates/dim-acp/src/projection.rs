@@ -1,7 +1,8 @@
 use agent_client_protocol::schema::v1 as acp;
 use dim_agent_types::{
-    CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, ImageSource, ToolContent,
-    ToolContentBlock, ToolResult, UserInput, markup,
+    CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, ImageSource,
+    McpToolIdentity, ToolContent, ToolContentBlock, ToolResult, UserInput, markup,
+    temporary_mcp_server,
 };
 use dim_client::wire::{Event, EventContent, Progress};
 use serde_json::{Value, json};
@@ -282,6 +283,13 @@ fn argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
     input
         .get(field)
         .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn content(input: &Value) -> Option<&str> {
+    input
+        .get("content")
+        .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
 }
 
@@ -310,13 +318,29 @@ fn one_line(text: &str) -> String {
     title
 }
 
-struct Presentation {
-    title: String,
-    kind: acp::ToolKind,
-    locations: Vec<acp::ToolCallLocation>,
+pub(crate) struct Presentation {
+    pub(crate) title: String,
+    pub(crate) kind: acp::ToolKind,
+    pub(crate) locations: Vec<acp::ToolCallLocation>,
 }
 
-fn presentation(cwd: &Path, name: &str, input: &Value) -> Presentation {
+struct ToolIdentity<'a> {
+    name: &'a str,
+    mcp: Option<&'a McpToolIdentity>,
+}
+
+impl<'a> ToolIdentity<'a> {
+    fn new(name: &'a str, mcp: Option<&'a McpToolIdentity>) -> Self {
+        Self { name, mcp }
+    }
+}
+
+pub(crate) fn presentation(
+    cwd: &Path,
+    name: &str,
+    input: &Value,
+    mcp: Option<&McpToolIdentity>,
+) -> Presentation {
     let path = argument(input, "path");
     let file = |line: Option<u32>| {
         path.and_then(|path| absolute(cwd, path))
@@ -381,13 +405,136 @@ fn presentation(cwd: &Path, name: &str, input: &Value) -> Presentation {
             acp::ToolKind::Execute,
             Vec::new(),
         ),
-        _ => (name.to_owned(), acp::ToolKind::Other, Vec::new()),
+        "agent" => {
+            let action = argument(input, "action").unwrap_or("");
+            let title = argument(input, "title")
+                .or_else(|| argument(input, "taskTitle"))
+                .unwrap_or(action);
+            let title = match argument(input, "agentId") {
+                Some(agent) => format!("{title} · {agent}"),
+                None => title.to_owned(),
+            };
+            (
+                if title.is_empty() {
+                    name.to_owned()
+                } else {
+                    one_line(&title)
+                },
+                acp::ToolKind::Other,
+                Vec::new(),
+            )
+        }
+        "skill" => (
+            argument(input, "skill_name")
+                .map(|skill| one_line(&format!("Skill: {skill}")))
+                .unwrap_or_else(|| "Skill".to_owned()),
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
+        "codemode" => (
+            argument(input, "title")
+                .map(one_line)
+                .unwrap_or_else(|| "Run code".to_owned()),
+            acp::ToolKind::Execute,
+            Vec::new(),
+        ),
+        "wait" => (
+            match argument(input, "taskId") {
+                Some(task) => format!("Wait for task {task}"),
+                None => "Wait".to_owned(),
+            },
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
+        "exec_stop" => (
+            match argument(input, "taskId") {
+                Some(task) => format!("Stop task {task}"),
+                None => "Stop task".to_owned(),
+            },
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
+        "schedule" => {
+            let action = argument(input, "action").unwrap_or("");
+            let job = argument(input, "job_id").or_else(|| {
+                input
+                    .get("job")
+                    .and_then(|job| job.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+            });
+            let title = match (action, job) {
+                ("create", Some(name)) => format!("Create schedule {name}"),
+                ("update", Some(id)) => format!("Update schedule {id}"),
+                ("delete", Some(id)) => format!("Delete schedule {id}"),
+                ("set_enabled", Some(id)) => match input.get("enabled").and_then(Value::as_bool) {
+                    Some(true) => format!("Enable schedule {id}"),
+                    Some(false) => format!("Disable schedule {id}"),
+                    None => format!("Set schedule {id}"),
+                },
+                ("run_now", Some(id)) => format!("Run schedule {id}"),
+                ("get", Some(id)) => format!("Read schedule {id}"),
+                ("history", Some(id)) => format!("Read schedule history {id}"),
+                ("list", _) => "List schedules".to_owned(),
+                ("create", None) => "Create schedule".to_owned(),
+                (_, Some(id)) => format!("{action} schedule {id}"),
+                _ => "Schedule".to_owned(),
+            };
+            (one_line(&title), acp::ToolKind::Other, Vec::new())
+        }
+        "goal_update" => (
+            match argument(input, "status") {
+                Some(status) => format!("Update goal to {status}"),
+                None => "Update goal".to_owned(),
+            },
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
+        "recall" => (
+            one_line(
+                &argument(input, "about")
+                    .map(|about| format!("Recall {about}"))
+                    .or_else(|| argument(input, "open").map(|open| format!("Open {open}")))
+                    .unwrap_or_else(|| "Recall conversation".to_owned()),
+            ),
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
+        _ => (
+            mcp.map(|identity| {
+                let server = temporary_mcp_server(&identity.server_id)
+                    .map(|(_, name)| name)
+                    .unwrap_or(&identity.server_id);
+                one_line(&format!("{server}/{}", identity.tool_name))
+            })
+            .unwrap_or_else(|| name.to_owned()),
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
     };
     Presentation {
         title,
         kind,
         locations,
     }
+}
+
+pub(crate) fn approval_presentation(
+    cwd: &Path,
+    name: &str,
+    input: &Value,
+    reason: &str,
+    mcp: Option<&McpToolIdentity>,
+) -> Presentation {
+    let mut presentation = presentation(cwd, name, input, mcp);
+    if matches!(name, "exec" | "execute")
+        && argument(input, "title").is_none()
+        && !reason.trim().is_empty()
+    {
+        presentation.title = reason.to_owned();
+    }
+    presentation
 }
 
 struct Call {
@@ -400,7 +547,7 @@ fn file_changes(cwd: &Path, call: &Call, result: &ToolResult) -> Vec<acp::ToolCa
         return Vec::new();
     };
     match call.name.as_str() {
-        "write" if created(result) => argument(&call.input, "content")
+        "write" if created(result) => content(&call.input)
             .map(|content| vec![acp::ToolCallContent::Diff(acp::Diff::new(path, content))])
             .unwrap_or_default(),
         "edit" => replacements(&call.input)
@@ -476,7 +623,7 @@ impl Projection {
         let mut messages = Messages::default();
         self.tool(
             id,
-            &task.description,
+            ToolIdentity::new(&task.description, None),
             Value::Null,
             acp::ToolCallStatus::InProgress,
             ToolFields::default().lody(json!({"task":{"version":1,"taskId":task.task_id,"kind":"background","status":"in_progress","description":task.description,"parentToolCallId":tool_id(&self.branch, &task.request_id, &task.call_id),"startedAtEpochSeconds":task.started_at as f64 / 1000.}})),
@@ -488,20 +635,20 @@ impl Projection {
     fn tool(
         &mut self,
         id: String,
-        name: &str,
+        tool: ToolIdentity<'_>,
         input: Value,
         status: acp::ToolCallStatus,
         fields: ToolFields,
         messages: &mut Messages,
     ) {
-        let presentation = presentation(&self.cwd, name, &input);
+        let presentation = presentation(&self.cwd, tool.name, &input, tool.mcp);
         let meta = messages.meta(fields.lody);
         let announced = self
             .calls
             .insert(
                 id.clone(),
                 Call {
-                    name: name.to_owned(),
+                    name: tool.name.to_owned(),
                     input: input.clone(),
                 },
             )
@@ -509,7 +656,7 @@ impl Projection {
         if !announced {
             messages.push(acp::SessionUpdate::ToolCall(
                 acp::ToolCall::new(id, presentation.title)
-                    .name(name)
+                    .name(tool.name)
                     .kind(presentation.kind)
                     .status(status)
                     .content(fields.content.unwrap_or_default())
@@ -660,7 +807,7 @@ impl Projection {
             ),
             EventContent::ToolUseStart(data) => self.tool(
                 tool_id(&self.branch, &data.request_id, &data.call_id),
-                &data.name,
+                ToolIdentity::new(&data.name, data.mcp.as_ref()),
                 Value::Null,
                 acp::ToolCallStatus::Pending,
                 ToolFields::default(),
@@ -668,7 +815,7 @@ impl Projection {
             ),
             EventContent::ToolUse(data) => self.tool(
                 tool_id(&self.branch, &data.request_id, &data.call.id),
-                &data.call.name,
+                ToolIdentity::new(&data.call.name, data.call.mcp.as_ref()),
                 json!(data.call.input),
                 acp::ToolCallStatus::Pending,
                 ToolFields::default(),
@@ -678,7 +825,7 @@ impl Projection {
                 for call in &data.calls {
                     self.tool(
                         tool_id(&self.branch, &data.request_id, &call.id),
-                        &call.name,
+                        ToolIdentity::new(&call.name, call.mcp.as_ref()),
                         json!(call.input),
                         acp::ToolCallStatus::Pending,
                         ToolFields::default(),
@@ -698,7 +845,7 @@ impl Projection {
                     if !self.calls.contains_key(&id) {
                         self.tool(
                             id.clone(),
-                            &call.call_id,
+                            ToolIdentity::new(&call.call_id, None),
                             Value::Null,
                             acp::ToolCallStatus::Pending,
                             ToolFields::default(),
@@ -733,7 +880,7 @@ impl Projection {
                 let id = json!(["background", data.task_id]).to_string();
                 self.tool(
                     id.clone(),
-                    &data.description,
+                    ToolIdentity::new(&data.description, None),
                     Value::Null,
                     acp::ToolCallStatus::InProgress,
                     ToolFields::default().lody(json!({"task":{"version":1,"taskId":data.task_id,"kind":"background","status":"in_progress","description":data.description,"parentToolCallId":tool_id(&self.branch,&data.request_id,&data.call_id),"startedAtEpochSeconds":event.create_at as f64/1000.}})),
@@ -750,7 +897,7 @@ impl Projection {
                 let summary = preview(&data.result.content);
                 self.tool(
                     id,
-                    "Background task",
+                    ToolIdentity::new("Background task", None),
                     Value::Null,
                     status,
                     ToolFields::default()
@@ -773,7 +920,7 @@ impl Projection {
                 } else {
                     self.tool(
                         compaction_id(event.sequence),
-                        "Context compaction",
+                        ToolIdentity::new("Context compaction", None),
                         Value::Null,
                         acp::ToolCallStatus::InProgress,
                         ToolFields::default().lody(json!({"activity":{"version":1,"kind":"context_compaction","automatic":automatic}})),
@@ -796,7 +943,7 @@ impl Projection {
                 } else {
                     self.tool(
                         compaction_id(start),
-                        "Context compaction",
+                        ToolIdentity::new("Context compaction", None),
                         Value::Null,
                         acp::ToolCallStatus::Completed,
                         ToolFields::default().lody(json!({"activity":activity})),
@@ -869,7 +1016,7 @@ impl Projection {
                 } else {
                     self.tool(
                         compaction_id(start),
-                        "Context compaction",
+                        ToolIdentity::new("Context compaction", None),
                         Value::Null,
                         status,
                         fields.lody(json!({"activity":activity})),
@@ -934,6 +1081,27 @@ mod tests {
             .into_iter()
             .map(|update| serde_json::to_value(update).expect("an ACP session update is JSON"))
             .collect()
+    }
+
+    #[test]
+    fn a_blank_parameter_is_absent_but_a_present_one_keeps_its_edges() {
+        let input = json!({"path":" src/parser.rs ","command":"  echo  hi  ","title":"   "});
+        assert_eq!(argument(&input, "path"), Some(" src/parser.rs "));
+        assert_eq!(argument(&input, "command"), Some("  echo  hi  "));
+        assert_eq!(argument(&json!({"path":"   "}), "path"), None);
+        assert_eq!(argument(&input, "title"), None);
+        assert_eq!(
+            argument(&json!({"title":"  Run  tests  "}), "title"),
+            Some("  Run  tests  "),
+            "one_line normalizes a displayed title, so the raw argument keeps its edges"
+        );
+    }
+
+    #[test]
+    fn a_multiline_mcp_tool_name_stays_one_line() {
+        let identity = McpToolIdentity::new("server", "a\nb").expect("a complete identity");
+        let action = presentation(Path::new("/"), "mcp_tool", &json!({}), Some(&identity));
+        assert_eq!(action.title, "server/a b");
     }
 
     #[test]
