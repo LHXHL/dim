@@ -199,13 +199,20 @@ impl AgentLoop {
 }
 
 #[cfg(feature = "testing")]
-impl AgentLoop {
-    pub async fn rebuild_for_test(&self) -> Result<(bool, u64)> {
-        self.rebuild().await?;
-        Ok((
-            self.ending.load(Ordering::Acquire),
-            self.interrupted_at.load(Ordering::Acquire),
-        ))
+pub trait AgentLoopTestExt {
+    fn rebuild_for_test(&self) -> BoxFuture<'_, Result<(bool, u64)>>;
+}
+
+#[cfg(feature = "testing")]
+impl AgentLoopTestExt for AgentLoop {
+    fn rebuild_for_test(&self) -> BoxFuture<'_, Result<(bool, u64)>> {
+        Box::pin(async move {
+            self.rebuild().await?;
+            Ok((
+                self.ending.load(Ordering::Acquire),
+                self.interrupted_at.load(Ordering::Acquire),
+            ))
+        })
     }
 }
 
