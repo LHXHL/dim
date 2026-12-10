@@ -2804,12 +2804,6 @@ export type LaunchRequest = {
   worktree?: CreateWorktree | null
 }
 
-export type SessionsFailure = {
-  retryable: boolean
-} & SessionsError
-
-export type SessionsReply<T> = { ok: true; value: T } | { ok: false; error: SessionsFailure }
-
 export type CreatedWorktreeReply = {
   taskId: string
   root: string
@@ -2871,13 +2865,20 @@ export type CallRequest = {
 }
 
 export interface Sessions {
-  launch(request: LaunchRequest): Promise<SessionsReply<LaunchReply>>
-  validateLaunchModel(request: LaunchModelRequest): Promise<SessionsReply<null>>
-  exists(request: SessionRequest): Promise<SessionsReply<ExistsReply>>
-  delete(request: SessionRequest): Promise<SessionsReply<Empty2>>
-  permissionDefaults(request: Empty2): Promise<SessionsReply<import('./plugin.js').PermissionPolicy>>
-  defaultBranchId(request: SessionRequest): Promise<SessionsReply<DefaultBranchReply>>
-  history(request: HistoryRequest): Promise<SessionsReply<HistoryPage>>
+  /** @throws {SessionsErrorThrown} */
+  launch(request: LaunchRequest): Promise<LaunchReply>
+  /** @throws {SessionsErrorThrown} */
+  validateLaunchModel(request: LaunchModelRequest): Promise<void>
+  /** @throws {SessionsErrorThrown} */
+  exists(request: SessionRequest): Promise<ExistsReply>
+  /** @throws {SessionsErrorThrown} */
+  delete(request: SessionRequest): Promise<Empty2>
+  /** @throws {SessionsErrorThrown} */
+  permissionDefaults(request: Empty2): Promise<import('./plugin.js').PermissionPolicy>
+  /** @throws {SessionsErrorThrown} */
+  defaultBranchId(request: SessionRequest): Promise<DefaultBranchReply>
+  /** @throws {SessionsErrorThrown} */
+  history(request: HistoryRequest): Promise<HistoryPage>
 }
 
 export type AgentDescriptionsReply = {
@@ -4377,5 +4378,5 @@ export interface SessionMethods {
 }
 
 export interface Sessions {
-  call<C extends SessionsCall>(request: C): Promise<SessionsReply<RoutedReply<C>>>
+  call<C extends SessionsCall>(request: C): Promise<RoutedReply<C>>
 }
