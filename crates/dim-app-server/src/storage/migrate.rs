@@ -1119,10 +1119,11 @@ fn the_migration_heartbeat_reports_progress_until_the_migration_finishes() {
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("dimcode.sqlite");
     let note = startup_note_path(&path);
+    let prefix = format!("store-upgrade from=61 to={FORMAT} progress=");
     let counter = || {
         std::fs::read_to_string(&note).ok().and_then(|text| {
             text.lines()
-                .find_map(|line| line.strip_prefix("store-upgrade from=61 to=63 progress="))
+                .find_map(|line| line.strip_prefix(prefix.as_str()))
                 .and_then(|rest| rest.split_once(' '))
                 .and_then(|(counter, _)| counter.parse::<u64>().ok())
         })
