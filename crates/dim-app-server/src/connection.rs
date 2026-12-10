@@ -76,6 +76,7 @@ fn rpc_line(
 #[derive(serde::Serialize)]
 struct CreateLaunchFingerprint<'a> {
     entry: &'static str,
+    protocol_version: u32,
     cwd: &'a str,
     model: &'a Option<ModelSelection>,
     model_from_session: &'a Option<String>,
@@ -110,7 +111,10 @@ struct CreateConnectionFingerprint {
     headers_sha256: String,
 }
 
-pub(crate) fn create_launch_fingerprint(params: &Create) -> Result<String, RpcError> {
+pub(crate) fn create_launch_fingerprint(
+    params: &Create,
+    protocol_version: u32,
+) -> Result<String, RpcError> {
     let startup = params
         .startup
         .as_ref()
@@ -131,6 +135,7 @@ pub(crate) fn create_launch_fingerprint(params: &Create) -> Result<String, RpcEr
         });
     let fingerprint = CreateLaunchFingerprint {
         entry: "session.create",
+        protocol_version,
         cwd: &params.cwd,
         model: &params.model,
         model_from_session: &params.model_from_session,
@@ -2159,7 +2164,7 @@ impl Connection {
             if !rpc.index.has_session_store() {
                 return Err(RpcError::invalid("launchId requires the native store"));
             }
-            let fingerprint = create_launch_fingerprint(&params)?;
+            let fingerprint = create_launch_fingerprint(&params, self.protocol_version())?;
             match rpc
                 .index
                 .begin_launch(launch_id, &fingerprint)

@@ -46,8 +46,8 @@ fn create_request(cwd: &str, headers: &[(&str, &str)]) -> Create {
 fn create_fingerprints_are_canonical_and_hash_connection_secrets() {
     let one = create_request("/workspace/one", &[("X-B", "second"), ("X-A", "first")]);
     let two = create_request("/workspace/one", &[("X-A", "first"), ("X-B", "second")]);
-    let first = crate::connection::create_launch_fingerprint(&one).unwrap();
-    let second = crate::connection::create_launch_fingerprint(&two).unwrap();
+    let first = crate::connection::create_launch_fingerprint(&one, PROTOCOL_VERSION).unwrap();
+    let second = crate::connection::create_launch_fingerprint(&two, PROTOCOL_VERSION).unwrap();
     assert_eq!(first, second);
     assert!(first.contains("\"entry\":\"session.create\""), "{first}");
     for secret in ["secret-key", "secret-token", "second", "first"] {
@@ -56,7 +56,7 @@ fn create_fingerprints_are_canonical_and_hash_connection_secrets() {
     let mut changed = one;
     changed.cwd = "/workspace/two".into();
     assert_ne!(
-        crate::connection::create_launch_fingerprint(&changed).unwrap(),
+        crate::connection::create_launch_fingerprint(&changed, PROTOCOL_VERSION).unwrap(),
         first
     );
 }
@@ -67,7 +67,8 @@ async fn the_store_keeps_only_digested_connection_secrets() {
     let server = serve(directory.path()).await;
     let index = server.root.get::<AgentIndex>().unwrap();
     let request = create_request(&directory.path().to_string_lossy(), &[("X-A", "first")]);
-    let fingerprint = crate::connection::create_launch_fingerprint(&request).unwrap();
+    let fingerprint =
+        crate::connection::create_launch_fingerprint(&request, PROTOCOL_VERSION).unwrap();
     let key = format!("digest:{}", uuid::Uuid::new_v4());
     index
         .reserve_launch_key(key.clone(), fingerprint, 0)
@@ -114,7 +115,8 @@ async fn a_plugin_launch_key_conflicts_with_a_create_fingerprint() {
         .await
         .unwrap();
     let request = create_request(&cwd, &[("X-A", "first")]);
-    let fingerprint = crate::connection::create_launch_fingerprint(&request).unwrap();
+    let fingerprint =
+        crate::connection::create_launch_fingerprint(&request, PROTOCOL_VERSION).unwrap();
     assert!(matches!(
         index.begin_launch(&key, &fingerprint).await.unwrap(),
         LaunchStart::Conflict
@@ -129,7 +131,8 @@ async fn a_stale_reservation_is_reclaimed_and_the_flight_stays_exclusive() {
     let server = serve(directory.path()).await;
     let index = server.root.get::<AgentIndex>().unwrap();
     let request = create_request(&directory.path().to_string_lossy(), &[("X-A", "first")]);
-    let fingerprint = crate::connection::create_launch_fingerprint(&request).unwrap();
+    let fingerprint =
+        crate::connection::create_launch_fingerprint(&request, PROTOCOL_VERSION).unwrap();
     let key = format!("stale:{}", uuid::Uuid::new_v4());
     index
         .reserve_launch_key(key.clone(), fingerprint.clone(), 0)
@@ -184,7 +187,8 @@ async fn a_failed_finish_rolls_back_the_session_and_releases_the_key() {
     let host = index.host(None).unwrap();
     let cwd = directory.path().to_string_lossy().into_owned();
     let request = create_request(&cwd, &[("X-A", "first")]);
-    let fingerprint = crate::connection::create_launch_fingerprint(&request).unwrap();
+    let fingerprint =
+        crate::connection::create_launch_fingerprint(&request, PROTOCOL_VERSION).unwrap();
     let key = format!("finish:{}", uuid::Uuid::new_v4());
     let mut claim = match index.begin_launch(&key, &fingerprint).await.unwrap() {
         LaunchStart::Claimed(claim) => claim,
@@ -261,7 +265,8 @@ async fn discarding_a_pending_creation_rolls_back_its_session_and_key() {
     let host = index.host(None).unwrap();
     let cwd = directory.path().to_string_lossy().into_owned();
     let request = create_request(&cwd, &[("X-A", "first")]);
-    let fingerprint = crate::connection::create_launch_fingerprint(&request).unwrap();
+    let fingerprint =
+        crate::connection::create_launch_fingerprint(&request, PROTOCOL_VERSION).unwrap();
     let key = format!("discard:{}", uuid::Uuid::new_v4());
     let mut claim = match index.begin_launch(&key, &fingerprint).await.unwrap() {
         LaunchStart::Claimed(claim) => claim,
