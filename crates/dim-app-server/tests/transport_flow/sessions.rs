@@ -2517,7 +2517,7 @@ async fn node_session_permissions_reads_live_policy_and_survives_index_reload() 
         assert_eq!(data, json!({"code":code,"message":error["message"]}));
         let legacy = client.rpc("permissions.legacy", request).await;
         assert_ok(&legacy);
-        let legacy: Value = serde_json::from_str(legacy["result"].as_str().unwrap()).unwrap();
+        let legacy = &legacy["result"];
         assert!(legacy.get("ok").is_none(), "{legacy}");
         assert_eq!(legacy["error"]["code"], routed, "{legacy}");
         assert_eq!(legacy["error"]["retryable"], false);
