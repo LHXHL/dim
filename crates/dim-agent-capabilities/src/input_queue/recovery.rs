@@ -531,8 +531,8 @@ impl InputQueue {
             (published, _) = self.write(vec![decision], published)?;
         }
         if state.ending {
-            if state.turn.is_none() {
-                state.starting = false;
+            if !matches!(state.turn, TurnSlot::Open(_)) {
+                state.turn = TurnSlot::Idle;
                 let settlement = state.settle();
                 (published, _) = self.write(settlement, published)?;
             }
