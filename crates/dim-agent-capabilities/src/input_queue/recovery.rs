@@ -550,12 +550,6 @@ impl InputQueue {
     }
 }
 
-/// Settles the inputs a stored line left without a terminal fact, for a
-/// restore that keeps that line closed, and answers its new head.
-///
-/// The selection is the same "current input" rule recovery folds, read from
-/// the store by fields only: no range read and no input body. With nothing to
-/// settle the head does not move.
 pub(crate) async fn settle_stored_line(
     store: &Arc<dyn TimelineStore>,
     session_id: &str,
