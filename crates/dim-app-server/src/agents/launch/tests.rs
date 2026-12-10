@@ -144,9 +144,32 @@ async fn a_stale_reservation_is_reclaimed_and_the_flight_stays_exclusive() {
         index.begin_launch(&key, &fingerprint).await,
         Err(AgentError::Reloading(_))
     ));
-    let record = index.launch_key(key).await.unwrap().unwrap();
+    let record = index.launch_key(key.clone()).await.unwrap().unwrap();
     assert!(record.session_id.is_none());
     assert!(!record.published);
+    let host = index.host(None).unwrap();
+    let input = claim.input("{}".into(), None);
+    let (session, _) = index
+        .create_with_worktree(
+            &host,
+            SessionConfig {
+                cwd: directory.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            PROTOCOL_VERSION,
+            SessionOrigin::Client,
+            None,
+            Some(input),
+            |_| Box::pin(async { Ok(()) }),
+        )
+        .await
+        .unwrap();
+    index
+        .set_launch_published(key, session.id().to_owned())
+        .await
+        .unwrap();
+    assert!(index.session_exists(session.id()).await.unwrap());
+    drop(host);
     drop(claim);
     drop(index);
     server.shutdown();
