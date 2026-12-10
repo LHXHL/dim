@@ -20,7 +20,7 @@ const { readExtensions, readNotification } = await import("../src/rpc/read.ts")
 const { RpcError } = await import("../src/rpc/client.ts")
 const panel = {
   id: "preview", entry: "panel.js", title: { default: "Preview", translations: { zh: "预览" } }, placement: "session-panel",
-  requires: ["session.state", "session.history", "session.submit", "session.interrupt", "resources"],
+  requires: ["session.state", "session.history", "session.submit", "session.stop", "resources"],
   methods: [{ name: "session.preview.list", scope: "session" }, { name: "session.preview.open", scope: "branch" }],
 }
 const environment = { sessionId: "session", branchId: "worker", theme: "dark", locale: "en" }
@@ -62,7 +62,7 @@ test("a panel observes its bound view and calls only declared targets until disp
   await context.methods["session.preview.open"]({ file: "image" })
   assert.deepEqual((await context.services.session.history.read({ limit: 32 })).events, [event])
   assert.deepEqual(await context.services.session.submit({ user: { content: [{ type: "text", text: "hi" }] }, mode: "queue", submissionId: "input-1" }), { event })
-  assert.deepEqual(await context.services.session.interrupt(), { sequence: 1 })
+  assert.deepEqual(await context.services.session.stop(), { sequence: 1 })
   assert.equal(calls[0].params.sessionId, "session")
   assert.equal(calls[0].params.branchId, undefined)
   for (const call of calls.slice(1)) assert.equal(call.params.branchId, "worker")
@@ -100,6 +100,15 @@ test("late results cannot revive a disposed binding and provider errors retain t
   replacement.dispose()
 })
 
+test("a panel stop refuses a result that arrives after disposal", async () => {
+  let complete
+  const binding = createPanelContext(panel, { environment, observeEnvironment() {}, observeActivity() {}, unavailable() {}, client: { call: () => new Promise(resolve => { complete = resolve }) } })
+  const pending = binding.context.services.session.stop()
+  binding.dispose()
+  complete({ sequence: 1 })
+  await assert.rejects(pending, { code: "binding_closed" })
+})
+
 test("directory parsing, localization and capability selection keep the browser contract finite", () => {
   const directory = { revision: 3, extensions: [{ pluginName: "preview", generation: "snapshot", panels: [panel] }], errors: [] }
   assert.deepEqual(readExtensions(directory), { ...directory, extensions: [{ ...directory.extensions[0], panels: [{ ...panel, icon: undefined }] }] })
@@ -109,9 +118,10 @@ test("directory parsing, localization and capability selection keep the browser 
   assert.equal(panelUnavailable(panel, () => true, panel.methods.map(method => method.name)), undefined)
   const features = new Set(["session.history", "session.submit", "session.stop"])
   assert.equal(panelUnavailable(panel, method => features.has(method), panel.methods.map(method => method.name)), undefined)
-  for (const [capability, method] of [["session.submit", "session.submit"], ["session.interrupt", "session.stop"]]) {
+  for (const [capability, method] of [["session.submit", "session.submit"], ["session.stop", "session.stop"]]) {
     assert.equal(panelUnavailable({ ...panel, requires: [capability], methods: [] }, feature => feature !== method, []), `Unavailable capability: ${capability}`)
   }
+  assert.equal(panelUnavailable({ ...panel, requires: ["session.interrupt"], methods: [] }, () => true, []), "Unsupported capability: session.interrupt")
   assert.equal(panelUnavailable({ ...panel, requires: ["future.api"] }, () => true, []), "Unsupported capability: future.api")
   assert.equal(panelUnavailable(panel, () => false, []), "Unavailable capability: session.history")
   assert.equal(panelUnavailable(panel, () => true, []), "Unavailable method: session.preview.list")

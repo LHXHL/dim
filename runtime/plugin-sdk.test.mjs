@@ -828,6 +828,7 @@ const panel: PanelModule<Required<PanelServices>> = {
     link.href = context.services.resources.url(reference);
     root.append(link);
     void context.services.session.history?.read({ limit: 10 }).then((page: TimelinePage) => page.events[0]?.data);
+    void context.services.session.stop?.().then(result => result.sequence);
     // @ts-expect-error panels cannot access a transport or arbitrary RPC.
     context.call('session.close', {});
     // @ts-expect-error panels cannot publish server files.

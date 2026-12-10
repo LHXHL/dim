@@ -1,7 +1,7 @@
-import type { TimelinePage, HistoryQuery, SubmitResult, InterruptResult, StateNotice, SubmitInput } from "./client-protocol.js"
+import type { TimelinePage, HistoryQuery, SubmitResult, StopResult, StateNotice, SubmitInput } from "./client-protocol.js"
 import type { ResourceRef } from "./branch-services.js"
 export type { ResourceRef } from "./branch-services.js"
-export type { TimelinePage, HistoryQuery, SubmitResult, InterruptResult, StateNotice, SubmitInput, UserInput } from "./client-protocol.js"
+export type { TimelinePage, HistoryQuery, SubmitResult, StopResult, StateNotice, SubmitInput, UserInput } from "./client-protocol.js"
 
 export type Dispose = () => void
 export interface PanelError extends Error {
@@ -33,7 +33,7 @@ export interface PanelServices {
     state?: { observe(listener: (value: PanelActivity) => void): Dispose }
     history?: { read(query: HistoryQuery): Promise<TimelinePage> }
     submit?: (input: SubmitInput) => Promise<SubmitResult>
-    interrupt?: () => Promise<InterruptResult>
+    stop?: () => Promise<StopResult>
   }
   resources?: { url(reference: ResourceRef): string }
 }

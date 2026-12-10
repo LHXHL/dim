@@ -1,13 +1,13 @@
 import type { Dispose, PanelActivity, PanelContext, PanelDeclaration, PanelEnvironment, PanelError as PublicPanelError, PanelServices } from "../../../../npm/ui"
 import { RpcError, type RpcClient } from "../../rpc/client"
-import { readInterrupt, readSubmit, readTimelinePage } from "../../rpc/read"
+import { readStop, readSubmit, readTimelinePage } from "../../rpc/read"
 
-export const capabilities = ["session.state", "session.history", "session.submit", "session.interrupt", "resources"]
+export const capabilities = ["session.state", "session.history", "session.submit", "session.stop", "resources"]
 export function panelUnavailable(panel: PanelDeclaration, supports: (method: string) => boolean, methods: readonly string[]): string | undefined {
   if (panel.placement !== "session-panel") return `Unsupported placement: ${panel.placement}`
   for (const capability of panel.requires) {
     if (!capabilities.includes(capability)) return `Unsupported capability: ${capability}`
-    const method = { "session.history": "session.history", "session.submit": "session.submit", "session.interrupt": "session.stop" }[capability]
+    const method = { "session.history": "session.history", "session.submit": "session.submit", "session.stop": "session.stop" }[capability]
     if (method && !supports(method)) return `Unavailable capability: ${capability}`
   }
   for (const method of panel.methods) if (!methods.includes(method.name)) return `Unavailable method: ${method.name}`
@@ -63,8 +63,8 @@ export function createPanelContext(panel: PanelDeclaration, host: Host): { conte
       case "session.submit":
         (services.session ??= {}).submit = input => call("session.submit", input, readSubmit, true)
         break
-      case "session.interrupt":
-        (services.session ??= {}).interrupt = () => call("session.stop", {}, readInterrupt, true)
+      case "session.stop":
+        (services.session ??= {}).stop = () => call("session.stop", {}, readStop, true)
         break
       case "resources":
         services.resources = { url(reference) {

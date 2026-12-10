@@ -8,7 +8,7 @@ use dim_app_server::ui_extensions::{
 };
 
 fn manifest() -> Value {
-    json!({"name":"preview","ui":{"version":1,"root":"ui","panels":[{"id":"viewer","title":{"default":"Preview"},"icon":"icon.svg","entry":"panel.js","placement":"session-panel","requires":["session.state","session.history","session.submit","session.interrupt","resources"],"methods":[]}]}})
+    json!({"name":"preview","ui":{"version":1,"root":"ui","panels":[{"id":"viewer","title":{"default":"Preview"},"icon":"icon.svg","entry":"panel.js","placement":"session-panel","requires":["session.state","session.history","session.submit","session.stop","resources"],"methods":[]}]}})
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

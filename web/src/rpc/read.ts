@@ -1108,7 +1108,7 @@ export function readTimelinePage(value: unknown): import("./protocol").TimelineP
 export function readSubmit(value: unknown): import("./protocol").SubmitResult {
   return { event: readAgentEvent(obj(value, "session.submit").event) }
 }
-export function readInterrupt(value: unknown): import("./protocol").InterruptResult {
+export function readStop(value: unknown): import("./protocol").StopResult {
   return { sequence: num(obj(value, "session.stop"), "sequence", "session.stop") }
 }
 
