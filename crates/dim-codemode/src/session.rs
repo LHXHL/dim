@@ -16,6 +16,8 @@ const DESCRIPTION: &str = "Run a raw JavaScript async function body in a fresh c
 
 Give every program a title: one short line, at most 20 characters, saying what it does. The transcript shows it instead of `Ran code`, so write it for the person watching.
 
+This request declares only `codemode` at the top level, plus `skill` when that tool is available. Every other tool in tools.list() is not declared at the top level; call it inside the program with tools.call(name, args). A top-level call to one of those tools fails with `Unknown tool`.
+
 tools.list() -> [{name, description}]
 tools.describe(name) -> full declaration | undefined
 tools.call(name, args) -> the whole tool result
@@ -23,7 +25,9 @@ tools.call(name, args) -> the whole tool result
   {content, structuredContent?, isError?, and other optional fields}: content is a string or content blocks, structuredContent is the tool's structured data; neither replaces the other.
   Return content unless you need the structured fields.
   A failed tool throws ToolCallError with code, message and optional data.
-  Only the request's tools are callable; codemode is excluded.
+  codemode cannot call itself.
+
+When a program spans several tools or feeds a count, sum, or comparison, compute the result in JavaScript and return a named object whose fields keep each value with its source; do not return a positional array of raw child results for a later step to tally.
 
 No Node, filesystem, network, timers or console. The only host surface is `tools`.
 Return a JSON-serializable value; undefined becomes null. Do not JSON.stringify.
