@@ -4085,6 +4085,7 @@ fn daemon_log_records_connection_closes_without_rust_log() {
     let output = home
         .command()
         .env_remove("RUST_LOG")
+        .env_remove("NO_COLOR")
         .args(["skills", "list"])
         .output()
         .unwrap();
@@ -4099,6 +4100,7 @@ fn daemon_log_records_connection_closes_without_rust_log() {
         assert!(Instant::now() < deadline, "no close warning in {log}");
         thread::sleep(Duration::from_millis(10));
     };
+    let log = strip_ansi(&log);
     assert!(log.contains("reason="), "{log}");
     assert!(log.contains("connection_id="), "{log}");
     assert!(log.contains("attached_sessions=0"), "{log}");
