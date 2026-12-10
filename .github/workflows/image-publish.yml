@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Published alpha tag (vX.Y.Z-alpha.N)
+        description: Published prerelease tag (vX.Y.Z-alpha.N or vX.Y.Z-beta.N)
         required: true
         type: string
       publish:
@@ -13,7 +13,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: image-alpha
+  group: image-release
   cancel-in-progress: false
 env:
   IMAGE: ghcr.io/arcships/dim
@@ -29,6 +29,7 @@ jobs:
     outputs:
       digest: ${{ steps.image.outputs.digest }}
       sha: ${{ steps.release.outputs.sha }}
+      channel: ${{ steps.release.outputs.channel }}
     steps:
       - name: Provision GitHub CLI
         shell: bash
@@ -61,9 +62,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha\.(0|[1-9][0-9]*)$ ]]
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta)\.(0|[1-9][0-9]*)$ ]]
+          channel="${BASH_REMATCH[4]}"
+          if [[ "$channel" == beta ]]; then
+            major="${BASH_REMATCH[1]}"
+            minor="${BASH_REMATCH[2]}"
+            (( major > 0 || minor >= 6 )) || { echo "Beta release tag $RELEASE_TAG must be at least v0.6.0-beta.0." >&2; exit 1; }
+          fi
           sha=$(git rev-parse HEAD)
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "sha=$sha"
+            echo "channel=$channel"
+          } >> "$GITHUB_OUTPUT"
           echo "VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
           echo "SOURCE_SHA=$sha" >> "$GITHUB_ENV"
       - name: Require a published Release
@@ -225,7 +235,7 @@ jobs:
           test "$(label org.opencontainers.image.version)" = "$VERSION"
           test "$(label org.opencontainers.image.revision)" = "$SOURCE_SHA"
           test "$(label org.opencontainers.image.source)" = "https://github.com/arcships/dim"
-  alpha:
+  promote:
     needs: [build, accept]
     if: ${{ inputs.publish && github.repository == 'arcships/dim' }}
     runs-on: [self-hosted, Linux, X64, node-1]
@@ -235,6 +245,7 @@ jobs:
       contents: read
       packages: write
     env:
+      CHANNEL: ${{ needs.build.outputs.channel }}
       RELEASE_TAG: ${{ inputs.release_tag }}
       DIGEST: ${{ needs.build.outputs.digest }}
     steps:
@@ -249,11 +260,47 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Move the accepted index to alpha
+      - name: Move the accepted index to the channel tag
         shell: bash
         run: |
           set -euo pipefail
+          [[ "$CHANNEL" == alpha || "$CHANNEL" == beta ]]
           [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
-          docker buildx imagetools create -t "$IMAGE:alpha" "$IMAGE@$DIGEST"
-          test "$(docker buildx imagetools inspect "$IMAGE:alpha" --format '{{.Manifest.Digest}}')" = "$DIGEST"
-          docker buildx imagetools inspect "$IMAGE:alpha"
+          version="${RELEASE_TAG#v}"
+          version_pattern="^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-$CHANNEL\.(0|[1-9][0-9]*)$"
+          [[ "$version" =~ $version_pattern ]]
+          channel_digest() {
+            local output
+            if output=$(docker buildx imagetools inspect "$IMAGE:$CHANNEL" --format '{{.Manifest.Digest}}' 2>&1); then
+              [[ "$output" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+              printf '%s\n' "$output"
+            elif ! grep -qiE 'manifest unknown|not found|no such manifest' <<<"$output"; then
+              printf '%s\n' "$output" >&2
+              return 1
+            fi
+          }
+          current=$(channel_digest)
+          if [[ "$current" == "$DIGEST" ]]; then
+            exit 0
+          fi
+          if [[ -n "$current" ]]; then
+            current_version=$(docker buildx imagetools inspect "$IMAGE@$current" --format '{{json .Image}}' |
+              jq -er '(."linux/amd64" // .).config.Labels["org.opencontainers.image.version"]') || exit 1
+            [[ "$current_version" =~ $version_pattern ]] || {
+              echo "Cannot verify $IMAGE:$CHANNEL version: $current_version" >&2
+              exit 1
+            }
+            if [[ "$current_version" == "$version" ]]; then
+              echo "$IMAGE:$CHANNEL already points to a different digest for $version." >&2
+              exit 1
+            fi
+            if [[ "$(printf '%s\n' "$current_version" "$version" | LC_ALL=C sort -V | tail -n 1)" == "$current_version" ]]; then
+              echo "Keeping $IMAGE:$CHANNEL at $current_version; $version is available by version tag."
+              exit 0
+            fi
+          fi
+          observed=$(channel_digest) || exit 1
+          [[ "$observed" == "$current" ]] || { echo "$IMAGE:$CHANNEL changed during promotion." >&2; exit 1; }
+          docker buildx imagetools create -t "$IMAGE:$CHANNEL" "$IMAGE@$DIGEST"
+          test "$(docker buildx imagetools inspect "$IMAGE:$CHANNEL" --format '{{.Manifest.Digest}}')" = "$DIGEST"
+          docker buildx imagetools inspect "$IMAGE:$CHANNEL"

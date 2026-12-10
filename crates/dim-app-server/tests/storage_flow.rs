@@ -83,6 +83,9 @@ mod v60_content_addressing;
 #[path = "storage_flow/v62_format_evolution.rs"]
 mod v62_format_evolution;
 
+#[path = "storage_flow/member_nodes_index.rs"]
+mod member_nodes_index;
+
 const INTERPRETER: &str = "dim/context-projection/v4";
 fn snapshot(sequence: u64, checkpoint: &ProjectionCheckpoint) -> RecoverySnapshot {
     let mut snapshot = RecoverySnapshot {
@@ -506,6 +509,8 @@ const V56_ADDITIONS: &[&str] = &[
 const V57_ADDITIONS: &[&str] = &[
     "CREATE TABLE session_launch_keys (launch_id TEXT NOT NULL PRIMARY KEY, fingerprint TEXT NOT NULL, session_id TEXT, policy TEXT, worktree TEXT, published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0, 1)), created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0))",
 ];
+const V64_ADDITIONS: &[&str] =
+    &["CREATE INDEX timeline_member_nodes_by_session ON timeline_member_nodes(session_id)"];
 
 fn drop_v55(connection: &Connection) {
     connection
@@ -779,7 +784,8 @@ fn downgrade_v62_to_v61(connection: &Connection) {
     }
     connection
         .execute_batch(
-            "DROP TABLE agent_store_format;
+            "DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+             DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61));
              INSERT INTO agent_store_format VALUES (61);
              PRAGMA foreign_keys=ON;",
@@ -903,6 +909,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(["CREATE INDEX session_worktrees_origins ON session_worktrees(session_id, repository, root) WHERE source_cwd IS NOT NULL"].iter().filter(|_| version >= 55))
         .chain(V56_ADDITIONS.iter().filter(|_| version >= 56))
         .chain(V57_ADDITIONS.iter().filter(|_| version >= 57))
+        .chain(V64_ADDITIONS.iter().filter(|_| version >= STORE_FORMAT))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .filter(|sql| {

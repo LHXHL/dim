@@ -865,6 +865,53 @@ async fn the_declaration_makes_the_title_optional_and_the_program_accepts_it() {
     fixture.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_outer_result_is_json_text_and_the_result_budgets_stay_in_force() {
+    assert_eq!(
+        CodeModeConfig::default().max_single_result_bytes,
+        4 * 1024 * 1024
+    );
+    assert_eq!(CodeModeConfig::default().max_output_bytes, 16 * 1024 * 1024);
+
+    let fixture = Fixture::new().await;
+    let undefined = run_one(&fixture, vec!["codemode"], "return undefined;").await;
+    assert_eq!(text(&undefined), "null");
+    assert_eq!(undefined.is_error, None);
+    assert_eq!(undefined.structured_content, None);
+
+    let object = run_one(
+        &fixture,
+        vec!["codemode"],
+        r#"return {count: 2, sources: ["a", "b"]};"#,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(text(&object)).unwrap(),
+        json!({"count": 2, "sources": ["a", "b"]})
+    );
+    assert_eq!(object.is_error, None);
+    fixture.shutdown().await;
+
+    let output_budget = Fixture::with_config(CodeModeConfig {
+        max_output_bytes: 8,
+        ..Default::default()
+    })
+    .await;
+    let oversized = run_one(
+        &output_budget,
+        vec!["codemode"],
+        r#"return "exceeds eight bytes";"#,
+    )
+    .await;
+    assert_eq!(oversized.is_error, Some(true));
+    assert!(
+        text(&oversized).contains("Code Mode output exceeds the 8 byte limit"),
+        "{}",
+        text(&oversized)
+    );
+    output_budget.shutdown().await;
+}
+
 async fn run_one(fixture: &Fixture, tools: Vec<&str>, code: &str) -> ToolResult {
     let session = fixture
         .session_with_tools(

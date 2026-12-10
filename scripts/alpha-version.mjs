@@ -4,43 +4,166 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 const repo = path.resolve(import.meta.dirname, '..');
-export const currentVersion = readFileSync(path.join(repo, 'Cargo.toml'), 'utf8')
-  .match(/\[workspace\.package\]\s+version = "([^"]+)"/)[1];
-const alphaVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-alpha\.(0|[1-9]\d*)$/;
-const parse = (value) => value.match(/^(\d+)\.(\d+)\.(\d+)(?:-([a-z]+)\.(\d+))?$/)?.slice(1)
-  .map((part) => (/^\d+$/.test(part ?? '') ? Number(part) : part));
-const compare = (left, right) => {
-  const [a, b] = [parse(left), parse(right)];
-  for (const index of [0, 1, 2, 4]) if (a[index] !== b[index]) return a[index] - b[index];
+export const MIN_BETA_CORE = '0.6.0';
+const prereleasePattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-(alpha|beta)\.(0|[1-9]\d*)$/;
+const embeddedPrereleasePattern = /(?:^|[^0-9A-Za-z.-])v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-(?:alpha|beta)\.(?:0|[1-9]\d*))(?=$|[^0-9A-Za-z.-])/g;
+
+export function readProductVersion(root = repo) {
+  return readFileSync(path.join(root, 'Cargo.toml'), 'utf8')
+    .match(/\[workspace\.package\]\s+version = "([^"]+)"/)[1];
+}
+
+export const currentVersion = readProductVersion(repo);
+
+export function releaseChannel(version) {
+  const match = prereleasePattern.exec(version);
+  assert(match, `Expected X.Y.Z-alpha.N or X.Y.Z-beta.N, got ${version}`);
+  return match[4];
+}
+
+const isChannelVersion = (version, channel) => prereleasePattern.test(version) && releaseChannel(version) === channel;
+const coreOf = (version) => version.split('-')[0];
+const parseCore = (core) => core.split('.').map(Number);
+
+function compareCore(left, right) {
+  const [a, b] = [parseCore(left), parseCore(right)];
+  for (const index of [0, 1, 2]) {
+    if (a[index] !== b[index]) return a[index] - b[index];
+  }
   return 0;
+}
+
+export function comparePrerelease(left, right) {
+  const a = prereleasePattern.exec(left);
+  const b = prereleasePattern.exec(right);
+  assert(a && b, `Expected prerelease versions, got ${left}, ${right}`);
+  for (const index of [1, 2, 3]) {
+    const delta = Number(a[index]) - Number(b[index]);
+    if (delta !== 0) return delta;
+  }
+  if (a[4] !== b[4]) return a[4] < b[4] ? -1 : 1;
+  return Number(a[5]) - Number(b[5]);
+}
+
+const incrementPrerelease = (version) => version.replace(/\d+$/, (number) => String(Number(number) + 1));
+
+const extractPrereleases = (text) => {
+  const found = [];
+  for (const match of text.matchAll(embeddedPrereleasePattern)) found.push(match[1]);
+  return found;
+};
+
+const transientNetworkFailure = (output) => /EOF|TLS handshake timeout|connection reset|timed? out|ECONNRESET|ECONNABORTED|ETIMEDOUT|EAI_AGAIN|E429|E5\d\d|HTTP 429|HTTP 5\d\d/i.test(output);
+
+const runWithRetry = (command, commandArgs, options, isTransient = transientNetworkFailure) => {
+  let result;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    result = spawnSync(command, commandArgs, options);
+    if (!result.error && result.status === 0) return result;
+    const detail = `${result.error?.message ?? ''}\n${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+    if (attempt === 3 || !isTransient(detail)) return result;
+  }
+  return result;
 };
 
 const versions = (name) => {
-  const listed = spawnSync('npm', ['view', name, 'versions', '--json', '--registry', 'https://registry.npmjs.org'], { encoding: 'utf8' });
+  const listed = runWithRetry('npm', ['view', name, 'versions', '--json', '--registry', 'https://registry.npmjs.org'], { encoding: 'utf8' });
   assert.ifError(listed.error);
   const parsed = JSON.parse(listed.stdout || '[]');
   if (listed.status === 0) return [parsed].flat();
   assert.equal(parsed.error?.code, 'E404', `Cannot read ${name} versions from npm`);
   return [];
 };
-export function nextAlphaVersion(requested, reserved = []) {
-  const published = versions('dimcode');
+
+export function collectReservedVersions(root = repo, { includeOpenPrs = true, githubRepo = process.env.GITHUB_REPOSITORY || 'arcships/dim' } = {}) {
+  const reserved = new Set();
+  const localTags = execFileSync('git', ['tag', '--list', 'v*-alpha.*', 'v*-beta.*'], { cwd: root, encoding: 'utf8' });
+  for (const line of localTags.split('\n')) {
+    const version = line.trim().replace(/^v/, '');
+    if (prereleasePattern.test(version)) reserved.add(version);
+  }
+  const hasOrigin = spawnSync('git', ['remote', 'get-url', 'origin'], { cwd: root, stdio: 'ignore' }).status === 0;
+  if (hasOrigin) {
+    const remote = runWithRetry('git', ['ls-remote', '--tags', '--refs', 'origin', 'refs/tags/v*-alpha.*', 'refs/tags/v*-beta.*'], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    assert.ifError(remote.error);
+    assert.equal(remote.status, 0, `Cannot read remote tags from origin: ${remote.stderr}`);
+    for (const line of remote.stdout.split('\n')) {
+      const ref = line.trim().split(/\s+/)[1] ?? '';
+      const version = ref.replace(/^refs\/tags\/v/, '');
+      if (prereleasePattern.test(version)) reserved.add(version);
+    }
+  }
+  const queryGitHub = (endpoint, jqFilter, label) => {
+    const response = runWithRetry('gh', ['api', '--paginate', endpoint, '--jq', jqFilter], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    assert.ifError(response.error);
+    assert.equal(response.status, 0, `Cannot read ${label} from GitHub (${githubRepo}): ${response.stderr}`);
+    for (const version of extractPrereleases(response.stdout)) reserved.add(version);
+  };
+  queryGitHub(`repos/${githubRepo}/releases?per_page=100`, '.[] | .tag_name, .name', 'GitHub Releases');
+  if (includeOpenPrs) {
+    queryGitHub(`repos/${githubRepo}/pulls?state=open&per_page=100`, '.[] | .title, .head.ref', 'open pull requests');
+  }
+  return [...reserved];
+}
+
+export function nextReleaseVersion(channel, {
+  requested,
+  reserved = [],
+  lookup = versions,
+  baseVersion = readProductVersion(repo),
+} = {}) {
+  assert(channel === 'alpha' || channel === 'beta', `Expected channel alpha or beta, got ${channel}`);
+  const published = lookup('dimcode');
   const { optionalDependencies } = JSON.parse(readFileSync(path.join(repo, 'npm/package.json')));
   const packages = ['dimcode-alpha', ...Object.keys(optionalDependencies)];
-  const released = [...reserved, ...published, ...packages.flatMap(versions)];
-  const alphas = released.filter((value) => /^\d+\.\d+\.\d+-alpha\.\d+$/.test(value)).sort(compare);
+  const released = [...new Set([...reserved, ...published, ...packages.flatMap(lookup)])];
+  if (channel === 'alpha') {
+    const alphas = released.filter((value) => isChannelVersion(value, 'alpha')).sort(comparePrerelease);
+    let version = requested;
+    if (!version) {
+      const baseCore = isChannelVersion(baseVersion, 'alpha')
+        ? coreOf(baseVersion)
+        : (alphas.length > 0 ? coreOf(alphas.at(-1)) : '0.1.0');
+      const eligible = alphas.filter((value) => compareCore(coreOf(value), baseCore) >= 0);
+      version = eligible.length === 0 ? `${baseCore}-alpha.0` : incrementPrerelease(eligible.at(-1));
+    }
+    assert(isChannelVersion(version, 'alpha'), `Expected X.Y.Z-alpha.N, got ${version}`);
+    assert(!released.includes(version), `${version} is already on npm or reserved`);
+    if (alphas.length > 0) {
+      assert(comparePrerelease(version, alphas.at(-1)) > 0, `Alpha ${version} must advance past ${alphas.at(-1)}`);
+    }
+    const betas = published.filter((value) => isChannelVersion(value, 'beta')).sort(comparePrerelease);
+    assert(betas.length === 0 || compareCore(coreOf(version), coreOf(betas.at(-1))) <= 0,
+      `Alpha ${version} must stay below the newest dimcode beta ${betas.at(-1)}`);
+    return version;
+  }
+  const betas = released.filter((value) => isChannelVersion(value, 'beta')).sort(comparePrerelease);
   let version = requested;
   if (!version) {
-    if (alphas.length === 0) version = `${currentVersion.split('-')[0]}-alpha.0`;
-    else version = alphas.at(-1).replace(/\d+$/, (number) => String(Number(number) + 1));
+    const baseCore = isChannelVersion(baseVersion, 'beta') && compareCore(coreOf(baseVersion), MIN_BETA_CORE) > 0
+      ? coreOf(baseVersion)
+      : MIN_BETA_CORE;
+    const eligible = betas.filter((value) => compareCore(coreOf(value), baseCore) >= 0);
+    version = eligible.length === 0 ? `${baseCore}-beta.0` : incrementPrerelease(eligible.at(-1));
   }
-  assert(alphaVersion.test(version),
-    `Expected X.Y.Z-alpha.N, got ${version}`);
-  assert(!released.includes(version), `${version} is already on npm`);
-  const betas = published.filter((value) => /^\d+\.\d+\.\d+-beta\.\d+$/.test(value)).sort(compare);
-  assert(betas.length === 0 || compare(version.split('-')[0], betas.at(-1).split('-')[0]) <= 0,
-    `Alpha ${version} must stay below the newest dimcode beta ${betas.at(-1)}`);
+  assert(isChannelVersion(version, 'beta'), `Expected X.Y.Z-beta.N, got ${version}`);
+  assert(compareCore(coreOf(version), MIN_BETA_CORE) >= 0,
+    `Beta ${version} must be at least ${MIN_BETA_CORE}-beta.0`);
+  assert(!released.includes(version), `${version} is already on npm or reserved`);
+  if (betas.length > 0) {
+    assert(comparePrerelease(version, betas.at(-1)) > 0, `Beta ${version} must advance past ${betas.at(-1)}`);
+  }
   return version;
+}
+
+export function nextAlphaVersion(requested, reserved = []) {
+  return nextReleaseVersion('alpha', { requested, reserved });
 }
 
 /**
@@ -75,13 +198,6 @@ export function versionMismatches(root, version) {
     .map(([field, committed]) => `${field} says ${committed}`);
 }
 
-/**
- * Refuses `version` unless `root` carries it in every product field, and names
- * the two remedies. A version that is already tagged or published never equals
- * the allocated one: the allocator adds one to the highest alpha that is tagged
- * or on npm, so equality already excludes that case and the refusal names it
- * anyway.
- */
 export function assertReleaseVersion(root, version) {
   const mismatches = versionMismatches(root, version);
   if (mismatches.length === 0) return version;
@@ -92,12 +208,18 @@ export function assertReleaseVersion(root, version) {
 }
 
 export function setAlphaVersion(version) {
-  assert(alphaVersion.test(version), 'Expected an alpha version');
+  assert(isChannelVersion(version, 'alpha'), 'Expected an alpha version');
+  stampBuildVersion(version);
+}
+
+export function setReleaseVersion(version) {
+  releaseChannel(version);
   stampBuildVersion(version);
 }
 
 export function stampBuildVersion(version) {
-  if (version === currentVersion) return;
+  const previous = readProductVersion(repo);
+  if (version === previous) return;
   const edit = (file, change) => writeFileSync(path.join(repo, file), change(readFileSync(path.join(repo, file), 'utf8')));
   const json = (file, change) => edit(file, (text) => {
     const data = JSON.parse(text);
@@ -105,25 +227,42 @@ export function stampBuildVersion(version) {
     return `${JSON.stringify(data, null, 2)}\n`;
   });
   edit('Cargo.toml', (text) => text.replace(/(\[workspace\.package\]\s+version = ")[^"]+/, `$1${version}`));
-  edit('npm/package.json', (text) => text.replaceAll(`"${currentVersion}"`, `"${version}"`));
+  edit('npm/package.json', (text) => text.replaceAll(`"${previous}"`, `"${version}"`));
   json('runtime/package.json', (data) => { data.version = version; });
   json('runtime/package-lock.json', (data) => { data.version = version; data.packages[''].version = version; });
   execFileSync('cargo', ['metadata', '--format-version', '1'], { cwd: repo, stdio: ['ignore', 'ignore', 'inherit'] });
 }
 
 if (import.meta.main) {
-  const [first, second] = process.argv.slice(2);
-  if (first === '--verify') {
-    assert(second, 'Usage: node scripts/alpha-version.mjs --verify VERSION');
+  const args = process.argv.slice(2);
+  const usage = 'Usage: node scripts/alpha-version.mjs [--verify VERSION | --print-channel | [--channel alpha|beta] [--no-open-prs] | VERSION]';
+  if (args[0] === '--verify') {
+    assert(args.length === 2 && args[1], 'Usage: node scripts/alpha-version.mjs --verify VERSION');
     try {
-      console.log(assertReleaseVersion(repo, second));
+      console.log(assertReleaseVersion(repo, args[1]));
     } catch (error) {
       console.error(error.message);
       process.exit(1);
     }
-  } else if (first) setAlphaVersion(first);
-  else {
-    const tags = execFileSync('git', ['tag', '--list', 'v*-alpha.*'], { cwd: repo, encoding: 'utf8' });
-    console.log(nextAlphaVersion(undefined, tags.trim().split('\n').map(tag => tag.slice(1)).filter(Boolean)));
+  } else if (args[0] === '--print-channel') {
+    assert(args.length === 1, usage);
+    console.log(releaseChannel(readProductVersion(repo)));
+  } else if (args.length === 1 && !args[0].startsWith('-')) {
+    setReleaseVersion(args[0]);
+  } else {
+    let channel = 'alpha';
+    let includeOpenPrs = true;
+    for (let index = 0; index < args.length; index += 1) {
+      if (args[index] === '--channel') {
+        channel = args[++index];
+        assert(channel === 'alpha' || channel === 'beta', usage);
+      } else if (args[index] === '--no-open-prs') {
+        includeOpenPrs = false;
+      } else {
+        assert.fail(usage);
+      }
+    }
+    const reserved = collectReservedVersions(repo, { includeOpenPrs });
+    console.log(nextReleaseVersion(channel, { reserved }));
   }
 }

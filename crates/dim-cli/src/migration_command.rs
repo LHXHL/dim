@@ -25,6 +25,10 @@ pub(crate) struct Command {
 }
 
 const USAGE: &str = "Use migration [run|inspect] [--source OLD_HOME], migration retry TASK [--source OLD_HOME], or migration list|show TASK|cancel TASK; scripts must pass --source-stopped";
+const MAIN_DISTRIBUTIONS: &[(&str, &str, &str, &str)] = &[
+    ("global", ".dim", ".dim", "dimglobal.sqlite"),
+    ("cn", ".dimcode", ".dimcode", "dimcode.sqlite"),
+];
 
 pub(crate) fn parse(
     args: &mut std::iter::Peekable<impl Iterator<Item = String>>,
@@ -118,10 +122,7 @@ pub(crate) async fn run(
     let distributions: &[_] = if alpha {
         &[("cn", ".dimcode", ".dimcode-alpha", "dimcode.sqlite")]
     } else {
-        &[
-            ("global", ".dim", ".dim", "dimglobal.sqlite"),
-            ("cn", ".dimcode", ".dimcode", "dimcode.sqlite"),
-        ]
+        MAIN_DISTRIBUTIONS
     };
     let homes: Vec<_> = distributions
         .iter()
@@ -337,4 +338,62 @@ async fn execute(
             Ok((code, Some(serde_json::to_value(report)?)))
         }
     }
+}
+
+pub(crate) fn take_legacy_v2_notice(options: &Options) -> Option<String> {
+    if crate::update::channel(env!("CARGO_PKG_VERSION")) != "beta" {
+        return None;
+    }
+    let marker = options.home.join("rust/legacy-v2-notified");
+    if marker.exists() {
+        return None;
+    }
+    let isolated = options.home_explicit || std::env::var_os("DIMCODE_HOME").is_some();
+    let user_home = if isolated {
+        None
+    } else {
+        Some(PathBuf::from(std::env::var_os(if cfg!(windows) {
+            "USERPROFILE"
+        } else {
+            "HOME"
+        })?))
+    };
+    let mut sources: Vec<_> = MAIN_DISTRIBUTIONS
+        .iter()
+        .filter_map(|&(_, directory, _, database)| {
+            let source = match &user_home {
+                Some(home) => home.join(directory).join("v2"),
+                None => options.home.join("v2"),
+            };
+            source.join(database).is_file().then_some(source)
+        })
+        .collect();
+    sources.dedup();
+    if sources.is_empty() {
+        return None;
+    }
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        file.mode(0o600);
+    }
+    file.open(marker).ok()?;
+    let listed = sources
+        .iter()
+        .map(|path| safe(&path.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let command = if isolated {
+        format!(
+            "dimcode --home {}",
+            crate::client::shell_word(&options.home.display().to_string())
+        )
+    } else {
+        "dimcode".to_owned()
+    };
+    Some(format!(
+        "Legacy v2 data detected at {listed}.\n  You can postpone importing it indefinitely. Your legacy data stays untouched until you import it.\n  Importing large histories can take a while. Close the legacy CLI and Desktop before running `{command} migration`.\n  Use `{command} migration list` to check progress or `{command} migration retry TASK` to resume an interrupted import."
+    ))
 }

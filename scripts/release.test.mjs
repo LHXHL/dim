@@ -204,6 +204,125 @@ test('the dispatch refusal names both remedies, including an already published v
   });
 });
 
+test('allocates beta versions from 0.6.0-beta.0 past legacy v2 betas while preserving the alpha beta-ceiling guard', async () => {
+  const { nextReleaseVersion, releaseChannel } = await guard();
+  assert.equal(releaseChannel('0.1.0-alpha.34'), 'alpha');
+  assert.equal(releaseChannel('0.6.0-beta.0'), 'beta');
+  const registry = {
+    dimcode: ['0.1.0-alpha.7', '0.5.19-beta.2', '0.5.37-beta.0', '0.5.38'],
+    'dimcode-alpha': ['0.1.0-alpha.9', '0.1.0-alpha.34'],
+    'dimcode-darwin-arm64': ['0.5.37-beta.0', '0.5.38', '0.1.0-alpha.34'],
+  };
+  const lookup = (name) => registry[name] ?? [];
+
+  assert.equal(
+    nextReleaseVersion('beta', { lookup, baseVersion: '0.1.0-alpha.34' }),
+    '0.6.0-beta.0',
+    'the first v3 beta starts at 0.6.0-beta.0 instead of incrementing legacy 0.5.37-beta.0',
+  );
+  assert.equal(
+    nextReleaseVersion('beta', { lookup, reserved: ['0.6.0-beta.0', '0.6.0-beta.2', '0.6.0-beta.9'], baseVersion: '0.1.0-alpha.35' }),
+    '0.6.0-beta.10',
+    'numeric SemVer comparison orders beta.9 above beta.2 and allocates beta.10',
+  );
+  assert.equal(
+    nextReleaseVersion('beta', { lookup, reserved: ['0.6.0-beta.4'], baseVersion: '0.7.0-beta.0' }),
+    '0.7.0-beta.0',
+    'a higher beta minor committed in Cargo.toml starts that minor at beta.0',
+  );
+  assert.throws(
+    () => nextReleaseVersion('beta', { requested: '0.5.38-beta.0', lookup }),
+    /must be at least 0\.6\.0-beta\.0/,
+  );
+  assert.throws(
+    () => nextReleaseVersion('beta', { requested: '0.6.0-beta.2', reserved: ['0.6.0-beta.3'], lookup }),
+    /must advance past 0\.6\.0-beta\.3/,
+  );
+
+  const afterFirstBeta = (name) => (name === 'dimcode' ? [...registry.dimcode, '0.6.0-beta.0'] : lookup(name));
+  assert.equal(
+    nextReleaseVersion('alpha', { lookup: afterFirstBeta, baseVersion: '0.6.0-beta.0' }),
+    '0.1.0-alpha.35',
+    'allocating an alpha when main carries a beta version still advances the alpha line',
+  );
+  assert.throws(
+    () => nextReleaseVersion('alpha', { requested: '0.7.0-alpha.0', lookup: afterFirstBeta }),
+    /must stay below the newest dimcode beta 0\.6\.0-beta\.0/,
+  );
+});
+
+test('collectReservedVersions scans local and remote tags, draft GitHub Releases, and optional open PRs, failing closed on API errors', { skip: process.platform === 'win32' }, async (t) => {
+  const temporary = fixture(t);
+  const remote = path.join(temporary, 'origin.git');
+  const local = path.join(temporary, 'local');
+  mkdirSync(remote);
+  mkdirSync(local);
+  assert.equal(spawnSync('git', ['init', '--bare', remote]).status, 0);
+  assert.equal(spawnSync('git', ['init', local]).status, 0);
+  assert.equal(spawnSync('git', ['-C', local, 'config', 'user.email', 'test@example.com']).status, 0);
+  assert.equal(spawnSync('git', ['-C', local, 'config', 'user.name', 'Test']).status, 0);
+  writeFileSync(path.join(local, 'Cargo.toml'), '[workspace.package]\nversion = "0.6.0-beta.0"\n');
+  assert.equal(spawnSync('git', ['-C', local, 'add', 'Cargo.toml']).status, 0);
+  assert.equal(spawnSync('git', ['-C', local, 'commit', '-m', 'init']).status, 0);
+  assert.equal(spawnSync('git', ['-C', local, 'remote', 'add', 'origin', remote]).status, 0);
+  assert.equal(spawnSync('git', ['-C', local, 'tag', 'v0.6.0-beta.0']).status, 0);
+  assert.equal(spawnSync('git', ['-C', local, 'push', 'origin', 'HEAD', '--tags']).status, 0);
+  assert.equal(spawnSync('git', ['-C', local, 'tag', '-d', 'v0.6.0-beta.0']).status, 0);
+  assert.equal(spawnSync('git', ['-C', local, 'tag', 'v0.1.0-alpha.34']).status, 0);
+
+  const bin = path.join(temporary, 'bin');
+  mkdirSync(bin);
+  writeFileSync(path.join(bin, 'gh'), `#!/bin/sh
+if [ "$GH_FAIL" = 1 ]; then
+  echo "API unavailable" >&2
+  exit 1
+fi
+case "$3" in
+  repos/arcships/dim/releases*)
+    printf 'v0.6.0-beta.1\\nDim v0.6.0-beta.1 (draft)\\nv0.1.0-alpha.35\\n'
+    ;;
+  repos/arcships/dim/pulls*)
+    printf 'chore: prepare v0.6.0-beta.2\\nrelease/v0.6.0-beta.2\\nfeat: unrelated work\\nfeat/branch\\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`, { mode: 0o755 });
+
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${previousPath}`;
+  t.after(() => { process.env.PATH = previousPath; });
+
+  const { collectReservedVersions, nextReleaseVersion } = await guard();
+  const withPrs = collectReservedVersions(local, { includeOpenPrs: true, githubRepo: 'arcships/dim' });
+  assert.deepEqual(
+    withPrs.sort(),
+    ['0.1.0-alpha.34', '0.1.0-alpha.35', '0.6.0-beta.0', '0.6.0-beta.1', '0.6.0-beta.2'],
+  );
+  const withoutPrs = collectReservedVersions(local, { includeOpenPrs: false, githubRepo: 'arcships/dim' });
+  assert.deepEqual(
+    withoutPrs.sort(),
+    ['0.1.0-alpha.34', '0.1.0-alpha.35', '0.6.0-beta.0', '0.6.0-beta.1'],
+  );
+  assert.equal(
+    nextReleaseVersion('beta', { reserved: withPrs, lookup: () => ['0.5.37-beta.0', '0.5.38'], baseVersion: '0.1.0-alpha.34' }),
+    '0.6.0-beta.3',
+  );
+  assert.equal(
+    nextReleaseVersion('beta', { reserved: withoutPrs, lookup: () => ['0.5.37-beta.0', '0.5.38'], baseVersion: '0.6.0-beta.2' }),
+    '0.6.0-beta.2',
+  );
+
+  process.env.GH_FAIL = '1';
+  t.after(() => { delete process.env.GH_FAIL; });
+  assert.throws(
+    () => collectReservedVersions(local, { includeOpenPrs: true, githubRepo: 'arcships/dim' }),
+    /Cannot read GitHub Releases/,
+  );
+  delete process.env.GH_FAIL;
+});
+
 test('the default list stages its content and optional plugins and runs no npm ci', {skip:process.platform==='win32'}, (t)=>{
   const temporary=fixture(t);
   const bin=path.join(temporary,'bin');
