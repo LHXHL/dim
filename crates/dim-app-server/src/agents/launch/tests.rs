@@ -6,7 +6,7 @@ use dim_agent_capabilities::methods::RpcError;
 use dim_agent_runtime::{AgentError, SessionConfig};
 use rusqlite::Connection;
 use serde_json::json;
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 async fn serve(directory: &Path) -> crate::RunningServer {
     crate::serve(
@@ -166,7 +166,7 @@ async fn a_stale_reservation_is_reclaimed_and_the_flight_stays_exclusive() {
             |_| Box::pin(async { Ok(()) }),
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("the reserved creation starts"));
     index
         .set_launch_published(key, session.id().to_owned())
         .await
@@ -244,7 +244,7 @@ async fn a_failed_finish_rolls_back_the_session_and_releases_the_key() {
             |_| Box::pin(async { Ok(()) }),
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("the reserved creation starts"));
     index
         .set_launch_published(key.clone(), session.id().to_owned())
         .await
@@ -288,7 +288,7 @@ async fn discarding_a_pending_creation_rolls_back_its_session_and_key() {
             |_| Box::pin(async { Ok(()) }),
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("the reserved creation starts"));
     let session = pending.session().id().to_owned();
     pending.discard().await;
     assert!(index.launch_key(key).await.unwrap().is_none());

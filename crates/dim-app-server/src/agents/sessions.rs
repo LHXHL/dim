@@ -1,4 +1,4 @@
-use super::launch::{LaunchStart, unix_millis, validate_launch_id};
+use super::launch::{LaunchStart, validate_launch_id};
 use super::{AgentHost, AgentIndex, Session};
 use crate::protocol::{Empty, PROTOCOL_VERSION, SessionOrigin, session_cwd};
 use dim_agent_capabilities::{

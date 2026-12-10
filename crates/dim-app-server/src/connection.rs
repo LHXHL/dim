@@ -74,11 +74,17 @@ fn rpc_line(
 }
 
 #[derive(serde::Serialize)]
+struct CreateModelSelection<'a> {
+    provider: &'a Option<String>,
+    model_id: &'a Option<String>,
+}
+
+#[derive(serde::Serialize)]
 struct CreateLaunchFingerprint<'a> {
     entry: &'static str,
     protocol_version: u32,
     cwd: &'a str,
-    model: &'a Option<ModelSelection>,
+    model: Option<CreateModelSelection<'a>>,
     model_from_session: &'a Option<String>,
     model_preferences: &'a Option<ModelPreferenceUpdate>,
     startup: Option<CreateStartupFingerprint>,
@@ -133,11 +139,15 @@ pub(crate) fn create_launch_fingerprint(
             max_output_tokens: startup.max_output_tokens,
             auto_compact_window: startup.auto_compact_window.clone(),
         });
+    let model = params.model.as_ref().map(|model| CreateModelSelection {
+        provider: &model.provider,
+        model_id: &model.model_id,
+    });
     let fingerprint = CreateLaunchFingerprint {
         entry: "session.create",
         protocol_version,
         cwd: &params.cwd,
-        model: &params.model,
+        model,
         model_from_session: &params.model_from_session,
         model_preferences: &params.model_preferences,
         startup,
@@ -250,7 +260,7 @@ async fn stored_create_result(
         .ok_or_else(|| session_closed_with_id(session_id))?;
     let sequence = store
         .timeline_store()
-        .head(TimelineKey {
+        .head(&TimelineKey {
             session_id: session_id.to_owned(),
             branch_id: ROOT_BRANCH_ID.to_owned(),
         })
@@ -283,7 +293,7 @@ async fn stored_create_result(
 enum CreateLaunchReservation {
     None,
     Reserved(crate::storage::LaunchKeyInput),
-    Replay(CreateResult),
+    Replay(Box<CreateResult>),
 }
 
 async fn reserve_create_launch(
@@ -301,7 +311,7 @@ async fn reserve_create_launch(
     {
         return create_result_from_key(rpc, record, claim.fingerprint())
             .await
-            .map(CreateLaunchReservation::Replay);
+            .map(|result| CreateLaunchReservation::Replay(Box::new(result)));
     }
     Ok(CreateLaunchReservation::Reserved(
         claim.input("{}".into(), None),
@@ -2271,7 +2281,9 @@ impl Connection {
                 let launch_input = match reserve_create_launch(rpc, &mut launch).await? {
                     CreateLaunchReservation::None => None,
                     CreateLaunchReservation::Reserved(input) => Some(input),
-                    CreateLaunchReservation::Replay(result) => return Ok(Reply::Create(result)),
+                    CreateLaunchReservation::Replay(result) => {
+                        return Ok(Reply::Create(*result));
+                    }
                 };
                 let release_key = launch_input.clone();
                 let target = params.model.unwrap_or_else(|| {
@@ -2312,6 +2324,7 @@ impl Connection {
                     let host = adopt_host.clone();
                     let pending_slot = adopt_pending.clone();
                     let adopt_error = adopt_error.clone();
+                    let launch_input = launch_input.clone();
                     Box::pin(async move {
                         let (mut config, worktree) = state
                             .lock()
@@ -2487,7 +2500,9 @@ impl Connection {
                 let launch_input = match reserve_create_launch(rpc, &mut launch).await? {
                     CreateLaunchReservation::None => None,
                     CreateLaunchReservation::Reserved(input) => Some(input),
-                    CreateLaunchReservation::Replay(result) => return Ok(Reply::Create(result)),
+                    CreateLaunchReservation::Replay(result) => {
+                        return Ok(Reply::Create(*result));
+                    }
                 };
                 let release_key = launch_input.clone();
                 let created = rpc
