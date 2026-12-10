@@ -43,6 +43,8 @@ mod attention;
 mod configuration;
 pub(crate) use configuration::check_configuration;
 mod fork;
+mod launch;
+pub(crate) use launch::{LaunchClaim, LaunchStart, validate_launch_id};
 pub(crate) const SESSION_NAMESPACE: &str = "session.agent";
 
 mod sessions;
@@ -83,7 +85,7 @@ impl Drop for SessionCleanup {
         let session_id = self.session_id.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _ = index.delete(&session_id).await;
+                let _ = index.rollback(&session_id).await;
             });
         }
     }
@@ -146,11 +148,11 @@ impl SessionCleanup {
         let index = self.index.clone();
         let session_id = self.session_id.clone();
         Box::pin(async move {
-            if let Err(error) = index.delete(&session_id).await {
+            if let Err(error) = index.rollback(&session_id).await {
                 tracing::warn!(
                     %session_id,
                     %error,
-                    "an abandoned worktree creation could not delete its Session"
+                    "an abandoned creation could not roll back its Session"
                 );
             }
         })
@@ -1121,6 +1123,15 @@ impl AgentIndex {
     pub(crate) fn closed(&self, id: &str) -> bool {
         self.directory.inner.lock().expect("agent index").closed(id)
     }
+    pub(crate) fn closing(&self, id: &str) -> bool {
+        self.directory
+            .inner
+            .lock()
+            .expect("agent index")
+            .sessions
+            .get(id)
+            .is_some_and(|slot| slot.closing.load(Ordering::Acquire))
+    }
     pub(crate) fn session_available(&self, id: &str) -> bool {
         self.host_by_session(id).is_some() && !self.closed(id)
     }
@@ -1154,6 +1165,9 @@ impl AgentIndex {
     }
     pub(crate) fn has_session_store(&self) -> bool {
         self.session_store.is_some()
+    }
+    pub(crate) fn session_store(&self) -> Option<&SessionStore> {
+        self.session_store.as_deref()
     }
     pub(crate) async fn catalog_updated_at(
         &self,
@@ -1962,9 +1976,9 @@ impl AgentIndex {
             .map_err(CreateSessionError::Agent)?;
         let mut cleanup = SessionCleanup::armed(self, session.id());
         if let Err(error) = finish(session.clone()).await {
-            if let Err(delete) = self.delete(session.id()).await {
+            if let Err(rollback) = self.rollback(session.id()).await {
                 cleanup.disarm();
-                return Err(CreateSessionError::Agent(delete));
+                return Err(CreateSessionError::Agent(rollback));
             }
             cleanup.disarm();
             return Err(error);
@@ -2231,6 +2245,49 @@ impl AgentIndex {
             self.announce(removed).await;
         }
         Ok(outcome)
+    }
+
+    pub(crate) async fn rollback(&self, id: &str) -> dim_agent_runtime::Result<()> {
+        ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
+            dim_agent_runtime::check_session_id(id)?;
+            let slot = self.slot(id);
+            let gate = slot.gate.lock().await;
+            let loaded = self
+                .host_by_session(id)
+                .and_then(|host| host.agent.get_session(id));
+            if let Some(session) = &loaded {
+                slot.closed.store(true, Ordering::Release);
+                if let Err(error) = session.close().await {
+                    tracing::error!(
+                        %error,
+                        session_id = id,
+                        "Session cleanup failed before its rollback"
+                    );
+                }
+            }
+            self.directory.settle(id, None);
+            if let Some(store) = &self.session_store {
+                use dim_agent_runtime::TimelineStore;
+                store.timeline_store().rollback_session(id).await?;
+            }
+            let owner = {
+                let mut inner = self.directory.inner.lock().expect("agent index");
+                let owner = inner.versions.remove(id);
+                inner.unavailable_sessions.remove(id);
+                slot.deleted.store(true, Ordering::Release);
+                owner
+            };
+            if let Some((agent_id, _)) = &owner {
+                let agent_id = agent_id.clone();
+                self.release_owned(&agent_id).await;
+            }
+            drop(gate);
+            drop(slot);
+            self.directory.inner.lock().expect("agent index").sweep();
+            Ok(())
+        })
+        .await
+        .map_err(|_| AgentError::Reloading("process admission".into()))?
     }
 
     async fn remove_locked(

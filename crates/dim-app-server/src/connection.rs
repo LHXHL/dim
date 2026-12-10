@@ -12,7 +12,7 @@ use axum::extract::ws::{Message, WebSocket};
 use dim_agent_capabilities::{
     environment_clients::{ClientChannel, DeclaredClientKind},
     host::{HostError, HostErrorKind, ModelPortError},
-    methods::{Accepted, CallSite, CallerConnection, Callers, NotifyError, RpcError},
+    methods::{Accepted, CallSite, CallerConnection, Callers, ErrorData, NotifyError, RpcError},
     permission::{Permission, PermissionState, PermissionUpdateError},
     provider_service::{
         AdoptStartupAdopted, AdoptStartupRequest, PreferencesRequest,
@@ -21,9 +21,10 @@ use dim_agent_capabilities::{
     skills::SkillsBranch,
     workspace_tools::background::{BackgroundExec, TaskError},
 };
-use dim_agent_runtime::{AgentError, Names, Session};
+use dim_agent_runtime::{AgentError, Names, Session, TimelineKey, TimelineStore};
 use dim_agent_types::{
-    ContentBlock, DEFAULT_BRANCH_ID, InputMessageData, ROOT_BRANCH_ID, UserInput,
+    ContentBlock, DEFAULT_BRANCH_ID, InputMessageData, ModelProtocol, PermissionPolicy,
+    ROOT_BRANCH_ID, UserInput,
 };
 use futures_util::{
     SinkExt, StreamExt,
@@ -38,8 +39,9 @@ mod upload_staging;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -69,6 +71,236 @@ fn rpc_line(
     line: &str,
 ) -> Result<dim_agent_runtime::Line, RpcError> {
     index.line(session, line).map_err(RpcError::from)
+}
+
+#[derive(serde::Serialize)]
+struct CreateLaunchFingerprint<'a> {
+    entry: &'static str,
+    cwd: &'a str,
+    model: &'a Option<ModelSelection>,
+    model_from_session: &'a Option<String>,
+    model_preferences: &'a Option<ModelPreferenceUpdate>,
+    startup: Option<CreateStartupFingerprint>,
+    system_prompt: &'a Option<String>,
+    append_system_prompt: &'a Option<String>,
+    tools: &'a Option<Vec<String>>,
+    permission_policy: &'a Option<PermissionPolicy>,
+    agent_id: &'a Option<String>,
+    interactive: &'a Option<bool>,
+    origin: &'a Option<SessionOrigin>,
+    language: &'a Option<dim_agent_runtime::ReplyLanguage>,
+    tool_mode: &'a Option<dim_agent_runtime::ToolMode>,
+    worktree: &'a Option<CreateWorktree>,
+}
+
+#[derive(serde::Serialize)]
+struct CreateStartupFingerprint {
+    connection: Option<CreateConnectionFingerprint>,
+    context_window: Option<u64>,
+    max_output_tokens: Option<u64>,
+    auto_compact_window: Option<crate::provider::AutoCompactWindow>,
+}
+
+#[derive(serde::Serialize)]
+struct CreateConnectionFingerprint {
+    api_format: ModelProtocol,
+    base_url: String,
+    api_key_sha256: Option<String>,
+    auth_token_sha256: Option<String>,
+    headers_sha256: String,
+}
+
+pub(crate) fn create_launch_fingerprint(params: &Create) -> Result<String, RpcError> {
+    let startup = params
+        .startup
+        .as_ref()
+        .map(|startup| CreateStartupFingerprint {
+            connection: startup
+                .connection
+                .as_ref()
+                .map(|connection| CreateConnectionFingerprint {
+                    api_format: connection.api_format,
+                    base_url: connection.base_url.clone(),
+                    api_key_sha256: connection.api_key.as_deref().map(sha256_hex),
+                    auth_token_sha256: connection.auth_token.as_deref().map(sha256_hex),
+                    headers_sha256: headers_sha256(&connection.headers),
+                }),
+            context_window: startup.context_window,
+            max_output_tokens: startup.max_output_tokens,
+            auto_compact_window: startup.auto_compact_window.clone(),
+        });
+    let fingerprint = CreateLaunchFingerprint {
+        entry: "session.create",
+        cwd: &params.cwd,
+        model: &params.model,
+        model_from_session: &params.model_from_session,
+        model_preferences: &params.model_preferences,
+        startup,
+        system_prompt: &params.system_prompt,
+        append_system_prompt: &params.append_system_prompt,
+        tools: &params.tools,
+        permission_policy: &params.permission_policy,
+        agent_id: &params.agent_id,
+        interactive: &params.interactive,
+        origin: &params.origin,
+        language: &params.language,
+        tool_mode: &params.tool_mode,
+        worktree: &params.worktree,
+    };
+    serde_json::to_string(&fingerprint)
+        .map_err(|error| RpcError::invalid(format!("launchId fingerprint: {error}")))
+}
+
+fn sha256_hex(value: &str) -> String {
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+
+fn headers_sha256(headers: &HashMap<String, String>) -> String {
+    let ordered: BTreeMap<&str, &str> = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&ordered).expect("a header map serializes"))
+    )
+}
+
+fn launch_conflict() -> RpcError {
+    RpcError::app(
+        -32000,
+        "session_launch_conflict",
+        "launchId was already used with different Session creation content",
+    )
+}
+
+fn session_closed_with_id(session_id: &str) -> RpcError {
+    let mut details = BTreeMap::new();
+    details.insert("sessionId".into(), Value::String(session_id.into()));
+    RpcError {
+        code: -32000,
+        message: format!("Session {session_id} is closed"),
+        data: Some(ErrorData {
+            app_error: "session_closed".into(),
+            details,
+            daemon_busy: None,
+        }),
+    }
+}
+
+async fn create_result_from_key(
+    rpc: &RpcService,
+    record: crate::storage::LaunchKeyRecord,
+    fingerprint: &str,
+) -> Result<CreateResult, RpcError> {
+    if record.fingerprint != fingerprint {
+        return Err(launch_conflict());
+    }
+    let Some(session_id) = record.session_id.clone() else {
+        return Err(RpcError::reloading());
+    };
+    if rpc.index.closing(&session_id) || rpc.index.closed(&session_id) {
+        return Err(session_closed_with_id(&session_id));
+    }
+    let exists = rpc
+        .index
+        .session_exists(&session_id)
+        .await
+        .map_err(RpcError::from)?;
+    if !record.published {
+        if !exists {
+            rpc.index
+                .delete_launch_key(
+                    record.launch_id.clone(),
+                    session_id.clone(),
+                    record.created_at_ms,
+                )
+                .await
+                .map_err(RpcError::from)?;
+            return Err(RpcError::reloading());
+        }
+        rpc.index
+            .set_launch_published(record.launch_id.clone(), session_id.clone())
+            .await
+            .map_err(RpcError::from)?;
+    } else if !exists {
+        return Err(session_closed_with_id(&session_id));
+    }
+    stored_create_result(rpc, &session_id, record.worktree.as_deref()).await
+}
+
+async fn stored_create_result(
+    rpc: &RpcService,
+    session_id: &str,
+    worktree: Option<&str>,
+) -> Result<CreateResult, RpcError> {
+    let store = rpc
+        .index
+        .session_store()
+        .ok_or_else(|| RpcError::invalid("launchId requires the native store"))?;
+    let config = store
+        .session_config(session_id)
+        .await
+        .map_err(RpcError::from)?
+        .ok_or_else(|| session_closed_with_id(session_id))?;
+    let sequence = store
+        .timeline_store()
+        .head(TimelineKey {
+            session_id: session_id.to_owned(),
+            branch_id: ROOT_BRANCH_ID.to_owned(),
+        })
+        .await
+        .map_err(RpcError::from)?;
+    let worktree = worktree
+        .map(serde_json::from_str::<crate::worktrees::CreatedWorktreeReply>)
+        .transpose()
+        .map_err(|error| {
+            RpcError::from(AgentError::Storage(format!(
+                "the stored create worktree is invalid: {error}"
+            )))
+        })?;
+    Ok(CreateResult {
+        session_id: session_id.to_owned(),
+        model: dim_agent_types::ModelId {
+            provider_id: config.model.provider_id.clone(),
+            model_id: config.model.model_id.clone(),
+        },
+        model_preferences: crate::provider::adopted_selection_preferences(
+            config.model.config.as_ref(),
+            config.model.metadata.as_ref(),
+        ),
+        sequence,
+        worktree,
+        auto_compact_window_elevation: None,
+    })
+}
+
+enum CreateLaunchReservation {
+    None,
+    Reserved(crate::storage::LaunchKeyInput),
+    Replay(CreateResult),
+}
+
+async fn reserve_create_launch(
+    rpc: &RpcService,
+    launch: &mut Option<crate::agents::LaunchClaim>,
+) -> Result<CreateLaunchReservation, RpcError> {
+    let Some(claim) = launch.as_mut() else {
+        return Ok(CreateLaunchReservation::None);
+    };
+    if let Some(record) = rpc
+        .index
+        .reserve_launch(claim)
+        .await
+        .map_err(RpcError::from)?
+    {
+        return create_result_from_key(rpc, record, claim.fingerprint())
+            .await
+            .map(CreateLaunchReservation::Replay);
+    }
+    Ok(CreateLaunchReservation::Reserved(
+        claim.input("{}".into(), None),
+    ))
 }
 
 fn summary_record(
@@ -585,6 +817,9 @@ impl Connection {
                                                 "session.attach.expectedCwd",
                                                 "session.attach.expectedConfig",
                                             ]);
+                                            if self.hub.config().database_path.is_some() {
+                                                features.push("session.create.launchId");
+                                            }
                                             if self.hub.config().product_home.is_some() {
                                                 features
                                                     .push("session.create.clearModelPreferences");
@@ -1918,6 +2153,28 @@ impl Connection {
                 "modelFromSession cannot be combined with model, startup or modelPreferences",
             ));
         }
+        let mut launch = None;
+        if let Some(launch_id) = &params.launch_id {
+            crate::agents::validate_launch_id(launch_id).map_err(RpcError::invalid)?;
+            if !rpc.index.has_session_store() {
+                return Err(RpcError::invalid("launchId requires the native store"));
+            }
+            let fingerprint = create_launch_fingerprint(&params)?;
+            match rpc
+                .index
+                .begin_launch(launch_id, &fingerprint)
+                .await
+                .map_err(RpcError::from)?
+            {
+                crate::agents::LaunchStart::Conflict => return Err(launch_conflict()),
+                crate::agents::LaunchStart::Existing { record, flight } => {
+                    let result = create_result_from_key(rpc, record, &fingerprint).await;
+                    drop(flight);
+                    return result.map(Reply::Create);
+                }
+                crate::agents::LaunchStart::Claimed(claim) => launch = Some(claim),
+            }
+        }
         let source = if let Some(id) = &params.model_from_session {
             self.authorize(rpc, id)?;
             Some(rpc.index.acquire(id).await?)
@@ -2006,6 +2263,12 @@ impl Connection {
                     .ctx
                     .get::<ProviderFace>()
                     .ok_or_else(RpcError::reloading)?;
+                let launch_input = match reserve_create_launch(rpc, &mut launch).await? {
+                    CreateLaunchReservation::None => None,
+                    CreateLaunchReservation::Reserved(input) => Some(input),
+                    CreateLaunchReservation::Replay(result) => return Ok(Reply::Create(result)),
+                };
+                let release_key = launch_input.clone();
                 let target = params.model.unwrap_or_else(|| {
                     host.profile
                         .model
@@ -2058,7 +2321,7 @@ impl Connection {
                                 adopt_version,
                                 origin,
                                 worktree,
-                                None,
+                                launch_input.clone(),
                                 |_| Box::pin(async { Ok(()) }),
                             )
                             .await
@@ -2101,6 +2364,12 @@ impl Connection {
                         let pending = pending_slot.lock().unwrap().take();
                         if let Some(pending) = pending {
                             pending.discard().await;
+                        }
+                        if let Some(input) = &release_key {
+                            let _ = rpc
+                                .index
+                                .release_launch_key(input.launch_id.clone(), input.reserved_at_ms)
+                                .await;
                         }
                         let rpc_error = adopt_error_slot.lock().unwrap().take();
                         if let Some(rpc_error) = rpc_error {
@@ -2210,7 +2479,13 @@ impl Connection {
                         Ok(())
                     })
                 };
-                let (session, worktree) = rpc
+                let launch_input = match reserve_create_launch(rpc, &mut launch).await? {
+                    CreateLaunchReservation::None => None,
+                    CreateLaunchReservation::Reserved(input) => Some(input),
+                    CreateLaunchReservation::Replay(result) => return Ok(Reply::Create(result)),
+                };
+                let release_key = launch_input.clone();
+                let created = rpc
                     .index
                     .create_with_worktree(
                         &host,
@@ -2218,12 +2493,35 @@ impl Connection {
                         self.protocol_version(),
                         origin,
                         params.worktree,
-                        None,
+                        launch_input,
                         finish,
                     )
-                    .await?;
+                    .await;
+                let (session, worktree) = match created {
+                    Ok(created) => created,
+                    Err(error) => {
+                        if let Some(input) = &release_key
+                            && !matches!(
+                                &error,
+                                crate::agents::CreateSessionError::Agent(AgentError::Reloading(_))
+                            )
+                        {
+                            let _ = rpc
+                                .index
+                                .release_launch_key(input.launch_id.clone(), input.reserved_at_ms)
+                                .await;
+                        }
+                        return Err(error.into());
+                    }
+                };
                 (session, worktree, None)
             };
+        if let Some(claim) = &launch {
+            rpc.index
+                .set_launch_published(claim.launch_id().to_owned(), session.id().to_owned())
+                .await
+                .map_err(RpcError::from)?;
+        }
         rpc.index.retain_versions();
         Ok(Reply::Create(CreateResult {
             session_id: session.id().to_owned(),
