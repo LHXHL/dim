@@ -130,7 +130,7 @@ pub(crate) enum Writer {
     #[cfg(any(unix, windows))]
     Local(WriteHalf<LocalStream>),
     Ws(SplitSink<WebSocket, Message>),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     Failing(io::ErrorKind),
     #[cfg(test)]
     Stalled,
@@ -199,7 +199,7 @@ impl Writer {
                 ))
                 .await
                 .map_err(io::Error::other),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             Self::Failing(kind) => Err(io::Error::from(*kind)),
             #[cfg(test)]
             Self::Stalled => std::future::pending().await,
@@ -765,7 +765,6 @@ impl Connection {
         if self.hub.closing.is_cancelled() {
             self.close.record(CloseReason::HubShutdown);
         }
-        self.close.record(CloseReason::Cancelled);
         self.finish().await;
         let mut writer = writer_task.await.unwrap_or_default();
         if let Some(id) = self.shutdown_reply.lock().expect("shutdown reply").take() {
@@ -2538,6 +2537,11 @@ impl ConnectionHub {
         entry: Entry,
         closing: CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
+        #[cfg(feature = "testing")]
+        let writer = match (self.config.write_failure, writer) {
+            (Some(kind), Writer::Local(_)) => Writer::Failing(kind),
+            (_, writer) => writer,
+        };
         let (connection, outbound) = Connection::new(self.clone(), entry, closing);
         self.tasks.spawn(connection.run(reader, writer, outbound))
     }

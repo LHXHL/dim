@@ -135,6 +135,8 @@ pub struct ServerConfig {
     pub publication_hold: Option<Arc<PublicationHold>>,
     #[cfg(feature = "testing")]
     pub assembly_probe: Option<Arc<AssemblyProbe>>,
+    #[cfg(feature = "testing")]
+    pub write_failure: Option<std::io::ErrorKind>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -172,6 +174,8 @@ impl Default for ServerConfig {
             publication_hold: None,
             #[cfg(feature = "testing")]
             assembly_probe: None,
+            #[cfg(feature = "testing")]
+            write_failure: None,
         }
     }
 }

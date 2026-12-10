@@ -163,14 +163,10 @@ async fn a_full_outbound_queue_warns_once_with_its_occupancy() {
     let start = mark();
     let server = launch(|config| config.write_timeout = Duration::from_secs(1)).await;
     let mut client = Client::connect(&server, "admission-probe").await;
-    let blocking = "x".repeat(1024 * 1024);
-    client
-        .raw(json!({"jsonrpc":"2.0","id":blocking,"method":"daemon.ping","params":{}}))
-        .await
-        .expect("the blocking request");
-    for id in 0..2048u64 {
+    let blocking = "x".repeat(8 * 1024 * 1024);
+    for _ in 0..6 {
         if client
-            .raw(json!({"jsonrpc":"2.0","id":id,"method":"daemon.ping","params":{}}))
+            .raw(json!({"jsonrpc":"2.0","id":blocking,"method":"daemon.ping","params":{}}))
             .await
             .is_err()
         {
@@ -321,4 +317,32 @@ async fn a_hub_shutdown_warns_once_for_the_connection_it_cancels() {
         .expect("the server settled")
         .expect("the server joined");
     assert_eq!(reason, ShutdownReason::Graceful);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_write_warns_once_with_its_error_kind() {
+    let _serial = SERIAL.lock().await;
+    let start = mark();
+    let server = launch(|config| {
+        config.write_failure = Some(std::io::ErrorKind::BrokenPipe);
+    })
+    .await;
+    let mut client = BufReader::new(
+        UnixStream::connect(server.unix_path.as_ref().expect("a unix server"))
+            .await
+            .expect("a connected client"),
+    );
+    client
+        .get_mut()
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"protocolVersion\":4,\"clientKind\":\"other\",\"clientName\":\"write-error-probe\"}}\n",
+        )
+        .await
+        .expect("the hello request");
+    let text = wait_for(start, "reason=write_error").await;
+    let line = the_warning(&text, "write_error");
+    assert!(line.contains("kind=BrokenPipe"), "{line}");
+    assert!(line.contains("client=write-error-probe"), "{line}");
+    drop(client);
+    shutdown(server).await;
 }
