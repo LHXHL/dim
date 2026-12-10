@@ -534,6 +534,19 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_execute_title_leads_its_group() {
+        let rows = [call(
+            "execute",
+            json!({"command": "npm test", "title": "Run the tests"}),
+            Some("ok"),
+        )];
+        assert_eq!(
+            drawn(&rows, Detail::Collapsed, 80),
+            ["✓ Run the tests · npm"]
+        );
+    }
+
+    #[test]
     fn a_mixed_batch_keeps_its_header_when_a_command_has_a_title() {
         let rows = [
             call(
@@ -607,6 +620,138 @@ mod tests {
             ["✓ Ran 2 commands · npm ×2"]
         );
         assert_eq!(drawn(&rows, Detail::Summary, 80)[0], "✓ Ran 2 commands");
+    }
+
+    #[test]
+    fn a_read_only_exec_header_names_the_file_it_reads() {
+        let single = [call(
+            "exec",
+            json!({"command": "cat Cargo.toml", "title": "Inspect the manifest"}),
+            Some("[package]"),
+        )];
+        assert_eq!(
+            drawn(&single, Detail::Collapsed, 120),
+            ["✓ Explored 1 file (Cargo.toml) · cat"]
+        );
+
+        let mixed = [
+            call(
+                "exec",
+                json!({"command": "cat Cargo.toml", "title": "Inspect the manifest"}),
+                Some("[package]"),
+            ),
+            call("read", json!({"path": "src/lib.rs"}), Some("ok")),
+        ];
+        assert_eq!(
+            drawn(&mixed, Detail::Collapsed, 120),
+            ["✓ Explored 2 files (Cargo.toml, lib.rs) · cat"]
+        );
+
+        let unnamed = [call("exec", json!({"command": "cat"}), Some("input"))];
+        assert_eq!(
+            drawn(&unnamed, Detail::Collapsed, 120),
+            ["✓ Explored 1 file · cat"]
+        );
+    }
+
+    #[test]
+    fn a_read_only_block_read_ignores_flag_values_in_the_file_list() {
+        for program in ["head", "tail"] {
+            let command = format!("{program} -n 5 README.md");
+            let rows = [call(
+                "exec",
+                json!({"command": command, "title": "Peek at the readme"}),
+                Some("line"),
+            )];
+            assert_eq!(
+                drawn(&rows, Detail::Collapsed, 120),
+                [format!("✓ Explored 1 file (README.md) · {program}")]
+            );
+            let expanded = drawn(&rows, Detail::Expanded, 120);
+            assert!(
+                expanded.iter().any(|line| line.contains("Read README.md")),
+                "{expanded:?}"
+            );
+            assert!(
+                !expanded
+                    .iter()
+                    .any(|line| line.contains("Read 5 README.md")),
+                "{expanded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explore_header_lists_unique_file_names_and_keeps_parents_on_collisions() {
+        let rows = [
+            call("read", json!({"path": "crates/a/mod.rs"}), Some("ok")),
+            call("read", json!({"path": "crates/a/mod.rs"}), Some("ok")),
+            call("read", json!({"path": "src/mod.rs"}), Some("ok")),
+            call("read", json!({"path": "README.md"}), Some("ok")),
+        ];
+        let header = "✓ Explored 3 files (a/mod.rs, src/mod.rs, README.md)";
+        assert_eq!(drawn(&rows, Detail::Collapsed, 160), [header]);
+        assert_eq!(
+            drawn_fullscreen(&rows, Detail::Collapsed, 160),
+            [format!("▸ {header}")]
+        );
+
+        let search = [call(
+            "grep",
+            json!({"path": "src/", "pattern": "BranchLifecycle"}),
+            Some("  src/lib.rs:1: BranchLifecycle"),
+        )];
+        assert_eq!(
+            drawn(&search, Detail::Collapsed, 120),
+            ["✓ Explored 1 search"]
+        );
+    }
+
+    #[test]
+    fn a_narrow_explore_header_drops_names_but_keeps_the_closing_parenthesis() {
+        let rows = [
+            call("read", json!({"path": "result-4.json"}), Some("ok")),
+            call("read", json!({"path": "result-5.json"}), Some("ok")),
+            call("read", json!({"path": "result-7.json"}), Some("ok")),
+            call("read", json!({"path": "result-9.json"}), Some("ok")),
+        ];
+        let narrow = drawn(&rows, Detail::Collapsed, 46);
+        assert_eq!(narrow.len(), 1, "{narrow:?}");
+        assert!(narrow[0].contains("… 3 more"), "{narrow:?}");
+        assert!(narrow[0].ends_with(')'), "{narrow:?}");
+        assert!(
+            crate::ui::text::display_width(&narrow[0]) <= 46,
+            "{narrow:?}"
+        );
+    }
+
+    #[test]
+    fn a_nested_explore_section_header_keeps_the_plain_layout() {
+        let mut rows = vec![call("exec", json!({"command": "cargo test"}), Some("ok"))];
+        for path in [
+            "result-4.json",
+            "result-5.json",
+            "result-7.json",
+            "result-9.json",
+        ] {
+            rows.push(call("read", json!({"path": path}), Some("ok")));
+        }
+        assert!(
+            drawn(&rows, Detail::Expanded, 160)
+                .iter()
+                .any(|line| line.contains("Explored 4 files")),
+            "the nested explore header names the section"
+        );
+        let wide = drawn(&rows, Detail::Expanded, 160);
+        assert!(
+            !wide.iter().any(|line| line.contains("(result-4.json")),
+            "the nested section header carries no file names: {wide:?}"
+        );
+        let narrow = drawn(&rows, Detail::Expanded, 40);
+        assert!(
+            !narrow.iter().any(|line| line.contains(" more")),
+            "a section header after the first line keeps the plain layout: {narrow:?}"
+        );
     }
 
     #[test]
@@ -1394,11 +1539,14 @@ mod tests {
         )];
         assert_eq!(
             drawn(&rows, Detail::Collapsed, 80),
-            ["✓ Explored 1 file · cat"]
+            ["✓ Explored 1 file (Cargo.toml) · cat"]
         );
         assert_eq!(
             drawn(&rows, Detail::Summary, 80),
-            ["✓ Explored 1 file", "  ✓ Exec · cat Cargo.toml"]
+            [
+                "✓ Explored 1 file (Cargo.toml)",
+                "  ✓ Exec · cat Cargo.toml"
+            ]
         );
     }
 }

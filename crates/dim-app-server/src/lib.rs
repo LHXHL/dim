@@ -970,9 +970,16 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         Ok(Box::new(methods::ManagementMethodsPlugin::new(names)?))
     })?);
     if builder.requires_part("WorkspaceTools") {
-        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(workspace_files::WorkspaceFilesPlugin::new(names)?))
-        })?);
+        let projects = execution_root.or(product_root).is_some();
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(workspace_files::WorkspaceFilesPlugin::new(
+                    names, projects,
+                )?))
+            },
+        )?);
     }
     rows.push(register_part(&mut builtins, builder.catalog(), |_| {
         Ok(Box::new(connection::CallChannelPlugin))

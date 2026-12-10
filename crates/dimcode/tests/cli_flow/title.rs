@@ -335,7 +335,7 @@ fn a_title_notice_for_a_session_the_client_left_changes_nothing() {
     terminal.write(b"/new\r");
     terminal.until("\u{1b}]0;DIM\u{7}");
     proceed.send(()).unwrap();
-    terminal.write(b"\x0f");
+    terminal.write(b"\x10");
     terminal.until("Commands");
     assert!(
         !terminal

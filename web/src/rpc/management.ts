@@ -1,7 +1,7 @@
 import { ProtocolError } from "./read"
 
 type Json = Record<string, unknown>
-export type AccountIdentity = { issuer: string; subject: string; email?: string; name?: string }
+export type AccountIdentity = { issuer: string; subject: string; uid?: string; email?: string; name?: string }
 export type AccountState = { authenticated: boolean; recoveryRequired: boolean; identity?: AccountIdentity; preview?: string }
 export type StaticAuth = { type: string; headerName?: string; prefix?: string }
 export type ModelIdentification = {
@@ -62,23 +62,25 @@ function list<T>(value: unknown, read: (item: unknown) => T): T[] {
 function optional<T>(value: unknown, read: (item: unknown) => T): T | undefined { return value === undefined || value === null ? undefined : read(value) }
 function httpUrl(value: unknown): string {
   const result = string(value)
-  if (!["http:", "https:"].includes(new URL(result).protocol)) throw new ProtocolError("Invalid management URL")
+  let url: URL
+  try { url = new URL(result) } catch { throw new ProtocolError("Invalid management URL") }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new ProtocolError("Invalid management URL")
   return result
 }
 export function readAccountDescriptors(value: unknown): { providerId: string; defaultDirectory?: string }[] {
   return list(value, (item) => { const p = object(item); return { providerId: string(p.providerId), defaultDirectory: optional(p.defaultDirectory, httpUrl) } })
 }
 
-export function readAccount(value: unknown): AccountState {
+function readAccount(value: unknown): AccountState {
   const v = object(value)
   if ("authenticated" in v) return { authenticated: boolean(v.authenticated), recoveryRequired: boolean(v.recoveryRequired), preview: optional(v.accountIdPreview, string) }
   const identity = optional(v.account, (item) => {
     const a = object(item)
-    return { issuer: string(a.issuer), subject: string(a.subject), email: optional(a.email, string), name: optional(a.name, string) }
+    return { issuer: string(a.issuer), subject: string(a.subject), uid: optional(a.uid, string), email: optional(a.email, string), name: optional(a.name, string) }
   })
   return { authenticated: identity !== undefined, recoveryRequired: false, identity }
 }
-export function readModelEntry(value: unknown): ModelEntry {
+function readModelEntry(value: unknown): ModelEntry {
   const v = object(value), c = object(v.capabilities)
   const metadata = optional(v.metadata, (item) => {
     const m = object(item)
@@ -102,7 +104,7 @@ export function readModelEntry(value: unknown): ModelEntry {
     modalities: list(c.modalities, string), toolCalling: boolean(c.toolCalling), streaming: boolean(c.streaming), structuredOutput: boolean(c.structuredOutput), vision: boolean(c.vision), audio: boolean(c.audio), reasoning: boolean(c.reasoning), contextWindow: optional(c.contextWindow, number), maxOutputTokens: optional(c.maxOutputTokens, number),
   }, metadata }
 }
-export function readManagementInfo(value: unknown): ManagementInfo {
+function readManagementInfo(value: unknown): ManagementInfo {
   const v = object(value)
   return {
     providerId: string(v.providerId), displayName: string(v.displayName), source: string(v.source), credentialAuthority: string(v.credentialAuthority), version: v.version === null ? null : number(v.version), enabled: v.enabled === null ? null : boolean(v.enabled), actions: list(v.actions, string),

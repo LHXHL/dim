@@ -33,6 +33,6 @@ export function fileGrant(request: ApprovalRequest): { path: string; kind: "file
   const tool = request.call.name
   if (tool !== "read" && tool !== "write" && tool !== "edit") return undefined
   const path = request.call.input.path
-  if (typeof path !== "string") return undefined
+  if (typeof path !== "string" || path.trim() === "") return undefined
   return { path, kind: "file", mode: tool === "read" ? "read" : "write" }
 }

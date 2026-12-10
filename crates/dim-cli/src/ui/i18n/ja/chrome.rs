@@ -458,7 +458,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thought" => "思考済み",
         "Thought for {duration}" => "{duration} 思考",
         "Welcome to DIM {version}!" => "DIM {version} へようこそ！",
-        "Type / for commands · Ctrl+O for the palette" => "/ でコマンド · Ctrl+O でパレット",
+        "Type / for commands · Ctrl+P for the palette" => "/ でコマンド · Ctrl+P でパレット",
         "Workspace" => "ワークスペース",
         "Git branch" => "Git ブランチ",
         "Bye!" => "さようなら！",
@@ -707,9 +707,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "実行中の下書き: Enter {default} · Ctrl+S {alternate}"
         }
         "Empty draft: {keys} steer first queued" => "下書きが空なら {keys} でキューの先頭を steer",
-        "Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O コマンド · Esc 中断、キューのメッセージは入力欄へ戻る · Shift+← 最後のキューを編集"
+        "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+P コマンド · Ctrl+O でツールと思考を展開/折りたたみ · Esc 中断、キューのメッセージは入力欄へ戻る · Shift+← 最後のキューを編集"
         }
+        "Reading file" => "ファイルを読み取り中",
+        "Searching" => "検索中",
+        "Editing file" => "ファイルを編集中",
+        "Running command" => "コマンドを実行中",
+        "Running tool" => "ツールを実行中",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter で中断して即送信：下書きと保留中の全メッセージを 1 通にまとめます"
         }

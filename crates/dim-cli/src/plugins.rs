@@ -212,7 +212,7 @@ impl WebHold {
             }
         };
         let fragment = opened.url.split_once('#').map_or("", |(_, f)| f);
-        let url = format!("http://{}/", opened.address);
+        let url = format!("http://{}/chat/new", opened.address);
         let sign_in = format!("{url}#{fragment}");
         let opened_browser = self.open_browser && browser::open(&sign_in);
         ui::tui::print_web_panel(&WebOpened {

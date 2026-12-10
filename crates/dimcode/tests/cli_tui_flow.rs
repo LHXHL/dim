@@ -4036,7 +4036,7 @@ fn web_prints_the_entry_and_holds_it_until_interrupted() {
         wire.reply(&hello,json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.methods","web.open"]}));
         let open = wire.read("web.open");
         assert_eq!(open["params"], json!({"port": 4567}));
-        wire.reply(&open, json!({"url":"http://127.0.0.1:4567/#token=fixture-token","address":"127.0.0.1:4567"}));
+        wire.reply(&open, json!({"url":"http://127.0.0.1:4567/#bootstrap=fixture-token","address":"127.0.0.1:4567"}));
         let mut line = String::new();
         while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
             line.clear();
@@ -4055,7 +4055,7 @@ fn web_prints_the_entry_and_holds_it_until_interrupted() {
     }
     assert_eq!(
         panel,
-        "Web workspace  http://127.0.0.1:4567/\nOpen this link to sign in: http://127.0.0.1:4567/#token=fixture-token\nPress Ctrl+C to stop the Web workspace.\n"
+        "Web workspace  http://127.0.0.1:4567/chat/new\nOpen this link to sign in: http://127.0.0.1:4567/chat/new#bootstrap=fixture-token\nPress Ctrl+C to stop the Web workspace.\n"
     );
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
     let mut rest = String::new();
@@ -7846,13 +7846,64 @@ fn member_tool_approval_requires_trusted_details_in_both_terminal_modes() {
         assert!(terminal.transcript.contains("Leader branch: review"));
         assert!(!terminal.transcript.contains("Full access"));
         assert!(!terminal.transcript.contains("Allow always"));
-        terminal.write(b"\x0f");
+        terminal.write(b"\x10");
         terminal.write(b"devices\r");
         terminal.until_visible("This computer");
         terminal.write(b"\x1b");
         terminal.until_visible("cargo test trusted action");
         terminal.write(b"y");
         terminal.until_visible("member approvals finished");
+        home.kill(&terminal);
+        terminal.wait();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn an_exec_approval_leads_with_the_sanitized_title() {
+    for fullscreen in [false, true] {
+        let home = Home::new();
+        let daemon = home.daemon(|wire| {
+            wire.hello(&[]);
+            let attach = wire.read("session.attach");
+            wire.reply(&attach, attach_record(&attach));
+            let history = wire.read("session.history");
+            wire.reply(&history, json!({"events":[],"through":0,"nextAfter":0,"done":true}));
+            wire.no_context();
+            let providers = wire.read("account.providers");
+            wire.reply(&providers, json!([]));
+            wire.notice("approval.request", json!({"sessionId":"session","branchId":"main","requestId":"approval","call":{"name":"exec","input":{"command":"cargo test --locked","title":"\u{1b}]0;pwn\u{7}Run the tests\nSecond line"}},"reason":"Run command?"}));
+            let answer = wire.read("approval.respond");
+            assert_eq!(answer["params"]["decision"], "deny");
+            wire.reply(&answer, json!({}));
+            wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"done","sequence":1,"create_at":1,"type":"step","name":"text","data":{"turn_id":"turn","request_id":"model","delta":"approval finished"}}}));
+            let mut line = String::new();
+            while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+                line.clear();
+            }
+        });
+        let mut command = home.command();
+        command.arg(if fullscreen {
+            "--fullscreen"
+        } else {
+            "--scrollback"
+        });
+        let mut terminal = Terminal::resume_tui(command);
+        terminal.until("Run the tests");
+        let screen = terminal.transcript.clone();
+        let title_at = screen
+            .find("# Run the tests Second line")
+            .expect("the title leads the box");
+        let command_at = screen
+            .find("$ cargo test --locked")
+            .expect("the command follows the title");
+        assert!(title_at < command_at, "{screen}");
+        assert!(
+            !screen.contains("pwn"),
+            "terminal escapes are stripped: {screen}"
+        );
+        terminal.write(b"n");
+        terminal.until_visible("approval finished");
         home.kill(&terminal);
         terminal.wait();
         daemon.join().unwrap();

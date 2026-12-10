@@ -18,6 +18,7 @@ import type {
   BranchSource,
   BranchSummary,
   CreateResult,
+  Delegation,
   EventContent,
   HelloResult,
   HistoryPage,
@@ -433,6 +434,27 @@ export function readFileCandidates(value: unknown): FileCandidate[] {
   })
 }
 
+export type ChangedFile = { path: string; status: "added" | "modified" }
+export type WorkspaceChanges = { kind: "not_repository" } | { kind: "repository"; files: ChangedFile[] }
+
+export function readWorkspaceChanges(value: unknown): WorkspaceChanges {
+  const at = "session.files.changes"
+  const source = obj(value, at)
+  const kind = str(source, "kind", at)
+  if (kind === "not_repository") return { kind }
+  if (kind !== "repository") return fail(`${at}.kind`, "a workspace status")
+  const files = arr(source.files, `${at}.files`).map((value, index): ChangedFile => {
+    const entry = `${at}.files[${index}]`
+    const file = obj(value, entry)
+    const path = str(file, "path", entry)
+    if (path.split("/").some((name) => name === "" || name === "." || name === "..")) return fail(`${entry}.path`, "a relative path")
+    const status = str(file, "status", entry)
+    if (status !== "added" && status !== "modified") return fail(`${entry}.status`, "a file change")
+    return { path, status }
+  })
+  return { kind, files }
+}
+
 /** The file reference returned by the Web Session upload endpoint. */
 export function readUploadedFile(value: unknown): { path: string; fileId: string; bytes: number } {
   const file = obj(value, "upload")
@@ -442,20 +464,6 @@ export function readUploadedFile(value: unknown): { path: string; fileId: string
 /** The `outcome` of a `session.model.update` that only changes preferences. */
 export function readConfigurationOutcome(value: unknown): string {
   return str(obj(value, "session.model.update"), "outcome", "session.model.update")
-}
-
-export function readProviderList(value: unknown): ProviderSummary[] {
-  const source = obj(value, "provider.list")
-  return arr(source.providers, "provider.list.providers").map((item, index) => {
-    const at = `provider.list.providers[${index}]`
-    const provider = obj(item, at)
-    return {
-      providerId: str(provider, "providerId", at),
-      displayName: str(provider, "displayName", at),
-      enabled: bool(provider, "enabled", at),
-      credentialConfigured: bool(provider, "credentialConfigured", at),
-    }
-  })
 }
 
 export function readAccountProviders(value: unknown): Pick<ProviderSummary, "providerId" | "displayName">[] {
@@ -539,7 +547,8 @@ export function readModelPreview(value: unknown): ModelId | undefined {
 
 /** A user message's content blocks, kept as the server wrote them so a steer can resend them unchanged. */
 function readUserInput(user: Json, at: string): UserInput {
-  return { content: arr(user.content, `${at}.content`).map((item, index) => obj(item, `${at}.content[${index}]`)) }
+  const content = arr(user.content, `${at}.content`).map((item, index) => obj(item, `${at}.content[${index}]`))
+  return { content }
 }
 
 /** `session.input.withdraw`'s status; a steer adds a replacement input that arrives as its own event. */
@@ -590,13 +599,12 @@ function runtimeElement(index: number, text: string): (typeof RUNTIME_MARKERS)[n
  * element is not their words: a Skill shows as one line and a hook's context as
  * a count, so neither joins the content.
  */
-function operatorContent(blocks: unknown, at: string): { content: OperatorBlock[]; text: string; skills: string[]; hooks: number } {
+function operatorContent(user: UserInput, at: string) {
   const content: OperatorBlock[] = []
   const runs: string[] = []
   const skills: string[] = []
   let hooks = 0
-  arr(blocks, at).forEach((item, index) => {
-    const block = obj(item, `${at}[${index}]`)
+  user.content.forEach((block, index) => {
     if (block.type === "image") {
       const image = fileImage(block, `${at}[${index}]`)
       if (image !== undefined) content.push(image)
@@ -695,8 +703,20 @@ function branchCut(value: unknown, at: string): number | undefined {
   }
 }
 
+function inputMode(value: unknown, at: string) {
+  if (value === "queue" || value === "steer" || value === "append") return value
+  return fail(at, "an input mode")
+}
+
 function content(type: string, name: string, data: Json, at: string, envelopeTitle?: string): EventContent {
   switch (`${type}/${name}`) {
+    case "exec/started":
+    case "exec/ended":
+    case "collaboration/request":
+    case "collaboration/result":
+      return { kind: "delegation-changed", delivered: false }
+    case "collaboration/delivered":
+      return { kind: "delegation-changed", delivered: data.status === "ok" }
     case "input/message": {
       const blocks = rawBlocks(data.blocks, `${at}.blocks`)
       if (data.user === undefined || data.user === null) {
@@ -705,9 +725,10 @@ function content(type: string, name: string, data: Json, at: string, envelopeTit
         const text = blocks.map((block) => block.text).find((value) => value.startsWith("<dim-branch-")) ?? blocks[0]!.text
         return { kind: "source-input", text, blocks, ...(mode === undefined ? {} : { mode }) }
       }
-      const user = obj(data.user, `${at}.user`)
-      const { content: operator, text, skills, hooks } = operatorContent(user.content, `${at}.user.content`)
-      return { kind: "input", text, user: readUserInput(user, `${at}.user`), content: operator, skills: skills.length === 0 ? undefined : skills, ...(hooks === 0 ? {} : { hooks }), blocks }
+      const user = readUserInput(obj(data.user, `${at}.user`), `${at}.user`)
+      const { content: operator, text, skills, hooks } = operatorContent(user, `${at}.user.content`)
+      const mode = data.mode == null ? "queue" : inputMode(data.mode, `${at}.mode`)
+      return { kind: "input", text, user, mode, content: operator, skills: skills.length === 0 ? undefined : skills, ...(hooks === 0 ? {} : { hooks }), blocks }
     }
     case "input/applied":
       return { kind: "input-applied", inputId: str(data, "input_id", at) }
@@ -719,6 +740,8 @@ function content(type: string, name: string, data: Json, at: string, envelopeTit
       return { kind: "input-deleted", inputId: str(data, "input_id", at) }
     case "branch/start":
       return { kind: "branch-start" }
+    case "branch/default":
+      return { kind: "branch-default", branchId: str(data, "branch", at) }
     case "session/forked":
       return { kind: "session-forked" }
     case "branch/create": {
@@ -756,11 +779,14 @@ function content(type: string, name: string, data: Json, at: string, envelopeTit
         source: branchSource(data.source, `${at}.source`),
         ...(data.ancestor === undefined || data.ancestor === null ? {} : { ancestor: str(data, "ancestor", at) }),
       }
+    case "turn/start":
+      return { kind: "turn-start", turnId: str(data, "turn_id", at) }
     case "turn/end": {
       const status = str(data, "status", at)
       if (status !== "completed" && status !== "failed" && status !== "cancelled") fail(`${at}.status`, "a turn outcome")
       const error = status === "failed" ? str(data, "error", at) : undefined
-      return { kind: "turn-end", outcome: status, ...(error === undefined ? {} : { error }) }
+      const turnId = data.turn_id === undefined ? undefined : str(data, "turn_id", at)
+      return { kind: "turn-end", outcome: status, ...(turnId === undefined ? {} : { turnId }), ...(error === undefined ? {} : { error }) }
     }
     case "step/model-start":
       return { kind: "model-start", requestId: str(data, "request_id", at) }
@@ -1170,20 +1196,102 @@ export function readAttached(value: unknown): ModelId {
   return modelId(source.model, `${at}.model`)
 }
 
-export type InputPage = { branchId: string; through: number; inputs: import("./protocol").QueuedInput[]; next: unknown }
+export type InputPage = { branchId: string; through: number; inputs: import("./protocol").QueuedInput[]; applied: string[]; next: unknown }
+
+function delegation(start: Json, at: string): Delegation {
+  const request = obj(start.request, `${at}.request`)
+  const prompt = str(request, "prompt", at)
+  const delivery = start.delivery === null ? undefined : obj(start.delivery, `${at}.delivery`)
+  const status = delivery === undefined ? undefined : str(delivery, "status", at)
+  if (status !== undefined && status !== "ok" && status !== "error") fail(`${at}.delivery.status`, "ok or error")
+  const agentId = status === "ok" ? str(delivery!, "agent_id", at) : undefined
+  return {
+    id: str(start, "eventId", at),
+    title: optStr(request, "title", at)?.trim() || prompt.trim().split("\n", 1)[0] || "",
+    prompt,
+    at: num(start, "startedAt", at),
+    state: status === undefined ? "starting" : status === "ok" ? "running" : "failed",
+    agentId,
+    memberId: agentId !== undefined && !agentId.includes(":") ? str(delivery!, "session_id", at) : undefined,
+    reason: status === "error" ? str(delivery!, "error", at) : undefined,
+  }
+}
+
+export function readPendingDelegations(value: unknown) {
+  const at = "session.collaboration.pending"
+  const page = obj(value, at)
+  return { through: num(page, "through", at), next: page.next,
+    tasks: arr(page.requests, `${at}.requests`).map((item) => delegation(obj(item, at), at)) }
+}
+
+export function readFinishedDelegations(value: unknown): Delegation[] {
+  const at = "session.collaboration.finished"
+  return arr(obj(value, at).requests, `${at}.requests`).map((item) => {
+    const entry = obj(item, at)
+    const start = delegation(obj(entry.start, at), at)
+    const ended = { ...start, at: num(entry, "endedAt", at) }
+    if (entry.result === null) return ended
+    const result = obj(entry.result, `${at}.result`)
+    const state = str(result, "status", at)
+    if (state !== "completed" && state !== "failed" && state !== "cancelled") fail(`${at}.result.status`, "completed, failed or cancelled")
+    return { ...ended, state, result: str(result, "text", at), reason: optStr(result, "reason", at) }
+  })
+}
+
+export type BackgroundTask = {
+  id: string
+  title: string
+  description: string
+  at: number
+  state: "running" | "completed" | "failed" | "cancelled"
+  result?: string
+}
+
+function backgroundTask(value: unknown, at: string): BackgroundTask {
+  const start = obj(value, at)
+  const description = str(start, "description", at)
+  return { id: str(start, "taskId", at), title: optStr(start, "title", at)?.trim() || description,
+    description, at: num(start, "startedAt", at), state: "running" }
+}
+
+export function readPendingBackgroundTasks(value: unknown) {
+  const at = "session.exec.pending"
+  const page = obj(value, at)
+  return { through: num(page, "through", at), next: page.next,
+    tasks: arr(page.tasks, `${at}.tasks`).map((task) => backgroundTask(task, `${at}.tasks`)) }
+}
+
+export function readFinishedBackgroundTasks(value: unknown): BackgroundTask[] {
+  const at = "session.exec.finished"
+  return arr(obj(value, at).tasks, `${at}.tasks`).map((task) => {
+    const entry = obj(task, at)
+    const end = obj(entry.end, `${at}.end`)
+    const state = str(end, "status", `${at}.end`)
+    if (state !== "completed" && state !== "failed" && state !== "cancelled") fail(`${at}.end.status`, "completed, failed or cancelled")
+    return { ...backgroundTask(entry.start, `${at}.start`), at: num(entry, "endedAt", at),
+      state, result: toolResult(end.result, `${at}.end.result`).text }
+  })
+}
 
 export function readPendingInputs(value: unknown): InputPage {
   const at = "session.input.pending"
   const source = obj(value, at)
+  const applied: string[] = []
   const inputs = arr(source.inputs, `${at}.inputs`).flatMap((item, index) => {
     const rowAt = `${at}.inputs[${index}]`
     const row = obj(item, rowAt)
     if (row.user === null) return []
+    const id = str(row, "inputId", rowAt)
+    if (bool(row, "applied", rowAt)) {
+      applied.push(id)
+      return []
+    }
+    if (inputMode(row.mode, `${rowAt}.mode`) !== "queue" || row.hasRawBlocks === true) return []
     const user = readUserInput(obj(row.user, `${rowAt}.user`), `${rowAt}.user`)
-    const { content, text, skills, hooks } = operatorContent(user.content, `${rowAt}.user.content`)
-    return [{ id: str(row, "inputId", rowAt), sequence: num(row, "sequence", rowAt), text, skills, ...(hooks === 0 ? {} : { hooks }), content, user }]
+    const { content, text, skills, hooks } = operatorContent(user, `${rowAt}.user.content`)
+    return [{ id, sequence: num(row, "sequence", rowAt), text, skills, ...(hooks === 0 ? {} : { hooks }), content, user }]
   })
-  return { branchId: str(source, "branchId", at), through: num(source, "through", at), inputs, next: source.next }
+  return { branchId: str(source, "branchId", at), through: num(source, "through", at), inputs, applied, next: source.next }
 }
 
 export type QuestionPage = { branchId: string; through: number; asks: Array<{ requestId: string; callId: string; questions: AskQuestion[] }>; next: unknown }

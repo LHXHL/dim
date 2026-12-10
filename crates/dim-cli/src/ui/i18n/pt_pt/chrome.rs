@@ -482,8 +482,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thought" => "Pensou",
         "Thought for {duration}" => "Pensou durante {duration}",
         "Welcome to DIM {version}!" => "Bem-vindo ao DIM {version}!",
-        "Type / for commands · Ctrl+O for the palette" => {
-            "Escreva / para comandos · Ctrl+O paleta"
+        "Type / for commands · Ctrl+P for the palette" => {
+            "Escreva / para comandos · Ctrl+P paleta"
         }
         "Workspace" => "Espaço de trabalho",
         "Git branch" => "Ramo Git",
@@ -747,9 +747,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Empty draft: {keys} steer first queued" => {
             "Rascunho vazio: {keys} envia a primeira da fila para a execução atual"
         }
-        "Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O comandos · Esc interromper, as mensagens em fila voltam · Shift+← editar a última em fila"
+        "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+P comandos · Ctrl+O expandir ou recolher ferramentas e pensamento · Esc interromper, as mensagens em fila voltam · Shift+← editar a última em fila"
         }
+        "Reading file" => "A ler o ficheiro",
+        "Searching" => "A pesquisar",
+        "Editing file" => "A editar o ficheiro",
+        "Running command" => "A executar o comando",
+        "Running tool" => "A executar a ferramenta",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter interrompe e envia já: o rascunho e todas as mensagens retidas como uma só"
         }

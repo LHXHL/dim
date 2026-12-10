@@ -33,6 +33,7 @@ const PAGE_OUTPUT_METHOD: &str = "session.exec.output.page";
 const OUTPUT_PAGE_BYTES: u64 = background::OUTPUT_PAGE_BYTES;
 const FILES_NAMESPACE: &str = "session.files";
 const SEARCH_METHOD: &str = "session.files.search";
+const CHANGES_METHOD: &str = "session.files.changes";
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceToolsConfig {
@@ -401,11 +402,30 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 &methods,
                 ctx,
                 FILES_NAMESPACE,
-                vec![MethodDecl::new(SEARCH_METHOD, false, Interruption::Report)],
-                Arc::new(move |call, _, _| {
-                    let MethodCall { params: value, .. } = call;
+                vec![
+                    MethodDecl::new(SEARCH_METHOD, false, Interruption::Report),
+                    MethodDecl::new(CHANGES_METHOD, false, Interruption::Report),
+                ],
+                Arc::new(move |call, cancel, _| {
+                    let MethodCall {
+                        method,
+                        params: value,
+                        ..
+                    } = call;
                     let (mentions, root) = (mentions.clone(), search_root.clone());
                     Box::pin(async move {
+                        if method == CHANGES_METHOD {
+                            #[derive(serde::Deserialize)]
+                            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                            struct ChangesParams {
+                                session_id: String,
+                            }
+                            let ChangesParams { session_id } = params(value)?;
+                            if session_id.is_empty() {
+                                return Err(RpcError::invalid("sessionId must not be empty"));
+                            }
+                            return reply(repository::workspace_changes(&root, &cancel).await?);
+                        }
                         #[derive(serde::Deserialize)]
                         #[serde(rename_all = "camelCase", deny_unknown_fields)]
                         struct Params {

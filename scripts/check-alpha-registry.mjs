@@ -15,6 +15,8 @@ assert(receipt && ['source', 'snapshot', 'promote', 'npm', 'mirror'].includes(mo
 assert(flag !== '--apply' || ['promote', 'mirror'].includes(mode), 'Only promotion and mirror sync write remote state');
 const state = JSON.parse(readFileSync(receipt));
 const wrapper = 'dimcode-alpha';
+/** The dist-tag a CI alpha holds until every package is verified; `promote` drops it and a repair reads it. */
+const stagingTag = 'alpha-staging';
 const names = state.npmPackages?.map(({ name }) => name)
   ?? [...Object.keys(JSON.parse(readFileSync(new URL('../npm/package.json', import.meta.url))).optionalDependencies), wrapper];
 const upstream = 'https://registry.npmjs.org';
@@ -77,7 +79,7 @@ async function tags(name, deadline) {
 }
 
 const protectedTags = (name, values) => Object.fromEntries(Object.entries(values)
-  .filter(([tag]) => name === 'dimcode' || (name === wrapper ? !['latest', 'alpha'].includes(tag) : tag !== 'alpha')));
+  .filter(([tag]) => name === 'dimcode' || (name === wrapper ? !['latest', 'alpha', stagingTag].includes(tag) : tag !== 'alpha')));
 
 async function snapshot() {
   const deadline = Date.now() + settleMilliseconds;
@@ -154,15 +156,20 @@ async function provenance(name, version, sourceCommit) {
   return manifest.sourceCommit === sourceCommit ? READY : FOREIGN;
 }
 
+/**
+ * Every package's provenance in publication order. The first package that is
+ * not `READY` ends the read and names itself, so a wait that runs out reports
+ * which package the registry never served instead of only the version.
+ */
 async function complete(version, sourceCommit) {
   assert(alpha.test(version), `Expected X.Y.Z-alpha.N: ${version}`);
   assert(/^[a-f0-9]{40}$/.test(sourceCommit), 'Invalid source commit');
   for (const name of names) {
     const outcome = await provenance(name, version, sourceCommit);
-    if (outcome !== READY) return outcome;
+    if (outcome !== READY) return { outcome, name };
     console.log(`Verified provenance: ${name}@${version} from ${sourceCommit}`);
   }
-  return READY;
+  return { outcome: READY, name: undefined };
 }
 
 /**
@@ -173,9 +180,9 @@ async function complete(version, sourceCommit) {
 async function settle(version, sourceCommit, retry) {
   const deadline = Date.now() + settleMilliseconds;
   for (;;) {
-    const outcome = await complete(version, sourceCommit);
-    if (!retry.includes(outcome) || Date.now() >= deadline) return outcome;
-    console.log(`${version} is ${outcome} on ${upstream}; reading again in ${pollMilliseconds} ms`);
+    const result = await complete(version, sourceCommit);
+    if (!retry.includes(result.outcome) || Date.now() >= deadline) return result;
+    console.log(`${result.name}@${version} is ${result.outcome} on ${upstream}; reading again in ${pollMilliseconds} ms`);
     await delay(Math.min(pollMilliseconds, deadline - Date.now()));
   }
 }
@@ -226,42 +233,57 @@ if (mode === 'snapshot' || mode === 'source') {
   await snapshot();
   if (mode === 'source') {
     assert(/^[a-f0-9]{40}$/.test(state.sourceCommit), 'Invalid source commit');
-    const candidates = [...new Set(['latest', 'alpha'].map(tag => state.wrapperTags[tag]).filter(Boolean))].sort(compare).reverse();
+    const candidates = [...new Set(['latest', 'alpha', stagingTag].map(tag => state.wrapperTags[tag]).filter(Boolean))].sort(compare).reverse();
     state.version = null;
     for (const version of candidates) {
-      const outcome = await settle(version, state.sourceCommit, [UNSERVED, UNKNOWN]);
+      const { outcome, name } = await settle(version, state.sourceCommit, [UNSERVED, UNKNOWN]);
       if (outcome === READY) {
         state.version = version;
         break;
       }
       assert(outcome === ABSENT || outcome === FOREIGN,
-        `Cannot tell whether ${version} is reusable after ${settleMilliseconds} ms (${outcome}); dispatch again instead of rebuilding`);
+        `Cannot tell whether ${version} is reusable after ${settleMilliseconds} ms (${name}: ${outcome}); dispatch again instead of rebuilding`);
     }
     console.log(state.version ? `Reuse ${state.version}; repair and acceptance are required before skipping the build.` : 'No complete nightly for this source; a new build is required.');
   }
   writeFileSync(receipt, `${JSON.stringify(state, null, 2)}\n`);
 } else if (mode === 'promote') {
-  const outcome = flag === '--dry-run' ? await complete(state.version, state.sourceCommit)
+  const { outcome, name } = flag === '--dry-run' ? await complete(state.version, state.sourceCommit)
     : await settle(state.version, state.sourceCommit, [ABSENT, UNSERVED, UNKNOWN]);
-  assert.equal(outcome, READY, `${state.version} is ${outcome} on ${upstream}, expected a complete publication from ${state.sourceCommit}`);
+  assert.equal(outcome, READY,
+    `${name}@${state.version} is ${outcome} on ${upstream}, expected a complete publication from ${state.sourceCommit}`);
   await checkProtectedTags();
   const expected = await tags(wrapper);
   for (const tag of ['latest', 'alpha']) {
     if (expected[tag] !== undefined) assert(compare(expected[tag], state.version) <= 0, `${tag} already points to newer ${expected[tag]}`);
     assert(expected[tag] === state.wrapperTags[tag] || expected[tag] === state.version, `Concurrent publication changed ${tag}`);
   }
+  const staging = expected[stagingTag];
+  if (staging !== undefined) {
+    assert.equal(staging, state.version, `Concurrent publication changed ${stagingTag}: ${staging} is not ${state.version}`);
+  }
   const replaced = {};
-  for (const tag of ['alpha', 'latest']) {
-    const current = await settledTags(wrapper, expected, replaced);
-    if (current[tag] === state.version) continue;
-    if (flag !== '--apply') {
-      console.log(`Would set ${wrapper}@${state.version} ${tag}; no registry write performed.`);
-      continue;
+  try {
+    for (const tag of ['alpha', 'latest']) {
+      const current = await settledTags(wrapper, expected, replaced);
+      if (current[tag] === state.version) continue;
+      if (flag !== '--apply') {
+        console.log(`Would set ${wrapper}@${state.version} ${tag}; no registry write performed.`);
+        continue;
+      }
+      command(['dist-tag', 'add', `${wrapper}@${state.version}`, tag, '--registry', upstream]);
+      replaced[tag] = current[tag];
+      expected[tag] = state.version;
+      await settledTags(wrapper, expected, replaced);
     }
-    command(['dist-tag', 'add', `${wrapper}@${state.version}`, tag, '--registry', upstream]);
-    replaced[tag] = current[tag];
-    expected[tag] = state.version;
-    await settledTags(wrapper, expected, replaced);
+  } finally {
+    if (staging !== undefined) {
+      if (flag !== '--apply') {
+        console.log(`Would drop ${wrapper}@${stagingTag}; no registry write performed.`);
+      } else {
+        command(['dist-tag', 'rm', wrapper, stagingTag, '--registry', upstream]);
+      }
+    }
   }
   await checkProtectedTags();
 } else {
