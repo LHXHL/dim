@@ -533,7 +533,6 @@ impl Shared {
                 session_id: session_id.to_owned(),
             })
             .await
-            .into_result()
             .map(|reply| reply.default_branch_id)
             .map_err(|error| {
                 let kind = error.kind();
@@ -1064,7 +1063,7 @@ async fn save_job(
             _ = cancel.cancelled() => return Err(SchedulerError::service_reloading("Launch model validation was interrupted")),
             answer = shared.sessions.validate_launch_model(request) => answer,
         };
-        if let Err(error) = answer.into_result() {
+        if let Err(error) = answer {
             let kind = error.kind();
             let message = error.to_string();
             return Err(match kind {

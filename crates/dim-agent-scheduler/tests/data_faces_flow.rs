@@ -698,9 +698,9 @@ async fn a_process_call_by_id_reaches_a_live_session_and_names_the_reason_it_can
             json!({"sessionId": id, "service": "sessionLoader", "method": "remove", "args": [{"instanceId": 0}]}),
         )
         .await;
-    assert_eq!(
-        face["ok"], true,
-        "a Session-scope face answers through Agents: {face}"
+    assert!(
+        face.is_null(),
+        "a Session-scope face answers a direct null: {face}"
     );
     let before = session.sequence("main").unwrap();
     let line = rig
@@ -711,48 +711,48 @@ async fn a_process_call_by_id_reaches_a_live_session_and_names_the_reason_it_can
         )
         .await;
     let after = session.sequence("main").unwrap();
-    let routed = line["value"].as_u64().unwrap_or_else(|| panic!("{line}"));
+    let routed = line.as_u64().unwrap_or_else(|| panic!("{line}"));
     assert!(
         (before..=after).contains(&routed),
         "the routed head {routed} lies between {before} and {after}: {line}"
     );
     let unknown = rig
-        .call(
+        .failure(
             "sessions",
             "call",
-            json!({"sessionId": "absent", "service": "sessionLoader", "method": "remove", "args": [{"instanceId": 0}]}),
+            Value::List(vec![json!({"sessionId": "absent", "service": "sessionLoader", "method": "remove", "args": [{"instanceId": 0}]}).into()]),
         )
         .await;
-    assert_eq!(unknown["error"]["code"], "no_session", "{unknown}");
+    assert_eq!(unknown.code(), Some("no_session"), "{unknown}");
     let missing = rig
-        .call(
+        .failure(
             "sessions",
             "call",
-            json!({"sessionId": id, "lineId": "absent", "service": "timeline", "method": "sequence"}),
+            Value::List(vec![json!({"sessionId": id, "lineId": "absent", "service": "timeline", "method": "sequence"}).into()]),
         )
         .await;
-    assert_eq!(missing["error"]["code"], "no_line", "{missing}");
+    assert_eq!(missing.code(), Some("no_line"), "{missing}");
     session.close().await.unwrap();
     let closed = rig
-        .call(
+        .failure(
             "sessions",
             "call",
-            json!({"sessionId": id, "service": "sessionLoader", "method": "remove", "args": [{"instanceId": 0}]}),
+            Value::List(vec![json!({"sessionId": id, "service": "sessionLoader", "method": "remove", "args": [{"instanceId": 0}]}).into()]),
         )
         .await;
-    assert_eq!(closed["error"]["code"], "session_unavailable", "{closed}");
+    assert_eq!(closed.code(), Some("session_unavailable"), "{closed}");
     let deleted = rig
         .call("sessions", "delete", json!({"sessionId": id}))
         .await;
-    assert_eq!(deleted["ok"], true, "{deleted}");
+    assert_eq!(deleted, json!({}), "{deleted}");
     let gone = rig
-        .call(
+        .failure(
             "sessions",
             "call",
-            json!({"sessionId": id, "service": "sessionLoader", "method": "remove", "args": [{"instanceId": 0}]}),
+            Value::List(vec![json!({"sessionId": id, "service": "sessionLoader", "method": "remove", "args": [{"instanceId": 0}]}).into()]),
         )
         .await;
-    assert_eq!(gone["error"]["code"], "no_session", "{gone}");
+    assert_eq!(gone.code(), Some("no_session"), "{gone}");
     rig.close().await;
 }
 

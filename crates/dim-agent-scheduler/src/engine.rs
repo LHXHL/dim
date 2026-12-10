@@ -590,7 +590,6 @@ async fn prune_once(shared: &Arc<Shared>) -> Result<bool, SchedulerError> {
                 session_id: session_id.clone(),
             })
             .await
-            .into_option()
         {
             Ok(_) => {}
             Err(_) => {
@@ -732,7 +731,6 @@ pub(crate) async fn line(
             args,
         ))
         .await
-        .into_option()
 }
 
 pub(crate) async fn write_published(
@@ -1044,7 +1042,7 @@ async fn launch_target(
         skills: None,
         worktree: None,
     };
-    let launched = match shared.sessions.launch(request).await.into_result() {
+    let launched = match shared.sessions.launch(request).await {
         Ok(reply) => reply,
         Err(error) if error.kind() == SessionsErrorKind::Transport => {
             return finish(

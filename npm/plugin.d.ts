@@ -166,7 +166,7 @@ export type {
   ListenAddresses, BoundAddresses, ListenAddressesError, ListenAddressesErrorThrown,
   Services, SessionDescription, SessionFault, SessionLifecycle, SessionScope, SessionLoader,
   TimelineTree, Timeline, TimelineContext, TimelineStoreFace, BranchLine,
-  PermissionState, SessionPermissions, Sessions, SessionsReply, SessionsFailure, SessionsErrorThrown,
+  PermissionState, SessionPermissions, Sessions, SessionsErrorThrown,
   LaunchRequest, LaunchModelRequest, LaunchReply, HistoryRequest, HistoryPage,
   Approval, InputQueue, Wait, BackgroundExec, Questions, ShellSession,
   WorktreeAssociations, FileStorage, CredentialVariablesHost, ToolHost, ExecShellSettingsHost, ToolchainSourceHost,
@@ -236,8 +236,6 @@ export type {
   SessionLanguage, SessionLanguageReply, SessionLanguageChange, ReplyLanguage,
 } from './branch-services.js';
 export type SessionsErrorCode = import('./branch-services.js').SessionsErrorThrown['code'];
-export type SessionsError = import('./branch-services.js').SessionsFailure;
-export type SessionsResult<T> = import('./branch-services.js').SessionsReply<T>;
 
 export type EventHubType = import('./branch-services.js').TypeDeclaration;
 export type EventHubDeclaration = import('./branch-services.js').DeclareRequest;

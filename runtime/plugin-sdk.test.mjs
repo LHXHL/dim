@@ -266,9 +266,9 @@ const permission: PermissionState = await permissions.permission(at);
 const permissionVersion: number | bigint = permission.version;
 const livePolicy: PermissionPolicy = permission.policy;
 const defaults = await sessions.permissionDefaults({});
-const preset: 'read-only' | 'workspace-write' | 'full-access' = defaults.ok ? defaults.value.preset : 'read-only';
+const preset: 'read-only' | 'workspace-write' | 'full-access' = defaults.preset;
 const allowed: string[] = livePolicy.allowedTools;
-const disallowed: string[] = defaults.ok ? defaults.value.disallowedTools : [];
+const disallowed: string[] = defaults.disallowedTools;
 declare const collaboration: CollaborationSession;
 const descriptions: AgentDescriptionsReply = await collaboration.agentDescriptions();
 const destination: ApprovalDestination | null = await collaboration.approvalDestination({ memberSessionId: 'member' });
@@ -321,7 +321,7 @@ void sessions.launch({ cwd: '/workspace', policy: { preset: 'read-only' } });
 const selection: import('dimcode/plugin').LaunchModelRequest = {
   cwd: '/workspace', model: { providerId: 'fixture', modelId: 'pinned' }, reasoningEffort: 'high',
 };
-const validated: Promise<import('dimcode/plugin').SessionsResult<null>> = sessions.validateLaunchModel(selection);
+const validated: Promise<void> = sessions.validateLaunchModel(selection);
 void validated;
 void sessions.launch(selection);
 void sessions.validateLaunchModel({ cwd: '/workspace' });
@@ -340,7 +340,7 @@ void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'tim
   args: ['Stopped by automation'] });
 void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'idle', args: [] });
 void sessions.delete({ sessionId: at.sessionId });
-const exists: Promise<{ ok: true; value: { exists: boolean } } | { ok: false; error: { code: string } }> = sessions.exists({ sessionId: at.sessionId });
+const exists: Promise<{ exists: boolean }> = sessions.exists({ sessionId: at.sessionId });
 void exists;
 // @ts-expect-error exists reads one Session id and no other field.
 void sessions.exists({ sessionId: at.sessionId, branchId: at.branchId });

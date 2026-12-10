@@ -98,18 +98,37 @@ impl Rig {
     }
 
     async fn call(&self, method: &str, request: serde_json::Value) -> serde_json::Value {
-        tokio::time::timeout(
+        let reply = tokio::time::timeout(
             Duration::from_secs(30),
             self.client
                 .invoke_settled("sessions", method, Value::List(vec![request.into()]))
                 .unwrap(),
         )
         .await
-        .expect("the call answers")
-        .expect("the call is served")
-        .json()
-        .expect("a reply is data")
+        .expect("the call answers");
+        match reply {
+            Ok(value) => json!({"ok": true, "value": value.json().expect("a reply is data")}),
+            Err(error) => json!({"ok": false, "error": failure(&error)}),
+        }
     }
+}
+
+fn failure(error: &rutis_bridge::session::Error) -> serde_json::Value {
+    let code = error.code().unwrap_or("binding");
+    let mut data = error
+        .data()
+        .unwrap_or_else(|| json!({"code": code, "message": error.to_string()}));
+    let retryable = data
+        .get("retryable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| {
+            matches!(
+                code,
+                "reloading" | "publication_unknown" | "session_reloading"
+            )
+        });
+    data["retryable"] = json!(retryable);
+    data
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

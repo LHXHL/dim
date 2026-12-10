@@ -3007,10 +3007,10 @@ async fn line_call(
     method: &str,
     args: Vec<serde_json::Value>,
 ) -> dim_agent_runtime::Result<Option<serde_json::Value>> {
-    let reply = sessions
+    match sessions
         .call(CallRequest::line(session.id(), line, service, method, args))
-        .await;
-    match reply.into_option() {
+        .await
+    {
         Ok(value) => Ok(value),
         Err(SessionsError::NoSession { .. } | SessionsError::SessionClosing { .. }) => {
             Err(AgentError::Closed(session.id().into()))

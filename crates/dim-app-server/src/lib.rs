@@ -64,7 +64,7 @@ use agents::{AgentIndex, AgentsPlugin};
 pub use agents::{
     CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
     LaunchOrigin, LaunchReply, LaunchRequest, SessionDeleted, SessionPermissions, SessionRef,
-    SessionRequest, Sessions, SessionsError, SessionsErrorKind, SessionsFailure, SessionsReply,
+    SessionRequest, Sessions, SessionsError, SessionsErrorKind,
 };
 use collaboration::CollaborationPlugin;
 pub use connection::{CallChannel, CallChannelError, ClosedRequest, NotifyRequest};

@@ -51,21 +51,43 @@ pub(crate) async fn sessions(
     let call = service
         .invoke(method, json!([args]).into())
         .map_err(|error| error.to_string())?;
-    let envelope = settle(call)
-        .await
-        .map_err(|error| error.to_string())?
-        .json()
-        .map_err(|error| error.to_string())?;
-    if envelope["ok"] == json!(true) {
-        return Ok(Ok(envelope.get("value").cloned()));
+    match settle(call).await {
+        Ok(value) => {
+            let value = value.json().map_err(|error| error.to_string())?;
+            Ok(Ok((!value.is_null()).then_some(value)))
+        }
+        Err(error) => {
+            let code = error.code().unwrap_or("unknown").to_owned();
+            let data = error.data();
+            let message = data
+                .as_ref()
+                .and_then(|data| data.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| error.to_string());
+            let retryable = data
+                .as_ref()
+                .and_then(|data| data.get("retryable"))
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    matches!(
+                        code.as_str(),
+                        "reloading" | "publication_unknown" | "session_reloading"
+                    )
+                });
+            let owner_code = data
+                .as_ref()
+                .and_then(|data| data.get("owner_code"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Ok(Err(ReplyError {
+                code,
+                message,
+                retryable,
+                owner_code,
+            }))
+        }
     }
-    let error = &envelope["error"];
-    Ok(Err(ReplyError {
-        code: error["code"].as_str().unwrap_or("unknown").to_owned(),
-        message: error["message"].as_str().unwrap_or_default().to_owned(),
-        retryable: error["retryable"] == json!(true),
-        owner_code: error["owner_code"].as_str().map(str::to_owned),
-    }))
 }
 
 async fn line(

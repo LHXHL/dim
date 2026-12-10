@@ -51,7 +51,7 @@ pub use sessions::SessionsTestBackend;
 pub use sessions::{
     CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
     LaunchOrigin, LaunchReply, LaunchRequest, SessionPermissions, SessionRef, SessionRequest,
-    Sessions, SessionsError, SessionsErrorKind, SessionsFailure, SessionsReply,
+    Sessions, SessionsError, SessionsErrorKind,
 };
 
 struct SessionCleanup {

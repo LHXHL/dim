@@ -32,13 +32,9 @@ impl DynPlugin for Probe {
                     )
                     .await
                     {
-                        Ok(value) if value.get("ok") == Some(&Value::Bool(true)) => {
+                        Ok(value) => {
                             let _ = observed.set(value);
                             return;
-                        }
-                        Ok(value) => {
-                            last = value.to_string();
-                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                         Err(error) => {
                             last = error.to_string();
@@ -92,7 +88,7 @@ async fn a_native_process_plugin_reads_permission_defaults_by_name() {
     assert!(value.get("error").is_none(), "{value}");
     assert_eq!(
         value,
-        json!({"ok":true,"value":{"preset":"read-only","allowedTools":[],"disallowedTools":[]}}),
+        json!({"preset":"read-only","allowedTools":[],"disallowedTools":[]}),
         "the reply is the host's default policy"
     );
     server.shutdown();

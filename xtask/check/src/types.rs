@@ -103,7 +103,7 @@ fn calls(root: &Path, services: &str) -> Result<String> {
     text += "\nexport interface CodeModeSlots {\n  run<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>, cancelled: () => void | Promise<void>): Promise<T>\n  run(work: () => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<null>\n}\n";
     text += "\nexport interface ManagementMethods {\n  register<T extends import('./plugin.js').MethodReply<unknown>>(namespace: string, declarations: MethodDecl[], call: (call: ForeignMethodCall) => Promise<T & import('./plugin.js').CheckedData<T>> | (T & import('./plugin.js').CheckedData<T>)): Promise<void>\n  progress<T>(callId: string, data: T & import('./plugin.js').CheckedData<T>): Promise<void>\n}\n";
     text += "\nexport interface SessionMethods {\n  register<T extends import('./plugin.js').SessionMethodReply<unknown>>(namespace: string, declarations: MethodDecl[], call: (call: import('./plugin.js').SessionMethodCall) => Promise<T & import('./plugin.js').CheckedData<T>> | (T & import('./plugin.js').CheckedData<T>)): Promise<void>\n  progress<T>(callId: string, data: T & import('./plugin.js').CheckedData<T>): Promise<void>\n}\n";
-    text += "\nexport interface Sessions {\n  call<C extends SessionsCall>(request: C): Promise<SessionsReply<RoutedReply<C>>>\n}\n";
+    text += "\nexport interface Sessions {\n  call<C extends SessionsCall>(request: C): Promise<RoutedReply<C> | null>\n}\n";
     Ok(text)
 }
 
@@ -965,18 +965,12 @@ fn replaced(services: String) -> Result<String> {
     let mut text = String::new();
     let mut skipping = false;
     let mut interface = "";
-    let mut rewrote_sessions_reply = false;
     let mut dropped_sessions_call = false;
     let mut rewrote_tool_register = false;
     for line in services.lines() {
         if line.starts_with("export type LineCall = {")
             || line.starts_with("export type SessionCall = {")
-            || line.starts_with("export type SessionsReply<T> = {")
         {
-            if line.starts_with("export type SessionsReply<T> = {") {
-                rewrote_sessions_reply = true;
-                text += "export type SessionsReply<T> = { ok: true; value: T } | { ok: false; error: SessionsFailure }\n";
-            }
             skipping = true;
             continue;
         }
@@ -1010,9 +1004,6 @@ fn replaced(services: String) -> Result<String> {
         text.push('\n');
     }
     let mut missing = Vec::new();
-    if !rewrote_sessions_reply {
-        missing.push("SessionsReply<T>");
-    }
     if !dropped_sessions_call {
         missing.push("Sessions.call");
     }
@@ -1445,10 +1436,6 @@ export type LaunchRequest = {
   policy?: import('./plugin.js').PermissionPolicy | null
 }
 
-export type SessionsReply<T> = {
-  ok: boolean
-}
-
 export interface ToolRegistry {
   /** @throws {ToolErrorThrown} */
   register(declaration: ToolDefinition, execute: (arg0: ForeignToolCall, arg1: Promise<void>) => import('./plugin.js').ToolResult, options?: ToolRegistrationOptions | null): Promise<void>
@@ -1456,8 +1443,8 @@ export interface ToolRegistry {
 }
 
 export interface Sessions {
-  launch(request: LaunchRequest): Promise<SessionsReply<LaunchReply>>
-  call(request: CallRequest): Promise<SessionsReply<unknown>>
+  launch(request: LaunchRequest): Promise<LaunchReply>
+  call(request: CallRequest): Promise<import('./plugin.js').BridgeJsonValue | null>
 }
 "#;
         let widened = partial_fields(input.to_owned()).unwrap();
@@ -1466,12 +1453,6 @@ export interface Sessions {
             "{widened}"
         );
         let rewritten = replaced(widened).unwrap();
-        assert!(
-            rewritten.contains(
-                "export type SessionsReply<T> = { ok: true; value: T } | { ok: false; error: SessionsFailure }"
-            ),
-            "{rewritten}"
-        );
         assert!(
             rewritten.contains(
                 "register(declaration: import('./plugin.js').ToolDefinition, execute: import('./plugin.js').ToolExecute, options?: ToolRegistrationOptions | null): Promise<void>"
@@ -1486,7 +1467,6 @@ export interface Sessions {
         let missing = replaced("export interface Sessions {}\n".to_owned())
             .unwrap_err()
             .to_string();
-        assert!(missing.contains("SessionsReply<T>"), "{missing}");
         assert!(missing.contains("Sessions.call"), "{missing}");
         assert!(missing.contains("ToolRegistry.register"), "{missing}");
     }
