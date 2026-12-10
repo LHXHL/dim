@@ -237,10 +237,7 @@ impl Client {
         frame: &mut Vec<u8>,
     ) -> Result<Message> {
         loop {
-            let buffer = match read.fill_buf().await {
-                Ok(buffer) => buffer,
-                Err(_) => return Err(disconnected()),
-            };
+            let buffer = read.fill_buf().await?;
             if buffer.is_empty() {
                 return Err(disconnected());
             }
