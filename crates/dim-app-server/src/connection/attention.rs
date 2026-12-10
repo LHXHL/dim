@@ -29,6 +29,7 @@ impl Connection {
                         },
                         Err(RecvError::Lagged(_)) => Notification::AttentionReset(Empty {}),
                         Err(RecvError::Closed) => {
+                            connection.close.record(CloseReason::AttentionClosed);
                             connection.closed.cancel();
                             return;
                         }

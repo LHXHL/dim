@@ -7,17 +7,39 @@ pub mod wire;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
+#[cfg(any(windows, test))]
+mod bridge;
 #[cfg(windows)]
 pub mod pipe;
 
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-#[cfg(windows)]
-use std::time::Duration;
 use std::{collections::VecDeque, io, path::PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
+const CLOSED: &str = "App Server connection closed; the submitted input may have been accepted. Resume the session instead of resending automatically";
+
+#[derive(Debug)]
+struct Disconnected;
+impl std::fmt::Display for Disconnected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(CLOSED)
+    }
+}
+impl std::error::Error for Disconnected {}
+
+fn disconnected() -> Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, Disconnected).into()
+}
+
+#[cfg(windows)]
+fn is_disconnected(error: &Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .and_then(io::Error::get_ref)
+        .is_some_and(|inner| inner.downcast_ref::<Disconnected>().is_some())
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,7 +140,7 @@ pub struct Client {
     pub notices: VecDeque<Message>,
     features: Vec<String>,
     #[cfg(windows)]
-    _bridge: tokio::process::Child,
+    bridge: bridge::Bridge,
     instance_id: String,
     server_version: String,
     build_id: Option<String>,
@@ -156,48 +178,13 @@ impl Client {
         };
         #[cfg(windows)]
         let (read, write, bridge) = {
-            let mut bridge = tokio::process::Command::new(&_server.program)
+            let mut command = tokio::process::Command::new(&_server.program);
+            command
                 .args(_server.subcommand())
                 .arg("--connect-pipe")
-                .arg(endpoint)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()?;
-            let mut readiness = BufReader::new(bridge.stderr.take().expect("bridge stderr"));
-            let mut line = String::new();
-            tokio::time::timeout(Duration::from_secs(5), readiness.read_line(&mut line))
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "Pipe authentication timed out")
-                })??;
-            #[derive(Deserialize)]
-            struct Ready {
-                status: String,
-                code: Option<String>,
-            }
-            let result: Ready = serde_json::from_str(&line).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Invalid authenticated pipe bridge response",
-                )
-            })?;
-            if result.status != "ready" {
-                return Err(io::Error::new(
-                    if result.code.as_deref() == Some("ENOENT") {
-                        io::ErrorKind::NotFound
-                    } else {
-                        io::ErrorKind::PermissionDenied
-                    },
-                    "Authenticated pipe connection failed",
-                ));
-            }
-            (
-                bridge.stdout.take().expect("bridge stdout"),
-                bridge.stdin.take().expect("bridge stdin"),
-                bridge,
-            )
+                .arg(endpoint);
+            let (stdout, stdin, bridge) = bridge::Bridge::connect(command).await?;
+            (stdout, stdin, bridge)
         };
         #[cfg(unix)]
         let (read, write) = tokio::io::split(stream);
@@ -213,7 +200,7 @@ impl Client {
             server_version: String::new(),
             build_id: None,
             #[cfg(windows)]
-            _bridge: bridge,
+            bridge,
         })
     }
 
@@ -233,7 +220,16 @@ impl Client {
     }
 
     async fn receive(&mut self) -> Result<Message> {
-        Self::read_message(&mut self.read, &mut self.frame).await
+        match Self::read_message(&mut self.read, &mut self.frame).await {
+            Err(error) => {
+                #[cfg(windows)]
+                if is_disconnected(&error) {
+                    return Err(self.bridge.close_error(error).await);
+                }
+                Err(error)
+            }
+            message => message,
+        }
     }
 
     async fn read_message(
@@ -243,7 +239,7 @@ impl Client {
         loop {
             let buffer = read.fill_buf().await?;
             if buffer.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof,"App Server connection closed; the submitted input may have been accepted. Resume the session instead of resending automatically").into());
+                return Err(disconnected());
             }
             let end = buffer.iter().position(|byte| *byte == b'\n');
             let size = end.map_or(buffer.len(), |index| index + 1);
@@ -453,9 +449,7 @@ impl Client {
             self.read.consume(size);
         }
         #[cfg(windows)]
-        if !self._bridge.wait().await?.success() {
-            return Err("Daemon transport bridge did not close successfully".into());
-        }
+        self.bridge.wait_closed().await?;
         Ok(())
     }
 }

@@ -4078,3 +4078,47 @@ fn piped_prompt_runs_once_and_model_failure_has_a_distinct_exit_code() {
         );
     }
 }
+
+#[test]
+fn daemon_log_records_connection_closes_without_rust_log() {
+    let home = Home::new();
+    let output = home
+        .command()
+        .env_remove("RUST_LOG")
+        .env_remove("NO_COLOR")
+        .args(["skills", "list"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let log_path = home.0.join("rust/daemon.log");
+    let deadline = Instant::now() + PATIENCE;
+    let log = loop {
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains("App Server connection closed") {
+            break log;
+        }
+        assert!(Instant::now() < deadline, "no close warning in {log}");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let log = strip_ansi(&log);
+    assert!(log.contains("reason="), "{log}");
+    assert!(log.contains("connection_id="), "{log}");
+    assert!(log.contains("attached_sessions=0"), "{log}");
+
+    let filtered = Home::new();
+    let output = filtered
+        .command()
+        .env("RUST_LOG", "error")
+        .args(["skills", "list"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stopped = filtered
+        .command()
+        .args(["daemon", "stop"])
+        .output()
+        .unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+    let log = fs::read_to_string(filtered.0.join("rust/daemon.log")).unwrap_or_default();
+    assert!(!log.contains("App Server connection closed"), "{log}");
+}

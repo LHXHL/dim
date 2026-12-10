@@ -1,3 +1,4 @@
+use crate::close::{CloseReason, CloseRecorder, OutputChannel};
 use crate::protocol::Outbound;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -15,20 +16,35 @@ pub(crate) struct Frame {
     _slot: OwnedSemaphorePermit,
     _budget: OwnedSemaphorePermit,
 }
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Admission {
     TooLarge,
-    Full,
+    Full {
+        queued_frames: usize,
+        queued_bytes: usize,
+    },
+    Closed,
 }
 struct Allowance {
     frames: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
+    frame_capacity: usize,
+    byte_capacity: usize,
 }
 impl Allowance {
     fn new(frames: usize, bytes: usize) -> Self {
         Self {
             frames: Arc::new(Semaphore::new(frames)),
             bytes: Arc::new(Semaphore::new(bytes)),
+            frame_capacity: frames,
+            byte_capacity: bytes,
         }
+    }
+    fn queued(&self) -> (usize, usize) {
+        (
+            self.frame_capacity - self.frames.available_permits(),
+            self.byte_capacity - self.bytes.available_permits(),
+        )
     }
 }
 pub(crate) struct Sender {
@@ -37,9 +53,13 @@ pub(crate) struct Sender {
     held: Allowance,
     progress: Allowance,
     closed: CancellationToken,
+    close: CloseRecorder,
 }
 impl Sender {
-    pub fn new(closed: CancellationToken) -> (Self, mpsc::UnboundedReceiver<Frame>) {
+    pub fn new(
+        closed: CancellationToken,
+        close: CloseRecorder,
+    ) -> (Self, mpsc::UnboundedReceiver<Frame>) {
         let (queue, receiver) = mpsc::unbounded_channel();
         (
             Self {
@@ -48,6 +68,7 @@ impl Sender {
                 held: Allowance::new(MAX_QUEUED_FRAMES, MAX_OUTPUT_BYTES),
                 progress: Allowance::new(MAX_PROGRESS_FRAMES, MAX_PROGRESS_BYTES),
                 closed,
+                close,
             },
             receiver,
         )
@@ -59,7 +80,10 @@ impl Sender {
     ) -> Result<Option<oneshot::Receiver<()>>, ()> {
         let result = match self.admit(&self.reliable, &value, acknowledge) {
             Ok((frame, receiver)) => self.push(frame).then_some(receiver).ok_or(()),
-            Err(_) => Err(()),
+            Err(admission) => {
+                self.record(OutputChannel::Reliable, admission);
+                Err(())
+            }
         };
         if result.is_err() {
             self.closed.cancel();
@@ -75,13 +99,33 @@ impl Sender {
         let result = self
             .admit(&self.held, &value, false)
             .map(|(frame, _)| frame);
-        if matches!(result, Err(Admission::Full)) {
+        if let Err(admission) = &result
+            && matches!(admission, Admission::Full { .. })
+        {
+            self.record(OutputChannel::Held, *admission);
             self.closed.cancel();
         }
         result
     }
     pub fn push(&self, frame: Frame) -> bool {
         self.queue.send(frame).is_ok()
+    }
+    fn record(&self, channel: OutputChannel, admission: Admission) {
+        match admission {
+            Admission::Full {
+                queued_frames,
+                queued_bytes,
+            } => self.close.record(CloseReason::OutputFull {
+                channel,
+                queued_frames,
+                queued_bytes,
+            }),
+            Admission::TooLarge => self.close.record(CloseReason::FrameTooLarge {
+                channel,
+                limit_bytes: MAX_FRAME_BYTES,
+            }),
+            Admission::Closed => {}
+        }
     }
     fn admit(
         &self,
@@ -90,18 +134,26 @@ impl Sender {
         acknowledge: bool,
     ) -> Result<(Frame, Option<oneshot::Receiver<()>>), Admission> {
         if self.closed.is_cancelled() {
-            return Err(Admission::Full);
+            return Err(Admission::Closed);
         }
-        let slot = allowance
-            .frames
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Admission::Full)?;
+        let slot = allowance.frames.clone().try_acquire_owned().map_err(|_| {
+            let (queued_frames, queued_bytes) = allowance.queued();
+            Admission::Full {
+                queued_frames,
+                queued_bytes,
+            }
+        })?;
         let permit = allowance
             .bytes
             .clone()
             .try_acquire_many_owned(0)
-            .map_err(|_| Admission::Full)?;
+            .map_err(|_| {
+                let (queued_frames, queued_bytes) = allowance.queued();
+                Admission::Full {
+                    queued_frames,
+                    queued_bytes,
+                }
+            })?;
         let mut bytes = LimitedBytes {
             bytes: Vec::new(),
             budget: allowance.bytes.clone(),
@@ -109,7 +161,13 @@ impl Sender {
         };
         serde_json::to_writer(&mut bytes, value).map_err(|error| match error.io_error_kind() {
             Some(std::io::ErrorKind::InvalidInput) => Admission::TooLarge,
-            _ => Admission::Full,
+            _ => {
+                let (queued_frames, queued_bytes) = allowance.queued();
+                Admission::Full {
+                    queued_frames,
+                    queued_bytes,
+                }
+            }
         })?;
         let (written, receiver) = if acknowledge {
             let (tx, rx) = oneshot::channel();
@@ -153,5 +211,65 @@ impl std::io::Write for LimitedBytes {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notice() -> Outbound {
+        Outbound::message("probe".to_owned(), serde_json::Map::new())
+    }
+
+    #[tokio::test]
+    async fn admission_rejections_record_the_queue_that_refused_them() {
+        let closed = CancellationToken::new();
+        let close = CloseRecorder::default();
+        let (sender, _queue) = Sender::new(closed.clone(), close.clone());
+        let mut held = Vec::new();
+        for _ in 0..MAX_QUEUED_FRAMES {
+            held.push(sender.hold(notice()).expect("an admitted held frame"));
+        }
+        let refusal = match sender.hold(notice()) {
+            Ok(_) => panic!("the held queue accepted a frame past its limit"),
+            Err(admission) => admission,
+        };
+        assert!(matches!(refusal, Admission::Full { .. }), "{refusal:?}");
+        assert!(closed.is_cancelled());
+        let reason = close.take().expect("a recorded reason");
+        let CloseReason::OutputFull {
+            channel: OutputChannel::Held,
+            queued_frames,
+            queued_bytes,
+        } = reason
+        else {
+            panic!("the held queue did not record an admission reason");
+        };
+        assert_eq!(queued_frames, MAX_QUEUED_FRAMES);
+        assert!(queued_bytes > 0);
+        assert_eq!(held.len(), MAX_QUEUED_FRAMES);
+        assert_eq!(close.take(), None, "the first reason is the only one");
+
+        let closed = CancellationToken::new();
+        let close = CloseRecorder::default();
+        let (sender, _queue) = Sender::new(closed.clone(), close.clone());
+        let oversized = Outbound::message("x".repeat(MAX_FRAME_BYTES), serde_json::Map::new());
+        sender.send(oversized, false).expect_err("too large");
+        assert!(closed.is_cancelled());
+        assert_eq!(
+            close.take(),
+            Some(CloseReason::FrameTooLarge {
+                channel: OutputChannel::Reliable,
+                limit_bytes: MAX_FRAME_BYTES,
+            })
+        );
+
+        let closed = CancellationToken::new();
+        let close = CloseRecorder::default();
+        let (sender, _queue) = Sender::new(closed.clone(), close.clone());
+        closed.cancel();
+        sender.send(notice(), false).expect_err("already closed");
+        assert_eq!(close.take(), None, "a closed connection adds no reason");
     }
 }

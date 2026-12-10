@@ -240,3 +240,49 @@ async fn named_pipe_is_private_exclusive_and_shares_session_cleanup() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_native_client_reports_the_bridge_close_after_a_daemon_restart() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let name = format!(r"\\.\pipe\dim-client-bridge-{}", uuid::Uuid::new_v4());
+        let server = serve(
+            builder(),
+            ServerConfig {
+                pipe_name: Some(name.clone()),
+                websocket_address: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let config = dim_client::ConnectionConfig {
+            endpoint: std::path::PathBuf::from(&name),
+            server: dim_client::Server {
+                program: std::path::PathBuf::from(env!("CARGO_BIN_EXE_dim-app-server")),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "BridgeProbe",
+            protocol_version: 4,
+        };
+        let mut client = dim_client::Client::connect(&config).await.unwrap();
+        server.restart("Transport").await.unwrap();
+        let error = loop {
+            match client.next().await {
+                Ok(_) => continue,
+                Err(error) => break error,
+            }
+        };
+        let message = error.to_string();
+        assert!(
+            message.starts_with("App Server connection closed"),
+            "{message}"
+        );
+        client.wait_closed().await.unwrap();
+        server.shutdown();
+        assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
+    })
+    .await
+    .unwrap();
+}
