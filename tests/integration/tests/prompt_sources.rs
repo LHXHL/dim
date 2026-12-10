@@ -503,13 +503,11 @@ async fn the_base_prompt_requires_computed_deliverable_numbers_and_marks_limited
             .map(|(section, _)| section)
             .unwrap_or_else(|| panic!("Objectivity is missing or out of place in:\n{system}"));
         for rule in [
-            "Counts, sums, comparisons, and file or commit totals",
-            "computed from tool or program output",
-            "never counted or tallied from memory or by hand",
-            "Treat output limited at the source",
-            "`-n`, `git log -N`, `head`, `Select-Object -First|-Last`",
-            "as a partial sample",
-            "do not report it as a total until the full set has been checked",
+            "Accuracy over agreement; disagree when warranted",
+            "Never fabricate facts, capabilities, results, or test outcomes",
+            "verify if unsure",
+            "Tool-compute delivered numbers, not by hand",
+            "source-limited output is partial, not a total",
         ] {
             assert!(
                 objectivity.contains(rule),
