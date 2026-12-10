@@ -5,7 +5,7 @@ use dim_agent_runtime::{
     testing::{store_events, store_records},
 };
 use dim_app_server::storage::{
-    backup_store, export_timeline, migrate_store, migrate_store_with_fault, restore_store,
+    backup_store, export_timeline, migrate_store, migrate_store_prepare_with_fault, restore_store,
 };
 use serde_json::{Value, json};
 use std::num::NonZeroU64;
@@ -1441,12 +1441,6 @@ async fn v62_offline_migration_fault_recovery_checkpoint_hit_and_backup_restore(
         .await
         .unwrap();
 
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
-    assert_eq!(std::fs::read(&database.0).unwrap(), v61_bytes);
-    let note = read_startup_note(&database.0);
-    assert!(note.contains("Store format: v61"), "{note}");
-    assert!(note.contains("dimcode daemon migrate"), "{note}");
-
     fn fail_after_copy(stage: &str) -> dim_agent_runtime::Result<()> {
         if stage == "after_copy" {
             return Err(AgentError::Storage("injected after_copy fault".into()));
@@ -1463,7 +1457,7 @@ async fn v62_offline_migration_fault_recovery_checkpoint_hit_and_backup_restore(
         fail_after_copy as fn(&str) -> dim_agent_runtime::Result<()>,
         fail_before_swap,
     ] {
-        assert!(migrate_store_with_fault(database.0.clone(), Some(fault)).is_err());
+        assert!(migrate_store_prepare_with_fault(database.0.clone(), Some(fault)).is_err());
         assert_eq!(
             std::fs::read(&database.0).unwrap(),
             v61_bytes,
@@ -1473,6 +1467,19 @@ async fn v62_offline_migration_fault_recovery_checkpoint_hit_and_backup_restore(
             !PathBuf::from(format!("{}.migrate-staging", database.0.display())).exists(),
             "staging file must be cleaned up after fault"
         );
+        let note = read_startup_note(&database.0);
+        assert!(
+            note.contains("The automatic format migration did not finish"),
+            "{note}"
+        );
+        assert!(
+            note.contains(&format!(
+                "The store at {} was left exactly as it was",
+                database.0.display()
+            )),
+            "{note}"
+        );
+        assert!(note.contains("injected"), "{note}");
     }
 
     let migrated = migrate_store(database.0.clone()).unwrap();
@@ -1755,7 +1762,7 @@ async fn v62_cutover_crash_recovery_preserves_committed_wal_across_rename_and_si
     ] {
         let target = clone_source(label);
         assert!(
-            migrate_store_with_fault(target.clone(), Some(fault)).is_err(),
+            migrate_store_prepare_with_fault(target.clone(), Some(fault)).is_err(),
             "{label}: fault must abort mid-cutover"
         );
         let commit_marker = PathBuf::from(format!("{}.migrate-commit", target.display()));
@@ -1781,30 +1788,11 @@ async fn v62_cutover_crash_recovery_preserves_committed_wal_across_rename_and_si
             _ => {}
         }
 
-        assert!(
-            SqliteStorage::open(target.clone()).is_err(),
-            "{label}: runtime open must refuse an interrupted cutover"
-        );
-        assert!(
-            SqliteStorage::open_read_only(target.clone()).is_err(),
-            "{label}: read-only open must refuse an interrupted cutover"
-        );
-        if post_fault == "move_canonical_to_old" {
-            assert!(
-                !target.exists(),
-                "{label}: refused open must not create an empty database over a missing canonical path"
-            );
-        }
-
-        let recovered = migrate_store(target.clone()).expect("retry must recover cleanly");
-        assert_eq!(recovered.from, 61, "{label}");
-        assert_eq!(recovered.to, STORE_FORMAT, "{label}");
+        SqliteStorage::open(target.clone())
+            .unwrap_or_else(|failure| panic!("{label}: startup recovery must succeed: {failure}"));
         assert!(!commit_marker.exists(), "{label}: journal must be cleaned");
-        assert!(
-            recovered.backup.as_ref().is_some_and(|p| p.is_file()),
-            "{label}: backup must remain preserved"
-        );
-
+        let backup = PathBuf::from(format!("{}.v61.bak", target.display()));
+        assert!(backup.is_file(), "{label}: backup must remain preserved");
         let conn = Connection::open(&target).unwrap();
         let quick: String = conn
             .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))

@@ -1262,7 +1262,6 @@ async fn a_format_59_store_with_inline_capability_snapshot_and_response_output_u
     assert_eq!(marker(&connection), [59]);
     drop(connection);
 
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 59);
     assert_eq!(migrated.to, STORE_FORMAT);

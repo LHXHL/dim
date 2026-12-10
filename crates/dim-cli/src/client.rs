@@ -155,6 +155,12 @@ const STARTUP_NOTE: &str = "dimcode.sqlite.startup";
 const STARTUP_POLL: Duration = Duration::from_millis(50);
 const CLIENT_PROTOCOL_FLOOR: u32 = 3;
 
+pub(crate) fn startup_note_for(database: &Path) -> std::path::PathBuf {
+    let mut note = database.as_os_str().to_os_string();
+    note.push(".startup");
+    std::path::PathBuf::from(note)
+}
+
 fn daemon_start_timeout() -> Duration {
     test_timeout("DIM_TEST_DAEMON_START_TIMEOUT_MS").unwrap_or(DAEMON_START_TIMEOUT)
 }
@@ -415,7 +421,7 @@ fn another_daemon_starting(note: &Path) -> Option<u32> {
     (note.pid != std::process::id()).then_some(note.pid)
 }
 
-struct StartupWait<'a> {
+pub(crate) struct StartupWait<'a> {
     note: &'a Path,
     watch: ProgressWatch,
     timeout: Duration,
@@ -424,7 +430,7 @@ struct StartupWait<'a> {
 }
 
 impl<'a> StartupWait<'a> {
-    fn new(note: &'a Path, timeout: Duration, locale: crate::locale::Locale) -> Self {
+    pub(crate) fn new(note: &'a Path, timeout: Duration, locale: crate::locale::Locale) -> Self {
         Self {
             note,
             watch: ProgressWatch::default(),
@@ -434,7 +440,7 @@ impl<'a> StartupWait<'a> {
         }
     }
 
-    fn observe(&mut self, pid: Option<u32>) {
+    pub(crate) fn observe(&mut self, pid: Option<u32>) {
         match self
             .watch
             .observe(self.note, pid, &mut self.deadline, self.timeout)

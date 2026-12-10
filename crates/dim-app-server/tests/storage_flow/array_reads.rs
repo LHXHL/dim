@@ -120,7 +120,6 @@ async fn v38_array_upgrade_is_atomic_reuses_versions_and_rejects_missing_locator
     assert_eq!(rows(&connection, "timeline_content"), content);
     connection.execute("UPDATE timeline_events SET body=json_set(body,'$.encoding','event') WHERE session_id='rows' AND sequence=2",[]).unwrap();
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 38);
     assert_eq!(migrated.to, STORE_FORMAT);

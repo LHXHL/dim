@@ -35,7 +35,7 @@ pub use members::initialize_session_member_index;
 pub use metadata::testing;
 pub use metadata::{MetadataError, SessionMetadata, Title, TitleFields, TitleSource};
 #[cfg(feature = "testing")]
-pub use migrate::migrate_store_with_fault;
+pub use migrate::migrate_store_prepare_with_fault;
 pub use migrate::{MigratedStore, migrate_store};
 pub use prompt_migration::{Migrated, migrate_prompt_references};
 #[cfg(feature = "testing")]

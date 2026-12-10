@@ -266,7 +266,6 @@ async fn the_v50_conversion_rebuilds_only_the_rewritten_rows_and_keeps_other_sna
     drop(v49_store_with_images(&database));
     std::fs::copy(&database.0, &reference.0).unwrap();
 
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 49);
     assert_eq!(migrated.to, STORE_FORMAT);

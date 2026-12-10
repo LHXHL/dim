@@ -282,7 +282,6 @@ async fn catalog_projection_preserves_the_preview_window_and_commits_atomically(
     drop(old);
     let database = Database(v21);
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 21);
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -415,7 +414,6 @@ async fn a_v33_store_recomputes_the_catalog_activity_time_on_upgrade() {
     ];
     drop(connection);
 
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 33);
     assert_eq!(migrated.to, STORE_FORMAT);

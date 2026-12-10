@@ -422,7 +422,6 @@ async fn indexed_pending_sets_keep_old_pages_and_do_not_read_closed_or_other_gro
                 }
             }
             if size == 128 {
-                assert!(SqliteStorage::open(database.0.clone()).is_err());
                 let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
                 assert_eq!(migrated.from, 36);
                 assert_eq!(migrated.to, STORE_FORMAT);
@@ -866,7 +865,6 @@ async fn notifications_preserve_original_close_boundaries_tails_and_task_identit
             );
             continue;
         }
-        assert!(SqliteStorage::open(database.0.clone()).is_err());
         let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
         assert_eq!(migrated.from, source as u32);
         assert_eq!(migrated.to, STORE_FORMAT);

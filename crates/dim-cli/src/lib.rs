@@ -866,11 +866,11 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         return Ok(0);
     }
     if let Action::DaemonVacuum { database } = &options.action {
-        maintenance::vacuum(&options, database.as_deref()).await?;
+        maintenance::vacuum(&options, database.as_deref(), locale).await?;
         return Ok(0);
     }
     if let Action::DaemonMigrate { database } = &options.action {
-        maintenance::migrate(&options, database.as_deref()).await?;
+        maintenance::migrate(&options, database.as_deref(), locale).await?;
         return Ok(0);
     }
     let images = images::load(&options.images)?;

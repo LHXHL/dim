@@ -437,7 +437,6 @@ async fn the_v50_conversion_removes_the_content_it_replaced() {
         .await
         .unwrap();
 
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 49);
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -763,7 +762,6 @@ async fn a_repair_removes_rows_and_no_external_file() {
 async fn a_repair_refuses_the_whole_store_when_one_session_is_damaged() {
     let database = Database::new();
     drop(v49_store_with_replaced_content(&database));
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 49);
     assert_eq!(migrated.to, STORE_FORMAT);

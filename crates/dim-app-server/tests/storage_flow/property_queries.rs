@@ -992,7 +992,6 @@ async fn v37_text_upgrade_removes_opaque_documents_without_losing_query_candidat
     let facts = rows(&connection, "timeline_events");
     drop(connection);
 
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 37);
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -1915,7 +1914,6 @@ async fn a_v34_submission_index_upgrade_preserves_duplicate_identities_and_reope
     assert_eq!(schema(&connection), schema_of(34));
     let original = rows(&connection, "timeline_events");
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 34);
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -2214,7 +2212,6 @@ async fn text_candidates_survive_output_merging_reopen_fork_and_session_deletion
     without_automation_origin(&connection);
     connection.execute_batch("DROP TABLE timeline_array_elements; DROP TABLE timeline_member_roots; DROP TABLE timeline_member_origins; DROP TABLE timeline_member_terminals; DROP TABLE timeline_member_nodes; DROP INDEX timeline_events_requests; DROP INDEX timeline_events_inputs; DROP INDEX timeline_events_users; DROP TRIGGER timeline_text_delete; DROP TABLE timeline_text; DROP TABLE timeline_text_fts; DROP TABLE timeline_text_tails; DROP TABLE session_owners; CREATE TABLE session_owners(session_id TEXT PRIMARY KEY REFERENCES agent_sessions(session_id), agent_id TEXT NOT NULL REFERENCES agents(agent_id), protocol_version INTEGER NOT NULL CHECK(protocol_version IN (1, 2, 3))); CREATE INDEX session_owners_by_agent ON session_owners(agent_id, protocol_version, session_id); DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 35)); INSERT INTO agent_store_format VALUES(35);").unwrap();
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(
         migrated.from, 35,

@@ -649,7 +649,6 @@ async fn v40_output_identity_upgrade_is_atomic_and_directory_reads_do_not_audit_
                 )
                 .unwrap();
         }
-        assert!(SqliteStorage::open(database.0.clone()).is_err());
         let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
         assert_eq!(migrated.from, 39);
         assert_eq!(migrated.to, STORE_FORMAT);

@@ -5898,15 +5898,16 @@ async fn upgrades_in_place_once(database: &Database, connection: Connection, fro
     }
     drop(connection);
 
+    let backup = std::path::PathBuf::from(format!("{}.v{from}.bak", database.0.display()));
     assert!(
-        SqliteStorage::open(database.0.clone()).is_err(),
-        "pre-v62 store is refused at startup until offline migration runs"
+        !backup.exists(),
+        "no backup exists before startup migration runs"
     );
-    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
-    assert_eq!(migrated.from, from);
-    assert_eq!(migrated.to, STORE_FORMAT);
-    assert!(migrated.backup.is_some());
     let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert!(
+        backup.exists(),
+        "startup migration preserves a v{from} backup"
+    );
     let store = SqliteTimelineStore::new(db.clone());
     assert_eq!(store.branches("s1").await.unwrap().len(), 2);
     store.close().await.unwrap();
@@ -6360,43 +6361,13 @@ async fn the_daemon_names_an_ignored_host_isolation_file() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn the_daemon_reports_a_v13_upgrade_on_stderr_once() {
+async fn the_daemon_migrates_a_v13_store_at_startup_and_serves() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     let database = Database::new();
     drop(v13_store(&database.0));
     let socket = PathBuf::from("/tmp").join(format!("dim-upgrade-{}/s", uuid::Uuid::new_v4()));
-
-    let refused = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
-        .args(["--mock-model", "--no-ws", "--unix"])
-        .arg(&socket)
-        .arg("--database")
-        .arg(&database.0)
-        .output()
-        .await
-        .unwrap();
-    assert!(!refused.status.success());
-    let refused_stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(
-        refused_stderr.contains("dimcode daemon migrate"),
-        "{refused_stderr}"
-    );
-
-    let migrated = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
-        .args(["--migrate", "--database"])
-        .arg(&database.0)
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        migrated.status.success(),
-        "{}",
-        String::from_utf8_lossy(&migrated.stderr)
-    );
-    let migrated_stdout = String::from_utf8_lossy(&migrated.stdout);
-    assert!(
-        migrated_stdout.contains(&format!("v13 to v{STORE_FORMAT}")),
-        "{migrated_stdout}"
-    );
+    let backup = PathBuf::from(format!("{}.v13.bak", database.0.display()));
+    assert!(!backup.exists());
 
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
         .args(["--mock-model", "--no-ws", "--unix"])
@@ -6410,11 +6381,11 @@ async fn the_daemon_reports_a_v13_upgrade_on_stderr_once() {
         .unwrap();
     let mut ready = String::new();
     tokio::time::timeout(
-        Duration::from_secs(30),
+        Duration::from_secs(60),
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready),
     )
     .await
-    .unwrap()
+    .expect("the daemon migrates the store and starts serving")
     .unwrap();
     assert!(ready.contains("unixPath"), "{ready}");
     child.kill().await.unwrap();
@@ -6426,7 +6397,34 @@ async fn the_daemon_reports_a_v13_upgrade_on_stderr_once() {
         .read_to_string(&mut stderr)
         .await
         .unwrap();
-    assert!(!stderr.contains("Upgraded native store"), "{stderr}");
+    assert!(
+        backup.exists(),
+        "startup migration preserves the original v13 store as a backup"
+    );
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), vec![i64::from(STORE_FORMAT)]);
+    drop(connection);
+    assert!(
+        !startup_note(&database.0).exists(),
+        "a successful open removes the startup note: {stderr}"
+    );
+
+    let migrated = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args(["--migrate", "--database"])
+        .arg(&database.0)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        migrated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&migrated.stdout);
+    assert!(
+        stdout.contains(&format!("already at format v{STORE_FORMAT}")),
+        "{stdout}"
+    );
     let _ = std::fs::remove_dir_all(socket.parent().unwrap());
 }
 
@@ -8924,7 +8922,6 @@ async fn a_v25_provider_record_keeps_supplied_limits_and_drops_assumed_ones() {
     }
     drop(connection);
 
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 25);
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -9501,7 +9498,6 @@ async fn a_v41_store_interrupted_mid_delete_upgrades_and_keeps_its_orphans() {
     assert!(events > 0, "the interrupted delete left its events behind");
     drop(connection);
 
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 41);
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -9563,7 +9559,6 @@ async fn a_v41_store_interrupted_mid_fork_upgrades_and_keeps_its_orphans() {
     assert_eq!(dangling, 1, "the fork's branch names no Session");
     drop(connection);
 
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 41);
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -9591,50 +9586,13 @@ async fn a_v41_store_interrupted_mid_fork_upgrades_and_keeps_its_orphans() {
 }
 
 #[tokio::test]
-async fn a_pre_v62_store_is_refused_at_startup_with_migration_guidance_and_left_untouched() {
+async fn a_pre_v62_store_is_migrated_at_startup_and_then_opens_cleanly() {
     use tokio_util::sync::CancellationToken;
 
     let database = Database::new();
     drop(v13_store(&database.0));
-    let before = std::fs::read(&database.0).unwrap();
-    let note = startup_note(&database.0);
-
-    let root = rutis::Ctx::root().unwrap();
-    let view = root.plugin(dim_app_server::storage::SqliteStoragePlugin::new(
-        database.0.clone(),
-    ));
-    let result = dim_agent_runtime::wait_active(
-        &root,
-        std::slice::from_ref(&view),
-        Duration::from_secs(5),
-        &CancellationToken::new(),
-    )
-    .await;
-    assert!(result.is_err(), "pre-v62 store must fail startup");
-    root.shutdown().await.unwrap();
-
-    let body = read_startup_note(&database.0);
-    assert!(body.contains("Store format: v13"), "{body}");
-    assert!(
-        body.contains(&format!("Daemon format: v{STORE_FORMAT}")),
-        "{body}"
-    );
-    assert!(body.contains("dimcode daemon migrate"), "{body}");
-    assert_eq!(
-        std::fs::read(&database.0).unwrap(),
-        before,
-        "startup refusal must leave the pre-v62 store untouched"
-    );
-
-    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
-    assert_eq!(migrated.from, 13);
-    assert_eq!(migrated.to, STORE_FORMAT);
-    let backup = migrated.backup.expect("migration writes a backup");
-    assert!(backup.exists());
-    assert!(
-        !note.exists(),
-        "successful offline migration removes the startup note"
-    );
+    let backup = PathBuf::from(format!("{}.v13.bak", database.0.display()));
+    assert!(!backup.exists());
 
     let root = rutis::Ctx::root().unwrap();
     let view = root.plugin(dim_app_server::storage::SqliteStoragePlugin::new(
@@ -9643,15 +9601,28 @@ async fn a_pre_v62_store_is_refused_at_startup_with_migration_guidance_and_left_
     dim_agent_runtime::wait_active(
         &root,
         std::slice::from_ref(&view),
-        Duration::from_secs(10),
+        Duration::from_secs(30),
         &CancellationToken::new(),
     )
     .await
-    .expect("the migrated store opens cleanly");
+    .expect("startup migrates the pre-v62 store instead of refusing it");
     root.shutdown().await.unwrap();
-    assert!(!note.exists(), "a successful open removes the startup note");
+
+    assert!(
+        backup.exists(),
+        "startup migration preserves the original v13 store as a backup"
+    );
+    assert!(
+        !startup_note(&database.0).exists(),
+        "a successful open removes the startup note"
+    );
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), vec![i64::from(STORE_FORMAT)]);
+    drop(connection);
+
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, STORE_FORMAT);
+    assert_eq!(migrated.backup, None);
 }
 
 #[tokio::test]
@@ -10400,7 +10371,6 @@ async fn main_and_branch_formats_upgrade_without_reinterpreting_their_markers() 
             version
         );
         drop(connection);
-        assert!(SqliteStorage::open(database.0.clone()).is_err());
         let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
         assert_eq!(migrated.from, version);
         assert_eq!(migrated.to, STORE_FORMAT);
@@ -10542,7 +10512,6 @@ async fn v50_provider_projection_upgrade_preserves_records_and_tracks_atomic_wri
         .execute("INSERT INTO providers VALUES ('broken',1,'{broken')", [])
         .unwrap();
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 50);
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -11030,7 +10999,7 @@ async fn the_catalog_preview_follows_the_root_after_the_default_branch_moves() {
 }
 
 #[tokio::test]
-async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
+async fn a_format_52_store_migrates_in_place_while_a_newer_store_stays_refused() {
     let database = Database::new();
     let connection = Connection::open(&database.0).unwrap();
     let mut statements = schema_of(52);
@@ -11047,7 +11016,6 @@ async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     let catalog = rows(&connection, "session_catalog");
     let branches = rows(&connection, "timeline_branches");
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 52, "the marker step ran");
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -11103,7 +11071,6 @@ async fn a_format_57_store_is_migrated_by_the_title_marker_alone() {
         .collect();
     assert_eq!(marker(&connection), [57]);
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 57, "the marker step ran");
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -11241,7 +11208,6 @@ async fn a_format_58_store_written_before_the_title_step_upgrades_in_place() {
     assert_eq!(marker(&connection), [58]);
     drop(connection);
 
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 58, "the title marker step ran");
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -11313,7 +11279,6 @@ async fn a_format_53_store_is_migrated_in_place_without_touching_business_rows()
     let catalog = rows(&connection, "session_catalog");
     let branches = rows(&connection, "timeline_branches");
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 53, "the marker step ran");
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -11405,7 +11370,6 @@ async fn a_format_55_store_gains_the_workspace_index_in_place() {
     let settings = rows(&connection, "settings_documents");
     let worktrees = rows(&connection, "session_worktrees");
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 55, "the index step ran");
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -11474,7 +11438,6 @@ async fn a_format_54_store_reaches_the_same_schema_as_v55() {
     let catalog = rows(&connection, "session_catalog");
     let worktrees = rows(&connection, "session_worktrees");
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 54, "both steps ran");
     assert_eq!(migrated.to, STORE_FORMAT);

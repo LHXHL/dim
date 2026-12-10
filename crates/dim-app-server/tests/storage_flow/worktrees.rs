@@ -334,7 +334,6 @@ async fn a_v32_store_upgrades_without_inventing_worktree_usage() {
         .map(|table| rows(&connection, table))
         .collect();
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 32);
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -458,7 +457,6 @@ async fn a_v54_store_upgrades_without_inventing_a_worktree_origin() {
         )
         .unwrap();
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 54);
     assert_eq!(migrated.to, STORE_FORMAT);

@@ -790,20 +790,34 @@ pub(super) fn grew(
     })
 }
 
-struct UpgradeNote {
+pub(super) struct UpgradeNote {
     pid: u32,
     from: u32,
     to: u32,
 }
 
-enum StartupFailure {
-    Newer { marker: i64 },
-    NeedsMigration { found: u32 },
-    InterruptedMigration,
-    Mismatched { schema: u32, marker: Option<i64> },
-    Unrecognized { marker: Option<i64> },
-    TooOld { marker: i64 },
-    Owned { upgrade: Option<UpgradeNote> },
+pub(super) enum StartupFailure {
+    Newer {
+        marker: i64,
+    },
+    MigrationFailed {
+        detail: String,
+        from: Option<u32>,
+        backup: Option<std::path::PathBuf>,
+    },
+    Mismatched {
+        schema: u32,
+        marker: Option<i64>,
+    },
+    Unrecognized {
+        marker: Option<i64>,
+    },
+    TooOld {
+        marker: i64,
+    },
+    Owned {
+        upgrade: Option<UpgradeNote>,
+    },
 }
 impl StartupFailure {
     fn note(&self, path: &std::path::Path) -> String {
@@ -812,12 +826,24 @@ impl StartupFailure {
             Self::Newer { marker } => format!(
                 "Cannot open native store {path}.\n  Store format: v{marker}\n  Daemon format: v{FORMAT}\n  This daemon cannot read the store. Existing data was preserved.\n  Run a build supporting v{marker}, or use --home PATH for a separate environment."
             ),
-            Self::NeedsMigration { found } => format!(
-                "Cannot open native store {path}.\n  Store format: v{found}\n  Daemon format: v{FORMAT}\n  This store requires an offline format migration. Existing data was preserved.\n  Run `dimcode daemon migrate` (or `dimcode daemon migrate --database {path}`), or use --home PATH for a separate environment."
-            ),
-            Self::InterruptedMigration => format!(
-                "Cannot open native store {path}.\n  Daemon format: v{FORMAT}\n  An earlier offline format migration was interrupted during cutover. Existing data was preserved.\n  Run `dimcode daemon migrate` (or `dimcode daemon migrate --database {path}`) to complete recovery, or use --home PATH for a separate environment."
-            ),
+            Self::MigrationFailed {
+                detail,
+                from,
+                backup,
+            } => {
+                let preserved = match (from, backup) {
+                    (_, Some(backup)) => {
+                        format!("The pre-migration copy is kept at {}.", backup.display())
+                    }
+                    (Some(_), None) => {
+                        format!("The store at {path} was left exactly as it was.")
+                    }
+                    (None, None) => "Existing data is still beside the store.".to_owned(),
+                };
+                format!(
+                    "Cannot open native store {path}.\n  Daemon format: v{FORMAT}\n  The automatic format migration did not finish, so the daemon did not start.\n  Migration error: {detail}\n  {preserved}\n  Fix the cause and start again, or use --home PATH for a separate environment."
+                )
+            }
             Self::Mismatched { schema, marker } => {
                 let store = match marker {
                     Some(marker) => format!("v{marker} (schema is v{schema})"),
@@ -899,7 +925,7 @@ fn write_note(target: &Path, note: &str) {
     }
 }
 
-fn write_startup_failure(path: &std::path::Path, failure: StartupFailure) {
+pub(super) fn write_startup_failure(path: &std::path::Path, failure: StartupFailure) {
     write_note(&startup_note_path(path), &failure.note(path));
 }
 
@@ -1636,14 +1662,13 @@ impl SqliteStorage {
                 )));
             }
         };
-        if super::migrate::has_pending_cutover(&path) {
-            write_startup_failure(&path, StartupFailure::InterruptedMigration);
+        let needs_binding = super::binding::needs_binding(&path, session_postgres_store)?;
+        if let Err(failure) = super::migrate::prepare_store(&path, None) {
             return Err(storage(format!(
-                "native store at {} has an interrupted offline migration cutover; run `dimcode daemon migrate` to complete recovery",
+                "native store at {} could not be migrated to v{FORMAT}: {failure}",
                 path.display()
             )));
         }
-        let needs_binding = super::binding::needs_binding(&path, session_postgres_store)?;
         let mut connection = Connection::open(&path).map_err(storage)?;
         functions(&connection)?;
         connection.busy_handler(Some(busy)).map_err(storage)?;
@@ -1687,13 +1712,6 @@ impl SqliteStorage {
                     },
                 );
                 return Err(unsupported_version());
-            }
-            if version < FORMAT_BEFORE_CONTENT_COMPRESSION {
-                write_startup_failure(&path, StartupFailure::NeedsMigration { found: version });
-                return Err(storage(format!(
-                    "native store at {} is format v{version}, which requires offline migration to v{FORMAT}; the database was preserved. Run `dimcode daemon migrate` to migrate it, or choose a new database path for a fresh start.",
-                    path.display()
-                )));
             }
             if version < FORMAT {
                 upgrade_additive_format_in_place(&connection, version)?;
