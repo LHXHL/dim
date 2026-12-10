@@ -663,6 +663,8 @@ fn git_repo(home: &Path) -> PathBuf {
         "user.name=Fixture",
         "-c",
         "user.email=fixture@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
         "commit",
         "-qm",
         "initial",
