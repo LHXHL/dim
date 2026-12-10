@@ -3,11 +3,11 @@ mod agent_records;
 mod agents;
 mod approval;
 pub mod cli;
+mod close;
 pub mod codex_oauth;
 pub mod collaboration;
 mod collaboration_model_policy;
 pub mod compaction_settings;
-mod close;
 mod connection;
 #[cfg(test)]
 #[path = "../tests/fixtures/content_encoding.rs"]
