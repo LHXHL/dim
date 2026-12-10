@@ -9,7 +9,7 @@ use crate::{
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, Names,
     QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect,
-    QuerySpec, QueryValue, Timeline, TimelineQuery, TimelineQueryScope,
+    QuerySpec, QueryValue, Result as RuntimeResult, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::FutureExt;
@@ -44,8 +44,8 @@ impl ConfigurationPublisher {
         model: Option<ModelSelection>,
         tools: Option<ToolSetAdoption>,
         inputs: impl FnOnce(&PromptSnapshot, &[PromptChange]) -> Vec<InputBlock> + Send,
-        register: impl FnOnce(&[Arc<AgentEvent>]) -> dim_agent_runtime::Result<()> + Send,
-    ) -> dim_agent_runtime::Result<Option<u64>> {
+        write: impl FnOnce(Vec<EventDraft>) -> RuntimeResult<Vec<Arc<AgentEvent>>> + Send,
+    ) -> RuntimeResult<Option<u64>> {
         let (before, previous_configuration) = adopted;
         if changes.is_empty() {
             let same_model = model.as_ref().is_none_or(|model| {
@@ -65,7 +65,7 @@ impl ConfigurationPublisher {
                 })
             });
             if same_model && same_tools {
-                register(&[])?;
+                write(Vec::new())?;
                 return Ok(None);
             }
         }
@@ -218,23 +218,18 @@ impl ConfigurationPublisher {
             let data = self.rerendered_configuration(before, previous_configuration, settings);
             drafts.push(EventKind::ContextConfigured(data).into());
         }
-        if drafts.is_empty() {
-            register(&[])?;
-            return Ok(None);
-        }
-        let published = self.timeline.append_batch_registered(drafts, register)?;
-        let sequence = published
-            .last()
-            .expect("non-empty publication batch")
-            .sequence;
-        Ok(Some(sequence))
+        // The caller writes the drafts, so it can check its own state and
+        // record the result under its own lock; it is called with no drafts
+        // too, to run that check.
+        let published = write(drafts)?;
+        Ok(published.last().map(|event| event.sequence))
     }
 
     pub(crate) async fn adopt_guide(
         &self,
         before: &PromptSnapshot,
         previous: Option<&ContextConfiguredData>,
-    ) -> dim_agent_runtime::Result<()> {
+    ) -> RuntimeResult<()> {
         if self.closing() {
             return Ok(());
         }
@@ -246,18 +241,14 @@ impl ConfigurationPublisher {
         if data.system == previous.system {
             return Ok(());
         }
-        let appended = self.timeline.append_batch_registered(
-            vec![EventKind::ContextConfigured(data).into()],
-            |_| {
-                if self.closing() {
-                    Err(AgentError::Cancelled(
-                        "the branch closed before its guide adoption".into(),
-                    ))
-                } else {
-                    Ok(())
-                }
-            },
-        )?;
+        if self.closing() {
+            return Err(AgentError::Cancelled(
+                "the branch closed before its guide adoption".into(),
+            ));
+        }
+        let appended = self
+            .timeline
+            .append_batch(vec![EventKind::ContextConfigured(data).into()])?;
         self.await_published(
             appended
                 .last()
@@ -293,7 +284,7 @@ impl ConfigurationPublisher {
         }
     }
 
-    pub(crate) async fn await_published(&self, sequence: u64) -> dim_agent_runtime::Result<u64> {
+    pub(crate) async fn await_published(&self, sequence: u64) -> RuntimeResult<u64> {
         self.timeline
             .published(sequence)
             .await
@@ -445,7 +436,7 @@ impl ContextPreparationOwner {
             .map(|projection| projection.context)
     }
 
-    async fn rebuild(&self) -> dim_agent_runtime::Result<u64> {
+    async fn rebuild(&self) -> RuntimeResult<u64> {
         let through = self.timeline.committed();
         let mut request = TimelineQuery {
             scope: TimelineQueryScope::Branch,
@@ -709,7 +700,7 @@ impl ContextPreparationOwner {
         &self,
         source: ContextPrepareData,
         result: std::result::Result<Arc<ModelRequest>, HostError>,
-    ) -> dim_agent_runtime::Result<()> {
+    ) -> RuntimeResult<()> {
         self.projection.lock().unwrap().take();
         if result.is_err() {
             self.references.lock().unwrap().remove(&source.request_id);
@@ -750,7 +741,7 @@ impl ContextPreparationOwner {
         source: ContextPrepareData,
         cancel: CancellationToken,
         generation: CancellationToken,
-    ) -> dim_agent_runtime::Result<()> {
+    ) -> RuntimeResult<()> {
         let span = tracing::info_span!(
             "context.prepare",
             session_id = %self.lifecycle.identity().session_id,

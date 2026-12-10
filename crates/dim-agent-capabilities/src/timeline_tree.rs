@@ -1928,16 +1928,7 @@ impl TimelineTree {
             ancestor: None,
             final_message,
         };
-        let appended = context.timeline().append_registered(
-            EventKind::BranchEnd(data.clone()).into(),
-            |event| {
-                if context.ended() {
-                    return Err(AgentError::BranchEnded(id.into()));
-                }
-                context.mark_ended(event.sequence);
-                Ok(())
-            },
-        );
+        let appended = context.end(data.clone());
         if let Err(AgentError::BranchEnded(_) | AgentError::Closed(_)) = &appended
             && self.undelivered(id)
         {
@@ -2330,17 +2321,7 @@ impl TimelineTree {
             ancestor: Some(ancestor.into()),
             final_message: None,
         };
-        let sequence = context.timeline().append_registered(
-            EventKind::BranchEnd(data.clone()).into(),
-            |event| {
-                if context.ended() {
-                    return Err(AgentError::BranchEnded(id.into()));
-                }
-                context.mark_ended(event.sequence);
-                Ok(())
-            },
-        );
-        let sequence = match sequence {
+        let sequence = match context.end(data.clone()) {
             Ok(event) => event.sequence,
             Err(AgentError::BranchEnded(_)) => return self.wait_ended(id).await,
             Err(AgentError::Closed(_)) if context.ended() => {
@@ -2554,78 +2535,79 @@ impl TimelineTree {
                     return Err(AgentError::Cancelled("branch admission".into()));
                 }
             };
-            let mut ready = None;
-            let _ =
-                timeline.append_registered(EventKind::BranchCreate(original).into(), |event| {
-                    let EventKind::BranchCreate(final_data) = &event.kind else {
-                        unreachable!("before preserves kind")
-                    };
-                    if let Some(title) = final_data.title.as_deref()
-                        && !dim_agent_types::is_valid_branch_title(title)
-                    {
-                        return Err(AgentError::InvalidInput(format!(
-                            "branch title must be a single non-empty line of at most {} characters",
-                            dim_agent_types::BRANCH_TITLE_LIMIT
-                        )));
+            if let Some(title) = original.title.as_deref()
+                && !dim_agent_types::is_valid_branch_title(title)
+            {
+                return Err(AgentError::InvalidInput(format!(
+                    "branch title must be a single non-empty line of at most {} characters",
+                    dim_agent_types::BRANCH_TITLE_LIMIT
+                )));
+            }
+            let ready = loop {
+                let mut state = self.state.lock().unwrap();
+                // Read the head before the checks: an end written after this
+                // point moves the head, so the conditional write below fails
+                // and the checks run again.
+                let head = timeline.committed();
+                if parent_context.is_closing() {
+                    return Err(AgentError::Closed(parent.clone()));
+                }
+                if parent_context.ended() {
+                    return Err(AgentError::BranchEnded(parent.clone()));
+                }
+                if admission.is_cancelled() {
+                    return Err(AgentError::Cancelled("branch admission".into()));
+                }
+                if let Some(open) = open {
+                    Self::admit_open(&state, &parent, open.max_open_lines)?;
+                }
+                let mut above = Some(parent.clone());
+                while let Some(id) = above {
+                    if state.ended.contains_key(&id) {
+                        return Err(AgentError::BranchEnded(id));
                     }
-                    let branch_point = match final_data.at {
-                        BranchCreateAt::Create {} => event.sequence,
-                        BranchCreateAt::Sequence { sequence } if sequence < event.sequence => {
-                            sequence
-                        }
-                        BranchCreateAt::Sequence { .. } => {
-                            return Err(AgentError::InvalidInput(
-                                "branch position is beyond committed history".into(),
-                            ));
-                        }
-                    };
-                    if parent_context.is_closing() {
-                        return Err(AgentError::Closed(parent.clone()));
+                    let node = state
+                        .nodes
+                        .get(&id)
+                        .ok_or_else(|| AgentError::UnknownBranch(id.clone()))?;
+                    if node.context.as_ref().is_some_and(|context| context.ended()) {
+                        return Err(AgentError::BranchEnded(id));
                     }
-                    if parent_context.ended() {
-                        return Err(AgentError::BranchEnded(parent.clone()));
+                    above = node.info.parent.clone();
+                }
+                // `branch/create` has no companion record, so it is written
+                // right after the head.
+                let ready = self.reserve(
+                    &mut state,
+                    TimelineInfo {
+                        id: original.branch.clone(),
+                        parent: Some(parent.clone()),
+                        branch_point: Some(at),
+                        create_anchor: Some(head + 1),
+                        source: Some(original.source.clone()),
+                        title: Some(dim_agent_types::branch_title(
+                            original.title.as_deref(),
+                            &original.prompt,
+                        )),
+                    },
+                    open.map_or(IdleNotice::Steer, |open| open.idle_notice),
+                )?;
+                match timeline
+                    .append_at(head, vec![EventKind::BranchCreate(original.clone()).into()])
+                {
+                    Ok(Some(_)) => break ready,
+                    Ok(None) => {
+                        state.nodes.remove(&original.branch);
                     }
-                    if admission.is_cancelled() {
-                        return Err(AgentError::Cancelled("branch admission".into()));
+                    Err(error) => {
+                        state.nodes.remove(&original.branch);
+                        return Err(error);
                     }
-                    let mut state = self.state.lock().unwrap();
-                    if let Some(open) = open {
-                        Self::admit_open(&state, &parent, open.max_open_lines)?;
-                    }
-                    let mut above = Some(parent.clone());
-                    while let Some(id) = above {
-                        if state.ended.contains_key(&id) {
-                            return Err(AgentError::BranchEnded(id));
-                        }
-                        let node = state
-                            .nodes
-                            .get(&id)
-                            .ok_or_else(|| AgentError::UnknownBranch(id.clone()))?;
-                        if node.context.as_ref().is_some_and(|context| context.ended()) {
-                            return Err(AgentError::BranchEnded(id));
-                        }
-                        above = node.info.parent.clone();
-                    }
-                    ready = Some(self.reserve(
-                        &mut state,
-                        TimelineInfo {
-                            id: final_data.branch.clone(),
-                            parent: Some(parent.clone()),
-                            branch_point: Some(branch_point),
-                            create_anchor: Some(event.sequence),
-                            source: Some(final_data.source.clone()),
-                            title: Some(dim_agent_types::branch_title(
-                                final_data.title.as_deref(),
-                                &final_data.prompt,
-                            )),
-                        },
-                        open.map_or(IdleNotice::Steer, |open| open.idle_notice),
-                    )?);
-                    Ok(())
-                })?;
+                }
+            };
             drop(operations);
             tokio::select! {
-                result = Self::await_branch(ready.expect("committed branch reservation")) => result,
+                result = Self::await_branch(ready) => result,
                 _ = admission.cancelled() => Err(AgentError::Cancelled(
                     "stopped waiting; the branch creation continues".into(),
                 )),
@@ -3676,10 +3658,8 @@ impl DynPlugin for BranchLinePlugin {
                     },
                 )?;
             }
-            let lifecycle_handle = ctx.require_at(&self.lifecycle)?;
             let line = Arc::new(BranchLine {
                 own: lifecycle.identity().branch_id,
-                lifecycle: lifecycle_handle,
                 tree,
                 scope,
                 timeline: timeline.clone(),
@@ -3762,7 +3742,6 @@ impl DynPlugin for BranchLinePlugin {
 }
 pub struct BranchLine {
     own: String,
-    lifecycle: Arc<BranchLifecycle>,
     tree: Weak<TimelineTree>,
     scope: Arc<SessionScope>,
     timeline: Arc<Timeline>,
@@ -4871,15 +4850,13 @@ impl BranchLine {
         Ok(())
     }
     async fn write_own(&self, data: InputMessageData) -> Result<Arc<AgentEvent>> {
-        let lifecycle = self.lifecycle.clone();
-        let own = self.own.clone();
-        crate::branch_input::append_checked(&self.timeline, data, move || {
-            if lifecycle.is_ended() {
-                Err(AgentError::BranchEnded(own))
-            } else {
-                Ok(())
-            }
-        })
+        // The line's own input operation orders the note against the line's
+        // end: it is written before the end or refused with `BranchEnded`.
+        let line = self
+            .tree()?
+            .owned_context(&self.own)
+            .ok_or_else(|| AgentError::BranchEnded(self.own.clone()))?;
+        Ok(line.face().input(data).await?.event)
     }
     async fn write_line(&self, line: &str, data: InputMessageData) -> Result<Arc<AgentEvent>> {
         let arg = serde_json::to_value(&data)

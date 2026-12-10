@@ -1424,7 +1424,7 @@ impl ContextUsage {
                 .expect("usage numeric key"),
             )));
         }
-        let written = self.timeline.append_batch_registered(drafts, |_| Ok(()))?;
+        let written = self.timeline.append_batch(drafts)?;
         let last = written.last().expect("numeric result");
         self.publication(last.sequence).await?;
         machine.result = last.sequence;

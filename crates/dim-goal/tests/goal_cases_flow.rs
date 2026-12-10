@@ -1066,13 +1066,10 @@ async fn a_superseded_turn_end_in_the_same_batch_writes_once_for_the_later_turn(
     env.turn_start("main", "t-later");
     let batch = env
         .timeline("main")
-        .append_batch_registered(
-            vec![
-                turn_end_with("t-earlier", "completed").into(),
-                turn_end_with("t-later", "completed").into(),
-            ],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            turn_end_with("t-earlier", "completed").into(),
+            turn_end_with("t-later", "completed").into(),
+        ])
         .expect("one batch");
     let later = batch[1].sequence;
     let continuation = env.wait_for("main", r#"kind="continuation""#).await;
@@ -1101,10 +1098,10 @@ async fn a_superseded_turn_end_in_the_same_batch_writes_once_for_the_later_turn(
         InputMode::Append,
     );
     env.timeline("main")
-        .append_batch_registered(
-            vec![turn_end_with("t-next", "completed").into(), clear.into()],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            turn_end_with("t-next", "completed").into(),
+            clear.into(),
+        ])
         .expect("one batch");
     let after = env.settled("main").await;
     assert_eq!(
@@ -1142,16 +1139,13 @@ async fn a_withdrawn_input_in_the_same_batch_gives_one_continuation() {
     let queued = env.emit("main", user("later", InputMode::Queue));
     let batch = env
         .timeline("main")
-        .append_batch_registered(
-            vec![
-                turn_end_with("t1", "completed").into(),
-                EventKind::InputDeleted(InputDeletedData {
-                    input_id: queued.id.clone(),
-                })
-                .into(),
-            ],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            turn_end_with("t1", "completed").into(),
+            EventKind::InputDeleted(InputDeletedData {
+                input_id: queued.id.clone(),
+            })
+            .into(),
+        ])
         .expect("one batch");
     let end = batch[0].sequence;
     let continuation = env.wait_for("main", r#"kind="continuation""#).await;
@@ -1181,17 +1175,14 @@ async fn an_interrupt_in_the_same_batch_pauses_without_a_continuation() {
     env.consume("main", &set.id);
     let batch = env
         .timeline("main")
-        .append_batch_registered(
-            vec![
-                turn_end_with("t1", "completed").into(),
-                EventKind::StopInterrupt(StopInterruptData {
-                    reason: "user".into(),
-                    scope: dim_agent_types::InterruptScope::Turn,
-                })
-                .into(),
-            ],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            turn_end_with("t1", "completed").into(),
+            EventKind::StopInterrupt(StopInterruptData {
+                reason: "user".into(),
+                scope: dim_agent_types::InterruptScope::Turn,
+            })
+            .into(),
+        ])
         .expect("one batch");
     let interrupt = batch[1].sequence;
     let pause = env.wait_for("main", r#"reason="interrupted""#).await;

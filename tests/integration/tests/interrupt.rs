@@ -261,7 +261,8 @@ impl DynPlugin for OversizedInterrupt {
                 cleaned.store(true, Ordering::Release);
                 Ok(())
             })?;
-            timeline.before(
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
                 ctx,
                 "OversizedInterrupt",
                 &["stop/interrupt"],

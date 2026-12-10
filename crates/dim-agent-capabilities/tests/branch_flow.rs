@@ -173,8 +173,6 @@ enum Rewrite {
     #[default]
     None,
     Business(BranchCreateAt, String),
-    Identity(String),
-    Title(String),
 }
 #[derive(Default)]
 struct Probe {
@@ -295,7 +293,8 @@ impl DynPlugin for ProbePlugin {
                 }
                 let observer = probe.clone();
                 let branch = identity.identity().branch_id;
-                timeline.before(
+                dim_agent_runtime::testing::timeline_before(
+                    &timeline,
                     ctx,
                     "observe publication",
                     &["branch/start", "input/message"],
@@ -314,7 +313,8 @@ impl DynPlugin for ProbePlugin {
                 )?;
             }
             let before = probe.clone();
-            timeline.before(
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
                 ctx,
                 "rewrite branch",
                 &["branch/create"],
@@ -328,8 +328,6 @@ impl DynPlugin for ProbePlugin {
                             data.at = *at;
                             data.prompt = prompt.clone();
                         }
-                        Rewrite::Identity(id) => data.branch = id.clone(),
-                        Rewrite::Title(title) => data.title = Some(title.clone()),
                     }
                     Ok(event)
                 },
@@ -751,7 +749,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
     let input = |text: &str| {
         EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append))).into()
     };
-    main.append_batch_registered(vec![input("first"), input("second")], |_| Ok(()))
+    main.append_batch(vec![input("first"), input("second")])
         .unwrap();
     let failed = main
         .append(
@@ -2776,7 +2774,7 @@ async fn a_host_line_opens_with_its_identity_block_and_the_creator_prompt() {
         EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append))).into()
     };
     let batch = timeline
-        .append_batch_registered(vec![input("first"), input("second")], |_| Ok(()))
+        .append_batch(vec![input("first"), input("second")])
         .unwrap();
     session
         .end_branch(
@@ -2983,11 +2981,7 @@ async fn final_prompt_position_and_fixed_ancestor_prefix_drive_creation() {
         Some(high),
         "a caller's head remains a fixed cut while the parent can advance"
     );
-    *probe.rewrite.lock().unwrap() = Rewrite::Business(
-        BranchCreateAt::Sequence { sequence: 1 },
-        "final prompt".into(),
-    );
-    let child = soon(session.branch("main".into(), high, options("candidate")))
+    let child = soon(session.branch("main".into(), 1, options("final prompt")))
         .await
         .unwrap();
     soon(session.idle(&child)).await.unwrap();
@@ -3054,9 +3048,8 @@ async fn final_prompt_position_and_fixed_ancestor_prefix_drive_creation() {
             .iter()
             .any(|event| event.id == create.id)
     );
-    *probe.rewrite.lock().unwrap() =
-        Rewrite::Business(BranchCreateAt::Create {}, "tail prompt".into());
-    let tail = soon(session.branch("main".into(), 0, options("ignored")))
+    let head = session.sequence("main").unwrap();
+    let tail = soon(session.branch("main".into(), head, options("tail prompt")))
         .await
         .unwrap();
     let tail_create = create_event(&branch_events(&session, "main", ..).await.unwrap());
@@ -3065,16 +3058,13 @@ async fn final_prompt_position_and_fixed_ancestor_prefix_drive_creation() {
         .into_iter()
         .find(|info| info.id == tail)
         .unwrap();
-    assert_eq!(tail_info.branch_point, Some(tail_create.sequence));
+    assert_eq!(tail_info.branch_point, Some(head));
     assert_eq!(tail_info.create_anchor, Some(tail_create.sequence));
     assert_eq!(
         chain_events(&session, &tail, ..=0).await.unwrap(),
-        chain_events(&session, "main", ..=tail_create.sequence)
-            .await
-            .unwrap()
+        chain_events(&session, "main", ..=head).await.unwrap()
     );
     soon(session.idle(&tail)).await.unwrap();
-    *probe.rewrite.lock().unwrap() = Rewrite::None;
     let grandchild = soon(session.branch(tail.clone(), 0, options("grandchild")))
         .await
         .unwrap();
@@ -3185,43 +3175,57 @@ async fn close_releases_an_unconsumed_create_without_waiting_for_dispatch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rewritten_title_is_validated_before_the_fact_and_names_the_line() {
+async fn a_title_is_validated_before_the_fact_and_names_the_line() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
     let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let events = branch_events(&session, "main", ..).await.unwrap().len();
-    *probe.rewrite.lock().unwrap() = Rewrite::Title("a\nb".into());
-    let refused = session.branch("main".into(), 0, options("candidate")).await;
+    let refused = session
+        .branch(
+            "main".into(),
+            0,
+            BranchOptions {
+                title: Some("a\nb".into()),
+                ..options("candidate")
+            },
+        )
+        .await;
     match refused {
         Err(AgentError::InvalidInput(message)) => assert_eq!(
             message,
             "branch title must be a single non-empty line of at most 120 characters"
         ),
-        other => panic!("a two-line rewritten title was not refused: {other:?}"),
+        other => panic!("a two-line title was not refused: {other:?}"),
     }
     let after = branch_events(&session, "main", ..).await.unwrap();
     assert_eq!(
         after.len(),
         events,
-        "a refused rewritten title writes no fact: {after:#?}"
+        "a refused title writes no fact: {after:#?}"
     );
     assert!(
         session
             .branches()
             .iter()
             .all(|info| info.parent.as_deref() != Some("main")),
-        "a refused rewritten title reserves no line"
+        "a refused title reserves no line"
     );
-    *probe.rewrite.lock().unwrap() = Rewrite::Title("ci watch".into());
-    let child = soon(session.branch("main".into(), 0, options("candidate")))
-        .await
-        .unwrap();
+    let child = soon(session.branch(
+        "main".into(),
+        0,
+        BranchOptions {
+            title: Some("ci watch".into()),
+            ..options("candidate")
+        },
+    ))
+    .await
+    .unwrap();
     let create = create_event(&branch_events(&session, "main", ..).await.unwrap());
     assert!(
         matches!(&create.kind, EventKind::BranchCreate(data) if data.title.as_deref() == Some("ci watch")),
-        "the fact carries the rewritten title: {create:#?}"
+        "the fact carries the title: {create:#?}"
     );
     let info = session
         .branches()
@@ -3386,11 +3390,9 @@ async fn candidates_remain_private_until_the_initial_input_is_accepted() {
             .is_err()
     );
     assert_eq!(session.branches().len(), 1);
-    *probe.rewrite.lock().unwrap() = Rewrite::Identity("transformed-child".into());
     let child = soon(session.branch("main".into(), 0, options("accepted")))
         .await
         .unwrap();
-    assert_eq!(child, "transformed-child");
     let checks = probe.publication_checks.lock().unwrap().clone();
     assert!(
         checks.len() >= 3,
@@ -3413,12 +3415,6 @@ async fn candidates_remain_private_until_the_initial_input_is_accepted() {
                 ))
             )
     );
-    let before = session.sequence("main").unwrap();
-    assert!(matches!(
-        soon(session.branch("main".into(), 0, options("collision"))).await,
-        Err(AgentError::InvalidInput(_))
-    ));
-    assert_eq!(session.sequence("main").unwrap(), before);
     assert_eq!(session.branches().len(), 2);
     probe.session.lock().unwrap().take();
     soon(agent.close()).await.unwrap();
@@ -3433,7 +3429,7 @@ async fn invalid_batch_cut_settles_creation_without_faulting_the_session() {
         .unwrap();
     let timeline = probe.main_timeline.lock().unwrap().clone().unwrap();
     let batch = timeline
-        .append_batch_registered(vec![interrupt().into(), interrupt().into()], |_| Ok(()))
+        .append_batch(vec![interrupt().into(), interrupt().into()])
         .unwrap();
     for rewrite in [false, true] {
         if rewrite {
@@ -8324,7 +8320,7 @@ async fn a_plain_page_continues_on_its_batch_boundary() {
         EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append))).into()
     };
     let batch = timeline
-        .append_batch_registered(vec![input("first"), input("second")], |_| Ok(()))
+        .append_batch(vec![input("first"), input("second")])
         .unwrap();
     let batch_first = batch.first().unwrap().sequence;
     timeline.append(input("third")).unwrap();
@@ -8542,10 +8538,7 @@ async fn a_tree_page_refuses_a_through_inside_a_batch() {
         EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append))).into()
     };
     let batch = timeline
-        .append_batch_registered(
-            vec![input("first"), input("second"), input("third")],
-            |_| Ok(()),
-        )
+        .append_batch(vec![input("first"), input("second"), input("third")])
         .unwrap();
     let (inside, end) = (batch[0].sequence, batch[2].sequence);
     let after_batch = timeline.append(input("fourth")).unwrap().sequence;
@@ -10510,9 +10503,7 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
             .into()
         })
         .collect();
-    let batch = timeline
-        .append_batch_registered(inputs, |_| Ok(()))
-        .unwrap();
+    let batch = timeline.append_batch(inputs).unwrap();
     assert_eq!(
         timeline.sequence(),
         2,

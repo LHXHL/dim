@@ -703,19 +703,7 @@ impl Projection {
             )
             .into(),
         );
-        let expected: Vec<_> = drafts.iter().map(|draft| draft.kind.clone()).collect();
-        let events = owner.timeline.append_batch_registered(drafts, |events| {
-            if events
-                .iter()
-                .zip(&expected)
-                .any(|(event, expected)| event.kind != *expected)
-            {
-                return Err(AgentError::InvalidInput(
-                    "before changed Prompt retirement inputs or saved references".into(),
-                ));
-            }
-            Ok(())
-        })?;
+        let events = owner.timeline.append_batch(drafts)?;
         self.written_result = events.last().expect("prompt result").sequence;
         Ok(())
     }
@@ -1463,12 +1451,7 @@ pub(super) async fn migrate(timeline: &Timeline) -> Result<bool> {
             .expect("private recovery key"),
     )
     .into();
-    let events = timeline.append_batch_registered(vec![draft], |events| {
-        if !matches!(&events[0].kind, EventKind::Extension(actual) if actual.key() == KEY && actual.data() == &data) {
-            return Err(AgentError::InvalidInput("before changed migrated prompt references".into()));
-        }
-        Ok(())
-    })?;
+    let events = timeline.append_batch(vec![draft])?;
     let sequence = events[0].sequence;
     timeline
         .published(sequence)

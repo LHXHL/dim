@@ -188,7 +188,7 @@ impl ModelProvider {
             })
             .into(),
         );
-        self.timeline.append_batch_registered(events, |_| Ok(()))?;
+        self.timeline.append_batch(events)?;
         Ok(())
     }
     async fn rebuild(&self) -> dim_agent_runtime::Result<u64> {

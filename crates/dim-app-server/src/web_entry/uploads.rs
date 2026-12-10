@@ -59,7 +59,11 @@ async fn receive(
     image: bool,
     multipart: &mut Multipart,
 ) -> Result<serde_json::Value, RpcError> {
-    let index = site.hub.with_rpc(|rpc| rpc.index.clone())?;
+    let loader = site.hub.with_rpc(|rpc| rpc.loader.clone())?;
+    let index = site
+        .ctx
+        .get::<crate::agents::AgentIndex>()
+        .ok_or_else(RpcError::reloading)?;
     let usage = index.acquire(&session).await?;
     let directory = tempfile::Builder::new()
         .prefix("upload-")
@@ -109,7 +113,6 @@ async fn receive(
     {
         return Err(RpcError::invalid("Only one file is accepted"));
     }
-    let loader = site.hub.with_rpc(|rpc| rpc.loader.clone())?;
     let cancel = site.stopping.child_token();
     let _cancel_on_drop = cancel.clone().drop_guard();
     let accepted = crate::methods::session_call(
@@ -145,15 +148,12 @@ pub(super) async fn download(
             "Origin is not allowed",
         );
     }
-    let files = match site.hub.with_rpc(|rpc| rpc.ctx.get::<SessionFiles>()) {
-        Ok(Some(files)) => files,
-        _ => {
-            return error(
-                StatusCode::NOT_FOUND,
-                "file_missing",
-                "Session file is unavailable",
-            );
-        }
+    let Some(files) = site.ctx.get::<SessionFiles>() else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "file_missing",
+            "Session file is unavailable",
+        );
     };
     let cancel = site.stopping.child_token();
     let first = match files
@@ -391,7 +391,10 @@ pub(super) async fn attach_result(
         .await?;
         let source: dim_agent_types::TaskFileSource =
             serde_json::from_value(source).map_err(|error| RpcError::invalid(error.to_string()))?;
-        let index = site.hub.with_rpc(|rpc| rpc.index.clone())?;
+        let index = site
+            .ctx
+            .get::<crate::agents::AgentIndex>()
+            .ok_or_else(RpcError::reloading)?;
         let usage = index.acquire(&session).await?;
         let loader = site.hub.with_rpc(|rpc| rpc.loader.clone())?;
         let accepted = crate::methods::session_call(

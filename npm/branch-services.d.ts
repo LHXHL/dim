@@ -1809,7 +1809,7 @@ export type ReleaseClaims = {
 
 export interface ToolRegistry {
   /** @throws {ToolErrorThrown} */
-  register(declaration: ToolDefinition, execute: (arg0: ForeignToolCall, arg1: Promise<void>) => import('./plugin.js').ToolResult | Promise<import('./plugin.js').ToolResult>, options?: ToolRegistrationOptions | null): Promise<void>
+  register(declaration: import('./plugin.js').ToolDefinition, execute: import('./plugin.js').ToolExecute, options?: ToolRegistrationOptions | null): Promise<void>
   declarations(): Promise<Declarations>
   sources(): Promise<ToolSourcesState>
   visibleDeclarations(): Promise<ToolDefinition[]>
@@ -2068,6 +2068,12 @@ export interface Dispatcher {
   reached(sequence: number | bigint): Promise<void>
 }
 
+/** A recovery snapshot and the event it is anchored to. */
+export type AnchoredSnapshot = {
+  snapshot: import('./plugin.js').TimelineRecoverySnapshot
+  anchor: import('./plugin.js').BranchEvent
+}
+
 export type PublicationState = {
   published: number | bigint
   closed: boolean
@@ -2080,6 +2086,20 @@ export interface Timeline {
   append(original: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }): Promise<import('./plugin.js').BranchEvent>
   /** @throws {AgentErrorThrown} */
   appendWithCreateAt(original: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }, createAt: number | bigint): Promise<import('./plugin.js').BranchEvent>
+  /**
+   * Writes a batch of events, all or none.
+   * @throws {AgentErrorThrown}
+   */
+  appendBatch(originals: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }[]): Promise<import('./plugin.js').BranchEvent[]>
+  /**
+   * Writes a batch only while the last allocated sequence is still
+   * `expected`.
+   *
+   * When another batch was written after `expected`, published or not, it
+   * writes nothing and returns no events.
+   * @throws {AgentErrorThrown}
+   */
+  appendAt(expected: number | bigint, originals: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }[]): Promise<import('./plugin.js').BranchEvent[] | null>
   sequence(): Promise<number | bigint>
   committed(): Promise<number | bigint>
   hasPending(): Promise<boolean>
@@ -2094,6 +2114,17 @@ export interface Timeline {
   batchEndAt(sequence: number | bigint): Promise<number | bigint>
   /** @throws {AgentErrorThrown} */
   segments(through: number | bigint): Promise<[string, number | bigint][]>
+  /**
+   * The newest recovery snapshot saved by `interpreter` on `branch` at or
+   * below `cut`, with the event it is anchored to.
+   *
+   * `branch` is this line or one of its ancestors, and `cut` lies within
+   * that segment of this line's history. A snapshot whose anchor event is
+   * missing or has another identity is not returned. Reading the
+   * snapshot's state is the interpreter's job.
+   * @throws {AgentErrorThrown}
+   */
+  snapshot(branch: string, cut: number | bigint, interpreter: string): Promise<AnchoredSnapshot | null>
   /** @throws {AgentErrorThrown} */
   saveSnapshot(snapshot: import('./plugin.js').TimelineRecoverySnapshot): Promise<void>
   publicationState(): Promise<PublicationState>
@@ -2354,6 +2385,181 @@ export interface TimelineStoreFace {
   latestSnapshot(request: Snapshot): Promise<import('./plugin.js').TimelineRecoverySnapshot | null>
 }
 
+export type JobListRequest = {
+}
+
+export type CronSchedule = {
+  cron: string
+  tz?: string | null
+}
+
+export type EverySchedule = {
+  every_minutes: number
+}
+
+export type Schedule = CronSchedule | EverySchedule | { at: string }
+
+export type PermissionPreset = "read-only" | "workspace-write" | "full-access"
+
+export type Target =
+  | { kind: "session"; session_id: string; branch_id?: string; input_mode?: InputMode }
+  | { kind: "launch"; cwd: string; agent_id?: string | null; model?: ModelId | null; reasoning_effort?: string | null; policy?: PermissionPreset | null; max_run_minutes?: number }
+
+export type DisabledReason = {
+  code: string
+  at: string
+}
+
+export type Origin = "user" | { tool: { session_id: string; branch_id: string } }
+
+export type JobView = {
+  id: string
+  name: string
+  schedule: Schedule
+  prompt: string
+  target?: Target | null
+  disabled_reason?: DisabledReason | null
+  enabled: boolean
+  enabled_at?: string | null
+  revision: number | bigint
+  created_by: Origin
+  schedule_text: string
+}
+
+export type DeliveryState =
+  | "delivering"
+  | "delivered"
+  | "failed"
+  | "lost"
+  | "missed"
+  | "skipped"
+  | "launching"
+  | "submitted"
+  | "running"
+  | "completed"
+  | "cancelled"
+  | "timed_out"
+
+export type ReportTo = {
+  session_id: string
+  branch_id: string
+}
+
+export type Delivery = {
+  run_id: string
+  job_id: string
+  window: string
+  state: DeliveryState
+  deadline_at?: string | null
+  session_id?: string | null
+  branch_id?: string | null
+  session_origin?: "launch" | "reuse" | null
+  policy?: import('./plugin.js').PermissionPolicy | null
+  input_event_id?: string | null
+  submission_id: string
+  report_to?: ReportTo | null
+  created_at: string
+  ended_at?: string | null
+  detail: string
+  attempts?: number | null
+  released?: boolean
+  job_revision?: number | bigint | null
+}
+
+export type JobListItem = {
+  next_window?: string | null
+  schedule_error?: string | null
+  last_run?: Delivery | null
+} & JobView
+
+export type JobListReply = {
+  jobs: JobListItem[]
+  launch_model_overrides: boolean
+}
+
+export type SchedulerError =
+  | { code: "schedule_invalid"; message: string }
+  | { code: "schedule_not_found"; message: string }
+  | { code: "schedule_conflict"; message: string }
+  | { code: "invalid_data"; message: string }
+  | { code: "invalid_params"; message: string }
+  | { code: "loop_invalid"; message: string }
+  | { code: "loop_limit"; message: string }
+  | { code: "loop_not_found"; message: string }
+  | { code: "session_closed"; message: string }
+  | { code: "service_reloading"; message: string }
+  | { code: "service_unavailable"; message: string }
+  | { code: "io"; message: string }
+  | { code: "unsynced"; message: string }
+  | { code: "storage"; message: string }
+  | { code: "cancelled"; message: string }
+
+export type JobRequest = {
+  jobId: string
+}
+
+export type JobReply = {
+  job: JobView
+}
+
+export type Caller = {
+  sessionId: string
+  branchId: string
+}
+
+export type TargetInput =
+  | { kind: "session"; session_id: string; branch_id?: string | null; input_mode?: InputMode }
+  | { kind: "launch"; cwd: string; agent_id?: string | null; model?: ModelId | null; reasoning_effort?: string | null; policy?: PermissionPreset | null; max_run_minutes?: number }
+
+export type JobWriteRequest = {
+  caller?: Caller | null
+  jobId?: string | null
+  revision?: number | bigint | null
+  name?: string | null
+  schedule?: Schedule | null
+  prompt?: string | null
+  inputMode?: InputMode | null
+  target?: TargetInput | null
+  enabled?: boolean | null
+}
+
+export type DeleteJobReply = {
+  job_id: string
+}
+
+export type SetEnabledRequest = {
+  jobId: string
+  enabled: boolean
+}
+
+export type JobHistoryRequest = {
+  jobId: string
+  limit?: number | null
+}
+
+export type JobHistoryReply = {
+  runs: Delivery[]
+}
+
+export interface ScheduleJobs {
+  /** @throws {SchedulerErrorThrown} */
+  list(request: JobListRequest, cancelled: () => void | Promise<void>): Promise<JobListReply>
+  /** @throws {SchedulerErrorThrown} */
+  get(request: JobRequest, cancelled: () => void | Promise<void>): Promise<JobReply>
+  /** @throws {SchedulerErrorThrown} */
+  create(request: JobWriteRequest): Promise<JobReply>
+  /** @throws {SchedulerErrorThrown} */
+  update(request: JobWriteRequest): Promise<JobReply>
+  /** @throws {SchedulerErrorThrown} */
+  delete(request: JobRequest): Promise<DeleteJobReply>
+  /** @throws {SchedulerErrorThrown} */
+  setEnabled(request: SetEnabledRequest): Promise<JobReply>
+  /** @throws {SchedulerErrorThrown} */
+  runNow(request: JobRequest): Promise<Delivery>
+  /** @throws {SchedulerErrorThrown} */
+  history(request: JobHistoryRequest, cancelled: () => void | Promise<void>): Promise<JobHistoryReply>
+}
+
 export type AvailabilityReply = {
   available: boolean
 }
@@ -2588,8 +2794,8 @@ export type LaunchRequest = {
   agent?: string | null
   cwd: string
   model?: ModelId | null
-  reasoningEffort?: string | null
-  policy?: import('./plugin.js').PermissionPolicy | null
+  reasoningEffort?: string
+  policy?: Partial<import('./plugin.js').PermissionPolicy> | null
   starter?: SessionRef | null
   origin?: LaunchOrigin | null
   title?: string | null
@@ -2602,11 +2808,7 @@ export type SessionsFailure = {
   retryable: boolean
 } & SessionsError
 
-export type SessionsReply<T> = {
-  ok: boolean
-  value?: T | null
-  error?: SessionsFailure | null
-}
+export type SessionsReply<T> = { ok: true; value: T } | { ok: false; error: SessionsFailure }
 
 export type CreatedWorktreeReply = {
   taskId: string
@@ -2628,7 +2830,7 @@ export type LaunchModelRequest = {
   cwd: string
   agent?: string | null
   model?: ModelId | null
-  reasoningEffort?: string | null
+  reasoningEffort?: string
 }
 
 export type SessionRequest = {
@@ -2676,7 +2878,6 @@ export interface Sessions {
   permissionDefaults(request: Empty2): Promise<SessionsReply<import('./plugin.js').PermissionPolicy>>
   defaultBranchId(request: SessionRequest): Promise<SessionsReply<DefaultBranchReply>>
   history(request: HistoryRequest): Promise<SessionsReply<HistoryPage>>
-  call(request: CallRequest): Promise<SessionsReply<import('./plugin.js').BridgeJsonValue>>
 }
 
 export type AgentDescriptionsReply = {
@@ -3358,6 +3559,453 @@ export interface CodeModeSlots {
   run(work: () => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
 }
 
+export type TypeDeclaration = {
+  type: string
+  description: string
+  mode: InputMode
+}
+
+export type DeclareRequest = {
+  source: string
+  guide: string
+  types: TypeDeclaration[]
+}
+
+export type EventHubError =
+  | { code: "duplicate_source"; message: string }
+  | { code: "invalid_declaration"; message: string }
+  | { code: "invalid_event"; message: string }
+  | { code: "invalid_params"; message: string }
+  | { code: "limit_reached"; message: string }
+  | { code: "subscription_unknown"; message: string }
+  | { code: "service_reloading"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "no_caller_row"; message: string }
+  | { code: "unknown_source"; message: string }
+  | { code: "unknown_type"; message: string }
+  | { code: "too_large"; message: string }
+  | { code: "storage"; message: string }
+  | { code: "transport"; message: string }
+  | { code: "failed"; message: string }
+  | { code: "session_closed"; message: string }
+  | { code: "branch_missing"; message: string }
+  | { code: "branch_ended"; message: string }
+  | { code: "reloading"; message: string }
+  | { code: "rejected"; message: string }
+  | { code: "ambiguous"; message: string }
+  | { code: "publication_unknown"; message: string }
+
+export type ToTarget = {
+  sessionId: string
+  branchId?: string | null
+  mode?: InputMode | null
+}
+
+export type PublishRequest = {
+  source: string
+  type: string
+  id?: string | null
+  title?: string | null
+  body: string
+  attributes?: Record<string, string>
+  to?: ToTarget[]
+}
+
+export type GoneCode = "branch_missing" | "branch_ended"
+
+export type FailedCode =
+  | "session_closed"
+  | "branch_missing"
+  | "branch_ended"
+  | "reloading"
+  | "rejected"
+  | "ambiguous"
+  | "publication_unknown"
+  | "transport"
+  | "failed"
+
+export type Delivery2 =
+  | { status: "delivered"; sessionId: string; branchId: string; subscriptionIds: string[]; inputId: string; sequence: number | bigint; truncated?: boolean | null; repeated?: boolean | null }
+  | { status: "gone"; sessionId: string; branchId: string; subscriptionIds: string[]; code: GoneCode }
+  | { status: "failed"; sessionId: string; branchId?: string | null; subscriptionIds: string[]; code: FailedCode; message: string }
+
+export type Receipt = {
+  eventId: string
+  deliveries: Delivery2[]
+}
+
+export type TypeReport = {
+  type: string
+  description: string
+  mode: InputMode
+}
+
+export type SourceReport = {
+  source: string
+  guide: string
+  types: TypeReport[]
+}
+
+export type SourcesReply = {
+  sources: SourceReport[]
+}
+
+export type Origin2 = "tool" | "client"
+
+export type SubscribeTarget = {
+  sessionId?: string
+  branchId?: string | null
+}
+
+export type SubscribeRequest = {
+  origin: Origin2
+  types: string[]
+  match?: Record<string, string> | null
+  target?: SubscribeTarget
+  mode?: InputMode | null
+}
+
+export type SubscribeReply = {
+  subscriptionId: string
+}
+
+export type UnsubscribeRequest = {
+  sessionId: string
+  subscriptionId: string
+}
+
+export type ListSubscriptionsRequest = {
+  sessionId?: string | null
+}
+
+export type Target2 = {
+  sessionId: string
+  branchId: string
+}
+
+export type LastFailure = {
+  code: string
+  at: string
+}
+
+export type Subscription = {
+  id: string
+  types: string[]
+  match?: Record<string, string> | null
+  target: Target2
+  mode?: InputMode | null
+  origin: Origin2
+  createdAt: string
+  lastFailure?: LastFailure | null
+}
+
+export type SubscriptionsReply = {
+  subscriptions: Subscription[]
+}
+
+export interface EventHub {
+  /** @throws {EventHubErrorThrown} */
+  declare(request: DeclareRequest): Promise<void>
+  /** @throws {EventHubErrorThrown} */
+  publish(request: PublishRequest): Promise<Receipt>
+  sources(): Promise<SourcesReply>
+  /** @throws {EventHubErrorThrown} */
+  subscribe(request: SubscribeRequest): Promise<SubscribeReply>
+  /** @throws {EventHubErrorThrown} */
+  unsubscribe(request: UnsubscribeRequest): Promise<void>
+  list(request: ListSubscriptionsRequest): Promise<SubscriptionsReply>
+}
+
+export type GoalLineFailure =
+  | { InvalidInput: string }
+  | { InUse: string }
+  | { Closed: string }
+  | { UnknownBranch: string }
+  | { InputBlocked: string }
+  | { BranchEnded: string }
+  | { BranchRefused: { refusal: BranchRefusal; message: string } }
+  | { Storage: string }
+  | { StorageBusy: string }
+  | { PublicationUnknown: string }
+  | { Build: string }
+  | { Cancelled: string }
+  | { Reloading: string }
+  | { AmbiguousSubmission: string }
+  | { PartialSubmission: string }
+  | { Fault: { component: string; message: string } }
+  | { Framework: { message: string; plugin?: GoalLineFailure | null } }
+  | { Multiple: GoalLineFailure[] }
+
+export type Judge = "model" | "evaluator"
+
+export type Change2 =
+  | { op: "set"; objective: string; judge: Judge }
+  | { op: "edit"; objective: string }
+  | { op: "pause" }
+  | { op: "resume" }
+  | { op: "clear" }
+  | { op: "report"; completed: boolean; summary: string }
+
+export interface GoalLine {
+  /** @throws {GoalLineFailureThrown} */
+  read(): Promise<import('./plugin.js').GoalRead>
+  /** @throws {GoalLineFailureThrown} */
+  change(change: Change2): Promise<number | bigint>
+}
+
+export type Reason = {
+  dimension: string
+  detail: string
+}
+
+export type OptionSnapshot = {
+  providerId: string
+  modelId: string
+  available: boolean
+  reason?: Reason | null
+}
+
+export type Effective = {
+  providerId: string
+  modelId: string
+  source: string
+}
+
+export type OperationSnapshot = {
+  operation: string
+  key?: string | null
+  available: boolean
+  reasons: Reason[]
+  default?: OptionSnapshot | null
+  effective?: Effective | null
+  options: OptionSnapshot[]
+}
+
+export type CategorySnapshot = {
+  category: string
+  available: boolean
+  reasons: Reason[]
+  operations: OperationSnapshot[]
+}
+
+export type Snapshot2 = {
+  revision: string
+  categories: CategorySnapshot[]
+}
+
+export type ModalityTasksError =
+  | { code: "invalid_input"; message: string }
+  | { code: "invalid_params"; message: string }
+  | { code: "not_found"; message: string }
+  | { code: "unavailable"; message: string }
+  | { code: "modality_unavailable"; message: string }
+  | { code: "modality_unknown_operation"; message: string }
+  | { code: "modality_invalid_selection"; message: string }
+  | { code: "modality_conflict"; message: string }
+  | { code: "model_unavailable"; message: string }
+  | { code: "default_unavailable"; message: string }
+  | { code: "no_default_model"; message: string }
+  | { code: "provider_error"; message: string }
+  | { code: "realtime_limit"; message: string }
+  | { code: "storage_error"; message: string }
+  | { code: "operation_interrupted"; message: string }
+  | { code: "service_reloading"; message: string }
+  | { code: "modality_failed"; message: string }
+
+export type TaskInput = {
+  name: string
+  media_type: string
+  data_base64?: string | null
+  node_path?: string | null
+}
+
+export type TaskSubmit = {
+  category: string
+  operation: string
+  params?: import('./plugin.js').BridgeJsonValue
+  files?: TaskInput[]
+  model?: ModelId | null
+  node?: string | null
+  client_task_id?: string | null
+}
+
+export type HostTarget = {
+  providerId: string
+  modelId: string
+}
+
+export type Executor =
+  | { kind: "provider"; provider: ModelId; adapter: string }
+  | { kind: "host"; node?: string | null; target: HostTarget; confined?: boolean | null }
+
+export type TaskState = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted"
+
+export type AdapterProgress = {
+  fraction?: number | null
+  message?: string | null
+}
+
+export type ResultFile = {
+  name: string
+  media_type: string
+  bytes: number | bigint
+  sha256: string
+}
+
+export type TaskResult = {
+  files: ResultFile[]
+  data?: import('./plugin.js').BridgeJsonValue | null
+}
+
+export type TaskError2 = {
+  code: string
+  message: string
+}
+
+export type TaskRecord = {
+  version: number
+  task_id: string
+  client_task_id?: string | null
+  session_id?: string | null
+  revision: number | bigint
+  category: string
+  operation: string
+  executor: Executor
+  params: import('./plugin.js').BridgeJsonValue
+  state: TaskState
+  remote_handle?: string | null
+  progress?: AdapterProgress | null
+  result?: TaskResult | null
+  error?: TaskError2 | null
+  remote_cancel?: string | null
+  created_at: string
+  updated_at: string
+  finished_at?: string | null
+}
+
+export type TaskReply = {
+  task: TaskRecord
+}
+
+export type TaskStatus = {
+  task_id: string
+}
+
+export type TaskList = {
+  state?: string | null
+  category?: string | null
+  limit?: number | bigint | null
+  after?: string | null
+}
+
+export type TaskListReply = {
+  tasks: TaskRecord[]
+  next?: string | null
+}
+
+export type TaskWait = {
+  task_id: string
+  timeout_ms?: number | bigint | null
+}
+
+export type TaskCancel = {
+  task_id: string
+}
+
+export type TaskExport = {
+  task_id: string
+  name: string
+}
+
+export type TaskFileSource = {
+  path: string
+  image: boolean
+}
+
+export type TaskResultQuery = {
+  task_id: string
+  name: string
+  offset?: number | bigint
+  length: number | bigint
+}
+
+export type TaskResultReply = {
+  data_base64: string
+  eof: boolean
+}
+
+export interface ModalityTasks {
+  /** @throws {ModalityTasksErrorThrown} */
+  capabilities(cancelled: () => void | Promise<void>): Promise<Snapshot2>
+  /** @throws {ModalityTasksErrorThrown} */
+  submit(request: TaskSubmit, cancelled: () => void | Promise<void>): Promise<TaskReply>
+  /** @throws {ModalityTasksErrorThrown} */
+  status(request: TaskStatus): Promise<TaskReply>
+  /** @throws {ModalityTasksErrorThrown} */
+  list(request?: TaskList | null): Promise<TaskListReply>
+  /** @throws {ModalityTasksErrorThrown} */
+  wait(request: TaskWait, cancelled: () => void | Promise<void>): Promise<TaskReply>
+  /** @throws {ModalityTasksErrorThrown} */
+  cancel(request: TaskCancel, cancelled: () => void | Promise<void>): Promise<TaskReply>
+  /** @throws {ModalityTasksErrorThrown} */
+  export(request: TaskExport): Promise<TaskFileSource>
+  /** @throws {ModalityTasksErrorThrown} */
+  result(request: TaskResultQuery, cancelled: () => void | Promise<void>): Promise<TaskResultReply>
+}
+
+export type TargetRequest = {
+  category: string
+  operation: string
+  model?: ModelId | null
+}
+
+export type TargetReply =
+  | { status: "resolved"; target: ModelId }
+  | { status: "unavailable"; reasons: Reason[] }
+
+export type TargetError =
+  | { code: "invalid_params"; message: string }
+  | { code: "modality_unknown_operation"; message: string }
+  | { code: "modality_failed"; message: string }
+  | { code: "operation_interrupted"; message: string }
+  | { code: "service_reloading"; message: string }
+
+export interface ModalityTargets {
+  /** @throws {TargetErrorThrown} */
+  resolve(request: TargetRequest, cancelled: () => void | Promise<void>): Promise<TargetReply>
+}
+
+export type RunAction = "list" | "start" | "submit" | "status" | "control"
+
+export type RunSource = "submit" | "project" | "user"
+
+export type ControlAction = "pause" | "resume" | "stop"
+
+export type Caller2 = {
+  sessionId: string
+  branchId: string
+  callId: string
+  cwd: string
+}
+
+export type RunRequest = {
+  action: RunAction
+  name?: string | null
+  source?: RunSource | null
+  params?: import('./plugin.js').BridgeJsonObject | null
+  script?: string | null
+  args?: import('./plugin.js').BridgeJsonValue | null
+  run_id?: string | null
+  control?: ControlAction | null
+  cursor?: string | null
+  limit?: number | null
+  caller: Caller2
+}
+
+export interface WorkflowRuns {
+  call(request: RunRequest): Promise<import('./plugin.js').BridgeJsonValue>
+}
+
 /** What a method returning `Err(AccountError)` throws. */
 export type AccountErrorThrown = RustError<"AccountError", "unavailable" | "search_failed" | "invalid_request" | "cancelled" | "reloading" | "failed", AccountError>
 
@@ -3391,6 +4039,9 @@ export type DecisionErrorThrown = RustError<"DecisionError", "cancelled" | "clos
 /** What a method returning `Err(Error)` throws. */
 export type ErrorThrown = RustError<"Error", string, undefined>
 
+/** What a method returning `Err(EventHubError)` throws. */
+export type EventHubErrorThrown = RustError<"EventHubError", "duplicate_source" | "invalid_declaration" | "invalid_event" | "invalid_params" | "limit_reached" | "subscription_unknown" | "service_reloading" | "cancelled" | "no_caller_row" | "unknown_source" | "unknown_type" | "too_large" | "storage" | "transport" | "failed" | "session_closed" | "branch_missing" | "branch_ended" | "reloading" | "rejected" | "ambiguous" | "publication_unknown", EventHubError>
+
 /** What a method returning `Err(ExecShellSettingsError)` throws. */
 export type ExecShellSettingsErrorThrown = RustError<"ExecShellSettingsError", "invalid" | "conflict" | "unavailable" | "storage", ExecShellSettingsError>
 
@@ -3399,6 +4050,9 @@ export type ExecutionSettingsErrorThrown = RustError<"ExecutionSettingsError", "
 
 /** What a method returning `Err(FileError)` throws. */
 export type FileErrorThrown = RustError<"FileError", "invalid" | "missing_parent" | "too_large" | "rejected" | "io" | "unsynced" | "cancelled" | "closed", FileError>
+
+/** What a method returning `Err(GoalLineFailure)` throws. */
+export type GoalLineFailureThrown = RustError<"GoalLineFailure", "InvalidInput" | "InUse" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", GoalLineFailure>
 
 /** What a method returning `Err(GuideEntryError)` throws. */
 export type GuideEntryErrorThrown = RustError<"GuideEntryError", "invalid_entry" | "duplicate_marker" | "too_large" | "closed", GuideEntryError>
@@ -3435,6 +4089,9 @@ export type MetadataErrorThrown = RustError<"MetadataError", "conflict" | "not_f
 
 /** What a method returning `Err(MethodRegistrationError)` throws. */
 export type MethodRegistrationErrorThrown = RustError<"MethodRegistrationError", "invalid" | "reserved" | "duplicate" | "closed", MethodRegistrationError>
+
+/** What a method returning `Err(ModalityTasksError)` throws. */
+export type ModalityTasksErrorThrown = RustError<"ModalityTasksError", "invalid_input" | "invalid_params" | "not_found" | "unavailable" | "modality_unavailable" | "modality_unknown_operation" | "modality_invalid_selection" | "modality_conflict" | "model_unavailable" | "default_unavailable" | "no_default_model" | "provider_error" | "realtime_limit" | "storage_error" | "operation_interrupted" | "service_reloading" | "modality_failed", ModalityTasksError>
 
 /** What a method returning `Err(ModelPortError)` throws. */
 export type ModelPortErrorThrown = RustError<"ModelPortError", "invalid_request" | "model_unavailable" | "cancelled" | "owner_closed" | "failed", ModelPortError>
@@ -3478,6 +4135,9 @@ export type ResourceErrorThrown = RustError<"ResourceError", "invalid_params" | 
 /** What a method returning `Err(RouteError)` throws. */
 export type RouteErrorThrown = RustError<"RouteError", "noSession" | "sessionClosing" | "sessionReloading" | "sessionUnavailable" | "noLine" | "lineEnded" | "noService" | "notDataFace" | "methodNotRoutable" | "wrongScope" | "owner", RouteError>
 
+/** What a method returning `Err(SchedulerError)` throws. */
+export type SchedulerErrorThrown = RustError<"SchedulerError", "schedule_invalid" | "schedule_not_found" | "schedule_conflict" | "invalid_data" | "invalid_params" | "loop_invalid" | "loop_limit" | "loop_not_found" | "session_closed" | "service_reloading" | "service_unavailable" | "io" | "unsynced" | "storage" | "cancelled", SchedulerError>
+
 /** What a method returning `Err(SessionFault)` throws. */
 export type SessionFaultThrown = RustError<"SessionFault", "invalidInput" | "inputBlocked" | "closed" | "unknownBranch" | "branchEnded" | "branchRefused" | "storage" | "publicationUnknown" | "build" | "cancelled" | "reloading" | "ambiguousSubmission" | "partialSubmission" | "fault" | "framework" | "multiple", SessionFault>
 
@@ -3510,6 +4170,9 @@ export type SubmitCheckErrorThrown = RustError<"SubmitCheckError", "blocked" | "
 
 /** What a method returning `Err(SubmitCheckRegistrationError)` throws. */
 export type SubmitCheckRegistrationErrorThrown = RustError<"SubmitCheckRegistrationError", "duplicate" | "invalid" | "closed", SubmitCheckRegistrationError>
+
+/** What a method returning `Err(TargetError)` throws. */
+export type TargetErrorThrown = RustError<"TargetError", "invalid_params" | "modality_unknown_operation" | "modality_failed" | "operation_interrupted" | "service_reloading", TargetError>
 
 /** What a method returning `Err(TaskError)` throws. */
 export type TaskErrorThrown = RustError<"TaskError", "read" | "unknown" | "closed" | "running", TaskError>
@@ -3583,6 +4246,7 @@ export interface Services {
   sessionLoader: SessionLoader
   timelineContext: TimelineContext
   timelineStore: TimelineStoreFace
+  scheduleJobs: ScheduleJobs
   dimAccount: DimAccount
   sessionPermissions: SessionPermissions
   sessions: Sessions
@@ -3601,6 +4265,11 @@ export interface Services {
   uiResources: UiResources
   codeModeLine: CodeModeLine
   codeModeSlots: CodeModeSlots
+  eventHub: EventHub
+  goalLine: GoalLine
+  modalityTasks: ModalityTasks
+  modalityTargets: ModalityTargets
+  workflowRuns: WorkflowRuns
 }
 
 /** The data faces a line reaches. */
@@ -3612,6 +4281,7 @@ export type LineFaces = {
   codeModeLine: CodeModeLine
   contextPreparation: ContextPreparation
   dispatcher: Omit<Dispatcher, 'consume' | 'listen'>
+  goalLine: GoalLine
   inputQueue: InputQueue
   modelProvider: Omit<ModelProvider, 'observe'>
   permission: Omit<Permission, 'admitDecision' | 'advise' | 'decide'>
@@ -3704,4 +4374,8 @@ export interface ManagementMethods {
 export interface SessionMethods {
   register<T extends import('./plugin.js').SessionMethodReply<unknown>>(namespace: string, declarations: MethodDecl[], call: (call: import('./plugin.js').SessionMethodCall) => Promise<T & import('./plugin.js').CheckedData<T>> | (T & import('./plugin.js').CheckedData<T>)): Promise<void>
   progress<T>(callId: string, data: T & import('./plugin.js').CheckedData<T>): Promise<void>
+}
+
+export interface Sessions {
+  call<C extends SessionsCall>(request: C): Promise<SessionsReply<RoutedReply<C>>>
 }

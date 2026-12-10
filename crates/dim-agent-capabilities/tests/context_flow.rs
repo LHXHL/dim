@@ -677,22 +677,28 @@ impl DynPlugin for RewriteBaseline {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
-            timeline.before(ctx, self.name(), &["context/compaction"], |mut draft| {
-                if let EventKind::ContextCompaction(ContextCompactionData {
-                    outcome:
-                        ContextCompactionResult::Completed {
-                            context_baseline, ..
-                        },
-                    ..
-                }) = &mut draft.kind
-                {
-                    for entry in context_baseline {
-                        entry.message =
-                            Arc::new(Message::text(Role::User, "host-selected baseline"));
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                self.name(),
+                &["context/compaction"],
+                |mut draft| {
+                    if let EventKind::ContextCompaction(ContextCompactionData {
+                        outcome:
+                            ContextCompactionResult::Completed {
+                                context_baseline, ..
+                            },
+                        ..
+                    }) = &mut draft.kind
+                    {
+                        for entry in context_baseline {
+                            entry.message =
+                                Arc::new(Message::text(Role::User, "host-selected baseline"));
+                        }
                     }
-                }
-                Ok(draft)
-            })?;
+                    Ok(draft)
+                },
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -920,14 +926,20 @@ impl DynPlugin for ExpandFinal {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
-            timeline.before(ctx, "expand-final", &["model/call"], |mut draft| {
-                if let EventKind::ModelCall(call) = &mut draft.kind {
-                    Arc::make_mut(&mut call.request)
-                        .messages
-                        .push(Arc::new(Message::text(Role::User, "x".repeat(5000))));
-                }
-                Ok(draft)
-            })?;
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                "expand-final",
+                &["model/call"],
+                |mut draft| {
+                    if let EventKind::ModelCall(call) = &mut draft.kind {
+                        Arc::make_mut(&mut call.request)
+                            .messages
+                            .push(Arc::new(Message::text(Role::User, "x".repeat(5000))));
+                    }
+                    Ok(draft)
+                },
+            )?;
             Ok(Effect::Done)
         })
     }

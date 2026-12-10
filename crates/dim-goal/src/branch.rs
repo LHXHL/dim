@@ -1004,95 +1004,20 @@ impl Owner {
             }
             drafts.push(business.draft()?);
         }
-        let moved = std::cell::Cell::new(false);
-        let events = self.timeline.append_batch_registered(drafts, |events| {
-            if admitted.as_ref().is_some_and(|admitted| {
-                admitted.state != dim_agent_runtime::BranchDirectoryState::Open
-            }) {
-                return Err(AgentError::BranchEnded(self.branch_id.clone()));
-            }
-            if self.timeline.committed() != head {
-                moved.set(true);
-                return Err(AgentError::Cancelled("Goal record superseded".into()));
-            }
-            let inputs_end = events.len() - usize::from(business.is_some());
-            for event in &events[..inputs_end] {
-                let EventKind::InputMessage(data) = &event.kind else {
-                    unreachable!("before preserves input kind")
-                };
-                data.validate()
-                    .map_err(|error| AgentError::InvalidInput(error.into()))?;
-            }
-            if let Some(business) = &business {
-                let EventKind::Extension(actual) = &events[inputs_end].kind else {
-                    unreachable!("before preserves extension kind")
-                };
-                if actual.key() != recovery::KEY
-                    || recovery::BusinessState::decode(actual.data().clone())? != *business
-                {
-                    return Err(AgentError::InvalidInput(
-                        "before changed Goal business state".into(),
-                    ));
-                }
-                if let EventKind::InputMessage(input) = &events[0].kind {
-                    let expected = Statement {
-                        objective: business.objective.clone(),
-                        state: business.state.clone(),
-                        judge: business.judge,
-                        retired: business.objective.is_none(),
-                    };
-                    let actual = input.blocks.iter().find_map(|block| {
-                        let InputBlock::Raw { text, key, retire } = block;
-                        (key.as_deref() == Some(text::STATE_KEY))
-                            .then(|| published_statement(text, *retire))
-                            .flatten()
-                    });
-                    if actual.as_ref() != Some(&expected) {
-                        return Err(AgentError::InvalidInput(
-                            "before changed Goal model state without its business state".into(),
-                        ));
-                    }
-                }
-                if let Some(index) = trigger {
-                    let EventKind::InputMessage(data) = &events[index].kind else {
-                        unreachable!("trigger kind")
-                    };
-                    let (attrs, operation) = fold::change_of(&data.blocks).ok_or_else(|| {
-                        AgentError::InvalidInput("before removed Goal command".into())
-                    })?;
-                    let state = self.state.lock().unwrap();
-                    let (objective, mut status, mut judge) =
-                        state.fold.after_change(operation, &attrs);
-                    if objective.is_none() {
-                        status = text::State::None;
-                        judge = text::Judge::Model;
-                    }
-                    if (objective, status, judge)
-                        != (
-                            business.objective.clone(),
-                            business.state.clone(),
-                            business.judge,
-                        )
-                    {
-                        return Err(AgentError::InvalidInput(
-                            "before changed Goal command without its state".into(),
-                        ));
-                    }
-                    if business.input_id.as_deref() != Some(events[index].id.as_str()) {
-                        return Err(AgentError::InvalidInput(
-                            "before changed Goal trigger identity".into(),
-                        ));
-                    }
-                }
-            }
-            self.state.lock().unwrap().last_write = events.last().expect("batch").sequence;
-            Ok(())
-        });
-        match events {
-            Ok(events) => Ok(Some(events)),
-            Err(_) if moved.get() => Ok(None),
-            Err(error) => Err(error),
+        if admitted
+            .as_ref()
+            .is_some_and(|admitted| admitted.state != dim_agent_runtime::BranchDirectoryState::Open)
+        {
+            return Err(AgentError::BranchEnded(self.branch_id.clone()));
         }
+        // Written only at `head`; `last_write` is recorded under the state
+        // lock held across the write.
+        let mut state = self.state.lock().unwrap();
+        let events = self.timeline.append_at(head, drafts)?;
+        if let Some(events) = &events {
+            state.last_write = events.last().expect("batch").sequence;
+        }
+        Ok(events)
     }
 
     async fn pause_closing(&self) -> Result<(), AgentError> {
@@ -2488,51 +2413,6 @@ impl Owner {
         }
         Ok(live)
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct Statement {
-    objective: Option<String>,
-    state: text::State,
-    judge: text::Judge,
-    retired: bool,
-}
-
-fn published_statement(raw: &str, retire: bool) -> Option<Statement> {
-    let attrs = text::marker(raw)?;
-    if attrs.get("kind").map(String::as_str) != Some("state") {
-        return None;
-    }
-    if retire {
-        return Some(Statement {
-            objective: None,
-            state: text::State::None,
-            judge: text::Judge::Model,
-            retired: true,
-        });
-    }
-    let (objective, summary) = text::state_parts(raw);
-    let objective = objective.filter(|objective| !objective.is_empty())?;
-    let state = match attrs.get("status").map(String::as_str)? {
-        "active" => text::State::Active,
-        "paused" => text::State::Paused(
-            attrs
-                .get("reason")
-                .filter(|reason| !reason.is_empty())
-                .cloned()
-                .unwrap_or_else(|| "user".to_owned()),
-        ),
-        "completed" => text::State::Completed(summary.unwrap_or_default()),
-        "blocked" => text::State::Blocked(summary.unwrap_or_default()),
-        "none" => text::State::None,
-        _ => return None,
-    };
-    Some(Statement {
-        objective: Some(objective),
-        state,
-        judge: text::Judge::of(&attrs),
-        retired: false,
-    })
 }
 
 fn result_name(result: fold::ConclusionKind) -> &'static str {

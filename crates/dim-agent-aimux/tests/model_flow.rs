@@ -1092,24 +1092,30 @@ impl rutis::host::DynPlugin for OverrideRequest {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let remove_tools = self.remove_tools;
-            timeline.before(ctx, self.name(), &["model/call"], move |mut event| {
-                let EventKind::ModelCall(call) = &mut event.kind else {
-                    unreachable!()
-                };
-                let request = Arc::make_mut(&mut call.request);
-                request.provider_id = "selected".into();
-                request.model_id = "selected-model".into();
-                request.system = Some(Arc::new(SystemPrompt::Text("final system".into())));
-                request.config = Some(ModelConfig {
-                    max_tokens: Some(17.),
-                    temperature: Some(0.),
-                    ..Default::default()
-                });
-                if remove_tools {
-                    request.tools = Some(Arc::new(Vec::new()));
-                }
-                Ok(event)
-            })?;
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                self.name(),
+                &["model/call"],
+                move |mut event| {
+                    let EventKind::ModelCall(call) = &mut event.kind else {
+                        unreachable!()
+                    };
+                    let request = Arc::make_mut(&mut call.request);
+                    request.provider_id = "selected".into();
+                    request.model_id = "selected-model".into();
+                    request.system = Some(Arc::new(SystemPrompt::Text("final system".into())));
+                    request.config = Some(ModelConfig {
+                        max_tokens: Some(17.),
+                        temperature: Some(0.),
+                        ..Default::default()
+                    });
+                    if remove_tools {
+                        request.tools = Some(Arc::new(Vec::new()));
+                    }
+                    Ok(event)
+                },
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }

@@ -987,7 +987,7 @@ async fn consume_live_error_finishes_the_current_fact_and_stops_its_suffix() {
     .await
     .unwrap();
     let batch = timeline
-        .append_batch_registered(
+        .append_batch(
             (0..2)
                 .map(|_| {
                     EventKind::Extension(
@@ -996,7 +996,6 @@ async fn consume_live_error_finishes_the_current_fact_and_stops_its_suffix() {
                     .into()
                 })
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     let first = batch[0].sequence;

@@ -1410,7 +1410,8 @@ impl DynPlugin for TerminalHoldPlugin {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let (hold, gate) = (self.hold.clone(), self.gate.clone());
-            timeline.before(
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
                 ctx,
                 "test.terminal-hold",
                 &["step/model-output-end"],

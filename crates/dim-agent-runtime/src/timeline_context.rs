@@ -3,7 +3,8 @@ use crate::core::TailLock;
 use crate::lifecycle::{CloseOnce, guarded};
 use crate::*;
 use dim_agent_types::{
-    AgentEvent, EventKind, InputMessageData, InterruptScope, StopInterruptData, TimelinePosition,
+    AgentEvent, BranchEndData, EventKind, InputMessageData, InterruptScope, StopInterruptData,
+    TimelinePosition,
 };
 use rutis::Ctx;
 use rutis::host::{CtxHost, FiberView};
@@ -286,8 +287,23 @@ impl BranchRuntime {
     pub fn is_closing(&self) -> bool {
         self.close.started()
     }
-    pub fn mark_ended(&self, sequence: u64) {
-        self.ended.store(sequence, Ordering::Release);
+    /// Writes this line's `branch/end` and marks the line ended in the same
+    /// commit, so every input is ordered either before the end or refused
+    /// with `BranchEnded`.
+    ///
+    /// Fails with `BranchEnded` when the line has already ended.
+    pub fn end(&self, data: BranchEndData) -> Result<Arc<AgentEvent>> {
+        let mut events = self.timeline.append_batch_registered(
+            vec![EventKind::BranchEnd(data).into()],
+            |events| {
+                if self.ended() {
+                    return Err(AgentError::BranchEnded(self.id.clone()));
+                }
+                self.ended.store(events[0].sequence, Ordering::Release);
+                Ok(())
+            },
+        )?;
+        Ok(events.pop().expect("single-event batch returned one event"))
     }
     pub fn ended(&self) -> bool {
         self.end_event().is_some()
@@ -743,16 +759,16 @@ impl BranchRuntime {
         if let Some(error) = self.progress.failure() {
             return Err(error);
         }
-        let interrupt = self.timeline.append_registered(
-            EventKind::StopInterrupt(StopInterruptData { reason, scope }).into(),
-            |event| {
+        let interrupt = self.timeline.append_batch_registered(
+            vec![EventKind::StopInterrupt(StopInterruptData { reason, scope }).into()],
+            |events| {
                 if let Some(written) = written {
-                    written.store(event.sequence, Ordering::Release);
+                    written.store(events[0].sequence, Ordering::Release);
                 }
                 Ok(())
             },
         )?;
-        Ok(interrupt.sequence)
+        Ok(interrupt[0].sequence)
     }
     async fn stop_inner(
         &self,

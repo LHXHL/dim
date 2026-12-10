@@ -29,7 +29,10 @@ export type TimelineToolInlineParameter =
   | {
       kind: 'text'
       text: string
+      /** Full value for the hover text when `text` was shortened. */
       title?: string
+      /** The call's own title: leads the summary and the hover in place of the label. */
+      displayTitle?: string
     }
   | {
       kind: 'i18n'

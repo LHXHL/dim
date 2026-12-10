@@ -26,9 +26,12 @@ pub(crate) async fn receive(
         ));
     }
     let rpc = hub.with_rpc(Arc::clone)?;
+    let Some(index) = hub.ctx.get::<crate::agents::AgentIndex>() else {
+        return Err(RpcError::reloading());
+    };
     if !rpc.config.session_execution
         || rpc.stopping.is_cancelled()
-        || connection.instance.get().map(String::as_str) != Some(rpc.index.server_instance_id())
+        || connection.instance.get().map(String::as_str) != Some(index.server_instance_id())
     {
         return Err(RpcError::reloading());
     }
@@ -38,7 +41,7 @@ pub(crate) async fn receive(
             .uploads
             .try_acquire()
             .map_err(|_| RpcError::service("uploads_busy", "Upload concurrency limit reached"))?;
-    let usage = rpc.index.acquire(&header.session_id).await?;
+    let usage = index.acquire(&header.session_id).await?;
     let dir = tempfile::Builder::new()
         .prefix("upload-")
         .tempdir_in(&hub.upload_staging().await?.path)

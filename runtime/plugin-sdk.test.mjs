@@ -77,10 +77,10 @@ test('packed plugin service types compile the fixtures and enforce the public ca
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
 import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, ToolSourcesView, ToolSourcesState, ToolSourcesObserveErrorThrown, ToolErrorThrown, ToolMode, Declarations, GuideEntries, GuideEntryErrorThrown, GuideObserveErrorThrown, SubmitChecks, SubmitCheckAnswer, SubmitCheckErrorThrown, SubmitCheckRegistrationErrorThrown, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, CallChannelErrorThrown, Connection, SessionPresencesReply, ListenAddresses, BoundAddresses, ListenAddressesErrorThrown, EventHub, EventHubDeclaration, EventHubDelivery, EventHubError, EventHubErrorThrown, EventHubFailedCode, EventHubGoneCode, EventHubPublishReply, EventHubSourcesReply, EventHubSubscribeReply, EventHubSubscriptionsReply, ScheduleDelivery, ScheduleJobDeleteReply, ScheduleJobHistoryReply, ScheduleJobListReply, ScheduleJobReply, ScheduleJobs, SchedulerError, SchedulerErrorThrown, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
-import type { ModalityTasks, ModalityTargets, DimAccount } from 'dimcode/plugin';
+import type { ModalityTasks, ModalityTargets, DimAccount, GoalLine, GoalRead, WorkflowRuns, SessionScope } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange, Prompt, PromptConfigure, PromptConfigureErrorThrown, ConfigureOutcome, ConfigureUpdate, ContextPreparation, ContextUsage, ContextUsageErrorThrown, CodeModeLine, RunProgram, CodeModeErrorThrown, CodeModeSlots, CodeModeSlotsErrorThrown } from 'dimcode/plugin';
-import type { AccountErrorThrown, SessionScope } from 'dimcode/branch-services.js';
+import type { AccountErrorThrown } from 'dimcode/branch-services.js';
 declare const sources: PromptSources;
 declare const language: SessionLanguage;
 declare const promptService: Prompt;
@@ -110,6 +110,16 @@ declare const codeModeErr: CodeModeErrorThrown;
 const codeModeReq: RunProgram = { outerCallId: 'c1', code: 'return 1;', context: { turnId: 't1', requestId: 'r1', branchId: 'main' } };
 const codeModeDirect: Promise<import('dimcode/plugin').ToolResult> = codeModeLine.run(codeModeReq);
 const codeModeRouted: Promise<import('dimcode/plugin').ToolResult> = sessionScope.lineCall({ lineId: 'main', service: 'codeModeLine', method: 'run', args: [codeModeReq] });
+declare const goalLine: GoalLine;
+const goalRead: Promise<GoalRead> = goalLine.read();
+const routedGoalRead: Promise<GoalRead> = sessionScope.lineCall({ lineId: 'main', service: 'goalLine', method: 'read', args: [] });
+declare const workflowRuns: WorkflowRuns;
+const workflowList: Promise<BridgeJsonValue> = workflowRuns.call({
+  action: 'list',
+  limit: 10,
+  caller: { sessionId: 's1', branchId: 'main', callId: 'c1', cwd: '/workspace' },
+});
+void [goalRead, routedGoalRead, workflowList];
 const codeModeErrCode: 'invalid_input' | 'closed' | 'cancelled' | 'runtime' = codeModeErr.code;
 declare const codeModeSlots: CodeModeSlots;
 declare const codeModeSlotsErr: CodeModeSlotsErrorThrown;

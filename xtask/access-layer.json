@@ -1,26 +1,6 @@
 {
   "allow": [
     {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::append_batch_registered"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::append_registered"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::before"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::checkpoint"
-    },
-    {
       "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/worktrees.rs",
       "item": "WorktreeFace"
@@ -169,6 +149,91 @@
       "kind": "service-skip",
       "file": "crates/dim-app-server/src/storage/timeline.rs",
       "item": "SessionStore::timeline_store"
+    },
+    {
+      "kind": "wide-error-code",
+      "file": "npm/branch-services.d.ts",
+      "item": "ShellCommandErrorThrown"
+    },
+    {
+      "kind": "plugin-captured-service",
+      "file": "crates/dim-app-server/src/mcp/temporary.rs",
+      "item": "BindingPlugin::files"
+    },
+    {
+      "kind": "cross-scope-plugin-state",
+      "file": "crates/dim-agent-capabilities/src/workspace_tools/mod.rs",
+      "item": "WorkspaceToolsPlugin::coordinator"
+    },
+    {
+      "kind": "cross-scope-plugin-state",
+      "file": "crates/dim-agent-scheduler/src/session.rs",
+      "item": "SchedulerSession::loops"
+    },
+    {
+      "kind": "cross-scope-plugin-state",
+      "file": "crates/dim-app-server/src/mcp/temporary.rs",
+      "item": "BindingPlugin::changed"
+    },
+    {
+      "kind": "cross-scope-plugin-state",
+      "file": "crates/dim-app-server/src/mcp/temporary.rs",
+      "item": "BindingPlugin::owner"
+    },
+    {
+      "kind": "cross-scope-plugin-state",
+      "file": "crates/dim-app-server/src/mcp/temporary.rs",
+      "item": "BindingPlugin::ready"
+    },
+    {
+      "kind": "cross-scope-plugin-state",
+      "file": "crates/dim-app-server/src/plugin_manager/tools.rs",
+      "item": "PluginTools::operations"
+    },
+    {
+      "kind": "lossy-service-path",
+      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
+      "item": "HostPlatform::retain_output"
+    },
+    {
+      "kind": "lossy-service-path",
+      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
+      "item": "HostPlatform::shell"
+    },
+    {
+      "kind": "lossy-service-path",
+      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
+      "item": "HostPlatform::spawn"
+    },
+    {
+      "kind": "lossy-service-path",
+      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
+      "item": "HostPlatform::spawn_confined"
+    },
+    {
+      "kind": "lossy-service-path",
+      "file": "crates/dim-agent-capabilities/src/host_platform/exec_shell_settings.rs",
+      "item": "ExecShellSettingsHost::read"
+    },
+    {
+      "kind": "lossy-service-path",
+      "file": "crates/dim-agent-capabilities/src/host_platform/exec_shell_settings.rs",
+      "item": "ExecShellSettingsHost::update"
+    },
+    {
+      "kind": "lossy-service-path",
+      "file": "crates/dim-agent-capabilities/src/shell_session.rs",
+      "item": "ShellSession::occupy_current"
+    },
+    {
+      "kind": "lossy-service-path",
+      "file": "crates/dim-app-server/src/storage/timeline.rs",
+      "item": "SessionStore::add_grant"
+    },
+    {
+      "kind": "lossy-service-path",
+      "file": "crates/dim-app-server/src/storage/timeline.rs",
+      "item": "SessionStore::remove_grant"
     }
   ],
   "removed": [

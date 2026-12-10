@@ -424,35 +424,11 @@ impl Prompt {
                 };
                 pending.loaded = Some(result);
             }
-            if let Err(error) = owner.timeline.append_registered(
+            if let Err(error) = owner.timeline.append(
                 EventKind::PromptConfigureResult(PromptConfigureControlData {
                     operation_id: id.clone(),
                 })
                 .into(),
-                |event| {
-                    let EventKind::PromptConfigureResult(data) = &event.kind else {
-                        unreachable!("before preserves event kind")
-                    };
-                    if data.operation_id != id {
-                        let mut state = owner.state.lock().unwrap();
-                        if state.pending.contains_key(&data.operation_id) {
-                            return Err(AgentError::InvalidInput(
-                                "prompt operation is already registered".into(),
-                            ));
-                        }
-                        let pending = state.pending.remove(&id).expect("registered prompt load");
-                        state.pending.insert(data.operation_id.clone(), pending);
-                        for operation in state.owners.values_mut() {
-                            if operation == &id {
-                                *operation = data.operation_id.clone();
-                            }
-                        }
-                        if state.configuration_owner.as_ref() == Some(&id) {
-                            state.configuration_owner = Some(data.operation_id.clone());
-                        }
-                    }
-                    Ok(())
-                },
             ) {
                 owner.finish(&id, Err(PromptConfigureError::from(error)));
             }
@@ -493,11 +469,11 @@ impl Prompt {
                 None,
                 Some(tools),
                 |_, _| Vec::new(),
-                |_| {
+                |drafts| {
                     if cancel.is_cancelled() {
                         Err(AgentError::Cancelled("tool adoption superseded".into()))
                     } else {
-                        Ok(())
+                        self.write(drafts)
                     }
                 },
             )
@@ -681,7 +657,9 @@ impl Prompt {
             changes
         };
         match self
-            .adopt(changes, update.model, None, context_rules, |events| {
+            .adopt(changes, update.model, None, context_rules, |drafts| {
+                // Check, write and record under the state lock, so a newer
+                // operation cannot supersede this one in between.
                 let mut state = self.state.lock().unwrap();
                 let valid = !state.closed
                     && state.pending.get(id).is_some_and(|pending| {
@@ -696,6 +674,7 @@ impl Prompt {
                 if !valid {
                     return Err(AgentError::Cancelled("prompt adoption superseded".into()));
                 }
+                let events = self.write(drafts)?;
                 state
                     .pending
                     .get_mut(id)
@@ -705,7 +684,7 @@ impl Prompt {
                     .rev()
                     .find(|event| !matches!(event.kind, EventKind::InputMessage(_)))
                     .map(|event| event.sequence);
-                Ok(())
+                Ok(events)
             })
             .await
         {
@@ -720,13 +699,20 @@ impl Prompt {
         Ok(())
     }
 
+    fn write(&self, drafts: Vec<EventDraft>) -> Result<Vec<Arc<AgentEvent>>> {
+        if drafts.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.timeline.append_batch(drafts)
+    }
+
     async fn adopt(
         &self,
         changes: Vec<PromptChange>,
         model: Option<ModelSelection>,
         tools: Option<ToolSetAdoption>,
         inputs: impl FnOnce(&PromptSnapshot, &[PromptChange]) -> Vec<InputBlock> + Send,
-        register: impl FnOnce(&[Arc<AgentEvent>]) -> Result<()> + Send,
+        write: impl FnOnce(Vec<EventDraft>) -> Result<Vec<Arc<AgentEvent>>> + Send,
     ) -> Result<Option<u64>> {
         let sequence = {
             let projection = self.projection.lock().unwrap();
@@ -736,7 +722,7 @@ impl Prompt {
                 model,
                 tools,
                 inputs,
-                register,
+                write,
             )?
         };
         if let Some(sequence) = sequence {
@@ -829,24 +815,19 @@ impl Prompt {
     ) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
         let id = Uuid::new_v4().to_string();
         let (send, receive) = oneshot::channel();
-        self.timeline
-            .append_registered(
-                EventKind::PromptConfigureRequest(PromptConfigureControlData { operation_id: id })
-                    .into(),
-                |event| {
-                    let EventKind::PromptConfigureRequest(data) = &event.kind else {
-                        unreachable!("before preserves event kind")
-                    };
-                    self.register(
-                        data.operation_id.clone(),
-                        update,
-                        given,
-                        versions,
-                        Some(send),
-                    )
-                },
-            )
+        // The request is handled only after it is published, so registering
+        // it first is enough; a failed write takes the registration back.
+        self.register(id.clone(), update, given, versions, Some(send))
             .map_err(PromptConfigureError::from)?;
+        if let Err(error) = self.timeline.append(
+            EventKind::PromptConfigureRequest(PromptConfigureControlData {
+                operation_id: id.clone(),
+            })
+            .into(),
+        ) {
+            self.state.lock().unwrap().pending.remove(&id);
+            return Err(PromptConfigureError::from(error));
+        }
         receive.await.map_err(|_| PromptConfigureError::Commit {
             message: "configure operation ended without result".into(),
         })?
@@ -1426,18 +1407,24 @@ impl Prompt {
         self.advance(self.timeline.sequence()).await?;
         self.ensure_scopes(&scopes, self.timeline.sequence())
             .await?;
-        self.adopt(changes, update.model.clone(), None, context_rules, |_| {
-            if cancel.is_cancelled()
-                || matches!(
-                    self.branch_phase.phase(),
-                    BranchPhase::Closing | BranchPhase::Closed
-                )
-            {
-                Err(AgentError::Cancelled("initial prompt".into()))
-            } else {
-                Ok(())
-            }
-        })
+        self.adopt(
+            changes,
+            update.model.clone(),
+            None,
+            context_rules,
+            |drafts| {
+                if cancel.is_cancelled()
+                    || matches!(
+                        self.branch_phase.phase(),
+                        BranchPhase::Closing | BranchPhase::Closed
+                    )
+                {
+                    Err(AgentError::Cancelled("initial prompt".into()))
+                } else {
+                    self.write(drafts)
+                }
+            },
+        )
         .await?;
         Ok(())
     }

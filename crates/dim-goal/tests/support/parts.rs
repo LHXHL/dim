@@ -50,8 +50,6 @@ pub struct Probe {
     tools: Mutex<Option<Arc<ToolRegistry>>>,
     guide: Mutex<Option<Arc<GuideEntries>>>,
     store: Mutex<Option<Arc<dyn TimelineStore>>>,
-    fail_state: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
-    failed_states: Arc<AtomicUsize>,
     loops: Mutex<HashMap<String, tokio::sync::watch::Sender<LoopSnapshot>>>,
 }
 
@@ -91,14 +89,6 @@ impl Probe {
     }
     pub fn store(&self) -> Arc<dyn TimelineStore> {
         self.store.lock().unwrap().clone().expect("TimelineStore")
-    }
-    pub fn fail_next_state(&self) -> tokio::sync::oneshot::Receiver<()> {
-        let (fired, wait) = tokio::sync::oneshot::channel();
-        *self.fail_state.lock().unwrap() = Some(fired);
-        wait
-    }
-    pub fn failed_states(&self) -> usize {
-        self.failed_states.load(Ordering::SeqCst)
     }
     pub fn set_running(&self, branch: &str, running: bool) {
         let loops = self.loops.lock().unwrap();
@@ -188,36 +178,6 @@ impl DynPlugin for ProbeBranch {
             let commands = ctx.require_at(&self.commands)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let identity = ctx.require_at(&self.identity)?;
-            let probe = self.probe.clone();
-            timeline.before(
-                ctx,
-                "GoalProbeFailState",
-                &["input/message"],
-                move |mut draft| {
-                    let EventKind::InputMessage(data) = &mut draft.kind else {
-                        return Ok(draft);
-                    };
-                    if probe.fail_state.lock().unwrap().is_none() {
-                        return Ok(draft);
-                    }
-                    for block in &mut data.blocks {
-                        let InputBlock::Raw { text, .. } = block;
-                        if !text.contains(r#"kind="state" status="paused""#) {
-                            continue;
-                        }
-                        *text = text.replace(
-                            r#"kind="state" status="paused""#,
-                            r#"kind="state" status="active""#,
-                        );
-                        if let Some(fired) = probe.fail_state.lock().unwrap().take() {
-                            probe.failed_states.fetch_add(1, Ordering::SeqCst);
-                            let _ = fired.send(());
-                        }
-                        break;
-                    }
-                    Ok(draft)
-                },
-            )?;
             let mut timelines = self.probe.timelines.lock().unwrap();
             timelines.insert(identity.identity().branch_id.clone(), timeline);
             self.probe
@@ -407,7 +367,7 @@ impl Seed {
             ))
         });
         timeline
-            .append_batch_registered(kinds.into_iter().map(EventKind::into).collect(), |_| Ok(()))
+            .append_batch(kinds.into_iter().map(EventKind::into).collect())
             .unwrap_or_else(|error| panic!("seeding a batch on {branch}: {error}"))
     }
 

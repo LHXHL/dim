@@ -97,6 +97,21 @@ export const readString = (
   return null
 }
 
+/** The call's own title: its first nonblank line, or null. */
+export const toolTitle = (params: Record<string, unknown> | null | undefined): string | null => {
+  const value = readString(params, ['title'])
+  if (!value) return null
+  return value.split(/\r?\n/).map(line => line.trim()).find(line => line.length > 0) ?? null
+}
+
+/** A titled call leads with its title instead of its renderer label. */
+export const toolTitleParam = (
+  params: Record<string, unknown> | null | undefined,
+): { kind: 'text'; text: string; displayTitle: string } | null => {
+  const title = toolTitle(params)
+  return title ? { kind: 'text', text: title, displayTitle: title } : null
+}
+
 export const readArray = (
   record: Record<string, unknown> | null | undefined,
   keys: readonly string[],

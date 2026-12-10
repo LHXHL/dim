@@ -485,21 +485,27 @@ impl DynPlugin for NarrowTools {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
-            timeline.before(ctx, "narrow-tools", &["model/call"], |mut draft| {
-                if let EventKind::ModelCall(call) = &mut draft.kind {
-                    let request = Arc::make_mut(&mut call.request);
-                    if let Some(tools) = request.tools.take() {
-                        request.tools = Some(Arc::new(
-                            tools
-                                .iter()
-                                .filter(|tool| matches!(tool.name.as_str(), "read" | "exec"))
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                        ));
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                "narrow-tools",
+                &["model/call"],
+                |mut draft| {
+                    if let EventKind::ModelCall(call) = &mut draft.kind {
+                        let request = Arc::make_mut(&mut call.request);
+                        if let Some(tools) = request.tools.take() {
+                            request.tools = Some(Arc::new(
+                                tools
+                                    .iter()
+                                    .filter(|tool| matches!(tool.name.as_str(), "read" | "exec"))
+                                    .cloned()
+                                    .collect::<Vec<_>>(),
+                            ));
+                        }
                     }
-                }
-                Ok(draft)
-            })?;
+                    Ok(draft)
+                },
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -5496,9 +5502,7 @@ async fn stored_session(env: &Env, id: &str, drafts: Vec<EventDraft>) {
         vec![],
         env.store.clone(),
     );
-    timeline
-        .append_batch_registered(drafts, |_| Ok(()))
-        .unwrap();
+    timeline.append_batch(drafts).unwrap();
     dim_agent_runtime::core::close_timeline(&timeline)
         .await
         .unwrap();

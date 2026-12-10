@@ -260,12 +260,18 @@ impl DynPlugin for Probe {
             *self.seen.tree.lock().unwrap() = Some(tree);
             let hook = self.hook;
             if hook == Hook::RewriteTask {
-                timeline.before(ctx, "probe", &["exec/started"], move |mut draft| {
-                    if let EventKind::ExecStarted(data) = &mut draft.kind {
-                        data.task_id = format!("{}-hooked", data.task_id);
-                    }
-                    Ok(draft)
-                })?;
+                dim_agent_runtime::testing::timeline_before(
+                    &timeline,
+                    ctx,
+                    "probe",
+                    &["exec/started"],
+                    move |mut draft| {
+                        if let EventKind::ExecStarted(data) = &mut draft.kind {
+                            data.task_id = format!("{}-hooked", data.task_id);
+                        }
+                        Ok(draft)
+                    },
+                )?;
             }
             Ok(Effect::Done)
         })

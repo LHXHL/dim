@@ -164,10 +164,16 @@ impl DynPlugin for TagOwnBranch {
                 identity.identity().session_id,
                 identity.identity().branch_id
             );
-            timeline.before(ctx, "TagOwnBranch", &["input/message"], move |mut draft| {
-                draft.tags.get_or_insert_with(Vec::new).push(tag.clone());
-                Ok(draft)
-            })?;
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                "TagOwnBranch",
+                &["input/message"],
+                move |mut draft| {
+                    draft.tags.get_or_insert_with(Vec::new).push(tag.clone());
+                    Ok(draft)
+                },
+            )?;
             Ok(Effect::Done)
         })
     }

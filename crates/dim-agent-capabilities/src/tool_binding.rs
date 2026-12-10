@@ -1181,9 +1181,7 @@ mod tests {
         for revision in 1..=129 {
             records.push(configured(revision, None, vec![]));
         }
-        timeline
-            .append_batch_registered(records, |_| Ok(()))
-            .unwrap();
+        timeline.append_batch(records).unwrap();
         let binding = Arc::new(ToolBinding {
             registry: Arc::new(ToolRegistry::empty_for_test()),
             ctx: rutis::Ctx::root().unwrap(),

@@ -3391,21 +3391,27 @@ impl rutis::host::DynPlugin for SystemCacheBreaks {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let breaks = self.breaks;
-            timeline.before(ctx, self.name(), &["model/call"], move |mut event| {
-                let EventKind::ModelCall(call) = &mut event.kind else {
-                    unreachable!()
-                };
-                let request = Arc::make_mut(&mut call.request);
-                request.system = Some(Arc::new(SystemPrompt::Parts(
-                    (0..breaks)
-                        .map(|index| SystemPromptPart::Text {
-                            text: format!("system part {index}"),
-                            cache_control: Some(CacheControl::Ephemeral),
-                        })
-                        .collect(),
-                )));
-                Ok(event)
-            })?;
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                self.name(),
+                &["model/call"],
+                move |mut event| {
+                    let EventKind::ModelCall(call) = &mut event.kind else {
+                        unreachable!()
+                    };
+                    let request = Arc::make_mut(&mut call.request);
+                    request.system = Some(Arc::new(SystemPrompt::Parts(
+                        (0..breaks)
+                            .map(|index| SystemPromptPart::Text {
+                                text: format!("system part {index}"),
+                                cache_control: Some(CacheControl::Ephemeral),
+                            })
+                            .collect(),
+                    )));
+                    Ok(event)
+                },
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -3611,16 +3617,22 @@ impl rutis::host::DynPlugin for RewriteNative {
             } else {
                 "step/tool-use"
             };
-            timeline.before(ctx, self.name(), &[key], |mut draft| {
-                match &mut draft.kind {
-                    EventKind::ToolUse(data) => {
-                        data.call.input.insert("text".into(), json!("changed"));
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                self.name(),
+                &[key],
+                |mut draft| {
+                    match &mut draft.kind {
+                        EventKind::ToolUse(data) => {
+                            data.call.input.insert("text".into(), json!("changed"));
+                        }
+                        EventKind::ModelContent(data) => data.content.clear(),
+                        _ => unreachable!(),
                     }
-                    EventKind::ModelContent(data) => data.content.clear(),
-                    _ => unreachable!(),
-                }
-                Ok(draft)
-            })?;
+                    Ok(draft)
+                },
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }

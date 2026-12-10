@@ -7209,7 +7209,7 @@ impl DynPlugin for ExtensionWriterBranch {
                                 .into()
                             })
                             .collect();
-                        let _ = timeline.append_batch_registered(drafts, |_| Ok(()));
+                        let _ = timeline.append_batch(drafts);
                     } => {},
                 }
             });

@@ -69,12 +69,18 @@ impl DynPlugin for Rewrite {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
-            timeline.before(ctx, "rewrite-model", &["model/call"], |mut draft| {
-                if let EventKind::ModelCall(call) = &mut draft.kind {
-                    Arc::make_mut(&mut call.request).model_id = "final-model".into();
-                }
-                Ok(draft)
-            })?;
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                "rewrite-model",
+                &["model/call"],
+                |mut draft| {
+                    if let EventKind::ModelCall(call) = &mut draft.kind {
+                        Arc::make_mut(&mut call.request).model_id = "final-model".into();
+                    }
+                    Ok(draft)
+                },
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -1865,7 +1871,8 @@ impl DynPlugin for ChainHook {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let chain = self.chain.clone();
-            timeline.before(
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
                 ctx,
                 "attach-failure-chain",
                 &[self.kind],

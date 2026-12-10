@@ -4751,28 +4751,25 @@ async fn a_client_cancel_from_another_branch_leaves_the_owning_branch_turn_runni
         .cloned()
         .expect("the competing branch's Timeline");
     branch_timeline
-        .append_batch_registered(
-            vec![
-                EventKind::CollaborationRequest(dim_agent_types::CollaborationRequestData {
-                    turn_id: "competing-turn".into(),
-                    request_id: "competing-request".into(),
-                    call_id: "competing-call".into(),
-                    target: dim_agent_types::CollaborationTarget::Member {
-                        agent_id: holder.clone(),
-                        session_id: member.clone(),
-                    },
-                    prompt: "later".into(),
-                    title: None,
-                })
-                .into(),
-                EventKind::Extension(
-                    dim_agent_types::ExtensionEvent::new("collaborationtest", "barrier", json!({}))
-                        .unwrap(),
-                )
-                .into(),
-            ],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            EventKind::CollaborationRequest(dim_agent_types::CollaborationRequestData {
+                turn_id: "competing-turn".into(),
+                request_id: "competing-request".into(),
+                call_id: "competing-call".into(),
+                target: dim_agent_types::CollaborationTarget::Member {
+                    agent_id: holder.clone(),
+                    session_id: member.clone(),
+                },
+                prompt: "later".into(),
+                title: None,
+            })
+            .into(),
+            EventKind::Extension(
+                dim_agent_types::ExtensionEvent::new("collaborationtest", "barrier", json!({}))
+                    .unwrap(),
+            )
+            .into(),
+        ])
         .unwrap();
 
     entered.notified().await;
@@ -9782,7 +9779,7 @@ async fn member_routes_are_authorized_only_after_the_owning_branch_consumes_the_
         assert_eq!(leader.input(terminal, "main").await.unwrap().id, terminal_id, "terminal source submission is idempotent");
         assert_eq!(runs.load(Ordering::SeqCst), 0);
         let (ctx, timeline) = gate.contexts.lock().unwrap().get(lead).unwrap().clone();
-        timeline.before(&ctx, "replace-member-request", &["input/message"], |mut draft| {
+        dim_agent_runtime::testing::timeline_before(&timeline, &ctx, "replace-member-request", &["input/message"], |mut draft| {
             if let EventKind::InputMessage(data) = &mut draft.kind
                 && data.submission_id.as_deref().is_some_and(|id| id.starts_with("collaboration-approval:"))
             {

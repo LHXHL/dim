@@ -1,3 +1,4 @@
+#[cfg(feature = "testing")]
 use super::keys::KeyFilter;
 use crate::{
     AgentError, BoxFuture, FaultReporter, QueryComparison, QueryFilter, QueryOperand, QueryOutput,
@@ -6,12 +7,13 @@ use crate::{
 };
 use dim_agent_types::{
     AgentEvent, EventDraft, EventKind, InputMessageData, ProjectionCheckpoint, RecoverySnapshot,
-    ResumePoint, TimelinePosition,
+    TimelinePosition,
 };
-use rutis::events::SyncCall;
-use rutis::host::{CtxHost, ErrorKind, InstanceId};
+use rutis::host::{CtxHost, InstanceId};
 use rutis::service;
-use rutis::{Ctx, Disposer, Event};
+use rutis::{Ctx, Event};
+#[cfg(feature = "testing")]
+use rutis::{Disposer, events::SyncCall, host::ErrorKind};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -67,6 +69,13 @@ pub struct TimelineTrace {
     pub event_id: String,
     pub original: EventDraft,
     pub steps: Vec<TraceStep>,
+}
+
+/// A recovery snapshot and the event it is anchored to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnchoredSnapshot {
+    pub snapshot: RecoverySnapshot,
+    pub anchor: Arc<AgentEvent>,
 }
 
 #[derive(Debug, Clone)]
@@ -215,7 +224,8 @@ impl Timeline {
         self.0.restored_sequence
     }
     pub fn append(&self, original: EventDraft) -> std::result::Result<Arc<AgentEvent>, AgentError> {
-        self.append_registered(original, |_| Ok(()))
+        let mut events = self.append_batch(vec![original])?;
+        Ok(events.pop().expect("single-event batch returned one event"))
     }
     pub fn append_with_create_at(
         &self,
@@ -228,18 +238,34 @@ impl Timeline {
             })?;
         Ok(events.pop().expect("single-event batch returned one event"))
     }
-    #[service(skip)]
-    pub fn append_registered(
-        &self,
-        original: EventDraft,
-        register: impl FnOnce(&AgentEvent) -> Result<()>,
-    ) -> Result<Arc<AgentEvent>> {
-        let mut events =
-            self.append_batch_registered(vec![original], |events| register(&events[0]))?;
-        Ok(events.pop().expect("single-event batch returned one event"))
+    /// Writes a batch of events, all or none.
+    pub fn append_batch(&self, originals: Vec<EventDraft>) -> Result<Vec<Arc<AgentEvent>>> {
+        self.append_batch_registered(originals, |_| Ok(()))
     }
-    #[service(skip)]
-    pub fn append_batch_registered(
+    /// Writes a batch only while the last allocated sequence is still
+    /// `expected`.
+    ///
+    /// When another batch was written after `expected`, published or not, it
+    /// writes nothing and returns no events.
+    pub fn append_at(
+        &self,
+        expected: u64,
+        originals: Vec<EventDraft>,
+    ) -> Result<Option<Vec<Arc<AgentEvent>>>> {
+        let mut moved = false;
+        let written = self.append_batch_registered(originals, |_| {
+            if self.committed() != expected {
+                moved = true;
+                return Err(AgentError::Cancelled("timeline position moved".into()));
+            }
+            Ok(())
+        });
+        match written {
+            Err(_) if moved => Ok(None),
+            written => written.map(Some),
+        }
+    }
+    pub(crate) fn append_batch_registered(
         &self,
         originals: Vec<EventDraft>,
         register: impl FnOnce(&[Arc<AgentEvent>]) -> Result<()>,
@@ -915,113 +941,57 @@ impl Timeline {
             .collect())
     }
 
-    #[service(skip)]
-    pub async fn checkpoint(
+    /// The newest recovery snapshot saved by `interpreter` on `branch` at or
+    /// below `cut`, with the event it is anchored to.
+    ///
+    /// `branch` is this line or one of its ancestors, and `cut` lies within
+    /// that segment of this line's history. A snapshot whose anchor event is
+    /// missing or has another identity is not returned. Reading the
+    /// snapshot's state is the interpreter's job.
+    pub async fn snapshot(
         &self,
-        through: u64,
-        interpreter: &str,
-        decode: fn(&RecoverySnapshot, &AgentEvent) -> Option<ProjectionCheckpoint>,
-    ) -> Result<Option<ProjectionCheckpoint>> {
-        let through = self.through(Some(through))?;
-        let segments: Vec<_> = self
-            .0
-            .ancestors
-            .iter()
-            .cloned()
-            .chain(std::iter::once((self.0.key.branch_id.clone(), through)))
-            .collect();
-        for (index, (branch, cut)) in segments.iter().enumerate().rev() {
-            if *cut == 0 {
-                continue;
-            }
-            let key = TimelineKey {
-                session_id: self.0.key.session_id.clone(),
-                branch_id: branch.clone(),
-            };
-            let Some(snapshot) = self
-                .0
-                .store
-                .latest_snapshot(&key, *cut, interpreter)
-                .await?
-            else {
-                continue;
-            };
-            if snapshot.interpreter != interpreter
-                || snapshot.sequence == 0
-                || snapshot.sequence > *cut
-            {
-                continue;
-            }
-            let Some(anchor) = self.anchor(branch, snapshot.sequence).await? else {
-                continue;
-            };
-            if anchor.id != snapshot.event_id || anchor.sequence != snapshot.sequence {
-                continue;
-            }
-            let Some(mut checkpoint) = decode(&snapshot, &anchor) else {
-                continue;
-            };
-            if let Some(position) = self
-                .resume_position(&checkpoint.resume, through.min(self.sequence()))
-                .await?
-            {
-                checkpoint.resume.branch_id = position.branch_id;
-                checkpoint.resume.sequence = position.sequence;
-            }
-            let Some(resume_index) = segments[..=index]
+        branch: String,
+        cut: u64,
+        interpreter: String,
+    ) -> Result<Option<AnchoredSnapshot>> {
+        let limit = if branch == self.0.key.branch_id {
+            self.through(Some(cut))?
+        } else {
+            self.0
+                .ancestors
                 .iter()
-                .position(|(id, _)| *id == checkpoint.resume.branch_id)
-            else {
-                continue;
-            };
-            if checkpoint.resume.sequence == 0
-                || checkpoint.resume.sequence > segments[resume_index].1
-                || (resume_index == index && checkpoint.resume.sequence >= snapshot.sequence)
-            {
-                continue;
-            }
-            return Ok(Some(checkpoint));
-        }
-        Ok(None)
-    }
-    async fn resume_position(
-        &self,
-        resume: &ResumePoint,
-        through: u64,
-    ) -> Result<Option<TimelinePosition>> {
-        let reply = self
-            .query(TimelineQuery {
-                scope: TimelineQueryScope::Chain,
-                include_publishing: false,
-                from: None,
-                through: Some(through),
-                query: QuerySpec {
-                    filter: Some(QueryFilter::In {
-                        value: QueryOperand::Field { path: "id".into() },
-                        values: vec![resume.event_id.clone().into()],
-                    }),
-                    select: QuerySelect::Fields {
-                        fields: vec!["position".into()],
-                    },
-                    group_by: vec![],
-                    pick: None,
-                    order_by: vec![],
-                },
-                page: Some(QueryPage {
-                    limit: NonZeroU64::MIN,
-                    after: None,
-                }),
-            })
-            .await?;
-        let QueryOutput::Rows { rows } = reply.result else {
-            unreachable!("field selection returns rows")
+                .find(|(id, _)| *id == branch)
+                .map(|(_, cut)| *cut)
+                .ok_or_else(|| {
+                    AgentError::InvalidInput(format!("{branch} is not in this line's history"))
+                })?
         };
-        Ok(rows.into_iter().next().map(|row| {
-            let [QueryValue::Value { value }] = row.values.as_slice() else {
-                unreachable!("event has a position")
-            };
-            serde_json::from_value(value.clone()).expect("position follows the query contract")
-        }))
+        if cut == 0 || cut > limit {
+            return Ok(None);
+        }
+        let key = TimelineKey {
+            session_id: self.0.key.session_id.clone(),
+            branch_id: branch.clone(),
+        };
+        let Some(snapshot) = self
+            .0
+            .store
+            .latest_snapshot(&key, cut, &interpreter)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if snapshot.interpreter != interpreter || snapshot.sequence == 0 || snapshot.sequence > cut
+        {
+            return Ok(None);
+        }
+        let Some(anchor) = self.anchor(&branch, snapshot.sequence).await? else {
+            return Ok(None);
+        };
+        if anchor.id != snapshot.event_id || anchor.sequence != snapshot.sequence {
+            return Ok(None);
+        }
+        Ok(Some(AnchoredSnapshot { snapshot, anchor }))
     }
     pub async fn save_snapshot(&self, snapshot: RecoverySnapshot) -> Result<()> {
         self.through(Some(snapshot.sequence))?;
@@ -1137,58 +1107,64 @@ impl Timeline {
             }
         })
     }
-    #[service(skip)]
-    pub fn before(
-        &self,
-        ctx: &Ctx,
-        name: impl Into<String>,
-        keys: &[&str],
-        handler: impl Fn(EventDraft) -> Result<EventDraft> + Send + Sync + 'static,
-    ) -> Result<Disposer> {
-        struct BeforeGuard(Arc<AtomicUsize>);
-        impl Drop for BeforeGuard {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        let name = name.into();
-        let keys = KeyFilter::new(keys)?;
-        self.0.before_hooks.fetch_add(1, Ordering::AcqRel);
-        let guard = BeforeGuard(self.0.before_hooks.clone());
-        let middleware = move |offered: Arc<BeforeCommit>, next: SyncCall<'_, BeforeCommit>| {
-            let _keep = &guard;
-            let draft = next.next()?.ok_or_else(|| {
-                rutis::Error::from(ErrorKind::PluginFailed(
-                    "the before chain returned no draft".into(),
-                ))
-            })?;
-            let key = draft.kind.key();
-            if !keys.matches(key) {
-                return Ok(Some(draft));
-            }
-            let result = handler(draft.clone())?;
-            if result.kind.key() != key {
-                return Err(rutis::Error::from(ErrorKind::PluginFailed(
-                    format!("{name} changed the event kind").into(),
-                )));
-            }
-            offered.steps.lock().unwrap().push(TraceStep {
-                handler: name.clone(),
-                result: (result != draft).then(|| result.clone()),
-            });
-            Ok(Some(result))
-        };
-        Ok(ctx
-            .listen::<BeforeCommit>()
-            .name(self.0.before_name.clone())
-            .on_sync(middleware)?)
-    }
 }
+
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicationState {
     pub published: u64,
     pub closed: bool,
+}
+
+/// Registers a transform that runs on each draft inside the commit lock.
+///
+/// Testing only: product code changes events before writing them, not here.
+/// A failing transform commits the original draft.
+#[cfg(feature = "testing")]
+pub fn before(
+    timeline: &Timeline,
+    ctx: &Ctx,
+    name: impl Into<String>,
+    keys: &[&str],
+    handler: impl Fn(EventDraft) -> Result<EventDraft> + Send + Sync + 'static,
+) -> Result<Disposer> {
+    struct BeforeGuard(Arc<AtomicUsize>);
+    impl Drop for BeforeGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let name = name.into();
+    let keys = KeyFilter::new(keys)?;
+    timeline.0.before_hooks.fetch_add(1, Ordering::AcqRel);
+    let guard = BeforeGuard(timeline.0.before_hooks.clone());
+    let middleware = move |offered: Arc<BeforeCommit>, next: SyncCall<'_, BeforeCommit>| {
+        let _keep = &guard;
+        let draft = next.next()?.ok_or_else(|| {
+            rutis::Error::from(ErrorKind::PluginFailed(
+                "the before chain returned no draft".into(),
+            ))
+        })?;
+        let key = draft.kind.key();
+        if !keys.matches(key) {
+            return Ok(Some(draft));
+        }
+        let result = handler(draft.clone())?;
+        if result.kind.key() != key {
+            return Err(rutis::Error::from(ErrorKind::PluginFailed(
+                format!("{name} changed the event kind").into(),
+            )));
+        }
+        offered.steps.lock().unwrap().push(TraceStep {
+            handler: name.clone(),
+            result: (result != draft).then(|| result.clone()),
+        });
+        Ok(Some(result))
+    };
+    Ok(ctx
+        .listen::<BeforeCommit>()
+        .name(timeline.0.before_name.clone())
+        .on_sync(middleware)?)
 }
 
 #[derive(Clone)]

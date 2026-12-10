@@ -487,10 +487,9 @@ async fn a_live_read_answers_the_adoption_it_reports_as_its_cutoff() {
         .cloned()
         .expect("the root's Timeline");
     let adopted = timeline
-        .append_batch_registered(
-            vec![EventKind::ContextConfigured(configured("beta")).into()],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            EventKind::ContextConfigured(configured("beta")).into(),
+        ])
         .unwrap();
     let cutoff = adopted.last().unwrap().sequence;
     let mut snapshot = session
@@ -556,13 +555,10 @@ async fn a_live_read_waits_for_a_committed_adoption_the_dispatcher_has_not_reach
     let mut held = dim_agent_capabilities::prompt::testing::hold_read(&id, "main");
     dispatch.arm();
     let committed = timeline
-        .append_batch_registered(
-            vec![
-                EventKind::ContextConfigured(configured("hot-1")).into(),
-                EventKind::ContextConfigured(configured("hot-2")).into(),
-            ],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            EventKind::ContextConfigured(configured("hot-1")).into(),
+            EventKind::ContextConfigured(configured("hot-2")).into(),
+        ])
         .unwrap();
     let cutoff = committed.last().unwrap().sequence;
     dispatch.arrived().await;

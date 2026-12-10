@@ -8,6 +8,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+/// Registers a draft transform on a line's timeline; see [`crate::core::before`].
+pub use crate::core::before as timeline_before;
+
 pub struct MinimalHost {
     agent: Agent,
     root: Ctx,

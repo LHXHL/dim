@@ -251,7 +251,7 @@ const WebInlineSummary = defineComponent({
     const context = useWebTimeline()
     return () => {
       const parameter = props.trace.primaryParameter
-      const displayTitle = props.trace.rendererId === "command" ? parameter?.title ?? null : null
+      const displayTitle = parameter?.kind === "text" ? parameter.displayTitle ?? null : null
       return h(ToolCallInlineSummary as Component, {
         ...attrs,
         trace: {

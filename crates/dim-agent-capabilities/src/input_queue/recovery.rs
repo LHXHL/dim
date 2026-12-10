@@ -83,7 +83,7 @@ impl InputQueue {
                 }
             }
         }
-        let events = self.timeline.append_batch_registered(drafts, |_| Ok(()))?;
+        let events = self.timeline.append_batch(drafts)?;
         Ok((
             events.last().expect("nonempty decisions").sequence,
             (

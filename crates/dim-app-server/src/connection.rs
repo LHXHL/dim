@@ -2820,8 +2820,8 @@ impl DynPlugin for ConnectionPlugin {
 }
 
 pub(crate) struct RpcService {
-    pub(crate) index: Arc<AgentIndex>,
-    pub(crate) ctx: Ctx,
+    index: Arc<AgentIndex>,
+    ctx: Ctx,
     pub(crate) management: Arc<crate::methods::ManagementMethods>,
     pub(crate) loader: rutis_loader::Loader,
     pub(crate) stopping: CancellationToken,

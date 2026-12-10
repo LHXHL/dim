@@ -558,7 +558,7 @@ impl InputQueue {
                     .into(),
                 );
             }
-            let events = self.timeline.append_batch_registered(drafts, |_| Ok(()))?;
+            let events = self.timeline.append_batch(drafts)?;
             let removed: std::collections::HashSet<&str> =
                 deleted_ids.iter().map(String::as_str).collect();
             state
@@ -624,21 +624,18 @@ impl InputQueue {
             .validate_external()
             .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
         let drafts = vec![EventKind::InputWithdraw(command).into()];
-        let mut waiter = None;
-        let appended = self.timeline.append_batch_registered(drafts, |events| {
-            self.answers
-                .lock()
-                .unwrap()
-                .insert(events[0].sequence, None);
-            waiter = Some(WithdrawalWaiter {
-                queue: self,
-                sequence: events[0].sequence,
-            });
-            Ok(())
-        });
-        let _waiter = waiter;
-        let events = appended?;
-        let sequence = events[0].sequence;
+        let sequence = {
+            // The answer slot is added under the lock the dispatch handler
+            // takes, so the handler finds it once the withdrawal publishes.
+            let mut answers = self.answers.lock().unwrap();
+            let events = self.timeline.append_batch(drafts)?;
+            answers.insert(events[0].sequence, None);
+            events[0].sequence
+        };
+        let _waiter = WithdrawalWaiter {
+            queue: self,
+            sequence,
+        };
         let unknown = || {
             AgentError::PublicationUnknown(format!(
                 "withdrawal {sequence} was accepted, but its outcome was not published; check the input after recovery"

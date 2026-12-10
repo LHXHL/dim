@@ -40,8 +40,12 @@ async fn batch_is_registered_and_published_as_one_snapshot_unit() {
     let timeline = Timeline::new(ctx.clone(), key.clone(), vec![], store.clone());
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
-    let _before = timeline
-        .before(&ctx, "number", &["input/message"], move |mut draft| {
+    let _before = dim_agent_runtime::testing::timeline_before(
+        &timeline,
+        &ctx,
+        "number",
+        &["input/message"],
+        move |mut draft| {
             let call = observed.fetch_add(1, Ordering::Relaxed) + 1;
             if let EventKind::InputMessage(data) = &mut draft.kind {
                 let ContentBlock::Text { text } =
@@ -52,22 +56,21 @@ async fn batch_is_registered_and_published_as_one_snapshot_unit() {
                 *text = format!("{text}:{call}");
             }
             Ok(draft)
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
 
-    let error = timeline
-        .append_batch_registered(vec![input("first"), input("second")], |events| {
-            assert_eq!(events.len(), 2);
-            assert_eq!(text(&events[0]), "first:1");
-            assert_eq!(text(&events[1]), "second:2");
-            Err(AgentError::InvalidInput("producer rejected".into()))
-        })
-        .unwrap_err();
-    assert!(matches!(error, AgentError::InvalidInput(_)));
+    let moved = timeline
+        .append_at(1, vec![input("first"), input("second")])
+        .unwrap();
+    assert!(
+        moved.is_none(),
+        "a batch judged at another head commits nothing"
+    );
     assert_eq!(timeline.sequence(), 0);
 
     let events = timeline
-        .append_batch_registered(vec![input("first"), input("second")], |_| Ok(()))
+        .append_batch(vec![input("first"), input("second")])
         .unwrap();
     assert_eq!(
         events
@@ -88,13 +91,6 @@ async fn batch_is_registered_and_published_as_one_snapshot_unit() {
         events
     );
 
-    assert!(matches!(
-        timeline.append_batch_registered(vec![input("uncommitted")], |_| {
-            panic!("registration failed")
-        }),
-        Err(AgentError::Fault { .. })
-    ));
-    assert_eq!(timeline.sequence(), 2);
     assert_eq!(
         timeline_events(&timeline, TimelineQueryScope::Chain, ..)
             .await
@@ -122,7 +118,7 @@ async fn batch_rejects_empty_without_partial_commit() {
         store,
     );
     assert!(matches!(
-        timeline.append_batch_registered(Vec::new(), |_| Ok(())),
+        timeline.append_batch(Vec::new()),
         Err(AgentError::InvalidInput(_))
     ));
 }

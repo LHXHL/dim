@@ -5351,21 +5351,27 @@ async fn a_tool_the_hook_removed_is_not_suggested() {
             Box::pin(async move {
                 let timeline = ctx.require_at(&self.timeline)?;
                 let removed = self.removed.clone();
-                timeline.before(ctx, "narrow-minted", &["model/call"], move |mut draft| {
-                    if let EventKind::ModelCall(call) = &mut draft.kind {
-                        let request = Arc::make_mut(&mut call.request);
-                        if let Some(tools) = request.tools.take() {
-                            request.tools = Some(Arc::new(
-                                tools
-                                    .iter()
-                                    .filter(|tool| tool.name != removed)
-                                    .cloned()
-                                    .collect::<Vec<_>>(),
-                            ));
+                dim_agent_runtime::testing::timeline_before(
+                    &timeline,
+                    ctx,
+                    "narrow-minted",
+                    &["model/call"],
+                    move |mut draft| {
+                        if let EventKind::ModelCall(call) = &mut draft.kind {
+                            let request = Arc::make_mut(&mut call.request);
+                            if let Some(tools) = request.tools.take() {
+                                request.tools = Some(Arc::new(
+                                    tools
+                                        .iter()
+                                        .filter(|tool| tool.name != removed)
+                                        .cloned()
+                                        .collect::<Vec<_>>(),
+                                ));
+                            }
                         }
-                    }
-                    Ok(draft)
-                })?;
+                        Ok(draft)
+                    },
+                )?;
                 Ok(Effect::Done)
             })
         }

@@ -217,7 +217,7 @@ async fn display_tail_pages_inside_a_batch() {
     let id = created["result"]["sessionId"].as_str().unwrap();
     let timeline = probe.timeline.lock().unwrap().clone().unwrap();
     let batch = timeline
-        .append_batch_registered(
+        .append_batch(
             (0..12)
                 .map(|i| {
                     EventKind::InputMessage(dim_agent_types::InputMessageData::text(
@@ -227,7 +227,6 @@ async fn display_tail_pages_inside_a_batch() {
                     .into()
                 })
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     assert_ok(
@@ -298,7 +297,7 @@ async fn display_tail_pages_inside_a_batch() {
         .await;
     assert_ok(&expected);
     let hidden = timeline
-        .append_batch_registered(
+        .append_batch(
             (0..100)
                 .map(|_| {
                     EventKind::Extension(
@@ -312,7 +311,6 @@ async fn display_tail_pages_inside_a_batch() {
                     .into()
                 })
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     assert_ok(
@@ -1240,7 +1238,7 @@ async fn the_latest_turn_window_rejects_a_through_inside_a_batch() {
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let timeline = batch.timeline.lock().unwrap().clone().unwrap();
     let inside = timeline
-        .append_batch_registered(
+        .append_batch(
             ["first in batch", "second in batch"]
                 .into_iter()
                 .map(|text| {
@@ -1251,7 +1249,6 @@ async fn the_latest_turn_window_rejects_a_through_inside_a_batch() {
                     .into()
                 })
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap()[0]
         .sequence;

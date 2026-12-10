@@ -1021,7 +1021,7 @@ async fn interruption_child(
             mode: mode.clone(),
         }),
     );
-    timeline.append_batch_registered(interrupted_batch(), |_| Ok(()))?;
+    timeline.append_batch(interrupted_batch())?;
     if mode == "before" {
         assert_eq!(timeline.sequence(), 0);
         println!("QUEUED_BEFORE_COMMIT");

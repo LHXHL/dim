@@ -270,45 +270,45 @@ impl BackgroundExec {
         let cancel = self.inner.lifecycle.child_token();
         let description = request.description.clone();
         let host_task_id = request.host_task_id.clone();
-        let mut registered = None;
-        let committed = self.inner.timeline.append_registered(
-            EventKind::ExecStarted(ExecStartedData {
-                turn_id: request.turn_id,
-                request_id: request.request_id,
-                call_id: request.call_id,
-                task_id: request.task_id,
-                description: request.description,
-                title: request.title,
-                output_path: request.output_path,
-            })
-            .into(),
-            |event| {
-                let EventKind::ExecStarted(data) = &event.kind else {
-                    unreachable!("exec/started kind is preserved")
-                };
-                let mut state = self.inner.state.lock().unwrap();
-                if state.closing {
-                    return Err(AgentError::Closed("BackgroundExec".into()));
-                }
-                state.tasks.insert(
-                    data.task_id.clone(),
-                    Task::new(
-                        description.clone(),
-                        cancel.clone(),
-                        Some(host_task_id.clone()),
-                        data.output_path.clone(),
-                    ),
+        let committed = {
+            // The task is recorded under the state lock held across the
+            // write, so close and the start record agree on what exists.
+            let mut state = self.inner.state.lock().unwrap();
+            if state.closing {
+                Err(AgentError::Closed("BackgroundExec".into()))
+            } else {
+                let committed = self.inner.timeline.append(
+                    EventKind::ExecStarted(ExecStartedData {
+                        turn_id: request.turn_id,
+                        request_id: request.request_id,
+                        call_id: request.call_id,
+                        task_id: request.task_id,
+                        description: request.description,
+                        title: request.title,
+                        output_path: request.output_path,
+                    })
+                    .into(),
                 );
-                registered = Some(data.task_id.clone());
-                Ok(())
-            },
-        );
+                if let Ok(event) = &committed {
+                    let EventKind::ExecStarted(data) = &event.kind else {
+                        unreachable!("exec/started kind is preserved")
+                    };
+                    state.tasks.insert(
+                        data.task_id.clone(),
+                        Task::new(
+                            description.clone(),
+                            cancel.clone(),
+                            Some(host_task_id.clone()),
+                            data.output_path.clone(),
+                        ),
+                    );
+                }
+                committed
+            }
+        };
         let event = match committed {
             Ok(event) => event,
             Err(error) => {
-                if let Some(task_id) = registered {
-                    self.inner.state.lock().unwrap().tasks.remove(&task_id);
-                }
                 stop_owner(&self.inner.platform, &host_task_id).await;
                 drop(release_hold);
                 let _ = hold_task.await;

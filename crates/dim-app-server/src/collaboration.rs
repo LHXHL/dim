@@ -1222,32 +1222,43 @@ impl CollaborationSession {
             return Ok(closed);
         };
         let (sender, mut receiver) = watch::channel(None);
-        let committed = timeline.append_registered(kind.into(), |event| {
-            let Some((turn_id, request)) = op_turn(&event.kind) else {
-                return Err(AgentError::fault(
-                    "collaboration",
-                    "the committed event is not an operation",
-                ));
-            };
+        let committed = {
+            // The operation is recorded under the state lock held across the
+            // write, so its delivery always finds it.
             let mut state = self.state.lock().unwrap();
-            let branch = state
+            match state
                 .branches
-                .get_mut(branch_id)
+                .get(branch_id)
                 .filter(|branch| !branch.closing)
-                .ok_or_else(|| AgentError::Closed("collaboration".into()))?;
-            branch.ops.insert(
-                event.id.clone(),
-                Op {
-                    turn_id: turn_id.to_owned(),
-                    request,
-                    suppressed: false,
-                    delivered: false,
-                    detail: None,
-                    waiter: Some(sender),
-                },
-            );
-            Ok(())
-        });
+            {
+                None => Err(AgentError::Closed("collaboration".into())),
+                Some(_) => timeline.append(kind.into()).and_then(|event| {
+                    let Some((turn_id, request)) = op_turn(&event.kind) else {
+                        return Err(AgentError::fault(
+                            "collaboration",
+                            "the committed event is not an operation",
+                        ));
+                    };
+                    state
+                        .branches
+                        .get_mut(branch_id)
+                        .expect("an open branch")
+                        .ops
+                        .insert(
+                            event.id.clone(),
+                            Op {
+                                turn_id: turn_id.to_owned(),
+                                request,
+                                suppressed: false,
+                                delivered: false,
+                                detail: None,
+                                waiter: Some(sender),
+                            },
+                        );
+                    Ok(())
+                }),
+            }
+        };
         if let Err(error) = committed {
             return Err(HostError::failed(error.to_string()));
         }

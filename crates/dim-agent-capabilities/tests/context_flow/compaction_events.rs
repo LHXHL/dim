@@ -195,7 +195,8 @@ impl DynPlugin for RewriteCompaction {
                 }),
             )?;
             let current = self.edit.clone();
-            timeline.before(
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
                 ctx,
                 self.name(),
                 &["context/compaction"],

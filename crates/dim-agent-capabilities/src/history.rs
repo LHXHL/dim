@@ -331,6 +331,77 @@ impl Default for HistoryRenderer {
 }
 
 impl HistoryRenderer {
+    /// The newest checkpoint this renderer can read at or before `through`,
+    /// from the line itself back through its ancestors.
+    ///
+    /// The timeline returns each segment's newest snapshot with its anchor;
+    /// one this renderer cannot decode, or whose resume point lies outside
+    /// the history before its anchor, is skipped for an older segment.
+    pub async fn checkpoint(
+        &self,
+        timeline: &Timeline,
+        through: u64,
+    ) -> dim_agent_runtime::Result<Option<ProjectionCheckpoint>> {
+        let through = timeline.bound(through)?;
+        let segments: Vec<_> = timeline
+            .ancestors()
+            .into_iter()
+            .chain(std::iter::once((timeline.branch_id(), through)))
+            .collect();
+        for (index, (branch, cut)) in segments.iter().enumerate().rev() {
+            if *cut == 0 {
+                continue;
+            }
+            let Some(anchored) = timeline
+                .snapshot(branch.clone(), *cut, self.checkpoint_interpreter.into())
+                .await?
+            else {
+                continue;
+            };
+            let Some(mut checkpoint) =
+                (self.decode_checkpoint)(&anchored.snapshot, &anchored.anchor)
+            else {
+                continue;
+            };
+            let resume = timeline
+                .query(chain_by_id(
+                    &checkpoint.resume.event_id,
+                    through.min(timeline.sequence()),
+                    QuerySelect::Fields {
+                        fields: vec!["position".into()],
+                    },
+                ))
+                .await?;
+            let QueryOutput::Rows { rows } = resume.result else {
+                unreachable!("field selection returns rows")
+            };
+            if let Some(row) = rows.into_iter().next() {
+                let [QueryValue::Value { value }] = row.values.as_slice() else {
+                    unreachable!("event has a position")
+                };
+                let position: TimelinePosition = serde_json::from_value(value.clone())
+                    .expect("position follows the query contract");
+                checkpoint.resume.branch_id = position.branch_id;
+                checkpoint.resume.sequence = position.sequence;
+            }
+            let Some(resume_index) = segments[..=index]
+                .iter()
+                .position(|(id, _)| *id == checkpoint.resume.branch_id)
+            else {
+                continue;
+            };
+            if checkpoint.resume.sequence == 0
+                || checkpoint.resume.sequence > segments[resume_index].1
+                || (resume_index == index
+                    && checkpoint.resume.sequence >= anchored.snapshot.sequence)
+            {
+                continue;
+            }
+            return Ok(Some(checkpoint));
+        }
+        Ok(None)
+    }
+
     pub fn snapshot(
         &self,
         context: &ContextHistory,
@@ -428,9 +499,7 @@ impl HistoryRenderer {
                     "Compaction cut is outside the branch chain".to_owned(),
                 )
             })?;
-        let checkpoint = timeline
-            .checkpoint(through, self.checkpoint_interpreter, self.decode_checkpoint)
-            .await?;
+        let checkpoint = self.checkpoint(timeline, through).await?;
         let (begin, mut state) = match &checkpoint {
             Some(checkpoint) => {
                 let index = segments
@@ -538,9 +607,7 @@ impl HistoryRenderer {
         timeline: &Timeline,
         through: u64,
     ) -> dim_agent_runtime::Result<ContextHistory> {
-        let checkpoint = timeline
-            .checkpoint(through, self.checkpoint_interpreter, self.decode_checkpoint)
-            .await?;
+        let checkpoint = self.checkpoint(timeline, through).await?;
         self.fold(timeline, through, checkpoint).await
     }
 
@@ -660,9 +727,7 @@ impl HistoryRenderer {
                 "a stream needs a positive batch size".into(),
             ));
         }
-        let checkpoint = timeline
-            .checkpoint(through, self.checkpoint_interpreter, self.decode_checkpoint)
-            .await?;
+        let checkpoint = self.checkpoint(timeline, through).await?;
         let segments = timeline.segments(through)?;
         let mut state = None;
         let mut begin = None;

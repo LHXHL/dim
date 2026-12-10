@@ -12,8 +12,8 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, ApprovalCancelledData, ApprovalDecision, ApprovalRequestData,
-    ApprovalRespondData, ApprovalToolMeta, BranchSource, EventKind, McpToolOrigin, McpToolOwner,
-    McpToolSource, PendingRequestSummary, PermissionRisk,
+    ApprovalRespondData, ApprovalToolMeta, BranchSource, EventDraft, EventKind, McpToolOrigin,
+    McpToolOwner, McpToolSource, PendingRequestSummary, PermissionRisk,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -194,28 +194,26 @@ impl Approval {
             }
         }
         let (waiter, result) = oneshot::channel();
-        let mut registered_id = None;
-        let committed = self.timeline.append_registered(
-            EventKind::ApprovalRespond(ApprovalRespondData {
-                approval_id: request.approval_id,
-                decision: request.decision,
-            })
-            .into(),
-            |event| {
-                let mut inner = self.inner.lock().unwrap();
-                if inner.closed {
-                    return Err(AgentError::Closed("Approval".into()));
-                }
-                inner.responses.insert(event.id.clone(), waiter);
-                registered_id = Some(event.id.clone());
-                Ok(())
-            },
-        );
-        if committed.is_err() {
-            if let Some(id) = registered_id {
-                self.inner.lock().unwrap().responses.remove(&id);
+        let id = uuid::Uuid::now_v7().to_string();
+        {
+            // The response is consumed only after it is published, so the
+            // waiter registered here, under the same lock, is in place first.
+            let mut inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return Err(DecideError::Closed);
             }
-            return Err(DecideError::Closed);
+            inner.responses.insert(id.clone(), waiter);
+            let committed = self.timeline.append(
+                EventDraft::from(EventKind::ApprovalRespond(ApprovalRespondData {
+                    approval_id: request.approval_id,
+                    decision: request.decision,
+                }))
+                .with_id(id.clone()),
+            );
+            if committed.is_err() {
+                inner.responses.remove(&id);
+                return Err(DecideError::Closed);
+            }
         }
         result.await.unwrap_or(Err(DecideError::Closed))
     }
@@ -297,49 +295,49 @@ impl Approval {
             owner: mcp_owner,
         };
         let (response, mut received) = oneshot::channel();
-        let registered = cancel.clone();
-        let mut registered_id = None;
-        let committed = self.timeline.append_registered(
-            EventKind::ApprovalRequest(ApprovalRequestData {
-                approval_id: uuid::Uuid::new_v4().to_string(),
-                source,
-                call,
-                reason,
-            })
-            .into(),
-            |event| {
+        let committed = {
+            // Holding the lock across the write keeps the request and its
+            // pending entry together: a response or close sees both or neither.
+            let mut inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return Err(AdmitError::Closed);
+            }
+            // The tool identity is in place before the request can publish,
+            // so a projection of the request always finds it.
+            let approval_id = uuid::Uuid::new_v4().to_string();
+            let mut metas = self.metas.get();
+            metas.insert(approval_id.clone(), tool);
+            self.metas.set(metas);
+            let committed = self.timeline.append(
+                EventKind::ApprovalRequest(ApprovalRequestData {
+                    approval_id: approval_id.clone(),
+                    source,
+                    call,
+                    reason,
+                })
+                .into(),
+            );
+            if let Ok(event) = &committed {
                 let EventKind::ApprovalRequest(data) = &event.kind else {
-                    unreachable!("before transforms keep the event key");
+                    unreachable!("an approval request keeps its kind");
                 };
-                let mut inner = self.inner.lock().unwrap();
-                if inner.closed {
-                    return Err(AgentError::Closed("Approval".into()));
-                }
                 inner.pending.push(Pending {
                     sequence: event.sequence,
                     started_at: event.create_at,
                     request: data.clone(),
-                    cancel: registered,
+                    cancel: cancel.clone(),
                     response,
                 });
+            } else {
                 let mut metas = self.metas.get();
-                metas.insert(data.approval_id.clone(), tool);
+                metas.remove(&approval_id);
                 self.metas.set(metas);
-                registered_id = Some(data.approval_id.clone());
-                Ok(())
-            },
-        );
+            }
+            committed
+        };
         let event = match committed {
             Ok(event) => event,
             Err(error) => {
-                if let Some(id) = registered_id {
-                    let mut inner = self.inner.lock().unwrap();
-                    settle(&mut inner, &self.metas, &id);
-                    inner.settled.retain(|queued| queued != &id);
-                    let mut metas = self.metas.get();
-                    metas.remove(&id);
-                    self.metas.set(metas);
-                }
                 return Err(match error {
                     AgentError::Closed(_) => AdmitError::Closed,
                     AgentError::Cancelled(_) => AdmitError::Cancelled {
@@ -352,7 +350,7 @@ impl Approval {
             }
         };
         let EventKind::ApprovalRequest(data) = &event.kind else {
-            unreachable!("before transforms keep the event key");
+            unreachable!("an approval request keeps its kind");
         };
         let response = async {
             tokio::select! {
@@ -413,36 +411,48 @@ impl Approval {
                         Err(error) => error.to_string(),
                     };
                     let mut deferred = false;
-                    let committed = self.timeline.append_registered(
-                        EventKind::ApprovalCancelled(ApprovalCancelledData {
-                            approval_id: approval_id.clone(),
-                            reason,
-                        }).into(),
-                        |event| {
-                            if let Some(fault) = self.dispatcher.dispatch().failure {
-                                return Err(fault.into());
+                    let committed = {
+                        // Settle and write under one lock, and only at the
+                        // position the decision was judged at: any event
+                        // written since, published or not, defers it.
+                        let mut inner = self.inner.lock().unwrap();
+                        if let Some(fault) = self.dispatcher.dispatch().failure {
+                            Err(fault.into())
+                        } else if !inner
+                            .pending
+                            .iter()
+                            .any(|item| &item.request.approval_id == approval_id)
+                        {
+                            deferred = true;
+                            Ok(None)
+                        } else {
+                            match self.timeline.append_at(
+                                through,
+                                vec![EventKind::ApprovalCancelled(ApprovalCancelledData {
+                                    approval_id: approval_id.clone(),
+                                    reason,
+                                }).into()],
+                            ) {
+                                Ok(Some(mut events)) => {
+                                    settle(&mut inner, &self.metas, approval_id);
+                                    Ok(events.pop())
+                                }
+                                Ok(None) => {
+                                    deferred = true;
+                                    Ok(None)
+                                }
+                                Err(error) => Err(error),
                             }
-                            if through + 1 != event.sequence
-                                || settle(
-                                    &mut self.inner.lock().unwrap(),
-                                    &self.metas,
-                                    approval_id,
-                                )
-                                .is_none()
-                            {
-                                deferred = true;
-                                return Err(AgentError::Cancelled("Approval settlement deferred".into()));
-                            }
-                            Ok(())
-                        },
-                    );
+                        }
+                    };
                     if deferred {
                         recheck = true;
                         continue;
                     }
                     self.attention.changed();
                     let terminal = committed
-                        .map_err(|error| AdmitError::Denied { reason: error.to_string() })?;
+                        .map_err(|error| AdmitError::Denied { reason: error.to_string() })?
+                        .expect("a written cancellation");
                     pending.disarm();
                     tokio::select! {
                         _ = cancel.cancelled() =>

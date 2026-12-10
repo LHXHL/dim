@@ -695,39 +695,29 @@ impl Permission {
         policy: PermissionPolicy,
     ) -> Result<u64, PermissionUpdateError> {
         let (waiter, dispatched) = oneshot::channel();
-        let (mut conflict, mut registered) = (None, None);
-        let committed = self.timeline.append_registered(
-            EventKind::PermissionChanged(PermissionChangedData { policy }).into(),
-            |event| {
-                let mut inner = self.inner.lock().unwrap();
-                if inner.closed {
-                    return Err(AgentError::Closed("Permission".into()));
-                }
-                if inner.written != expected {
-                    conflict = Some(inner.written);
-                    return Err(AgentError::InvalidInput(
-                        "permission version conflict".into(),
-                    ));
-                }
-                inner.written = event.sequence;
-                inner.waiters.insert(event.id.clone(), waiter);
-                registered = Some(event.id.clone());
-                Ok(())
-            },
-        );
-        if let Err(error) = committed {
-            if let Some(id) = registered {
-                let mut inner = self.inner.lock().unwrap();
-                inner.written = expected;
-                inner.waiters.remove(&id);
+        {
+            // The version check, the write and the waiter happen under one
+            // lock, so two updates from the same version cannot both commit.
+            let mut inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return Err(PermissionUpdateError::Closed);
             }
-            return Err(match (conflict, error) {
-                (Some(current), _) => PermissionUpdateError::Conflict { current },
-                (None, AgentError::Closed(_) | AgentError::Cancelled(_)) => {
-                    PermissionUpdateError::Closed
-                }
-                (None, error) => PermissionUpdateError::Failed(error.to_string()),
-            });
+            if inner.written != expected {
+                return Err(PermissionUpdateError::Conflict {
+                    current: inner.written,
+                });
+            }
+            let event = self
+                .timeline
+                .append(EventKind::PermissionChanged(PermissionChangedData { policy }).into())
+                .map_err(|error| match error {
+                    AgentError::Closed(_) | AgentError::Cancelled(_) => {
+                        PermissionUpdateError::Closed
+                    }
+                    error => PermissionUpdateError::Failed(error.to_string()),
+                })?;
+            inner.written = event.sequence;
+            inner.waiters.insert(event.id.clone(), waiter);
         }
         dispatched.await.map_err(|_| PermissionUpdateError::Closed)
     }

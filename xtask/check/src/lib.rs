@@ -22,8 +22,8 @@ pub fn root() -> PathBuf {
 
 pub fn check_all(root: &Path) -> Result<()> {
     boundaries::check(root)?;
-    access::check(root)?;
     types::check(root)?;
+    access::check(root)?;
     npm::check(root)?;
     plugin_skills::check(root)?;
     i18n::check(root)?;

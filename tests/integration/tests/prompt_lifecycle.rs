@@ -337,7 +337,8 @@ impl DynPlugin for TamperConfiguration {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.1)?;
             let tamper = self.0;
-            timeline.before(
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
                 ctx,
                 "TamperConfiguration",
                 &["prompt/changed", "context/configured"],
@@ -429,7 +430,8 @@ impl DynPlugin for RejectSecondRequest {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.1)?;
             let calls = self.0.clone();
-            timeline.before(
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
                 ctx,
                 "RejectSecondPromptRequest",
                 &["prompt/configure-request"],
@@ -2913,16 +2915,22 @@ impl DynPlugin for RetargetModel {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let replace_snapshot = self.replace_snapshot;
-            timeline.before(ctx, "retarget", &["model/call"], move |mut draft| {
-                if let EventKind::ModelCall(call) = &mut draft.kind {
-                    let request = Arc::make_mut(&mut call.request);
-                    request.model_id = "two".into();
-                    if replace_snapshot {
-                        request.capability_snapshot = configuration("two").capability_snapshot;
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                "retarget",
+                &["model/call"],
+                move |mut draft| {
+                    if let EventKind::ModelCall(call) = &mut draft.kind {
+                        let request = Arc::make_mut(&mut call.request);
+                        request.model_id = "two".into();
+                        if replace_snapshot {
+                            request.capability_snapshot = configuration("two").capability_snapshot;
+                        }
                     }
-                }
-                Ok(draft)
-            })?;
+                    Ok(draft)
+                },
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -3085,21 +3093,27 @@ async fn a_call_a_before_hook_removed_is_refused() {
         fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
             Box::pin(async move {
                 let timeline = ctx.require_at(&self.timeline)?;
-                timeline.before(ctx, "narrow", &["model/call"], |mut draft| {
-                    if let EventKind::ModelCall(call) = &mut draft.kind {
-                        let request = Arc::make_mut(&mut call.request);
-                        if let Some(tools) = request.tools.take() {
-                            request.tools = Some(Arc::new(
-                                tools
-                                    .iter()
-                                    .filter(|tool| tool.name == "wait")
-                                    .cloned()
-                                    .collect::<Vec<_>>(),
-                            ));
+                dim_agent_runtime::testing::timeline_before(
+                    &timeline,
+                    ctx,
+                    "narrow",
+                    &["model/call"],
+                    |mut draft| {
+                        if let EventKind::ModelCall(call) = &mut draft.kind {
+                            let request = Arc::make_mut(&mut call.request);
+                            if let Some(tools) = request.tools.take() {
+                                request.tools = Some(Arc::new(
+                                    tools
+                                        .iter()
+                                        .filter(|tool| tool.name == "wait")
+                                        .cloned()
+                                        .collect::<Vec<_>>(),
+                                ));
+                            }
                         }
-                    }
-                    Ok(draft)
-                })?;
+                        Ok(draft)
+                    },
+                )?;
                 Ok(Effect::Done)
             })
         }

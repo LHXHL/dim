@@ -923,10 +923,16 @@ impl rutis::host::DynPlugin for TagInput {
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
-            timeline.before(ctx, "tag-input", &["input/message"], |mut draft| {
-                draft.tags.get_or_insert_default().push("tagged".into());
-                Ok(draft)
-            })?;
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                "tag-input",
+                &["input/message"],
+                |mut draft| {
+                    draft.tags.get_or_insert_default().push("tagged".into());
+                    Ok(draft)
+                },
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -1006,7 +1012,7 @@ async fn exports_reject_missing_sequences_and_inconsistent_batches_across_pages(
         store.clone(),
     );
     timeline
-        .append_batch_registered(
+        .append_batch(
             (1..=300)
                 .map(|n| {
                     EventKind::Extension(
@@ -1016,7 +1022,6 @@ async fn exports_reject_missing_sequences_and_inconsistent_batches_across_pages(
                     .into()
                 })
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     dim_agent_runtime::core::close_timeline(&timeline)

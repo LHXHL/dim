@@ -2643,15 +2643,20 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             Some(input("loser", InputMode::Steer)),
         )));
         if committed {
-            let rewrite = timeline
-                .before(&ctx, "rewrite", &["input/message"], |mut draft| {
+            let rewrite = dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                &ctx,
+                "rewrite",
+                &["input/message"],
+                |mut draft| {
                     let EventKind::InputMessage(input) = &mut draft.kind else {
                         unreachable!()
                     };
                     input.user.as_mut().unwrap().content.remove(0);
                     Ok(draft.with_id("rewritten-input"))
-                })
-                .unwrap();
+                },
+            )
+            .unwrap();
             let mut candidate = candidate;
             candidate.user.as_mut().unwrap().content.insert(
                 0,
@@ -2660,17 +2665,13 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
                 },
             );
             timeline
-                .append_batch_registered(
-                    vec![
-                        EventDraft::new(EventKind::InputMessage(candidate))
-                            .with_id("original-input"),
-                        EventKind::InputDeleted(InputDeletedData {
-                            input_id: old.id.clone(),
-                        })
-                        .into(),
-                    ],
-                    |_| Ok(()),
-                )
+                .append_batch(vec![
+                    EventDraft::new(EventKind::InputMessage(candidate)).with_id("original-input"),
+                    EventKind::InputDeleted(InputDeletedData {
+                        input_id: old.id.clone(),
+                    })
+                    .into(),
+                ])
                 .unwrap();
             rewrite.dispose().await.unwrap();
         }
@@ -2698,13 +2699,10 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
         InputMode::Queue,
     )));
     timeline
-        .append_batch_registered(
-            vec![
-                EventKind::InputWithdraw(withdraw(&legacy.id, None)).into(),
-                EventKind::InputMessage(input("legacy replacement", InputMode::Steer)).into(),
-            ],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            EventKind::InputWithdraw(withdraw(&legacy.id, None)).into(),
+            EventKind::InputMessage(input("legacy replacement", InputMode::Steer)).into(),
+        ])
         .unwrap();
     write(EventKind::InputDeleted(InputDeletedData {
         input_id: legacy.id.clone(),
@@ -7719,31 +7717,33 @@ async fn failed_branch_cuts_remain_readable_as_original_durable_facts() {
         let ctx = rutis::Ctx::root().unwrap();
         let timeline = Timeline::new(ctx.clone(), key(&session, "main"), vec![], store.clone());
         timeline
-            .append_batch_registered(
-                vec![
-                    EventKind::StopInterrupt(StopInterruptData {
-                        reason: "filler".into(),
-                        scope: InterruptScope::Turn,
-                    })
-                    .into(),
-                    EventKind::StopInterrupt(StopInterruptData {
-                        reason: "filler".into(),
-                        scope: InterruptScope::Turn,
-                    })
-                    .into(),
-                ],
-                |_| Ok(()),
-            )
+            .append_batch(vec![
+                EventKind::StopInterrupt(StopInterruptData {
+                    reason: "filler".into(),
+                    scope: InterruptScope::Turn,
+                })
+                .into(),
+                EventKind::StopInterrupt(StopInterruptData {
+                    reason: "filler".into(),
+                    scope: InterruptScope::Turn,
+                })
+                .into(),
+            ])
             .unwrap();
-        let before = timeline
-            .before(&ctx, "invalid-cut", &["branch/create"], move |mut draft| {
+        let before = dim_agent_runtime::testing::timeline_before(
+            &timeline,
+            &ctx,
+            "invalid-cut",
+            &["branch/create"],
+            move |mut draft| {
                 let EventKind::BranchCreate(data) = &mut draft.kind else {
                     panic!()
                 };
                 data.at = BranchCreateAt::Sequence { sequence: bad_cut };
                 Ok(draft)
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         let created = timeline
             .append(
                 EventKind::BranchCreate(BranchCreateData {

@@ -1043,9 +1043,7 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
             ]);
         }
         for batch in facts.chunks(256) {
-            timeline
-                .append_batch_registered(batch.to_vec(), |_| Ok(()))
-                .unwrap();
+            timeline.append_batch(batch.to_vec()).unwrap();
         }
         let retained = timeline
             .append(
@@ -1079,21 +1077,18 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
             .unwrap();
         let ended = timeline.append(ended_task("pending-task").into()).unwrap();
         timeline
-            .append_batch_registered(
-                vec![
-                    wake("pending-wake", &ended.id),
-                    EventKind::InputApplied(InputAppliedData {
-                        input_id: "pending-wake".into(),
-                        mode: Some(InputMode::Steer),
-                    })
-                    .into(),
-                    EventKind::InputConsumed(InputConsumedData {
-                        input_id: "pending-wake".into(),
-                    })
-                    .into(),
-                ],
-                |_| Ok(()),
-            )
+            .append_batch(vec![
+                wake("pending-wake", &ended.id),
+                EventKind::InputApplied(InputAppliedData {
+                    input_id: "pending-wake".into(),
+                    mode: Some(InputMode::Steer),
+                })
+                .into(),
+                EventKind::InputConsumed(InputConsumedData {
+                    input_id: "pending-wake".into(),
+                })
+                .into(),
+            ])
             .unwrap();
         let rested_at = timeline.committed();
         native.close().await.unwrap();

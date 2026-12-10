@@ -620,9 +620,7 @@ async fn growth_checks_seek_numeric_boundaries_across_larger_restored_histories(
                 InputConsumedData { input_id: id },
             )));
         }
-        timeline
-            .append_batch_registered(drafts, |_| Ok(()))
-            .unwrap();
+        timeline.append_batch(drafts).unwrap();
         dim_agent_runtime::core::close_timeline(&timeline)
             .await
             .unwrap();
@@ -1467,9 +1465,7 @@ async fn recovery_reads_a_fixed_committed_prefix_before_publication() {
         );
         let input = || EventKind::InputMessage(InputMessageData::text("pending", None)).into();
         timeline.append(input()).unwrap();
-        timeline
-            .append_batch_registered(vec![input(), input()], |_| Ok(()))
-            .unwrap();
+        timeline.append_batch(vec![input(), input()]).unwrap();
         let through = timeline.committed();
         timeline.append(input()).unwrap();
         let recovered = tokio::time::timeout(
@@ -2975,12 +2971,8 @@ async fn a_streamed_context_resumes_at_the_event_its_checkpoint_names() {
         )
         .unwrap();
     timeline.save_snapshot(saved).await.unwrap();
-    let resume = timeline
-        .checkpoint(
-            fact.sequence,
-            renderer.checkpoint_interpreter,
-            renderer.decode_checkpoint,
-        )
+    let resume = renderer
+        .checkpoint(&timeline, fact.sequence)
         .await
         .unwrap()
         .expect("the checkpoint is usable")
@@ -3174,13 +3166,10 @@ async fn a_cut_after_a_compaction_reads_only_its_tail_and_keeps_the_verdict() {
     assert_eq!(pages.last().map(|page| page.from), Some(1), "{pages:?}");
 
     let batch = timeline
-        .append_batch_registered(
-            vec![
-                EventKind::InputMessage(InputMessageData::text("batch", None)).into(),
-                EventKind::InputMessage(InputMessageData::text("batch", None)).into(),
-            ],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            EventKind::InputMessage(InputMessageData::text("batch", None)).into(),
+            EventKind::InputMessage(InputMessageData::text("batch", None)).into(),
+        ])
         .unwrap();
     store.queries.lock().unwrap().clear();
     assert!(matches!(
@@ -4911,9 +4900,7 @@ async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
     )
     .await
     .unwrap();
-    timeline
-        .append_batch_registered(drafts, |_| Ok(()))
-        .unwrap();
+    timeline.append_batch(drafts).unwrap();
     dim_agent_runtime::core::close_timeline(&timeline)
         .await
         .unwrap();
@@ -4975,33 +4962,30 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
     .await
     .unwrap();
     let adopted = timeline
-        .append_batch_registered(
-            vec![
-                EventDraft::new(EventKind::InputMessage(InputMessageData::text(
-                    "first",
-                    Some(InputMode::Append),
-                )))
-                .with_id("i1"),
-                EventDraft::new(EventKind::PromptChanged(PromptChangedData {
-                    timeline: "main".into(),
-                    revision: "r1".into(),
-                    previous: None,
-                    reason: PromptChangeReason::Refresh,
-                    changes: vec![PromptChange::Set {
-                        entry: PromptEntry {
-                            source: "rules".into(),
-                            version: "1".into(),
-                            body: "kept".into(),
-                            scope: scope.clone(),
-                            delivery: PromptDelivery::Context,
-                            order: 0,
-                        },
-                    }],
-                    inputs: vec!["i1".into()],
-                })),
-            ],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            EventDraft::new(EventKind::InputMessage(InputMessageData::text(
+                "first",
+                Some(InputMode::Append),
+            )))
+            .with_id("i1"),
+            EventDraft::new(EventKind::PromptChanged(PromptChangedData {
+                timeline: "main".into(),
+                revision: "r1".into(),
+                previous: None,
+                reason: PromptChangeReason::Refresh,
+                changes: vec![PromptChange::Set {
+                    entry: PromptEntry {
+                        source: "rules".into(),
+                        version: "1".into(),
+                        body: "kept".into(),
+                        scope: scope.clone(),
+                        delivery: PromptDelivery::Context,
+                        order: 0,
+                    },
+                }],
+                inputs: vec!["i1".into()],
+            })),
+        ])
         .unwrap();
     let adopted = adopted.last().expect("the adoption").sequence;
     timeline
@@ -5064,27 +5048,24 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
         .unwrap()
         .sequence;
     timeline
-        .append_batch_registered(
-            vec![
-                EventDraft::new(EventKind::InputMessage(InputMessageData::text(
-                    "retire",
-                    Some(InputMode::Append),
-                )))
-                .with_id("i2"),
-                EventDraft::new(EventKind::PromptChanged(PromptChangedData {
-                    timeline: "main".into(),
-                    revision: "r2".into(),
-                    previous: None,
-                    reason: PromptChangeReason::Refresh,
-                    changes: vec![PromptChange::Revoke {
-                        source: "rules".into(),
-                        scope: scope.clone(),
-                    }],
-                    inputs: vec!["i2".into()],
-                })),
-            ],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            EventDraft::new(EventKind::InputMessage(InputMessageData::text(
+                "retire",
+                Some(InputMode::Append),
+            )))
+            .with_id("i2"),
+            EventDraft::new(EventKind::PromptChanged(PromptChangedData {
+                timeline: "main".into(),
+                revision: "r2".into(),
+                previous: None,
+                reason: PromptChangeReason::Refresh,
+                changes: vec![PromptChange::Revoke {
+                    source: "rules".into(),
+                    scope: scope.clone(),
+                }],
+                inputs: vec!["i2".into()],
+            })),
+        ])
         .unwrap();
     let system = timeline
         .append(
@@ -5261,79 +5242,73 @@ async fn a_long_inherited_suffix_keeps_each_consumption_query_bounded() {
         let first = format!("a{n}");
         let second = format!("b{n}");
         timeline
-            .append_batch_registered(
-                vec![
-                    EventDraft::new(EventKind::InputMessage(InputMessageData::text(
-                        "turn",
-                        Some(InputMode::Append),
-                    )))
-                    .with_id(first.clone()),
-                    EventDraft::new(EventKind::InputMessage(InputMessageData::text(
-                        "turn",
-                        Some(InputMode::Append),
-                    )))
-                    .with_id(second.clone()),
-                    EventDraft::new(EventKind::PromptChanged(PromptChangedData {
-                        timeline: "main".into(),
-                        revision: format!("r{n}"),
-                        previous: None,
-                        reason: PromptChangeReason::Refresh,
-                        changes: vec![PromptChange::Set {
-                            entry: PromptEntry {
-                                source: "rules".into(),
-                                version: format!("{n}"),
-                                body: format!("value {n}"),
-                                scope: scope.clone(),
-                                delivery: PromptDelivery::Context,
-                                order: 0,
-                            },
-                        }],
-                        inputs: vec![first.clone(), second.clone()],
-                    })),
-                    EventDraft::new(EventKind::InputConsumed(InputConsumedData {
-                        input_id: first,
-                    })),
-                    EventDraft::new(EventKind::InputConsumed(InputConsumedData {
-                        input_id: second,
-                    })),
-                ],
-                |_| Ok(()),
-            )
-            .unwrap();
-    }
-    timeline
-        .append_batch_registered(
-            vec![
+            .append_batch(vec![
                 EventDraft::new(EventKind::InputMessage(InputMessageData::text(
                     "turn",
                     Some(InputMode::Append),
                 )))
-                .with_id("pending-a"),
+                .with_id(first.clone()),
                 EventDraft::new(EventKind::InputMessage(InputMessageData::text(
                     "turn",
                     Some(InputMode::Append),
                 )))
-                .with_id("pending-b"),
+                .with_id(second.clone()),
                 EventDraft::new(EventKind::PromptChanged(PromptChangedData {
                     timeline: "main".into(),
-                    revision: "pending".into(),
+                    revision: format!("r{n}"),
                     previous: None,
                     reason: PromptChangeReason::Refresh,
                     changes: vec![PromptChange::Set {
                         entry: PromptEntry {
                             source: "rules".into(),
-                            version: "pending".into(),
-                            body: "value pending".into(),
+                            version: format!("{n}"),
+                            body: format!("value {n}"),
                             scope: scope.clone(),
                             delivery: PromptDelivery::Context,
                             order: 0,
                         },
                     }],
-                    inputs: vec!["pending-a".into(), "pending-b".into()],
+                    inputs: vec![first.clone(), second.clone()],
                 })),
-            ],
-            |_| Ok(()),
-        )
+                EventDraft::new(EventKind::InputConsumed(InputConsumedData {
+                    input_id: first,
+                })),
+                EventDraft::new(EventKind::InputConsumed(InputConsumedData {
+                    input_id: second,
+                })),
+            ])
+            .unwrap();
+    }
+    timeline
+        .append_batch(vec![
+            EventDraft::new(EventKind::InputMessage(InputMessageData::text(
+                "turn",
+                Some(InputMode::Append),
+            )))
+            .with_id("pending-a"),
+            EventDraft::new(EventKind::InputMessage(InputMessageData::text(
+                "turn",
+                Some(InputMode::Append),
+            )))
+            .with_id("pending-b"),
+            EventDraft::new(EventKind::PromptChanged(PromptChangedData {
+                timeline: "main".into(),
+                revision: "pending".into(),
+                previous: None,
+                reason: PromptChangeReason::Refresh,
+                changes: vec![PromptChange::Set {
+                    entry: PromptEntry {
+                        source: "rules".into(),
+                        version: "pending".into(),
+                        body: "value pending".into(),
+                        scope: scope.clone(),
+                        delivery: PromptDelivery::Context,
+                        order: 0,
+                    },
+                }],
+                inputs: vec!["pending-a".into(), "pending-b".into()],
+            })),
+        ])
         .unwrap();
     let head = timeline.committed();
     dim_agent_capabilities::prompt::migrate_prompt_references(Arc::new(timeline.clone()))

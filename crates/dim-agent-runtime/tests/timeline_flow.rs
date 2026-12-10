@@ -107,7 +107,7 @@ async fn store_pages_read_only_the_requested_complete_batches() {
     };
     let writer = Timeline::new(Ctx::root().unwrap(), key.clone(), vec![], store.clone());
     writer
-        .append_batch_registered(vec![input("one"), input("two"), input("three")], |_| Ok(()))
+        .append_batch(vec![input("one"), input("two"), input("three")])
         .unwrap();
     for n in 4..=1024 {
         writer.append(input(&format!("message {n}"))).unwrap();
@@ -141,33 +141,6 @@ async fn store_pages_read_only_the_requested_complete_batches() {
     );
 }
 
-fn checkpoint_resume(
-    snapshot: &RecoverySnapshot,
-    _anchor: &AgentEvent,
-) -> Option<ProjectionCheckpoint> {
-    Some(ProjectionCheckpoint {
-        resume: ResumePoint {
-            branch_id: "main".into(),
-            sequence: snapshot.state.parse().ok()?,
-            event_id: "missing".into(),
-        },
-        state: ProjectionCheckpointState::default(),
-    })
-}
-fn checkpoint_resume_by_id(
-    snapshot: &RecoverySnapshot,
-    _anchor: &AgentEvent,
-) -> Option<ProjectionCheckpoint> {
-    let (event_id, sequence) = snapshot.state.split_once(':')?;
-    Some(ProjectionCheckpoint {
-        resume: ResumePoint {
-            branch_id: "main".into(),
-            sequence: sequence.parse().ok()?,
-            event_id: event_id.into(),
-        },
-        state: ProjectionCheckpointState::default(),
-    })
-}
 #[tokio::test]
 async fn producer_preassigned_event_id_is_the_first_delta_part_id() {
     let store = Arc::new(MemoryTimelineStore::default());
@@ -185,11 +158,14 @@ async fn producer_preassigned_event_id_is_the_first_delta_part_id() {
         vec![],
         store,
     );
-    let _rewrite = timeline
-        .before(&ctx, "rewrite", &["input/message"], |draft| {
-            Ok(EventDraft::new(draft.kind))
-        })
-        .unwrap();
+    let _rewrite = dim_agent_runtime::testing::timeline_before(
+        &timeline,
+        &ctx,
+        "rewrite",
+        &["input/message"],
+        |draft| Ok(EventDraft::new(draft.kind)),
+    )
+    .unwrap();
     let event = timeline
         .append(input("first part").with_id("part-1"))
         .unwrap();
@@ -219,8 +195,12 @@ async fn before_pipeline_is_atomic_and_branch_snapshots_share_only_fixed_prefix(
         vec![],
         store.clone(),
     );
-    let _first = timeline
-        .before(&ctx, "first", &["input/message"], |mut draft| {
+    let _first = dim_agent_runtime::testing::timeline_before(
+        &timeline,
+        &ctx,
+        "first",
+        &["input/message"],
+        |mut draft| {
             if let EventKind::InputMessage(data) = &mut draft.kind {
                 let ContentBlock::Text { text } =
                     &mut data.user.as_mut().expect("text input").content[0]
@@ -230,13 +210,17 @@ async fn before_pipeline_is_atomic_and_branch_snapshots_share_only_fixed_prefix(
                 text.push_str(" changed");
             }
             Ok(draft)
-        })
-        .unwrap();
-    let failing = timeline
-        .before(&ctx, "second", &["input/message"], |_| {
-            Err(AgentError::fault("extension", "failed"))
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
+    let failing = dim_agent_runtime::testing::timeline_before(
+        &timeline,
+        &ctx,
+        "second",
+        &["input/message"],
+        |_| Err(AgentError::fault("extension", "failed")),
+    )
+    .unwrap();
     let main = TimelineKey {
         session_id: "session".into(),
         branch_id: "main".into(),
@@ -253,9 +237,14 @@ async fn before_pipeline_is_atomic_and_branch_snapshots_share_only_fixed_prefix(
     let changed = timeline.append(input("two")).unwrap();
     assert_eq!(changed.kind, input("two changed").kind);
     assert_eq!(store.trace(&main, 2).await.unwrap().unwrap().steps.len(), 1);
-    let unchanged = timeline
-        .before(&ctx, "identity", &["input/message"], Ok)
-        .unwrap();
+    let unchanged = dim_agent_runtime::testing::timeline_before(
+        &timeline,
+        &ctx,
+        "identity",
+        &["input/message"],
+        Ok,
+    )
+    .unwrap();
     let traced = timeline.append(input("trace")).unwrap();
     let trace = store.trace(&main, traced.sequence).await.unwrap().unwrap();
     let handlers: Vec<_> = trace
@@ -318,7 +307,7 @@ async fn history_has_no_byte_quota_and_atomic_cuts_stay_fixed() {
     let large = "x".repeat(2 * 1024 * 1024);
     timeline.append(input(&large)).unwrap();
     let batch = timeline
-        .append_batch_registered(vec![input("first"), input("second")], |_| Ok(()))
+        .append_batch(vec![input("first"), input("second")])
         .unwrap();
     assert_eq!(timeline.sequence(), 3);
     assert!(matches!(
@@ -371,28 +360,32 @@ async fn before_can_read_history_and_rejects_nested_append() {
     );
     timeline.append(input("existing")).unwrap();
     let reader = timeline.clone();
-    let _hook = timeline
-        .before(&ctx, "history-reader", &["input/message"], move |draft| {
+    let _hook = dim_agent_runtime::testing::timeline_before(
+        &timeline,
+        &ctx,
+        "history-reader",
+        &["input/message"],
+        move |draft| {
             assert_eq!(reader.sequence(), 1);
             assert!(reader.append(input("recursive")).is_err());
             Ok(draft)
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     let event = timeline.append(input("second")).unwrap();
     assert_eq!(event.sequence, 2);
     assert_eq!(timeline.sequence(), 2);
 }
 
 #[tokio::test]
-async fn failed_registration_commits_nothing() {
+async fn a_write_at_a_moved_head_commits_nothing() {
     let store = Arc::new(MemoryTimelineStore::default());
     store
         .create_session("session", &SessionConfig::default())
         .await
         .unwrap();
-    let ctx = Ctx::root().unwrap();
     let timeline = Timeline::new(
-        ctx.clone(),
+        Ctx::root().unwrap(),
         TimelineKey {
             session_id: "session".into(),
             branch_id: "main".into(),
@@ -401,24 +394,56 @@ async fn failed_registration_commits_nothing() {
         store.clone(),
     );
     timeline.append(input("existing")).unwrap();
-    let registered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let seen = registered.clone();
-    let error = timeline
-        .append_registered(input("rejected"), |event| {
-            seen.store(
-                event.sequence.try_into().unwrap(),
-                std::sync::atomic::Ordering::SeqCst,
-            );
-            Err(AgentError::InvalidInput("registration rejected".into()))
-        })
-        .unwrap_err();
-    assert!(matches!(error, AgentError::InvalidInput(_)));
-    assert_eq!(registered.load(std::sync::atomic::Ordering::SeqCst), 2);
-    assert_eq!(timeline.sequence(), 1);
-    let event = timeline
-        .append_registered(input("accepted"), |_| Ok(()))
+    let moved = timeline.append_at(0, vec![input("rejected")]).unwrap();
+    assert!(moved.is_none(), "the head moved past 0");
+    assert_eq!((timeline.committed(), timeline.sequence()), (1, 1));
+    let written = timeline
+        .append_at(1, vec![input("accepted"), input("second")])
+        .unwrap()
+        .expect("the head is still 1");
+    assert_eq!(
+        written
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        [2, 3]
+    );
+    assert_eq!(timeline.sequence(), 3);
+}
+
+#[tokio::test]
+async fn an_allocated_but_unpublished_batch_moves_the_head() {
+    let store = Arc::new(ControlledFailureStore::default());
+    store
+        .create_session("session", &SessionConfig::default())
+        .await
         .unwrap();
-    assert_eq!(event.sequence, 2);
+    let timeline = Timeline::new(
+        Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: "session".into(),
+            branch_id: "main".into(),
+        },
+        vec![],
+        store.clone(),
+    );
+    timeline.append(input("published")).unwrap();
+    *store.mode.lock().unwrap() = AppendBehavior::Hold(None);
+    timeline.append(input("publishing")).unwrap();
+    assert_eq!((timeline.sequence(), timeline.committed()), (1, 2));
+    assert!(
+        timeline
+            .append_at(1, vec![input("judged at 1")])
+            .unwrap()
+            .is_none(),
+        "a write judged at the published head is refused while another batch is publishing"
+    );
+    let callback = match &mut *store.mode.lock().unwrap() {
+        AppendBehavior::Hold(slot) => slot.take().expect("held publish callback"),
+        _ => unreachable!(),
+    };
+    *store.mode.lock().unwrap() = AppendBehavior::Pass;
+    callback(Ok(()));
     assert_eq!(timeline.sequence(), 2);
 }
 
@@ -439,11 +464,14 @@ async fn panicking_before_keeps_the_original_fact_and_the_branch_usable() {
         vec![],
         store,
     );
-    let _hook = timeline
-        .before(&ctx, "panicking-before", &["input/message"], |_| {
-            panic!("injected before panic")
-        })
-        .unwrap();
+    let _hook = dim_agent_runtime::testing::timeline_before(
+        &timeline,
+        &ctx,
+        "panicking-before",
+        &["input/message"],
+        |_| panic!("injected before panic"),
+    )
+    .unwrap();
     let original = input("original");
     let first = timeline.append(original.clone()).unwrap();
     assert_eq!(
@@ -551,8 +579,12 @@ async fn closing_scope_commits_the_original_event_without_before() {
         vec![],
         store.clone(),
     );
-    let _hook = timeline
-        .before(&ctx, "change", &["input/message"], |mut draft| {
+    let _hook = dim_agent_runtime::testing::timeline_before(
+        &timeline,
+        &ctx,
+        "change",
+        &["input/message"],
+        |mut draft| {
             if let EventKind::InputMessage(data) = &mut draft.kind {
                 let ContentBlock::Text { text } =
                     &mut data.user.as_mut().expect("text input").content[0]
@@ -562,8 +594,9 @@ async fn closing_scope_commits_the_original_event_without_before() {
                 text.push_str(" changed");
             }
             Ok(draft)
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     let closing = ctx.shutdown();
     let event = timeline.append(input("late")).unwrap();
     assert_eq!(event.kind, input("late").kind);
@@ -601,15 +634,20 @@ async fn before_keys_accept_a_domain_wildcard() {
         store,
     );
     assert!(matches!(
-        timeline.before(&ctx, "bad", &["input/*/x"], Ok),
+        dim_agent_runtime::testing::timeline_before(&timeline, &ctx, "bad", &["input/*/x"], Ok),
         Err(AgentError::InvalidInput(_))
     ));
-    let _hook = timeline
-        .before(&ctx, "domain", &["input/*"], |mut draft| {
+    let _hook = dim_agent_runtime::testing::timeline_before(
+        &timeline,
+        &ctx,
+        "domain",
+        &["input/*"],
+        |mut draft| {
             draft.tags = Some(vec!["seen".into()]);
             Ok(draft)
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     let input = timeline.append(input("tagged")).unwrap();
     assert_eq!(input.tags, Some(vec!["seen".into()]));
     let other = timeline
@@ -625,7 +663,7 @@ async fn before_keys_accept_a_domain_wildcard() {
 }
 
 #[tokio::test]
-async fn a_checkpoint_selection_decodes_one_anchor_event() {
+async fn a_snapshot_read_reads_its_anchor_event_alone() {
     let store = Arc::new(Reads::default());
     store
         .memory
@@ -638,11 +676,10 @@ async fn a_checkpoint_selection_decodes_one_anchor_event() {
     };
     let writer = Timeline::new(Ctx::root().unwrap(), key.clone(), vec![], store.clone());
     writer
-        .append_batch_registered(
+        .append_batch(
             (1..=50)
                 .map(|index| input(&format!("prefix {index}")))
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     let anchor = writer.append(input("anchor")).unwrap();
@@ -656,11 +693,10 @@ async fn a_checkpoint_selection_decodes_one_anchor_event() {
         .await
         .unwrap();
     writer
-        .append_batch_registered(
+        .append_batch(
             (1..=1000)
                 .map(|index| input(&format!("tail {index}")))
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     let reader = Timeline::restore(Ctx::root().unwrap(), key, vec![], store.clone())
@@ -669,11 +705,11 @@ async fn a_checkpoint_selection_decodes_one_anchor_event() {
     let through = reader.committed();
     assert_eq!(through, 1051);
     store.queries.lock().unwrap().clear();
-    let checkpoint = reader
-        .checkpoint(through, "test/anchor", checkpoint_resume)
+    let anchored = reader
+        .snapshot("main".into(), through, "test/anchor".into())
         .await
         .unwrap();
-    assert!(checkpoint.is_some());
+    assert!(anchored.is_some());
     assert_eq!(
         store.queries.lock().unwrap().first().cloned(),
         Some(("main".into(), 51, 51)),
@@ -682,7 +718,7 @@ async fn a_checkpoint_selection_decodes_one_anchor_event() {
 }
 
 #[tokio::test]
-async fn a_checkpoint_anchored_in_the_hot_window_is_used() {
+async fn a_snapshot_anchored_in_the_hot_window_is_used() {
     let store = Arc::new(Reads::default());
     store
         .memory
@@ -695,11 +731,10 @@ async fn a_checkpoint_anchored_in_the_hot_window_is_used() {
     };
     let writer = Timeline::new(Ctx::root().unwrap(), key.clone(), vec![], store.clone());
     writer
-        .append_batch_registered(
+        .append_batch(
             (1..=50)
                 .map(|index| input(&format!("prefix {index}")))
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     let branch = Timeline::restore(Ctx::root().unwrap(), key, vec![], store.clone())
@@ -716,21 +751,20 @@ async fn a_checkpoint_anchored_in_the_hot_window_is_used() {
         .await
         .unwrap();
     branch
-        .append_batch_registered(
+        .append_batch(
             (1..=1000)
                 .map(|index| input(&format!("tail {index}")))
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     let through = branch.committed();
     assert_eq!(through, 1051);
     store.queries.lock().unwrap().clear();
-    let checkpoint = branch
-        .checkpoint(through, "test/anchor", checkpoint_resume)
+    let anchored = branch
+        .snapshot("main".into(), through, "test/anchor".into())
         .await
         .unwrap();
-    assert!(checkpoint.is_some(), "the checkpoint is used");
+    assert!(anchored.is_some(), "the snapshot is used");
     assert!(
         store
             .queries
@@ -743,7 +777,7 @@ async fn a_checkpoint_anchored_in_the_hot_window_is_used() {
 }
 
 #[tokio::test]
-async fn a_checkpoint_anchored_inside_an_atomic_batch_is_still_used() {
+async fn a_snapshot_anchored_inside_an_atomic_batch_is_still_used() {
     let store = Arc::new(Reads::default());
     store
         .memory
@@ -756,15 +790,14 @@ async fn a_checkpoint_anchored_inside_an_atomic_batch_is_still_used() {
     };
     let writer = Timeline::new(Ctx::root().unwrap(), key.clone(), vec![], store.clone());
     writer
-        .append_batch_registered(
+        .append_batch(
             (1..=50)
                 .map(|index| input(&format!("prefix {index}")))
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     let batch = writer
-        .append_batch_registered(vec![input("anchor"), input("after")], |_| Ok(()))
+        .append_batch(vec![input("anchor"), input("after")])
         .unwrap();
     writer
         .save_snapshot(RecoverySnapshot {
@@ -779,12 +812,12 @@ async fn a_checkpoint_anchored_inside_an_atomic_batch_is_still_used() {
         .await
         .unwrap();
     store.queries.lock().unwrap().clear();
-    let checkpoint = reader
-        .checkpoint(52, "test/anchor", checkpoint_resume)
+    let anchored = reader
+        .snapshot("main".into(), 52, "test/anchor".into())
         .await
         .unwrap()
-        .expect("a mid-batch anchor still selects its checkpoint");
-    assert_eq!(checkpoint.resume.sequence, 40);
+        .expect("a mid-batch anchor still selects its snapshot");
+    assert_eq!(anchored.anchor.id, batch[0].id);
     assert_eq!(
         store.queries.lock().unwrap().first().cloned(),
         Some(("main".into(), 51, 51)),
@@ -809,11 +842,10 @@ async fn a_first_event_anchor_inside_an_atomic_batch_is_read_alone() {
         vec![],
         store.clone(),
     );
-    main.append_batch_registered(
+    main.append_batch(
         (1..=50)
             .map(|index| input(&format!("prefix {index}")))
             .collect(),
-        |_| Ok(()),
     )
     .unwrap();
     main.append(branch_create("child", 50)).unwrap();
@@ -828,7 +860,7 @@ async fn a_first_event_anchor_inside_an_atomic_batch_is_read_alone() {
         store.clone(),
     );
     let batch = child
-        .append_batch_registered(vec![input("anchor"), input("after")], |_| Ok(()))
+        .append_batch(vec![input("anchor"), input("after")])
         .unwrap();
     child
         .save_snapshot(RecoverySnapshot {
@@ -840,11 +872,10 @@ async fn a_first_event_anchor_inside_an_atomic_batch_is_read_alone() {
         .await
         .unwrap();
     child
-        .append_batch_registered(
+        .append_batch(
             (1..=1000)
                 .map(|index| input(&format!("tail {index}")))
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     let reader = Timeline::restore(
@@ -858,189 +889,17 @@ async fn a_first_event_anchor_inside_an_atomic_batch_is_read_alone() {
     let through = reader.committed();
     assert_eq!((batch[0].sequence, through), (1, 1002));
     store.queries.lock().unwrap().clear();
-    let checkpoint = reader
-        .checkpoint(through, "test/anchor", checkpoint_resume)
+    let anchored = reader
+        .snapshot("child".into(), through, "test/anchor".into())
         .await
         .unwrap()
-        .expect("a first-event anchor still selects its checkpoint");
-    assert_eq!(
-        checkpoint.resume.sequence, 1,
-        "the resume is the ancestor's"
-    );
+        .expect("a first-event anchor still selects its snapshot");
+    assert_eq!(anchored.anchor.id, batch[0].id);
     assert_eq!(
         store.queries.lock().unwrap().first().cloned(),
         Some(("child".into(), 1, 1)),
         "the anchor check reads the anchor event alone"
     );
-}
-
-#[tokio::test]
-async fn a_checkpoint_resumes_at_the_event_its_id_names() {
-    let store = Arc::new(Reads::default());
-    store
-        .memory
-        .create_session("session", &SessionConfig::default())
-        .await
-        .unwrap();
-    let key = TimelineKey {
-        session_id: "session".into(),
-        branch_id: "main".into(),
-    };
-    let writer = Timeline::new(Ctx::root().unwrap(), key.clone(), vec![], store.clone());
-    let prefix = writer
-        .append_batch_registered(
-            (1..=50)
-                .map(|index| input(&format!("prefix {index}")))
-                .collect(),
-            |_| Ok(()),
-        )
-        .unwrap();
-    let resume = prefix[39].clone();
-    let anchor = writer.append(input("anchor")).unwrap();
-    writer
-        .save_snapshot(RecoverySnapshot {
-            sequence: anchor.sequence,
-            event_id: anchor.id.clone(),
-            interpreter: "test/anchor".into(),
-            state: format!("{}:1", resume.id),
-        })
-        .await
-        .unwrap();
-    writer
-        .append_batch_registered(
-            (1..=1000)
-                .map(|index| input(&format!("tail {index}")))
-                .collect(),
-            |_| Ok(()),
-        )
-        .unwrap();
-    let reader = Timeline::restore(Ctx::root().unwrap(), key, vec![], store.clone())
-        .await
-        .unwrap();
-    let through = reader.committed();
-    let checkpoint = reader
-        .checkpoint(through, "test/anchor", checkpoint_resume_by_id)
-        .await
-        .unwrap()
-        .expect("the checkpoint is usable");
-    assert_eq!(
-        (
-            checkpoint.resume.event_id.as_str(),
-            checkpoint.resume.sequence
-        ),
-        (resume.id.as_str(), resume.sequence),
-        "the resume event the id names is resolved, not the stored position"
-    );
-    store.queries.lock().unwrap().clear();
-    let historical = reader
-        .checkpoint(anchor.sequence, "test/anchor", checkpoint_resume_by_id)
-        .await
-        .unwrap()
-        .expect("historical checkpoint");
-    assert_eq!(historical.resume.sequence, resume.sequence);
-    assert!(
-        store
-            .queries
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(_, _, query_through)| *query_through <= anchor.sequence),
-        "historical checkpoint resume lookup must stay bounded by through"
-    );
-}
-
-#[tokio::test]
-async fn checkpoint_at_unpublished_through_bounds_resume_lookup_to_published_head() {
-    let store = Arc::new(ControlledFailureStore::default());
-    store
-        .create_session("checkpoint-tail", &SessionConfig::default())
-        .await
-        .unwrap();
-    let key = TimelineKey {
-        session_id: "checkpoint-tail".into(),
-        branch_id: "main".into(),
-    };
-    let timeline = Timeline::new(Ctx::root().unwrap(), key, vec![], store.clone());
-    let resume = timeline.append(input("resume")).unwrap();
-    let anchor = timeline.append(input("anchor")).unwrap();
-    timeline
-        .save_snapshot(RecoverySnapshot {
-            sequence: anchor.sequence,
-            event_id: anchor.id.clone(),
-            interpreter: "test/anchor".into(),
-            state: format!("{}:1", resume.id),
-        })
-        .await
-        .unwrap();
-    *store.mode.lock().unwrap() = AppendBehavior::Hold(None);
-    let pending = timeline.append(input("unpublished")).unwrap();
-    assert_eq!(timeline.sequence(), anchor.sequence);
-    assert_eq!(timeline.committed(), pending.sequence);
-
-    let checkpoint = timeline
-        .checkpoint(pending.sequence, "test/anchor", checkpoint_resume_by_id)
-        .await
-        .unwrap()
-        .expect("checkpoint remains usable while newer events are publishing");
-    assert_eq!(checkpoint.resume.event_id, resume.id);
-    assert_eq!(checkpoint.resume.sequence, resume.sequence);
-
-    let callback = match &mut *store.mode.lock().unwrap() {
-        AppendBehavior::Hold(slot) => slot.take().expect("held publish callback"),
-        _ => unreachable!(),
-    };
-    callback(Ok(()));
-}
-
-#[tokio::test]
-async fn a_resume_id_the_store_does_not_hold_keeps_the_recorded_position() {
-    let store = Arc::new(Reads::default());
-    store
-        .memory
-        .create_session("session", &SessionConfig::default())
-        .await
-        .unwrap();
-    let key = TimelineKey {
-        session_id: "session".into(),
-        branch_id: "main".into(),
-    };
-    let writer = Timeline::new(Ctx::root().unwrap(), key.clone(), vec![], store.clone());
-    writer
-        .append_batch_registered(
-            (1..=50)
-                .map(|index| input(&format!("prefix {index}")))
-                .collect(),
-            |_| Ok(()),
-        )
-        .unwrap();
-    let anchor = writer.append(input("anchor")).unwrap();
-    writer
-        .save_snapshot(RecoverySnapshot {
-            sequence: anchor.sequence,
-            event_id: anchor.id.clone(),
-            interpreter: "test/anchor".into(),
-            state: "missing:40".into(),
-        })
-        .await
-        .unwrap();
-    writer
-        .append_batch_registered(
-            (1..=1000)
-                .map(|index| input(&format!("tail {index}")))
-                .collect(),
-            |_| Ok(()),
-        )
-        .unwrap();
-    let reader = Timeline::restore(Ctx::root().unwrap(), key, vec![], store.clone())
-        .await
-        .unwrap();
-    let through = reader.committed();
-    let checkpoint = reader
-        .checkpoint(through, "test/anchor", checkpoint_resume_by_id)
-        .await
-        .unwrap()
-        .expect("the checkpoint is usable");
-    assert_eq!(checkpoint.resume.sequence, 40);
 }
 
 fn branch_create(branch: &str, at: u64) -> EventDraft {
@@ -1120,14 +979,11 @@ async fn batched_timeline() -> Timeline {
         timeline.append(input(id).with_id(id)).unwrap();
     }
     timeline
-        .append_batch_registered(
-            vec![
-                input("a").with_id("main-3"),
-                input("b").with_id("main-4"),
-                input("c").with_id("main-5"),
-            ],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            input("a").with_id("main-3"),
+            input("b").with_id("main-4"),
+            input("c").with_id("main-5"),
+        ])
         .unwrap();
     for id in ["main-6", "main-7"] {
         timeline.append(input(id).with_id(id)).unwrap();

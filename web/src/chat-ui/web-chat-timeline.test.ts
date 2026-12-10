@@ -193,6 +193,52 @@ describe("WebChatTimeline", () => {
     expect(tool.textContent).toContain("cargo test -p dim-cli --lib")
   })
 
+  it("leads a titled program card with its title instead of the run label", async () => {
+    const events = [
+      event(1, { kind: "input", text: "read the manifest", content: [{ type: "text", text: "read the manifest" }], blocks: [] }),
+      event(2, { kind: "tool-use", requestId: "r1", callId: "call-1", name: "codemode", input: { code: "return 1", title: "Read the manifest" } }),
+      event(3, { kind: "tool-completed", requestId: "r1", callId: "call-1", result: { text: "ok", isError: false } }),
+      event(4, { kind: "turn-end", outcome: "completed" }),
+    ]
+    const root = mount(project(events).rows, vi.fn())
+    await settle()
+
+    root.querySelector<HTMLButtonElement>("[data-testid='timeline-work-summary'] button")?.click()
+    await settle()
+    const summary = root.querySelector<HTMLElement>("[data-testid='timeline-tool-summary']")!
+    expect(summary.textContent?.trim()).toBe("Read the manifest")
+    expect(summary.getAttribute("title")).toBe("Read the manifest")
+  })
+
+  it("names a delegation after the Agent and then its task title", async () => {
+    const events = [
+      event(1, { kind: "input", text: "fix the login bug", content: [{ type: "text", text: "fix the login bug" }], blocks: [] }),
+      event(2, {
+        kind: "tool-use",
+        requestId: "r1",
+        callId: "call-1",
+        name: "agent",
+        input: {
+          action: "request",
+          title: "Fix the login bug",
+          profile: { name: "Reviewer", description: "Reviews changes" },
+          prompt: "Check the diff",
+        },
+      }),
+      event(3, { kind: "tool-completed", requestId: "r1", callId: "call-1", result: { text: "looks good", isError: false } }),
+      event(4, { kind: "turn-end", outcome: "completed" }),
+    ]
+    const root = mount(project(events).rows, vi.fn())
+    await settle()
+
+    root.querySelector<HTMLButtonElement>("[data-testid='timeline-work-summary'] button")?.click()
+    await settle()
+    const summary = root.querySelector<HTMLElement>("[data-testid='timeline-tool-summary']")!
+    expect(summary.querySelector("[data-testid='timeline-tool-summary-label']")?.textContent).toBe("Reviewer")
+    expect(summary.querySelector("[data-testid='timeline-tool-primary-parameter']")?.textContent).toBe("Fix the login bug")
+    expect(summary.getAttribute("title")).toBe("Reviewer Fix the login bug")
+  })
+
   it("renders a saved wakeup call, result and delivered reminder after retirement", async () => {
     const marker = '<dim-scheduler kind="wakeup">w1</dim-scheduler>'
     const page = readHistory({ through: 3, nextAfter: 3, done: true, events: [
