@@ -1,3 +1,4 @@
+use crate::close::{CloseReason, CloseRecorder};
 use crate::outbound::MAX_FRAME_BYTES;
 use crate::session_tree::{default_line, ended_head, lines};
 use crate::{
@@ -44,8 +45,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, RwLock, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 use subscription::Attachment;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
@@ -128,6 +130,10 @@ pub(crate) enum Writer {
     #[cfg(any(unix, windows))]
     Local(WriteHalf<LocalStream>),
     Ws(SplitSink<WebSocket, Message>),
+    #[cfg(test)]
+    Failing(io::ErrorKind),
+    #[cfg(test)]
+    Stalled,
 }
 
 impl Reader {
@@ -193,6 +199,10 @@ impl Writer {
                 ))
                 .await
                 .map_err(io::Error::other),
+            #[cfg(test)]
+            Self::Failing(kind) => Err(io::Error::from(*kind)),
+            #[cfg(test)]
+            Self::Stalled => std::future::pending().await,
         }
     }
 }
@@ -207,6 +217,8 @@ pub(crate) struct Connection {
     hub: Arc<ConnectionHub>,
     pub(crate) closed: CancellationToken,
     pub(crate) sender: Sender,
+    close: CloseRecorder,
+    finished: AtomicBool,
     shutdown_reply: Mutex<Option<RequestId>>,
     ids: Mutex<HashMap<RequestId, Option<CancellationToken>>>,
     attachments: Mutex<HashMap<String, Attachment>>,
@@ -261,7 +273,7 @@ impl DirectConnection {
             .hold(Outbound::message(method.to_owned(), params))
             .map_err(|admission| match admission {
                 Admission::TooLarge => NotifyError::TooLarge,
-                Admission::Full => NotifyError::Gone,
+                Admission::Full { .. } | Admission::Closed => NotifyError::Gone,
             })
     }
     fn write(&self, frame: Frame) -> Result<(), NotifyError> {
@@ -368,7 +380,8 @@ impl Connection {
         closing: CancellationToken,
     ) -> (Arc<Self>, tokio::sync::mpsc::UnboundedReceiver<Frame>) {
         let closed = closing.child_token();
-        let (sender, receiver) = Sender::new(closed.clone());
+        let close = CloseRecorder::default();
+        let (sender, receiver) = Sender::new(closed.clone(), close.clone());
         let connection = Arc::new(Self {
             id: uuid::Uuid::new_v4().to_string(),
             version: OnceLock::new(),
@@ -378,6 +391,8 @@ impl Connection {
             entry,
             closed,
             sender,
+            close,
+            finished: AtomicBool::new(false),
             shutdown_reply: Mutex::new(None),
             hub,
             ids: Mutex::new(HashMap::new()),
@@ -397,34 +412,19 @@ impl Connection {
     async fn run(
         self: Arc<Self>,
         mut reader: Reader,
-        mut writer: Writer,
-        mut outbound: tokio::sync::mpsc::UnboundedReceiver<Frame>,
+        writer: Writer,
+        outbound: tokio::sync::mpsc::UnboundedReceiver<Frame>,
     ) {
         let local = self.entry == Entry::Local;
         let closed = self.closed.clone();
         let timeout = self.hub.config().write_timeout;
-        let writer_task = tokio::spawn(async move {
-            loop {
-                let mut frame = tokio::select! {
-                    biased;
-                    _ = closed.cancelled() => break,
-                    frame = outbound.recv() => match frame {
-                        Some(frame) => frame,
-                        None => break,
-                    },
-                };
-                let bytes = std::mem::take(&mut frame.bytes);
-                let result = tokio::time::timeout(timeout, writer.write(bytes)).await;
-                if !matches!(result, Ok(Ok(()))) {
-                    closed.cancel();
-                    return None;
-                }
-                if let Some(ack) = frame.written.take() {
-                    let _ = ack.send(());
-                }
-            }
-            Some(writer)
-        });
+        let writer_task = tokio::spawn(Self::write_loop(
+            closed.clone(),
+            timeout,
+            self.close.clone(),
+            outbound,
+            writer,
+        ));
         let deadline = tokio::time::Instant::now() + self.hub.config().hello_timeout;
         let mut hello = false;
         let mut first_operation = true;
@@ -432,8 +432,21 @@ impl Connection {
             let frame = tokio::select! {
                 biased;
                 _=self.closed.cancelled()=>break,
-                _=tokio::time::sleep_until(deadline),if !hello=>break,
-                result=reader.next()=>match result{Ok(Some(frame))=>frame,_=>break},
+                _=tokio::time::sleep_until(deadline),if !hello=>{
+                    self.close.record(CloseReason::HelloTimeout);
+                    break;
+                },
+                result=reader.next()=>match result{
+                    Ok(Some(frame))=>frame,
+                    Ok(None)=>{
+                        self.close.record(CloseReason::ReadEof);
+                        break;
+                    }
+                    Err(error)=>{
+                        self.close.record(CloseReason::ReadError{kind:error.kind()});
+                        break;
+                    }
+                },
             };
             let request = match decode(&frame) {
                 Ok(request) => request,
@@ -459,6 +472,7 @@ impl Connection {
                         let _admitted = match self.hub.admit() {
                             Ok(admitted) => admitted,
                             Err(error) => {
+                                self.close.record(CloseReason::ServerStopping);
                                 let _ = self
                                     .sender
                                     .send(Outbound::result(request.id, Err(error)), false);
@@ -677,7 +691,10 @@ impl Connection {
                         self.features.set(params.features).expect("first handshake");
                         hello = true;
                     }
-                    Call::Hello(_) => {
+                    Call::Hello(params) => {
+                        self.close.record(CloseReason::UnsupportedProtocol {
+                            requested: params.protocol_version,
+                        });
                         if let Ok(Some(ack)) = self.sender.send(
                             Outbound::result(
                                 request.id,
@@ -727,6 +744,7 @@ impl Connection {
                 {
                     let _ = tokio::time::timeout(timeout, written).await;
                 }
+                self.close.record(CloseReason::UploadComplete);
                 break;
             } else if !crate::control::is_ready(&self.hub.control) {
                 let _ = self.sender.send(
@@ -744,6 +762,10 @@ impl Connection {
                 }
             }
         }
+        if self.hub.closing.is_cancelled() {
+            self.close.record(CloseReason::HubShutdown);
+        }
+        self.close.record(CloseReason::Cancelled);
         self.finish().await;
         let mut writer = writer_task.await.unwrap_or_default();
         if let Some(id) = self.shutdown_reply.lock().expect("shutdown reply").take() {
@@ -767,6 +789,42 @@ impl Connection {
                 }
             });
         }
+    }
+    async fn write_loop(
+        closed: CancellationToken,
+        timeout: Duration,
+        close: CloseRecorder,
+        mut outbound: tokio::sync::mpsc::UnboundedReceiver<Frame>,
+        mut writer: Writer,
+    ) -> Option<Writer> {
+        loop {
+            let mut frame = tokio::select! {
+                biased;
+                _ = closed.cancelled() => break,
+                frame = outbound.recv() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            };
+            let bytes = std::mem::take(&mut frame.bytes);
+            match tokio::time::timeout(timeout, writer.write(bytes)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    close.record(CloseReason::WriteError { kind: error.kind() });
+                    closed.cancel();
+                    return None;
+                }
+                Err(_) => {
+                    close.record(CloseReason::WriteTimeout);
+                    closed.cancel();
+                    return None;
+                }
+            }
+            if let Some(ack) = frame.written.take() {
+                let _ = ack.send(());
+            }
+        }
+        Some(writer)
     }
     fn is_attached(&self, id: &str) -> bool {
         self.attachments
@@ -818,7 +876,25 @@ impl Connection {
             .and_then(|identity| identity.label.clone())
     }
     async fn finish(&self) {
+        if self.finished.swap(true, Ordering::SeqCst) {
+            return;
+        }
         self.closed.cancel();
+        let attached_sessions = self.attachments.lock().expect("attachments").len();
+        let reason = self.close.take().unwrap_or(CloseReason::Cancelled);
+        let instance_changed = matches!(reason, CloseReason::ServerInstanceChanged);
+        let channel = self.channel();
+        let client = self.label().unwrap_or_else(|| "unknown".to_owned());
+        tracing::warn!(
+            connection_id = %self.id,
+            entry = ?self.entry,
+            channel = channel.as_str(),
+            %client,
+            attached_sessions,
+            instance_changed,
+            reason = %reason,
+            "App Server connection closed",
+        );
         let _ = self
             .hub
             .with_rpc(|rpc| rpc.callers.close_connection(&self.id));
@@ -2573,6 +2649,7 @@ impl ConnectionHub {
                 .get()
                 .is_some_and(|instance| *instance != rpc.index.server_instance_id())
             {
+                connection.close.record(CloseReason::ServerInstanceChanged);
                 connection.closed.cancel();
             }
         }
@@ -3976,5 +4053,68 @@ impl DynPlugin for CallChannelPlugin {
             ctx.provide_as::<Callers>(callers)?;
             Ok(Effect::Done)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    fn admitted(
+        closed: &CancellationToken,
+        close: &CloseRecorder,
+    ) -> (Sender, Frame, mpsc::UnboundedReceiver<Frame>) {
+        let (sender, outbound) = Sender::new(closed.clone(), close.clone());
+        let frame = sender
+            .hold(Outbound::message(
+                "probe".to_owned(),
+                serde_json::Map::new(),
+            ))
+            .expect("an admitted frame");
+        (sender, frame, outbound)
+    }
+
+    #[tokio::test]
+    async fn a_writer_failure_records_the_error_kind_once() {
+        let closed = CancellationToken::new();
+        let close = CloseRecorder::default();
+        let (sender, frame, outbound) = admitted(&closed, &close);
+        sender.push(frame);
+        let writer = Connection::write_loop(
+            closed.clone(),
+            Duration::from_secs(1),
+            close.clone(),
+            outbound,
+            Writer::Failing(io::ErrorKind::BrokenPipe),
+        )
+        .await;
+        assert!(writer.is_none());
+        assert!(closed.is_cancelled());
+        assert_eq!(
+            close.take(),
+            Some(CloseReason::WriteError {
+                kind: io::ErrorKind::BrokenPipe,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_writer_records_the_timeout_once() {
+        let closed = CancellationToken::new();
+        let close = CloseRecorder::default();
+        let (sender, frame, outbound) = admitted(&closed, &close);
+        sender.push(frame);
+        let writer = Connection::write_loop(
+            closed.clone(),
+            Duration::from_millis(10),
+            close.clone(),
+            outbound,
+            Writer::Stalled,
+        )
+        .await;
+        assert!(writer.is_none());
+        assert!(closed.is_cancelled());
+        assert_eq!(close.take(), Some(CloseReason::WriteTimeout));
     }
 }

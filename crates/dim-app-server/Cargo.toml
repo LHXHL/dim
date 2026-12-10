@@ -11,6 +11,10 @@ name = "transport_flow"
 path = "tests/transport_flow.rs"
 
 [[test]]
+name = "close_reasons_flow"
+path = "tests/close_reasons_flow.rs"
+
+[[test]]
 name = "provider_memory_flow"
 path = "tests/provider_memory_flow.rs"
 
