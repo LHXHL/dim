@@ -10,6 +10,7 @@ use dim_agent_capabilities::{
         ResolveContextModel, StrategyDiagnostics, StrategyOutcome, ToolDriver,
         ToolExecutionContext, ToolHost,
     },
+    methods::SessionMethods,
     timeline_tree::{BranchToolConfig, SessionTreeExt, TimelineTree, TreeTestExt},
     tool_registry::ToolRegistry,
     wait::Wait,
@@ -1767,6 +1768,127 @@ async fn a_restore_settles_a_stored_ends_inputs_before_its_result() {
         &ended.kind,
         EventKind::BranchEnded(data) if data.end_event == end.sequence
     ));
+    soon(agent.close()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_keeps_pending_facts_on_a_line_its_parent_already_ended() {
+    let store = Arc::new(MemoryTimelineStore::default());
+    store
+        .create_session("saved", &SessionConfig::default())
+        .await
+        .unwrap();
+    let root = || rutis::Ctx::root().unwrap();
+    let key = |branch: &str| TimelineKey {
+        session_id: "saved".into(),
+        branch_id: branch.into(),
+    };
+    let source = options("ended before the upgrade").source;
+    let main = Timeline::new(root(), key("main"), vec![], store.clone());
+    let create = main
+        .append(
+            EventKind::BranchCreate(BranchCreateData {
+                at: BranchCreateAt::Create {},
+                source: source.clone(),
+                branch: "A".into(),
+                prompt: "ended before the upgrade".into(),
+                title: None,
+            })
+            .into(),
+        )
+        .unwrap();
+    let line = Timeline::new(
+        root(),
+        key("A"),
+        vec![("main".into(), create.sequence)],
+        store.clone(),
+    );
+    line.append(
+        EventKind::BranchStart(BranchStartData {
+            parent: Some("main".into()),
+            create_event: Some(create.sequence),
+        })
+        .into(),
+    )
+    .unwrap();
+    let input = line
+        .append(
+            EventKind::InputMessage(InputMessageData::text(
+                "work on the line",
+                Some(InputMode::Queue),
+            ))
+            .into(),
+        )
+        .unwrap();
+    line.append(
+        EventKind::InputApplied(InputAppliedData {
+            input_id: input.id.clone(),
+            mode: Some(InputMode::Queue),
+        })
+        .into(),
+    )
+    .unwrap();
+    let end = line
+        .append(
+            EventKind::BranchEnd(BranchEndData {
+                source: BranchSource::Host {
+                    operation_id: "op:end".into(),
+                },
+                ancestor: None,
+                final_message: None,
+            })
+            .into(),
+        )
+        .unwrap();
+    main.append(
+        EventKind::BranchEnded(BranchEndedData {
+            branch: "A".into(),
+            end_event: end.sequence,
+            source,
+            ancestor: None,
+        })
+        .into(),
+    )
+    .unwrap();
+    for timeline in [&line, &main] {
+        dim_agent_runtime::core::close_timeline(timeline)
+            .await
+            .unwrap();
+    }
+    let mut builder = builder(&Arc::new(Probe::default()));
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
+    soon(session.idle("main")).await.unwrap();
+    assert_eq!(session.ended_head("A"), Some(end.sequence));
+
+    let methods = session.session_service::<SessionMethods>().unwrap();
+    let reply = SessionMethods::call(
+        &methods,
+        "session.input.pending".into(),
+        serde_json::json!({"sessionId": "saved", "branchId": "A"}),
+        None,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap()
+    .reply
+    .await
+    .unwrap();
+    let inputs = reply["inputs"].as_array().expect("pending inputs");
+    assert_eq!(inputs.len(), 1, "{reply}");
+    assert_eq!(inputs[0]["inputId"], input.id);
+    assert_eq!(inputs[0]["applied"], serde_json::json!(true));
+    let events = line_events(&session, "A").await.unwrap();
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputDeleted(data) if data.input_id == input.id
+        )),
+        "a line ended before the upgrade keeps its stored facts"
+    );
     soon(agent.close()).await.unwrap();
 }
 
