@@ -3412,7 +3412,7 @@ impl RpcService {
                         .stop(
                             params
                                 .reason
-                                .unwrap_or_else(|| "User requested stop".into()),
+                                .unwrap_or_else(|| "User interrupted the run.".into()),
                         )
                         .await
                         .map_err(|error| {
