@@ -13013,3 +13013,263 @@ async fn bounded_model_query_adopts_only_providers_needed_for_page() {
     root.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[tokio::test]
+async fn deleting_a_builtin_override_restores_the_bundled_provider() {
+    let home = temp_home("provider-builtin-delete");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    let mut listing = provider
+        .management("deepseek".into(), None, &cancel)
+        .await
+        .unwrap();
+    let original = listing.providers.remove(0).info;
+    assert_eq!(original.source, "builtin");
+    assert_eq!(original.version, Some(1));
+    let default_base_url = BundledCatalog::load()
+        .unwrap()
+        .provider("deepseek")
+        .unwrap()
+        .default_base_url
+        .unwrap();
+    let edited = provider
+        .update(
+            "deepseek".into(),
+            original.version.unwrap(),
+            serde_json::from_value(json!({
+                "baseUrl": "http://127.0.0.1:9/v1",
+                "credential": {"action": "set", "value": "wrong-key"},
+                "enabled": true
+            }))
+            .unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited.info.version, Some(2));
+    let catalog = provider
+        .catalog_for("deepseek".into(), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let model_id = catalog
+        .models
+        .iter()
+        .find(|model| model.unavailable_reason.is_none())
+        .expect("the bundled default has a selectable model")
+        .id
+        .clone();
+    let selection = provider
+        .select(
+            None,
+            ModelId {
+                provider_id: "deepseek".into(),
+                model_id: model_id.clone(),
+            },
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let grown = provider
+        .create_model(
+            "deepseek".into(),
+            edited.info.version.unwrap(),
+            model("temporary", 400),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let workspace = home.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    provider
+        .select(
+            Some(&workspace),
+            ModelId {
+                provider_id: "deepseek".into(),
+                model_id: "temporary".into(),
+            },
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let disabled = provider
+        .update(
+            "deepseek".into(),
+            grown.version,
+            serde_json::from_value(json!({"enabled": false})).unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    provider
+        .delete_static("deepseek".into(), disabled.info.version.unwrap(), &cancel)
+        .await
+        .unwrap();
+
+    let restored = provider
+        .management("deepseek".into(), None, &cancel)
+        .await
+        .unwrap();
+    let restored = &restored.providers[0].info;
+    assert_eq!(restored.version, Some(1));
+    assert_eq!(restored.enabled, Some(false));
+    assert_eq!(
+        restored.connection.as_ref().unwrap().base_url,
+        default_base_url
+    );
+    assert!(!restored.connection.as_ref().unwrap().credential_configured);
+    let kept = provider.selection(None, &cancel).await.unwrap().unwrap();
+    assert_eq!(kept.provider_id, "deepseek");
+    assert_eq!(kept.model_id, model_id);
+    assert_eq!(kept.version, selection.version);
+    assert!(
+        provider
+            .selection(Some(&workspace), &cancel)
+            .await
+            .unwrap()
+            .is_none(),
+        "a selection for a user model that the reset removed is gone"
+    );
+    {
+        let database = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
+        for table in [
+            "providers",
+            "provider_bundle",
+            "provider_models",
+            "provider_names",
+            "provider_model_state",
+            "provider_bases",
+            "provider_query_records",
+        ] {
+            let rows: u32 = database
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE provider_id=?1"),
+                    ["deepseek"],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows, 0, "{table} keeps no override row");
+        }
+        let selections: u32 = database
+            .query_row(
+                "SELECT count(*) FROM provider_selections WHERE provider_id=?1",
+                ["deepseek"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(selections, 1);
+    }
+
+    root.shutdown().await.unwrap();
+    let (restarted, reloaded) = provider_root(&home).await;
+    let reloaded = reloaded
+        .management("deepseek".into(), None, &cancel)
+        .await
+        .unwrap();
+    let reloaded = &reloaded.providers[0].info;
+    assert_eq!(reloaded.version, Some(1));
+    assert_eq!(reloaded.enabled, Some(false));
+    assert_eq!(
+        reloaded.connection.as_ref().unwrap().base_url,
+        default_base_url
+    );
+    restarted.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn deleting_a_pristine_builtin_provider_is_an_idempotent_reset() {
+    let home = temp_home("provider-builtin-idempotent");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    let before = provider
+        .management("openai".into(), None, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(before.providers[0].info.version, Some(1));
+    provider
+        .delete_static("openai".into(), 1, &cancel)
+        .await
+        .unwrap();
+    provider
+        .delete_static("openai".into(), 1, &cancel)
+        .await
+        .unwrap();
+    assert!(matches!(
+        provider.delete_static("openai".into(), 9, &cancel).await,
+        Err(ProviderError::Conflict(_))
+    ));
+    let after = provider
+        .management("openai".into(), None, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(after.providers[0].info.version, Some(1));
+    assert_eq!(after.providers[0].info.enabled, Some(false));
+    {
+        let database = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
+        for table in ["providers", "provider_bundle"] {
+            let rows: u32 = database
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE provider_id=?1"),
+                    ["openai"],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows, 0, "{table} stays empty");
+        }
+    }
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn deleting_a_custom_provider_still_removes_it_and_its_selection() {
+    let home = temp_home("provider-custom-delete");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    let created = provider
+        .create(
+            input(
+                PROVIDER_A,
+                "https://model.example/v1",
+                StaticAuth::Anonymous,
+                None,
+                "custom-delete",
+                100,
+            ),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    provider
+        .select(None, target(PROVIDER_A), None, &cancel)
+        .await
+        .unwrap();
+    provider
+        .delete_static(PROVIDER_A.into(), created.info.version.unwrap(), &cancel)
+        .await
+        .unwrap();
+    assert!(matches!(
+        provider.management(PROVIDER_A.into(), None, &cancel).await,
+        Err(ProviderError::NotFound)
+    ));
+    assert!(provider.selection(None, &cancel).await.unwrap().is_none());
+    {
+        let database = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
+        for table in ["providers", "provider_bundle", "provider_selections"] {
+            let rows: u32 = database
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE provider_id=?1"),
+                    [PROVIDER_A],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows, 0, "{table} keeps no custom provider row");
+        }
+    }
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

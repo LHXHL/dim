@@ -2316,7 +2316,7 @@ impl ProviderService {
                 db.run(move |connection| {
                     Ok((|| -> Result<_, ProviderError> {
                         let tx = connection.transaction()?;
-                        let mut record = persistence::static_read(
+                        let record = persistence::static_read(
                             &tx,
                             &provider_id,
                             persistence::Models::Header,
@@ -2326,18 +2326,35 @@ impl ProviderService {
                             return Err(ProviderError::Conflict("Provider version changed".into()));
                         }
                         if record.kind == StaticRecordKind::Builtin {
-                            record.enabled = false;
-                            record.version =
-                                record.version.checked_add(1).ok_or(ProviderError::Failed)?;
-                            let first_configuration = persistence::write_header(
-                                &tx,
-                                &provider_id,
-                                record.version,
-                                &serde_json::to_string(&record)?,
-                            )?;
-                            if first_configuration {
-                                persistence::admit_base(&tx, &provider_id, &record, &bundled)?;
+                            match bundled_seed_for(&bundled, &provider_id)? {
+                                Some(restored) => {
+                                    let models = serde_json::to_string(
+                                        &restored
+                                            .models
+                                            .iter()
+                                            .map(|model| model.model_id.as_str())
+                                            .collect::<Vec<_>>(),
+                                    )?;
+                                    tx.execute(
+                                        "DELETE FROM provider_selections WHERE provider_id=?1 AND model_id NOT IN (SELECT value FROM json_each(?2))",
+                                        params![provider_id, models],
+                                    )?;
+                                }
+                                None => {
+                                    tx.execute(
+                                        "DELETE FROM provider_selections WHERE provider_id=?1",
+                                        [&provider_id],
+                                    )?;
+                                }
                             }
+                            tx.execute(
+                                "DELETE FROM provider_bundle WHERE provider_id=?1",
+                                [&provider_id],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM providers WHERE provider_id=?1",
+                                [&provider_id],
+                            )?;
                         } else {
                             tx.execute(
                                 "DELETE FROM provider_selections WHERE provider_id=?1",
