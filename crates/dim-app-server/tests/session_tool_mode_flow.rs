@@ -287,7 +287,7 @@ async fn a_call_to_a_tool_not_offered_gets_an_error_result_and_the_turn_continue
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_third_unoffered_call_recovers_and_the_fourth_fails_the_turn() {
+async fn every_unoffered_call_recovers_without_failing_the_turn() {
     let home = Home::new();
     let server = launch_scripted(
         &home,
@@ -302,36 +302,29 @@ async fn the_third_unoffered_call_recovers_and_the_fourth_fails_the_turn() {
     let mut client = Client::connect(&server).await;
     let events = scripted_turn(&server, &mut client, &home, json!([])).await;
     let errors = error_results(&events);
-    for round in ["one", "two", "three"] {
+    for round in ["one", "two", "three", "four"] {
         assert!(
             errors
                 .iter()
                 .any(|text| text.contains(&format!("Unknown tool: invented_{round}"))),
             "{round}: {errors:?}"
         );
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::ToolCall(batch)
+                    if batch.calls.iter().any(|call| call.name == format!("invented_{round}"))
+            )),
+            "the {round} batch committed: {events:?}"
+        );
     }
-    let unexecuted = errors
-        .iter()
-        .filter(|text| text.contains("Tool was not executed"))
-        .count();
-    assert_eq!(unexecuted, 1, "{errors:?}");
     assert_eq!(errors.len(), 4, "{errors:?}");
     let outcome = turn_outcome(&events);
-    assert!(
-        outcome.contains("Too many calls to tools that were not offered"),
-        "{outcome}"
-    );
-    assert!(
-        events.iter().all(|event| !matches!(
-            &event.kind,
-            EventKind::ToolCall(batch) if batch.calls.iter().any(|call| call.name == "invented_four")
-        )),
-        "the fourth batch never committed: {events:?}"
-    );
+    assert!(outcome.starts_with("Completed"), "{outcome}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_mixed_batch_settles_valid_calls_and_counts_only_unoffered() {
+async fn a_mixed_batch_settles_valid_calls_and_unoffered_errors() {
     let home = Home::new();
     let server = launch_scripted(&home, ScriptedModel::calls(vec![vec!["echo", "invented"]])).await;
     let mut client = Client::connect(&server).await;
@@ -383,33 +376,17 @@ async fn a_call_to_the_former_minted_name_recovers_as_unoffered() {
     let mut client = Client::connect(&server).await;
     let events = scripted_turn(&server, &mut client, &home, json!([])).await;
     let errors = error_results(&events);
-    assert!(
-        errors
-            .iter()
-            .any(|text| text.contains(&format!("Unknown tool: {legacy}"))),
-        "the former spelling settles as an error result: {errors:?}"
-    );
-    for round in ["x2", "x3"] {
+    for name in [legacy.as_str(), "x2", "x3", "x4"] {
         assert!(
             errors
                 .iter()
-                .any(|text| text.contains(&format!("Unknown tool: {round}"))),
-            "{round}: {errors:?}"
+                .any(|text| text.contains(&format!("Unknown tool: {name}"))),
+            "the former spelling settles as an error result: {errors:?}"
         );
     }
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|text| text.contains("Tool was not executed"))
-            .count(),
-        1,
-        "the fourth batch never commits: {errors:?}"
-    );
+    assert_eq!(errors.len(), 4, "{errors:?}");
     let outcome = turn_outcome(&events);
-    assert!(
-        outcome.contains("Too many calls to tools that were not offered"),
-        "the former spelling counted toward the budget: {outcome}"
-    );
+    assert!(outcome.starts_with("Completed"), "{outcome}");
 }
 
 async fn launch_with(home: &Home, builder: AgentBuilder) -> RunningServer {

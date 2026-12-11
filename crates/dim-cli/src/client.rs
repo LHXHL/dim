@@ -612,12 +612,15 @@ async fn shutdown_if_idle(client: &mut Client) -> Result<IdleShutdown> {
     .map_err(|_| "Daemon shutdown timed out; it is still settling and was not force-killed")?
 }
 
-pub async fn stop_idle_for_update(options: &Options, locale: crate::locale::Locale) -> Result<()> {
+pub async fn stop_idle_for_update(
+    options: &Options,
+    locale: crate::locale::Locale,
+) -> Result<bool> {
     let command = invocation(options);
     let mut options = options.clone();
     options.action = crate::args::Action::DaemonStop;
     let Some(Link { mut client, .. }) = connect_inner(&options, false, locale).await? else {
-        return Ok(());
+        return Ok(false);
     };
     if !client.offers("daemon.shutdown.ifIdle") {
         return Err(format!(
@@ -628,7 +631,7 @@ pub async fn stop_idle_for_update(options: &Options, locale: crate::locale::Loca
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         match shutdown_if_idle(&mut client).await? {
-            IdleShutdown::Stopped => return Ok(()),
+            IdleShutdown::Stopped => return Ok(true),
             IdleShutdown::Busy(_) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -646,6 +649,62 @@ pub async fn stop_idle_for_update(options: &Options, locale: crate::locale::Loca
             }
         }
     }
+}
+
+pub async fn start_replacement_daemon(
+    options: &Options,
+    launcher: &std::path::Path,
+) -> std::result::Result<(), String> {
+    let mut command = tokio::process::Command::new(launcher);
+    if options.home_explicit {
+        command.arg("--home").arg(&options.home);
+    }
+    if let Some(path) = &options.server {
+        command.arg("--server").arg(path);
+    }
+    if let Some(path) = &options.model_config {
+        command.arg("--model-config").arg(path);
+    }
+    command
+        .args(["daemon", "start"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot spawn {}: {error}", launcher.display()))?;
+    let deadline = tokio::time::Instant::now() + daemon_start_timeout();
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| format!("cannot watch the replacement server: {error}"))?
+        {
+            break status;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err("the replacement server did not start in time".to_owned());
+        }
+        tokio::time::sleep(STARTUP_POLL).await;
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut errors = Vec::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        use tokio::io::AsyncReadExt;
+        let _ = stderr.read_to_end(&mut errors).await;
+    }
+    let detail = String::from_utf8_lossy(&errors);
+    let detail = detail.lines().rev().find(|line| !line.trim().is_empty());
+    Err(match detail {
+        Some(line) => format!(
+            "the replacement server did not start: {}",
+            crate::sanitize::safe_line(line.trim())
+        ),
+        None => format!("the replacement server exited without starting ({status})"),
+    })
 }
 
 async fn daemon_in_use(client: &mut Client) -> bool {

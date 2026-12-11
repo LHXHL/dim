@@ -515,7 +515,29 @@ fn kitty(groups: &[Vec<u32>]) -> Outcome {
     if event == 3 {
         return Outcome::Ignored;
     }
-    unicode_key(code, mods)
+    match code {
+        57348 | 57425 => key(KeyCode::Insert, mods),
+        57349 | 57426 => key(KeyCode::Delete, mods),
+        57350 | 57417 => key(KeyCode::Left, mods),
+        57351 | 57418 => key(KeyCode::Right, mods),
+        57352 | 57419 => key(KeyCode::Up, mods),
+        57353 | 57420 => key(KeyCode::Down, mods),
+        57354 | 57421 => key(KeyCode::PageUp, mods),
+        57355 | 57422 => key(KeyCode::PageDown, mods),
+        57356 | 57423 => key(KeyCode::Home, mods),
+        57357 | 57424 => key(KeyCode::End, mods),
+        57376..=57398 => key(KeyCode::F((code - 57376 + 13) as u8), mods),
+        57399..=57408 => key(KeyCode::Char((b'0' + (code - 57399) as u8) as char), mods),
+        57409 => key(KeyCode::Char('.'), mods),
+        57410 => key(KeyCode::Char('/'), mods),
+        57411 => key(KeyCode::Char('*'), mods),
+        57412 => key(KeyCode::Char('-'), mods),
+        57413 => key(KeyCode::Char('+'), mods),
+        57414 => key(KeyCode::Enter, mods),
+        57415 => key(KeyCode::Char('='), mods),
+        57344..=63743 => Outcome::Ignored,
+        _ => unicode_key(code, mods),
+    }
 }
 
 fn unicode_key(code: u32, mods: Modifiers) -> Outcome {
@@ -674,6 +696,126 @@ mod tests {
                 (KeyCode::Char('c'), Modifiers::CTRL.0),
                 (KeyCode::Char('d'), Modifiers::CTRL.0)
             ]
+        );
+    }
+
+    #[test]
+    fn keypad_codes_print_the_key_they_represent() {
+        let mut d = Decoder::new();
+        assert_eq!(
+            keys(d.feed(
+                b"\x1b[57399;1u\x1b[57400;1u\x1b[57401;1u\x1b[57402;1u\x1b[57403;1u\x1b[57404;129u\x1b[57405;1u\x1b[57406;1u\x1b[57407;1u\x1b[57408;1u"
+            )),
+            (b'0'..=b'9')
+                .map(|digit| (KeyCode::Char(digit as char), 0))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            keys(d.feed(
+                b"\x1b[57409;1u\x1b[57410;1u\x1b[57411;1u\x1b[57412;1u\x1b[57413;129u\x1b[57415;1u\x1b[57414;1u"
+            )),
+            vec![
+                (KeyCode::Char('.'), 0),
+                (KeyCode::Char('/'), 0),
+                (KeyCode::Char('*'), 0),
+                (KeyCode::Char('-'), 0),
+                (KeyCode::Char('+'), 0),
+                (KeyCode::Char('='), 0),
+                (KeyCode::Enter, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn num_lock_off_keypad_codes_are_their_editing_keys() {
+        let mut d = Decoder::new();
+        assert_eq!(
+            keys(d.feed(
+                b"\x1b[57417;1u\x1b[57418;1u\x1b[57419;1u\x1b[57420;1u\x1b[57421;1u\x1b[57422;1u\x1b[57423;1u\x1b[57424;1u\x1b[57425;1u\x1b[57426;1u"
+            )),
+            vec![
+                (KeyCode::Left, 0),
+                (KeyCode::Right, 0),
+                (KeyCode::Up, 0),
+                (KeyCode::Down, 0),
+                (KeyCode::PageUp, 0),
+                (KeyCode::PageDown, 0),
+                (KeyCode::Home, 0),
+                (KeyCode::End, 0),
+                (KeyCode::Insert, 0),
+                (KeyCode::Delete, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn keypad_keys_keep_modifiers_and_drop_release_events() {
+        let mut d = Decoder::new();
+        assert_eq!(
+            keys(d.feed(
+                b"\x1b[57413;5u\x1b[57414;5u\x1b[57399;2u\x1b[57426;5u\x1b[57400;1:3u\x1b[57400;1:2u"
+            )),
+            vec![
+                (KeyCode::Char('+'), Modifiers::CTRL.0),
+                (KeyCode::Enter, Modifiers::CTRL.0),
+                (KeyCode::Char('0'), Modifiers::SHIFT.0),
+                (KeyCode::Delete, Modifiers::CTRL.0),
+                (KeyCode::Char('1'), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn functional_codes_with_a_key_of_their_own_decode_to_it() {
+        let mut d = Decoder::new();
+        assert_eq!(
+            keys(d.feed(
+                b"\x1b[57348;1u\x1b[57349;1u\x1b[57350;1u\x1b[57351;1u\x1b[57352;1u\x1b[57353;1u\x1b[57354;1u\x1b[57355;1u\x1b[57356;1u\x1b[57357;1u"
+            )),
+            vec![
+                (KeyCode::Insert, 0),
+                (KeyCode::Delete, 0),
+                (KeyCode::Left, 0),
+                (KeyCode::Right, 0),
+                (KeyCode::Up, 0),
+                (KeyCode::Down, 0),
+                (KeyCode::PageUp, 0),
+                (KeyCode::PageDown, 0),
+                (KeyCode::Home, 0),
+                (KeyCode::End, 0),
+            ]
+        );
+        assert_eq!(
+            keys(d.feed(b"\x1b[57376;1u\x1b[57398;1u")),
+            vec![(KeyCode::F(13), 0), (KeyCode::F(35), 0)]
+        );
+    }
+
+    #[test]
+    fn remaining_functional_codes_are_dropped_and_private_use_text_still_arrives() {
+        let mut d = Decoder::new();
+        assert!(
+            d.feed(
+                b"\x1b[57360;1u\x1b[57361;1u\x1b[57416;1u\x1b[57427;1u\x1b[57428;1u\x1b[57441;1u"
+            )
+            .is_empty()
+        );
+        assert_eq!(keys(d.feed(b"a")), vec![(KeyCode::Char('a'), 0)]);
+
+        let mut d = Decoder::new();
+        assert_eq!(
+            keys(d.feed("\u{e038}".as_bytes())),
+            vec![(KeyCode::Char('\u{e038}'), 0)]
+        );
+        let mut d = Decoder::new();
+        assert_eq!(
+            d.feed("\x1b[200~\u{e038}\x1b[201~".as_bytes()),
+            vec![InputEvent::Paste("\u{e038}".into())]
+        );
+        let mut d = Decoder::new();
+        assert_eq!(
+            keys(d.feed(b"\x1b[27;1;57400~")),
+            vec![(KeyCode::Char('\u{e038}'), 0)]
         );
     }
 

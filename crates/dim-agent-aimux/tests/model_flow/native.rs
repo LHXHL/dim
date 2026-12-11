@@ -1943,6 +1943,43 @@ async fn a_malformed_stream_body_is_a_malformed_response() {
     root.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_chunk_records_the_type_validation_reason_in_the_event() {
+    let responses = NativeServer::start("openai-responses").await;
+    let agent = model_agent(responses.models(), None).await;
+    let session = agent
+        .create_session(responses.session_config(), Default::default())
+        .await
+        .unwrap();
+    session
+        .submit(
+            "facts-type-validation-missing".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let failures = failed_model_outputs(&events);
+    assert_eq!(failures.len(), 1, "{events:?}");
+    let (line, failure) = &failures[0];
+    assert_eq!(failure.kind, ModelFailureKind::MalformedResponse);
+    assert_eq!(failure.status, None);
+    let reason = failure.reason.as_deref().expect("a type validation reason");
+    assert!(reason.contains("delta"), "{reason}");
+    assert!(reason.contains("string"), "{reason}");
+    assert!(line.contains(reason), "{line}");
+    assert_eq!(failure.attempts, 2, "one retry, then the turn fails");
+    assert_eq!(
+        responses.endpoint.requests.lock().unwrap().len(),
+        2,
+        "a malformed response is retried once"
+    );
+    agent.close().await.unwrap();
+    responses.close().await;
+}
+
 #[tokio::test]
 async fn a_reset_after_headers_is_a_network_failure() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2801,6 +2838,27 @@ async fn respond_native(
                 })
                 .to_string(),
             ))
+            .unwrap();
+    }
+    if request_text.contains("facts-type-validation") {
+        let chunk = if request_text.contains("facts-type-validation-missing") {
+            json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg-1",
+                "output_index": 0
+            })
+        } else {
+            json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg-1",
+                "output_index": "zero",
+                "delta": "text"
+            })
+        };
+        return Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(Body::from(format!("data: {chunk}\n\n")))
             .unwrap();
     }
     if request_text.contains("facts-malformed-sse") {

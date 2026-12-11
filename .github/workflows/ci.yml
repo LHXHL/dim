@@ -210,6 +210,8 @@ jobs:
           package-manager-cache: false
       - name: Build and test the Web workspace
         run: '& "$env:GITHUB_WORKSPACE\scripts\ci-web-check.ps1"'
+      - name: Check Web branch-ID literals
+        run: npm.cmd run lint:branch-id --prefix web
       - name: Test the Web workspace
         run: npm.cmd test --prefix web
       - name: Test the chat-ui package

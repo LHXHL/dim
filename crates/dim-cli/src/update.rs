@@ -188,7 +188,7 @@ fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
             )
         } else if let Some((prefix, _)) = path.split_once("/pnpm/global/") {
             (
-                "pnpm".into(),
+                manager_program("pnpm"),
                 in_place(&["add", "-g"]),
                 Path::new(prefix).join("pnpm/global"),
             )
@@ -200,13 +200,13 @@ fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
                 directory
             };
             (
-                "pnpm".into(),
+                manager_program("pnpm"),
                 in_place(&["add", "-g"]),
                 directory.to_path_buf(),
             )
         } else if let Some((prefix, _)) = path.split_once("/yarn/global/") {
             (
-                "yarn".into(),
+                manager_program("yarn"),
                 in_place(&["global", "add"]),
                 Path::new(prefix).join("yarn/global"),
             )
@@ -222,7 +222,11 @@ fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
             } else {
                 Path::new(prefix).join("bin").join("npm")
             };
-            let npm = if npm.is_file() { npm } else { "npm".into() };
+            let npm = if npm.is_file() {
+                npm
+            } else {
+                manager_program("npm")
+            };
             #[cfg(windows)]
             let manager = in_place(&["install", "-g", "--prefer-online", "--prefix", prefix]);
             #[cfg(unix)]
@@ -238,6 +242,33 @@ fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
         #[cfg(unix)]
         recovery: None,
     })
+}
+
+fn manager_program(command: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        manager_program_in(
+            command,
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(command)
+    }
+}
+
+#[cfg(windows)]
+fn manager_program_in(command: &str, directories: impl Iterator<Item = PathBuf>) -> PathBuf {
+    const EXTENSIONS: [&str; 4] = [".exe", ".cmd", ".bat", ".com"];
+    for directory in directories {
+        for extension in EXTENSIONS {
+            if directory.join(format!("{command}{extension}")).is_file() {
+                return PathBuf::from(format!("{command}{extension}"));
+            }
+        }
+    }
+    PathBuf::from(command)
 }
 
 fn in_place(arguments: &[&str]) -> Manager {
@@ -792,16 +823,47 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_install_keeps_the_in_place_command_on_windows() {
-        let install = installer(
-            Path::new(r"C:\Users\u\AppData\Roaming\npm\node_modules\dimcode\bin\dimcode.exe"),
-            "dimcode",
-            "0.1.0-alpha.2",
-        )
-        .unwrap();
-        assert_eq!(
-            install.command_line(),
-            "npm install -g --prefer-online --prefix C:/Users/u/AppData/Roaming/npm dimcode@0.1.0-alpha.2"
-        );
+        let prefix = tempfile::tempdir().unwrap();
+        std::fs::write(prefix.path().join("npm.cmd"), "").unwrap();
+        let copied = prefix
+            .path()
+            .join("node_modules")
+            .join("dimcode")
+            .join("bin")
+            .join("dimcode.exe");
+        let install = installer(&copied, "dimcode", "0.1.0-alpha.2").unwrap();
+        assert_eq!(install.program, prefix.path().join("npm.cmd"));
+        assert!(install.command_line().ends_with("dimcode@0.1.0-alpha.2"));
+        assert!(install.command_line().contains("--prefer-online"));
         assert!(matches!(install.manager, Manager::InPlace { .. }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_manager_resolves_to_the_program_that_exists_on_path() {
+        let executable_only = tempfile::tempdir().unwrap();
+        std::fs::write(executable_only.path().join("pnpm.exe"), "").unwrap();
+        let both = tempfile::tempdir().unwrap();
+        std::fs::write(both.path().join("npm.exe"), "").unwrap();
+        std::fs::write(both.path().join("npm.cmd"), "").unwrap();
+        let path = |directory: &tempfile::TempDir| std::iter::once(directory.path().to_path_buf());
+        assert_eq!(
+            manager_program_in("pnpm", path(&executable_only)),
+            PathBuf::from("pnpm.exe")
+        );
+        assert_eq!(
+            manager_program_in("npm", path(&both)),
+            PathBuf::from("npm.exe")
+        );
+        let shim_only = tempfile::tempdir().unwrap();
+        std::fs::write(shim_only.path().join("npm.cmd"), "").unwrap();
+        assert_eq!(
+            manager_program_in("npm", path(&shim_only)),
+            PathBuf::from("npm.cmd")
+        );
+        assert_eq!(
+            manager_program_in("yarn", path(&shim_only)),
+            PathBuf::from("yarn")
+        );
     }
 }

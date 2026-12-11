@@ -1,0 +1,18 @@
+{
+  "categories": {
+    "correctness": "off"
+  },
+  "ignorePatterns": [
+    "**/*.test.*",
+    "**/tests/**"
+  ],
+  "jsPlugins": [
+    {
+      "name": "dim",
+      "specifier": "./lint/branch-id.mjs"
+    }
+  ],
+  "rules": {
+    "dim/no-literal-main": "error"
+  }
+}

@@ -773,8 +773,34 @@ async fn run_acp(
 
 async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     if matches!(options.action, Action::Update) {
+        let locale = crate::ui::i18n::interface_locale(&options.home);
         let mut signals = plugins::Signals::listen()?;
-        return update::run(&client::invocation(&options), &mut signals).await;
+        let stopped = if options.endpoint.is_none() {
+            client::stop_idle_for_update(&options, locale).await?
+        } else {
+            false
+        };
+        let command = client::invocation(&options);
+        let replacement = if stopped {
+            update::restart_launcher().or_else(|| std::env::current_exe().ok())
+        } else {
+            None
+        };
+        let updated = update::run(&command, &mut signals).await;
+        let started = match replacement {
+            Some(launcher) => client::start_replacement_daemon(&options, &launcher).await,
+            None if stopped => {
+                Err("the update produced no launcher to start the replacement server".to_owned())
+            }
+            None => Ok(()),
+        };
+        if let Err(error) = started {
+            eprintln!(
+                "Could not start the App Server: {error}. Start it with: {command} daemon start"
+            );
+        }
+        updated?;
+        return Ok(0);
     }
     update::hold_installation()?;
     let locale = crate::ui::i18n::interface_locale(&options.home);
@@ -885,9 +911,14 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     }
     let images = images::load(&options.images)?;
     let stop = matches!(options.action, Action::DaemonStop);
+    let start = matches!(options.action, Action::DaemonStart);
     let (_, connection) = daemon_link(root, &options, !stop, locale, &[]).await?;
     if stop {
         return client::stop(connection.take()).await;
+    }
+    if start {
+        println!("Daemon is running.");
+        return Ok(0);
     }
     if let Some(notice) = connection.take_notice() {
         eprintln!("{}", daemon_notice(locale, &notice));
@@ -1172,6 +1203,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         | Action::Help
         | Action::Version
         | Action::Update
+        | Action::DaemonStart
         | Action::DaemonStop
         | Action::DaemonVacuum { .. }
         | Action::DaemonMigrate { .. }
