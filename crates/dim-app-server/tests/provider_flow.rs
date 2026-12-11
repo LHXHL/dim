@@ -13026,12 +13026,13 @@ async fn deleting_a_builtin_override_restores_the_bundled_provider() {
     let original = listing.providers.remove(0).info;
     assert_eq!(original.source, "builtin");
     assert_eq!(original.version, Some(1));
-    let default_base_url = BundledCatalog::load()
-        .unwrap()
+    let bundled = BundledCatalog::load().unwrap();
+    let default_base_url = bundled
         .provider("deepseek")
         .unwrap()
         .default_base_url
         .unwrap();
+    let bundled_models = bundled.bundled_models("deepseek").unwrap().len() as u32;
     let edited = provider
         .update(
             "deepseek".into(),
@@ -13138,8 +13139,8 @@ async fn deleting_a_builtin_override_restores_the_bundled_provider() {
         let database = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
         for (table, expected) in [
             ("providers", 1),
-            ("provider_models", 4),
-            ("provider_names", 4),
+            ("provider_models", bundled_models),
+            ("provider_names", bundled_models),
             ("provider_model_state", 0),
             ("provider_bases", 0),
         ] {
