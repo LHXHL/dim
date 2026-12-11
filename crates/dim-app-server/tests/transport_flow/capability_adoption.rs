@@ -450,7 +450,10 @@ async fn attach_rolls_back_a_scoped_route_to_the_pre_adoption_selection() {
             tokio::select! {
                 biased;
                 result = &mut attach => panic!("attach finished before the retention hold: {result:?}"),
-                entered = tokio::time::timeout(Duration::from_secs(10), hold.entered.notified()) => {
+                entered = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    hold.entered.notified(),
+                ) => {
                     assert!(entered.is_ok(), "attach did not reach retention");
                 }
             }
