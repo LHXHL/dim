@@ -3082,17 +3082,16 @@ impl App {
                 }
             }
             Update::PermissionSelected(preset) => {
-                let label = format!("Permission: {}", crate::permission::name(preset));
-                let message = crate::ui::config::write(
+                if let Some(error) = crate::ui::config::write(
                     &self.home,
                     "permission",
                     serde_json::json!(crate::permission::name(preset)),
-                )
-                .map_or_else(
-                    || format!("{label} (also for new sessions)"),
-                    |error| format!("{label} applied, but default could not be saved: {error}"),
-                );
-                self.set_notice(message);
+                ) {
+                    self.set_notice(format!(
+                        "Permission: {} applied, but default could not be saved: {error}",
+                        crate::permission::name(preset)
+                    ));
+                }
             }
             Update::Providers(providers) => {
                 if let Some(Prompt::Providers(panel)) = &mut self.prompt {
@@ -9787,7 +9786,6 @@ impl App {
                 _ if self.preparing_draft.is_some() => {
                     Some(t("Preparing attachments · Ctrl+C to cancel").to_owned())
                 }
-                Some(s) if s.running => Some(t("esc interrupt").to_owned()),
                 _ => None,
             },
         }
@@ -9995,10 +9993,9 @@ impl App {
             }
             None => fg(&format!("⏵⏵ {}", t("Permission unavailable")), &p.muted),
         };
-        let hint = fg(t("(shift+tab to cycle)"), &p.muted);
         let total = cols.saturating_sub(2);
         let prefix = format!("{}{permission}", " ".repeat(MARGIN));
-        clip(&format!("{prefix} {hint}"), total).0
+        clip(&prefix, total).0
     }
 
     fn replaced_notice(&self, cols: usize) -> Vec<String> {
@@ -14446,15 +14443,15 @@ mod tests {
             })));
             let (_, bottom, _) = composer_chrome(&mut app, 40);
             assert!(
-                bottom.contains("esc interrupt"),
+                bottom.contains("Retrying 2/8 in"),
                 "fullscreen {fullscreen}: {bottom}"
             );
             assert!(
-                bottom.contains("◎ goal active"),
+                !bottom.contains("◎ goal active"),
                 "fullscreen {fullscreen}: {bottom}"
             );
             assert!(
-                !bottom.contains("Retrying"),
+                !bottom.contains("esc interrupt"),
                 "fullscreen {fullscreen}: {bottom}"
             );
         }
@@ -14483,8 +14480,8 @@ mod tests {
             for cols in [100u16, 60, 48, 40] {
                 let (_, bottom, footer) = composer_chrome(&mut app, cols);
                 assert!(
-                    bottom.contains("esc interrupt"),
-                    "{cols} columns, fullscreen {fullscreen}: the stop shortcut is on the border: {bottom}"
+                    bottom.contains("Retrying 2/8 in"),
+                    "{cols} columns, fullscreen {fullscreen}: the retry phase is on the border: {bottom}"
                 );
                 assert!(!footer.contains("esc interrupt"), "{cols}: {footer}");
                 assert!(
@@ -14525,10 +14522,7 @@ mod tests {
             assert!(!bottom.contains("esc interrupt"), "{bottom}");
             assert!(bottom.contains("98.3K / 1M"), "{bottom}");
             assert!(bottom.contains("/private/tmp/dima-probe"), "{bottom}");
-            assert!(
-                footer.contains("⏵⏵ Workspace write (shift+tab to cycle)"),
-                "{footer}"
-            );
+            assert!(footer.contains("⏵⏵ Workspace write"), "{footer}");
             assert!(!footer.contains("local / fixture-model"), "{footer}");
             assert!(!footer.contains("98.3K / 1M"), "{footer}");
         }
@@ -14550,13 +14544,10 @@ mod tests {
             assert!(top.contains("local / fixture-model · high"), "{top}");
             assert!(!top.contains("thinking…"), "{top}");
             assert!(bottom.contains("thinking…"), "{bottom}");
-            assert!(bottom.contains("esc interrupt"), "{bottom}");
             assert!(bottom.contains("98.3K / 1M"), "{bottom}");
             assert!(bottom.contains("/private/tmp/dima-probe"), "{bottom}");
-            assert!(
-                footer.contains("⏵⏵ Workspace write (shift+tab to cycle)"),
-                "{footer}"
-            );
+            assert!(footer.contains("⏵⏵ Workspace write"), "{footer}");
+            assert!(!footer.contains("(shift+tab to cycle)"), "{footer}");
             assert!(!footer.contains("esc interrupt"), "{footer}");
             assert!(!footer.contains("98.3K / 1M"), "{footer}");
             assert!(!footer.contains("local / fixture-model"), "{footer}");
@@ -14565,7 +14556,7 @@ mod tests {
             assert!(top.contains("local / fixture-model · high"), "{top}");
             assert!(!top.contains("thinking…"), "{top}");
             assert!(bottom.contains("thinking…"), "{bottom}");
-            assert!(bottom.contains("esc interrupt"), "{bottom}");
+            assert!(!bottom.contains("esc interrupt"), "{bottom}");
             assert!(bottom.contains("98.3K / 1M"), "{bottom}");
             assert!(
                 bottom.contains("…robe ─╯") && !bottom.contains("dima-probe"),
@@ -14574,10 +14565,11 @@ mod tests {
             assert!(!footer.contains("esc interrupt"), "{footer}");
             assert!(!footer.contains("local / fixture-model"), "{footer}");
 
+            app.run_started = Some(Instant::now() - Duration::from_secs(1));
             let (top, bottom, _) = composer_chrome(&mut app, 24);
             assert!(!top.contains("local / fixture-model"), "{top}");
-            assert!(bottom.contains("esc interrupt"), "{bottom}");
-            assert!(!bottom.contains("thinking…"), "{bottom}");
+            assert!(bottom.contains("thinking…"), "{bottom}");
+            assert!(!bottom.contains("esc interrupt"), "{bottom}");
         }
     }
 
@@ -14592,10 +14584,7 @@ mod tests {
         let (top, bottom, footer) = composer_chrome(&mut app, 100);
         assert!(top.contains("local / fixture-model"), "{top}");
         assert!(bottom.contains("Press Ctrl+C again to exit"), "{bottom}");
-        assert!(
-            footer.contains("⏵⏵ Workspace write (shift+tab to cycle)"),
-            "{footer}"
-        );
+        assert!(footer.contains("⏵⏵ Workspace write"), "{footer}");
         assert!(!footer.contains("Press Ctrl+C again to exit"), "{footer}");
         assert!(!footer.contains("local / fixture-model"), "{footer}");
         app.notice = None;
@@ -14644,7 +14633,7 @@ mod tests {
             let (top, bottom, footer) = composer_chrome(&mut app, cols);
             assert!(!top.contains("Retrying"), "{cols}: {top}");
             assert!(bottom.contains("Retrying 2/8 in"), "{cols}: {bottom}");
-            assert!(bottom.contains("esc interrupt"), "{cols}: {bottom}");
+            assert!(!bottom.contains("esc interrupt"), "{cols}: {bottom}");
             assert!(!footer.contains("Retrying"), "{cols}: {footer}");
         }
 
@@ -14680,11 +14669,11 @@ mod tests {
         app.apply(Update::Snapshot(Box::new(unread)));
         let (_, wide_bottom, _) = composer_chrome(&mut app, 100);
         assert!(wide_bottom.contains("working…"), "{wide_bottom}");
-        assert!(wide_bottom.contains("esc interrupt"), "{wide_bottom}");
+        assert!(!wide_bottom.contains("esc interrupt"), "{wide_bottom}");
         assert!(wide_bottom.contains("Unread (1) · /lines"), "{wide_bottom}");
         let (_, narrow_bottom, _) = composer_chrome(&mut app, 60);
         assert!(narrow_bottom.contains("working…"), "{narrow_bottom}");
-        assert!(narrow_bottom.contains("esc interrupt"), "{narrow_bottom}");
+        assert!(!narrow_bottom.contains("esc interrupt"), "{narrow_bottom}");
         assert!(narrow_bottom.contains("/lines (1)"), "{narrow_bottom}");
 
         app.apply(Update::Snapshot(Box::new(ViewSnapshot {
@@ -16382,6 +16371,43 @@ mod tests {
         )));
         let (_, _, footer) = composer_chrome(&mut app, 100);
         assert!(footer.contains("⏵⏵ Permission unavailable"), "{footer}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_permission_selection_changes_only_the_footer_and_reports_a_failed_default_save() {
+        use dim_agent_types::{PermissionPolicy, PermissionPreset};
+        use std::os::unix::fs::PermissionsExt;
+
+        let (mut app, home) = status_app("local", "fixture-model", None);
+        let (_, _, footer) = composer_chrome(&mut app, 100);
+        assert_eq!(footer.trim(), "⏵⏵ Workspace write");
+
+        app.apply(Update::PermissionSelected(PermissionPreset::FullAccess));
+        assert!(app.notice.is_none(), "{:?}", app.notice);
+        app.apply(Update::Permissions(Ok(PermissionPolicy {
+            preset: PermissionPreset::FullAccess,
+            ..Default::default()
+        })));
+        let (_, _, footer) = composer_chrome(&mut app, 100);
+        assert_eq!(footer.trim(), "⏵⏵ Full access");
+
+        let writable = std::fs::metadata(home.path()).unwrap().permissions();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        app.apply(Update::PermissionSelected(PermissionPreset::ReadOnly));
+        std::fs::set_permissions(home.path(), writable).unwrap();
+        let notice = app
+            .notice
+            .as_ref()
+            .map(|(text, _)| text.as_str())
+            .unwrap_or_default();
+        assert!(
+            notice.starts_with("Permission: read-only applied, but default could not be saved:"),
+            "{notice}"
+        );
+        let saved = std::fs::read_to_string(home.path().join("config.json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved["permission"], "full-access");
     }
 
     #[test]

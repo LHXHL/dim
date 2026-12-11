@@ -200,8 +200,6 @@ mod tests {
                     assert_eq!(report.contains(translated), visible, "{code}: {report}");
                 }
             }
-            let hint = "(shift+tab to cycle)";
-            assert_ne!(t(hint), hint, "{code} lacks {hint:?}");
         }
         crate::ui::i18n::set(previous);
     }

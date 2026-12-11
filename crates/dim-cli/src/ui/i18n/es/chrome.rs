@@ -476,7 +476,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No active session" => "Sin sesión activa",
         "answer required" => "respuesta requerida",
         "permission required" => "permiso requerido",
-        "esc interrupt" => "esc interrumpir",
         "shift+← edit last · ctrl+s steer now" => {
             "shift+← editar la última · ctrl+s steer ahora"
         }
@@ -783,7 +782,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Shift+Tab newer target while picked · Esc return to composer" => {
             "Con selección, Shift+Tab al siguiente elemento más reciente · Esc volver a la entrada"
         }
-        "(shift+tab to cycle)" => "(Shift+Tab para cambiar)",
         "Permission unavailable" => "Permiso no disponible",
         "Fullscreen" => "Pantalla completa",
         "PageUp/PageDown scroll · Home/End top or bottom (empty draft) · Tab pick a message, e edit it, q quote it" => {

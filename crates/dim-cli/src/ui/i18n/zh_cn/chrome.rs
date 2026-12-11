@@ -423,7 +423,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No active session" => "没有活动会话",
         "answer required" => "需要回答",
         "permission required" => "需要授权",
-        "esc interrupt" => "Esc 中断",
         "shift+← edit last · ctrl+s steer now" => "shift+← 编辑最后一条 · ctrl+s 立即 steer",
         "+{count} more · shift+← edit last · ctrl+s steer now" => {
             "还有 {count} 条 · shift+← 编辑最后一条 · ctrl+s 立即 steer"
@@ -886,7 +885,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Shift+Tab newer target while picked · Esc return to composer" => {
             "选中历史项时 Shift+Tab 选择较新项 · Esc 返回输入框"
         }
-        "(shift+tab to cycle)" => "(Shift+Tab 切换)",
         "Permission unavailable" => "权限不可用",
         "Fullscreen" => "全屏",
         "PageUp/PageDown scroll · Home/End top or bottom (empty draft) · Tab pick a message, e edit it, q quote it" => {

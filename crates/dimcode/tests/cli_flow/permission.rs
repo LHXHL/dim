@@ -410,7 +410,7 @@ fn tui_home_remembers_permissions_without_login_and_applies_them_to_the_first_me
                 terminal.until("Full access");
                 terminal.write(b"\x1b[B\r");
             }
-            terminal.until("Permission: full-access (also for new sessions)");
+            terminal.until("⏵⏵ Full access");
             let config: Value =
                 serde_json::from_str(&fs::read_to_string(home.0.join("config.json")).unwrap())
                     .unwrap();

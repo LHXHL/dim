@@ -447,7 +447,7 @@ fn tui_rename_during_a_running_turn_is_a_command_not_a_queued_input() {
         terminal.until("test / model");
         terminal.write(b"hello\r");
         is_running.recv_timeout(PATIENCE).unwrap();
-        terminal.until("esc interrupt");
+        terminal.until("working…");
         terminal.write(b"/rename Foo\r");
         terminal.until("Renamed to Foo");
         terminal.write(b"/exit\r");

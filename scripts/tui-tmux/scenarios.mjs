@@ -534,7 +534,7 @@ const scenarios = [
       const terminal = await tui.launch([], {waitForComposer: true});
 
       await terminal.waitFor('Welcome to DIM');
-      await terminal.waitFor('Workspace write (shift+tab to cycle)');
+      await terminal.waitFor('⏵⏵ Workspace write');
       const startup = terminal.raw();
       assert(!startup.includes('\u001b[?1049h'), 'scrollback must not take the alternate screen');
 
@@ -2417,7 +2417,6 @@ const scenarios = [
       terminal.send('slow run');
       terminal.key('Enter');
       await terminal.waitFor('working…');
-      await terminal.waitFor('esc interrupt');
       await terminal.waitForRaw((raw) => raw.includes('state=working'), {describe: 'the working status'});
       await terminal.waitForRaw((raw) => raw.includes(bar('3')), {describe: 'the working progress bar'});
 
@@ -2477,10 +2476,11 @@ const scenarios = [
         assert(chrome.top.includes('local / fixture-model'), `model on top border (${ctx})`);
         assert(!chrome.top.includes('thinking…'), `status not on top border (${ctx})`);
         assert(chrome.bottom.includes('thinking…'), `thinking status on bottom border (${ctx})`);
-        assert(chrome.bottom.includes('esc interrupt'), `esc interrupt on bottom border (${ctx})`);
+        assert(!chrome.bottom.includes('esc interrupt'), `no esc interrupt on bottom border (${ctx})`);
         assert(USAGE.test(chrome.bottom), `context usage on bottom border (${ctx})`);
         assert(chrome.footer.includes('Workspace write'), `permission preset on footer (${ctx})`);
         assert(!chrome.footer.includes('esc interrupt'), `no esc interrupt on footer (${ctx})`);
+        assert(!chrome.footer.includes('(shift+tab to cycle)'), `no cycle hint on footer (${ctx})`);
         assert(!chrome.footer.includes('local / fixture-model'), `no model on footer (${ctx})`);
         assert(!USAGE.test(chrome.footer), `no usage on footer (${ctx})`);
       };
@@ -2518,7 +2518,6 @@ const scenarios = [
         terminal.send('slow think');
         terminal.key('Enter');
         await terminal.waitFor('thinking…');
-        await terminal.waitFor('esc interrupt');
         assertRunningChrome(composerChrome(terminal), mode, 100);
 
         // Shrink to 60 columns while the slow-thinking turn is running.
@@ -2533,7 +2532,6 @@ const scenarios = [
             chrome.bottom.trimEnd().endsWith('╯') &&
             chrome.top.includes('local / fixture-model') &&
             chrome.bottom.includes('thinking…') &&
-            chrome.bottom.includes('esc interrupt') &&
             USAGE.test(chrome.bottom)
           ) {
             narrow = chrome;
@@ -2571,7 +2569,7 @@ const scenarios = [
 
       terminal.send('slow run');
       terminal.key('Enter');
-      await terminal.waitFor('esc interrupt');
+      await terminal.waitFor('working…');
 
       terminal.send('first follow-up');
       terminal.key('Enter');
@@ -2607,7 +2605,7 @@ const scenarios = [
       terminal.key('Escape');
       await terminal.untilComposer();
 
-      await terminal.waitForAbsent('esc interrupt', {timeout: 40_000});
+      await terminal.waitForAbsent('working…', {timeout: 40_000});
       await exitWith(terminal);
     },
   },
@@ -2991,7 +2989,7 @@ const scenarios = [
       terminal.key('a');
       await terminal.waitFor('✓ Fixture background work · sleep');
       await terminal.waitFor('Started the fixture task.');
-      await terminal.waitForAbsent('esc interrupt');
+      await terminal.waitForAbsent('working…');
       const chip = /^ *([\u2801-\u28ff]) 1 task\b/m;
       const first = (await terminal.waitFor(chip)).match(chip)[1];
       await waitUntil(() => {
