@@ -77,6 +77,13 @@ struct SentProgress {
     snapshot: ModelProgress,
     thinking_chars: u64,
 }
+
+enum ProgressDelta {
+    Unchanged,
+    Snapshot,
+    Thinking { base: u64, suffix: String },
+}
+
 fn thinking_continuation(prev: &SentProgress, progress: &ModelProgress) -> bool {
     prev.snapshot.turn_id == progress.turn_id
         && prev.snapshot.request_id == progress.request_id
@@ -97,6 +104,52 @@ fn advance_thinking(prev: &mut SentProgress, progress: &ModelProgress, suffix: &
     prev.snapshot.text_offset = progress.text_offset;
     prev.snapshot.tools.clone_from(&progress.tools);
     prev.snapshot.retry.clone_from(&progress.retry);
+}
+
+fn progress_delta(
+    sent: &HashMap<String, SentProgress>,
+    branch: &str,
+    progress: &ModelProgress,
+) -> ProgressDelta {
+    match sent.get(branch) {
+        Some(prev) if prev.snapshot == *progress => ProgressDelta::Unchanged,
+        Some(prev) if thinking_continuation(prev, progress) => {
+            let suffix = progress.thinking[prev.snapshot.thinking.len()..].to_owned();
+            let base = prev.snapshot.thinking_offset + prev.thinking_chars;
+            ProgressDelta::Thinking { base, suffix }
+        }
+        _ => ProgressDelta::Snapshot,
+    }
+}
+
+fn record_progress(
+    sent: &mut HashMap<String, SentProgress>,
+    branch: &str,
+    progress: &ModelProgress,
+    delta: &ProgressDelta,
+    delivery: ProgressDelivery,
+) {
+    if delivery != ProgressDelivery::Enqueued {
+        return;
+    }
+    match sent.get_mut(branch) {
+        Some(prev) => match delta {
+            ProgressDelta::Thinking { suffix, .. } => advance_thinking(prev, progress, suffix),
+            ProgressDelta::Unchanged | ProgressDelta::Snapshot => {
+                prev.thinking_chars = progress.thinking.chars().count() as u64;
+                prev.snapshot.clone_from(progress);
+            }
+        },
+        None => {
+            sent.insert(
+                branch.to_owned(),
+                SentProgress {
+                    thinking_chars: progress.thinking.chars().count() as u64,
+                    snapshot: progress.clone(),
+                },
+            );
+        }
+    }
 }
 
 #[derive(Default)]
@@ -200,14 +253,13 @@ impl Progress {
         branch: String,
         progress: &ModelProgress,
     ) -> bool {
-        let (thinking_delta, suffix) = match self.sent.get(&branch) {
-            Some(prev) if prev.snapshot == *progress => return true,
-            Some(prev) if thinking_continuation(prev, progress) => {
-                let suffix = progress.thinking[prev.snapshot.thinking.len()..].to_owned();
-                let base_len = prev.snapshot.thinking_offset + prev.thinking_chars;
-                (Some((base_len, suffix.clone())), Some(suffix))
-            }
-            _ => (None, None),
+        let delta = progress_delta(&self.sent, &branch, progress);
+        if matches!(&delta, ProgressDelta::Unchanged) {
+            return true;
+        }
+        let thinking_delta = match &delta {
+            ProgressDelta::Thinking { base, suffix } => Some((*base, suffix.clone())),
+            ProgressDelta::Unchanged | ProgressDelta::Snapshot => None,
         };
         let identities = (!progress.tools.is_empty()
             && connection.protocol_version() >= 3
@@ -225,26 +277,7 @@ impl Progress {
                 thinking_delta,
             )),
         );
-        if delivery == ProgressDelivery::Enqueued {
-            match self.sent.get_mut(&branch) {
-                Some(prev) => match suffix {
-                    Some(suffix) => advance_thinking(prev, progress, &suffix),
-                    None => {
-                        prev.thinking_chars = progress.thinking.chars().count() as u64;
-                        prev.snapshot.clone_from(progress);
-                    }
-                },
-                None => {
-                    self.sent.insert(
-                        branch,
-                        SentProgress {
-                            thinking_chars: progress.thinking.chars().count() as u64,
-                            snapshot: progress.clone(),
-                        },
-                    );
-                }
-            }
-        }
+        record_progress(&mut self.sent, &branch, progress, &delta, delivery);
         delivery.keeps_following()
     }
 }
@@ -1313,5 +1346,96 @@ enum ProgressDelivery {
 impl ProgressDelivery {
     fn keeps_following(self) -> bool {
         self != Self::Closed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn progress(thinking: &str) -> ModelProgress {
+        ModelProgress {
+            turn_id: Some("turn".into()),
+            request_id: Some("request".into()),
+            thinking_part_id: Some("part".into()),
+            thinking: thinking.into(),
+            ..ModelProgress::default()
+        }
+    }
+
+    fn record_initial(sent: &mut HashMap<String, SentProgress>, thinking: &str) {
+        let progress = progress(thinking);
+        let delta = progress_delta(sent, "main", &progress);
+        assert!(matches!(&delta, ProgressDelta::Snapshot));
+        record_progress(sent, "main", &progress, &delta, ProgressDelivery::Enqueued);
+    }
+
+    #[test]
+    fn a_dropped_progress_frame_is_carried_by_the_next_delta() {
+        let mut sent = HashMap::new();
+        record_initial(&mut sent, "aaaa");
+
+        let dropped_at = progress("aaaabbbb");
+        let dropped = progress_delta(&sent, "main", &dropped_at);
+        assert!(matches!(
+            &dropped,
+            ProgressDelta::Thinking { base: 4, suffix } if suffix.as_str() == "bbbb"
+        ));
+        record_progress(
+            &mut sent,
+            "main",
+            &dropped_at,
+            &dropped,
+            ProgressDelivery::Dropped,
+        );
+        assert_eq!(
+            sent.get("main").expect("sent progress").snapshot.thinking,
+            "aaaa"
+        );
+
+        let next = progress("aaaabbbbcccc");
+        let delivered = progress_delta(&sent, "main", &next);
+        assert!(matches!(
+            &delivered,
+            ProgressDelta::Thinking { base: 4, suffix } if suffix.as_str() == "bbbbcccc"
+        ));
+        record_progress(
+            &mut sent,
+            "main",
+            &next,
+            &delivered,
+            ProgressDelivery::Enqueued,
+        );
+        let prev = sent.get("main").expect("sent progress");
+        assert_eq!(prev.snapshot.thinking, "aaaabbbbcccc");
+        assert_eq!(prev.thinking_chars, 12);
+
+        let final_delta = progress_delta(&sent, "main", &progress("aaaabbbbccccdddd"));
+        assert!(matches!(
+            final_delta,
+            ProgressDelta::Thinking { base: 12, suffix } if suffix.as_str() == "dddd"
+        ));
+    }
+
+    #[test]
+    fn a_changed_part_is_sent_as_a_snapshot() {
+        let mut sent = HashMap::new();
+        record_initial(&mut sent, "aaaa");
+        let mut changed = progress("aaaabbbb");
+        changed.thinking_part_id = Some("other".into());
+        assert!(matches!(
+            progress_delta(&sent, "main", &changed),
+            ProgressDelta::Snapshot
+        ));
+    }
+
+    #[test]
+    fn an_identical_progress_report_is_not_resent() {
+        let mut sent = HashMap::new();
+        record_initial(&mut sent, "aaaa");
+        assert!(matches!(
+            progress_delta(&sent, "main", &progress("aaaa")),
+            ProgressDelta::Unchanged
+        ));
     }
 }
