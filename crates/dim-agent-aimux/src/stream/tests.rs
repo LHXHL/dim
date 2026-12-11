@@ -1980,3 +1980,102 @@ fn a_string_code_is_a_status_only_when_it_is_exactly_three_digits_in_range() {
         }
     );
 }
+
+#[test]
+fn a_type_validation_failure_names_the_field_and_not_the_body() {
+    let secret = "full-response-body-must-not-cross";
+    let chunk = |output_index: Value| {
+        json!({
+            "type": "response.output_text.delta",
+            "item_id": "msg-1",
+            "output_index": output_index,
+            "body": secret
+        })
+    };
+    for (detail, field, expected_type, value) in [
+        (
+            "expected a string `delta`",
+            "delta",
+            "string",
+            chunk(json!(0)),
+        ),
+        (
+            "expected a number `output_index`",
+            "output_index",
+            "number",
+            chunk(json!("zero")),
+        ),
+    ] {
+        let message = format!("Type validation failed: Value: {value}.\nError message: {detail}");
+        let (kind, facts) = classified(AiMuxError::TypeValidation {
+            message,
+            value: Box::new(value),
+            cause: None,
+        });
+        assert_eq!(kind, HostErrorKind::Other, "{detail}");
+        assert_eq!(facts.kind, ModelFailureKind::MalformedResponse, "{detail}");
+        assert_eq!(facts.status, None, "{detail}");
+        let reason = facts.reason.as_deref().expect("a type validation reason");
+        assert!(reason.contains(field), "{detail}: {reason}");
+        assert!(reason.contains(expected_type), "{detail}: {reason}");
+        assert!(!reason.contains(secret), "{detail}: {reason}");
+    }
+
+    let value = chunk(json!(0));
+    let message = format!("Type validation failed: Value: {value}.");
+    let (_, facts) = classified(AiMuxError::TypeValidation {
+        message,
+        value: Box::new(value),
+        cause: Some(ErrorCause::Source(aimux_provider::SourceError {
+            message: "`delta` is a required property".into(),
+            cause: None,
+        })),
+    });
+    assert_eq!(
+        facts.reason.as_deref(),
+        Some("`delta` is a required property")
+    );
+}
+
+#[test]
+fn a_json_parse_failure_keeps_the_parser_diagnosis() {
+    let secret = "truncated-body-must-not-cross";
+    let text = format!("{{\"type\":\"response.output_text.delta\",\"delta\":\"{secret}\"");
+    let parse = serde_json::from_str::<Value>(&text).unwrap_err();
+    let message = format!("JSON parsing failed: Text: {text}.\nError message: {parse}");
+    for cause in [Some(ErrorCause::source(&parse)), None] {
+        let (kind, facts) = classified(AiMuxError::JsonParse {
+            message: message.clone(),
+            cause,
+        });
+        assert_eq!(kind, HostErrorKind::Other);
+        assert_eq!(facts.kind, ModelFailureKind::MalformedResponse);
+        let reason = facts.reason.as_deref().expect("a JSON parse reason");
+        assert!(reason.contains("EOF while parsing"), "{reason}");
+        assert!(!reason.contains(secret), "{reason}");
+    }
+
+    let (_, facts) = classified(AiMuxError::JsonParse {
+        message:
+            "JSON parsing failed: Text: body-must-not-cross.\nError message: the message detail"
+                .into(),
+        cause: Some(ErrorCause::Source(aimux_provider::SourceError {
+            message: "the parser cause".into(),
+            cause: None,
+        })),
+    });
+    assert_eq!(facts.reason.as_deref(), Some("the parser cause"));
+}
+
+#[test]
+fn an_http_failure_keeps_its_reason_and_status() {
+    let (_, facts) = classified(call_failure(
+        aimux_provider::ApiCallErrorOrigin::HttpResponse,
+        Some(429),
+        json!({"error": {"code": "rate_limit_exceeded", "message": "slow down"}}),
+        Some("rate_limit_exceeded"),
+    ));
+    assert_eq!(facts.kind, ModelFailureKind::RateLimited);
+    assert_eq!(facts.status, Some(429));
+    assert_eq!(facts.reason.as_deref(), Some("request failed"));
+}

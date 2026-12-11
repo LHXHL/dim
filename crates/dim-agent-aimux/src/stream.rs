@@ -898,7 +898,10 @@ fn stream_event_status(code: &Value) -> Option<u16> {
 
 fn reason_of(failure: &AiMuxError) -> Option<String> {
     match failure {
-        AiMuxError::JsonParse { cause, .. } => cause.as_ref().and_then(source_diagnosis),
+        AiMuxError::JsonParse { message, cause } => cause
+            .as_ref()
+            .and_then(source_diagnosis)
+            .or_else(|| error_message_detail(message)),
         AiMuxError::InvalidToolInput { tool_name, .. } => one_line(
             &format!("invalid arguments for tool '{tool_name}'"),
             FAILURE_REASON_CHARS,
@@ -907,7 +910,9 @@ fn reason_of(failure: &AiMuxError) -> Option<String> {
             &format!("the model called an unknown tool '{tool_name}'"),
             FAILURE_REASON_CHARS,
         ),
-        AiMuxError::TypeValidation { .. } => None,
+        AiMuxError::TypeValidation { message, cause, .. } => {
+            error_message_detail(message).or_else(|| cause.as_ref().and_then(source_diagnosis))
+        }
         AiMuxError::Timeout(message) => one_line(message, FAILURE_REASON_CHARS),
         AiMuxError::Other {
             cause: Some(ErrorCause::AiMux(error)),
@@ -917,6 +922,12 @@ fn reason_of(failure: &AiMuxError) -> Option<String> {
         AiMuxError::Retry(retry) => retry.errors.last().and_then(reason_of),
         _ => one_line(&failure.to_string(), FAILURE_REASON_CHARS),
     }
+}
+
+fn error_message_detail(message: &str) -> Option<String> {
+    message
+        .rsplit_once("\nError message: ")
+        .and_then(|(_, detail)| one_line(detail, FAILURE_REASON_CHARS))
 }
 
 fn source_diagnosis(cause: &ErrorCause) -> Option<String> {
