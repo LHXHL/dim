@@ -2345,13 +2345,6 @@ impl ProviderService {
                                 tx.commit()?;
                                 return Ok(());
                             };
-                            let bundled_models = serde_json::to_string(
-                                &restored
-                                    .models
-                                    .iter()
-                                    .map(|model| model.model_id.as_str())
-                                    .collect::<Vec<_>>(),
-                            )?;
                             if !record.remote_models
                                 && record.definition_fingerprint.as_deref()
                                     == bundled.fingerprint(&provider_id)
@@ -2367,9 +2360,16 @@ impl ProviderService {
                                 .version
                                 .checked_add(1)
                                 .ok_or(ProviderError::Failed)?;
+                            let restored_models = serde_json::to_string(
+                                &restored
+                                    .models
+                                    .iter()
+                                    .map(|model| model.model_id.as_str())
+                                    .collect::<Vec<_>>(),
+                            )?;
                             tx.execute(
                                 "DELETE FROM provider_selections WHERE provider_id=?1 AND model_id NOT IN (SELECT value FROM json_each(?2))",
-                                params![provider_id, bundled_models],
+                                params![provider_id, restored_models],
                             )?;
                             tx.execute(
                                 "DELETE FROM provider_bases WHERE provider_id=?1",

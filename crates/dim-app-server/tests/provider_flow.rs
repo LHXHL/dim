@@ -13428,3 +13428,70 @@ async fn deleting_a_drifted_builtin_discards_its_stale_default_models() {
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test]
+async fn deleting_a_builtin_keeps_a_selection_on_a_preserved_admitted_model() {
+    let home = temp_home("provider-builtin-admitted-selection");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    provider
+        .update(
+            "deepseek".into(),
+            1,
+            serde_json::from_value(json!({
+                "enabled": true,
+                "credential": {"action": "set_ref", "reference": "fixture-reference"}
+            }))
+            .unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    {
+        let database = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
+        let mut body: Value =
+            serde_json::from_str(&provider_body(&database, "deepseek").unwrap()).unwrap();
+        let mut admitted = body["models"][0].clone();
+        admitted["modelId"] = json!("admitted-history");
+        admitted["displayName"] = json!("Admitted history");
+        body["models"].as_array_mut().unwrap().push(admitted);
+        dim_app_server::provider::testing::replace_provider(
+            &database,
+            "deepseek",
+            2,
+            &body.to_string(),
+        )
+        .unwrap();
+        database
+            .execute(
+                "INSERT INTO provider_selections(scope,version,provider_id,model_id) VALUES ('global',1,'deepseek','admitted-history')",
+                [],
+            )
+            .unwrap();
+    }
+    provider
+        .delete_static("deepseek".into(), 2, &cancel)
+        .await
+        .unwrap();
+    let restored = provider
+        .management("deepseek".into(), None, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(restored.providers[0].info.version, Some(3));
+    let catalog = provider
+        .catalog_for("deepseek".into(), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        catalog
+            .models
+            .iter()
+            .any(|model| model.id == "admitted-history")
+    );
+    let selection = provider.selection(None, &cancel).await.unwrap().unwrap();
+    assert_eq!(selection.provider_id, "deepseek");
+    assert_eq!(selection.model_id, "admitted-history");
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
