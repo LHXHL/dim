@@ -13286,3 +13286,68 @@ async fn deleting_a_custom_provider_still_removes_it_and_its_selection() {
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test]
+async fn deleting_a_builtin_record_without_a_bundled_definition_removes_it() {
+    let home = temp_home("provider-builtin-removed");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    provider
+        .update(
+            "deepseek".into(),
+            1,
+            serde_json::from_value(json!({
+                "enabled": true,
+                "credential": {"action": "set_ref", "reference": "fixture-reference"}
+            }))
+            .unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    {
+        let database = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
+        let mut body: Value =
+            serde_json::from_str(&provider_body(&database, "deepseek").unwrap()).unwrap();
+        body["version"] = json!(1);
+        body["displayName"] = json!("Removed builtin");
+        dim_app_server::provider::testing::replace_provider(
+            &database,
+            "removed-builtin",
+            1,
+            &body.to_string(),
+        )
+        .unwrap();
+        database
+            .execute(
+                "INSERT INTO provider_selections(scope,version,provider_id,model_id) VALUES ('global',1,'removed-builtin','gone')",
+                [],
+            )
+            .unwrap();
+    }
+    provider
+        .delete_static("removed-builtin".into(), 1, &cancel)
+        .await
+        .unwrap();
+    assert!(matches!(
+        provider
+            .management("removed-builtin".into(), None, &cancel)
+            .await,
+        Err(ProviderError::NotFound)
+    ));
+    {
+        let database = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
+        for table in ["providers", "provider_bundle", "provider_selections"] {
+            let rows: u32 = database
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE provider_id=?1"),
+                    ["removed-builtin"],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows, 0, "{table}");
+        }
+    }
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
