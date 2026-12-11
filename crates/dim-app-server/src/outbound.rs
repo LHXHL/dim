@@ -309,4 +309,17 @@ mod tests {
         sender.send(notice(), false).expect_err("already closed");
         assert_eq!(close.take(), None, "a closed connection adds no reason");
     }
+
+    #[tokio::test]
+    async fn progress_offers_stop_at_the_frame_allowance_and_resume_after_a_read() {
+        let closed = CancellationToken::new();
+        let (sender, mut queue) = Sender::new(closed, CloseRecorder::default());
+        for _ in 0..MAX_PROGRESS_FRAMES {
+            assert!(sender.offer(notice()));
+        }
+        assert!(!sender.offer(notice()), "the progress allowance is full");
+        assert!(!sender.offer(notice()), "a refused offer changes nothing");
+        assert!(queue.recv().await.is_some(), "a queued progress frame");
+        assert!(sender.offer(notice()), "a written frame frees its slot");
+    }
 }
