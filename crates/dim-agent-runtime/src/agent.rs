@@ -530,6 +530,9 @@ impl Session {
         if self.0.owner.lifecycle.held() {
             return Some(InUse::Held);
         }
+        if self.is_closing() || self.failure().is_some() {
+            return None;
+        }
         self.0
             .tree
             .published_ids()
