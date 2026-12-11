@@ -448,7 +448,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No active session" => "アクティブセッションなし",
         "answer required" => "要回答",
         "permission required" => "要許可",
-        "esc interrupt" => "esc 中断",
         "shift+← edit last · ctrl+s steer now" => "shift+← 最後をedit · ctrl+s 今すぐ steer",
         "+{count} more · shift+← edit last · ctrl+s steer now" => {
             "+{count} 件 · shift+← 最後をedit · ctrl+s 今すぐ steer"
@@ -741,7 +740,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Shift+Tab newer target while picked · Esc return to composer" => {
             "選択中は Shift+Tab で新しい項目へ · Esc 入力欄に戻る"
         }
-        "(shift+tab to cycle)" => "(Shift+Tab で切替)",
         "Permission unavailable" => "権限を利用できません",
         "Fullscreen" => "全画面",
         "PageUp/PageDown scroll · Home/End top or bottom (empty draft) · Tab pick a message, e edit it, q quote it" => {

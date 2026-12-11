@@ -458,7 +458,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No active session" => "Tak ada sesi aktif",
         "answer required" => "perlu jawaban",
         "permission required" => "perlu izin",
-        "esc interrupt" => "esc interupsi",
         "shift+← edit last · ctrl+s steer now" => "shift+← edit terakhir · ctrl+s steer kini",
         "+{count} more · shift+← edit last · ctrl+s steer now" => {
             "+{count} lagi · shift+← edit terakhir · ctrl+s steer kini"
@@ -759,7 +758,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Shift+Tab newer target while picked · Esc return to composer" => {
             "Saat dipilih, Shift+Tab ke target lebih baru · Esc kembali ke masukan"
         }
-        "(shift+tab to cycle)" => "(Shift+Tab untuk beralih)",
         "Permission unavailable" => "Izin tidak tersedia",
         "Fullscreen" => "Layar penuh",
         "PageUp/PageDown scroll · Home/End top or bottom (empty draft) · Tab pick a message, e edit it, q quote it" => {

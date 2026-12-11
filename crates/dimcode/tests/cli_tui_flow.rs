@@ -2281,7 +2281,7 @@ fn tui_escape_sends_the_reason_that_records_the_interruption() {
             command.arg("--fullscreen");
         }
         let mut terminal = Terminal::resume_tui(command);
-        terminal.until("esc interrupt");
+        terminal.until("working…");
         terminal.write(b"\x1b");
         terminal.until("Stopping");
         assert!(!terminal.transcript.contains("User interrupted the run."));
@@ -5946,7 +5946,7 @@ fn tui_permissions_keep_pending_file_and_member_questions_and_save_command_rules
     terminal.write(b"/approvals\r");
     terminal.until("Full access");
     terminal.write(b"\x1b[B\r");
-    terminal.until("Permission: full-access (also for new sessions)");
+    terminal.until("⏵⏵ Full access");
     terminal.until_anywhere("Allow always");
     terminal.write(b"a");
     terminal.until("Rule saved: allow exact `npm test`");
@@ -6066,11 +6066,11 @@ fn tui_approval_alias_selects_presets_and_remembers_them() {
     terminal.write(b"/approval\r");
     terminal.until("Full access");
     terminal.write(b"\x1b[B\r");
-    terminal.until("Permission: full-access (also for new sessions)");
+    terminal.until("⏵⏵ Full access");
     terminal.write(b"/approval\r");
     terminal.until("Full access");
     terminal.write(b"\x1b[A\r");
-    terminal.until("Permission: workspace-write");
+    terminal.until("⏵⏵ Workspace write");
     home.kill(&terminal);
     terminal.wait();
     daemon.join().unwrap();
@@ -6154,7 +6154,6 @@ fn tui_shift_tab_cycles_permissions_and_preserves_the_draft_in_both_modes() {
         terminal.resize(160, 32);
         terminal.until("test / model");
         terminal.until_anywhere("⏵⏵ Read only");
-        terminal.until_anywhere("(shift+tab to cycle)");
         if fullscreen {
             terminal.write(b"\t\x1b[Z");
         }
@@ -6171,8 +6170,7 @@ fn tui_shift_tab_cycles_permissions_and_preserves_the_draft_in_both_modes() {
             ("read-only", "Read only", "117;216;227"),
         ] {
             terminal.write(b"\x1b[Z");
-            terminal.until(&format!("Permission: {preset} (also for new sessions)"));
-            terminal.until_anywhere(&format!("\x1b[38;2;{color}m⏵⏵ {label}"));
+            terminal.until(&format!("\x1b[38;2;{color}m⏵⏵ {label}"));
             let config: Value =
                 serde_json::from_str(&fs::read_to_string(home.0.join("config.json")).unwrap())
                     .unwrap();
@@ -6191,7 +6189,7 @@ fn tui_shift_tab_cycles_permissions_and_preserves_the_draft_in_both_modes() {
             serde_json::from_str(&fs::read_to_string(home.0.join("config.json")).unwrap()).unwrap();
         assert_eq!(config["permission"], "read-only");
         terminal.write(b"\x1b[Z");
-        terminal.until("Permission: workspace-write (also for new sessions)");
+        terminal.until("⏵⏵ Workspace write");
         terminal.write(b"\r");
         wait_submitted.recv_timeout(PATIENCE).unwrap();
         home.kill(&terminal);

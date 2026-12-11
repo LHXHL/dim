@@ -2126,7 +2126,7 @@ fn tui_an_interrupt_typed_before_a_session_handoff_does_not_stop_the_new_session
     let mut terminal = Terminal::resume_tui(command);
     terminal.until("test / model");
     terminal.until("⏵⏵ Workspace write");
-    terminal.until("esc interrupt");
+    terminal.until("working…");
     terminal.write(b"/fork\r");
     terminal.until("Fork the session");
     terminal.write(b"y");
@@ -2226,7 +2226,7 @@ fn tui_a_send_now_typed_before_a_session_handoff_does_not_stop_the_new_session()
     let mut terminal = Terminal::resume_tui(command);
     terminal.until("test / model");
     terminal.until("⏵⏵ Workspace write");
-    terminal.until("esc interrupt");
+    terminal.until("working…");
     terminal.write(b"/fork\r");
     terminal.until("Fork the session");
     terminal.write(b"y");
@@ -2247,7 +2247,7 @@ fn tui_a_send_now_typed_before_a_session_handoff_does_not_stop_the_new_session()
         "the send-now stop pressed on the outgoing Session does not stop the new one"
     );
     terminal.until("Send now failed: The session moved before the send ran");
-    terminal.until("esc interrupt");
+    terminal.until("working…");
     let notice = strip_ansi(&terminal.transcript[painted_from..]);
     assert!(
         !notice

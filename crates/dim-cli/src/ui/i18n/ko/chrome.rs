@@ -428,7 +428,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No active session" => "활성 세션 없음",
         "answer required" => "답변 필요",
         "permission required" => "권한 필요",
-        "esc interrupt" => "esc 중단",
         "shift+← edit last · ctrl+s steer now" => "shift+← 마지막 편집 · ctrl+s 지금 steer",
         "+{count} more · shift+← edit last · ctrl+s steer now" => {
             "+{count}개 더 · shift+← 마지막 편집 · ctrl+s 지금 steer"
@@ -721,7 +720,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Shift+Tab newer target while picked · Esc return to composer" => {
             "선택 중 Shift+Tab으로 더 최근 항목 선택 · Esc 입력창으로 돌아가기"
         }
-        "(shift+tab to cycle)" => "(Shift+Tab으로 전환)",
         "Permission unavailable" => "권한을 사용할 수 없음",
         "Fullscreen" => "전체 화면",
         "PageUp/PageDown scroll · Home/End top or bottom (empty draft) · Tab pick a message, e edit it, q quote it" => {
