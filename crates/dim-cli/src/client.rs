@@ -651,10 +651,10 @@ pub async fn stop_idle_for_update(
     }
 }
 
-pub async fn start_replacement_daemon(options: &Options) -> std::result::Result<(), String> {
-    let launcher = crate::update::restart_launcher()
-        .or_else(|| std::env::current_exe().ok())
-        .ok_or("the update produced no launcher to start the replacement server")?;
+pub async fn start_replacement_daemon(
+    options: &Options,
+    launcher: &std::path::Path,
+) -> std::result::Result<(), String> {
     let mut command = tokio::process::Command::new(launcher);
     if options.home_explicit {
         command.arg("--home").arg(&options.home);
@@ -672,7 +672,7 @@ pub async fn start_replacement_daemon(options: &Options) -> std::result::Result<
         .stderr(Stdio::piped());
     let mut child = command
         .spawn()
-        .map_err(|error| format!("cannot spawn the replacement server: {error}"))?;
+        .map_err(|error| format!("cannot spawn {}: {error}", launcher.display()))?;
     let deadline = tokio::time::Instant::now() + daemon_start_timeout();
     let status = loop {
         if let Some(status) = child

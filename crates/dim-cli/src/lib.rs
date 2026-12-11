@@ -781,8 +781,20 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             false
         };
         let command = client::invocation(&options);
+        let replacement = if stopped {
+            update::restart_launcher().or_else(|| std::env::current_exe().ok())
+        } else {
+            None
+        };
         let updated = update::run(&command, &mut signals).await;
-        if stopped && let Err(error) = client::start_replacement_daemon(&options).await {
+        let started = match replacement {
+            Some(launcher) => client::start_replacement_daemon(&options, &launcher).await,
+            None if stopped => {
+                Err("the update produced no launcher to start the replacement server".to_owned())
+            }
+            None => Ok(()),
+        };
+        if let Err(error) = started {
             eprintln!(
                 "Could not start the App Server: {error}. Start it with: {command} daemon start"
             );
