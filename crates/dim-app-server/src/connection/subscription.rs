@@ -714,13 +714,14 @@ impl Connection {
             .await?;
         }
         let mut scoped_admission = None;
+        let mut catalog_model = None;
         if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
             let current = session
                 .line(ROOT_BRANCH_ID)
                 .map(|owner| owner.get::<PromptSnapshot>())
                 .map_err(RpcError::from_session_read)?
                 .and_then(|snapshot| snapshot.configuration);
-            let model = current.map_or_else(
+            let pre_adoption = current.map_or_else(
                 || session.config().model.clone(),
                 |model| dim_agent_types::ModelSelection {
                     provider_id: model.provider_id,
@@ -730,6 +731,10 @@ impl Connection {
                     metadata: model.metadata,
                 },
             );
+            let model = provider
+                .adopt_capabilities(pre_adoption.clone(), &self.closed)
+                .await;
+            catalog_model = Some(model.clone());
             provider.scoped_connection_owner(&self.id, model.metadata.as_ref(), false)?;
             if !self.is_attached(&session_id)
                 && let Some(route) = provider.scoped_model(&self.id, &model)?
@@ -776,7 +781,7 @@ impl Connection {
                         session.id(),
                         ROOT_BRANCH_ID,
                         dim_agent_capabilities::prompt::PromptConfigure {
-                            model: Some(model),
+                            model: Some(pre_adoption),
                             ..Default::default()
                         },
                     )
@@ -934,36 +939,50 @@ impl Connection {
                     startup.auto_compact_window_explicit,
                 )
             });
-            let (model, model_preferences, capability_snapshot, catalog_provider_id) = match adopted
+            let (model, mut model_preferences, mut capability_snapshot, catalog_provider_id) =
+                match adopted {
+                    Some(configuration) => (
+                        dim_agent_types::ModelId {
+                            provider_id: configuration.provider_id.clone(),
+                            model_id: configuration.model_id.clone(),
+                        },
+                        crate::provider::adopted_selection_preferences(
+                            configuration.config.as_ref(),
+                            configuration.metadata.as_ref(),
+                        ),
+                        configuration.capability_snapshot,
+                        crate::provider::scoped_routes::logical_provider(
+                            configuration.metadata.as_ref(),
+                        )
+                        .map(str::to_owned),
+                    ),
+                    None => (
+                        record_info.model.clone(),
+                        crate::provider::adopted_selection_preferences(
+                            session.config().model.config.as_ref(),
+                            session.config().model.metadata.as_ref(),
+                        ),
+                        session.config().model.capability_snapshot.clone(),
+                        crate::provider::scoped_routes::logical_provider(
+                            session.config().model.metadata.as_ref(),
+                        )
+                        .map(str::to_owned),
+                    ),
+                };
+            if capability_snapshot.is_none()
+                && let Some(selection) = catalog_model.as_ref().filter(|selection| {
+                    selection.provider_id == model.provider_id
+                        && selection.model_id == model.model_id
+                })
             {
-                Some(configuration) => (
-                    dim_agent_types::ModelId {
-                        provider_id: configuration.provider_id.clone(),
-                        model_id: configuration.model_id.clone(),
-                    },
-                    crate::provider::adopted_selection_preferences(
-                        configuration.config.as_ref(),
-                        configuration.metadata.as_ref(),
-                    ),
-                    configuration.capability_snapshot,
-                    crate::provider::scoped_routes::logical_provider(
-                        configuration.metadata.as_ref(),
-                    )
-                    .map(str::to_owned),
-                ),
-                None => (
-                    record_info.model.clone(),
-                    crate::provider::adopted_selection_preferences(
-                        session.config().model.config.as_ref(),
-                        session.config().model.metadata.as_ref(),
-                    ),
-                    session.config().model.capability_snapshot.clone(),
-                    crate::provider::scoped_routes::logical_provider(
-                        session.config().model.metadata.as_ref(),
-                    )
-                    .map(str::to_owned),
-                ),
-            };
+                capability_snapshot = selection.capability_snapshot.clone();
+                if model_preferences.is_none() {
+                    model_preferences = crate::provider::adopted_selection_preferences(
+                        selection.config.as_ref(),
+                        selection.metadata.as_ref(),
+                    );
+                }
+            }
             let record = SessionInfo {
                 attached_clients,
                 model,

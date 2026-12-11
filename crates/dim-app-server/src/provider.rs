@@ -2743,6 +2743,46 @@ impl ProviderService {
         .map(|(selection, _)| selection)
     }
 
+    pub(crate) async fn adopt_capabilities(
+        self: &Arc<Self>,
+        mut selection: ModelSelection,
+        cancel: &CancellationToken,
+    ) -> ModelSelection {
+        if selection.capability_snapshot.is_some() {
+            return selection;
+        }
+        let target = ModelId {
+            provider_id: selection.provider_id.clone(),
+            model_id: selection.model_id.clone(),
+        };
+        let adopted = match self
+            .configuration_at_defaults(Some(target), None, None, cancel)
+            .await
+        {
+            Ok(adopted) => adopted,
+            Err(error) => {
+                tracing::debug!(%error, "model capabilities were not adopted from the catalog");
+                return selection;
+            }
+        };
+        let config = match selection.config.as_ref() {
+            Some(config) => dim_agent_capabilities::context_model::adopted_config(
+                adopted.capability_snapshot.as_ref(),
+                Some(config),
+            ),
+            None => adopted.config.clone(),
+        };
+        if let Some(adopted_metadata) = adopted.metadata {
+            let metadata = selection.metadata.get_or_insert_default();
+            for (key, value) in adopted_metadata.extensions {
+                metadata.extensions.insert(key, value);
+            }
+        }
+        selection.capability_snapshot = adopted.capability_snapshot;
+        selection.config = config;
+        selection
+    }
+
     pub(super) async fn configuration_at_defaults(
         self: &Arc<Self>,
         explicit: Option<ModelId>,
@@ -3632,11 +3672,20 @@ impl std::fmt::Debug for ProviderRouteCell {
 pub struct RouteContextModel {
     inner: Arc<dyn ResolveContextModel>,
     routes: ProviderRouteCell,
+    adoption: CatalogAdoption,
 }
 
 impl RouteContextModel {
-    pub fn new(inner: Arc<dyn ResolveContextModel>, routes: ProviderRouteCell) -> Self {
-        Self { inner, routes }
+    pub fn new(
+        inner: Arc<dyn ResolveContextModel>,
+        routes: ProviderRouteCell,
+        adoption: CatalogAdoption,
+    ) -> Self {
+        Self {
+            inner,
+            routes,
+            adoption,
+        }
     }
 }
 
@@ -3647,6 +3696,11 @@ impl ResolveContextModel for RouteContextModel {
         cancel: CancellationToken,
     ) -> HostFuture<'_, Arc<dyn ContextModel>> {
         Box::pin(async move {
+            let request = self
+                .adoption
+                .repair_request(request.clone(), &cancel)
+                .await
+                .unwrap_or(request);
             if request.model_id == dim_agent_types::DEEPSEEK_RESPONSES_MODEL
                 && request
                     .metadata
@@ -3671,6 +3725,88 @@ impl ResolveContextModel for RouteContextModel {
                 );
             }
             self.inner.resolve(request, cancel).await
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct CatalogAdoption {
+    service: Arc<Mutex<Option<Arc<ProviderService>>>>,
+}
+
+impl CatalogAdoption {
+    pub(super) fn set(&self, service: Arc<ProviderService>) {
+        *self.service.lock().unwrap() = Some(service);
+    }
+
+    pub(super) fn clear(&self) {
+        *self.service.lock().unwrap() = None;
+    }
+
+    pub(crate) async fn adopt(
+        &self,
+        selection: ModelSelection,
+        cancel: &CancellationToken,
+    ) -> ModelSelection {
+        let Some(service) = self.service.lock().unwrap().clone() else {
+            return selection;
+        };
+        service.adopt_capabilities(selection, cancel).await
+    }
+
+    pub(crate) async fn repair_request(
+        &self,
+        request: Arc<ModelRequest>,
+        cancel: &CancellationToken,
+    ) -> Option<Arc<ModelRequest>> {
+        if request.capability_snapshot.is_some() {
+            return None;
+        }
+        let selection = ModelSelection {
+            provider_id: request.provider_id.clone(),
+            model_id: request.model_id.clone(),
+            capability_snapshot: None,
+            config: request.config.clone(),
+            metadata: request.metadata.clone(),
+        };
+        let adopted = self.adopt(selection, cancel).await;
+        let snapshot = adopted.capability_snapshot?;
+        let mut repaired = (*request).clone();
+        repaired.capability_snapshot = Some(snapshot);
+        repaired.config = adopted.config;
+        repaired.metadata = adopted.metadata;
+        Some(Arc::new(repaired))
+    }
+}
+
+impl std::fmt::Debug for CatalogAdoption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CatalogAdoption")
+    }
+}
+
+pub struct CatalogContext {
+    adoption: CatalogAdoption,
+}
+
+impl CatalogContext {
+    pub fn new(adoption: CatalogAdoption) -> Self {
+        Self { adoption }
+    }
+}
+
+impl PrepareContext for CatalogContext {
+    fn prepare(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ContextSource,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, Arc<ModelRequest>> {
+        Box::pin(async move {
+            match self.adoption.repair_request(request.clone(), &cancel).await {
+                Some(repaired) => Ok(repaired),
+                None => Ok(request),
+            }
         })
     }
 }
@@ -3936,6 +4072,7 @@ pub struct ProviderPlugin {
     host: Key<ModelHost>,
     methods: Key<crate::methods::ManagementMethods>,
     routes: ProviderRouteCell,
+    adoption: CatalogAdoption,
 }
 impl ProviderPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -3947,9 +4084,11 @@ impl ProviderPlugin {
     pub(crate) fn with_session_lifecycle(
         names: &Names<'_>,
         routes: ProviderRouteCell,
+        adoption: CatalogAdoption,
     ) -> rutis::Result<Self> {
         let mut plugin = Self::keyed(names, false, true)?;
         plugin.routes = routes;
+        plugin.adoption = adoption;
         Ok(plugin)
     }
     fn keyed(names: &Names<'_>, secret_host: bool, lifecycle: bool) -> rutis::Result<Self> {
@@ -3964,6 +4103,7 @@ impl ProviderPlugin {
             host: names.key()?,
             methods: names.key()?,
             routes: ProviderRouteCell::default(),
+            adoption: CatalogAdoption::default(),
         })
     }
 }
@@ -4031,7 +4171,9 @@ impl DynPlugin for ProviderPlugin {
                     #[cfg(feature = "testing")]
                     after_retain_hold: Mutex::new(None),
                 });
+            self.adoption.set(service.clone());
             let owner = service.clone();
+            let adoption = self.adoption.clone();
             ctx.effect(move || async move {
                 {
                     let _guard = owner.admission.lock().unwrap();
@@ -4040,6 +4182,7 @@ impl DynPlugin for ProviderPlugin {
                 }
                 owner.tasks.wait().await;
                 *owner.startup.lock().unwrap() = startup::StartupBindings::default();
+                adoption.clear();
                 Ok(())
             })?;
             if let Some(index) = index {

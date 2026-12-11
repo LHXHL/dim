@@ -16,7 +16,8 @@ use dim_agent_types::{
     EventKind, InputMode, MessagePart, ModelOutputOutcome, ProviderResponseOutput, TurnOutcome,
 };
 use dim_app_server::provider::{
-    ManagementPageRequest, ModelQuery, ProviderRouteCell, RouteContextModel, UpdateReplyKind,
+    CatalogAdoption, ManagementPageRequest, ModelQuery, ProviderRouteCell, RouteContextModel,
+    UpdateReplyKind,
 };
 
 #[tokio::test]
@@ -2409,6 +2410,7 @@ async fn drift_turn_host(
         Arc::new(RouteContextModel::new(
             Arc::new(ProductContextModel),
             routes.clone(),
+            CatalogAdoption::default(),
         )),
         CompactionSettingsCell::default(),
     ));

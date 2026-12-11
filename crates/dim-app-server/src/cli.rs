@@ -10,7 +10,7 @@ use dim_agent_capabilities::{
     context_model::ProductContextModel,
     defaults,
     history::HistoryRenderer,
-    host::{IdentityContext, PrepareContextHost},
+    host::PrepareContextHost,
     model_provider::ModelProviderPlugin,
     summary_strategy::ProductSummaryStrategyConfig,
     workspace_tools::WorkspaceToolsConfig,
@@ -617,7 +617,9 @@ pub fn run_with(
             dim_agent_capabilities::file_access::install(&mut builder);
             builder
                 .session_value(Arc::new(HistoryRenderer::default()))
-                .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))));
+                .session_value(Arc::new(PrepareContextHost(Arc::new(
+                    crate::provider::CatalogContext::new(config.provider_adoption.clone()),
+                ))));
             if let Some(models) = &models {
                 defaults::install_compaction(
                     &mut builder,
@@ -633,6 +635,7 @@ pub fn run_with(
                             Arc::new(crate::provider::RouteContextModel::new(
                                 Arc::new(ProductContextModel),
                                 config.provider_routes.clone(),
+                                config.provider_adoption.clone(),
                             )),
                             config.compaction_settings.clone(),
                         ),
