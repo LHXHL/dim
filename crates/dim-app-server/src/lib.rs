@@ -120,6 +120,7 @@ pub struct ServerConfig {
     pub model_catalog: Option<Arc<dim_agent_aimux::AimuxModels>>,
     pub compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsCell,
     pub provider_routes: provider::ProviderRouteCell,
+    pub provider_adoption: provider::CatalogAdoption,
     pub user_agent: Option<String>,
     pub file_roots: Vec<PathBuf>,
     pub session_defaults: SessionConfig,
@@ -160,6 +161,7 @@ impl Default for ServerConfig {
             model_catalog: None,
             compaction_settings: Default::default(),
             provider_routes: Default::default(),
+            provider_adoption: Default::default(),
             user_agent: None,
             file_roots: vec![],
             session_defaults: SessionConfig::default(),
@@ -1048,6 +1050,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             },
         )?);
         let routes = config.provider_routes.clone();
+        let adoption = config.provider_adoption.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -1055,6 +1058,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 Ok(Box::new(provider::ProviderPlugin::with_session_lifecycle(
                     names,
                     routes.clone(),
+                    adoption.clone(),
                 )?))
             },
         )?);

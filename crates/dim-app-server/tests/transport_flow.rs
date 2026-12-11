@@ -150,6 +150,9 @@ mod default_effort;
 #[path = "transport_flow/recall.rs"]
 mod recall;
 
+#[path = "transport_flow/capability_adoption.rs"]
+mod capability_adoption;
+
 #[path = "transport_flow/barrier.rs"]
 mod barrier;
 

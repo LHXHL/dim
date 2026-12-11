@@ -2,7 +2,7 @@ use super::indexed::{OLD_OFFICIAL_SELECTION, replay_request};
 use super::*;
 use dim_agent_capabilities::context_model::ProductContextModel;
 use dim_agent_capabilities::host::ResolveContextModel;
-use dim_app_server::provider::{ProviderRouteCell, RouteContextModel};
+use dim_app_server::provider::{CatalogAdoption, ProviderRouteCell, RouteContextModel};
 
 #[tokio::test]
 async fn the_route_context_model_reads_the_live_route_for_a_pre_upgrade_selection() {
@@ -30,7 +30,11 @@ async fn the_route_context_model_reads_the_live_route_for_a_pre_upgrade_selectio
         let owner = owner.clone();
         Box::pin(async move { owner.official_route(&provider_id, &model_id, &cancel).await })
     }));
-    let model = RouteContextModel::new(Arc::new(ProductContextModel), cell);
+    let model = RouteContextModel::new(
+        Arc::new(ProductContextModel),
+        cell,
+        CatalogAdoption::default(),
+    );
     let old: dim_agent_types::ModelSelection =
         serde_json::from_str(OLD_OFFICIAL_SELECTION).unwrap();
     let request = replay_request(&old);
@@ -52,7 +56,11 @@ fn route_context_model(provider: &Arc<ProviderService>) -> RouteContextModel {
         let owner = owner.clone();
         Box::pin(async move { owner.official_route(&provider_id, &model_id, &cancel).await })
     }));
-    RouteContextModel::new(Arc::new(ProductContextModel), cell)
+    RouteContextModel::new(
+        Arc::new(ProductContextModel),
+        cell,
+        CatalogAdoption::default(),
+    )
 }
 
 async fn create_route_provider(
