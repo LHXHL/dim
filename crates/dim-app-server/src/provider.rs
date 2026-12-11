@@ -2325,10 +2325,72 @@ impl ProviderService {
                         if record.version != expected_version {
                             return Err(ProviderError::Conflict("Provider version changed".into()));
                         }
-                        if record.kind == StaticRecordKind::Builtin {
+                        if record.kind == StaticRecordKind::Builtin
+                            && record.credential_authority == CredentialAuthority::Static
+                        {
+                            let Some(mut restored) = bundled_seed_for(&bundled, &provider_id)?
+                            else {
+                                tx.execute(
+                                    "DELETE FROM provider_selections WHERE provider_id=?1",
+                                    [&provider_id],
+                                )?;
+                                tx.execute(
+                                    "DELETE FROM provider_bundle WHERE provider_id=?1",
+                                    [&provider_id],
+                                )?;
+                                tx.execute(
+                                    "DELETE FROM providers WHERE provider_id=?1",
+                                    [&provider_id],
+                                )?;
+                                tx.commit()?;
+                                return Ok(());
+                            };
+                            if !record.remote_models
+                                && record.definition_fingerprint.as_deref()
+                                    == bundled.fingerprint(&provider_id)
+                                && let Some(current) = persistence::static_read(
+                                    &tx,
+                                    &provider_id,
+                                    persistence::Models::All,
+                                )?
+                            {
+                                restored.models = current.models;
+                            }
+                            restored.version = record
+                                .version
+                                .checked_add(1)
+                                .ok_or(ProviderError::Failed)?;
+                            let restored_models = serde_json::to_string(
+                                &restored
+                                    .models
+                                    .iter()
+                                    .map(|model| model.model_id.as_str())
+                                    .collect::<Vec<_>>(),
+                            )?;
+                            tx.execute(
+                                "DELETE FROM provider_selections WHERE provider_id=?1 AND model_id NOT IN (SELECT value FROM json_each(?2))",
+                                params![provider_id, restored_models],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM provider_bases WHERE provider_id=?1",
+                                [&provider_id],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM provider_bundle WHERE provider_id=?1",
+                                [&provider_id],
+                            )?;
+                            persistence::write(
+                                &tx,
+                                &provider_id,
+                                restored.version,
+                                &serde_json::to_string(&restored)?,
+                            )?;
+                        } else if record.kind == StaticRecordKind::Builtin {
                             record.enabled = false;
-                            record.version =
-                                record.version.checked_add(1).ok_or(ProviderError::Failed)?;
+                            record.version = record
+                                .version
+                                .checked_add(1)
+                                .ok_or(ProviderError::Failed)?;
                             let first_configuration = persistence::write_header(
                                 &tx,
                                 &provider_id,
