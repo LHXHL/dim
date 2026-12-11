@@ -38,10 +38,13 @@ export async function draftDelivery(tui) {
         back.destroy();
       });
     }
-    const reply = (id, appError, message) => front.write(JSON.stringify({
+    const write = (stream, data) => {
+      if (!stream.destroyed && stream.writable) stream.write(data);
+    };
+    const reply = (id, appError, message) => write(front, JSON.stringify({
       jsonrpc: '2.0', id, error: {code: -32000, message, data: {appError}},
     }) + '\n');
-    createInterface({input: front}).on('line', line => {
+    createInterface({input: front}).on('error', () => {}).on('line', line => {
       const request = JSON.parse(line);
       calls.push(request);
       if (request.method === 'session.input_lookup') observed.emit('lookup', request);
@@ -57,13 +60,13 @@ export async function draftDelivery(tui) {
         if (fault === 'before') return reply(request.id, 'submission_unknown', 'receipt missing');
         if (fault) lost.set(request.id, fault);
       }
-      back.write(line + '\n');
+      write(back, line + '\n');
     });
-    createInterface({input: back}).on('line', line => {
+    createInterface({input: back}).on('error', () => {}).on('line', line => {
       const response = JSON.parse(line);
       if (response.result?.features) {
         response.result.features = response.result.features.filter(feature => feature !== 'ui.leaf.2');
-        return front.write(JSON.stringify(response) + '\n');
+        return write(front, JSON.stringify(response) + '\n');
       }
       if (lost.has(response.id) && response.result) {
         const fault = lost.get(response.id);
@@ -71,7 +74,7 @@ export async function draftDelivery(tui) {
         if (fault === 'disconnect') return front.destroy();
         return reply(response.id, 'submission_unknown', 'receipt missing');
       }
-      front.write(line + '\n');
+      write(front, line + '\n');
     });
   });
   try {
@@ -125,6 +128,7 @@ export async function draftDelivery(tui) {
       await terminal.waitFor(mode === 'line' ? 'The original submission was accepted' : 'Receipt test answered.');
       if (mode !== 'line') await terminal.waitForAbsent('Enter on an empty draft to check and retry');
       const relevant = calls.slice(start);
+      const textOf = blocks => blocks.map(block => block.text ?? '').join('');
       const attempts = relevant.filter(r => r.method === 'session.submit').map(r => r.params);
       const expected = attempts[mode === 'fullscreen' ? 1 : 0];
       const lookup = relevant.find(r => r.method === 'session.input_lookup');
@@ -134,7 +138,7 @@ export async function draftDelivery(tui) {
       assert.equal(attempts.length, mode === 'fullscreen' ? 3 : 1);
       if (mode === 'fullscreen') assert.deepEqual(attempts[2], expected);
       assert.equal(relevant.filter(r => r.method === 'attachment.put').length, 1);
-      assert.ok(expected.text.startsWith(mode + ' [Pasted text:'), expected.text);
+      assert.ok(textOf(expected.user.content).startsWith(mode + ' [Pasted text:'), JSON.stringify(expected.user.content));
       if (mode !== 'scrollback') {
         const mark = calls.length;
         faults = ['before-edit', 'reject-edit'];
@@ -156,9 +160,10 @@ export async function draftDelivery(tui) {
         assert.equal(check.params.submissionId, first.params.submissionId);
         assert.deepEqual(retry.params, first.params);
         assert.notEqual(edited.params.submissionId, first.params.submissionId);
-        assert.equal(edited.params.text, first.params.text + ' edited after refusal');
+        assert.equal(textOf(edited.params.user.content), textOf(first.params.user.content) + ' edited after refusal');
         assert.equal(history.filter(r => r.method === 'attachment.put').length, 1);
       }
+      if (mode === 'line') await terminal.waitFor('Enter: send');
       terminal.send('/exit');
       terminal.key('Enter');
       assert.equal((await terminal.waitForExit()).status, 0);
