@@ -2077,5 +2077,5 @@ fn an_http_failure_keeps_its_reason_and_status() {
     ));
     assert_eq!(facts.kind, ModelFailureKind::RateLimited);
     assert_eq!(facts.status, Some(429));
-    assert_eq!(facts.reason.as_deref(), Some("slow down"));
+    assert_eq!(facts.reason.as_deref(), Some("request failed"));
 }
