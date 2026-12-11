@@ -185,6 +185,7 @@ export function ProviderConnection({ provider, drivers, online, text, onDirty, o
                 key: "", accessKey: "", sessionToken: "" })
             }} options={drivers.map(({ driverKind }) => ({ value: driverKind, label: driverKind }))} />
         </div>
+        <p>{text("The API protocol cannot be changed after the provider is created.", "供应商创建后无法更改 API 协议。")}</p>
         <div className="rw-select-field">{text("Authentication", "身份验证")}
           <FieldSelect label={text("Authentication", "身份验证")} value={draft.auth}
             onChange={(auth) => edit({ auth, key: "", accessKey: "", sessionToken: "" })}
