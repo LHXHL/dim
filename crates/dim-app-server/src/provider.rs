@@ -2352,11 +2352,13 @@ impl ProviderService {
                                     .map(|model| model.model_id.as_str())
                                     .collect::<Vec<_>>(),
                             )?;
-                            if let Ok(Some(current)) = persistence::static_read(
-                                &tx,
-                                &provider_id,
-                                persistence::Models::All,
-                            ) {
+                            if !record.remote_models
+                                && let Ok(Some(current)) = persistence::static_read(
+                                    &tx,
+                                    &provider_id,
+                                    persistence::Models::All,
+                                )
+                            {
                                 restored.models = current.models;
                             }
                             restored.version = record
