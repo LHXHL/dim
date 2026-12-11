@@ -511,6 +511,25 @@ mod tests {
     }
 
     #[test]
+    fn the_first_and_last_sessions_stay_put_under_arrows() {
+        let mut panel = SessionsPanel::new(false);
+        panel.set_items(Ok(vec![
+            item("one", None, Some("alpha topic")),
+            item("two", None, Some("beta topic")),
+        ]));
+        let key = |code| KeyEvent::new(code, Modifiers::NONE);
+        panel.handle_key(key(KeyCode::Up));
+        assert_eq!(panel.list.selected_id().as_deref(), Some("one"));
+        panel.handle_key(key(KeyCode::Down));
+        assert_eq!(panel.list.selected_id().as_deref(), Some("two"));
+        panel.handle_key(key(KeyCode::Down));
+        assert_eq!(panel.list.selected_id().as_deref(), Some("two"));
+        panel.handle_key(key(KeyCode::Up));
+        panel.handle_key(key(KeyCode::Up));
+        assert_eq!(panel.list.selected_id().as_deref(), Some("one"));
+    }
+
+    #[test]
     fn filter_narrows_and_enter_resumes_the_selected_row() {
         let mut panel = SessionsPanel::new(false);
         panel.set_items(Ok(vec![

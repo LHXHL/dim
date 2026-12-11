@@ -74,6 +74,7 @@ pub struct ListPanel {
     all_rows: bool,
     filterable: bool,
     remote_filter: bool,
+    wrap: bool,
     items: Vec<Item>,
     filter: LineInput,
     selected: usize,
@@ -112,6 +113,7 @@ impl ListPanel {
             all_rows: false,
             filterable: true,
             remote_filter: false,
+            wrap: false,
             items: Vec::new(),
             filter: LineInput::new(""),
             selected: 0,
@@ -145,6 +147,11 @@ impl ListPanel {
 
     pub fn without_filter(mut self) -> Self {
         self.filterable = false;
+        self
+    }
+
+    pub fn with_wrap(mut self) -> Self {
+        self.wrap = true;
         self
     }
 
@@ -193,6 +200,19 @@ impl ListPanel {
 
     pub fn near_end(&self) -> bool {
         !self.items.is_empty() && self.selected + 4 >= self.items.len()
+    }
+
+    pub fn at_first(&self) -> bool {
+        self.selectable_count() > 0 && self.selected == 0
+    }
+
+    pub fn at_last(&self) -> bool {
+        let count = self.selectable_count();
+        count > 0 && self.selected + 1 >= count
+    }
+
+    fn selectable_count(&self) -> usize {
+        self.shown().iter().filter(|item| !item.heading).count()
     }
 
     pub fn loading(&mut self) {
@@ -314,7 +334,7 @@ impl ListPanel {
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Event {
         let ctrl = key.mods.contains(Modifiers::CTRL);
-        let count = self.shown().iter().filter(|i| !i.heading).count();
+        let count = self.selectable_count();
         let page = self.page.get();
         match key.code {
             KeyCode::Esc => {
@@ -331,12 +351,18 @@ impl ListPanel {
                 Event::Refresh
             }
             KeyCode::Up | KeyCode::BackTab => {
-                self.selected = self.selected.saturating_sub(1);
+                if self.selected > 0 {
+                    self.selected -= 1;
+                } else if self.wrap && count > 0 {
+                    self.selected = count - 1;
+                }
                 Event::None
             }
             KeyCode::Down | KeyCode::Tab => {
                 if self.selected + 1 < count {
                     self.selected += 1;
+                } else if self.wrap && count > 0 {
+                    self.selected = 0;
                 }
                 Event::None
             }

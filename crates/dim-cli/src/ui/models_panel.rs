@@ -580,6 +580,10 @@ impl ModelsPanel {
         }
     }
 
+    fn next_page(&self) -> Option<ModelId> {
+        self.pages.last().and_then(|page| page.next.clone())
+    }
+
     fn search(&mut self) -> Effect {
         self.pages.clear();
         self.refill = 0;
@@ -636,6 +640,25 @@ impl ModelsPanel {
         }
         let before = self.list.selected_id();
         let query = self.list.query().to_owned();
+        let models_view = matches!(self.view, View::Models | View::Fixed);
+        let moved_down = matches!(
+            key.code,
+            KeyCode::Down | KeyCode::PageDown | KeyCode::End | KeyCode::Tab
+        );
+        if models_view
+            && matches!(key.code, KeyCode::Down | KeyCode::Tab)
+            && self.list.at_last()
+            && let Some(next) = self.next_page()
+        {
+            return if self.requesting {
+                Effect::None
+            } else {
+                self.request(Some(next))
+            };
+        }
+        let wrapped_up = models_view
+            && matches!(key.code, KeyCode::Up | KeyCode::BackTab)
+            && self.list.at_first();
         let event = self.list.handle_key(key);
         if matches!(self.view, View::Models | View::Fixed) && query != self.list.query() {
             return self.search();
@@ -647,14 +670,11 @@ impl ModelsPanel {
         {
             self.rebuild(None);
         }
-        if matches!(self.view, View::Models | View::Fixed)
-            && matches!(
-                key.code,
-                KeyCode::Down | KeyCode::PageDown | KeyCode::End | KeyCode::Tab
-            )
+        if models_view
             && !self.requesting
+            && (wrapped_up || moved_down)
             && self.list.near_end()
-            && let Some(next) = self.pages.last().and_then(|page| page.next.clone())
+            && let Some(next) = self.next_page()
         {
             return self.request(Some(next));
         }
@@ -835,8 +855,10 @@ fn list(view: View, section: Section) -> ListPanel {
         panel
     };
     match view {
-        View::Models => models("Models", hint(section)).with_lead(t(CONVERSATION)),
-        View::Fixed => models("Fixed subagent model", POLICY_HINT),
+        View::Models => models("Models", hint(section))
+            .with_wrap()
+            .with_lead(t(CONVERSATION)),
+        View::Fixed => models("Fixed subagent model", POLICY_HINT).with_wrap(),
         View::Policy => {
             ListPanel::new("Subagent models", t(POLICY_HINT), "", "", "", false).without_filter()
         }
@@ -1605,6 +1627,135 @@ mod tests {
                 ..
             } if provider_id == "dim" && model_id == "flash" && reasoning_effort.as_deref() == Some("high")
         ));
+    }
+
+    #[test]
+    fn arrows_wrap_between_the_first_and_last_loaded_model() {
+        let mut panel = panel();
+        assert_eq!(panel.list.selected_id().as_deref(), Some("dim::flash"));
+        assert_eq!(panel.handle_key(key_of(KeyCode::Up)), Effect::None);
+        assert_eq!(panel.list.selected_id().as_deref(), Some("dim::plain"));
+        assert_eq!(panel.handle_key(key_of(KeyCode::Down)), Effect::None);
+        assert_eq!(panel.list.selected_id().as_deref(), Some("dim::flash"));
+    }
+
+    #[test]
+    fn a_continuation_loads_at_the_loaded_end_and_the_last_page_still_wraps() {
+        let next = ModelId {
+            provider_id: "dim".into(),
+            model_id: "extra".into(),
+        };
+        let mut panel = ModelsPanel::new();
+        panel.page(
+            "",
+            None,
+            Ok(vec![ModelList {
+                query: String::new(),
+                next: Some(next.clone()),
+                models: vec![
+                    item("flash", &[], None, None),
+                    item("plain", &[], None, None),
+                ],
+                ..Default::default()
+            }]),
+        );
+        assert_eq!(
+            panel.handle_key(key_of(KeyCode::Down)),
+            Effect::QueryModels {
+                query: String::new(),
+                after: Some(next.clone()),
+            },
+            "reaching the loaded end asks for the next page instead of wrapping"
+        );
+        assert_eq!(panel.list.selected_id().as_deref(), Some("dim::plain"));
+        assert_eq!(
+            panel.handle_key(key_of(KeyCode::Down)),
+            Effect::None,
+            "the request in flight is not repeated"
+        );
+        assert_eq!(panel.list.selected_id().as_deref(), Some("dim::plain"));
+        assert_eq!(panel.list.selected_id().as_deref(), Some("dim::plain"));
+        panel.page(
+            "",
+            Some(next),
+            Ok(vec![ModelList {
+                query: String::new(),
+                models: vec![item("extra", &[], None, None)],
+                ..Default::default()
+            }]),
+        );
+        assert_eq!(panel.list.selected_id().as_deref(), Some("dim::plain"));
+        panel.handle_key(key_of(KeyCode::Down));
+        assert_eq!(panel.list.selected_id().as_deref(), Some("dim::extra"));
+        panel.handle_key(key_of(KeyCode::Down));
+        assert_eq!(
+            panel.list.selected_id().as_deref(),
+            Some("dim::flash"),
+            "a fully loaded list wraps again"
+        );
+    }
+
+    #[test]
+    fn a_wrapped_up_asks_for_the_next_page() {
+        let next = ModelId {
+            provider_id: "dim".into(),
+            model_id: "extra".into(),
+        };
+        let mut panel = ModelsPanel::new();
+        panel.page(
+            "",
+            None,
+            Ok(vec![ModelList {
+                query: String::new(),
+                next: Some(next.clone()),
+                models: vec![
+                    item("flash", &[], None, None),
+                    item("plain", &[], None, None),
+                ],
+                ..Default::default()
+            }]),
+        );
+        assert_eq!(
+            panel.handle_key(key_of(KeyCode::Up)),
+            Effect::QueryModels {
+                query: String::new(),
+                after: Some(next),
+            }
+        );
+        assert_eq!(panel.list.selected_id().as_deref(), Some("dim::plain"));
+    }
+
+    #[test]
+    fn arrows_keep_an_empty_or_single_model_list_valid() {
+        let mut panel = ModelsPanel::new();
+        panel.set_models(Ok(ModelList::default()));
+        for code in [KeyCode::Up, KeyCode::Down] {
+            assert_eq!(panel.handle_key(key_of(code)), Effect::None);
+            assert_eq!(panel.list.selected_id(), None);
+        }
+        panel.set_models(Ok(ModelList {
+            models: vec![item("only", &[], None, None)],
+            ..Default::default()
+        }));
+        for code in [KeyCode::Up, KeyCode::Down, KeyCode::Up] {
+            assert_eq!(panel.handle_key(key_of(code)), Effect::None);
+            assert_eq!(panel.list.selected_id().as_deref(), Some("dim::only"));
+        }
+    }
+
+    #[test]
+    fn the_fixed_model_picker_wraps_like_the_model_list() {
+        let mut panel = managed();
+        policy(&mut panel);
+        panel.handle_key(key_of(KeyCode::Tab));
+        panel.handle_key(key_of(KeyCode::Enter));
+        panel.handle_key(key_of(KeyCode::Down));
+        panel.handle_key(key_of(KeyCode::Down));
+        assert_eq!(panel.handle_key(key_of(KeyCode::Enter)), Effect::None);
+        assert!(matches!(panel.view, View::Fixed));
+        assert_eq!(panel.list.selected_id().as_deref(), Some("dim::flash"));
+        assert_eq!(panel.handle_key(key_of(KeyCode::Up)), Effect::None);
+        assert_eq!(panel.list.selected_id().as_deref(), Some("other::plain"));
     }
 
     #[test]
