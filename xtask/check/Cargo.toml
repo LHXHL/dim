@@ -8,10 +8,14 @@ publish = false
 
 [dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }
+ra-ap-rustc_lexer = "0.150.0"
 rutis-types = "0.25.0"
 serde.workspace = true
 serde_json.workspace = true
 syn = { version = "2", features = ["extra-traits", "full", "visit"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

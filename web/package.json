@@ -11,6 +11,7 @@
     "dev": "vite",
     "build": "tsc -p tsconfig.react.json && vite build",
     "test": "node --test \"tests/*.mjs\" \"**/*.test.mjs\" && vitest run",
+    "lint:branch-id": "oxlint --config oxlint.config.json src",
     "typecheck": "tsc -p tsconfig.react.json",
     "preview": "vite preview"
   },
@@ -54,6 +55,7 @@
     "@vitejs/plugin-vue": "^5.2.4",
     "jsdom": "^26.1.0",
     "markstream-vue": "2.0.19",
+    "oxlint": "^1.68.0",
     "pinia": "^2.3.1",
     "tailwindcss": "^4.3.0",
     "typescript": "^5.9.3",

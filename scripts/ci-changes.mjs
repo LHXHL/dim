@@ -34,6 +34,7 @@ const rules=[
   [/^benchmarks\/baselines\/[^/]+\.json$/,[]],
   [/^(?:models|assets)\//,[]],
   [/^\.agents\/|^\.github\/(?:ISSUE_TEMPLATE\/|pull_request_template\.md$|PULL_REQUEST_TEMPLATE\.md$)/,[]],
+  [/^docs\/.*\.md$|^[^/]+\.md$/,['static']],
   [documentation,[]],
   [/^deny\.toml$|^LICENSE$/,['dependencies']],
   [/^web\/src\/features\/chat\/quote-cases\.json$/,['web','rust','windows']],
@@ -120,9 +121,7 @@ if (import.meta.main) {
         if (files.length) {
           console.log(JSON.stringify(files));
           const selected=classify(files);
-          // Stage ADR 026 D5 rollout: skip main pushes that select no check
-          // group, and keep code pushes full until the daily sweep is verified.
-          if (!Object.values(selected).includes(true)) result=selected;
+          if (groups.every(group=>group==='static' || !selected[group])) result=selected;
         }
       } catch {
         console.log('Could not compare the push base; running all check groups.');

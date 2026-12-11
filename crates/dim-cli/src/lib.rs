@@ -105,11 +105,13 @@ async fn daemon_link(
     options: &Options,
     start: bool,
     locale: locale::Locale,
+    features: &[&'static str],
 ) -> Result<(rutis::host::FiberView, Arc<plugins::Connection>)> {
     let link = root.plugin(plugins::DaemonLink {
         options: options.clone(),
         start,
         locale,
+        features: features.to_vec(),
     });
     (&link).await.map_err(plugin_error)?;
     let connection = root
@@ -124,7 +126,15 @@ async fn open_tui(
     initial: Option<ui::Initial>,
     locale: locale::Locale,
 ) -> Result<i32> {
-    let (link, _connection) = match daemon_link(root, options, true, locale).await {
+    let (link, _connection) = match daemon_link(
+        root,
+        options,
+        true,
+        locale,
+        &[dim_agent_types::SESSION_LAGGED_FEATURE],
+    )
+    .await
+    {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Err(error) => match error.downcast_ref::<client::NewerStore>() {
             Some(store) => {
@@ -277,7 +287,7 @@ async fn hold_web(
     open_browser: bool,
     locale: locale::Locale,
 ) -> Result<i32> {
-    let (_, connection) = daemon_link(root, options, true, locale).await?;
+    let (_, connection) = daemon_link(root, options, true, locale, &[]).await?;
     if let Some(notice) = connection.take_notice() {
         eprintln!("{}", daemon_notice(locale, &notice));
     }
@@ -294,7 +304,7 @@ async fn hold_web(
 }
 
 async fn disable_web(root: &rutis::Ctx, options: &Options, locale: locale::Locale) -> Result<i32> {
-    let (link, connection) = daemon_link(root, options, false, locale).await?;
+    let (link, connection) = daemon_link(root, options, false, locale, &[]).await?;
     let Some(mut client) = connection.take() else {
         println!("Daemon is not running.");
         let _ = link.dispose().await;
@@ -875,7 +885,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     }
     let images = images::load(&options.images)?;
     let stop = matches!(options.action, Action::DaemonStop);
-    let (_, connection) = daemon_link(root, &options, !stop, locale).await?;
+    let (_, connection) = daemon_link(root, &options, !stop, locale, &[]).await?;
     if stop {
         return client::stop(connection.take()).await;
     }

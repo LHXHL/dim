@@ -71,10 +71,13 @@ Run at the workspace root:
 | `./dev check` | Daily: formatting and Clippy for CLI and App Server |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Before merging |
 | `cargo test --workspace --locked` | Before merging |
-| `cargo run --locked -p xtask-check` | Pure static checks (crate/module boundaries, `npm/branch-services.d.ts`, plugin locks, skill versions, i18n keys, `literal_main`) |
-| `cargo run --locked -p xtask -- check` | After changing capabilities, assembly, or dependencies (`xtask-check` plus live service-face and retired-name checks) |
+| `cargo run --locked -p xtask-check` | Pure static checks (crate/module boundaries, `npm/branch-services.d.ts`, plugin locks, skill versions, i18n keys, Rust branch ID literals, retired names) |
+| `npm run lint:branch-id --prefix web` | Check branch ID literals in Web application code |
+| `cargo run --locked -p xtask -- check` | After changing capabilities, assembly, or dependencies (`xtask-check` plus live service-face checks) |
 | `node --test scripts/*.test.mjs` | After changing development or release scripts |
 | `cargo build --locked -p dimcode -p dim-app-server && node scripts/tui-tmux/run.mjs` | Before and after changing terminal UI behavior (local only) |
+
+When retiring a name without a compatibility alias, add its old spelling and replacement to [the retired-name list](xtask/retired-names.json).
 
 The full CI pipeline is defined in `.github/workflows/ci.yml`. Release preparation and publication follow [docs/rules/release.md](docs/rules/release.md) and [.agents/skills/dim-release/SKILL.md](.agents/skills/dim-release/SKILL.md).
 

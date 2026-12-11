@@ -37,6 +37,7 @@ pub struct DaemonLink {
     pub options: Options,
     pub start: bool,
     pub locale: crate::locale::Locale,
+    pub features: Vec<&'static str>,
 }
 
 impl Plugin for DaemonLink {
@@ -47,9 +48,14 @@ impl Plugin for DaemonLink {
     }
 
     async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
-        let linked = client::connect_inner(&self.options, self.start, self.locale)
-            .await
-            .map_err(ErrorKind::PluginFailed)?;
+        let linked = client::connect_inner_with_features(
+            &self.options,
+            self.start,
+            self.locale,
+            &self.features,
+        )
+        .await
+        .map_err(ErrorKind::PluginFailed)?;
         let (client, notice) = match linked {
             Some(link) => (Some(link.client), link.notice),
             None => (None, None),

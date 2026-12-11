@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { pollMilliseconds, settleMilliseconds } from './registry-wait.mjs';
+import { pollMilliseconds, promoteSettleMilliseconds, settleMilliseconds } from './registry-wait.mjs';
 
 const [receipt, mode, flag, ...extra] = process.argv.slice(2);
 assert(receipt && ['source', 'snapshot', 'promote', 'npm', 'mirror'].includes(mode)
@@ -141,8 +141,8 @@ const FOREIGN = 'foreign';
  * `FOREIGN` is a publication this run did not make and cannot wait away.
  * A value that contradicts what this run published about itself is an error.
  */
-async function provenance(name, version, sourceCommit) {
-  const document = await read(`${upstream}/${name}/${version}`, 30_000);
+async function provenance(name, version, sourceCommit, deadline) {
+  const document = await read(`${upstream}/${name}/${version}`, Math.min(30_000, Math.max(1, Math.ceil(deadline - performance.now()))));
   if (document === null) {
     console.error(`Cannot read ${name}@${version}: the registry did not answer`);
     return UNKNOWN;
@@ -157,7 +157,9 @@ async function provenance(name, version, sourceCommit) {
     return READY;
   }
   assert(metadata.dist.tarball.startsWith(`${upstream}/${name}/-/`), `Unexpected tarball URL: ${name}`);
-  const archive = await read(metadata.dist.tarball, 120_000,
+  const remaining = Math.ceil(deadline - performance.now());
+  if (remaining <= 0) return UNKNOWN;
+  const archive = await read(metadata.dist.tarball, Math.min(120_000, remaining),
     response => response.arrayBuffer());
   if (archive === null) {
     console.error(`Cannot read ${metadata.dist.tarball}: the registry did not answer`);
@@ -167,7 +169,13 @@ async function provenance(name, version, sourceCommit) {
   assert(archive.ok, `${metadata.dist.tarball}: HTTP ${archive.status}`);
   const bytes = Buffer.from(archive.body);
   assert.equal(`sha512-${createHash('sha512').update(bytes).digest('base64')}`, metadata.dist.integrity, `Tarball integrity mismatch: ${name}`);
-  const unpacked = spawnSync('tar', ['-xzO', 'package/release-manifest.json'], { input: bytes, maxBuffer: 16 * 1024 * 1024 });
+  const unpackMilliseconds = Math.ceil(deadline - performance.now());
+  if (unpackMilliseconds <= 0) return UNKNOWN;
+  const unpacked = spawnSync('tar', ['-xzO', 'package/release-manifest.json'], {
+    input: bytes, maxBuffer: 16 * 1024 * 1024,
+    timeout: Number.isFinite(unpackMilliseconds) ? unpackMilliseconds : undefined,
+  });
+  if (unpacked.error?.code === 'ETIMEDOUT') return UNKNOWN;
   assert.ifError(unpacked.error);
   assert.equal(unpacked.status, 0, `Cannot read release manifest: ${name}`);
   const manifest = JSON.parse(unpacked.stdout);
@@ -183,31 +191,38 @@ async function provenance(name, version, sourceCommit) {
  * not `READY` ends the read and names itself, so a wait that runs out reports
  * which package the registry never served instead of only the version.
  */
-async function complete(version, sourceCommit) {
+async function complete(version, sourceCommit, deadline = Infinity) {
   assert(channelVersion.test(version), `Expected X.Y.Z-${channel}.N: ${version}`);
   if (!isAlpha) assert(compare(version, MIN_BETA_VERSION) >= 0, `Expected beta >= ${MIN_BETA_VERSION}: ${version}`);
   assert(/^[a-f0-9]{40}$/.test(sourceCommit), 'Invalid source commit');
   for (const name of names) {
-    const outcome = await provenance(name, version, sourceCommit);
+    if (performance.now() >= deadline) return { outcome: UNKNOWN, name };
+    const outcome = await provenance(name, version, sourceCommit, deadline);
     if (outcome !== READY) return { outcome, name };
+    if (performance.now() >= deadline) return { outcome: UNKNOWN, name };
     console.log(`Verified provenance: ${name}@${version} from ${sourceCommit}`);
   }
   return { outcome: READY, name: undefined };
 }
 
-/**
- * `complete` repeated while `retry` names the outcome, so a registry that has
- * not caught up is waited out and a wrong publication is not. Returns the last
- * outcome, which is a wait that ran out when it is still a `retry` one.
- */
 async function settle(version, sourceCommit, retry) {
-  const deadline = Date.now() + settleMilliseconds;
-  for (;;) {
-    const result = await complete(version, sourceCommit);
-    if (!retry.includes(result.outcome) || Date.now() >= deadline) return result;
-    console.log(`${result.name}@${version} is ${result.outcome} on ${upstream}; reading again in ${pollMilliseconds} ms`);
-    await delay(Math.min(pollMilliseconds, deadline - Date.now()));
-  }
+  const promoting = mode === 'promote';
+  const budgetMilliseconds = promoting ? promoteSettleMilliseconds : settleMilliseconds;
+  const deadline = performance.now() + budgetMilliseconds;
+  let poll = promoting ? Math.min(pollMilliseconds, 60_000) : pollMilliseconds;
+  let result;
+  do {
+    result = await complete(version, sourceCommit, promoting ? deadline : undefined);
+    if (!retry.includes(result.outcome)) return result;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    const waitMilliseconds = Math.min(poll, Math.ceil(remaining));
+    console.log(`${result.name}@${version} is ${result.outcome} on ${upstream}; reading again in ${waitMilliseconds} ms`);
+    await delay(waitMilliseconds);
+    if (promoting) poll = Math.min(poll * 2, 60_000);
+  } while (performance.now() < deadline);
+  assert(!promoting, `${result.name}@${version} remained ${result.outcome} on ${upstream} after waiting ${budgetMilliseconds} ms for npm registry propagation`);
+  return result;
 }
 
 /**

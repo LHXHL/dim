@@ -18,6 +18,19 @@ enum Pending {
     Goal(u64),
     Tool(u64, String, String),
 }
+impl Pending {
+    fn request(&self) -> u64 {
+        match self {
+            Self::Attach(request)
+            | Self::History(request)
+            | Self::Detach(request)
+            | Self::Turn(request)
+            | Self::Methods(request)
+            | Self::Goal(request)
+            | Self::Tool(request, ..) => *request,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum EarlierRead {
@@ -91,10 +104,14 @@ pub(super) struct Members {
     pages: VecDeque<String>,
     unavailable: HashSet<String>,
     agents: Option<(u64, u64, Vec<String>)>,
+    ignored: HashSet<u64>,
 }
 
 impl Members {
-    pub(super) fn owns(&self, request_id: u64) -> bool {
+    pub(super) fn owns(&mut self, request_id: u64) -> bool {
+        if self.ignored.remove(&request_id) {
+            return false;
+        }
         self.agents
             .as_ref()
             .is_some_and(|(id, _, _)| *id == request_id)
@@ -192,6 +209,8 @@ impl Worker {
             .is_some_and(|branch| branch.done)
         {
             needed.extend(self.projection.unfinished_members().map(str::to_owned));
+        } else {
+            needed.extend(self.members.observations.keys().cloned());
         }
         if let Some((projection_id, id)) = &self.members.selected
             && *projection_id == self.projection_id
@@ -660,6 +679,29 @@ impl Worker {
             self.members.pages.push_back(id.clone());
         }
         true
+    }
+
+    pub(super) fn resync_member(&mut self, session_id: &str) {
+        let Some(observation) = self.members.observations.get_mut(session_id) else {
+            return;
+        };
+        if let Some(pending) = observation.pending.take() {
+            self.members.ignored.insert(pending.request());
+        }
+        observation.projection = Projection::default();
+        observation.state = MemberConversationState::Loading;
+        observation.model = None;
+        observation.attached = false;
+        observation.closing = false;
+        observation.window = Default::default();
+        observation.model_through = 0;
+        observation.earlier = EarlierRead::None;
+        observation.goal_available = false;
+        observation.tool_available = false;
+        observation.goal_stale = false;
+        observation.cursor = 0;
+        observation.live.clear();
+        self.member_changed(session_id);
     }
 
     pub(super) fn member_notice(&mut self, session_id: &str, notice: Notice) {
@@ -1316,5 +1358,75 @@ mod tests {
             Earlier::AtStart,
             "a closed member has no earlier history to read"
         );
+    }
+
+    #[tokio::test]
+    async fn a_lagged_member_is_reobserved_in_place() {
+        let (mut worker, _receiver, sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        select(&mut worker, observation(None, Some(Pending::History(42))));
+        worker.resync_member("member");
+        assert!(
+            !worker.members.owns(42),
+            "an in-flight window read from before the lag is ignored"
+        );
+        let observation = &worker.members.observations["member"];
+        assert!(!observation.closing);
+        assert!(!observation.attached);
+        assert!(matches!(
+            observation.state,
+            MemberConversationState::Loading
+        ));
+        assert!(observation.projection.rows().is_empty());
+        assert!(observation.cursor == 0);
+        worker
+            .poll_member()
+            .await
+            .expect("the member is reattached");
+        let attach = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(request) = sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|request| {
+                        request["method"] == "session.attach"
+                            && request["params"]["sessionId"] == "member"
+                    })
+                    .cloned()
+                {
+                    break request;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the reset observation attaches again in place");
+        assert!(
+            !sent.lock().unwrap().iter().any(|request| {
+                request["method"] == "session.detach" && request["params"]["sessionId"] == "member"
+            }),
+            "a lagged member never leaves the session unattended"
+        );
+        worker
+            .member_reply(
+                attach["id"].as_u64().unwrap(),
+                Ok(json!({"sequence":1,"model":{"providerId":"test","modelId":"test"}})),
+            )
+            .await;
+        worker.poll_member().await.expect("the window is reread");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if sent.lock().unwrap().iter().any(|request| {
+                    request["method"] == "session.history"
+                        && request["params"]["sessionId"] == "member"
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the reset observation refetches its window");
     }
 }

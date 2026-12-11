@@ -1611,6 +1611,11 @@ pub struct ClosedNotice {
     pub reason: Option<String>,
 }
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaggedNotice {
+    pub session_id: String,
+}
+#[derive(Debug, Serialize)]
 pub struct ProgressNotice {
     pub id: RequestId,
     pub method: String,
@@ -1644,6 +1649,7 @@ notifications! {
     ApprovalRequest(ApprovalRequest) = "approval.request",
     ApprovalCancelled(ApprovalCancelled) = "approval.cancelled",
     Closed(ClosedNotice) = "session.closed",
+    Lagged(LaggedNotice) = "session.lagged",
     TreeEvent(crate::tree_protocol::EventNotice) = "session.event",
     Display(crate::tree_protocol::DisplayNotice) = "session.display",
     BranchState(crate::tree_protocol::StateNotice) = "session.state",

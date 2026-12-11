@@ -766,11 +766,22 @@ pub(crate) fn shell_word(word: &str) -> String {
     }
 }
 
+#[cfg(test)]
 async fn connect_negotiating(
     config: &ConnectionConfig,
     starting: bool,
     negotiate: bool,
     wait: &mut StartupWait<'_>,
+) -> Result<Option<Client>> {
+    connect_negotiating_with_features(config, starting, negotiate, wait, &[]).await
+}
+
+async fn connect_negotiating_with_features(
+    config: &ConnectionConfig,
+    starting: bool,
+    negotiate: bool,
+    wait: &mut StartupWait<'_>,
+    features: &[&str],
 ) -> Result<Option<Client>> {
     let mut config = config.clone();
     loop {
@@ -784,7 +795,7 @@ async fn connect_negotiating(
             }
             Err(error) => return Err(error.into()),
         };
-        let id = client.greet().await?;
+        let id = client.greet_with_features(features).await?;
         let greeting = wait.reply(&mut client, id).await;
         let greeting = match greeting.and_then(|reply| client.complete_hello(reply)) {
             Err(error) if hello_invalid_params(&error) => {
@@ -856,15 +867,28 @@ pub async fn connect_inner(
     start: bool,
     locale: crate::locale::Locale,
 ) -> Result<Option<Link>> {
+    connect_inner_with_features(options, start, locale, &[]).await
+}
+
+pub async fn connect_inner_with_features(
+    options: &Options,
+    start: bool,
+    locale: crate::locale::Locale,
+    features: &[&str],
+) -> Result<Option<Link>> {
     if let Some(endpoint) = &options.endpoint {
         let config = connection_config(options, endpoint.clone(), server(options)?, None);
-        let client = tokio::time::timeout(DAEMON_START_TIMEOUT, Client::connect(&config)).await??;
+        let client = tokio::time::timeout(
+            DAEMON_START_TIMEOUT,
+            Client::connect_with_features(&config, features),
+        )
+        .await??;
         return Ok(Some(Link {
             client,
             notice: None,
         }));
     }
-    let link = connect_local(options, start, locale).await?;
+    let link = connect_local_with_features(options, start, locale, features).await?;
     if start
         && link.is_some()
         && !matches!(options.action, crate::args::Action::Acp { .. })
@@ -879,6 +903,15 @@ pub(crate) async fn connect_local(
     options: &Options,
     start: bool,
     locale: crate::locale::Locale,
+) -> Result<Option<Link>> {
+    connect_local_with_features(options, start, locale, &[]).await
+}
+
+pub(crate) async fn connect_local_with_features(
+    options: &Options,
+    start: bool,
+    locale: crate::locale::Locale,
+    features: &[&str],
 ) -> Result<Option<Link>> {
     let profile = if !start {
         None
@@ -940,7 +973,9 @@ pub(crate) async fn connect_local(
     } else {
         None
     };
-    let found = connect_negotiating(&connection, false, negotiate, &mut wait).await?;
+    let found =
+        connect_negotiating_with_features(&connection, false, negotiate, &mut wait, features)
+            .await?;
     if let Some(client) = found
         && let Some(link) = adopt(
             client,
@@ -1063,7 +1098,10 @@ pub(crate) async fn connect_local(
     let mut child: Option<std::process::Child> = None;
     let mut poll = Duration::from_millis(5);
     loop {
-        if let Some(client) = connect_negotiating(&connection, true, negotiate, &mut wait).await? {
+        if let Some(client) =
+            connect_negotiating_with_features(&connection, true, negotiate, &mut wait, features)
+                .await?
+        {
             match adopt(
                 client,
                 start,

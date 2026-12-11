@@ -5,6 +5,7 @@ pub mod literal_main;
 pub mod modules;
 pub mod npm;
 pub mod plugin_skills;
+mod retired;
 pub mod types;
 
 use std::path::{Path, PathBuf};
@@ -28,5 +29,6 @@ pub fn check_all(root: &Path) -> Result<()> {
     plugin_skills::check(root)?;
     i18n::check(root)?;
     literal_main::check(root)?;
+    retired::check(root)?;
     Ok(())
 }

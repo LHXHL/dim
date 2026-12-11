@@ -64,10 +64,8 @@ struct Turn {
     failed: Option<String>,
     continued: bool,
     deferred: Option<FailureChain>,
-    unoffered_calls: u32,
     web_search: bool,
 }
-const MAX_UNOFFERED_CALLS_PER_TURN: u32 = 3;
 
 fn reload_settlement(outcome: &ModelOutputOutcome) -> bool {
     match outcome {
@@ -288,7 +286,6 @@ impl AgentLoop {
             failed: None,
             continued: false,
             deferred: None,
-            unoffered_calls: 0,
             web_search: false,
         });
         self.timeline
@@ -986,7 +983,6 @@ impl AgentLoop {
                     failed: Some(CAPABILITY_RELOADING.into()),
                     continued: false,
                     deferred: None,
-                    unoffered_calls: 0,
                     web_search: false,
                 });
                 query.from = Some(TimelinePosition {
@@ -1800,49 +1796,25 @@ impl AgentLoop {
                         } else if let Some(reason) = turn.interrupted.clone() {
                             self.end(turn, TurnOutcome::Cancelled { reason })?;
                         } else if !request.calls.is_empty() {
-                            let unoffered = match self.binding.definitions(&request.id) {
-                                Ok(definitions) => {
-                                    let offered: std::collections::HashSet<String> =
-                                        definitions.iter().map(|tool| tool.name.clone()).collect();
-                                    request
-                                        .calls
-                                        .iter()
-                                        .filter(|call| !offered.contains(&call.name))
-                                        .count() as u32
-                                }
-                                Err(_) => 0,
-                            };
-                            if turn.unoffered_calls + unoffered > MAX_UNOFFERED_CALLS_PER_TURN {
-                                self.end(
-                                    turn,
-                                    TurnOutcome::Failed {
-                                        error: format!(
-                                            "Too many calls to tools that were not offered in this turn (over {MAX_UNOFFERED_CALLS_PER_TURN})"
-                                        ),
-                                    },
-                                )?;
-                            } else {
-                                turn.unoffered_calls += unoffered;
-                                let publication = self.binding.claim(
-                                    &request.id,
-                                    &request.calls,
-                                    &ToolExecutionContext {
-                                        turn_id: turn.id.clone(),
-                                        request_id: request.id.clone(),
-                                        branch_id: self.branch.clone(),
-                                    },
-                                );
-                                let event = self.timeline.append(
-                                    EventKind::ToolCall(ToolCallData {
-                                        turn_id: turn.id.clone(),
-                                        request_id: request.id.clone(),
-                                        calls: request.calls.clone(),
-                                    })
-                                    .into(),
-                                )?;
-                                publication.assign(&self.timeline, event.sequence);
-                                request.call_event_id = Some(event.id.clone());
-                            }
+                            let publication = self.binding.claim(
+                                &request.id,
+                                &request.calls,
+                                &ToolExecutionContext {
+                                    turn_id: turn.id.clone(),
+                                    request_id: request.id.clone(),
+                                    branch_id: self.branch.clone(),
+                                },
+                            );
+                            let event = self.timeline.append(
+                                EventKind::ToolCall(ToolCallData {
+                                    turn_id: turn.id.clone(),
+                                    request_id: request.id.clone(),
+                                    calls: request.calls.clone(),
+                                })
+                                .into(),
+                            )?;
+                            publication.assign(&self.timeline, event.sequence);
+                            request.call_event_id = Some(event.id.clone());
                         } else if self.driven() {
                             self.binding.release(&request.id);
                             self.next_model(turn, None, None, event.sequence)?;
