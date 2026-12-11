@@ -2353,11 +2353,13 @@ impl ProviderService {
                                     .collect::<Vec<_>>(),
                             )?;
                             if !record.remote_models
-                                && let Ok(Some(current)) = persistence::static_read(
+                                && record.definition_fingerprint.as_deref()
+                                    == bundled.fingerprint(&provider_id)
+                                && let Some(current) = persistence::static_read(
                                     &tx,
                                     &provider_id,
                                     persistence::Models::All,
-                                )
+                                )?
                             {
                                 restored.models = current.models;
                             }
