@@ -3,7 +3,6 @@ mod app_server;
 mod catalog;
 mod plugins;
 mod prompt_eval;
-mod retired;
 mod rule;
 mod scenario_eval;
 mod summary_eval;
@@ -61,7 +60,6 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Some("check") => {
             xtask_check::check_all(&root())?;
             catalog::collect().await?;
-            retired::check(&root())?;
         }
         Some("types") => xtask_check::types::write(&root())?,
         _ => {

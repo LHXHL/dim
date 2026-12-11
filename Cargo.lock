@@ -3946,6 +3946,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
+name = "ra-ap-rustc_lexer"
+version = "0.150.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "798846b5bb9cf4e514e5edc27fa897d5f1c839716fe216bd6c2ca172d678c4d0"
+dependencies = [
+ "memchr",
+ "unicode-ident",
+ "unicode-properties",
+]
+
+[[package]]
 name = "radium"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6615,10 +6626,12 @@ name = "xtask-check"
 version = "0.1.0-alpha.35"
 dependencies = [
  "proc-macro2",
+ "ra-ap-rustc_lexer",
  "rutis-types",
  "serde",
  "serde_json",
  "syn 2.0.119",
+ "tempfile",
 ]
 
 [[package]]

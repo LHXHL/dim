@@ -25,9 +25,7 @@ const runSelector=(cwd,event,before='')=>{
   }));
 };
 
-test('documentation and non-code repository metadata need no build group',()=>{
-  assert.deepEqual(classify(['docs/rules/architecture.md','docs/decisions/README.md']),only());
-  assert.deepEqual(classify(['README.md','AGENTS.md']),only());
+test('non-code repository metadata outside scanned Markdown needs no build group',()=>{
   assert.deepEqual(classify(['benchmarks/baselines/result.json']),only());
   assert.deepEqual(classify(['models/tool-model/ToolSegments.tla','assets/dimagent-banner.png']),only());
   assert.deepEqual(classify([
@@ -38,12 +36,10 @@ test('documentation and non-code repository metadata need no build group',()=>{
   ]),only());
 });
 
-test('all docs paths skip every build group',()=>{
-  assert.deepEqual(classify(['docs/architecture/rust-agent/plugins/ModelProvider.md']),only());
-  assert.deepEqual(classify(['docs/design/appserver/native-storage-format.md']),only());
-  assert.deepEqual(classify(['docs/architecture/tui-e2e.md']),only());
-  assert.deepEqual(classify(['docs/design/plugins/EventHub.md']),only());
-  assert.deepEqual(classify(['docs/typescript-plugin-authoring.md']),only());
+test('Markdown selects only the static check group',()=>{
+  assert.deepEqual(classify(['README.md','AGENTS.md']),only('static'));
+  assert.deepEqual(classify(['docs/architecture/rust-agent/plugins/ModelProvider.md']),only('static'));
+  assert.deepEqual(classify(['docs/design/timeline-branches.md']),only('static'));
   assert.deepEqual(classify(['docs/examples/Cargo.toml']),only());
 });
 
@@ -79,7 +75,7 @@ test('source areas select their groups',()=>{
   assert.deepEqual(classify(['crates/dim-cli/src/main.rs']),only('rust','windows'));
   assert.deepEqual(classify(['crates/dim-client/src/lib.rs']),only('rust','windows','node'));
   assert.deepEqual(classify(['vendor/grok-build/xai-ratatui-textarea/src/lib.rs']),only('rust','windows','node'));
-  assert.deepEqual(classify(['docs/notes.md','crates/dim-cli/src/notes.rs']),only('rust','windows'));
+  assert.deepEqual(classify(['docs/notes.md','crates/dim-cli/src/notes.rs']),only('rust','windows','static'));
 });
 
 test('Windows-native flows follow their storage, host and named pipe paths',()=>{
@@ -210,7 +206,7 @@ test('main push checks use the whole push range in a shallow checkout',{skip:!ha
   git(temporary,'clone','-q','--depth=2',pathToFileURL(source).href,checkout);
   assert.notEqual(spawnSync('git',['cat-file','-e',docsBase],{cwd:checkout}).status,0);
 
-  assert.deepEqual(runSelector(checkout,'push',docsBase),only(),'a docs-only range skips all build groups');
+  assert.deepEqual(runSelector(checkout,'push',docsBase),only('static'),'a docs-only range runs just static checks');
   assert.deepEqual(runSelector(checkout,'push',initial),only(...groups),'an earlier root Cargo.toml commit keeps the full run');
   assert.deepEqual(runSelector(checkout,'push','f'.repeat(40)),only(...groups),'an unavailable base keeps the full run');
   assert.deepEqual(runSelector(checkout,'schedule',docsBase),only(...groups),'scheduled sweeps stay full');
@@ -228,9 +224,18 @@ test('main push checks use the whole push range in a shallow checkout',{skip:!ha
   const plugins=path.join(checkout,'docs/architecture/rust-agent/plugins');
   mkdirSync(plugins,{recursive:true});
   writeFileSync(path.join(plugins,'ModelProvider.md'),'# ModelProvider\n');
-  git(checkout,'add','-A');
+  git(checkout,'add','docs/architecture/rust-agent/plugins/ModelProvider.md');
   git(checkout,'commit','-q','-m','document the model provider plugin');
-  assert.deepEqual(runSelector(checkout,'push',pluginBase),only(),'documentation under docs/architecture skips all build groups');
+  assert.deepEqual(runSelector(checkout,'push',pluginBase),only('static'));
+
+  git(checkout,'checkout','-q','-b','docs-only');
+  mkdirSync(path.join(checkout,'docs/design'));
+  writeFileSync(path.join(checkout,'docs/design/timeline-branches.md'),'# Branches\n');
+  git(checkout,'add','docs/design/timeline-branches.md');
+  git(checkout,'commit','-qm','design docs');
+  git(checkout,'checkout','-q','main');
+  git(checkout,'merge','-q','--no-ff','-m','merge','docs-only');
+  assert.deepEqual(runSelector(checkout,'pull_request'),only('static'));
 
   const clientBase=git(checkout,'rev-parse','HEAD').trim();
   mkdirSync(path.join(checkout,'crates/dim-client/src'),{recursive:true});

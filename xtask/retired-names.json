@@ -15,6 +15,9 @@
       "new": "TimelineLifecycle",
       "note": "the control trait is the assembly-internal lifecycle"
     },
+    { "old": "timelineTreeControl", "new": "TimelineLifecycle" },
+    { "old": "timelineTree.input", "new": "timelineContext.input" },
+    { "old": "timelineTree.query", "new": "timelineTree.read" },
     { "old": "TimelineTree::input", "new": "timelineContext.input" },
     { "old": "TimelineTree::inputs", "new": "timelineContext.inputs" },
     { "old": "TimelineTree::input_if_head", "new": "timelineContext.inputIfHead" },
