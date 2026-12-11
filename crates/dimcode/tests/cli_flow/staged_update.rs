@@ -1656,7 +1656,11 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
         daemon.join().unwrap();
         assert_eq!(installed.installed(), version);
         assert_eq!(
-            fs::read_to_string(&marker).unwrap(),
+            fs::read_to_string(&marker).unwrap_or_else(|error| panic!(
+                "missing restart marker ({error}); stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )),
             format!("--home\n{}\ndaemon\nstart\n", installed.home.0.display())
         );
     }
