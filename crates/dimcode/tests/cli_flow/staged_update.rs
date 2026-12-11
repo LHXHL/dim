@@ -1657,10 +1657,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
         assert_eq!(installed.installed(), version);
         assert_eq!(
             fs::read_to_string(&marker).unwrap(),
-            format!(
-                "--home\n{}\ndaemon\nstart\n",
-                installed.home.0.display()
-            )
+            format!("--home\n{}\ndaemon\nstart\n", installed.home.0.display())
         );
     }
 
@@ -1677,7 +1674,9 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
         let daemon = fake_daemon(&installed.home.0, false);
         let marker = installed.home.0.join("replacement");
         let mut command = orchestration_command(&installed, &version, &launcher_script(&version));
-        command.env("UPDATE_RESTART", &marker).env("UPDATE_FAIL", "1");
+        command
+            .env("UPDATE_RESTART", &marker)
+            .env("UPDATE_FAIL", "1");
         let output = command.output().unwrap();
         assert!(
             !output.status.success(),
@@ -1689,10 +1688,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
         assert_eq!(installed.installed(), CURRENT);
         assert_eq!(
             fs::read_to_string(&marker).unwrap(),
-            format!(
-                "--home\n{}\ndaemon\nstart\n",
-                installed.home.0.display()
-            ),
+            format!("--home\n{}\ndaemon\nstart\n", installed.home.0.display()),
             "a failed install must not leave the stopped App Server down"
         );
     }

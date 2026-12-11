@@ -782,9 +782,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         };
         let command = client::invocation(&options);
         let updated = update::run(&command, &mut signals).await;
-        if stopped
-            && let Err(error) = client::start_replacement_daemon(&options).await
-        {
+        if stopped && let Err(error) = client::start_replacement_daemon(&options).await {
             eprintln!(
                 "Could not start the App Server: {error}. Start it with: {command} daemon start"
             );

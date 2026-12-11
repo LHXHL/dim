@@ -651,9 +651,7 @@ pub async fn stop_idle_for_update(
     }
 }
 
-pub async fn start_replacement_daemon(
-    options: &Options,
-) -> std::result::Result<(), String> {
+pub async fn start_replacement_daemon(options: &Options) -> std::result::Result<(), String> {
     let launcher = crate::update::restart_launcher()
         .or_else(|| std::env::current_exe().ok())
         .ok_or("the update produced no launcher to start the replacement server")?;
