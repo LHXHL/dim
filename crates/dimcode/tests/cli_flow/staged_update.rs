@@ -1616,6 +1616,14 @@ mod update_orchestration {
         )
     }
 
+    fn record_restarts(installed: &Installed, version: &str) {
+        let launcher = installed
+            .prefix
+            .join("lib/node_modules/dimcode-alpha/bin/dimcode.mjs");
+        fs::write(&launcher, launcher_script(version)).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     fn launcher_script(version: &str) -> String {
         format!(
             r#"#!/bin/sh
@@ -1653,6 +1661,39 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
                 "--home\n{}\ndaemon\nstart\n",
                 installed.home.0.display()
             )
+        );
+    }
+
+    #[test]
+    fn update_restarts_a_stopped_daemon_when_the_install_fails() {
+        if platform().is_none() {
+            return;
+        }
+        let version = next_version();
+        let installed = Installed::new(CURRENT, &["dima"]);
+        installed.mock_npm();
+        record_restarts(&installed, CURRENT);
+        installed.release();
+        let daemon = fake_daemon(&installed.home.0, false);
+        let marker = installed.home.0.join("replacement");
+        let mut command = orchestration_command(&installed, &version, &launcher_script(&version));
+        command.env("UPDATE_RESTART", &marker).env("UPDATE_FAIL", "1");
+        let output = command.output().unwrap();
+        assert!(
+            !output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        daemon.join().unwrap();
+        assert_eq!(installed.installed(), CURRENT);
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            format!(
+                "--home\n{}\ndaemon\nstart\n",
+                installed.home.0.display()
+            ),
+            "a failed install must not leave the stopped App Server down"
         );
     }
 

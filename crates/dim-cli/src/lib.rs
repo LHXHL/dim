@@ -775,17 +775,21 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     if matches!(options.action, Action::Update) {
         let locale = crate::ui::i18n::interface_locale(&options.home);
         let mut signals = plugins::Signals::listen()?;
-        let stopped = tokio::select! {
-            stopped = client::stop_idle_for_update(&options, locale) => stopped?,
-            () = signals.received() => return Err("Update interrupted".into()),
+        let stopped = if options.endpoint.is_none() {
+            client::stop_idle_for_update(&options, locale).await?
+        } else {
+            false
         };
         let command = client::invocation(&options);
-        update::run(&command, &mut signals).await?;
+        let updated = update::run(&command, &mut signals).await;
         if stopped
             && let Err(error) = client::start_replacement_daemon(&options).await
         {
-            eprintln!("Could not start the replacement App Server: {error}. Start it with: {command} daemon start");
+            eprintln!(
+                "Could not start the App Server: {error}. Start it with: {command} daemon start"
+            );
         }
+        updated?;
         return Ok(0);
     }
     update::hold_installation()?;
