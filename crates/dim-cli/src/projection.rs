@@ -406,6 +406,9 @@ impl Projection {
             }
             EventContent::InputDeleted(data) => {
                 self.inputs.retain(|input| input.input_id != data.input_id);
+                if let Some(index) = self.input_rows.remove(&data.input_id) {
+                    self.row(index).pending = false;
+                }
             }
             EventContent::BranchCreate(data) => {
                 let id = data.branch.get(..8).unwrap_or(&data.branch);

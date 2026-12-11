@@ -838,6 +838,20 @@ impl BranchRuntime {
             tokio::time::sleep(LOOP_RETURN_POLL).await;
         }
     }
+    async fn drain_dispatched(&self) {
+        let mut dispatch = self.progress.watch();
+        loop {
+            if self.progress.failure().is_some() {
+                return;
+            }
+            if self.dispatcher.sequence() >= self.timeline.committed() {
+                return;
+            }
+            if dispatch.changed().await.is_err() {
+                return;
+            }
+        }
+    }
     pub(crate) fn is_running(&self) -> bool {
         if self.is_closing() || self.progress.failure().is_some() {
             return false;
@@ -900,6 +914,9 @@ impl BranchRuntime {
                 stopped => stopped,
             };
             errors.extend(stopped.err());
+            if !unloading {
+                this.drain_dispatched().await;
+            }
             this.stop.cancel();
             let tasks = this.tasks.lock().unwrap().take();
             if let Some((driver, monitor)) = tasks {

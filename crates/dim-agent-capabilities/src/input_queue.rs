@@ -1,5 +1,6 @@
 mod pending;
 mod recovery;
+pub(crate) use recovery::settle_stored_line;
 
 use crate::{
     host::{CancelledFn, HostError, SessionFiles, cancelled_on},
@@ -103,29 +104,45 @@ struct QueueState {
     entries: Vec<Entry>,
     queued: usize,
     turn: TurnSlot,
+    ending: bool,
 }
 impl QueueState {
     fn step(&mut self, event: &AgentEvent) -> Vec<Decision> {
         match &event.kind {
-            EventKind::InputMessage(data) => self.input(
-                &event.id,
-                event.sequence,
-                data.effective_mode(),
-                data.handover
-                    .as_ref()
-                    .map(|handover| handover.turn_id.as_str()),
-            ),
+            EventKind::InputMessage(data) => {
+                let mut decisions = self.input(
+                    &event.id,
+                    event.sequence,
+                    data.effective_mode(),
+                    data.handover
+                        .as_ref()
+                        .map(|handover| handover.turn_id.as_str()),
+                );
+                decisions.extend(self.settle());
+                decisions
+            }
             EventKind::TurnStart(data) => {
                 self.turn = TurnSlot::Open(data.turn_id.clone());
                 Vec::new()
+            }
+            EventKind::BranchEnd(_) => {
+                self.ending = true;
+                self.settle()
             }
             EventKind::StopInterrupt(_) => {
                 if matches!(self.turn, TurnSlot::Starting) {
                     self.turn = TurnSlot::Idle;
                 }
-                Vec::new()
+                self.settle()
             }
-            EventKind::TurnEnd(data) => self.end_turn(&data.turn_id),
+            EventKind::TurnEnd(data) => {
+                let mut decisions = self.end_turn(&data.turn_id);
+                if self.ending {
+                    self.turn = TurnSlot::Idle;
+                    decisions.extend(self.settle());
+                }
+                decisions
+            }
             EventKind::InputConsumed(data) => {
                 if let Some(index) = self
                     .entries
@@ -170,6 +187,9 @@ impl QueueState {
                 released: false,
             },
         });
+        if self.ending {
+            return Vec::new();
+        }
         let held_queue = self.entries.iter().any(|entry| {
             matches!(
                 entry.kind,
@@ -183,6 +203,16 @@ impl QueueState {
             InputMode::Queue if !self.turn.is_idle() || held_queue => Vec::new(),
             _ => self.release(id),
         }
+    }
+    fn settle(&mut self) -> Vec<Decision> {
+        if !self.ending || !self.turn.is_idle() {
+            return Vec::new();
+        }
+        self.queued = 0;
+        self.entries
+            .drain(..)
+            .map(|entry| Decision::Delete(entry.id, None))
+            .collect()
     }
     fn end_turn(&mut self, turn: &str) -> Vec<Decision> {
         self.turn = TurnSlot::Idle;
@@ -209,6 +239,9 @@ impl QueueState {
         decisions
     }
     fn withdraw(&mut self, id: &str, steer: Option<InputMessageData>) -> Vec<Decision> {
+        if self.ending && steer.is_some() {
+            return Vec::new();
+        }
         match self.entries.iter().position(|entry| {
             entry.id == id && !matches!(entry.kind, EntryKind::Input { released: true, .. })
         }) {
@@ -235,6 +268,9 @@ impl QueueState {
         vec![Decision::Apply(entry.id.clone(), mode)]
     }
     fn held_queue_suffix(&self, id: &str) -> Option<Vec<(String, u64)>> {
+        if self.ending {
+            return None;
+        }
         let index = self.entries.iter().position(|entry| {
             entry.id == id
                 && matches!(
@@ -744,6 +780,7 @@ impl DynPlugin for InputQueuePlugin {
                         "input/withdraw",
                         "turn/start",
                         "turn/end",
+                        "branch/end",
                         "stop/interrupt",
                         "input/applied",
                         "input/deleted",
