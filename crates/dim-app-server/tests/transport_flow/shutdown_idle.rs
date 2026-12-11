@@ -792,3 +792,40 @@ async fn an_idle_shutdown_refuses_a_held_session_and_proceeds_for_a_faulted_sess
     assert_ok(&client.rpc("daemon.shutdown", json!({"ifIdle": true})).await);
     assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
 }
+
+#[tokio::test]
+async fn a_reported_fault_stops_a_running_session_counting_as_in_use_before_its_close_starts() {
+    let (server, agent) = launch_with(Arc::new(MockTools), ServerConfig::default(), |_| {}).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let session = agent.get_session(&sid).unwrap();
+    session
+        .line("main")
+        .unwrap()
+        .context()
+        .interrupt("probe".into())
+        .unwrap();
+    assert_eq!(
+        session.in_use(),
+        Some(dim_agent_runtime::InUse::Running),
+        "the interrupt tail keeps the branch running"
+    );
+    agent.routed_session(&sid).unwrap().scope().report_fault(
+        dim_agent_runtime::SessionFault::from(dim_agent_runtime::AgentError::fault(
+            "test",
+            "faulted session",
+        )),
+    );
+    assert!(session.failure().is_some());
+    assert!(
+        !session.is_closing(),
+        "the supervisor has not started the close"
+    );
+    assert_eq!(session.in_use(), None);
+
+    assert_ok(&client.rpc("daemon.shutdown", json!({"ifIdle": true})).await);
+    assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
+}
