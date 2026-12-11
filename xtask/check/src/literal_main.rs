@@ -10,12 +10,9 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const IDS: [&str; 2] = ["ROOT_BRANCH_ID", "DEFAULT_BRANCH_ID"];
 
-const HOMES: [(&str, &str); 2] = [
-    ("crates/dim-agent-types/src/events.rs", "pub const "),
-    ("web/src/rpc/protocol.ts", "export const "),
-];
+const HOME: &str = "crates/dim-agent-types/src/events.rs";
 
-const UNRELATED: [(&str, &str, &str); 9] = [
+const UNRELATED: [(&str, &str, &str); 4] = [
     (
         "crates/dim-app-server/src/storage/sqlite.rs",
         "is_readonly(\"main\")",
@@ -35,31 +32,6 @@ const UNRELATED: [(&str, &str, &str); 9] = [
         "crates/dim-app-server/src/web/content.rs",
         "| \"main\" | \"blockquote\",",
         "an HTML tag",
-    ),
-    (
-        "web/src/features/chat/ComposerPanel.vue",
-        ":data-variant=\"variant ?? 'main'\"",
-        "a layout variant's default",
-    ),
-    (
-        "web/src/features/chat/ComposerPanel.vue",
-        "variant?: \"main\" | \"panel\"",
-        "a layout variant's type",
-    ),
-    (
-        "web/src/chat-ui/WebChatTimeline.vue",
-        ":data-variant=\"variant ?? 'main'\"",
-        "a layout variant's default",
-    ),
-    (
-        "web/src/chat-ui/WebChatTimeline.vue",
-        "variant?: \"main\" | \"panel\"",
-        "a layout variant's type",
-    ),
-    (
-        "web/src/i18n",
-        "\"lines.main\": \"main\"",
-        "the root line's label",
     ),
 ];
 
@@ -81,10 +53,10 @@ pub fn check(root: &Path) -> Result<()> {
 
 fn findings(file: &str, text: &str, errors: &mut Vec<String>) -> Result<usize> {
     let mut allowed = 0;
-    let offsets = match uses(file, text) {
+    let offsets = match rust_uses(file, text) {
         Ok(offsets) => offsets,
         Err(error) => {
-            errors.push(error.to_string());
+            errors.push(error);
             return Ok(0);
         }
     };
@@ -96,9 +68,8 @@ fn findings(file: &str, text: &str, errors: &mut Vec<String>) -> Result<usize> {
         }
         if defines_an_id(source) {
             errors.push(format!(
-                "{file}:{line}: a branch id is defined once, in {} or {}; \
-                 name the definition's home in `HOMES` instead of copying it",
-                HOMES[0].0, HOMES[1].0
+                "{file}:{line}: a branch id is defined once, in {HOME}; \
+                 use the existing constant instead of copying it"
             ));
             continue;
         }
@@ -112,15 +83,6 @@ fn findings(file: &str, text: &str, errors: &mut Vec<String>) -> Result<usize> {
         ));
     }
     Ok(allowed)
-}
-
-fn uses(file: &str, text: &str) -> Result<Vec<usize>> {
-    let extension = file.rsplit_once('.').map_or("", |(_, extension)| extension);
-    match extension {
-        "rs" => rust_uses(file, text).map_err(Into::into),
-        "vue" => Ok(vue_uses(text)),
-        _ => Ok(javascript_uses(text)),
-    }
 }
 
 fn line_at(text: &str, offset: usize) -> usize {
@@ -137,13 +99,11 @@ fn normalize(path: &str) -> String {
 }
 
 fn names_the_id(file: &str, line: &str) -> bool {
-    HOMES
-        .iter()
-        .any(|(home, spelling)| file == *home && declares(line, spelling))
+    file == HOME && declares(line, "pub const ")
 }
 
 fn defines_an_id(line: &str) -> bool {
-    ["pub const ", "export const ", "const "]
+    ["pub const ", "const "]
         .iter()
         .any(|spelling| declares(line, spelling))
 }
@@ -177,22 +137,15 @@ fn sources(root: &Path) -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let directory = entry.path().join("src");
             if directory.is_dir() {
-                collect(&directory, &mut files, Kind::Rust);
+                collect(&directory, &mut files);
             }
         }
     }
-    collect(&root.join("web/src"), &mut files, Kind::Web);
     files.sort();
     files
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Rust,
-    Web,
-}
-
-fn collect(directory: &Path, files: &mut Vec<PathBuf>, kind: Kind) {
+fn collect(directory: &Path, files: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
@@ -206,26 +159,16 @@ fn collect(directory: &Path, files: &mut Vec<PathBuf>, kind: Kind) {
         };
         if path.is_dir() {
             if name != "tests" {
-                collect(&path, files, kind);
+                collect(&path, files);
             }
-        } else if is_production(&name, kind) {
+        } else if is_production(&name) {
             files.push(path);
         }
     }
 }
 
-fn is_production(name: &str, kind: Kind) -> bool {
-    let is_test = name.contains(".test.") || name == "tests.rs";
-    !is_test
-        && match kind {
-            Kind::Rust => name.ends_with(".rs"),
-            Kind::Web => {
-                name.ends_with(".ts")
-                    || name.ends_with(".vue")
-                    || name.ends_with(".mjs")
-                    || name.ends_with(".js")
-            }
-        }
+fn is_production(name: &str) -> bool {
+    name.ends_with(".rs") && !name.contains(".test.") && name != "tests.rs"
 }
 
 fn rust_uses(file: &str, text: &str) -> std::result::Result<Vec<usize>, String> {
@@ -608,468 +551,6 @@ fn macro_offsets(tokens: &TokenStream) -> Vec<usize> {
         .collect()
 }
 
-fn vue_uses(text: &str) -> Vec<usize> {
-    let mut found = Vec::new();
-    for block in script_blocks(text) {
-        found.extend(
-            javascript_uses(&text[block.clone()])
-                .into_iter()
-                .map(|offset| offset + block.start),
-        );
-    }
-    for value in expression_values(text) {
-        found.extend(
-            javascript_uses(&text[value.clone()])
-                .into_iter()
-                .map(|offset| offset + value.start),
-        );
-    }
-    found.sort_unstable();
-    found.dedup();
-    found
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Block {
-    Script,
-    Template,
-}
-
-fn blocks(text: &str) -> Vec<(Block, std::ops::Range<usize>)> {
-    let mut blocks = Vec::new();
-    let mut at = 0;
-    while let Some(character) = text[at..].chars().next() {
-        let rest = &text[at..];
-        if rest.starts_with("<!--") {
-            at = match rest.find("-->") {
-                Some(end) => at + end + 3,
-                None => text.len(),
-            };
-            continue;
-        }
-        let kind = match tag_at(rest) {
-            Some(kind) => kind,
-            None => {
-                at += character.len_utf8();
-                continue;
-            }
-        };
-        let Some(close) = rest.find('>') else {
-            break;
-        };
-        let start = at + close + 1;
-        let (end, next) = match kind {
-            Block::Script => {
-                let end = text[start..]
-                    .find("</script>")
-                    .map_or(text.len(), |end| start + end);
-                (end, (end + "</script>".len()).min(text.len()))
-            }
-            Block::Template => match text[start..].rfind("</template>") {
-                Some(end) => (
-                    start + end,
-                    (start + end + "</template>".len()).min(text.len()),
-                ),
-                None => {
-                    at = start;
-                    continue;
-                }
-            },
-        };
-        blocks.push((kind, start..end));
-        at = next;
-    }
-    blocks
-}
-
-fn tag_at(rest: &str) -> Option<Block> {
-    for (tag, kind) in [("<script", Block::Script), ("<template", Block::Template)] {
-        if rest.strip_prefix(tag).is_some_and(|after| {
-            after.is_empty()
-                || after.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
-        }) {
-            return Some(kind);
-        }
-    }
-    None
-}
-
-fn script_blocks(text: &str) -> Vec<std::ops::Range<usize>> {
-    blocks(text)
-        .into_iter()
-        .filter_map(|(kind, block)| (kind == Block::Script).then_some(block))
-        .collect()
-}
-
-fn expression_values(text: &str) -> Vec<std::ops::Range<usize>> {
-    let mut values = Vec::new();
-    let Some(body) = template_body(text) else {
-        return values;
-    };
-    let mut at = body.start;
-    while at < body.end {
-        let rest = &text[at..body.end];
-        if rest.starts_with("<!--") {
-            at = match rest.find("-->") {
-                Some(end) => at + end + 3,
-                None => body.end,
-            };
-        } else if rest.starts_with("{{") {
-            let content = at + 2;
-            let Some(close) = text[content..body.end].find("}}") else {
-                break;
-            };
-            values.push(content..content + close);
-            at = content + close + 2;
-        } else if rest.starts_with('<') {
-            at = tag_attributes(text, at + 1, body.end, &mut values);
-        } else {
-            at += rest.chars().next().map_or(1, char::len_utf8);
-        }
-    }
-    values
-}
-
-fn template_body(text: &str) -> Option<std::ops::Range<usize>> {
-    blocks(text)
-        .into_iter()
-        .find_map(|(kind, block)| (kind == Block::Template).then_some(block))
-}
-
-fn tag_attributes(
-    text: &str,
-    cursor: usize,
-    end: usize,
-    values: &mut Vec<std::ops::Range<usize>>,
-) -> usize {
-    let mut cursor = cursor;
-    let Some(first) = text.get(cursor..end).and_then(|rest| rest.chars().next()) else {
-        return end;
-    };
-    if !first.is_ascii_alphabetic() && !matches!(first, '/' | '!' | '?') {
-        return cursor;
-    }
-    while let Some(character) = text.get(cursor..end).and_then(|rest| rest.chars().next()) {
-        if character.is_ascii_whitespace() || matches!(character, '>' | '/') {
-            break;
-        }
-        cursor += character.len_utf8();
-    }
-    loop {
-        while let Some(character) = text.get(cursor..end).and_then(|rest| rest.chars().next()) {
-            if !character.is_ascii_whitespace() {
-                break;
-            }
-            cursor += character.len_utf8();
-        }
-        let Some(character) = text.get(cursor..end).and_then(|rest| rest.chars().next()) else {
-            return end;
-        };
-        match character {
-            '>' => return cursor + 1,
-            '/' => {
-                cursor += 1;
-                continue;
-            }
-            _ => {}
-        }
-        let name = cursor;
-        while let Some(character) = text.get(cursor..end).and_then(|rest| rest.chars().next()) {
-            if character.is_ascii_whitespace() || matches!(character, '=' | '>' | '/') {
-                break;
-            }
-            cursor += character.len_utf8();
-        }
-        if cursor == name {
-            cursor += character.len_utf8();
-            continue;
-        }
-        let directive = {
-            let name = &text[name..cursor];
-            name.starts_with("v-") || name.starts_with([':', '@', '#'])
-        };
-        while let Some(character) = text.get(cursor..end).and_then(|rest| rest.chars().next()) {
-            if !character.is_ascii_whitespace() {
-                break;
-            }
-            cursor += character.len_utf8();
-        }
-        if text.get(cursor..end).and_then(|rest| rest.chars().next()) != Some('=') {
-            continue;
-        }
-        cursor += 1;
-        while let Some(character) = text.get(cursor..end).and_then(|rest| rest.chars().next()) {
-            if !character.is_ascii_whitespace() {
-                break;
-            }
-            cursor += character.len_utf8();
-        }
-        let Some(quote @ ('"' | '\'')) = text.get(cursor..end).and_then(|rest| rest.chars().next())
-        else {
-            continue;
-        };
-        let value = cursor + quote.len_utf8();
-        let close = text[value..end]
-            .find(quote)
-            .map_or(end, |close| value + close);
-        if directive {
-            values.push(value..close);
-        }
-        cursor = (close + quote.len_utf8()).min(end);
-    }
-}
-
-fn javascript_uses(text: &str) -> Vec<usize> {
-    let mut found = Vec::new();
-    code(text, false, &mut found);
-    found
-}
-
-const KEYWORDS: [&str; 16] = [
-    "await",
-    "case",
-    "default",
-    "delete",
-    "do",
-    "else",
-    "extends",
-    "in",
-    "instanceof",
-    "new",
-    "of",
-    "return",
-    "throw",
-    "typeof",
-    "void",
-    "yield",
-];
-
-#[derive(Clone, Copy)]
-enum Before<'a> {
-    Start,
-    Word(&'a str),
-    Semicolon,
-    Brace,
-    CloseBrace,
-    CloseParen,
-    Arrow,
-    Other,
-}
-
-#[derive(Clone, Copy)]
-enum Ends {
-    Expression,
-    HeaderOrBlock,
-}
-
-fn header(before: Before<'_>) -> bool {
-    matches!(before, Before::Word("if" | "while" | "for" | "with"))
-}
-
-fn block(before: Before<'_>) -> bool {
-    match before {
-        Before::Start
-        | Before::Semicolon
-        | Before::Brace
-        | Before::CloseBrace
-        | Before::CloseParen
-        | Before::Arrow => true,
-        Before::Word(word) => {
-            matches!(word, "else" | "do" | "try" | "finally") || !KEYWORDS.contains(&word)
-        }
-        Before::Other => false,
-    }
-}
-
-fn code(text: &str, brace: bool, found: &mut Vec<usize>) -> usize {
-    let mut at = 0;
-    let mut depth = 0usize;
-    let mut expression = true;
-    let mut before = Before::Start;
-    let mut open = Vec::new();
-    while let Some(character) = text[at..].chars().next() {
-        let next = at + character.len_utf8();
-        if let Some(length) = comment(text, at) {
-            at = (at + length).min(text.len());
-        } else if character.is_whitespace() {
-            at = next;
-        } else if let Some((body, length)) = string(text, at) {
-            if text[at + 1..at + 1 + body] == *"main" {
-                found.push(at);
-            }
-            at = (at + length).min(text.len());
-            expression = false;
-            before = Before::Other;
-        } else if character == '`' {
-            at = (at + template(text, at, found)).min(text.len());
-            expression = false;
-            before = Before::Other;
-        } else if character == '/' && expression {
-            match regex(text, at) {
-                Some(length) => {
-                    at = (at + length).min(text.len());
-                    expression = false;
-                }
-                None => {
-                    at = next;
-                    expression = true;
-                }
-            }
-            before = Before::Other;
-        } else if character == '(' {
-            open.push(if header(before) {
-                Ends::HeaderOrBlock
-            } else {
-                Ends::Expression
-            });
-            at = next;
-            expression = true;
-            before = Before::Other;
-        } else if character == '{' {
-            open.push(if block(before) {
-                Ends::HeaderOrBlock
-            } else {
-                Ends::Expression
-            });
-            depth += 1;
-            at = next;
-            expression = true;
-            before = Before::Brace;
-        } else if character == '}' && brace && depth == 0 {
-            return next;
-        } else if character == '}' {
-            depth = depth.saturating_sub(1);
-            at = next;
-            expression = matches!(open.pop(), Some(Ends::HeaderOrBlock));
-            before = Before::CloseBrace;
-        } else if character == ')' {
-            at = next;
-            expression = matches!(open.pop(), Some(Ends::HeaderOrBlock));
-            before = Before::CloseParen;
-        } else if character == ']' {
-            at = next;
-            expression = false;
-            before = Before::Other;
-        } else if character.is_alphanumeric() || matches!(character, '_' | '$' | '.') {
-            let mut end = next;
-            while let Some(character) = text[end..].chars().next() {
-                if !(character.is_alphanumeric() || matches!(character, '_' | '$' | '.')) {
-                    break;
-                }
-                end += character.len_utf8();
-            }
-            let word = &text[at..end];
-            before = Before::Word(word);
-            expression = KEYWORDS.contains(&word);
-            at = end;
-        } else if character == '=' && text[next..].starts_with('>') {
-            at = next + 1;
-            expression = true;
-            before = Before::Arrow;
-        } else {
-            at = next;
-            expression = true;
-            before = if character == ';' {
-                Before::Semicolon
-            } else {
-                Before::Other
-            };
-        }
-    }
-    at
-}
-
-fn comment(text: &str, at: usize) -> Option<usize> {
-    let rest = text.get(at..)?;
-    if let Some(body) = rest.strip_prefix("//") {
-        return Some(2 + body.find('\n').unwrap_or(body.len()));
-    }
-    let body = rest.strip_prefix("/*")?;
-    Some(2 + body.find("*/").map_or(body.len(), |end| end + 2))
-}
-
-fn string(text: &str, at: usize) -> Option<(usize, usize)> {
-    let rest = text.get(at..)?;
-    let quote = rest.chars().next().filter(|q| matches!(q, '\'' | '"'))?;
-    let body = &rest[quote.len_utf8()..];
-    let mut characters = body.char_indices();
-    while let Some((offset, character)) = characters.next() {
-        if character == '\\' {
-            characters.next();
-        } else if character == quote {
-            return Some((offset, quote.len_utf8() + offset + quote.len_utf8()));
-        }
-    }
-    Some((body.len(), body.len() + quote.len_utf8()))
-}
-
-fn template(text: &str, at: usize, found: &mut Vec<usize>) -> usize {
-    let mut cursor = at + 1;
-    let mut interpolated = false;
-    while let Some(character) = text[cursor..].chars().next() {
-        match character {
-            '`' => {
-                if !interpolated && &text[at + 1..cursor] == "main" {
-                    found.push(at);
-                }
-                return cursor + 1 - at;
-            }
-            '\\' => {
-                cursor += 1;
-                if let Some(escaped) = text[cursor..].chars().next() {
-                    cursor += escaped.len_utf8();
-                }
-            }
-            '$' if text
-                .get(cursor + 1..)
-                .is_some_and(|rest| rest.starts_with('{')) =>
-            {
-                interpolated = true;
-                let open = cursor + 2;
-                let mut nested = Vec::new();
-                let length = code(&text[open..], true, &mut nested);
-                found.extend(nested.into_iter().map(|offset| offset + open));
-                cursor = open + length;
-            }
-            _ => cursor += character.len_utf8(),
-        }
-    }
-    text.len() - at
-}
-
-fn regex(text: &str, at: usize) -> Option<usize> {
-    let mut cursor = at + 1;
-    let mut class = false;
-    while let Some(character) = text[cursor..].chars().next() {
-        match character {
-            '\n' | '\r' => return None,
-            '\\' => {
-                cursor += 1;
-                if let Some(escaped) = text[cursor..].chars().next() {
-                    cursor += escaped.len_utf8();
-                }
-                continue;
-            }
-            '[' => class = true,
-            ']' => class = false,
-            '/' if !class => {
-                cursor += 1;
-                while let Some(flag) = text[cursor..]
-                    .chars()
-                    .next()
-                    .filter(|character| character.is_alphanumeric())
-                {
-                    cursor += flag.len_utf8();
-                }
-                return Some(cursor - at);
-            }
-            _ => {}
-        }
-        cursor += character.len_utf8();
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1096,10 +577,6 @@ mod tests {
 
     fn rust_findings(text: &str) -> Vec<String> {
         bounded("crates/example/src/lib.rs", text)
-    }
-
-    fn vue_findings(text: &str) -> Vec<String> {
-        bounded("web/src/features/chat/LinesTree.vue", text)
     }
 
     fn bounded(file: &str, text: &str) -> Vec<String> {
@@ -1148,10 +625,6 @@ mod tests {
                 (
                     "crates/dim-agent-types/src/events.rs",
                     "pub const ROOT_BRANCH_ID: &str = \"main\";\npub const DEFAULT_BRANCH_ID: &str = ROOT_BRANCH_ID;\n",
-                ),
-                (
-                    "web/src/rpc/protocol.ts",
-                    "export const ROOT_BRANCH_ID = \"main\"\nexport const DEFAULT_BRANCH_ID = ROOT_BRANCH_ID\n",
                 ),
                 (
                     "crates/dim-app-server/src/storage/sqlite.rs",
@@ -1223,7 +696,7 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_spelled_path_matches_the_homes_and_the_allowlist() {
+    fn a_windows_spelled_path_matches_the_home_and_the_allowlist() {
         let root = Path::new("/repo");
         let windows = |path: &str| root.join(path.replace('/', "\\"));
         assert_eq!(
@@ -1386,89 +859,6 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    #[test]
-    fn a_commented_out_script_is_markup_and_the_real_script_is_code() {
-        let errors = vue_findings(
-            "<!-- <script>const x = \"main\"</script> -->\n<script setup>\nconst id = ROOT_BRANCH_ID\n</script>\n<template><p>hello</p></template>\n",
-        );
-        assert!(errors.is_empty(), "{errors:?}");
-        let errors = vue_findings(
-            "<!-- <script>const x = 1</script> -->\n<script setup>\nconst id = \"main\"\n</script>\n<template><p>hello</p></template>\n",
-        );
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(
-            errors[0].contains("LinesTree.vue:3: `\"main\"` names neither"),
-            "{errors:?}"
-        );
-    }
-
-    #[test]
-    fn a_main_in_a_directive_expression_is_refused_with_its_line() {
-        for (text, expected) in [
-            (
-                "<template>\n  <li v-if=\"line.id === 'main'\">root</li>\n</template>\n",
-                1,
-            ),
-            (
-                "<template>\n  <li :class=\"{ active: id === 'main' }\">x</li>\n</template>\n",
-                1,
-            ),
-            (
-                "<template>\n  <li @click=\"select('main')\">{{ t('x') }}</li>\n</template>\n",
-                1,
-            ),
-        ] {
-            let errors = vue_findings(text);
-            assert_eq!(errors.len(), expected, "{text}: {errors:?}");
-            assert!(
-                errors[0]
-                    .contains("web/src/features/chat/LinesTree.vue:2: `\"main\"` names neither"),
-                "{errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_plain_attribute_is_not_code() {
-        for text in [
-            "<template>\n  <main id=\"main\" class=\"page\"></main>\n</template>\n",
-            "<template>\n  <div title=\"main\"></div>\n</template>\n",
-        ] {
-            let errors = vue_findings(text);
-            assert!(errors.is_empty(), "{text}: {errors:?}");
-        }
-        let errors = vue_findings(
-            "<template>\n  <main :id=\"'main'\" class=\"page\"></main>\n</template>\n",
-        );
-        assert_eq!(errors.len(), 1, "{errors:?}");
-    }
-
-    #[test]
-    fn an_interpolation_is_code_in_template_text_and_not_in_an_attribute() {
-        let mut failures = Vec::new();
-        for (text, uses) in [
-            (
-                "<template>\n  <div title=\"Example: {{ 'main' }}\">Help</div>\n</template>\n",
-                0,
-            ),
-            ("<template>\n  <div>{{ 'main' }}</div>\n</template>\n", 1),
-            (
-                "<template>\n  <div title=\"a > {{ 'main' }}\">x</div>\n</template>\n",
-                0,
-            ),
-            (
-                "<template>\n  <div :title=\"'main'\">x</div>\n</template>\n",
-                1,
-            ),
-        ] {
-            let found = vue_findings(text).len();
-            if found != uses {
-                failures.push(format!("{text:?}: left {found}, right {uses}"));
-            }
-        }
-        assert!(failures.is_empty(), "{failures:#?}");
-    }
-
     const FIXTURES: &[(&str, &str)] = &[
         (
             "crates/example/src/lib.rs",
@@ -1521,131 +911,6 @@ mod tests {
         (
             "crates/example/src/lib.rs",
             "struct S {\n    #[cfg(test)]\n    name: [u8; \"main\".len()],\n}\n\nenum E {\n    #[cfg(test)]\n    A([u8; \"main\".len()]),\n}\n\nextern \"C\" {\n    #[cfg(test)]\n    fn ext(name: [u8; \"main\".len()]);\n}\n",
-        ),
-        (
-            "web/src/a.vue",
-            "<!-- <script>const x = \"main\"</script> -->\n<script setup>\nconst id = ROOT_BRANCH_ID\n</script>\n<template><p>hello</p></template>\n",
-        ),
-        ("web/src/a.vue", "<template>{{ 1 < 2 }}</template>"),
-        ("web/src/a.vue", "<template>{{ a <b }}</template>"),
-        ("web/src/a.vue", "<template>x <</template>"),
-        ("web/src/a.vue", "<template>{{ 1<数量 }}</template>"),
-        ("web/src/a.vue", "<template><p title=é>x</p><é</template>"),
-        (
-            "web/src/a.vue",
-            "<template>\n  <!-- {{ id === 'main' }} -->\n</template>\n",
-        ),
-        (
-            "web/src/a.vue",
-            "<template>\n  <!-- <p :x='\"main\"'></p> -->\n</template>\n",
-        ),
-        (
-            "web/src/a.vue",
-            "<template>\n  <p>{{ id === 'main' }}</p>\n</template>\n",
-        ),
-        (
-            "web/src/a.vue",
-            "<template>\n  <p :x='\"main\"'></p>\n</template>\n",
-        ),
-        (
-            "web/src/a.vue",
-            "<template>\n  <p>say \"main\"</p>\n</template>\n",
-        ),
-        (
-            "web/src/a.vue",
-            "<script setup>\nconst s = \"{{ x }}\"\n</script>\n<template><p>hello</p></template>\n",
-        ),
-        (
-            "web/src/a.vue",
-            "<script setup>\nconst id = 'main'\n// \"main\"\n</script>\n<template/>\n",
-        ),
-        (
-            "web/src/a.vue",
-            "<template>\n  <li @click=\"select('main')\">{{ t('x') }}</li>\n</template>\n",
-        ),
-        (
-            "web/src/a.vue",
-            "<template>\n  <div title=\"Example: {{ 'main' }}\">Help</div>\n</template>\n",
-        ),
-        (
-            "web/src/a.vue",
-            "<template>\n  <div>{{ 'main' }}</div>\n</template>\n",
-        ),
-        (
-            "web/src/a.vue",
-            "<template>\n  <div title=\"a > {{ 'main' }}\">x</div>\n</template>\n",
-        ),
-        (
-            "web/src/a.vue",
-            "<template>\n  <div :title=\"'main'\">x</div>\n</template>\n",
-        ),
-        (
-            "web/src/a.ts",
-            "const id = \"main\"\n// \"main\"\n/* \"main\" */\n",
-        ),
-        (
-            "web/src/a.ts",
-            "const a = 'main', b = `main`, c = \"main\"\n",
-        ),
-        ("web/src/a.ts", "const a = \"unterminated\n"),
-        ("web/src/a.ts", "const label = `${line ?? 'main'}`\n"),
-        ("web/src/a.ts", "const label = `main is ${x}`\n"),
-        (
-            "web/src/a.ts",
-            "const label = `a ${ `b ${ f('main') }` }`\n",
-        ),
-        ("web/src/a.ts", "const label = `a ${ `b` + 'main' }`\n"),
-        (
-            "web/src/a.ts",
-            "const trimQuote = /'/g\nconst id = 'main'\n",
-        ),
-        ("web/src/a.ts", "const re = /[/']/\nconst id = 'main'\n"),
-        ("web/src/a.ts", "const r = a / b; const id = 'main'\n"),
-        ("web/src/a.ts", "return /'/.test(x) ? y : 'main'\n"),
-        ("web/src/a.ts", "if (enabled) /\"main\"/.test(label);\n"),
-        ("web/src/a.ts", "if (enabled)/\"main\"/.test(label);\n"),
-        (
-            "web/src/a.ts",
-            "while (ready) /'/.test(x);\nconst a = 'main';\n",
-        ),
-        (
-            "web/src/a.ts",
-            "while (ready)/'/.test(x);\nconst a = 'main';\n",
-        ),
-        ("web/src/a.ts", "for (const x of xs) /\"main\"/.test(x);\n"),
-        ("web/src/a.ts", "for (const x of xs)/\"main\"/.test(x);\n"),
-        ("web/src/a.ts", "total(a) / 2; const b = \"main\";\n"),
-        ("web/src/a.ts", "total(a) /\"main\"/ 2;\n"),
-        ("web/src/a.ts", "function f() {}\n/\"main\"/.test(s);\n"),
-        ("web/src/a.ts", "function f() {}/\"main\"/.test(s);\n"),
-        ("web/src/a.ts", "if (x) { y(); } /\"main\"/.test(s);\n"),
-        ("web/src/a.ts", "if (x) { y(); }/\"main\"/.test(s);\n"),
-        ("web/src/a.ts", "const r = {} / 2; const b = \"main\";\n"),
-        ("web/src/a.ts", "const r = {} /\"main\"/ 2;\n"),
-        ("web/src/a.ts", "class A {}\n/\"main\"/.test(s);\n"),
-        ("web/src/a.ts", "class A {}/\"main\"/.test(s);\n"),
-        ("web/src/a.ts", "export default /\"main\"/.test(label);\n"),
-        ("web/src/a.ts", "export default \"main\";\n"),
-        (
-            "web/src/a.ts",
-            "const r = obj.default / 2; const b = \"main\";\n",
-        ),
-        (
-            "web/src/a.ts",
-            "export default { a: 1 } / 2; const b = \"main\";\n",
-        ),
-        (
-            "web/src/a.ts",
-            "export default function f() {}\n/\"main\"/.test(s);\n",
-        ),
-        ("web/src/a.ts", "class A extends /\"main\"/ {}\n"),
-        (
-            "web/src/a.ts",
-            "class A extends base {}\nconst b = \"main\";\n",
-        ),
-        (
-            "web/src/chat-ui/WebChatTimeline.vue",
-            "<template>\n  <div :data-variant=\"variant\" @click=\"openLine('main')\"></div>\n</template>\n",
         ),
         (
             "crates/dim-app-server/src/storage/sqlite.rs",
@@ -1796,27 +1061,6 @@ mod tests {
     }
 
     #[test]
-    fn an_html_comment_holds_no_expression_and_the_same_code_outside_it_does() {
-        for text in [
-            "<template>\n  <!-- {{ id === \"main\" }} -->\n</template>\n",
-            "<template>\n  <!-- <p :x='\"main\"'></p> -->\n</template>\n",
-        ] {
-            let errors = vue_findings(text);
-            assert!(errors.is_empty(), "{text}: {errors:?}");
-        }
-        let errors = vue_findings("<template>\n  <p :x='\"main\"'></p>\n</template>\n");
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        let errors = vue_findings("<template>\n  <p>{{ id === \"main\" }}</p>\n</template>\n");
-        assert_eq!(errors.len(), 1, "{errors:?}");
-    }
-
-    #[test]
-    fn template_text_is_not_code() {
-        let errors = vue_findings("<template>\n  <p>say \"main\"</p>\n</template>\n");
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
     fn a_macro_literal_is_a_use_and_a_gated_one_is_not() {
         let errors = rust_findings("fn one() { let _ = json!({\"branchId\": \"main\"}); }\n");
         assert_eq!(errors.len(), 1, "{errors:?}");
@@ -1864,146 +1108,7 @@ mod tests {
     }
 
     #[test]
-    fn a_script_block_is_code_and_a_template_interpolation_is_not_a_script() {
-        let errors = vue_findings(
-            "<script setup lang=\"ts\">\nconst id = 'main'\n</script>\n<template><p>hello</p></template>\n",
-        );
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        let errors = vue_findings(
-            "<script setup lang=\"ts\">\nconst s = \"{{ x }}\"\n</script>\n<template><p>hello</p></template>\n",
-        );
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn a_typescript_comment_is_not_code_and_a_literal_is() {
-        let errors = bounded("web/src/a.ts", "const id = \"main\"\n// \"main\"\n");
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        let errors = bounded("web/src/a.ts", "// \"main\"\n/* \"main\" */\n");
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn a_template_interpolation_is_code_and_its_text_is_not() {
-        let errors = bounded("web/src/a.ts", "const label = `${line ?? 'main'}`\n");
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(
-            errors[0].contains("web/src/a.ts:1: `\"main\"` names neither"),
-            "{errors:?}"
-        );
-        let errors = bounded("web/src/a.ts", "const label = `main is ${x}`\n");
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn a_template_whose_whole_text_is_the_literal_is_one() {
-        let errors = bounded("web/src/a.ts", "const id = `main`\n");
-        assert_eq!(errors.len(), 1, "{errors:?}");
-    }
-
-    #[test]
-    fn a_nested_template_interpolation_is_code() {
-        let errors = bounded(
-            "web/src/a.ts",
-            "const label = `a ${ `b ${ f('main') }` }`\n",
-        );
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(
-            errors[0].contains("web/src/a.ts:1: `\"main\"` names neither"),
-            "{errors:?}"
-        );
-        let errors = bounded("web/src/a.ts", "const label = `a ${ `b` + 'main' }`\n");
-        assert_eq!(errors.len(), 1, "{errors:?}");
-    }
-
-    #[test]
-    fn a_quote_in_a_regex_does_not_open_a_string() {
-        let errors = bounded(
-            "web/src/a.ts",
-            "const trimQuote = /'/g\nconst id = 'main'\n",
-        );
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(
-            errors[0].contains("web/src/a.ts:2: `\"main\"` names neither"),
-            "{errors:?}"
-        );
-        let errors = bounded("web/src/a.ts", "const re = /[/']/\nconst id = 'main'\n");
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(
-            errors[0].contains("web/src/a.ts:2: `\"main\"` names neither"),
-            "{errors:?}"
-        );
-    }
-
-    #[test]
-    fn a_slash_after_a_control_flow_header_or_a_block_opens_a_regex() {
-        let mut failures = Vec::new();
-        for (text, uses) in [
-            ("if (enabled) /\"main\"/.test(label);\n", 0),
-            ("if (enabled)/\"main\"/.test(label);\n", 0),
-            ("while (ready) /'/.test(x);\nconst a = 'main';\n", 1),
-            ("while (ready)/'/.test(x);\nconst a = 'main';\n", 1),
-            ("for (const x of xs) /\"main\"/.test(x);\n", 0),
-            ("for (const x of xs)/\"main\"/.test(x);\n", 0),
-            ("total(a) / 2; const b = \"main\";\n", 1),
-            ("total(a) /\"main\"/ 2;\n", 1),
-            ("function f() {}\n/\"main\"/.test(s);\n", 0),
-            ("function f() {}/\"main\"/.test(s);\n", 0),
-            ("if (x) { y(); } /\"main\"/.test(s);\n", 0),
-            ("if (x) { y(); }/\"main\"/.test(s);\n", 0),
-            ("const r = {} / 2; const b = \"main\";\n", 1),
-            ("const r = {} /\"main\"/ 2;\n", 1),
-            ("class A {}\n/\"main\"/.test(s);\n", 0),
-            ("class A {}/\"main\"/.test(s);\n", 0),
-        ] {
-            let found = bounded("web/src/a.ts", text).len();
-            if found != uses {
-                failures.push(format!("{text:?}: left {found}, right {uses}"));
-            }
-        }
-        assert!(failures.is_empty(), "{failures:#?}");
-    }
-
-    #[test]
-    fn a_slash_after_a_keyword_with_an_expression_operand_opens_a_regex() {
-        let mut failures = Vec::new();
-        for (text, uses) in [
-            ("export default /\"main\"/.test(label);\n", 0),
-            ("export default \"main\";\n", 1),
-            ("const r = obj.default / 2; const b = \"main\";\n", 1),
-            ("export default { a: 1 } / 2; const b = \"main\";\n", 1),
-            ("export default function f() {}\n/\"main\"/.test(s);\n", 0),
-            ("class A extends /\"main\"/ {}\n", 0),
-            ("class A extends base {}\nconst b = \"main\";\n", 1),
-        ] {
-            let found = bounded("web/src/a.ts", text).len();
-            if found != uses {
-                failures.push(format!("{text:?}: left {found}, right {uses}"));
-            }
-        }
-        assert!(failures.is_empty(), "{failures:#?}");
-    }
-
-    #[test]
-    fn a_slash_that_divides_is_not_a_regex_literal() {
-        let errors = bounded("web/src/a.ts", "const r = a / b; const id = 'main'\n");
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        let errors = bounded("web/src/a.ts", "return /'/.test(x) ? y : 'main'\n");
-        assert_eq!(errors.len(), 1, "{errors:?}");
-    }
-
-    #[test]
     fn an_allowlist_entry_covers_only_the_literal_it_spans() {
-        let codoggys = "<template>\n  <div :data-variant=\"variant\" @click=\"openLine('main')\"></div>\n</template>\n";
-        let errors = bounded("web/src/chat-ui/WebChatTimeline.vue", codoggys);
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(
-            errors[0].contains("WebChatTimeline.vue:2: `\"main\"` names neither"),
-            "{errors:?}"
-        );
-        let real = "<template>\n  <div :data-variant=\"variant ?? 'main'\"></div>\n</template>\n";
-        let errors = bounded("web/src/chat-ui/WebChatTimeline.vue", real);
-        assert!(errors.is_empty(), "{errors:?}");
         let both = "fn check(connection: &Connection) {\n    if let Ok(false) = connection.is_readonly(\"main\") { let b = \"main\"; }\n}\n";
         let errors = bounded("crates/dim-app-server/src/storage/sqlite.rs", both);
         assert_eq!(errors.len(), 1, "{errors:?}");

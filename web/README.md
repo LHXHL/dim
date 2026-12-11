@@ -37,6 +37,8 @@ engine under the Web entry's CSP. Test the packaged entry by pointing
 `DIMCODE_WEB_ASSETS` at the build directory's absolute path when starting
 `dimcode --home` with a disposable home.
 
+The branch ID lint has no general allowlist: rename legitimate non-branch uses of `"main"` (such as a layout variant), or add a narrowly scoped exception when needed.
+
 ## Layout
 
 | Path | Purpose |
