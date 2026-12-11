@@ -763,8 +763,20 @@ async fn run_acp(
 
 async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     if matches!(options.action, Action::Update) {
+        let locale = crate::ui::i18n::interface_locale(&options.home);
         let mut signals = plugins::Signals::listen()?;
-        return update::run(&client::invocation(&options), &mut signals).await;
+        let stopped = tokio::select! {
+            stopped = client::stop_idle_for_update(&options, locale) => stopped?,
+            () = signals.received() => return Err("Update interrupted".into()),
+        };
+        let command = client::invocation(&options);
+        update::run(&command, &mut signals).await?;
+        if stopped
+            && let Err(error) = client::start_replacement_daemon(&options).await
+        {
+            eprintln!("Could not start the replacement App Server: {error}. Start it with: {command} daemon start");
+        }
+        return Ok(0);
     }
     update::hold_installation()?;
     let locale = crate::ui::i18n::interface_locale(&options.home);
@@ -875,9 +887,14 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     }
     let images = images::load(&options.images)?;
     let stop = matches!(options.action, Action::DaemonStop);
+    let start = matches!(options.action, Action::DaemonStart);
     let (_, connection) = daemon_link(root, &options, !stop, locale).await?;
     if stop {
         return client::stop(connection.take()).await;
+    }
+    if start {
+        println!("Daemon is running.");
+        return Ok(0);
     }
     if let Some(notice) = connection.take_notice() {
         eprintln!("{}", daemon_notice(locale, &notice));
@@ -1162,6 +1179,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         | Action::Help
         | Action::Version
         | Action::Update
+        | Action::DaemonStart
         | Action::DaemonStop
         | Action::DaemonVacuum { .. }
         | Action::DaemonMigrate { .. }

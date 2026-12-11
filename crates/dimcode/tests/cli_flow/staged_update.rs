@@ -1561,3 +1561,151 @@ printf 'Updated launcher started\n'
         assert_history_lock_update(false);
     }
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod update_orchestration {
+    use super::*;
+
+    fn platform() -> Option<&'static str> {
+        match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "aarch64") => Some("darwin-arm64"),
+            ("macos", "x86_64") => Some("darwin-x64"),
+            ("linux", "aarch64") => Some("linux-arm64"),
+            ("linux", "x86_64") => Some("linux-x64"),
+            _ => None,
+        }
+    }
+
+    fn fake_daemon(home: &Path, busy: bool) -> thread::JoinHandle<()> {
+        let rust = home.join("rust");
+        fs::create_dir_all(&rust).unwrap();
+        fs::set_permissions(&rust, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = rust.join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+            let mut wire = Wire::new(stream);
+            wire.hello(&["daemon.shutdown.completed", "daemon.shutdown.ifIdle"]);
+            while let Some(shutdown) = wire.trailing_request() {
+                let shutdown: Value = serde_json::from_str(&shutdown).unwrap();
+                assert_eq!(shutdown["method"], "daemon.shutdown");
+                assert_eq!(shutdown["params"], json!({"ifIdle": true}));
+                if busy {
+                    wire.send(json!({"jsonrpc":"2.0","id":shutdown["id"],"error":{
+                        "code":-32000,"message":"The App Server is in use",
+                        "data":{"appError":"daemon_busy","connections":1,"attachedSessions":1,"running":0}}}));
+                } else {
+                    wire.reply(&shutdown, json!({}));
+                    return;
+                }
+            }
+        })
+    }
+
+    fn orchestration_command(installed: &Installed, version: &str, launcher: &str) -> Command {
+        let platform = format!("dimcode-{}", platform().unwrap());
+        installed.update(
+            version,
+            &[("dima", "bin/dimcode.mjs")],
+            &[
+                ("UPDATE_PLATFORM_PACKAGE", platform.as_str()),
+                ("UPDATE_COMMAND", launcher),
+            ],
+        )
+    }
+
+    fn launcher_script(version: &str) -> String {
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then printf 'dimcode {version}\n'; exit 0; fi
+printf '%s\n' "$@" > "$UPDATE_RESTART"
+"#
+        )
+    }
+
+    #[test]
+    fn update_stops_an_idle_daemon_and_starts_its_replacement() {
+        if platform().is_none() {
+            return;
+        }
+        let version = next_version();
+        let installed = Installed::new(CURRENT, &["dima"]);
+        installed.mock_npm();
+        installed.release();
+        let daemon = fake_daemon(&installed.home.0, false);
+        let marker = installed.home.0.join("replacement");
+        let mut command = orchestration_command(&installed, &version, &launcher_script(&version));
+        command.env("UPDATE_RESTART", &marker);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        daemon.join().unwrap();
+        assert_eq!(installed.installed(), version);
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            format!(
+                "--home\n{}\ndaemon\nstart\n",
+                installed.home.0.display()
+            )
+        );
+    }
+
+    #[test]
+    fn update_refuses_a_busy_daemon_before_installing() {
+        if platform().is_none() {
+            return;
+        }
+        let version = next_version();
+        let installed = Installed::new(CURRENT, &["dima"]);
+        installed.mock_npm();
+        installed.release();
+        let daemon = fake_daemon(&installed.home.0, true);
+        let marker = installed.home.0.join("replacement");
+        let mut command = orchestration_command(&installed, &version, &launcher_script(&version));
+        command.env("UPDATE_RESTART", &marker);
+        let output = command.output().unwrap();
+        assert!(
+            !output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        daemon.join().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Other DimCode windows or tasks are using the server"),
+            "{stderr}"
+        );
+        assert_eq!(installed.installed(), CURRENT);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn update_without_a_daemon_starts_no_replacement() {
+        if platform().is_none() {
+            return;
+        }
+        let version = next_version();
+        let installed = Installed::new(CURRENT, &["dima"]);
+        installed.mock_npm();
+        installed.release();
+        let marker = installed.home.0.join("replacement");
+        let mut command = orchestration_command(&installed, &version, &launcher_script(&version));
+        command.env("UPDATE_RESTART", &marker);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(installed.installed(), version);
+        assert!(!marker.exists());
+    }
+}

@@ -203,6 +203,7 @@ Commands:
   runtime config NAME             Set a runtime's --source or --auto
                                   and apply it
 
+  daemon start                    Start the App Server if it is not running
   daemon stop                     Gracefully stop an existing daemon
   daemon vacuum [--database PATH] Remove content nothing references, then
                                   rewrite an offline database to reclaim
@@ -482,6 +483,7 @@ pub enum Action {
         source: Option<String>,
         auto: Option<bool>,
     },
+    DaemonStart,
     DaemonStop,
     Web {
         port: Option<u16>,
@@ -1567,12 +1569,13 @@ impl Options {
                 }
                 "daemon" if matches!(options.action, Action::Chat) => {
                     options.action = match value(&mut args)?.as_str() {
+                        "start" => Action::DaemonStart,
                         "stop" => Action::DaemonStop,
                         "vacuum" => Action::DaemonVacuum { database: None },
                         "migrate" => Action::DaemonMigrate { database: None },
                         _ => {
                             return Err(
-                                "Use daemon stop, daemon vacuum [--database PATH] or daemon migrate [--database PATH]"
+                                "Use daemon start, daemon stop, daemon vacuum [--database PATH] or daemon migrate [--database PATH]"
                                     .into(),
                             );
                         }
@@ -2198,6 +2201,7 @@ impl Options {
             | Action::RuntimeInstall(_)
             | Action::RuntimeConfig { .. }
             | Action::Update
+            | Action::DaemonStart
             | Action::DaemonStop
             | Action::Web { .. }
             | Action::Share(_)
