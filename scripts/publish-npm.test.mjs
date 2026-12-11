@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const script = fileURLToPath(new URL('./publish-npm.mjs', import.meta.url));
 /** The checker's waits are injectable, so a run fits the fixture's ten-second budget. */
@@ -482,12 +482,13 @@ function nightlyRegistry(t, shipped = platforms, { staged = false, channel = 'al
   const check = fileURLToPath(new URL('./check-alpha-registry.mjs', import.meta.url));
   return { receipt, remote, initialTags,
     run(mode, flag = '--dry-run', failure = '', { tarballMisses = 0, tagLag = 0, transient = 0, bodyResets = 0,
-      tagTransient = 0, tagStatus = 503 } = {}) {
-      return spawnSync(process.execPath, ['--import', preload, check, receipt, mode, flag], {
+      tagTransient = 0, tagStatus = 503, promoteSettle = 2000 } = {}) {
+      return spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, check, receipt, mode, flag], {
         encoding: 'utf8', timeout: 10_000,
         env: { ...process.env, PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}`, FAILURE: failure,
           TARBALL_404: String(tarballMisses), TAG_LAG: String(tagLag), TRANSIENT: String(transient),
-          BODY_RESET: String(bodyResets), TAG_TRANSIENT: String(tagTransient), TAG_STATUS: String(tagStatus), ...settle },
+          BODY_RESET: String(bodyResets), TAG_TRANSIENT: String(tagTransient), TAG_STATUS: String(tagStatus),
+          DIM_REGISTRY_PROMOTE_SETTLE_MS: String(promoteSettle), ...settle },
       });
     },
     read() { return JSON.parse(readFileSync(remote)); },
@@ -659,6 +660,30 @@ test('waits out a tarball the registry publishes after its metadata', (t) => {
   const published = structuredClone(registry.initialTags);
   published['dimcode-alpha'].latest = '1.2.3-alpha.10';
   assert.deepEqual(registry.read().tags, published);
+});
+
+test('times out before changing tags if npm registry tarball propagation never completes', (t) => {
+  const registry = nightlyRegistry(t);
+  assert.equal(registry.run('snapshot').status, 0);
+  const stuck = registry.run('promote', '--apply', '', { tarballMisses: 100_000, promoteSettle: 500 });
+  assert.notEqual(stuck.status, 0);
+  assert.equal(stuck.error, undefined, 'promotion must report its own timeout');
+  assert.match(stuck.stdout, /dimcode-darwin-arm64@1\.2\.3-alpha\.10 is unserved/);
+  assert.match(stuck.stderr, /dimcode-darwin-arm64@1\.2\.3-alpha\.10 .* after waiting 500 ms for npm registry propagation/);
+  assert.deepEqual(registry.read().tags, registry.initialTags);
+});
+
+test('backs off and verifies a tarball that propagates after the normal registry window', (t) => {
+  const registry = nightlyRegistry(t, platforms.slice(0, 1));
+  const remote = registry.read();
+  remote.tags['dimcode-alpha'].latest = remote.tags['dimcode-alpha'].alpha;
+  writeFileSync(registry.remote, JSON.stringify(remote));
+  assert.equal(registry.run('snapshot').status, 0);
+  const ready = registry.run('promote', '--apply', '', { tarballMisses: 7, promoteSettle: 6000 });
+  assert.equal(ready.status, 0, ready.stderr);
+  assert.match(ready.stdout, /reading again in 25 ms[\s\S]*reading again in 50 ms[\s\S]*reading again in 1600 ms/);
+  assert.match(ready.stdout, /Verified provenance: dimcode-darwin-arm64@1\.2\.3-alpha\.10/);
+  assert.deepEqual(registry.read().tags, remote.tags);
 });
 
 test('waits out a dist-tag the registry serves stale after a successful write', (t) => {

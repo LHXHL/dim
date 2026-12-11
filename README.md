@@ -38,6 +38,8 @@ npm install -g dimcode-alpha@alpha
 dima
 ```
 
+The bare npm package name `dim` is an unrelated package and does not install Dim; the beta is published as `dimcode` and the alpha as `dimcode-alpha`.
+
 Alpha keeps its data under `~/.dimcode-alpha`; beta uses `~/.dimcode`. `dima` stays on alpha when it updates, and beta does not move alpha sessions or account files.
 
 For the independent nightly build on macOS or GNU/Linux, run the curl installer (see [nightly release rules](docs/rules/release.md#2-nightly-channel-curl)) and launch `dim-nightly` (or `dimn` if the shortcut is available). Rerun the same command to upgrade without changing your npm alpha installation:
@@ -46,7 +48,11 @@ For the independent nightly build on macOS or GNU/Linux, run the curl installer 
 curl -fsSL https://raw.githubusercontent.com/arcships/dim/main/scripts/install-nightly.sh | sh
 ```
 
-Add a provider with `/connect` (or `/provider`), sign in to DimAgent with `/login`, or select a configured model with `/models`. Type `ls` in the chat and press Enter. In this session Dim asks to run `ls -la` in `runtime/plugins`. Choosing **Allow once** lets it list the three plugin directories.
+Add a provider with `/connect` (or `/provider`), sign in to DimAgent with `/login`, or select a configured model with `/models`.
+
+To connect a local Magpie gateway, start it and configure its models first, following the [Magpie documentation](https://github.com/yetone/magpie). In Dim, run `/connect`, choose the built-in **Magpie** provider, and confirm that **Base URL** and **API Key** match the gateway configuration. Select **Test + apply**, then choose a model with `/models`.
+
+Type `ls` in the chat and press Enter. In this session Dim asks to run `ls -la` in `runtime/plugins`. Choosing **Allow once** lets it list the three plugin directories.
 
 <img src="assets/cli-ls.gif" alt="A user sends ls in Dim chat, approves one directory listing, and gets goal, plugin-authoring and workflow." width="760">
 

@@ -17,4 +17,5 @@ function milliseconds(name, fallback) {
  * flow tests do.
  */
 export const settleMilliseconds = milliseconds('DIM_REGISTRY_SETTLE_MS', 600_000);
+export const promoteSettleMilliseconds = milliseconds('DIM_REGISTRY_PROMOTE_SETTLE_MS', 900_000);
 export const pollMilliseconds = milliseconds('DIM_REGISTRY_POLL_MS', 15_000);

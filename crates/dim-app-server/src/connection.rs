@@ -834,6 +834,7 @@ impl Connection {
                                                 "session.create",
                                                 "session.delete",
                                                 "session.model.progress",
+                                                dim_agent_types::SESSION_LAGGED_FEATURE,
                                                 "session.methods",
                                                 "session.branch_create",
                                                 BRANCH_CREATE_TITLE_FEATURE,
@@ -1071,6 +1072,9 @@ impl Connection {
             }
             if let Some(ack) = frame.written.take() {
                 let _ = ack.send(());
+            }
+            if let Some(after_write) = frame.after_write.take() {
+                after_write();
             }
         }
         Some(writer)

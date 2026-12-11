@@ -323,7 +323,7 @@ async fn execute(
             {
                 return Ok((130, None));
             }
-            let (link, connection) = crate::daemon_link(root, options, false, locale).await?;
+            let (link, connection) = crate::daemon_link(root, options, false, locale, &[]).await?;
             if let Some(client) = connection.take() {
                 crate::client::shutdown(client).await?;
             }

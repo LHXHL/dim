@@ -7,6 +7,8 @@ pub const APPROVAL_TOOL_FEATURE: &str = "session.approval.tool";
 
 pub const WEB_SEARCH_FEATURE: &str = "session.submit.webSearch";
 
+pub const SESSION_LAGGED_FEATURE: &str = "session.lagged";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum McpToolSource {
