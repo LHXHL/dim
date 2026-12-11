@@ -9,12 +9,15 @@ const MAX_QUEUED_FRAMES: usize = 1024;
 const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PROGRESS_FRAMES: usize = 256;
 const MAX_PROGRESS_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SUBSCRIPTION_FRAMES: usize = 1024;
+const MAX_SUBSCRIPTION_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) struct Frame {
     pub bytes: Vec<u8>,
     pub written: Option<oneshot::Sender<()>>,
-    _slot: OwnedSemaphorePermit,
-    _budget: OwnedSemaphorePermit,
+    pub after_write: Option<Box<dyn FnOnce() + Send>>,
+    _slot: Option<OwnedSemaphorePermit>,
+    _budget: Option<OwnedSemaphorePermit>,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Admission {
@@ -52,6 +55,7 @@ pub(crate) struct Sender {
     reliable: Allowance,
     held: Allowance,
     progress: Allowance,
+    subscription: Allowance,
     closed: CancellationToken,
     close: CloseRecorder,
 }
@@ -67,6 +71,7 @@ impl Sender {
                 reliable: Allowance::new(MAX_QUEUED_FRAMES, MAX_OUTPUT_BYTES),
                 held: Allowance::new(MAX_QUEUED_FRAMES, MAX_OUTPUT_BYTES),
                 progress: Allowance::new(MAX_PROGRESS_FRAMES, MAX_PROGRESS_BYTES),
+                subscription: Allowance::new(MAX_SUBSCRIPTION_FRAMES, MAX_SUBSCRIPTION_BYTES),
                 closed,
                 close,
             },
@@ -90,10 +95,41 @@ impl Sender {
         }
         result
     }
-    pub fn offer(&self, value: Outbound) {
+    pub fn offer(&self, value: Outbound) -> bool {
         if let Ok((frame, _)) = self.admit(&self.progress, &value, false) {
-            self.push(frame);
+            self.push(frame)
+        } else {
+            false
         }
+    }
+    pub fn offer_subscription(&self, value: Outbound) -> Result<(), Admission> {
+        if self.closed.is_cancelled() {
+            return Err(Admission::Closed);
+        }
+        let (frame, _) = self.admit(&self.subscription, &value, false)?;
+        if self.push(frame) {
+            Ok(())
+        } else {
+            Err(Admission::Closed)
+        }
+    }
+    pub fn push_marker(
+        &self,
+        value: Outbound,
+        after_write: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        let Ok(bytes) = serde_json::to_vec(&value) else {
+            return false;
+        };
+        self.queue
+            .send(Frame {
+                bytes,
+                written: None,
+                after_write: Some(Box::new(after_write)),
+                _slot: None,
+                _budget: None,
+            })
+            .is_ok()
     }
     pub fn hold(&self, value: Outbound) -> Result<Frame, Admission> {
         let result = self
@@ -179,8 +215,9 @@ impl Sender {
             Frame {
                 bytes: bytes.bytes,
                 written,
-                _slot: slot,
-                _budget: bytes.permit,
+                after_write: None,
+                _slot: Some(slot),
+                _budget: Some(bytes.permit),
             },
             receiver,
         ))

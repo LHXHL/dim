@@ -342,7 +342,11 @@ impl Client {
     }
 
     pub async fn hello(&mut self) -> Result<String> {
-        let id = self.greet().await?;
+        self.hello_with_features(&[]).await
+    }
+
+    pub async fn hello_with_features(&mut self, features: &[&str]) -> Result<String> {
+        let id = self.greet_with_features(features).await?;
         match self.response(id).await {
             Ok(reply) => self.complete_hello(reply),
             Err(error) if invalid_params(&error) => {
@@ -355,24 +359,30 @@ impl Client {
     }
 
     pub async fn greet(&mut self) -> Result<u64> {
-        self.greet_with(true).await
+        self.greet_with(true, &[]).await
+    }
+
+    pub async fn greet_with_features(&mut self, features: &[&str]) -> Result<u64> {
+        self.greet_with(true, features).await
     }
 
     pub async fn greet_without_features(&mut self) -> Result<u64> {
-        self.greet_with(false).await
+        self.greet_with(false, &[]).await
     }
 
-    async fn greet_with(&mut self, features: bool) -> Result<u64> {
+    async fn greet_with(&mut self, features: bool, extra: &[&str]) -> Result<u64> {
         let version = self.config.protocol_version;
         let params = if features {
+            let mut declared = vec![
+                dim_agent_types::MCP_IDENTITY_FEATURE,
+                dim_agent_types::APPROVAL_TOOL_FEATURE,
+            ];
+            declared.extend_from_slice(extra);
             json!({
                 "protocolVersion": version,
                 "clientKind": self.config.client_kind,
                 "clientName": self.config.client_name,
-                "features": [
-                    dim_agent_types::MCP_IDENTITY_FEATURE,
-                    dim_agent_types::APPROVAL_TOOL_FEATURE
-                ]
+                "features": declared
             })
         } else {
             json!({"protocolVersion":version,"clientKind":self.config.client_kind,"clientName":self.config.client_name})
@@ -432,6 +442,15 @@ impl Client {
     pub async fn connect(config: &ConnectionConfig) -> Result<Self> {
         let mut client = Self::open(config, false).await?;
         client.hello().await?;
+        Ok(client)
+    }
+
+    pub async fn connect_with_features(
+        config: &ConnectionConfig,
+        features: &[&str],
+    ) -> Result<Self> {
+        let mut client = Self::open(config, false).await?;
+        client.hello_with_features(features).await?;
         Ok(client)
     }
 

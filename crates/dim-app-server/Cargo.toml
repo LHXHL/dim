@@ -15,6 +15,10 @@ name = "close_reasons_flow"
 path = "tests/close_reasons_flow.rs"
 
 [[test]]
+name = "lagging_client_flow"
+path = "tests/lagging_client_flow.rs"
+
+[[test]]
 name = "provider_memory_flow"
 path = "tests/provider_memory_flow.rs"
 

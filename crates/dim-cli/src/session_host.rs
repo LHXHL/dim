@@ -1515,6 +1515,123 @@ impl Worker {
             .await
     }
 
+    fn discard_stale_session_notices(&mut self, session_id: &str) {
+        const LOSSY: [&str; 9] = [
+            "session.event",
+            "session.display",
+            "session.state",
+            "session.model.progress",
+            "approval.request",
+            "approval.cancelled",
+            "approval.resolved",
+            "session.notice",
+            "session.lagged",
+        ];
+        self.client.notices.retain(|message| match message {
+            Message::Notice { method, params } => {
+                params["sessionId"].as_str() != Some(session_id)
+                    || !LOSSY.contains(&method.as_str())
+            }
+            Message::Response { .. } => true,
+        });
+    }
+
+    async fn resync_session(&mut self) -> crate::Result<()> {
+        if self.session_id.is_empty() {
+            return Ok(());
+        }
+        let focus = self.focus.clone();
+        let side = self.side.clone();
+        let session_id = self.session_id.clone();
+        let mut params = json!({"sessionId": session_id});
+        if self
+            .client
+            .supports(&["session.history.display", "session.history.detail"])
+        {
+            params["display"] = json!(true);
+        }
+        let attached: Attached = self.client.typed("session.attach", params).await?;
+        self.discard_stale_session_notices(&session_id);
+        let configuration = attached.configuration();
+        self.session_title = stored_title(attached.title.as_deref()).map(str::to_owned);
+        self.title_revision = attached.title_revision;
+        self.session_cwd = attached.cwd;
+        self.model_session = Some(session_id.clone());
+        self.default_branch = attached
+            .default_branch
+            .as_ref()
+            .map(|cursor| cursor.branch_id.clone())
+            .unwrap_or_else(|| ROOT_BRANCH_ID.into());
+        self.projection = Projection::default();
+        self.lines.clear();
+        self.task_history.clear();
+        self.task_history_queue.clear();
+        self.task_history_request = None;
+        self.cursors.clear();
+        self.tool_origins.clear();
+        self.line_configurations.clear();
+        self.watch_task_output(None);
+        self.unreadable_line = None;
+        if let Some(configuration) = configuration {
+            self.line_configurations.insert(
+                ROOT_BRANCH_ID.into(),
+                LineConfiguration {
+                    sequence: 0,
+                    configuration: configuration.clone(),
+                },
+            );
+            self.model = Some(configuration);
+        }
+        if self.client.supports(&["session.branches"]) {
+            let directory: dim_client::wire::BranchDirectory = self
+                .client
+                .typed("session.branches", json!({"sessionId": session_id}))
+                .await?;
+            if attached.default_branch.is_none() {
+                self.default_branch = directory
+                    .default_branch_id
+                    .unwrap_or_else(|| ROOT_BRANCH_ID.into());
+            }
+            for entry in directory.branches {
+                self.projection.directory(&entry);
+                if entry.state == "ended" {
+                    let history = self.task_history.entry(entry.branch_id).or_default();
+                    history.ended = true;
+                    history.done = true;
+                } else {
+                    self.discover_branch(&entry.branch_id);
+                }
+            }
+        }
+        let default_branch = self.default_branch.clone();
+        self.discover_branch(&default_branch);
+        self.focus = if focus == self.default_branch
+            || focus == ROOT_BRANCH_ID
+            || self.task_history.contains_key(&focus)
+        {
+            focus
+        } else {
+            self.default_branch.clone()
+        };
+        self.side = side
+            .filter(|side| side == &self.default_branch || self.task_history.contains_key(side));
+        if let Some(cursor) = dim_client::wire::resume_cursor(
+            attached.default_branch.as_ref(),
+            attached.sequence,
+            &self.focus,
+        ) && let Some(history) = self.task_history.get_mut(&self.focus)
+        {
+            history.window.through = Some(cursor);
+        }
+        self.task_history_queue
+            .retain(|branch| branch != &self.focus);
+        self.task_history_queue.push_front(self.focus.clone());
+        self.reset_loops();
+        self.poll_task_history().await?;
+        self.changed();
+        Ok(())
+    }
+
     async fn suggestion_offered(&mut self) -> bool {
         if !self.client.offers("session.methods") {
             return false;
@@ -3662,6 +3779,19 @@ impl Worker {
                         )));
                     }
                     self.mcp_required = required;
+                }
+            }
+            "session.lagged" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Lagged {
+                    session_id: String,
+                }
+                let notice: Lagged = serde_json::from_value(params)?;
+                if notice.session_id == self.session_id {
+                    self.resync_session().await?;
+                } else if self.observes_member(&notice.session_id) {
+                    self.resync_member(&notice.session_id);
                 }
             }
             "session.closed" => {
@@ -7878,5 +8008,59 @@ mod tests {
             sent.lock().unwrap().is_empty(),
             "no session.tool_mode.update reaches the attached Session"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lagged_main_session_reattaches_in_place_without_switching() {
+        let (mut worker, updates, sent) = test_worker(&TEST_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.focus = "main".into();
+        worker.default_branch = "main".into();
+        worker.discover_branch("main");
+        worker.task_history.get_mut("main").unwrap().done = true;
+        sent.lock().unwrap().clear();
+        worker.resync_session().await.expect("the session resyncs");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if sent.lock().unwrap().iter().any(|request| {
+                    request["method"] == "session.history" && request["params"]["sessionId"] == "s1"
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the resync refetches the transcript window");
+        let requests = sent.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request["method"] == "session.attach"
+                    && request["params"]["sessionId"] == "s1"),
+            "the resync re-attaches the same Session: {requests:?}"
+        );
+        assert_eq!(worker.session_id, "s1");
+        assert_eq!(worker.focus, "main");
+        assert_eq!(worker.default_branch, "main");
+        let updates: Vec<_> = updates.try_iter().collect();
+        assert!(
+            updates
+                .iter()
+                .all(|update| !matches!(update, Update::Switched { .. })),
+            "an in-place resync never switches the Session or clears the draft"
+        );
+        worker
+            .message(Message::Notice {
+                method: "approval.request".into(),
+                params: json!({
+                    "sessionId":"s1","branchId":"main","requestId":"r1",
+                    "call":{"name":"confirm","input":{}},"reason":"needs approval"
+                }),
+            })
+            .await
+            .expect("a replayed approval is applied");
+        assert_eq!(worker.projection.approvals().len(), 1);
     }
 }

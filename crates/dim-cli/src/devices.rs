@@ -351,7 +351,9 @@ impl Target {
         let mut options = self.options.clone();
         options.select_workspace(cwd.clone(), options.endpoint.clone());
         options.resume = session.clone();
-        let client = Client::connect(&self.config).await?;
+        let client =
+            Client::connect_with_features(&self.config, &[dim_agent_types::SESSION_LAGGED_FEATURE])
+                .await?;
         let locale = crate::ui::i18n::interface_locale(&options.home);
         let host = SessionHost::start(options, client, locale.code(), None);
         let mut view = Prepared {
