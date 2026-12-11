@@ -13104,6 +13104,7 @@ async fn deleting_a_builtin_override_restores_the_bundled_provider() {
         )
         .await
         .unwrap();
+    let restored_version = disabled.info.version.unwrap() + 1;
     provider
         .delete_static("deepseek".into(), disabled.info.version.unwrap(), &cancel)
         .await
@@ -13114,7 +13115,7 @@ async fn deleting_a_builtin_override_restores_the_bundled_provider() {
         .await
         .unwrap();
     let restored = &restored.providers[0].info;
-    assert_eq!(restored.version, Some(1));
+    assert_eq!(restored.version, Some(restored_version));
     assert_eq!(restored.enabled, Some(false));
     assert_eq!(
         restored.connection.as_ref().unwrap().base_url,
@@ -13135,14 +13136,12 @@ async fn deleting_a_builtin_override_restores_the_bundled_provider() {
     );
     {
         let database = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
-        for table in [
-            "providers",
-            "provider_bundle",
-            "provider_models",
-            "provider_names",
-            "provider_model_state",
-            "provider_bases",
-            "provider_query_records",
+        for (table, expected) in [
+            ("providers", 1),
+            ("provider_models", 4),
+            ("provider_names", 4),
+            ("provider_model_state", 0),
+            ("provider_bases", 0),
         ] {
             let rows: u32 = database
                 .query_row(
@@ -13151,8 +13150,16 @@ async fn deleting_a_builtin_override_restores_the_bundled_provider() {
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert_eq!(rows, 0, "{table} keeps no override row");
+            assert_eq!(rows, expected, "{table}");
         }
+        let temporary: u32 = database
+            .query_row(
+                "SELECT count(*) FROM provider_models WHERE provider_id=?1 AND model_id='temporary'",
+                ["deepseek"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(temporary, 0);
         let selections: u32 = database
             .query_row(
                 "SELECT count(*) FROM provider_selections WHERE provider_id=?1",
@@ -13170,7 +13177,7 @@ async fn deleting_a_builtin_override_restores_the_bundled_provider() {
         .await
         .unwrap();
     let reloaded = &reloaded.providers[0].info;
-    assert_eq!(reloaded.version, Some(1));
+    assert_eq!(reloaded.version, Some(restored_version));
     assert_eq!(reloaded.enabled, Some(false));
     assert_eq!(
         reloaded.connection.as_ref().unwrap().base_url,
@@ -13181,8 +13188,8 @@ async fn deleting_a_builtin_override_restores_the_bundled_provider() {
 }
 
 #[tokio::test]
-async fn deleting_a_pristine_builtin_provider_is_an_idempotent_reset() {
-    let home = temp_home("provider-builtin-idempotent");
+async fn deleting_a_pristine_builtin_provider_materializes_the_default_once() {
+    let home = temp_home("provider-builtin-pristine");
     let (root, provider) = provider_root(&home).await;
     let cancel = CancellationToken::new();
     let before = provider
@@ -13194,32 +13201,37 @@ async fn deleting_a_pristine_builtin_provider_is_an_idempotent_reset() {
         .delete_static("openai".into(), 1, &cancel)
         .await
         .unwrap();
-    provider
-        .delete_static("openai".into(), 1, &cancel)
-        .await
-        .unwrap();
     assert!(matches!(
-        provider.delete_static("openai".into(), 9, &cancel).await,
+        provider.delete_static("openai".into(), 1, &cancel).await,
         Err(ProviderError::Conflict(_))
     ));
     let after = provider
         .management("openai".into(), None, &cancel)
         .await
         .unwrap();
-    assert_eq!(after.providers[0].info.version, Some(1));
+    assert_eq!(after.providers[0].info.version, Some(2));
     assert_eq!(after.providers[0].info.enabled, Some(false));
+    let default_models = BundledCatalog::load()
+        .unwrap()
+        .bundled_models("openai")
+        .unwrap()
+        .len();
+    let catalog = provider
+        .catalog_for("openai".into(), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(catalog.models.len(), default_models);
     {
         let database = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
-        for table in ["providers", "provider_bundle"] {
-            let rows: u32 = database
-                .query_row(
-                    &format!("SELECT count(*) FROM {table} WHERE provider_id=?1"),
-                    ["openai"],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(rows, 0, "{table} stays empty");
-        }
+        let rows: u32 = database
+            .query_row(
+                "SELECT count(*) FROM providers WHERE provider_id=?1",
+                ["openai"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
     }
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

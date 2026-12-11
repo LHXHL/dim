@@ -2316,45 +2316,80 @@ impl ProviderService {
                 db.run(move |connection| {
                     Ok((|| -> Result<_, ProviderError> {
                         let tx = connection.transaction()?;
-                        let record = persistence::static_read(
+                        let mut record = persistence::static_read(
                             &tx,
                             &provider_id,
-                            persistence::Models::Header,
+                            persistence::Models::All,
                         )?
                         .ok_or(ProviderError::NotFound)?;
                         if record.version != expected_version {
                             return Err(ProviderError::Conflict("Provider version changed".into()));
                         }
-                        if record.kind == StaticRecordKind::Builtin {
-                            match bundled_seed_for(&bundled, &provider_id)? {
-                                Some(restored) => {
-                                    let models = serde_json::to_string(
-                                        &restored
-                                            .models
-                                            .iter()
-                                            .map(|model| model.model_id.as_str())
-                                            .collect::<Vec<_>>(),
-                                    )?;
-                                    tx.execute(
-                                        "DELETE FROM provider_selections WHERE provider_id=?1 AND model_id NOT IN (SELECT value FROM json_each(?2))",
-                                        params![provider_id, models],
-                                    )?;
-                                }
-                                None => {
-                                    tx.execute(
-                                        "DELETE FROM provider_selections WHERE provider_id=?1",
-                                        [&provider_id],
-                                    )?;
-                                }
-                            }
+                        if record.kind == StaticRecordKind::Builtin
+                            && record.credential_authority == CredentialAuthority::Static
+                        {
+                            let Some(mut restored) = bundled_seed_for(&bundled, &provider_id)?
+                            else {
+                                tx.execute(
+                                    "DELETE FROM provider_selections WHERE provider_id=?1",
+                                    [&provider_id],
+                                )?;
+                                tx.execute(
+                                    "DELETE FROM provider_bundle WHERE provider_id=?1",
+                                    [&provider_id],
+                                )?;
+                                tx.execute(
+                                    "DELETE FROM providers WHERE provider_id=?1",
+                                    [&provider_id],
+                                )?;
+                                tx.commit()?;
+                                return Ok(());
+                            };
+                            let bundled_models = serde_json::to_string(
+                                &restored
+                                    .models
+                                    .iter()
+                                    .map(|model| model.model_id.as_str())
+                                    .collect::<Vec<_>>(),
+                            )?;
+                            restored.models = record.models;
+                            restored.version = record
+                                .version
+                                .checked_add(1)
+                                .ok_or(ProviderError::Failed)?;
+                            tx.execute(
+                                "DELETE FROM provider_selections WHERE provider_id=?1 AND model_id NOT IN (SELECT value FROM json_each(?2))",
+                                params![provider_id, bundled_models],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM provider_bases WHERE provider_id=?1",
+                                [&provider_id],
+                            )?;
                             tx.execute(
                                 "DELETE FROM provider_bundle WHERE provider_id=?1",
                                 [&provider_id],
                             )?;
-                            tx.execute(
-                                "DELETE FROM providers WHERE provider_id=?1",
-                                [&provider_id],
+                            persistence::write(
+                                &tx,
+                                &provider_id,
+                                restored.version,
+                                &serde_json::to_string(&restored)?,
                             )?;
+                        } else if record.kind == StaticRecordKind::Builtin {
+                            record.enabled = false;
+                            record.version = record
+                                .version
+                                .checked_add(1)
+                                .ok_or(ProviderError::Failed)?;
+                            let first_configuration = persistence::write_header(
+                                &tx,
+                                &provider_id,
+                                record.version,
+                                &serde_json::to_string(&record)?,
+                            )?;
+                            if first_configuration {
+                                persistence::admit_base(&tx, &provider_id, &record, &bundled)?;
+                            }
                         } else {
                             tx.execute(
                                 "DELETE FROM provider_selections WHERE provider_id=?1",
