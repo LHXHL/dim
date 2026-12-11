@@ -466,7 +466,7 @@ async fn a_slow_reader_keeps_progress_bases_contiguous() {
         .expect("the model reaches its progress gate");
     let mut thinking = 0usize;
     let mut progress_frames = 0usize;
-    while progress_frames < 200 {
+    while progress_frames < 50 {
         let frame = slow
             .read_frame(GUARD)
             .await

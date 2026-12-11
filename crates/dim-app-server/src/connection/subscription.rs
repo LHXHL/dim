@@ -1,4 +1,5 @@
 use super::*;
+use crate::outbound::Sender;
 use crate::session_tree::ended_head;
 use crate::session_tree::lines;
 use crate::tree_protocol as wire;
@@ -1322,22 +1323,29 @@ impl Connection {
         {
             return ProgressDelivery::Closed;
         }
-        if self.offers(dim_agent_types::SESSION_LAGGED_FEATURE) {
-            return if self.sender.offer(Outbound::notice(notice)) {
-                ProgressDelivery::Enqueued
-            } else {
-                ProgressDelivery::Dropped
-            };
-        }
-        if self.sender.send(Outbound::notice(notice), false).is_ok() {
-            ProgressDelivery::Enqueued
-        } else {
-            ProgressDelivery::Closed
-        }
+        progress_delivery(
+            self.offers(dim_agent_types::SESSION_LAGGED_FEATURE),
+            &self.sender,
+            notice,
+        )
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+fn progress_delivery(lagged: bool, sender: &Sender, notice: Notification) -> ProgressDelivery {
+    if lagged {
+        if sender.offer(Outbound::notice(notice)) {
+            ProgressDelivery::Enqueued
+        } else {
+            ProgressDelivery::Dropped
+        }
+    } else if sender.send(Outbound::notice(notice), false).is_ok() {
+        ProgressDelivery::Enqueued
+    } else {
+        ProgressDelivery::Closed
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProgressDelivery {
     Enqueued,
     Dropped,
@@ -1437,5 +1445,28 @@ mod tests {
             progress_delta(&sent, "main", &progress("aaaa")),
             ProgressDelta::Unchanged
         ));
+    }
+
+    #[tokio::test]
+    async fn a_full_progress_allowance_maps_to_dropped_and_recovers_after_a_read() {
+        let (sender, mut queue) = Sender::new(
+            tokio_util::sync::CancellationToken::new(),
+            crate::close::CloseRecorder::default(),
+        );
+        let notice = || {
+            Notification::Lagged(crate::protocol::LaggedNotice {
+                session_id: "session".into(),
+            })
+        };
+        while sender.offer(Outbound::notice(notice())) {}
+        assert_eq!(
+            progress_delivery(true, &sender, notice()),
+            ProgressDelivery::Dropped
+        );
+        assert!(queue.recv().await.is_some(), "a queued progress frame");
+        assert_eq!(
+            progress_delivery(true, &sender, notice()),
+            ProgressDelivery::Enqueued
+        );
     }
 }
