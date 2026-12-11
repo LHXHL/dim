@@ -687,7 +687,7 @@ impl Connection {
                 .map(|owner| owner.get::<PromptSnapshot>())
                 .map_err(RpcError::from_session_read)?
                 .and_then(|snapshot| snapshot.configuration);
-            let model = current.map_or_else(
+            let pre_adoption = current.map_or_else(
                 || session.config().model.clone(),
                 |model| dim_agent_types::ModelSelection {
                     provider_id: model.provider_id,
@@ -697,7 +697,9 @@ impl Connection {
                     metadata: model.metadata,
                 },
             );
-            let model = provider.adopt_capabilities(model, &self.closed).await;
+            let model = provider
+                .adopt_capabilities(pre_adoption.clone(), &self.closed)
+                .await;
             catalog_model = Some(model.clone());
             provider.scoped_connection_owner(&self.id, model.metadata.as_ref(), false)?;
             if !self.is_attached(&session_id)
@@ -745,7 +747,7 @@ impl Connection {
                         session.id(),
                         ROOT_BRANCH_ID,
                         dim_agent_capabilities::prompt::PromptConfigure {
-                            model: Some(model),
+                            model: Some(pre_adoption),
                             ..Default::default()
                         },
                     )

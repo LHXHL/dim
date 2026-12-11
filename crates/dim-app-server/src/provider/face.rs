@@ -184,6 +184,14 @@ impl ProviderOperations for Face {
         let owner = self.0.clone();
         Box::pin(async move {
             owner.check(&cancel)?;
+            #[cfg(feature = "testing")]
+            {
+                let hold = owner.before_retain_hold.lock().unwrap().take();
+                if let Some(hold) = hold {
+                    hold.entered.notify_one();
+                    hold.release.notified().await;
+                }
+            }
             retain_startup_for(
                 &owner,
                 &request.session_id,

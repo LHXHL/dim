@@ -1,5 +1,19 @@
 use super::*;
 use axum::{Json, Router, extract::State, routing::post};
+use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
+use dim_agent_capabilities::{
+    history::HistoryRenderer,
+    host::{IdentityContext, PrepareContextHost},
+    model_provider::ModelProviderPlugin,
+    prompt_state::PromptSnapshot,
+    summary_strategy::ProductSummaryStrategyConfig,
+    timeline_tree::BranchToolConfig,
+    workspace_tools::WorkspaceToolsConfig,
+};
+use dim_app_server::provider::{
+    ProviderService,
+    testing::{cancel_provider_stop, hold_before_startup_retain},
+};
 use rusqlite::OpenFlags;
 use std::{path::Path, process::Stdio, sync::Mutex};
 
@@ -265,4 +279,259 @@ async fn a_session_without_a_capability_snapshot_adopts_the_catalog_entry() {
     })
     .await
     .expect("the capability adoption flow");
+}
+
+fn configured_models(directory: &Path) -> Arc<AimuxModels> {
+    let path = directory.join("models.json");
+    std::fs::write(
+        &path,
+        json!({
+            "defaultModel":{"providerId":PROVIDER_ID,"modelId":MODEL_ID},
+            "providers":[{
+                "id":PROVIDER_ID,
+                "kind":"openai-compatible",
+                "baseUrl":"http://127.0.0.1:1/v1",
+                "models":[{
+                    "id":MODEL_ID,
+                    "contextWindow":PROFILE_WINDOW,
+                    "maxOutputTokens":4_096,
+                    "config":{"maxTokens":4_096}
+                }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    Arc::new(AimuxModels::from_config(ModelConfigFile::load(&path).unwrap()).unwrap())
+}
+
+async fn launch_configured(native: &Path, models: Arc<AimuxModels>) -> RunningServer {
+    use std::os::unix::fs::PermissionsExt;
+    let socket = native.join("configured/server.sock");
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    std::fs::set_permissions(
+        socket.parent().unwrap(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))));
+    defaults::install_local_execution(
+        &mut builder,
+        ModelProviderPlugin::process,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: native.join("outputs"),
+        },
+        BranchToolConfig::default(),
+    );
+    dim_app_server::permission_rules::install(&mut builder);
+    defaults::install_compaction(
+        &mut builder,
+        models.clone(),
+        ProductSummaryStrategyConfig::default(),
+    );
+    dim_agent_aimux::install(&mut builder);
+    dim_app_server::collaboration::install(&mut builder);
+    serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(socket),
+            model_catalog: Some(models),
+            target_home: Some(native.to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_rolls_back_a_scoped_route_to_the_pre_adoption_selection() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let directory = std::path::PathBuf::from("/tmp")
+            .join(format!("dim-route-rollback-{}", uuid::Uuid::new_v4().simple()));
+        let home = directory.join("home");
+        let native = directory.join("native");
+        let work = directory.join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let models = configured_models(&directory);
+
+        let configured = launch_configured(&native, models).await;
+        let mut client = Client::new_version(&configured, false, 3).await;
+        let created = client.rpc("session.create", json!({"cwd":work})).await;
+        assert_ok(&created);
+        let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        let session = configured
+            .agent()
+            .unwrap()
+            .get_session(&session_id)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ready = session
+                    .line("main")
+                    .ok()
+                    .and_then(|line| line.get::<PromptSnapshot>())
+                    .and_then(|state| state.configuration)
+                    .is_some();
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(session);
+        drop(client);
+        configured.shutdown();
+        configured.join().await.unwrap();
+
+        let (server, _) = launch_with_agent(
+            Arc::new(MockTools),
+            ServerConfig {
+                product_home: Some(home.clone()),
+                target_home: Some(native.clone()),
+                idle_unload_after: Duration::from_secs(3600),
+                ..Default::default()
+            },
+        )
+        .await;
+        let provider_service = server.service::<ProviderService>().unwrap();
+        let mut client = Client::new_version(&server, false, 3).await;
+        let capabilities = dim_agent_types::CatalogCapabilities::with_limits(32_000, 2_048);
+        assert_ok(
+            &client
+                .rpc(
+                    "provider.create",
+                    json!({
+                        "providerId":PROVIDER_ID,
+                        "displayName":"Fixture",
+                        "connection":{
+                            "driverKind":"openai-compatible",
+                            "baseUrl":"http://127.0.0.1:1/v1",
+                            "auth":{"type":"anonymous"}
+                        },
+                        "models":[{
+                            "modelId":MODEL_ID,
+                            "displayName":MODEL_ID,
+                            "status":"active",
+                            "capabilities":capabilities
+                        }],
+                        "enabled":true
+                    }),
+                )
+                .await,
+        );
+        assert_ok(
+            &client
+                .rpc(
+                    "provider.routes.set",
+                    json!({
+                        "providerId":PROVIDER_ID,
+                        "connection":{
+                            "baseUrl":"http://127.0.0.1:1/v1",
+                            "apiFormat":"openai-compatible"
+                        }
+                    }),
+                )
+                .await,
+        );
+
+        let attached = {
+            let hold = hold_before_startup_retain(&provider_service);
+            let attach = client.rpc("session.attach", json!({"sessionId":session_id}));
+            tokio::pin!(attach);
+            tokio::select! {
+                biased;
+                result = &mut attach => panic!("attach finished before the retention hold: {result:?}"),
+                entered = tokio::time::timeout(Duration::from_secs(10), hold.entered.notified()) => {
+                    assert!(entered.is_ok(), "attach did not reach retention");
+                }
+            }
+            cancel_provider_stop(&provider_service);
+            hold.release.notify_one();
+            attach.await
+        };
+        assert!(
+            attached.get("error").is_some(),
+            "the refused retention reports an error: {attached}"
+        );
+
+        let session = server
+            .agent()
+            .unwrap()
+            .get_session(&session_id)
+            .unwrap();
+        let state = session
+            .line("main")
+            .map(|line| line.get::<PromptSnapshot>())
+            .unwrap()
+            .unwrap();
+        assert!(
+            state.configuration.unwrap().capability_snapshot.is_none(),
+            "the rollback keeps the pre-adoption selection"
+        );
+        drop(session);
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+
+        let db = rusqlite::Connection::open_with_flags(
+            native.join("dimcode.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let config: String = db
+            .query_row(
+                "SELECT config FROM agent_sessions WHERE session_id=?1",
+                [session_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let config: Value = serde_json::from_str(&config).unwrap();
+        assert!(
+            config["model"]["capabilitySnapshot"].is_null(),
+            "the stored Session configuration keeps no snapshot: {config}"
+        );
+        let configured: Vec<Value> = {
+            let mut statement = db
+                .prepare(
+                    "SELECT body FROM timeline_events WHERE session_id=?1 AND kind='context/configured' ORDER BY rowid",
+                )
+                .unwrap();
+            statement
+                .query_map([session_id.as_str()], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(|raw| serde_json::from_str(&raw.unwrap()).unwrap())
+                .collect()
+        };
+        let settings = |event: &Value| event["record"]["event"]["data"]["settings"].clone();
+        assert!(
+            configured.iter().any(|event| {
+                let settings = settings(event);
+                let snapshot = &settings["capabilitySnapshot"];
+                snapshot.is_object() && snapshot["target"]["providerId"] != json!(PROVIDER_ID)
+            }),
+            "the scoped route wrote its own selection: {configured:?}"
+        );
+        assert!(
+            !configured.iter().any(|event| {
+                settings(event)["capabilitySnapshot"]["target"]["providerId"] == json!(PROVIDER_ID)
+            }),
+            "the adopted selection was never written back: {configured:?}"
+        );
+        assert!(
+            settings(configured.last().unwrap())["capabilitySnapshot"].is_null(),
+            "the newest configuration is the pre-adoption selection: {configured:?}"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    })
+    .await
+    .expect("the scoped-route rollback flow");
 }
