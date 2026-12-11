@@ -125,6 +125,7 @@ export async function draftDelivery(tui) {
       await terminal.waitFor(mode === 'line' ? 'The original submission was accepted' : 'Receipt test answered.');
       if (mode !== 'line') await terminal.waitForAbsent('Enter on an empty draft to check and retry');
       const relevant = calls.slice(start);
+      const textOf = blocks => blocks.map(block => block.text ?? '').join('');
       const attempts = relevant.filter(r => r.method === 'session.submit').map(r => r.params);
       const expected = attempts[mode === 'fullscreen' ? 1 : 0];
       const lookup = relevant.find(r => r.method === 'session.input_lookup');
@@ -134,7 +135,7 @@ export async function draftDelivery(tui) {
       assert.equal(attempts.length, mode === 'fullscreen' ? 3 : 1);
       if (mode === 'fullscreen') assert.deepEqual(attempts[2], expected);
       assert.equal(relevant.filter(r => r.method === 'attachment.put').length, 1);
-      assert.ok(expected.text.startsWith(mode + ' [Pasted text:'), expected.text);
+      assert.ok(textOf(expected.user.content).startsWith(mode + ' [Pasted text:'), JSON.stringify(expected.user.content));
       if (mode !== 'scrollback') {
         const mark = calls.length;
         faults = ['before-edit', 'reject-edit'];
@@ -156,7 +157,7 @@ export async function draftDelivery(tui) {
         assert.equal(check.params.submissionId, first.params.submissionId);
         assert.deepEqual(retry.params, first.params);
         assert.notEqual(edited.params.submissionId, first.params.submissionId);
-        assert.equal(edited.params.text, first.params.text + ' edited after refusal');
+        assert.equal(textOf(edited.params.user.content), textOf(first.params.user.content) + ' edited after refusal');
         assert.equal(history.filter(r => r.method === 'attachment.put').length, 1);
       }
       terminal.send('/exit');
