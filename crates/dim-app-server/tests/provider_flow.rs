@@ -13351,3 +13351,80 @@ async fn deleting_a_builtin_record_without_a_bundled_definition_removes_it() {
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test]
+async fn deleting_a_drifted_builtin_discards_its_stale_default_models() {
+    let home = temp_home("provider-builtin-drift");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    provider
+        .update(
+            "deepseek".into(),
+            1,
+            serde_json::from_value(json!({
+                "enabled": true,
+                "credential": {"action": "set_ref", "reference": "fixture-reference"}
+            }))
+            .unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    {
+        let database = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
+        let mut body: Value =
+            serde_json::from_str(&provider_body(&database, "deepseek").unwrap()).unwrap();
+        body["version"] = json!(3);
+        body["definitionFingerprint"] = json!("stale-definition");
+        let mut stale = body["models"][0].clone();
+        stale["modelId"] = json!("retired-default");
+        stale["displayName"] = json!("Retired default");
+        body["models"].as_array_mut().unwrap().push(stale);
+        dim_app_server::provider::testing::replace_provider(
+            &database,
+            "deepseek",
+            3,
+            &body.to_string(),
+        )
+        .unwrap();
+    }
+    let bundled_models = BundledCatalog::load()
+        .unwrap()
+        .bundled_models("deepseek")
+        .unwrap()
+        .len();
+    provider
+        .delete_static("deepseek".into(), 3, &cancel)
+        .await
+        .unwrap();
+    let restored = provider
+        .management("deepseek".into(), None, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(restored.providers[0].info.version, Some(4));
+    let catalog = provider
+        .catalog_for("deepseek".into(), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(catalog.models.len(), bundled_models);
+    assert!(
+        !catalog
+            .models
+            .iter()
+            .any(|model| model.id == "retired-default")
+    );
+    {
+        let database = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
+        let stale: u32 = database
+            .query_row(
+                "SELECT count(*) FROM provider_models WHERE provider_id=?1 AND model_id='retired-default'",
+                ["deepseek"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale, 0);
+    }
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
