@@ -182,10 +182,7 @@ async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
 
     assert_ok(
         &client
-            .rpc(
-                "session.submit",
-                json!({"sessionId":sid,"text":BUSY_INPUT}),
-            )
+            .rpc("session.submit", json!({"sessionId":sid,"text":BUSY_INPUT}))
             .await,
     );
     settled(
