@@ -83,14 +83,14 @@ func load(path string, dst any) error {
 	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
 		return errors.New("sharing data must be a private regular file")
 	}
-	data, err := os.ReadFile(path)
+	data, err := readFileShared(path)
 	if err != nil {
 		return err
 	}
 	return json.Unmarshal(data, dst)
 }
 func save(path string, data any) error {
-	return writeJSON(path, data, os.Rename)
+	return writeJSON(path, data, replaceFile)
 }
 
 func writeJSON(path string, data any, replace func(string, string) error) error {

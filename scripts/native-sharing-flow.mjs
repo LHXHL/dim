@@ -498,7 +498,8 @@ test('an additional sharing row can enroll, reconnect and unload independently',
   const app = start(['app-server', '--home', b, '--model-config', model, '--sharing-helper', binary,
     windows ? '--pipe' : '--unix', endpoint, '--no-ws']);
   const appClosed = once(app, 'close');
-  app.stderr.resume();
+  let appErr = '';
+  app.stderr.on('data', chunk => { appErr += chunk; });
   await once(app.stdout, 'data');
   async function share(...args) {
     const reply = await run(['--home', b, ...args], '', binary);
@@ -529,7 +530,7 @@ test('an additional sharing row can enroll, reconnect and unload independently',
     const { result: { sessionId } } = await lan.client.call('session.create', { cwd: temp });
     const enabled = await share('method', 'test-tcp', 'on');
     assert.deepEqual(enabled.types.map(row => row.id), ['lan', 'test-tcp']);
-    assert.deepEqual(enabled.addresses, initial.addresses);
+    assert.deepEqual(enabled.addresses, initial.addresses, appErr);
     assert.deepEqual(enabled.types[1].config, { profile: 'test-tcp' });
     const extra = await tunnel('test-tcp', enabled.types[1].routes[0], (await share('pair-code')).code);
     assert.equal((await extra.client.call('session.attach', { sessionId })).result.sessionId, sessionId);
@@ -724,7 +725,7 @@ test('daemon stop reports the same cleanup result through direct and shared conn
         }
         const directPipe = !shared && windows ? { DIMCODE_TERMINAL_PROXY: endpoint } : {};
         const result = await run([...args, 'daemon', 'stop'], input, cli, directPipe);
-        assert.equal(result.code === 0, !fail, result.err);
+        assert.equal(result.code === 0, !fail, [result.err, diagnostics].filter(Boolean).join('\n'));
         if (fail) assert.match(result.err, /shutdown_failed/);
         else assert.match(result.out, /Daemon stopped/);
         results.push(result);
