@@ -220,22 +220,27 @@ async fn earliest_undelivered(
     if timeline.ancestors().is_empty() {
         return Ok(None);
     }
+    let segments = timeline.segments(through)?;
+    let ancestor = segments
+        .iter()
+        .rev()
+        .nth(1)
+        .map(|(branch, sequence)| TimelinePosition {
+            branch_id: branch.clone(),
+            sequence: *sequence,
+        });
     let mut last_start = request(
         TimelineQueryScope::Chain,
         through,
         &["turn/start"],
         &["position"],
     );
-    last_start.query.pick = Some(QueryPick::Last);
-    last_start.page.as_mut().unwrap().limit = NonZeroU64::MIN;
+    at_source(timeline, &mut last_start, through, ancestor.as_ref())?;
     let Some(row) = last(timeline, last_start).await? else {
         return first_undelivered(timeline, through, None).await;
     };
     let [position] = <[_; 1]>::try_from(row).expect("request start position");
     let start: TimelinePosition = decode(position)?;
-    if start.branch_id == timeline.branch_id() {
-        return Ok(None);
-    }
     first_undelivered(timeline, through, Some(start)).await
 }
 
@@ -895,21 +900,31 @@ impl Projection {
                 "data.source_through",
             ],
         );
-        let undelivered = earliest_undelivered(timeline, through).await?;
-        let mut scope = TimelineQueryScope::Branch;
-        let saved_row = loop {
-            let mut query = saved.clone();
-            query.scope = scope;
-            at_source(timeline, &mut query, through, undelivered.as_ref())?;
-            let Some(row) = last(timeline, query).await? else {
-                if scope == TimelineQueryScope::Branch && !timeline.ancestors().is_empty() {
-                    scope = TimelineQueryScope::Chain;
-                    continue;
-                }
-                break None;
-            };
-            let boundary = boundary_of(timeline, through, &row).await?;
-            break Some((row, boundary.changed));
+        let mut branch_query = saved.clone();
+        branch_query.scope = TimelineQueryScope::Branch;
+        let (undelivered, saved_row) = match last(timeline, branch_query).await? {
+            Some(row)
+                if timeline.ancestors().is_empty()
+                    || !matches!(&row[1], QueryValue::Value { value } if value == "prompt-state/v1") =>
+            {
+                let boundary = boundary_of(timeline, through, &row).await?;
+                (None, Some((row, boundary.changed)))
+            }
+            _ if !timeline.ancestors().is_empty() => {
+                let undelivered = earliest_undelivered(timeline, through).await?;
+                let mut query = saved.clone();
+                query.scope = TimelineQueryScope::Chain;
+                at_source(timeline, &mut query, through, undelivered.as_ref())?;
+                let saved_row = match last(timeline, query).await? {
+                    Some(row) => {
+                        let boundary = boundary_of(timeline, through, &row).await?;
+                        Some((row, boundary.changed))
+                    }
+                    None => None,
+                };
+                (undelivered, saved_row)
+            }
+            _ => (None, None),
         };
         let mut initialize = false;
         if let Some((row, boundary)) = saved_row {
