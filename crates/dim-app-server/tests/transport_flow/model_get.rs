@@ -1354,7 +1354,6 @@ async fn a_model_switch_carries_over_the_startup_compaction_choice_it_replaces()
         ServerConfig {
             database_path: Some(directory.join("dimcode.sqlite")),
             product_home: Some(directory.join("product")),
-            unix_path: Some(directory.join("server.sock")),
             websocket_address: None,
             ..Default::default()
         },
