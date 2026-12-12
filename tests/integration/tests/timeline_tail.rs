@@ -1070,7 +1070,9 @@ async fn consume_shares_event_arc_attributes_drain_panics_and_drops_held_events_
     let b = second_seen.lock().unwrap().pop().expect("second consumer");
     assert!(Arc::ptr_eq(&committed, &a));
     assert!(Arc::ptr_eq(&committed, &b));
-    drop((committed, a, b));
+    drop((a, b));
+    let baseline_count = Arc::strong_count(&committed);
+    drop(committed);
 
     let (panic_owner, panic_ctx) = consume_owner(&root).await;
     let (started, mut starts) = unbounded_channel();
@@ -1106,8 +1108,17 @@ async fn consume_shares_event_arc_attributes_drain_panics_and_drops_held_events_
         })
     };
     bounded(starts.recv()).await.unwrap();
-    let held_seq = consume_fact(&timeline);
-    dispatched(&dispatcher, held_seq).await;
+    let held = timeline
+        .append(
+            EventKind::Extension(
+                ExtensionEvent::new("consume-flow", "item", serde_json::json!({})).unwrap(),
+            )
+            .into(),
+        )
+        .unwrap();
+    dispatched(&dispatcher, held.sequence).await;
+    first_seen.lock().unwrap().clear();
+    second_seen.lock().unwrap().clear();
     release.notify_one();
     let error = bounded(registration).await.unwrap().unwrap_err();
     assert!(
@@ -1115,6 +1126,12 @@ async fn consume_shares_event_arc_attributes_drain_panics_and_drops_held_events_
         "expected attributed drain panic fault, got {error:?}"
     );
     assert!(dispatcher.dispatch().failure.is_none());
+    assert_eq!(
+        Arc::strong_count(&held),
+        baseline_count,
+        "a failed consume registration must release staged events before owner disposal"
+    );
+    drop(held);
 
     let after_failure = timeline
         .append(
@@ -1128,6 +1145,10 @@ async fn consume_shares_event_arc_attributes_drain_panics_and_drops_held_events_
     first_seen.lock().unwrap().clear();
     second_seen.lock().unwrap().clear();
     let count_before_dispose = Arc::strong_count(&after_failure);
+    assert_eq!(
+        count_before_dispose, baseline_count,
+        "dispatched events must release dispatcher references before notifying progress"
+    );
     bounded(panic_owner.dispose()).await.unwrap();
     assert_eq!(
         Arc::strong_count(&after_failure),
