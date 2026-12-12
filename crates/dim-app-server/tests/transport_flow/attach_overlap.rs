@@ -291,7 +291,6 @@ async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
                 .is_some_and(|sequence| sequence <= pin)
         })
         .map(|notice| notice["params"]["event"].clone())
-        .skip(ahead)
         .collect();
     assert!(
         copies
