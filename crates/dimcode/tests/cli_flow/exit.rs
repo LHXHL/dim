@@ -399,3 +399,18 @@ fn a_startup_note_body_loses_control_characters() {
     );
     assert!(!stderr.contains('\u{1b}'), "{stderr}");
 }
+
+#[test]
+fn pty_wait_captures_output_from_fast_exit_after_read_delay() {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "printf 'Store format: v999\\n' >&2; exit 1"]);
+    let mut terminal = Terminal::launch_tui(command);
+    thread::sleep(Duration::from_millis(750));
+    let status = terminal.wait();
+    let output = strip_ansi(&terminal.transcript);
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(
+        output.contains("Store format: v999"),
+        "delayed reader lost output from fast-exiting child ({status:?}): {output}"
+    );
+}

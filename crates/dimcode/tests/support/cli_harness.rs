@@ -677,6 +677,7 @@ pub fn strip_ansi(text: &str) -> String {
 
 pub struct Terminal {
     pub master: Option<fs::File>,
+    slave: Option<fs::File>,
     pub child: Child,
     pub transcript: String,
     pub utf8_pending: Vec<u8>,
@@ -723,7 +724,7 @@ impl Terminal {
         command
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
-            .stderr(slave);
+            .stderr(slave.try_clone().unwrap());
         unsafe {
             std::os::unix::process::CommandExt::pre_exec(&mut command, || {
                 if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
@@ -734,6 +735,7 @@ impl Terminal {
         }
         Self {
             master: Some(master),
+            slave: Some(slave),
             child: command.spawn().unwrap(),
             transcript: String::new(),
             utf8_pending: Vec::new(),
@@ -790,42 +792,60 @@ impl Terminal {
         assert_eq!(unsafe { libc::tcgetattr(fd, &mut mode) }, 0);
         mode.c_lflag
     }
+    fn drain_available(&mut self) -> bool {
+        let mut bytes = [0u8; 4096];
+        loop {
+            match self.master.as_mut().unwrap().read(&mut bytes) {
+                Ok(size) if size > 0 => self.record(&bytes[..size]),
+                Ok(_) => return false,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return true,
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => return false,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+    fn drain_after_exit(&mut self) {
+        let _ = self.drain_available();
+        drop(self.slave.take());
+        let grace = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < grace {
+            if !self.drain_available() {
+                break;
+            }
+            let remaining = grace.saturating_duration_since(Instant::now());
+            let wait_ms = remaining.as_millis().min(5) as libc::c_int;
+            if wait_ms == 0 {
+                break;
+            }
+            let mut poll = libc::pollfd {
+                fd: self.master.as_ref().unwrap().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `poll` points to a valid `pollfd` for the open master descriptor.
+            let _ = unsafe { libc::poll(&mut poll, 1, wait_ms) };
+        }
+    }
     pub fn wait(&mut self) -> ExitStatus {
         let deadline = Instant::now() + HANG_GUARD;
         loop {
             assert!(Instant::now() < deadline, "CLI did not settle");
-            let mut bytes = [0u8; 4096];
-            match self.master.as_mut().unwrap().read(&mut bytes) {
-                Ok(size) if size > 0 => {
-                    self.record(&bytes[..size]);
-                    continue;
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(error)
-                    if cfg!(target_os = "linux") && error.raw_os_error() == Some(libc::EIO) => {}
-                Err(error) => panic!("{error}"),
-            }
+            let _ = self.drain_available();
             if let Some(status) = self.child.try_wait().unwrap() {
-                let grace = Instant::now() + Duration::from_millis(250);
-                while Instant::now() < grace {
-                    let mut bytes = [0u8; 4096];
-                    match self.master.as_mut().unwrap().read(&mut bytes) {
-                        Ok(size) if size > 0 => self.record(&bytes[..size]),
-                        Ok(_) => break,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
-                        Err(error) => panic!("{error}"),
-                    }
-                }
+                self.drain_after_exit();
                 return status;
             }
-            thread::sleep(Duration::from_millis(10));
+            let mut poll = libc::pollfd {
+                fd: self.master.as_ref().unwrap().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `poll` points to a valid `pollfd` for the open master descriptor.
+            let _ = unsafe { libc::poll(&mut poll, 1, 10) };
         }
     }
     pub fn wait_without_reading(&mut self) -> ExitStatus {
+        drop(self.slave.take());
         let deadline = Instant::now() + HANG_GUARD;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -982,17 +1002,38 @@ impl Terminal {
                 events: libc::POLLIN,
                 revents: 0,
             };
+            // SAFETY: `poll` points to a valid `pollfd` for the open master descriptor.
             if unsafe { libc::poll(&mut poll, 1, 100) } == 0 {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    self.drain_after_exit();
+                    if let Some(end) = found(&self.transcript[self.consumed..]) {
+                        self.consumed += end;
+                        return;
+                    }
+                    panic!(
+                        "Terminal exited with {status:?} before {expected}: {}",
+                        self.transcript
+                    );
+                }
                 continue;
             }
             let mut bytes = [0u8; 4096];
             let size = match self.master.as_mut().unwrap().read(&mut bytes) {
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(error)
-                    if cfg!(target_os = "linux") && error.raw_os_error() == Some(libc::EIO) =>
-                {
-                    0
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Some(status) = self.child.try_wait().unwrap() {
+                        self.drain_after_exit();
+                        if let Some(end) = found(&self.transcript[self.consumed..]) {
+                            self.consumed += end;
+                            return;
+                        }
+                        panic!(
+                            "Terminal exited with {status:?} before {expected}: {}",
+                            self.transcript
+                        );
+                    }
+                    continue;
                 }
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => 0,
                 result => result.unwrap(),
             };
             assert!(
@@ -1049,6 +1090,7 @@ impl Terminal {
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
+        drop(self.slave.take());
         if let Ok(None) = self.child.try_wait() {
             unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
             drop(self.master.take());
