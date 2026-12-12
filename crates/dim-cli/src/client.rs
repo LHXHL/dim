@@ -508,10 +508,17 @@ async fn start_lock(native_home: &Path, wait: &mut StartupWait<'_>) -> Result<st
 
 fn server_link(native_home: &Path, exe: &Path) -> PathBuf {
     let link = native_home.join(SERVER_NAME);
-    if same_file(&link, exe) {
+    let reuse = if cfg!(target_os = "macos") {
+        std::fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink())
+            && same_file(&link, exe)
+    } else {
+        same_file(&link, exe)
+    };
+    if reuse {
         return link;
     }
     let _ = std::fs::remove_file(&link);
+    #[cfg(not(target_os = "macos"))]
     if std::fs::hard_link(exe, &link).is_ok() {
         return link;
     }

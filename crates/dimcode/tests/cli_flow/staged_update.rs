@@ -81,6 +81,17 @@ impl Drop for InstallRoot {
 
 fn install_updater(destination: &Path) {
     let source = Path::new(env!("CARGO_BIN_EXE_dimcode"));
+    #[cfg(target_os = "macos")]
+    if Command::new("cp")
+        .arg("-c")
+        .arg(source)
+        .arg(destination)
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        return;
+    }
+    #[cfg(not(target_os = "macos"))]
     if fs::hard_link(source, destination).is_ok() {
         return;
     }
@@ -281,7 +292,8 @@ printf '%s\n' "$UPDATE_BINS" | while IFS= read -r line; do
 done
 if [ -n "$UPDATE_NATIVE" ]; then
   mkdir -p "$package/bin"
-  if ! ln "$UPDATE_NATIVE" "$package/bin/dimcode" 2>/dev/null; then
+  if ! cp -c "$UPDATE_NATIVE" "$package/bin/dimcode" 2>/dev/null \
+     && ! ln "$UPDATE_NATIVE" "$package/bin/dimcode" 2>/dev/null; then
     cp "$UPDATE_NATIVE" "$package/bin/dimcode"
     chmod 700 "$package/bin/dimcode"
   fi
@@ -1086,10 +1098,13 @@ mod recovery {
         let mut terminal = Terminal::launch_tui(command);
         let status = terminal.wait();
         let output = strip_ansi(&terminal.transcript);
-        assert!(!status.success(), "{output}");
+        assert!(
+            !status.success(),
+            "unexpected success ({status:?}): {output}"
+        );
         assert!(
             output.contains("Store format: v14 (no longer read by this daemon)"),
-            "{output}"
+            "the flow exited with {status:?} before it showed the v14 store format notice: {output}"
         );
         assert!(
             output.contains("This daemon cannot read the store. Existing data was preserved."),
@@ -1192,13 +1207,17 @@ mod recovery {
                 .to_string(),
             );
         let mut terminal = Terminal::launch_tui(command);
+        let shown = format!("Store format: v{future}");
         let status = terminal.wait();
         let output = strip_ansi(&terminal.transcript);
         assert!(
-            output.contains(&format!("Store format: v{future}")),
-            "{output}"
+            output.contains(&shown),
+            "the flow exited with {status:?} before it showed {shown:?}: {output}"
         );
-        assert!(!status.success(), "{output}");
+        assert!(
+            !status.success(),
+            "unexpected success ({status:?}): {output}"
+        );
         assert!(
             output.contains(&format!("{skipped} is marked as skipped")),
             "the recovery must report the skip: {output}"
