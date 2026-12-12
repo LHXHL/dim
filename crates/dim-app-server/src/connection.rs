@@ -2833,6 +2833,8 @@ pub(crate) struct ConnectionHub {
     #[cfg(feature = "testing")]
     attach_check_hold: Mutex<Option<Arc<crate::AttachCheckHold>>>,
     #[cfg(feature = "testing")]
+    attach_publish_hold: Mutex<Option<Arc<crate::AttachPublishHold>>>,
+    #[cfg(feature = "testing")]
     fail_attach_before_registration: std::sync::atomic::AtomicBool,
 }
 #[derive(Default)]
@@ -2939,6 +2941,8 @@ impl ConnectionHub {
             branches_hold: Mutex::new(None),
             #[cfg(feature = "testing")]
             attach_check_hold: Mutex::new(None),
+            #[cfg(feature = "testing")]
+            attach_publish_hold: Mutex::new(None),
             #[cfg(feature = "testing")]
             fail_attach_before_registration: std::sync::atomic::AtomicBool::new(false),
         }
@@ -3100,6 +3104,22 @@ impl ConnectionHub {
         self.attach_check_hold
             .lock()
             .expect("attach check hold")
+            .take()
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_next_attach_publish(&self) -> Arc<crate::AttachPublishHold> {
+        let hold = Arc::new(crate::AttachPublishHold::default());
+        *self
+            .attach_publish_hold
+            .lock()
+            .expect("attach publish hold") = Some(hold.clone());
+        hold
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn take_attach_publish_hold(&self) -> Option<Arc<crate::AttachPublishHold>> {
+        self.attach_publish_hold
+            .lock()
+            .expect("attach publish hold")
             .take()
     }
     #[cfg(feature = "testing")]

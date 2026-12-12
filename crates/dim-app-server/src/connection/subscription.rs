@@ -890,6 +890,11 @@ impl Connection {
                 approval_tool,
             ));
         }
+        #[cfg(feature = "testing")]
+        if let Some(hold) = self.hub.take_attach_publish_hold() {
+            hold.entered.notify_one();
+            hold.release.notified().await;
+        }
         let admitted = match self.hub.admit() {
             Ok(admitted) => admitted,
             Err(error) => {

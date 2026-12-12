@@ -246,6 +246,9 @@ mod deletion;
 #[path = "transport_flow/notices.rs"]
 mod notices;
 
+#[path = "transport_flow/attach_overlap.rs"]
+mod attach_overlap;
+
 #[path = "transport_flow/attachments.rs"]
 mod attachments;
 
