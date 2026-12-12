@@ -148,7 +148,7 @@ async fn submit_input(client: &mut Client, sid: &str, text: &str) {
         &client
             .rpc(
                 "session.submit",
-                json!({"sessionId":sid,"branchId":"main","text":text,"mode":"queue"}),
+                json!({"sessionId":sid,"text":text,"mode":"queue"}),
             )
             .await,
     );
@@ -184,7 +184,7 @@ async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
         &client
             .rpc(
                 "session.submit",
-                json!({"sessionId":sid,"branchId":"main","text":BUSY_INPUT}),
+                json!({"sessionId":sid,"text":BUSY_INPUT}),
             )
             .await,
     );
