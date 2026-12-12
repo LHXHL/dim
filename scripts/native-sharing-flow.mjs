@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHash, createHmac, createPrivateKey, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
+import { createHash, createHmac, createPrivateKey, generateKeyPairSync, randomBytes, randomInt, randomUUID, X509Certificate } from 'node:crypto';
 import tls from 'node:tls';
 import { once } from 'node:events';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
@@ -498,7 +498,8 @@ test('an additional sharing row can enroll, reconnect and unload independently',
   const app = start(['app-server', '--home', b, '--model-config', model, '--sharing-helper', binary,
     windows ? '--pipe' : '--unix', endpoint, '--no-ws']);
   const appClosed = once(app, 'close');
-  app.stderr.resume();
+  let appErr = '';
+  app.stderr.on('data', chunk => { appErr += chunk; });
   await once(app.stdout, 'data');
   async function share(...args) {
     const reply = await run(['--home', b, ...args], '', binary);
@@ -529,7 +530,7 @@ test('an additional sharing row can enroll, reconnect and unload independently',
     const { result: { sessionId } } = await lan.client.call('session.create', { cwd: temp });
     const enabled = await share('method', 'test-tcp', 'on');
     assert.deepEqual(enabled.types.map(row => row.id), ['lan', 'test-tcp']);
-    assert.deepEqual(enabled.addresses, initial.addresses);
+    assert.deepEqual(enabled.addresses, initial.addresses, appErr);
     assert.deepEqual(enabled.types[1].config, { profile: 'test-tcp' });
     const extra = await tunnel('test-tcp', enabled.types[1].routes[0], (await share('pair-code')).code);
     assert.equal((await extra.client.call('session.attach', { sessionId })).result.sessionId, sessionId);
@@ -724,7 +725,7 @@ test('daemon stop reports the same cleanup result through direct and shared conn
         }
         const directPipe = !shared && windows ? { DIMCODE_TERMINAL_PROXY: endpoint } : {};
         const result = await run([...args, 'daemon', 'stop'], input, cli, directPipe);
-        assert.equal(result.code === 0, !fail, result.err);
+        assert.equal(result.code === 0, !fail, [result.err, diagnostics].filter(Boolean).join('\n'));
         if (fail) assert.match(result.err, /shutdown_failed/);
         else assert.match(result.out, /Daemon stopped/);
         results.push(result);
@@ -739,15 +740,47 @@ test('daemon stop reports the same cleanup result through direct and shared conn
   }
 });
 
+async function reservePortPair(t) {
+  const closeServer = server => new Promise(resolve => (server.listening ? server.close(() => resolve()) : resolve()));
+  const tryListen = port => new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve(server);
+    });
+  });
+  for (let attempt = 0; attempt < 64; attempt++) {
+    const port = 20000 + randomInt(6000) * 2;
+    let busy;
+    try {
+      busy = await tryListen(port);
+    } catch (error) {
+      if (error?.code === 'EADDRINUSE' || error?.code === 'EACCES') continue;
+      throw error;
+    }
+    try {
+      const busyTerminal = await tryListen(port + 1);
+      t.after(() => Promise.all([closeServer(busyTerminal), closeServer(busy)]));
+      return {
+        port,
+        release: () => Promise.all([closeServer(busyTerminal), closeServer(busy)]),
+      };
+    } catch (error) {
+      await closeServer(busy);
+      if (error?.code === 'EADDRINUSE' || error?.code === 'EACCES') continue;
+      throw error;
+    }
+  }
+  throw new Error('could not reserve an adjacent pair of non-ephemeral loopback ports');
+}
+
 test('paired LAN and tailnet routes reconnect to the same native server', {
   skip: !process.env.DIM_TEST_TAILNET, timeout: 180_000,
 }, async t => {
   const {temp, a, b, env, start, run} = await environment(t);
-  const busy = createServer();
-  busy.listen(0, '127.0.0.1');
-  await once(busy, 'listening');
-  t.after(() => busy.close());
-  env.DIMCODE_SHARING_LISTEN = '127.0.0.1:' + busy.address().port;
+  const reserved = await reservePortPair(t);
+  env.DIMCODE_SHARING_LISTEN = '127.0.0.1:' + reserved.port;
   async function share(home, ...args) {
     const result = await run(['--home', home, 'share', ...args]);
     assert.equal(result.code, 0, result.err);
@@ -768,9 +801,12 @@ test('paired LAN and tailnet routes reconnect to the same native server', {
   const status = types.find(row => row.id === 'tailscale');
   const {code} = await share(b, 'pair-code');
   assert.equal(status.state, 'ready', status.error);
-  await new Promise(resolve => busy.close(resolve));
-  const {addresses: [address]} = await share(b, 'rename', name);
-  assert.ok(address);
+  await reserved.release();
+  const renamed = await share(b, 'rename', name);
+  const lanRow = renamed.types?.find(row => row.id === 'lan');
+  assert.equal(lanRow?.state, 'ready', lanRow?.error ?? JSON.stringify(renamed));
+  const [address] = renamed.addresses ?? [];
+  assert.ok(address, JSON.stringify(renamed));
   const ipv6 = await run(['--home', a, 'share', 'connect', 'tailscale://[fd7a:115c:a1e0::1]:7445', '--', 'mcp', 'list']);
   assert.notEqual(ipv6.code, 0);
   assert.match(ipv6.err, /enter its MagicDNS name/);

@@ -213,7 +213,9 @@ async fn named_pipe_is_private_exclusive_and_shares_session_cleanup() {
         )
         .await;
         request(&mut client, 7, "session.detach", json!({"sessionId":sid})).await;
-        server.restart("Transport").await.unwrap();
+        for _ in 0..5 {
+            server.restart("Transport").await.unwrap();
+        }
         client.read_to_end(&mut Vec::new()).await.unwrap();
         drop(client);
         let mut client = BufReader::new(ClientOptions::new().open(&name).unwrap());
@@ -231,10 +233,19 @@ async fn named_pipe_is_private_exclusive_and_shares_session_cleanup() {
         client.read_to_end(&mut Vec::new()).await.unwrap();
         drop(client);
         assert!(ClientOptions::new().open(&name).is_err());
-        let listener = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&name)
-            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let listener = loop {
+            match ServerOptions::new().first_pipe_instance(true).create(&name) {
+                Ok(listener) => break listener,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::PermissionDenied
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("reclaim named pipe after shutdown: {error}"),
+            }
+        };
         drop(listener);
     })
     .await

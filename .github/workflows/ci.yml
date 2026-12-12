@@ -2,8 +2,8 @@ name: PR check
 on:
   workflow_dispatch:
   schedule:
-    # Daily full cross-platform sweep (ADR 026 D5).
-    - cron: '0 19 * * *'
+    # Daily full cross-platform sweep (ADR 026 D5); offset from :00 UTC to avoid top-of-hour cron contention.
+    - cron: '17 19 * * *'
   push:
     branches: [main]
   pull_request:
@@ -174,10 +174,10 @@ jobs:
         with:
           go-version-file: runtime/native-sharing/go.mod
           cache: false
-      - name: Verify concurrent pairing code redemption on Windows
+      - name: Verify concurrent pairing code redemption and file replacement on Windows
         if: needs.changes.outputs.sharing == 'true'
         working-directory: runtime/native-sharing
-        run: go test -mod=readonly -run '^TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections$' .
+        run: go test -mod=readonly -run '^(TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections|TestConcurrentLoadAndReplaceSucceeds)$' .
       - name: Verify shared daemon shutdown from the Windows CLI
         if: needs.changes.outputs.sharing == 'true'
         shell: powershell

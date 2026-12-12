@@ -118,18 +118,34 @@ fn open_fifo(path: &std::path::Path, flags: libc::c_int) -> Result<std::fs::File
 fn ready_before(fd: std::os::fd::RawFd, remaining: std::time::Duration) -> libc::c_int {
     #[cfg(target_os = "macos")]
     {
-        let mut set = unsafe { std::mem::zeroed::<libc::fd_set>() };
-        // SAFETY: FD_SET writes into the set and the descriptor is open.
-        unsafe { libc::FD_SET(fd, &mut set) };
+        unsafe extern "C" {
+            #[link_name = "select$DARWIN_EXTSN"]
+            fn select_unlimited(
+                nfds: libc::c_int,
+                readfds: *mut u32,
+                writefds: *mut u32,
+                errorfds: *mut u32,
+                timeout: *mut libc::timeval,
+            ) -> libc::c_int;
+        }
+        assert!(
+            (0..libc::c_int::MAX).contains(&fd),
+            "invalid health channel descriptor: {fd}"
+        );
+        let bit_index = fd as usize;
+        let word_index = bit_index / 32;
+        let mut read_set = vec![0u32; word_index + 1];
+        read_set[word_index] = 1u32 << (bit_index % 32);
         let mut timeout = libc::timeval {
             tv_sec: remaining.as_secs() as libc::time_t,
             tv_usec: remaining.subsec_micros() as libc::suseconds_t,
         };
-        // SAFETY: select only reads the descriptor set and the timeout.
+        // SAFETY: `read_set` allocates at least `fd + 1` bits and `select$DARWIN_EXTSN`
+        // accepts descriptor sets larger than `FD_SETSIZE` on macOS.
         unsafe {
-            libc::select(
+            select_unlimited(
                 fd + 1,
-                &mut set,
+                read_set.as_mut_ptr(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 &mut timeout,
@@ -4175,4 +4191,70 @@ async fn a_started_process_reads_the_product_home_as_dimcode_home() {
         .unwrap();
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn health_channel_reads_pid_and_fifo_eof_above_fd_setsize() {
+    use std::io::Write;
+
+    struct RemoveDir(PathBuf);
+    impl Drop for RemoveDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid mutable `rlimit` struct for `getrlimit`.
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+        0
+    );
+    let needed = (libc::FD_SETSIZE as libc::rlim_t) + 64;
+    if limit.rlim_cur < needed {
+        limit.rlim_cur = limit.rlim_max.min(needed);
+        // SAFETY: `limit` carries valid soft/hard bounds returned by `getrlimit`.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    }
+
+    let dir = RemoveDir(std::env::temp_dir().join(unique("dim-health-high-fd")));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let fifo = dir.0.join("alive.fifo");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `name` is a valid NUL-terminated path for `mkfifo`.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+
+    let (reader, keep) = open_channel(&fifo).unwrap();
+    let min_fd = libc::FD_SETSIZE as libc::c_int;
+    // SAFETY: `reader` is an open descriptor; `F_DUPFD_CLOEXEC` returns a fresh descriptor.
+    let high_fd = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_DUPFD_CLOEXEC, min_fd) };
+    assert!(
+        high_fd >= min_fd,
+        "expected descriptor >= {min_fd}, got {high_fd}: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `high_fd` is a newly duplicated open descriptor owned by this file.
+    let mut high_reader = unsafe { std::fs::File::from_raw_fd(high_fd) };
+    drop(reader);
+
+    let (wrote_pid, allow_close) = std::sync::mpsc::channel();
+    let writer_path = fifo.clone();
+    let writer = std::thread::spawn(move || {
+        let mut pipe = open_fifo(&writer_path, libc::O_WRONLY | libc::O_NONBLOCK).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        pipe.write_all(b"4242\n").unwrap();
+        allow_close.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        drop(pipe);
+    });
+
+    assert_eq!(read_pid(&mut high_reader, &fifo).unwrap(), 4242);
+    drop(keep);
+    wrote_pid.send(()).unwrap();
+    read_eof(&mut high_reader, &fifo).unwrap();
+    writer.join().unwrap();
 }

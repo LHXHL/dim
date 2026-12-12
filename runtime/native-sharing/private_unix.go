@@ -11,6 +11,10 @@ import (
 
 func mkdirPrivate(path string) error { return os.Mkdir(path, 0700) }
 
+func readFileShared(path string) ([]byte, error) { return os.ReadFile(path) }
+
+func replaceFile(from, to string) error { return os.Rename(from, to) }
+
 func replaceDurably(from, to string) error {
 	if err := os.Rename(from, to); err != nil {
 		return err

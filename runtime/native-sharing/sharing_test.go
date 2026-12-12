@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -607,4 +608,61 @@ func TestRegistrationSessionsReleaseResourcesWhileTheRowRemainsLive(t *testing.T
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestConcurrentLoadAndReplaceSucceeds(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	missing := filepath.Join(dir, "missing.json")
+	var absent struct{ Seq int }
+	if err := load(missing, &absent); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing file must report os.ErrNotExist, got %v", err)
+	}
+	type payload struct {
+		Seq int `json:"seq"`
+	}
+	if err := save(path, payload{Seq: 1}); err != nil {
+		t.Fatal(err)
+	}
+	const iterations = 120
+	errCh := make(chan error, 8)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 1; i <= iterations; i++ {
+			var err error
+			if i%2 == 0 {
+				err = writeJSON(path, payload{Seq: i}, replaceDurably)
+			} else {
+				err = save(path, payload{Seq: i})
+			}
+			if err != nil {
+				errCh <- fmt.Errorf("write %d: %w", i, err)
+				return
+			}
+		}
+	}()
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				var got payload
+				if err := load(path, &got); err != nil {
+					errCh <- fmt.Errorf("read %d: %w", i, err)
+					return
+				}
+				if got.Seq < 1 || got.Seq > iterations {
+					errCh <- fmt.Errorf("unexpected decoded seq %d", got.Seq)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
 }
