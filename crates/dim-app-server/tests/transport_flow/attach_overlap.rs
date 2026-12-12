@@ -110,7 +110,8 @@ async fn chain_input_sequence(session: &dim_agent_runtime::Session, text: &str) 
     settled("the queued input reaches the chain", async {
         loop {
             let events = chain_events(session, "main", ..).await.unwrap();
-            if let Some(sequence) = events.iter().find_map(|event| match &event.kind {
+            if let Some(sequence) = events.iter().find_map(|event| {
+                match &event.kind {
                 EventKind::InputMessage(data)
                     if data
                         .user
@@ -123,6 +124,7 @@ async fn chain_input_sequence(session: &dim_agent_runtime::Session, text: &str) 
                     Some(event.sequence)
                 }
                 _ => None,
+            }
             }) {
                 return sequence;
             }
@@ -156,13 +158,21 @@ async fn submit_input(client: &mut Client, sid: &str, text: &str) {
 async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
     let probe = Arc::new(OverlapProbe::default());
     let probe_plugin = probe.clone();
-    let (server, agent) = launch_with(Arc::new(MockTools), ServerConfig::default(), move |builder| {
-        builder.require_feature(
-            Feature::new("test.attach-overlap-probe").branch("test.attach-overlap-probe", move |names| {
-                Ok(Box::new(OverlapProbePlugin::new(names, probe_plugin.clone())?))
-            }),
-        );
-    })
+    let (server, agent) = launch_with(
+        Arc::new(MockTools),
+        ServerConfig::default(),
+        move |builder| {
+            builder.require_feature(Feature::new("test.attach-overlap-probe").session(
+                "test.attach-overlap-probe",
+                move |names| {
+                    Ok(Box::new(OverlapProbePlugin::new(
+                        names,
+                        probe_plugin.clone(),
+                    )?))
+                },
+            ));
+        },
+    )
     .await;
     let mut client = Client::new_version(&server, false, 1).await;
     let created = client.rpc("session.create", create(json!(["wait"]))).await;
@@ -178,7 +188,11 @@ async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
             )
             .await,
     );
-    settled("the probe gate holds the first broadcast", probe.entered.notified()).await;
+    settled(
+        "the probe gate holds the first broadcast",
+        probe.entered.notified(),
+    )
+    .await;
 
     submit_input(&mut client, &sid, OVERLAP_INPUT).await;
     let input_sequence = chain_input_sequence(&session, OVERLAP_INPUT).await;
@@ -192,7 +206,9 @@ async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
     let hold = server
         .hold_next_attach_publish()
         .expect("the ConnectionHub exists");
-    let attach = client.send("session.attach", json!({"sessionId":sid})).await;
+    let attach = client
+        .send("session.attach", json!({"sessionId":sid}))
+        .await;
     settled("the attach registers its listener", hold.entered.notified()).await;
     probe.open_gate();
     copy_reaches(&probe, tail_sequence).await;
@@ -228,7 +244,9 @@ async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
         .map(|notice| notice["params"]["event"].clone())
         .collect();
     assert!(
-        copies.iter().any(|event| event["sequence"].as_u64() == Some(input_sequence)),
+        copies
+            .iter()
+            .any(|event| event["sequence"].as_u64() == Some(input_sequence)),
         "the overlap input is pushed to the listener after the reply: {copies:?}"
     );
     let copy_sequences: Vec<u64> = copies

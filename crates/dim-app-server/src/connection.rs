@@ -3109,7 +3109,10 @@ impl ConnectionHub {
     #[cfg(feature = "testing")]
     pub(crate) fn hold_next_attach_publish(&self) -> Arc<crate::AttachPublishHold> {
         let hold = Arc::new(crate::AttachPublishHold::default());
-        *self.attach_publish_hold.lock().expect("attach publish hold") = Some(hold.clone());
+        *self
+            .attach_publish_hold
+            .lock()
+            .expect("attach publish hold") = Some(hold.clone());
         hold
     }
     #[cfg(feature = "testing")]
