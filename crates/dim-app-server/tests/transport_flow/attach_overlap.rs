@@ -311,8 +311,10 @@ async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .expect("a socket directory");
-    let mut config = ServerConfig::default();
-    config.unix_path = Some(socket_dir.path().join("server.sock"));
+    let config = ServerConfig {
+        unix_path: Some(socket_dir.path().join("server.sock")),
+        ..Default::default()
+    };
     let (server, agent) = launch_with(Arc::new(MockTools), config, move |builder| {
         builder.require_feature(
             Feature::new("test.attach-overlap-probe")
