@@ -3,7 +3,7 @@ use dim_agent_capabilities::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, SessionNotice, session_channel,
 };
 use dim_agent_runtime::testing::chain_events;
-use dim_agent_runtime::{Dispatcher, SessionScope};
+use dim_agent_runtime::{Dispatcher, SessionLines, SessionScope};
 use dim_agent_types::ContentBlock;
 use tokio::sync::Notify;
 
@@ -407,19 +407,10 @@ async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
     );
     probe.release.notify_one();
 
-    settled("the busy turn reaches its tool call", async {
-        loop {
-            let events = chain_events(&session, "main", ..).await.unwrap();
-            if events
-                .iter()
-                .any(|event| matches!(event.kind, EventKind::ToolCall(_)))
-            {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
+    let line = session.line_of("main").unwrap();
+    settled("the dispatcher reaches the attach pin", line.reached(pin))
+        .await
+        .expect("the pinned history is dispatched before the branch closes");
     let mut rpc_history: Vec<Value> = Vec::new();
     let mut after = 0;
     loop {
