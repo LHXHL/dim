@@ -450,7 +450,9 @@ async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
         .iter()
         .filter_map(|event| event["sequence"].as_u64())
         .collect();
-    let window_copy = copy_sequences.iter().position(|found| *found == window_sequence);
+    let window_copy = copy_sequences
+        .iter()
+        .position(|found| *found == window_sequence);
     let overlap_copy = copy_sequences
         .iter()
         .position(|found| *found == overlap_sequence);
