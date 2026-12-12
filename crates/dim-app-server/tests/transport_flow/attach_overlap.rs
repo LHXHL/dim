@@ -311,31 +311,47 @@ async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .expect("a socket directory");
-    let config = ServerConfig {
-        unix_path: Some(socket_dir.path().join("server.sock")),
-        ..Default::default()
-    };
-    let (server, agent) = launch_with(Arc::new(MockTools), config, move |builder| {
-        builder.require_feature(
-            Feature::new("test.attach-overlap-probe")
-                .session("test.attach-overlap-observer", {
-                    let probe = probe_plugin.clone();
-                    move |names| {
-                        Ok(Box::new(OverlapProbeSessionPlugin::new(
-                            names,
-                            probe.clone(),
-                        )?))
-                    }
-                })
-                .branch("test.attach-overlap-gate", move |names| {
-                    Ok(Box::new(OverlapGatePlugin::new(
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+        dim_agent_runtime::MemoryTimelineStore::default(),
+    )));
+    defaults::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(MockTools));
+    dim_app_server::collaboration::install(&mut builder);
+    builder.require_feature(
+        Feature::new("test.attach-overlap-probe")
+            .session("test.attach-overlap-observer", {
+                let probe = probe_plugin.clone();
+                move |names| {
+                    Ok(Box::new(OverlapProbeSessionPlugin::new(
                         names,
-                        probe_plugin.clone(),
+                        probe.clone(),
                     )?))
-                }),
-        );
-    })
-    .await;
+                }
+            })
+            .branch("test.attach-overlap-gate", move |names| {
+                Ok(Box::new(OverlapGatePlugin::new(
+                    names,
+                    probe_plugin.clone(),
+                )?))
+            }),
+    );
+    let server = serve(
+        builder,
+        ServerConfig {
+            startup_timeout: Duration::from_secs(30),
+            unix_path: Some(socket_dir.path().join("server.sock")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
+    let agent = server.agent().unwrap();
     let mut client = Client::new_version(&server, false, 3).await;
     let created = client.rpc("session.create", create(json!(["wait"]))).await;
     assert_ok(&created);

@@ -535,17 +535,12 @@ async fn launch_inner(
     if config.startup_timeout == ServerConfig::default().startup_timeout {
         config.startup_timeout = Duration::from_secs(30);
     }
-    let socket_dir = if config.unix_path.is_none() {
-        let socket_dir = tempfile::Builder::new()
-            .prefix("dim-server-test-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")
-            .expect("a socket directory under /tmp");
-        config.unix_path = Some(socket_dir.path().join("server.sock"));
-        Some(socket_dir)
-    } else {
-        None
-    };
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-server-test-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a socket directory under /tmp");
+    config.unix_path = Some(socket_dir.path().join("server.sock"));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
         dim_agent_runtime::MemoryTimelineStore::default(),
