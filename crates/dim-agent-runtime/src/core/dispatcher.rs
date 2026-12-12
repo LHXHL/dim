@@ -301,18 +301,17 @@ impl Dispatcher {
                     }
                 },
             };
+            let sequence = event.sequence;
             let committed = Committed {
                 name: committed_name(self.instance),
-                event: event.clone(),
+                event,
             };
             if let Err(error) = ctx.serial(committed).await {
                 self.progress.fail(AgentError::from(error));
                 return;
             }
-            timeline.dispatched(event.sequence);
-            self.progress
-                .state
-                .send_modify(|s| s.sequence = event.sequence);
+            timeline.dispatched(sequence);
+            self.progress.state.send_modify(|s| s.sequence = sequence);
         }
     }
 }
