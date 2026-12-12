@@ -2,8 +2,8 @@ name: PR check
 on:
   workflow_dispatch:
   schedule:
-    # Daily full cross-platform sweep (ADR 026 D5).
-    - cron: '0 19 * * *'
+    # Daily full cross-platform sweep (ADR 026 D5); offset from :00 UTC to avoid top-of-hour cron contention.
+    - cron: '17 19 * * *'
   push:
     branches: [main]
   pull_request:

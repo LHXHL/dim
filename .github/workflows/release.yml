@@ -22,6 +22,9 @@ jobs:
     if: github.repository == 'arcships/dim' && (github.event_name == 'push' || github.ref == 'refs/heads/main' || (github.ref_type == 'branch' && inputs.tag != ''))
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 30
+    permissions:
+      contents: read
+      checks: read
     outputs:
       preview: ${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' }}
       tag: ${{ steps.release.outputs.tag || steps.main.outputs.tag }}
@@ -53,6 +56,12 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
+      - name: Verify Linux CI evidence for main commit
+        if: github.event_name == 'workflow_dispatch' && inputs.tag == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: node scripts/check-release-linux.mjs
       - name: Check the latest published source and allocate the next release
         if: github.event_name == 'workflow_dispatch' && inputs.tag == ''
         id: main
