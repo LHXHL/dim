@@ -2,14 +2,56 @@ package main
 
 import (
 	"errors"
+	"io"
 	"os"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-func replaceDurably(from, to string) error {
+const windowsSharingRetryBudget = 500 * time.Millisecond
+const windowsSharingRetryPoll = 10 * time.Millisecond
+
+func isSharingViolation(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
+}
+
+func readFileShared(path string) ([]byte, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	const shareMode = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	deadline := time.Now().Add(windowsSharingRetryBudget)
+	for {
+		handle, err := windows.CreateFile(
+			name,
+			windows.GENERIC_READ,
+			shareMode,
+			nil,
+			windows.OPEN_EXISTING,
+			windows.FILE_ATTRIBUTE_NORMAL,
+			0,
+		)
+		if err == nil {
+			file := os.NewFile(uintptr(handle), path)
+			data, readErr := io.ReadAll(file)
+			closeErr := file.Close()
+			if readErr != nil {
+				return nil, readErr
+			}
+			return data, closeErr
+		}
+		if !isSharingViolation(err) || time.Now().After(deadline) {
+			return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		}
+		time.Sleep(windowsSharingRetryPoll)
+	}
+}
+
+func moveWithRetry(from, to string, flags uint32) error {
 	source, err := windows.UTF16PtrFromString(from)
 	if err != nil {
 		return err
@@ -18,7 +60,25 @@ func replaceDurably(from, to string) error {
 	if err != nil {
 		return err
 	}
-	return windows.MoveFileEx(source, target, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	deadline := time.Now().Add(windowsSharingRetryBudget)
+	for {
+		err := windows.MoveFileEx(source, target, flags)
+		if err == nil {
+			return nil
+		}
+		if !isSharingViolation(err) || time.Now().After(deadline) {
+			return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}
+		}
+		time.Sleep(windowsSharingRetryPoll)
+	}
+}
+
+func replaceFile(from, to string) error {
+	return moveWithRetry(from, to, windows.MOVEFILE_REPLACE_EXISTING)
+}
+
+func replaceDurably(from, to string) error {
+	return moveWithRetry(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
 }
 
 func mkdirPrivate(path string) error {

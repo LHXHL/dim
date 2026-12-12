@@ -26,6 +26,30 @@ use {
     tokio::net::{UnixListener, UnixStream},
 };
 
+#[cfg(windows)]
+const PIPE_REBIND_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+#[cfg(windows)]
+const PIPE_REBIND_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+#[cfg(windows)]
+async fn pipe_bind_first(
+    name: &str,
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    let deadline = tokio::time::Instant::now() + PIPE_REBIND_RETRY_BUDGET;
+    loop {
+        match dim_client::pipe::bind(name, true) {
+            Ok(server) => return Ok(server),
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(PIPE_REBIND_POLL).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 #[cfg(unix)]
 struct SocketFile {
     path: PathBuf,
@@ -259,13 +283,10 @@ impl DynPlugin for TransportPlugin {
                 None => None,
             };
             #[cfg(windows)]
-            let pipe = self
-                .config
-                .pipe_name
-                .as_ref()
-                .map(|name| dim_client::pipe::bind(name, true))
-                .transpose()
-                .map_err(io_failure)?;
+            let pipe = match &self.config.pipe_name {
+                Some(name) => Some(pipe_bind_first(name).await.map_err(io_failure)?),
+                None => None,
+            };
             let websocket = match self.config.websocket_address {
                 Some(address) => Some(TcpListener::bind(address).await.map_err(io_failure)?),
                 None => None,
