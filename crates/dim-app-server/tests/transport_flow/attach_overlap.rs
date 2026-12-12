@@ -2,8 +2,8 @@ use super::*;
 use dim_agent_capabilities::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, session_channel,
 };
-use dim_agent_runtime::SessionScope;
 use dim_agent_runtime::testing::chain_events;
+use dim_agent_runtime::{Dispatcher, SessionScope};
 use dim_agent_types::ContentBlock;
 use tokio::sync::Notify;
 
@@ -13,29 +13,23 @@ const TAIL_INPUT: &str = "overlap tail input";
 
 struct OverlapProbe {
     entered: Notify,
-    copy_observed: Notify,
-    open: std::sync::Mutex<bool>,
-    opened: std::sync::Condvar,
+    release: Notify,
     gated: AtomicBool,
+    copy_observed: Notify,
     copies: std::sync::Mutex<Vec<u64>>,
 }
 impl Default for OverlapProbe {
     fn default() -> Self {
         Self {
             entered: Notify::new(),
-            copy_observed: Notify::new(),
-            open: std::sync::Mutex::new(false),
-            opened: std::sync::Condvar::new(),
+            release: Notify::new(),
             gated: AtomicBool::new(false),
+            copy_observed: Notify::new(),
             copies: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
 impl OverlapProbe {
-    fn open_gate(&self) {
-        *self.open.lock().unwrap() = true;
-        self.opened.notify_all();
-    }
     fn has_copy(&self, sequence: u64) -> bool {
         self.copies.lock().unwrap().contains(&sequence)
     }
@@ -55,11 +49,11 @@ fn input_text(record: &SessionBroadcastEvent) -> Option<&str> {
     }
 }
 
-struct OverlapProbePlugin {
+struct OverlapProbeSessionPlugin {
     probe: Arc<OverlapProbe>,
     identity: rutis::host::Key<SessionScope>,
 }
-impl OverlapProbePlugin {
+impl OverlapProbeSessionPlugin {
     fn new(names: &dim_agent_runtime::Names<'_>, probe: Arc<OverlapProbe>) -> rutis::Result<Self> {
         Ok(Self {
             probe,
@@ -67,9 +61,9 @@ impl OverlapProbePlugin {
         })
     }
 }
-impl rutis::host::DynPlugin for OverlapProbePlugin {
+impl rutis::host::DynPlugin for OverlapProbeSessionPlugin {
     fn name(&self) -> &str {
-        "test.attach-overlap-probe"
+        "test.attach-overlap-observer"
     }
     fn injects(&self) -> Vec<rutis::host::TypeKey> {
         vec![self.identity.erase()]
@@ -85,22 +79,69 @@ impl rutis::host::DynPlugin for OverlapProbePlugin {
                 .listen::<SessionBroadcast>()
                 .name(session_channel(&identity.session_id()))
                 .on(move |event, _| {
-                    if let SessionBroadcastEvent::Event { event, .. } = &event.record {
+                    if input_text(&event.record).is_some()
+                        && let SessionBroadcastEvent::Event { event, .. } = &event.record
+                    {
                         probe.copies.lock().unwrap().push(event.sequence);
                         probe.copy_observed.notify_one();
-                    }
-                    if input_text(&event.record) == Some(BUSY_INPUT)
-                        && !probe.gated.swap(true, Ordering::SeqCst)
-                    {
-                        probe.entered.notify_one();
-                        tokio::task::block_in_place(|| {
-                            let open = probe.open.lock().unwrap();
-                            drop(probe.opened.wait_while(open, |open| !*open).unwrap());
-                        });
                     }
                     async { Ok(None) }
                 })?;
             ctx.effect(move || async move { Ok(listener.dispose().await?) })?;
+            Ok(rutis::host::Effect::Done)
+        })
+    }
+}
+
+struct OverlapProbePlugin {
+    probe: Arc<OverlapProbe>,
+    dispatcher: rutis::host::Key<Dispatcher>,
+}
+impl OverlapProbePlugin {
+    fn new(names: &dim_agent_runtime::Names<'_>, probe: Arc<OverlapProbe>) -> rutis::Result<Self> {
+        Ok(Self {
+            probe,
+            dispatcher: names.key()?,
+        })
+    }
+}
+impl rutis::host::DynPlugin for OverlapProbePlugin {
+    fn name(&self) -> &str {
+        "test.attach-overlap-probe"
+    }
+    fn injects(&self) -> Vec<rutis::host::TypeKey> {
+        vec![self.dispatcher.erase()]
+    }
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a rutis::Ctx,
+    ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+        Box::pin(async move {
+            let dispatcher = ctx.require_at(&self.dispatcher)?;
+            let probe = self.probe.clone();
+            dispatcher.listen(
+                ctx,
+                "attach-overlap-gate".to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(move |event| {
+                    let gate = matches!(
+                        &event.kind,
+                        EventKind::InputMessage(data)
+                            if matches!(
+                                data.user.as_ref().map(|user| user.content.as_slice()),
+                                Some([ContentBlock::Text { text }]) if text == BUSY_INPUT
+                            )
+                    ) && !probe.gated.swap(true, Ordering::SeqCst);
+                    let probe = probe.clone();
+                    Box::pin(async move {
+                        if gate {
+                            probe.entered.notify_one();
+                            probe.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -162,15 +203,24 @@ async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
         Arc::new(MockTools),
         ServerConfig::default(),
         move |builder| {
-            builder.require_feature(Feature::new("test.attach-overlap-probe").session(
-                "test.attach-overlap-probe",
-                move |names| {
-                    Ok(Box::new(OverlapProbePlugin::new(
-                        names,
-                        probe_plugin.clone(),
-                    )?))
-                },
-            ));
+            builder.require_feature(
+                Feature::new("test.attach-overlap-probe")
+                    .session("test.attach-overlap-observer", {
+                        let probe = probe_plugin.clone();
+                        move |names| {
+                            Ok(Box::new(OverlapProbeSessionPlugin::new(
+                                names,
+                                probe.clone(),
+                            )?))
+                        }
+                    })
+                    .branch("test.attach-overlap-probe", move |names| {
+                        Ok(Box::new(OverlapProbePlugin::new(
+                            names,
+                            probe_plugin.clone(),
+                        )?))
+                    }),
+            );
         },
     )
     .await;
@@ -186,7 +236,7 @@ async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
             .await,
     );
     settled(
-        "the probe gate holds the first broadcast",
+        "the gate holds the busy input inside the dispatch pipeline",
         probe.entered.notified(),
     )
     .await;
@@ -207,7 +257,7 @@ async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
         .send("session.attach", json!({"sessionId":sid}))
         .await;
     settled("the attach registers its listener", hold.entered.notified()).await;
-    probe.open_gate();
+    probe.release.notify_one();
     copy_reaches(&probe, tail_sequence).await;
     hold.release.notify_one();
     let attached = client.response(attach).await;
@@ -217,11 +267,13 @@ async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
         pin >= tail_sequence,
         "the overlap inputs are already in the record the attach read: pin {pin}, tail sequence {tail_sequence}"
     );
-    assert!(
-        client
-            .notices
-            .iter()
-            .all(|notice| notice["method"] != "session.event"),
+    let ahead = client
+        .notices
+        .iter()
+        .filter(|notice| notice["method"] == "session.event")
+        .count();
+    assert_eq!(
+        ahead, 0,
         "buffered copies must not reach the client ahead of the attach reply: {:?}",
         client.notices
     );
@@ -239,6 +291,7 @@ async fn first_attach_buffers_the_history_and_live_overlap_until_the_reply() {
                 .is_some_and(|sequence| sequence <= pin)
         })
         .map(|notice| notice["params"]["event"].clone())
+        .skip(ahead)
         .collect();
     assert!(
         copies
