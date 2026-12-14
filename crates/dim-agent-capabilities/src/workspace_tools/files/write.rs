@@ -47,7 +47,7 @@ pub(super) fn definition() -> Value {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkspaceWriteReply {
     pub result: ToolResult,
-    pub path: PathBuf,
+    pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<TextFileBinding>,
 }
@@ -55,7 +55,7 @@ impl WorkspaceWriteReply {
     fn bare(result: ToolResult) -> Self {
         Self {
             result,
-            path: PathBuf::new(),
+            path: String::new(),
             binding: None,
         }
     }
@@ -73,7 +73,14 @@ pub(super) async fn op(
     binding: super::WriteBindingInput,
     cancel: CancellationToken,
 ) -> Result<WorkspaceWriteReply, HostError> {
-    op_inner(fs, cwd, input, WriteBindingSource::Provided(binding), cancel).await
+    op_inner(
+        fs,
+        cwd,
+        input,
+        WriteBindingSource::Provided(binding),
+        cancel,
+    )
+    .await
 }
 
 async fn op_inner(
@@ -112,6 +119,12 @@ async fn op_inner(
             return Ok(WorkspaceWriteReply::bare(invalid_input(message)));
         }
     };
+    if path.as_os_str().to_str().is_none() {
+        return Ok(WorkspaceWriteReply::bare(failed(
+            format!("The resolved write target is not representable text: {display}"),
+            json!({ "code": "unrepresentable_path" }),
+        )));
+    }
     #[cfg(test)]
     if let Some(hook) = &fs.before_lock {
         hook(&path);
@@ -150,7 +163,7 @@ async fn op_inner(
     let (result, binding) = written.map_err(|Cancelled| cancelled())?;
     Ok(WorkspaceWriteReply {
         result,
-        path,
+        path: path.to_string_lossy().into_owned(),
         binding,
     })
 }
@@ -162,18 +175,10 @@ pub(super) async fn run(
     cancel: CancellationToken,
 ) -> Result<ToolResult, HostError> {
     let established = reads.established();
-    if let Some(host) = tools.fs_host() {
+    if let Some(host) = tools.resolve_fs_host(&cancel).await.as_ref() {
         let capture_path = match input.get("path").and_then(Value::as_str) {
             Some(display) if !display.is_empty() => {
-                let cwd = tools.cwd.clone();
-                let home = tools.home().to_owned();
-                let boundary = tools.boundary.clone();
-                let display = display.to_owned();
-                blocking(move || {
-                    resolve_path(&cwd, &home, boundary.as_ref(), Access::Write, &display)
-                })
-                .await?
-                .ok()
+                tools.resolve_write_target(display, &cancel).await.ok()
             }
             _ => None,
         };
@@ -186,18 +191,30 @@ pub(super) async fn run(
             None => super::WriteBindingInput::None,
         };
         let reply = host
-            .write(&tools.cwd, input.clone(), binding, tools.wire_boundary(), cancel)
+            .write(
+                &tools.cwd,
+                input.clone(),
+                binding,
+                tools.wire_boundary(),
+                cancel,
+            )
             .await?;
         if let Some(binding) = reply.binding {
-            reads.set(reply.path, binding, established);
+            reads.set(PathBuf::from(&reply.path), binding, established);
         }
         drop(fifo);
         return Ok(reply.result);
     }
-    let reply =
-        op_inner(&tools.fs, &tools.cwd, input, WriteBindingSource::Reads(reads), cancel).await?;
+    let reply = op_inner(
+        &tools.fs,
+        &tools.cwd,
+        input,
+        WriteBindingSource::Reads(reads),
+        cancel,
+    )
+    .await?;
     if let Some(binding) = reply.binding {
-        reads.set(reply.path, binding, established);
+        reads.set(PathBuf::from(&reply.path), binding, established);
     }
     Ok(reply.result)
 }

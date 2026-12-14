@@ -370,9 +370,11 @@ async fn granted_agent_with(
         .process_value(Arc::new(platform));
     let storage_root = std::env::temp_dir().canonicalize().unwrap();
     builder.plugin(move |_| {
-        Ok(Box::new(dim_agent_capabilities::file_storage::FileStoragePlugin::new(
-            vec![storage_root.clone()],
-        )) as Box<dyn DynPlugin>)
+        Ok(Box::new(
+            dim_agent_capabilities::file_storage::FileStoragePlugin::new(vec![
+                storage_root.clone(),
+            ]),
+        ) as Box<dyn DynPlugin>)
     });
     prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
     if let Some(associations) = associations {

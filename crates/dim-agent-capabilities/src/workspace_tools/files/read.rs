@@ -126,7 +126,7 @@ fn positive_integer(value: &Value) -> Option<u64> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkspaceReadReply {
     pub result: ToolResult,
-    pub path: PathBuf,
+    pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<TextFileBinding>,
 }
@@ -142,7 +142,7 @@ pub(super) async fn op(
         Err(result) => {
             return Ok(WorkspaceReadReply {
                 result,
-                path: cwd.to_owned(),
+                path: String::new(),
                 binding: None,
             });
         }
@@ -158,6 +158,19 @@ pub(super) async fn op(
                 return Ok((invalid_input(message), PathBuf::new(), None));
             }
         };
+        if path.as_os_str().to_str().is_none() {
+            return Ok((
+                super::failed(
+                    format!(
+                        "The resolved read target is not representable text: {}",
+                        input.path
+                    ),
+                    serde_json::json!({ "code": "unrepresentable_path" }),
+                ),
+                PathBuf::new(),
+                None,
+            ));
+        }
         let target = match Target::for_read(&path, boundary.is_some()) {
             Ok(target) => target,
             Err(TargetError::Refused) => return Ok((refused(&path), path, None)),
@@ -165,16 +178,15 @@ pub(super) async fn op(
                 return Ok((stat_failure(&error, &path, &input.path), path, None));
             }
         };
-        read_text(&input, &target, &cancel).map(|(result, binding)| {
-            (result, path.clone(), binding.map(|(_, binding)| binding))
-        })
+        read_text(&input, &target, &cancel)
+            .map(|(result, binding)| (result, path.clone(), binding.map(|(_, binding)| binding)))
     })
     .await?
     .map_err(|Cancelled| cancelled())?;
     let (result, path, binding) = outcome;
     Ok(WorkspaceReadReply {
         result,
-        path,
+        path: path.to_string_lossy().into_owned(),
         binding,
     })
 }
@@ -187,15 +199,18 @@ pub(super) async fn run(
     cancel: CancellationToken,
 ) -> Result<ToolResult, HostError> {
     let established = reads.established();
-    let reply = match tools.fs_host() {
-        Some(host) => host.read(&tools.cwd, input.clone(), tools.wire_boundary(), cancel).await?,
+    let reply = match tools.resolve_fs_host(&cancel).await.as_ref() {
+        Some(host) => {
+            host.read(&tools.cwd, input.clone(), tools.wire_boundary(), cancel)
+                .await?
+        }
         None => op(&tools.fs, &tools.cwd, input, cancel).await?,
     };
     let result = offload(tools, call_id, reply.result).await?;
     if let (Some(binding), path) = (reply.binding, reply.path)
-        && !path.as_os_str().is_empty()
+        && !path.is_empty()
     {
-        reads.set(path, binding, established);
+        reads.set(PathBuf::from(path), binding, established);
     }
     Ok(result)
 }

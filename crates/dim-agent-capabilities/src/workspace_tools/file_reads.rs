@@ -67,7 +67,11 @@ impl<'de> serde::Deserialize<'de> for TextEncoding {
             TextEncodingWire::Utf16Be => Self::Utf16Be,
             TextEncodingWire::Legacy { name } => match legacy_encoding(&name) {
                 Some(encoding) => Self::Legacy { name, encoding },
-                None => return Err(serde::de::Error::custom(format!("unsupported text encoding: {name}"))),
+                None => {
+                    return Err(serde::de::Error::custom(format!(
+                        "unsupported text encoding: {name}"
+                    )));
+                }
             },
         })
     }

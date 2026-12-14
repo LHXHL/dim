@@ -1,6 +1,7 @@
 use crate::{
     file_storage::{
-        DirectoryIdentity, FileStorage, ResolveReply, ResolveRequest, ResolveRootInput,
+        DirectoryIdentity, FileStorage, WorkspaceResolveReply, WorkspaceResolveRequest,
+        WorkspaceResolveRootInput,
     },
     host::{HostError, HostFuture, SessionFiles},
     host_platform::HostPlatform,
@@ -118,6 +119,7 @@ struct Facts {
     files: Arc<SessionFiles>,
     grants: Arc<SessionGrantsHost>,
     worktrees: Arc<Worktrees>,
+    storage: Arc<crate::file_storage::FileStorage>,
 }
 impl ReadFileAccessFacts for Facts {
     fn facts(
@@ -132,12 +134,19 @@ impl ReadFileAccessFacts for Facts {
         let session_id = session_id.to_owned();
         Box::pin(async move {
             let cwd = PathBuf::from(&self.config.cwd);
-            let workspace = tokio::task::spawn_blocking(move || canonical_prefix(cwd))
-                .await
-                .map_err(|error| {
-                    HostError::failed(format!("file access facts task failed: {error}"))
-                })?
-                .map_err(HostError::failed)?;
+            let resolved = crate::file_storage::workspace::workspace_resolve(
+                &self.storage,
+                crate::file_storage::WorkspaceResolveRequest {
+                    path: path.to_string_lossy().into_owned(),
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    workspace: cwd.to_string_lossy().into_owned(),
+                    roots: Vec::new(),
+                    recognize: false,
+                },
+                cancel.clone(),
+            )
+            .await
+            .map_err(|error| HostError::failed(error.to_string()))?;
             let owned = self
                 .files
                 .0
@@ -150,8 +159,9 @@ impl ReadFileAccessFacts for Facts {
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
             let grants = self.grants.0.grants(cancel.clone()).await?;
+            let path = PathBuf::from(&resolved.path);
             let mut facts = FileFacts {
-                workspace: path.starts_with(&workspace),
+                workspace: resolved.workspace,
                 system: info
                     .platform_roots
                     .iter()
@@ -263,6 +273,7 @@ impl DynPlugin for FileAccessFactsPlugin {
                     files: ctx.require_at(&self.files)?,
                     grants: ctx.require_at(&self.grants)?,
                     worktrees,
+                    storage,
                 }))),
             )?;
             Ok(Effect::Done)
@@ -275,15 +286,26 @@ struct Root {
     directory: WorktreeDirectory,
     subtree: PathBuf,
     identity: Option<DirectoryIdentity>,
+    pin: Option<Arc<std::fs::File>>,
 }
 impl Root {
-    fn input(&self) -> ResolveRootInput {
-        ResolveRootInput {
+    fn input(&self) -> WorkspaceResolveRootInput {
+        WorkspaceResolveRootInput {
             root: self.directory.root.to_string_lossy().into_owned(),
             subtree: self.subtree.to_string_lossy().into_owned(),
-            identity: self.identity.clone(),
+            identity: self.identity,
         }
     }
+    fn pin(root: &Path) -> Option<Arc<std::fs::File>> {
+        crate::file_storage::workspace::open_directory(root)
+            .ok()
+            .map(Arc::new)
+    }
+}
+
+fn pinned_identity(pin: &std::fs::File) -> Option<DirectoryIdentity> {
+    let (device, inode) = crate::file_storage::workspace::identity(pin).ok()?;
+    Some(DirectoryIdentity { device, inode })
 }
 
 #[derive(Default)]
@@ -340,23 +362,22 @@ impl Worktrees {
     async fn resolve(
         &self,
         path: String,
-        roots: Vec<ResolveRootInput>,
+        roots: Vec<WorkspaceResolveRootInput>,
         recognize: bool,
         cancel: CancellationToken,
-    ) -> Result<ResolveReply, HostError> {
-        match self
-            .storage
-            .workspace_resolve(
-                ResolveRequest {
-                    cwd: self.workspace.to_string_lossy().into_owned(),
-                    workspace: self.workspace.to_string_lossy().into_owned(),
-                    path,
-                    roots,
-                    recognize,
-                },
-                cancel,
-            )
-            .await
+    ) -> Result<WorkspaceResolveReply, HostError> {
+        match crate::file_storage::workspace::workspace_resolve(
+            &self.storage,
+            WorkspaceResolveRequest {
+                cwd: self.workspace.to_string_lossy().into_owned(),
+                workspace: self.workspace.to_string_lossy().into_owned(),
+                path,
+                roots,
+                recognize,
+            },
+            cancel,
+        )
+        .await
         {
             Ok(reply) => Ok(reply),
             Err(crate::file_storage::FileError::Cancelled { .. }) => Err(cancelled()),
@@ -365,6 +386,21 @@ impl Worktrees {
     }
 
     async fn valid(&self, root: &Root) -> bool {
+        if let Some(pin) = &root.pin {
+            let pin = pin.clone();
+            let pinned = tokio::task::spawn_blocking(move || pinned_identity(&pin)).await;
+            let fresh = tokio::task::spawn_blocking({
+                let path = root.directory.root.clone();
+                move || crate::file_storage::workspace::directory_identity(&path)
+            })
+            .await;
+            match (pinned, fresh) {
+                (Ok(pinned), Ok(fresh)) if pinned.is_some() && pinned != fresh => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
         let reply = self
             .resolve(
                 self.workspace.to_string_lossy().into_owned(),
@@ -536,9 +572,7 @@ impl Worktrees {
         };
         let root = PathBuf::from(&worktree.root);
         let subtree = PathBuf::from(&worktree.subtree);
-        if !directory.starts_with(&subtree) {
-            return Ok(None);
-        }
+        let pin = Root::pin(&root);
         Ok(Some(Root {
             directory: WorktreeDirectory {
                 repository: PathBuf::from(&worktree.repository),
@@ -546,6 +580,7 @@ impl Worktrees {
             },
             subtree,
             identity: worktree.root_identity,
+            pin,
         }))
     }
 }

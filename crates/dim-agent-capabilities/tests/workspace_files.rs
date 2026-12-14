@@ -3241,6 +3241,7 @@ mod boundary {
         let boundary = FileToolBoundary {
             workspace: workspace.clone(),
             home: root.join("home"),
+            write_roots: Vec::new(),
             read_only_roots: vec![root.join("read-only")],
         };
         Boundary {
@@ -3909,6 +3910,7 @@ mod toolhost {
                 boundary: Some(FileToolBoundary {
                     workspace: workspace.clone(),
                     home: root.join("home"),
+                    write_roots: Vec::new(),
                     read_only_roots: Vec::new(),
                 }),
                 output_root: root.join("out"),
@@ -3971,6 +3973,440 @@ mod toolhost {
             "the configured home is read-only"
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_file_search_uses_the_injected_index_without_host_storage() {
+        let root = std::env::temp_dir().join(format!("dim-toolhost-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        std::fs::write(workspace.join("needle-note.txt"), "needle").unwrap();
+        let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+            executable_path: "/bin/sh".into(),
+            edition: ShellEdition::Sh,
+            source: ShellSource::Fallback,
+            output_encoding: OutputEncoding::Utf8,
+        }))
+        .unwrap();
+        facts.home = workspace.clone();
+        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
+            Default::default(),
+        );
+        facts.execution = Some(Arc::new(execution));
+        let platform = testing::platform_with(facts);
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::mock_model_hosts(&mut builder);
+        defaults::install(&mut builder);
+        workspace_tools::install(
+            &mut builder,
+            WorkspaceToolsConfig {
+                boundary: None,
+                output_root: root.join("out"),
+            },
+        );
+        let agent = MinimalHost::start_with(&builder, |root, _| {
+            root.provide_as::<HostPlatform>(Arc::new(platform))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let session = agent
+            .create_session(
+                SessionConfig {
+                    cwd: workspace.to_string_lossy().into_owned(),
+                    tools: Some(vec!["read".into()]),
+                    permission_policy: PermissionPolicy {
+                        preset: PermissionPreset::FullAccess,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let methods = session
+            .session_service::<dim_agent_capabilities::methods::SessionMethods>()
+            .unwrap();
+        let reply = dim_agent_capabilities::methods::SessionMethods::call(
+            &methods,
+            "session.files.search".into(),
+            serde_json::json!({"sessionId": session.id(), "query": "needle-note", "limit": 10}),
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap()
+        .reply
+        .await
+        .expect("the search answers");
+        let reply = reply.expect("the injected mention index answers the session search");
+        let candidates = reply["candidates"].as_array().expect("candidates");
+        assert!(
+            candidates.iter().any(|candidate| candidate["relativePath"]
+                .as_str()
+                .is_some_and(|path| path.contains("needle-note"))),
+            "the injected index finds the workspace file: {reply}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_tilde_follows_the_fs_host_home_not_the_kernel_boundary_home() {
+        let root = std::env::temp_dir().join(format!("dim-tilde-route-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let endpoint_home = root.join("endpoint-home");
+        let kernel_home = root.join("kernel-home");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&endpoint_home).unwrap();
+        std::fs::create_dir_all(&kernel_home).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+            executable_path: "/bin/sh".into(),
+            edition: ShellEdition::Sh,
+            source: ShellSource::Fallback,
+            output_encoding: OutputEncoding::Utf8,
+        }))
+        .unwrap();
+        facts.home = kernel_home.clone();
+        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
+            Default::default(),
+        );
+        facts.execution = Some(Arc::new(execution));
+        let platform = testing::platform_with(facts);
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::mock_model_hosts(&mut builder);
+        defaults::install(&mut builder);
+        workspace_tools::install(
+            &mut builder,
+            WorkspaceToolsConfig {
+                boundary: None,
+                output_root: root.join("out"),
+            },
+        );
+        {
+            let storage_home = endpoint_home.clone();
+            let storage_workspace = workspace.clone();
+            let storage_root = root.clone();
+            builder.plugin(move |_| {
+                Ok(Box::new(
+                    dim_agent_capabilities::file_storage::FileStoragePlugin::new(vec![
+                        storage_root.clone(),
+                        storage_home.clone(),
+                    ])
+                    .workspace_boundary(
+                        dim_agent_capabilities::workspace_tools::files::FileToolBoundary {
+                            workspace: storage_workspace.clone(),
+                            home: storage_home.clone(),
+                            write_roots: vec![storage_home.clone()],
+                            read_only_roots: Vec::new(),
+                        },
+                    )
+                    .resolution_home(storage_home.clone()),
+                ) as Box<dyn rutis::host::DynPlugin>)
+            });
+        }
+        let probe: std::sync::Arc<std::sync::Mutex<Option<rutis::Ctx>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        {
+            let slot = probe.clone();
+            builder.require_feature(dim_agent_runtime::Feature::new("TildeProbe").session(
+                "TildeProbeSession",
+                move |_| {
+                    struct Hands {
+                        slot: std::sync::Arc<std::sync::Mutex<Option<rutis::Ctx>>>,
+                    }
+                    impl rutis::host::DynPlugin for Hands {
+                        fn name(&self) -> &str {
+                            "TildeProbeSession"
+                        }
+                        fn injects(&self) -> Vec<rutis::host::TypeKey> {
+                            Vec::new()
+                        }
+                        fn apply<'a>(
+                            &'a self,
+                            ctx: &'a rutis::Ctx,
+                        ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>>
+                        {
+                            Box::pin(async move {
+                                *self.slot.lock().unwrap() = Some(ctx.clone());
+                                Ok(rutis::host::Effect::Done)
+                            })
+                        }
+                    }
+                    Ok(Box::new(Hands { slot: slot.clone() }) as Box<dyn rutis::host::DynPlugin>)
+                },
+            ));
+        }
+        let agent = MinimalHost::start_with(&builder, |root_ctx, _| {
+            root_ctx.provide_as::<HostPlatform>(Arc::new(platform))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let session = agent
+            .create_session(
+                SessionConfig {
+                    cwd: workspace.to_string_lossy().into_owned(),
+                    tools: Some(vec!["write".into()]),
+                    permission_policy: PermissionPolicy {
+                        preset: PermissionPreset::FullAccess,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let session_ctx = probe.lock().unwrap().take().expect("the session probe ctx");
+        let registry = session
+            .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
+            .expect("toolRegistry");
+        let declarations = registry.declarations();
+        let adoption = registry
+            .adopt(&session_ctx, declarations.tools, declarations.sources)
+            .expect("the tools adopt")
+            .adoption;
+        let call = dim_agent_types::ToolCall {
+            id: "write-tilde".into(),
+            name: "write".into(),
+            input: serde_json::json!({"path": "~/tilde-target.txt", "content": "tilde-bytes"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+        let resolved = registry
+            .resolve_write(
+                dim_agent_capabilities::tool_registry::ResolveWrite {
+                    adoption: adoption.clone(),
+                    call: call.clone(),
+                },
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+            )
+            .await
+            .expect("resolve_write answers");
+        let rewritten = resolved
+            .input
+            .get("path")
+            .and_then(|path| path.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            rewritten.starts_with(&endpoint_home.to_string_lossy().into_owned()),
+            "the write admission path is resolved by the fs host home {endpoint_home:?}, got {rewritten}"
+        );
+        let ran = registry
+            .run(
+                dim_agent_capabilities::tool_registry::RunCall {
+                    adoption,
+                    call: resolved,
+                    caller: dim_agent_capabilities::host::ToolExecutionContext {
+                        turn_id: "t".into(),
+                        request_id: "r".into(),
+                        branch_id: "main".into(),
+                    },
+                },
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+            )
+            .await
+            .expect("the write runs");
+        assert!(
+            ran.is_error != Some(true),
+            "writing ~/tilde-target.txt inside the fs host home must be admitted: {ran:?}"
+        );
+        assert!(
+            endpoint_home.join("tilde-target.txt").exists(),
+            "the bytes land under the fs host home: {ran:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn tilde_facts_follow_the_fs_host_home_for_workspace_judgement() {
+        let root = std::env::temp_dir().join(format!("dim-tilde-facts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let kernel_home = root.join("kernel-home");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&kernel_home).unwrap();
+        let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+            executable_path: "/bin/sh".into(),
+            edition: ShellEdition::Sh,
+            source: ShellSource::Fallback,
+            output_encoding: OutputEncoding::Utf8,
+        }))
+        .unwrap();
+        facts.home = kernel_home.clone();
+        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
+            Default::default(),
+        );
+        facts.execution = Some(Arc::new(execution));
+        let platform = testing::platform_with(facts);
+        struct EmptyGrants;
+        impl dim_agent_capabilities::session_grants::ReadSessionGrants for EmptyGrants {
+            fn grants(
+                &self,
+                _: CancellationToken,
+            ) -> dim_agent_capabilities::host::HostFuture<
+                '_,
+                Vec<dim_agent_types::grant::SessionGrant>,
+            > {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+        #[derive(Default)]
+        struct NoFiles;
+        impl dim_agent_capabilities::host::SessionFilesService for NoFiles {
+            fn put(
+                &self,
+                _: String,
+                _: String,
+                _: Vec<u8>,
+                _: CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = std::result::Result<
+                                dim_agent_capabilities::host::StoredSessionFile,
+                                dim_agent_capabilities::host::SessionFileError,
+                            >,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async {
+                    Err(dim_agent_capabilities::host::SessionFileError {
+                        code: dim_agent_capabilities::host::SessionFileErrorCode::NodeUnavailable,
+                        message: "the test stores no files".into(),
+                    })
+                })
+            }
+            fn register(
+                &self,
+                _: String,
+                _: PathBuf,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = std::result::Result<
+                                (),
+                                dim_agent_capabilities::host::SessionFileError,
+                            >,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { Ok(()) })
+            }
+            fn owned_paths(
+                &self,
+                _: String,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = std::result::Result<
+                                Vec<PathBuf>,
+                                dim_agent_capabilities::host::SessionFileError,
+                            >,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn owns(
+                &self,
+                _: String,
+                _: PathBuf,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = std::result::Result<
+                                bool,
+                                dim_agent_capabilities::host::SessionFileError,
+                            >,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { Ok(false) })
+            }
+        }
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::mock_model_hosts(&mut builder);
+        builder
+            .session_value(Arc::new(
+                dim_agent_capabilities::session_grants::SessionGrantsHost(Arc::new(EmptyGrants)),
+            ))
+            .process_value(Arc::new(dim_agent_capabilities::host::SessionFiles(
+                Arc::new(NoFiles),
+            )));
+        defaults::install(&mut builder);
+        dim_agent_capabilities::file_access::install(&mut builder);
+        workspace_tools::install(
+            &mut builder,
+            WorkspaceToolsConfig {
+                boundary: None,
+                output_root: root.join("out"),
+            },
+        );
+        {
+            let storage_home = workspace.clone();
+            let storage_workspace = workspace.clone();
+            let storage_root = root.clone();
+            builder.plugin(move |_| {
+                Ok(Box::new(
+                    dim_agent_capabilities::file_storage::FileStoragePlugin::new(vec![
+                        storage_root.clone(),
+                    ])
+                    .workspace_boundary(
+                        dim_agent_capabilities::workspace_tools::files::FileToolBoundary {
+                            workspace: storage_workspace.clone(),
+                            home: storage_home.clone(),
+                            write_roots: vec![storage_home.clone()],
+                            read_only_roots: Vec::new(),
+                        },
+                    )
+                    .resolution_home(storage_home.clone()),
+                ) as Box<dyn rutis::host::DynPlugin>)
+            });
+        }
+        let agent = MinimalHost::start_with(&builder, |root_ctx, _| {
+            root_ctx.provide_as::<HostPlatform>(Arc::new(platform))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let session = agent
+            .create_session(
+                SessionConfig {
+                    cwd: workspace.to_string_lossy().into_owned(),
+                    tools: Some(vec!["write".into()]),
+                    permission_policy: PermissionPolicy {
+                        preset: PermissionPreset::WorkspaceWrite,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let input = serde_json::json!({ "path": "~/inside-tilde.txt", "content": "fact-bytes" });
+        session
+            .submit(format!("tool:write {input}"), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        assert!(
+            workspace.join("inside-tilde.txt").exists(),
+            "~/inside-tilde.txt resolves into the fs host home (the workspace), so the write needs no approval and lands there"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

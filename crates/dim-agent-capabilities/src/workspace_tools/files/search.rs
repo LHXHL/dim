@@ -364,8 +364,11 @@ pub(super) async fn glob(
     input: &JsonObject,
     cancel: CancellationToken,
 ) -> Result<ToolResult, HostError> {
-    match tools.fs_host() {
-        Some(host) => host.glob(&tools.cwd, input.clone(), tools.wire_boundary(), cancel).await,
+    match tools.resolve_fs_host(&cancel).await.as_ref() {
+        Some(host) => {
+            host.glob(&tools.cwd, input.clone(), tools.wire_boundary(), cancel)
+                .await
+        }
         None => op_glob(&tools.fs, &tools.cwd, input, cancel).await,
     }
 }
@@ -597,8 +600,11 @@ pub(super) async fn grep(
     input: &JsonObject,
     cancel: CancellationToken,
 ) -> Result<ToolResult, HostError> {
-    match tools.fs_host() {
-        Some(host) => host.grep(&tools.cwd, input.clone(), tools.wire_boundary(), cancel).await,
+    match tools.resolve_fs_host(&cancel).await.as_ref() {
+        Some(host) => {
+            host.grep(&tools.cwd, input.clone(), tools.wire_boundary(), cancel)
+                .await
+        }
         None => op_grep(&tools.fs, &tools.cwd, input, cancel).await,
     }
 }

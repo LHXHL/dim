@@ -120,7 +120,6 @@ impl WorkspaceFs {
         &self.home
     }
 
-
     pub async fn workspace_read(
         &self,
         cwd: &Path,
@@ -174,6 +173,30 @@ pub enum FsHost {
     Local(Arc<crate::file_storage::FileStorage>),
 }
 impl FsHost {
+    pub(crate) async fn resolve(
+        &self,
+        path: &str,
+        cwd: &Path,
+        workspace: &Path,
+        cancel: CancellationToken,
+    ) -> Result<crate::file_storage::WorkspaceResolveReply, HostError> {
+        match self {
+            Self::Local(storage) => crate::file_storage::workspace::workspace_resolve(
+                storage,
+                crate::file_storage::WorkspaceResolveRequest {
+                    path: path.to_owned(),
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    workspace: workspace.to_string_lossy().into_owned(),
+                    roots: Vec::new(),
+                    recognize: false,
+                },
+                cancel,
+            )
+            .await
+            .map_err(file_host_error),
+        }
+    }
+
     pub(crate) async fn read(
         &self,
         cwd: &Path,
@@ -183,17 +206,17 @@ impl FsHost {
     ) -> Result<WorkspaceReadReply, HostError> {
         let cwd = cwd.to_string_lossy().into_owned();
         match self {
-            Self::Local(storage) => storage
-                .workspace_read_op(
-                    WorkspaceToolRequest {
-                        cwd,
-                        input,
-                        boundary,
-                    },
-                    cancel,
-                )
-                .await
-                .map_err(file_host_error),
+            Self::Local(storage) => crate::file_storage::workspace::workspace_read_op(
+                storage,
+                WorkspaceToolRequest {
+                    cwd,
+                    input,
+                    boundary,
+                },
+                cancel,
+            )
+            .await
+            .map_err(file_host_error),
         }
     }
 
@@ -207,18 +230,18 @@ impl FsHost {
     ) -> Result<WorkspaceWriteReply, HostError> {
         let cwd = cwd.to_string_lossy().into_owned();
         match self {
-            Self::Local(storage) => storage
-                .workspace_write_op(
-                    WorkspaceWriteRequest {
-                        cwd,
-                        input,
-                        binding: Some(binding),
-                        boundary,
-                    },
-                    cancel,
-                )
-                .await
-                .map_err(file_host_error),
+            Self::Local(storage) => crate::file_storage::workspace::workspace_write_op(
+                storage,
+                WorkspaceWriteRequest {
+                    cwd,
+                    input,
+                    binding: Some(binding),
+                    boundary,
+                },
+                cancel,
+            )
+            .await
+            .map_err(file_host_error),
         }
     }
 
@@ -232,18 +255,18 @@ impl FsHost {
     ) -> Result<WorkspaceWriteReply, HostError> {
         let cwd = cwd.to_string_lossy().into_owned();
         match self {
-            Self::Local(storage) => storage
-                .workspace_edit_op(
-                    WorkspaceEditRequest {
-                        cwd,
-                        input,
-                        binding,
-                        boundary,
-                    },
-                    cancel,
-                )
-                .await
-                .map_err(file_host_error),
+            Self::Local(storage) => crate::file_storage::workspace::workspace_edit_op(
+                storage,
+                WorkspaceEditRequest {
+                    cwd,
+                    input,
+                    binding,
+                    boundary,
+                },
+                cancel,
+            )
+            .await
+            .map_err(file_host_error),
         }
     }
 
@@ -256,17 +279,17 @@ impl FsHost {
     ) -> Result<ToolResult, HostError> {
         let cwd = cwd.to_string_lossy().into_owned();
         match self {
-            Self::Local(storage) => storage
-                .workspace_glob_op(
-                    WorkspaceToolRequest {
-                        cwd,
-                        input,
-                        boundary,
-                    },
-                    cancel,
-                )
-                .await
-                .map_err(file_host_error),
+            Self::Local(storage) => crate::file_storage::workspace::workspace_glob_op(
+                storage,
+                WorkspaceToolRequest {
+                    cwd,
+                    input,
+                    boundary,
+                },
+                cancel,
+            )
+            .await
+            .map_err(file_host_error),
         }
     }
 
@@ -279,17 +302,17 @@ impl FsHost {
     ) -> Result<ToolResult, HostError> {
         let cwd = cwd.to_string_lossy().into_owned();
         match self {
-            Self::Local(storage) => storage
-                .workspace_grep_op(
-                    WorkspaceToolRequest {
-                        cwd,
-                        input,
-                        boundary,
-                    },
-                    cancel,
-                )
-                .await
-                .map_err(file_host_error),
+            Self::Local(storage) => crate::file_storage::workspace::workspace_grep_op(
+                storage,
+                WorkspaceToolRequest {
+                    cwd,
+                    input,
+                    boundary,
+                },
+                cancel,
+            )
+            .await
+            .map_err(file_host_error),
         }
     }
 
@@ -302,13 +325,13 @@ impl FsHost {
     ) -> Result<crate::file_storage::MentionsReply, HostError> {
         let cwd = cwd.to_string_lossy().into_owned();
         match self {
-            Self::Local(storage) => storage
-                .workspace_mentions_op(
-                    crate::file_storage::MentionsRequest { cwd, query, limit },
-                    cancel,
-                )
-                .await
-                .map_err(file_host_error),
+            Self::Local(storage) => crate::file_storage::workspace::workspace_mentions_op(
+                storage,
+                crate::file_storage::MentionsRequest { cwd, query, limit },
+                cancel,
+            )
+            .await
+            .map_err(file_host_error),
         }
     }
 }
@@ -321,11 +344,20 @@ fn file_host_error(error: crate::file_storage::FileError) -> HostError {
     }
 }
 
+pub(crate) type FsHostResolver = Arc<
+    dyn Fn(
+            CancellationToken,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<FsHost>> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub struct FileTools {
     cwd: PathBuf,
     output_dir: PathBuf,
     fs: WorkspaceFs,
     fs_host: Option<FsHost>,
+    fs_host_resolver: Option<FsHostResolver>,
 }
 impl std::ops::Deref for FileTools {
     type Target = WorkspaceFs;
@@ -367,6 +399,7 @@ impl FileTools {
             output_dir,
             fs: WorkspaceFs::with_locks(home, locks, boundary),
             fs_host: None,
+            fs_host_resolver: None,
         }
     }
 
@@ -375,8 +408,48 @@ impl FileTools {
         self
     }
 
-    pub(crate) fn fs_host(&self) -> Option<&FsHost> {
-        self.fs_host.as_ref()
+    pub fn with_fs_host_resolver(mut self, resolver: FsHostResolver) -> Self {
+        self.fs_host_resolver = Some(resolver);
+        self
+    }
+
+    pub(crate) async fn resolve_fs_host(&self, cancel: &CancellationToken) -> Option<FsHost> {
+        match self.fs_host_resolver.as_ref() {
+            Some(resolve) => (resolve)(cancel.clone())
+                .await
+                .or_else(|| self.fs_host.clone()),
+            None => self.fs_host.clone(),
+        }
+    }
+
+    pub(crate) async fn resolve_write_target(
+        &self,
+        input_path: &str,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf, PathError> {
+        if let Some(host) = self.resolve_fs_host(cancel).await {
+            match host
+                .resolve(input_path, &self.cwd, &self.cwd, cancel.clone())
+                .await
+            {
+                Ok(reply) => return Ok(PathBuf::from(reply.path)),
+                Err(error) => {
+                    let message = error.to_string();
+                    if message.contains("outside the configured file roots") {
+                        return Err(PathError::Refused(PathBuf::from(input_path)));
+                    }
+                    return Err(PathError::Message(message));
+                }
+            }
+        }
+        let (cwd, home, path) = (
+            self.cwd.clone(),
+            self.home().to_owned(),
+            input_path.to_owned(),
+        );
+        blocking(move || resolve_path(&cwd, &home, None, Access::Write, &path))
+            .await
+            .map_err(|error| PathError::Message(error.to_string()))?
     }
 
     pub(crate) fn wire_boundary(&self) -> Option<crate::file_storage::WorkspaceBoundary> {
@@ -531,14 +604,29 @@ impl From<PathError> for String {
 pub struct FileToolBoundary {
     pub workspace: PathBuf,
     pub home: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_roots: Vec<PathBuf>,
     pub read_only_roots: Vec<PathBuf>,
 }
 
 impl FileToolBoundary {
+    pub fn write_space(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.workspace).chain(
+            self.write_roots
+                .iter()
+                .filter(|root| **root != self.workspace),
+        )
+    }
+
     pub fn canonicalize(&self) -> std::io::Result<Self> {
         Ok(Self {
             workspace: std::fs::canonicalize(&self.workspace)?,
             home: std::fs::canonicalize(&self.home)?,
+            write_roots: self
+                .write_roots
+                .iter()
+                .map(std::fs::canonicalize)
+                .collect::<std::io::Result<_>>()?,
             read_only_roots: self
                 .read_only_roots
                 .iter()
@@ -549,7 +637,7 @@ impl FileToolBoundary {
 }
 
 fn inside(boundary: &FileToolBoundary, path: &Path, access: Access) -> bool {
-    if path.starts_with(&boundary.workspace) {
+    if boundary.write_space().any(|root| path.starts_with(root)) {
         true
     } else if access == Access::Write {
         false
@@ -2294,6 +2382,7 @@ mod mutation_tests {
         let boundary = FileToolBoundary {
             workspace: workspace.clone(),
             home: root.join("home"),
+            write_roots: Vec::new(),
             read_only_roots: Vec::new(),
         };
         let mut tools =
@@ -2892,6 +2981,7 @@ mod queued_boundary_tests {
             boundary: FileToolBoundary {
                 workspace: workspace.clone(),
                 home: root.join("home"),
+                write_roots: Vec::new(),
                 read_only_roots: Vec::new(),
             },
             workspace,
@@ -3068,6 +3158,7 @@ mod bounded_search_tests {
         let boundary = FileToolBoundary {
             workspace: workspace.clone(),
             home: root.join("home"),
+            write_roots: Vec::new(),
             read_only_roots: Vec::new(),
         };
         let mut tools =
