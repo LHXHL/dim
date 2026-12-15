@@ -8,7 +8,7 @@ import (
 func probeMobileBackend(ctx context.Context, endpoint string) (bool, bool) {
 	probe, cancel := context.WithTimeout(ctx, accountCheckTimeout)
 	defer cancel()
-	backend, err := openMobileBackend(probe, mobileBackendDialer(probe, endpoint))
+	backend, err := openMobileBackend(probe, mobileBackendDialer(probe, endpoint), nil)
 	if err != nil {
 		return false, false
 	}
@@ -17,8 +17,10 @@ func probeMobileBackend(ctx context.Context, endpoint string) (bool, bool) {
 }
 
 func mountMobileHostTicket(lifetime, startup context.Context, dir, owner string, t accountTicket, login accountOwner, peers *accountPeers, plugin *mobileHostProcess) error {
+	source := ordinarySource
 	var checkPolicy mobilePolicyCheck
 	if t.ClientPolicy != nil {
+		source = restrictedSource
 		checkPolicy = func(ctx context.Context) (accountIOSEligibility, error) {
 			return readIOSMobileEligibility(ctx, dir, owner, t)
 		}
@@ -63,7 +65,7 @@ func mountMobileHostTicket(lifetime, startup context.Context, dir, owner string,
 		}, func(open context.Context) (*mobileRelayBusiness, error) {
 			return plugin.open(open, ctx, mobilePluginOpen{
 				AccountID: t.AccountID, ComputerID: t.ComputerID, DeviceID: t.ClientDeviceID,
-				GrantID: t.AuthorizedClientID, Generation: t.Generation, Input: mobile.pairedInput,
+				GrantID: t.AuthorizedClientID, Generation: t.Generation, Source: source, Input: mobile.pairedInput,
 				Controls: mobile.pairedControls,
 			}, func(check context.Context, write bool) (mobileAdmissionReply, error) {
 				if err := ctx.Err(); err != nil {

@@ -1449,18 +1449,37 @@ async fn mobile_history_resumes_at_a_fixed_head_across_empty_pages() {
         },
     )
     .await;
-    let mut local = Client::new_version(&server, false, 4).await;
-    let mut remote = Client::new_version(&server, true, 4).await;
-    let feature = json!("session.history.mobile.forward");
-    assert!(local.features.as_array().unwrap().contains(&feature));
-    assert!(!remote.features.as_array().unwrap().contains(&feature));
+    let offers = [
+        "session.history.display.portable",
+        "session.history.display.portable.forward",
+    ];
+    let ordinary = Client::new_version(&server, false, 4).await;
+    let mut local = Client::new_version_offering(&server, false, 4, &offers).await;
+    let mut remote = Client::new_version_offering(&server, true, 4, &offers).await;
+    for feature in offers {
+        assert!(
+            !ordinary
+                .features
+                .as_array()
+                .unwrap()
+                .contains(&json!(feature))
+        );
+        assert!(local.features.as_array().unwrap().contains(&json!(feature)));
+        assert!(
+            !remote
+                .features
+                .as_array()
+                .unwrap()
+                .contains(&json!(feature))
+        );
+    }
     let mut params = create(json!([]));
     params["systemPrompt"] = json!("private system prompt");
     let created = local.rpc("session.create", params).await;
     assert_ok(&created);
     let session = created["result"]["sessionId"].as_str().unwrap();
     let request = |after, limit, through: Option<u64>| {
-        let mut params = json!({"sessionId":session,"branchId":"main","after":after,"limit":limit});
+        let mut params = json!({"portableBytes":524288,"sessionId":session,"branchId":"main","after":after,"limit":limit});
         if let Some(through) = through {
             params["through"] = json!(through);
         }
@@ -1468,7 +1487,7 @@ async fn mobile_history_resumes_at_a_fixed_head_across_empty_pages() {
     };
     assert!(
         remote
-            .rpc("session.history.mobile", request(0, 1, None))
+            .rpc("session.history.display", request(0, 1, None))
             .await
             .get("error")
             .is_some()
@@ -1489,8 +1508,14 @@ async fn mobile_history_resumes_at_a_fixed_head_across_empty_pages() {
             )
             .await,
     );
+    let tiny = json!({"sessionId":session,"branchId":"main","portableBytes":1});
+    let too_large = local.rpc("session.history.display", tiny).await;
+    assert_eq!(
+        too_large["error"]["data"]["appError"], "history_too_large",
+        "{too_large}"
+    );
     let first = local
-        .rpc("session.history.mobile", request(0, 1, None))
+        .rpc("session.history.display", request(0, 1, None))
         .await;
     assert_ok(&first);
     let through = first["result"]["through"].as_u64().unwrap();
@@ -1527,7 +1552,7 @@ async fn mobile_history_resumes_at_a_fixed_head_across_empty_pages() {
             break;
         }
         let continued = local
-            .rpc("session.history.mobile", request(after, 1, Some(through)))
+            .rpc("session.history.display", request(after, 1, Some(through)))
             .await;
         assert_ok(&continued);
         page = continued["result"].clone();
@@ -1539,8 +1564,8 @@ async fn mobile_history_resumes_at_a_fixed_head_across_empty_pages() {
     assert_eq!(after, through);
     let snapshot = local
         .rpc(
-            "session.history.mobile",
-            json!({"sessionId":session,"branchId":"main","through":through}),
+            "session.history.display",
+            json!({"portableBytes":524288,"sessionId":session,"branchId":"main","through":through}),
         )
         .await;
     assert_ok(&snapshot);
@@ -1552,7 +1577,7 @@ async fn mobile_history_resumes_at_a_fixed_head_across_empty_pages() {
     drop(local);
     let mut reconnected = Client::new_version(&server, false, 4).await;
     let resumed = reconnected
-        .rpc("session.history.mobile", request(after, 256, None))
+        .rpc("session.history.display", request(after, 256, None))
         .await;
     assert_ok(&resumed);
     assert!(resumed["result"]["through"].as_u64().unwrap() > through);
@@ -1560,7 +1585,9 @@ async fn mobile_history_resumes_at_a_fixed_head_across_empty_pages() {
     assert_eq!(
         events
             .iter()
-            .filter(|event| event["text"] == json!(["after the fixed head"]))
+            .filter(
+                |event| event["content"] == json!([{"type":"text","text":"after the fixed head"}])
+            )
             .count(),
         1
     );
@@ -1605,6 +1632,26 @@ async fn local_product_management_starts_without_configuration_and_isolates_inva
         !home.join("auth.json").exists(),
         "startup must not read or generate account state"
     );
+    let offers = [
+        "session.attach.approvalReplay",
+        "session.attach.questions",
+        "session.model.update.expectedModel",
+        "session.history.display.portable",
+        "session.fork.resolve",
+        "session.submit.authorization",
+    ];
+    let disabled = Client::new_version_offering(&server, false, 4, &offers).await;
+    for feature in offers {
+        assert!(
+            !disabled
+                .features
+                .as_array()
+                .unwrap()
+                .contains(&json!(feature)),
+            "{feature} requires session execution"
+        );
+    }
+    drop(disabled);
     let mut local = Client::new_version(&server, false, 3).await;
     assert!(
         local
@@ -2516,7 +2563,13 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     assert_eq!(options.service_tier.as_deref(), Some("priority"));
     assert!(options.thinking.is_none());
     {
-        let mut remote = Client::new_version(&server, false, 4).await;
+        let mut remote = Client::new_version_offering(
+            &server,
+            false,
+            4,
+            &["session.model.update.expectedModel"],
+        )
+        .await;
         assert!(
             remote
                 .features

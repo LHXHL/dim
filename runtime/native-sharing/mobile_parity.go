@@ -237,38 +237,14 @@ func (b *mobileBusiness) queueOperation(ctx context.Context, method string, p mo
 }
 
 func (s mobileInputStore) markOwnedQueued(ctx context.Context, target v4MobileTarget, ids map[string]bool) {
-	dir, err := os.Open(s.dir)
-	if err != nil {
-		return
-	}
-	defer dir.Close()
-	prefix := "rcp-input-v1-" + s.scope + "-"
-	for remaining := len(ids); remaining > 0 && ctx.Err() == nil; {
-		names, err := dir.Readdirnames(128)
-		for _, name := range names {
-			id, ok := strings.CutPrefix(name, prefix)
-			if !ok {
-				continue
+	remaining := len(ids)
+	for receipt := range s.records(ctx, target) {
+		if matched, exists := ids[receipt.Event]; exists && !matched && !receipt.Steer && receipt.Phase == inputAccepted {
+			ids[receipt.Event] = true
+			remaining--
+			if remaining == 0 {
+				return
 			}
-			id, ok = strings.CutSuffix(id, ".json")
-			if !ok {
-				continue
-			}
-			native, err := mobileClientUUID(id)
-			if err != nil {
-				continue
-			}
-			receipt, err := s.find(native)
-			if err != nil || receipt.Target != target || receipt.Steer || receipt.Phase != inputAccepted {
-				continue
-			}
-			if matched, exists := ids[receipt.Event]; exists && !matched {
-				ids[receipt.Event] = true
-				remaining--
-			}
-		}
-		if err != nil {
-			return
 		}
 	}
 }

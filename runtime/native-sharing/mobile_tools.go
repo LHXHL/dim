@@ -1,6 +1,9 @@
 package main
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"slices"
+)
 
 type v4MobileCall struct {
 	ID    string          `json:"id"`
@@ -13,6 +16,57 @@ type v4MobileToolResult struct {
 	Content    json.RawMessage `json:"content"`
 	Structured json.RawMessage `json:"structuredContent"`
 	IsError    *bool           `json:"isError"`
+}
+
+func (call *v4MobileCall) UnmarshalJSON(data []byte) error {
+	type wire v4MobileCall
+	if err := json.Unmarshal(data, (*wire)(call)); err != nil {
+		return err
+	}
+	if call.Name == "ask_user" {
+		return nil
+	}
+	if call.Name == "" {
+		call.Name = "tool"
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(call.Input, &fields); err != nil {
+		return err
+	}
+	var allowed []string
+	switch call.Name {
+	case "read":
+		allowed = []string{"path", "encoding"}
+	case "exec":
+		allowed = []string{"command", "title", "cwd"}
+	case "write":
+		allowed = []string{"path", "content"}
+	case "edit":
+		allowed = []string{"path"}
+	case "glob", "grep":
+		allowed = []string{"pattern", "path", "glob"}
+	case "codemode":
+		allowed = []string{"code"}
+	}
+	for key, value := range fields {
+		if value[0] == '"' && !slices.Contains(allowed, key) {
+			delete(fields, key)
+		}
+	}
+	var err error
+	call.Input, err = json.Marshal(fields)
+	return err
+}
+
+func (result *v4MobileToolResult) UnmarshalJSON(data []byte) error {
+	type wire v4MobileToolResult
+	if err := json.Unmarshal(data, (*wire)(result)); err != nil {
+		return err
+	}
+	if string(result.Content) == "null" {
+		result.Content = json.RawMessage(`"Additional tool output is available on the host."`)
+	}
+	return nil
 }
 
 func (result v4MobileToolResult) valid() bool {

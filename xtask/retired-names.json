@@ -139,6 +139,18 @@
       "old": "tools.describe",
       "new": "tools.schema",
       "note": "Code Mode fetches pure inputSchema through tools.schema"
-    }
+    },
+    { "old": "session.submit.store", "new": "session.submit.authorization" },
+    { "old": "session.submit.store.attachments", "new": "session.submit.authorization" },
+    { "old": "session.history.mobile", "new": "session.history.display" },
+    { "old": "session.history.mobile.forward", "new": "session.history.display.portable.forward" },
+    { "old": "session.attach.mobile.approvals", "new": "session.attach.approvalReplay" },
+    { "old": "session.attach.mobile.questions", "new": "session.attach.questions" },
+    { "old": "session.mobile.event", "new": "session.transcript.event" },
+    { "old": "session.mobile.steer", "new": "session.transcript.event" },
+    { "old": "session.mobile.approvals_ready", "new": "session.approval.replay_complete" },
+    { "old": "mobileApprovalReplay", "new": "approvalReplay" },
+    { "old": "session.mobile.question", "new": "session.question.changed" },
+    { "old": "StoreExecutionIdentity", "new": "ExecutionAuthorization" }
   ]
 }

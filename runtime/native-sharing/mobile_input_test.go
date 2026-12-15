@@ -38,7 +38,7 @@ func inputTestBusiness(t *testing.T, store mobileInputStore, handle func(mobileI
 	business := &mobileBusiness{
 		reader: reader, writer: json.NewEncoder(conn), closer: conn,
 		mobileRead: true, input: &store, inputAuthorize: func(context.Context) error { return nil },
-		active: &mobileSubscription{v4MobileTarget: v4MobileTarget{"s", "real-branch"}, input: &store},
+		active: &mobileSubscription{v4MobileTarget: v4MobileTarget{"s", "real-branch"}},
 	}
 	business.directory.call = business.call
 	go func() {
@@ -169,7 +169,7 @@ func TestMobileInputConcurrentRetryRecoversTheOriginalBranch(t *testing.T) {
 	if reply := inputTestCall(t, restored, "session.send_input", params); reply != want {
 		t.Fatalf("same intent did not reuse the confirmed receipt: %+v", reply)
 	}
-	event := v4MobileFact{ID: "real-event", Kind: "user", Text: []string{"keep my unsent copy"}, Sequence: 1, SubmissionID: nativeID}
+	event := v4MobileFact{ID: "real-event", Kind: "user", Content: []v4TranscriptPart{{Type: "text", Text: "keep my unsent copy"}}, Sequence: 1}
 	now := uint64(1)
 	event.Created = &now
 	projected, err := reopened.active.project(event)
@@ -264,16 +264,16 @@ func TestRestrictedMobileInputRecoversTheExecutionDecision(t *testing.T) {
 			store := newMobileInputStore(dir, ticket)
 			nativeID := store.nativeID(uuid.MustParse(fixtureInputID)).String()
 			event := fmt.Sprintf(`"event":{"id":"saved","type":"input","name":"message","data":{"submission_id":%q}}`, nativeID)
-			eligibility := &accountIOSEligibility{Owner: "credential-epoch/4", ClientPolicy: policy}
+			eligibility := &accountIOSEligibility{ProviderID: "dimcode-api-oauth", Owner: "credential-epoch/4", ClientPolicy: policy}
 			wantLookup := v4MobileInputLookup{v4MobileTarget{"s", "real-branch"}, nativeID}
 			var submissions atomic.Int32
 			var decided atomic.Bool
 			handle := func(request mobileInputTestRequest) string {
 				switch request.Method {
-				case mobileIOSSubmitMethod:
-					var params v4MobileStoreSubmit
+				case "session.submit":
+					var params v4MobileSubmit
 					if json.Unmarshal(request.Params, &params) != nil || params.v4MobileInputLookup != wantLookup ||
-						params.Identity.Owner != eligibility.Owner || (params.Identity.Issuer != policy.Issuer || params.Identity.Subject != policy.Subject) ||
+						params.Authorization == nil || params.Authorization.ProviderID != "dimcode-api-oauth" || params.Mode != "queue" || params.Authorization.Claims.Owner != eligibility.Owner || (params.Authorization.Claims.ClientPolicy.Issuer != policy.Issuer || params.Authorization.Claims.ClientPolicy.Subject != policy.Subject) ||
 						params.Text != "keep this draft" || submissions.Add(1) != 1 {
 						t.Errorf("invalid or duplicate restricted submission: %s", request.Params)
 						return ""
@@ -346,12 +346,12 @@ func TestStoreInputResumesAfterJournaledSubmitLosesTheNativeConnection(t *testin
 	event := fmt.Sprintf(`"event":{"id":"original-event","type":"input","name":"message","data":{"submission_id":%q}}`, id)
 
 	original := inputTestBusiness(t, store, func(request mobileInputTestRequest) string {
-		if request.Method != mobileIOSSubmitMethod {
+		if request.Method != "session.submit" {
 			t.Errorf("unexpected original request: %s", request.Method)
 		}
 		return ""
 	})
-	original.eligibility = &accountIOSEligibility{Owner: "epoch/1", ClientPolicy: policy}
+	original.eligibility = &accountIOSEligibility{ProviderID: "dimcode-api-oauth", Owner: "epoch/1", ClientPolicy: policy}
 	if got := inputTestCall(t, original, "session.send_input", params); got != unknown {
 		t.Fatalf("interrupted submit settled unexpectedly: %+v", got)
 	}
@@ -380,7 +380,7 @@ func TestStoreInputResumesAfterJournaledSubmitLosesTheNativeConnection(t *testin
 				lookedUp.Store(true)
 				return scenario.lookupResult
 			})
-			reopened.eligibility = &accountIOSEligibility{Owner: "epoch/2", ClientPolicy: policy}
+			reopened.eligibility = &accountIOSEligibility{ProviderID: "dimcode-api-oauth", Owner: "epoch/2", ClientPolicy: policy}
 			reopened.inputAuthorize = func(context.Context) error {
 				if scenario.revoked && lookedUp.Load() {
 					return errors.New("the authorization was revoked")
@@ -413,10 +413,10 @@ func TestStoreInputResumesAfterJournaledSubmitLosesTheNativeConnection(t *testin
 				return `{"status":"unknown"}`
 			}
 			return `{"status":"accepted","executionAuthorized":true,` + event + "}"
-		case mobileIOSSubmitMethod:
-			var received v4MobileStoreSubmit
+		case "session.submit":
+			var received v4MobileSubmit
 			if json.Unmarshal(request.Params, &received) != nil || received.v4MobileInputLookup != lookup ||
-				received.Identity.Owner != "epoch/2" || (received.Identity.Issuer != policy.Issuer || received.Identity.Subject != policy.Subject) ||
+				received.Authorization == nil || received.Authorization.ProviderID != "dimcode-api-oauth" || received.Mode != "queue" || received.Authorization.Claims.Owner != "epoch/2" || (received.Authorization.Claims.ClientPolicy.Issuer != policy.Issuer || received.Authorization.Claims.ClientPolicy.Subject != policy.Subject) ||
 				received.Text != "restore the original Store text" || submissions.Add(1) != 1 {
 				t.Errorf("recovery changed or repeated the authorized native input: %s", request.Params)
 				return ""
@@ -433,7 +433,7 @@ func TestStoreInputResumesAfterJournaledSubmitLosesTheNativeConnection(t *testin
 			return ""
 		}
 	})
-	reconnected.eligibility = &accountIOSEligibility{Owner: "epoch/2", ClientPolicy: policy}
+	reconnected.eligibility = &accountIOSEligibility{ProviderID: "dimcode-api-oauth", Owner: "epoch/2", ClientPolicy: policy}
 	if got := inputTestCall(t, reconnected, "session.send_status", status); got != unknown || submissions.Load() != 0 {
 		t.Fatalf("a status request dispatched the input: %+v", got)
 	}
@@ -513,13 +513,13 @@ func checkMobileRestrictedCreation(t *testing.T, policy string) {
 			return "{}"
 		case "session.attach":
 			return fmt.Sprintf(`{"sessionId":"created","cwd":%q,"defaultBranch":{"branchId":"created-branch","sequence":0}}`, workspace)
-		case "session.history.mobile":
+		case "session.history.display":
 			return `{"items":[],"through":0,"nextAfter":0,"done":true,"historySource":"live_owner","execution":"idle"}`
-		case mobileIOSSubmitMethod:
-			var params v4MobileStoreSubmit
+		case "session.submit":
+			var params v4MobileSubmit
 			if json.Unmarshal(request.Params, &params) != nil ||
 				params.v4MobileInputLookup != (v4MobileInputLookup{v4MobileTarget{"created", "created-branch"}, nativeID}) ||
-				(params.Identity.Issuer != ticket.ClientPolicy.Issuer || params.Identity.Subject != ticket.ClientPolicy.Subject) {
+				params.Authorization == nil || (params.Authorization.Claims.ClientPolicy.Issuer != ticket.ClientPolicy.Issuer || params.Authorization.Claims.ClientPolicy.Subject != ticket.ClientPolicy.Subject) {
 				t.Errorf("first input lost its created target or ticket policy: %s", request.Params)
 				return ""
 			}
@@ -599,8 +599,8 @@ func TestStoreFirstInputResumesTheKnownSessionWithoutCreatingAgain(t *testing.T)
 				return `{"status":"unknown"}`
 			}
 			return `{"status":"accepted","executionAuthorized":true,` + event + "}"
-		case mobileIOSSubmitMethod:
-			var received v4MobileStoreSubmit
+		case "session.submit":
+			var received v4MobileSubmit
 			if json.Unmarshal(request.Params, &received) != nil ||
 				received.v4MobileInputLookup != (v4MobileInputLookup{target, nativeID.String()}) ||
 				received.Text != "original first input" || writes.Add(1) != 1 {
@@ -613,7 +613,7 @@ func TestStoreFirstInputResumesTheKnownSessionWithoutCreatingAgain(t *testing.T)
 			return ""
 		}
 	})
-	b.eligibility = &accountIOSEligibility{Owner: "epoch/1", ClientPolicy: policy}
+	b.eligibility = &accountIOSEligibility{ProviderID: "dimcode-api-oauth", Owner: "epoch/1", ClientPolicy: policy}
 	b.active.BranchID = "different"
 	pending := mobileInputReply{State: "created", ID: fixtureInputID, Session: target.SessionID, Branch: target.BranchID, Input: "unknown"}
 	if got := inputTestCall(t, b, "session.send_input", params); got != pending || writes.Load() != 0 {

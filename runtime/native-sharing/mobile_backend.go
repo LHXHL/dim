@@ -15,14 +15,15 @@ import (
 const mobileBackendVersion = 4
 
 type mobileBackend struct {
-	conn        io.ReadWriteCloser
-	frames      *bufio.Scanner
-	instanceID  string
-	mobileRead  bool
-	modelQuery  bool
-	features    []string
-	mobileInput bool
-	iosInput    bool
+	conn          io.ReadWriteCloser
+	frames        *bufio.Scanner
+	instanceID    string
+	mobileRead    bool
+	modelQuery    bool
+	features      []string
+	mobileInput   bool
+	iosInput      bool
+	authorization *v4ExecutionAuthorization
 }
 
 type mobileBackendPipe struct {
@@ -75,7 +76,7 @@ func mobileBackendDialer(lifetime context.Context, endpoint string) func(context
 
 // openMobileBackend opens one local NDJSON connection for this authenticated RCP peer.
 // Only a host-created hello is sent here. Mobile requests never enter the local connection.
-func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadWriteCloser, error)) (*mobileBackend, error) {
+func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadWriteCloser, error), authorization *v4ExecutionAuthorization) (*mobileBackend, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -96,13 +97,21 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 		ID      int    `json:"id"`
 		Method  string `json:"method"`
 		Params  struct {
-			Version    int    `json:"protocolVersion"`
-			ClientKind string `json:"clientKind"`
-			ClientName string `json:"clientName"`
+			Version       int                       `json:"protocolVersion"`
+			ClientKind    string                    `json:"clientKind"`
+			ClientName    string                    `json:"clientName"`
+			Features      []string                  `json:"features"`
+			Authorization *v4ExecutionAuthorization `json:"submissionAuthorization,omitempty"`
 		} `json:"params"`
 	}
 	hello.Version, hello.ID, hello.Method = "2.0", 1, "hello"
 	hello.Params.Version, hello.Params.ClientKind, hello.Params.ClientName = mobileBackendVersion, "other", "DimRemote"
+	hello.Params.Authorization = authorization
+	hello.Params.Features = []string{
+		"session.history.display.portable", mobileHistoryForwardFeature, mobileForkResolve,
+		"session.attach.approvalReplay", "session.attach.questions",
+		"session.model.update.expectedModel", mobileAuthorizedSubmitFeature,
+	}
 	if err := json.NewEncoder(conn).Encode(hello); err != nil {
 		return nil, err
 	}
@@ -135,14 +144,15 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 		modelQuery: slices.Contains(reply.Result.Features, mobileModelQuery),
 		mobileInput: canRead && slices.Contains(reply.Result.Features, "session.create") &&
 			slices.Contains(reply.Result.Features, "session.submit") && slices.Contains(reply.Result.Features, "session.input_lookup"),
-		features: reply.Result.Features,
-		iosInput: slices.Contains(reply.Result.Features, mobileIOSSubmitMethod),
+		features:      reply.Result.Features,
+		authorization: authorization,
+		iosInput:      authorization != nil && slices.Contains(reply.Result.Features, mobileAuthorizedSubmitFeature),
 	}, nil
 }
 
 func mobileBackendCanRead(features []string) bool {
 	for _, feature := range []string{
-		"session.history.mobile", "session.catalog", "session.catalog.sessionIds",
+		"session.history.display.portable", "session.catalog", "session.catalog.sessionIds",
 		"session.workspace.summaries", "session.attach.expectedCwd",
 	} {
 		if !slices.Contains(features, feature) {

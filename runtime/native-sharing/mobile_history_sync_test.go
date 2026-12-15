@@ -33,7 +33,7 @@ func TestMobileHistoryCheckpointSurvivesReconnectDuringEmptyPage(t *testing.T) {
 			return fmt.Sprintf(`{"sessions":[{"sessionId":"s","cwd":%q,"createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":true,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
 		case "session.attach":
 			return fmt.Sprintf(`{"sessionId":"s","cwd":%q,"defaultBranch":{"branchId":"real-branch","sequence":100}}`, workspace)
-		case "session.history.mobile":
+		case "session.history.display":
 			var params v4MobileHistoryParams
 			if err := json.Unmarshal(request.Params, &params); err != nil || params.v4MobileTarget != target {
 				t.Errorf("history used another target: %s", request.Params)
@@ -90,16 +90,16 @@ func TestMobileHistoryCheckpointSurvivesReconnectDuringEmptyPage(t *testing.T) {
 
 	reopened := inputTestBusiness(t, store, func(request mobileInputTestRequest) string {
 		var params v4MobileHistoryParams
-		if err := json.Unmarshal(request.Params, &params); err == nil && request.Method == "session.history.mobile" && params.v4MobileTarget == target {
+		if err := json.Unmarshal(request.Params, &params); err == nil && request.Method == "session.history.display" && params.v4MobileTarget == target {
 			switch {
 			case params.After != nil && *params.After == 124 && params.Through == nil:
 				return `{"items":[` + endText + `],"through":149,"nextAfter":149,"done":true,"historySource":"live_owner"}`
 			case params.After == nil && params.Through != nil && *params.Through == 149:
 				return `{"items":[` + startText + "," + endText + `],"through":149,"nextAfter":149,"done":true,"historySource":"live_owner"}`
 			case params.After != nil && *params.After == 149 && params.Through == nil:
-				return `{"items":[{"id":"user","sequence":150,"createAt":1720000000002,"kind":"user","text":["Next input"]}],"through":150,"nextAfter":150,"done":true,"historySource":"live_owner"}`
+				return `{"items":[{"id":"user","sequence":150,"createAt":1720000000002,"kind":"user","content":[{"type":"text","text":"Next input"}]}],"through":150,"nextAfter":150,"done":true,"historySource":"live_owner"}`
 			case params.After != nil && *params.After == 150 && params.Through == nil:
-				return `{"items":[{"id":"delete","sequence":151,"createAt":1720000000003,"kind":"input_removed","inputId":"user"},{"id":"replacement","sequence":152,"createAt":1720000000004,"kind":"user","text":["Edited input"]}],"through":152,"nextAfter":152,"done":true,"historySource":"live_owner"}`
+				return `{"items":[{"id":"delete","sequence":151,"createAt":1720000000003,"kind":"input_removed","inputId":"user"},{"id":"replacement","sequence":152,"createAt":1720000000004,"kind":"user","content":[{"type":"text","text":"Edited input"}]}],"through":152,"nextAfter":152,"done":true,"historySource":"live_owner"}`
 			}
 		}
 		t.Errorf("unexpected reconnect backend call: %s %s", request.Method, request.Params)

@@ -63,10 +63,9 @@ pub struct AccountView {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StoreExecutionIdentity {
-    pub owner: String,
-    pub issuer: String,
-    pub subject: String,
+pub struct ExecutionAuthorization {
+    pub provider_id: String,
+    pub claims: serde_json::Map<String, serde_json::Value>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -128,7 +127,7 @@ pub enum ManagedError {
     TokenMissing,
     RefreshRejected,
     PlanNotGranted,
-    StoreExecutionDenied,
+    ExecutionDenied,
     ResetDenied,
     Transient,
     ConfigError,
@@ -259,14 +258,14 @@ pub trait ManagedProvider: Send + Sync + 'static {
     ) -> ManagedFuture<WebSearchResponse>;
     fn catalog(&self, provider: &str, cancel: CancellationToken) -> ManagedFuture<ManagedCatalog>;
     fn credential(&self, provider: &str, model: &str) -> ManagedFuture<CredentialLease>;
-    fn authorize_store_execution<'a>(
+    fn authorize_execution<'a>(
         &'a self,
         _lease: &'a CredentialLease,
         _model: &'a str,
-        _identity: &'a StoreExecutionIdentity,
+        _authorization: &'a ExecutionAuthorization,
         _cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<(), ManagedError>> {
-        Box::pin(async { Err(ManagedError::StoreExecutionDenied) })
+        Box::pin(async { Err(ManagedError::ExecutionDenied) })
     }
     fn recover_rejected(&self, lease: &CredentialLease) -> ManagedFuture<CredentialLease>;
     fn finish_rejected(&self, lease: &CredentialLease) -> ManagedFuture<()>;
@@ -310,9 +309,9 @@ impl From<ManagedError> for ManagedProviderError {
                 "chatgpt_plan_not_granted",
                 "ChatGPT plan access was not granted. Allow plan usage in ChatGPT and sign in again.",
             ),
-            ManagedError::StoreExecutionDenied => (
+            ManagedError::ExecutionDenied => (
                 "execution_authorization_denied",
-                "The selected model is unavailable for this Store input",
+                "Execution of the selected model was not authorized",
             ),
             ManagedError::IdentityRejected => (
                 "account_identity_rejected",
@@ -694,20 +693,21 @@ impl ManagedProviders {
         Ok(lease)
     }
 
-    pub async fn authorize_store_execution(
+    pub async fn authorize_execution(
         &self,
         lease: &CredentialLease,
         actual: &ModelId,
-        identity: &StoreExecutionIdentity,
+        authorization: &ExecutionAuthorization,
         cancel: &CancellationToken,
     ) -> Result<(), ManagedProviderError> {
-        if actual.provider_id != "dimcode-api-oauth" || lease.target.as_ref() != Some(actual) {
-            return Err(ManagedError::StoreExecutionDenied.into());
+        if actual.provider_id != authorization.provider_id || lease.target.as_ref() != Some(actual)
+        {
+            return Err(ManagedError::ExecutionDenied.into());
         }
         let bound = self.issuer(lease, cancel)?;
         bound
             .provider
-            .authorize_store_execution(lease, &actual.model_id, identity, cancel.clone())
+            .authorize_execution(lease, &actual.model_id, authorization, cancel.clone())
             .await?;
         self.issuer(lease, cancel)?;
         Ok(())

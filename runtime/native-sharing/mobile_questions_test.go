@@ -75,7 +75,7 @@ func TestMobileQuestionsResumeAtTheirOwnCutoffAndAnswerTheOriginalCall(t *testin
 	buffer := func(event string) {
 		t.Helper()
 		params := json.RawMessage(`{"sessionId":"s","branchId":"real-branch","event":` + event + `}`)
-		if err := b.bufferNotice(mobileBackendMessage{Method: "session.mobile.event", Params: params}); err != nil {
+		if err := b.bufferNotice(mobileBackendMessage{Method: "session.transcript.event", Params: params}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -179,7 +179,7 @@ func TestMobileChildQuestionNoticesShareTheInventoryWithoutEnteringChat(t *testi
 	const tool = `{"id":"same-call","name":"ask_user","input":` + input + `}`
 	push := func(params string) {
 		t.Helper()
-		if err := b.bufferNotice(mobileBackendMessage{Method: "session.mobile.question", Params: json.RawMessage(params)}); err != nil {
+		if err := b.bufferNotice(mobileBackendMessage{Method: "session.question.changed", Params: json.RawMessage(params)}); err != nil {
 			t.Fatal(err)
 		}
 	}

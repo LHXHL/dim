@@ -131,16 +131,16 @@ func TestMobileSteerRecoversTheAcceptedInputOnTheOriginalBranch(t *testing.T) {
 					t.Fatalf("the same ID was reused with a different submission mode: %+v", queue)
 				}
 			}
-			if writes.Load() != 1 || lookups.Load() != 1 || store.projectedID(submittedID, v4MobileTarget{"s", "real-branch"}) != id || store.projectedID(submittedID, v4MobileTarget{"s", "other"}) != submittedID {
+			if writes.Load() != 1 || lookups.Load() != 1 {
 				t.Fatalf("unexpected native calls or input ID projection: writes=%d lookups=%d", writes.Load(), lookups.Load())
 			}
-			reopened.active.input = reopened.input
+
 			head := uint64(7)
 			reopened.active.history.through = &head
 			var notices []mobileNotification
 			for _, branch := range []string{"other", "real-branch", "real-branch"} {
-				wire := fmt.Sprintf(`{"sessionId":"s","branchId":%q,"event":{"kind":"steer_inserted","id":"consumed","inputId":"input-event","submissionId":%q,"sequence":8,"createAt":9}}`, branch, submittedID)
-				if err := reopened.bufferNotice(mobileBackendMessage{Method: "session.mobile.steer", Params: json.RawMessage(wire)}); err != nil {
+				wire := fmt.Sprintf(`{"sessionId":"s","branchId":%q,"event":{"kind":"steer_inserted","id":"consumed","inputId":"input-event","sequence":8,"createAt":9}}`, branch)
+				if err := reopened.bufferNotice(mobileBackendMessage{Method: "session.transcript.event", Params: json.RawMessage(wire)}); err != nil {
 					t.Fatal(err)
 				}
 				if err := reopened.flushNotices(func(notice mobileNotification) error {
@@ -155,5 +155,104 @@ func TestMobileSteerRecoversTheAcceptedInputOnTheOriginalBranch(t *testing.T) {
 				t.Fatalf("a duplicate or foreign consumption changed the original steer result: %+v", notices)
 			}
 		})
+	}
+}
+
+func TestMobileSteerHistoryRecoversOnlyForTheSubmittingGrant(t *testing.T) {
+	dir := t.TempDir()
+	owner := accountTicket{AccountID: "owner", ComputerID: "host", ClientDeviceID: "phone", AuthorizedClientID: "first", Generation: "1"}
+	peer := owner
+	peer.ClientDeviceID, peer.AuthorizedClientID = "other", "second"
+	repaired := owner
+	repaired.Generation = "2"
+	const clientID = "steer-before-restart"
+	const event = `{"kind":"user","id":"input-event","sequence":7,"createAt":8,"content":[{"type":"text","text":"continue"}]}`
+	target := v4MobileTarget{"s", "real-branch"}
+	messageID := mobileMessageID(target, "user", "input-event")
+	var writes, lookups atomic.Int32
+	submitted := make(chan string, 1)
+	first := inputTestBusiness(t, newMobileInputStore(dir, owner), func(request mobileInputTestRequest) string {
+		var input v4MobileSubmit
+		if request.Method != "session.submit" || json.Unmarshal(request.Params, &input) != nil || input.Mode != "steer" || input.UUID == "" || input.UUID == clientID || writes.Add(1) != 1 {
+			t.Errorf("unexpected submission: %s %s", request.Method, request.Params)
+			return ""
+		}
+		submitted <- input.UUID
+		return ""
+	})
+	first.controls = []string{mobileSteerCapability}
+	result := callMobileControl(t, first, "session.steer", fmt.Sprintf(`{"sessionId":"s","branchId":"real-branch","clientMessageId":%q,"message":"continue"}`, clientID))
+	if result.Error == nil || result.Error.Message != errMobileSteerUnknown.Error() || writes.Load() != 1 {
+		t.Fatalf("expected an unconfirmed steer: %+v", result)
+	}
+	nativeID := <-submitted
+	live := func(b *mobileBusiness, fact string, expected string) {
+		t.Helper()
+		wire := fmt.Sprintf(`{"sessionId":"s","branchId":"real-branch","event":%s}`, fact)
+		if err := b.bufferNotice(mobileBackendMessage{Method: "session.transcript.event", Params: json.RawMessage(wire)}); err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		err := b.flushNotices(func(notice mobileNotification) error {
+			count++
+			var id, client string
+			switch n := notice.Params.(type) {
+			case mobileUserNotice:
+				id, client = n.Message.ID, n.Message.ClientMessageID
+			case mobileSteerNotice:
+				id, client = n.MessageID, n.ClientMessageID
+			default:
+				t.Fatalf("unexpected notice: %+v", notice)
+			}
+			if id != messageID || client != expected {
+				t.Fatalf("wrong live identity: %+v", notice)
+			}
+			return nil
+		})
+		if err != nil || count != 1 {
+			t.Fatalf("expected one notice: %v %d", err, count)
+		}
+	}
+	head := uint64(6)
+	first.active.history.through = &head
+	live(first, event, "")
+	reconnect := func(ticket accountTicket, expected string) *mobileBusiness {
+		t.Helper()
+		b := inputTestBusiness(t, newMobileInputStore(dir, ticket), func(request mobileInputTestRequest) string {
+			switch request.Method {
+			case "session.catalog":
+				return fmt.Sprintf(`{"sessions":[{"sessionId":"s","cwd":%q,"createdAt":1,"updatedAt":2,"closed":false,"running":true,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, dir)
+			case "session.attach":
+				return fmt.Sprintf(`{"sessionId":"s","cwd":%q,"defaultBranch":{"branchId":"real-branch","sequence":7}}`, dir)
+			case "session.history.display":
+				return `{"items":[` + event + `],"through":7,"nextAfter":7,"done":true,"historySource":"live_owner","execution":"running"}`
+			case "session.input_lookup":
+				var lookup v4MobileInputLookup
+				if expected == "" || lookups.Add(1) != 1 || json.Unmarshal(request.Params, &lookup) != nil || lookup.UUID != nativeID || lookup.v4MobileTarget != target {
+					t.Errorf("unexpected receipt lookup: %s", request.Params)
+				}
+				return fmt.Sprintf(`{"status":"accepted","event":{"type":"input","name":"message","id":"input-event","data":{"submission_id":%q}}}`, nativeID)
+			default:
+				t.Errorf("unexpected recovery call: %s", request.Method)
+				return ""
+			}
+		})
+		b.controls = []string{mobileSteerCapability}
+		reply := callMobileControl(t, b, "session.load", `{"sessionId":"s"}`)
+		page, ok := reply.Result.(mobileLoadReply)
+		if !ok || len(page.Messages) != 1 || page.Messages[0].ID != messageID || page.Messages[0].ClientMessageID != expected {
+			t.Fatalf("grant %s/%s history: %+v", ticket.AuthorizedClientID, ticket.Generation, reply)
+		}
+		return b
+	}
+	other := reconnect(peer, "")
+	sender := reconnect(owner, clientID)
+	const inserted = `{"kind":"steer_inserted","inputId":"input-event","id":"consumed","sequence":8,"createAt":9}`
+	live(sender, inserted, clientID)
+	live(other, inserted, "")
+	reconnect(repaired, "")
+	reconnect(owner, clientID)
+	if writes.Load() != 1 || lookups.Load() != 1 {
+		t.Fatalf("writes=%d lookups=%d", writes.Load(), lookups.Load())
 	}
 }

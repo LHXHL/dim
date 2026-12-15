@@ -1,4 +1,3 @@
-use crate::mobile_projection::{MobileEvent, MobileFact};
 use crate::protocol::ForkAnchor;
 use dim_agent_capabilities::workspace_tools::background::unposted_filter;
 use dim_agent_runtime::{
@@ -83,12 +82,18 @@ pub(super) async fn message_cut(
     if id.is_empty() {
         return Err(unavailable());
     }
-    let row_filter = root_fact(QueryFilter::And {
-        conditions: vec![
-            in_field("kind", kind),
-            field(path, QueryComparison::Eq, id.clone().into()),
-        ],
-    });
+    let mut conditions = vec![
+        in_field("kind", kind),
+        field(path, QueryComparison::Eq, id.clone().into()),
+    ];
+    if matches!(anchor, ForkAnchor::User { .. }) {
+        conditions.push(QueryFilter::Not {
+            condition: Box::new(QueryFilter::Exists {
+                condition: Box::new(input_relation(&["input/deleted"])),
+            }),
+        });
+    }
+    let row_filter = root_fact(QueryFilter::And { conditions });
     let first = read_one(
         line,
         TimelineQueryScope::Branch,
@@ -99,10 +104,11 @@ pub(super) async fn message_cut(
     .await?
     .ok_or_else(unavailable)?;
     if let EventKind::InputMessage(input) = &first.kind {
-        if !matches!(
-            MobileEvent::portable_user(input),
-            Some(MobileFact::User { .. })
-        ) {
+        if !input
+            .user
+            .as_ref()
+            .is_some_and(|user| user.has_operator_content())
+        {
             return Err(unavailable());
         }
         return first.sequence.checked_sub(1).ok_or_else(unavailable);
@@ -120,11 +126,6 @@ pub(super) async fn message_cut(
     } else {
         first.clone()
     };
-    if [&first, &last].into_iter().any(|event| {
-        MobileEvent::new(event).is_none_or(|view| matches!(view.fact, MobileFact::Incomplete))
-    }) {
-        return Err(unavailable());
-    }
     let turn_id = match &last.kind {
         EventKind::Text(data) | EventKind::Thinking(data) => &data.turn_id,
         EventKind::ToolUse(data) => &data.turn_id,

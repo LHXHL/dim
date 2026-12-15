@@ -111,7 +111,7 @@ func TestMobileArtifactIsUpsertedWhenOnlyTurnEndArrivesAfterTheCheckpoint(t *tes
 	text := fmt.Sprintf(`{"id":"text","sequence":2,"createAt":%d,"kind":"text","requestId":"assistant","delta":"[PDF](outputs/result.pdf)"}`, ts)
 	end := fmt.Sprintf(`{"id":"end","sequence":3,"createAt":%d,"kind":"turn_end","turnId":"turn"}`, ts+1)
 	b := inputTestBusiness(t, mobileInputStore{}, func(request mobileInputTestRequest) string {
-		if request.Method != "session.history.mobile" {
+		if request.Method != "session.history.display" {
 			t.Errorf("unexpected method %s", request.Method)
 			return ""
 		}

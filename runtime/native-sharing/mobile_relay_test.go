@@ -49,7 +49,7 @@ func TestAccountRelayAddressUsesTicketScheme(t *testing.T) {
 }
 
 func TestMobileRelayTicketHandshake(t *testing.T) {
-	for _, name := range []string{"paired", iosStorePolicy, "ineligible after hello", "incomplete restricted App Server", "other key", "invalid encryption", "non-ping first request", "revoked", "incompatible App Server", "re-paired during hello", "cancelled during final authorization"} {
+	for _, name := range []string{"paired", iosStorePolicy, "ineligible before hello", "incomplete restricted App Server", "other key", "invalid encryption", "non-ping first request", "revoked", "incompatible App Server", "re-paired during hello", "cancelled during final authorization"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -78,20 +78,22 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				t.Fatal(err)
 			}
 			ticket := accountTicket{ID: "fixed-mobile-ticket", AccountID: "owner", ComputerID: "computer", AuthorizedClientID: "grant", ClientDeviceID: "installation", Generation: "g2", ClientKey: phone.PublicKey().Bytes(), HostKey: host.PublicKey().Bytes(), Relay: "ws" + strings.TrimPrefix(server.URL, "http") + "/relay", ExpiresAt: time.Now().Add(5 * time.Second)}
-			restricted := knownIOSPolicy(name) || name == "ineligible after hello" || name == "incomplete restricted App Server"
+			restricted := knownIOSPolicy(name) || name == "ineligible before hello" || name == "incomplete restricted App Server"
+			source := ordinarySource
 			var checkPolicy mobilePolicyCheck
 			var policyRevoked atomic.Bool
 			if restricted {
+				source = restrictedSource
 				policy := name
 				if !knownIOSPolicy(policy) {
 					policy = iosStorePolicy
 				}
 				ticket.ClientPolicy = &accountIOSPolicy{Name: policy, Issuer: "https://accounts.example.test", Subject: "owner"}
 				checkPolicy = func(context.Context) (accountIOSEligibility, error) {
-					if name == "ineligible after hello" || policyRevoked.Load() {
+					if name == "ineligible before hello" || policyRevoked.Load() {
 						return accountIOSEligibility{}, errIOSMobilePolicy
 					}
-					return accountIOSEligibility{ProviderID: "dimcode-api-oauth", AllowedModels: []string{"m1"}}, nil
+					return accountIOSEligibility{Owner: "fixture", ClientPolicy: *ticket.ClientPolicy, ProviderID: "dimcode-api-oauth", AllowedModels: []string{"m1"}}, nil
 				}
 			}
 			paired := name == "paired" || knownIOSPolicy(name)
@@ -181,7 +183,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					return nil
 				}, func(open context.Context) (*mobileRelayBusiness, error) {
 					opened, err := plugin.Open(open, mobilePluginOpen{
-						AdmissionID: "fixture", AccountID: ticket.AccountID, ComputerID: ticket.ComputerID,
+						AdmissionID: "fixture", Source: source, AccountID: ticket.AccountID, ComputerID: ticket.ComputerID,
 						DeviceID: ticket.ClientDeviceID, GrantID: ticket.AuthorizedClientID, Generation: ticket.Generation,
 					})
 					if err != nil {
@@ -399,10 +401,10 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			case "paired", iosStorePolicy, "re-paired during hello", "cancelled during final authorization":
 				wantOpened = 1
 				wantChecked = 2
-			case "incompatible App Server", "ineligible after hello", "incomplete restricted App Server":
+			case "incompatible App Server", "incomplete restricted App Server":
 				wantOpened = 1
 				wantChecked = 1
-			case "revoked":
+			case "revoked", "ineligible before hello":
 				wantChecked = 1
 			}
 			if checked.Load() != wantChecked || opened.Load() != wantOpened || (promoted.Load() == 1) != paired {
@@ -439,18 +441,24 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 		ID     int
 		Method string
 		Params struct {
-			ProtocolVersion int
-			ClientKind      string
+			ProtocolVersion         int
+			ClientKind              string
+			SubmissionAuthorization *v4ExecutionAuthorization
 		}
 	}
 	if err := decoder.Decode(&hello); err != nil || hello.ID != 1 || hello.Method != "hello" || hello.Params.ProtocolVersion != 4 || hello.Params.ClientKind != "other" {
 		closed <- errors.New("expected a separate App Server v4 hello")
 		return
 	}
+	if name == iosStorePolicy && (hello.Params.SubmissionAuthorization == nil || hello.Params.SubmissionAuthorization.Claims.ClientPolicy.Name != iosStorePolicy) ||
+		name == "paired" && hello.Params.SubmissionAuthorization != nil {
+		closed <- errors.New("local connection did not match the approved policy")
+		return
+	}
 	duringHello()
 	reply := `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"local","features":["provider.models.query"]}}`
-	if knownIOSPolicy(name) || name == "ineligible after hello" {
-		reply = strings.Replace(reply, `["provider.models.query"]`, `["provider.models.query","session.history.mobile","session.catalog","session.catalog.sessionIds","session.workspace.summaries","session.attach.expectedCwd"]`, 1)
+	if knownIOSPolicy(name) {
+		reply = strings.Replace(reply, `["provider.models.query"]`, `["provider.models.query","session.history.display.portable","session.catalog","session.catalog.sessionIds","session.workspace.summaries","session.attach.expectedCwd"]`, 1)
 	}
 	if name == iosStorePolicy {
 		reply = strings.Replace(reply, `"session.attach.expectedCwd"]`, `"session.attach.expectedCwd","session.create","session.submit","session.input_lookup"]`, 1)
@@ -507,7 +515,7 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 }
 
 func TestMobileReadCapabilitiesRequireTheFullNativeReadContract(t *testing.T) {
-	features := []string{"session.history.mobile", "session.catalog", "session.catalog.sessionIds", "session.workspace.summaries", "session.attach.expectedCwd"}
+	features := []string{"session.history.display.portable", "session.catalog", "session.catalog.sessionIds", "session.workspace.summaries", "session.attach.expectedCwd"}
 	for i, missing := range features {
 		t.Run(missing, func(t *testing.T) {
 			partial := append(append([]string{}, features[:i]...), features[i+1:]...)
@@ -555,7 +563,7 @@ func TestMobileCancelledOpenReleasesLateConnection(t *testing.T) {
 	}
 	defer plugin.shutdown(t.Context())
 	decoder := json.NewDecoder(bridge)
-	request := mobilePluginOpen{AccountID: "account", ComputerID: "host", DeviceID: "phone", GrantID: "grant", Generation: "g1"}
+	request := mobilePluginOpen{Source: ordinarySource, AccountID: "account", ComputerID: "host", DeviceID: "phone", GrantID: "grant", Generation: "g1"}
 	open, cancel := context.WithCancel(ctx)
 	defer cancel()
 	failed := make(chan error, 1)

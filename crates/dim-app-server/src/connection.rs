@@ -466,6 +466,7 @@ pub(crate) struct Connection {
     pub(crate) id: String,
     pub(crate) version: OnceLock<u32>,
     pub(crate) features: OnceLock<Vec<String>>,
+    submission_authorization: OnceLock<crate::managed_provider::ExecutionAuthorization>,
     pub(crate) instance: OnceLock<String>,
     client: OnceLock<ClientIdentity>,
     pub(crate) entry: Entry,
@@ -645,6 +646,7 @@ impl Connection {
             id: uuid::Uuid::new_v4().to_string(),
             version: OnceLock::new(),
             features: OnceLock::new(),
+            submission_authorization: OnceLock::new(),
             instance: OnceLock::new(),
             client: OnceLock::new(),
             entry,
@@ -880,19 +882,6 @@ impl Connection {
                                             if self.hub.config().product_home.is_some() {
                                                 features
                                                     .push("session.create.clearModelPreferences");
-                                                if self.entry == Entry::Local
-                                                    && params.protocol_version == 4
-                                                {
-                                                    use crate::protocol::{
-                                                        STORE_SUBMIT_ATTACHMENTS_FEATURE,
-                                                        STORE_SUBMIT_METHOD,
-                                                    };
-                                                    features.extend([
-                                                        "session.model.update.expectedModel",
-                                                        STORE_SUBMIT_METHOD,
-                                                        STORE_SUBMIT_ATTACHMENTS_FEATURE,
-                                                    ]);
-                                                }
                                             }
                                             if self.hub.config().database_path.is_some()
                                                 && self.hub.config().product_home.is_some()
@@ -934,17 +923,35 @@ impl Connection {
                                                         .push("session.history.display.transcript");
                                                     features
                                                         .push("session.history.display.entries");
-                                                    if local && params.protocol_version == 4 {
-                                                        features.push("session.history.mobile");
-                                                        features.push("session.fork.resolve");
-                                                        features
-                                                            .push("session.history.mobile.forward");
-                                                        features.push(
-                                                            "session.attach.mobile.approvals",
-                                                        );
-                                                        features.push(
-                                                            "session.attach.mobile.questions",
-                                                        );
+                                                }
+                                            }
+                                            if local && params.protocol_version == 4 {
+                                                let config = self.hub.config();
+                                                let stored = config.database_path.is_some();
+                                                let product = config.product_home.is_some();
+                                                for (name, available) in [
+                                                    ("session.model.update.expectedModel", product),
+                                                    (
+                                                        "session.submit.authorization",
+                                                        product
+                                                            && config.managed_provider.is_some(),
+                                                    ),
+                                                    ("session.history.display.portable", stored),
+                                                    (
+                                                        "session.history.display.portable.forward",
+                                                        stored,
+                                                    ),
+                                                    ("session.fork.resolve", stored),
+                                                    ("session.attach.approvalReplay", true),
+                                                    ("session.attach.questions", true),
+                                                ] {
+                                                    if available
+                                                        && params
+                                                            .features
+                                                            .iter()
+                                                            .any(|feature| feature == name)
+                                                    {
+                                                        features.push(name);
                                                     }
                                                 }
                                             }
@@ -1005,6 +1012,9 @@ impl Connection {
                         self.version
                             .set(params.protocol_version)
                             .expect("first handshake");
+                        if let Some(binding) = params.submission_authorization {
+                            assert!(self.submission_authorization.set(binding).is_ok());
+                        }
                         self.features.set(params.features).expect("first handshake");
                         hello = true;
                     }
@@ -1552,12 +1562,17 @@ impl Connection {
         }
         if matches!(
             call,
-            Call::HistoryDisplay(_, crate::protocol::DisplayOptions { mobile: true, .. })
-                | Call::Attach(Attach { mobile: true, .. })
+            Call::HistoryDisplay(
+                _,
+                crate::protocol::DisplayOptions {
+                    portable_bytes: Some(_),
+                    ..
+                }
+            ) | Call::Attach(Attach { portable: true, .. })
         ) && (self.protocol_version() != 4 || self.entry != Entry::Local)
         {
             return Err(RpcError::invalid(
-                "Mobile projection requires a local v4 connection",
+                "Portable transcripts require a local v4 connection",
             ));
         }
         if self.protocol_version() < 3
@@ -1607,16 +1622,22 @@ impl Connection {
             ));
         }
         let (session_id, branch) = match call {
-            Call::Submit(p, identity) => {
-                if identity.is_some()
+            Call::Submit(p) => {
+                if self.submission_authorization.get() != p.authorization.as_ref() {
+                    return Err(RpcError::invalid(
+                        "Submission authorization does not match this connection",
+                    ));
+                }
+                if p.authorization.is_some()
                     && (self.entry != Entry::Local
                         || self.protocol_version() != 4
-                        || rpc.config.product_home.is_none())
+                        || rpc.config.product_home.is_none()
+                        || rpc.config.managed_provider.is_none())
                 {
                     return Err(RpcError::app(
                         -32601,
                         "unknown_method",
-                        "Store submission requires a local v4 product connection",
+                        "Execution authorization requires a local v4 product connection",
                     ));
                 }
                 if p.submission_id.is_some() && self.protocol_version() < 3 {
@@ -4329,7 +4350,7 @@ impl RpcService {
             return Some(connection.ui(call).await);
         }
         let session_id = match &call {
-            Call::Submit(p, _) => Some(&p.session_id),
+            Call::Submit(p) => Some(&p.session_id),
             Call::InputLookup(p) => Some(&p.session_id),
             Call::History(p) | Call::HistoryDisplay(p, ..) => Some(&p.session_id),
             Call::HistoryDetail(p) => Some(&p.session_id),
@@ -4769,7 +4790,7 @@ impl RpcService {
                 }
                 Ok(Reply::empty())
             }
-            Call::Submit(params, identity) => connection.submit(self, params, identity).await,
+            Call::Submit(params) => connection.submit(self, params).await,
             Call::InputLookup(params) => connection.input_lookup(self, params).await,
             Call::History(params) => {
                 connection

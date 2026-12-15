@@ -255,17 +255,18 @@ async fn a_client_answers_a_waiting_question_through_rpc() {
     let server = launch_questions(&store).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let sid = session(&mut client, true).await;
-    let mut mobile = Client::new_version(&server, false, 4).await;
+    let mut mobile =
+        Client::new_version_offering(&server, false, 4, &["session.attach.questions"]).await;
     assert!(
         mobile
             .features
             .as_array()
             .unwrap()
-            .contains(&json!("session.attach.mobile.questions"))
+            .contains(&json!("session.attach.questions"))
     );
     assert_ok(
         &mobile
-            .rpc("session.attach", json!({"sessionId":sid,"mobile":true}))
+            .rpc("session.attach", json!({"sessionId":sid,"portable":true}))
             .await,
     );
     let methods = client
@@ -302,7 +303,7 @@ async fn a_client_answers_a_waiting_question_through_rpc() {
     let request_id = request(&asked);
     let call_sequence = asked["event"]["sequence"].as_u64().unwrap();
     loop {
-        let notice = mobile.notice("session.mobile.event").await;
+        let notice = mobile.notice("session.transcript.event").await;
         let event = &notice["params"]["event"];
         assert_ne!(event["kind"], "incomplete", "{event}");
         if event["sequence"] == call_sequence {
@@ -487,7 +488,7 @@ async fn a_client_answers_a_waiting_question_through_rpc() {
         })
     );
     loop {
-        let notice = mobile.notice("session.mobile.event").await;
+        let notice = mobile.notice("session.transcript.event").await;
         let event = &notice["params"]["event"];
         assert_ne!(event["kind"], "incomplete", "{event}");
         if event["kind"] == "tool_results" {
@@ -504,6 +505,24 @@ async fn a_client_answers_a_waiting_question_through_rpc() {
         &client
             .rpc("session.idle", json!({"sessionId":sid,"branchId":"main"}))
             .await,
+    );
+    let history = mobile
+        .rpc(
+            "session.history.display",
+            json!({"sessionId":sid,"branchId":"main","portableBytes":524288}),
+        )
+        .await;
+    assert_ok(&history);
+    assert!(
+        history["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "tool_results"
+                && item["callEventId"] == asked["event"]["id"]
+                && item["results"][0]["structuredContent"]
+                    == data["results"][0]["result"]["structuredContent"]),
+        "{history}"
     );
     let ended = client
         .rpc(
@@ -714,7 +733,7 @@ async fn mobile_child_questions_replay_and_settle_on_the_original_batch() {
     assert_ok(&created);
     let sid = created["result"]["sessionId"].as_str().unwrap();
     let mut mobile = Client::new_version(&server, false, 4).await;
-    let attach = json!({"sessionId":sid,"mobile":true});
+    let attach = json!({"sessionId":sid,"portable":true});
     assert_ok(&mobile.rpc("session.attach", attach.clone()).await);
     let code = r#"const answer = await tools.call("ask_user", {questions:[{question:"Pick a label",options:[{label:"A"},{label:"B"}]}]}); return answer.structuredContent.answers[0].selected[0];"#;
     submit(
@@ -724,7 +743,7 @@ async fn mobile_child_questions_replay_and_settle_on_the_original_batch() {
     )
     .await;
 
-    let requested = mobile.notice("session.mobile.question").await;
+    let requested = mobile.notice("session.question.changed").await;
     let asked = &requested["params"];
     assert_eq!(asked["kind"], "requested");
     assert_eq!(asked["sessionId"], sid);
@@ -760,7 +779,7 @@ async fn mobile_child_questions_replay_and_settle_on_the_original_batch() {
         .await;
     assert_ok(&answered);
     for client in [&mut mobile, &mut reconnected] {
-        let ended = client.notice("session.mobile.question").await;
+        let ended = client.notice("session.question.changed").await;
         let terminal = &ended["params"];
         assert_eq!(terminal["kind"], "settled");
         assert_eq!(terminal["sessionId"], sid);
@@ -776,7 +795,10 @@ async fn mobile_child_questions_replay_and_settle_on_the_original_batch() {
     assert_eq!(pending["result"]["batches"], json!([]));
     assert_ok(&desktop.rpc("session.idle", pending_params.clone()).await);
     let history = reconnected
-        .rpc("session.history.mobile", pending_params)
+        .rpc(
+            "session.history.display",
+            json!({"portableBytes":524288,"sessionId":sid,"branchId":"main"}),
+        )
         .await;
     assert_ok(&history);
     let items = history["result"]["items"].as_array().unwrap();

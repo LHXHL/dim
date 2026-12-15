@@ -354,7 +354,7 @@ struct Forward {
     session_id: String,
     generation: u64,
     display: bool,
-    mobile: bool,
+    portable: bool,
     ended: AtomicBool,
     watched: Arc<Mutex<HashSet<String>>>,
     signals: mpsc::UnboundedSender<Signal>,
@@ -449,8 +449,8 @@ impl Forward {
                     if version >= 2 && !self.watched.lock().expect("watched").contains(branch_id) {
                         let _ = self.signals.send(Signal::Branch(branch_id.clone()));
                     }
-                    if self.mobile
-                        && let Some(question) = crate::mobile_projection::MobileQuestionNotice::new(
+                    if self.portable
+                        && let Some(question) = crate::transcript::PortableQuestionNotice::new(
                             &self.session_id,
                             branch_id,
                             event,
@@ -459,19 +459,19 @@ impl Forward {
                         connection.notify(
                             &self.session_id,
                             self.generation,
-                            Notification::MobileQuestion(question),
+                            Notification::PortableQuestion(question),
                         );
                         return;
                     }
-                    let mobile_history = self.mobile
+                    let portable_history = self.portable
                         && !matches!(
                             &event.kind,
                             EventKind::ApprovalRequest(_)
                                 | EventKind::ApprovalCancelled(_)
                                 | EventKind::ApprovalRespond(_)
                         );
-                    let notice = if mobile_history {
-                        crate::mobile_projection::MobileEvent::project(event, |query| async {
+                    let notice = if portable_history {
+                        crate::transcript::PortableEvent::project(event, |query| async {
                             let line = connection
                                 .hub
                                 .with_rpc(|rpc| rpc.index.line(&self.session_id, branch_id))?
@@ -480,23 +480,14 @@ impl Forward {
                         })
                         .await
                         .unwrap_or_else(|_| {
-                            Some(crate::mobile_projection::MobileEvent::incomplete(event))
+                            Some(crate::transcript::PortableEvent::incomplete(event))
                         })
                         .map(|event| {
-                            let steer = matches!(
-                                &event.fact,
-                                crate::mobile_projection::MobileFact::SteerInserted { .. }
-                            );
-                            let notice = crate::mobile_projection::MobileNotice {
+                            Notification::PortableEvent(crate::transcript::PortableNotice {
                                 session_id: self.session_id.clone(),
                                 branch_id: branch_id.clone(),
                                 event,
-                            };
-                            if steer {
-                                Notification::MobileSteer(notice)
-                            } else {
-                                Notification::MobileEvent(notice)
-                            }
+                            })
                         })
                     } else {
                         let identities = (version >= 3
@@ -929,7 +920,7 @@ impl Connection {
             session_id: session_id.clone(),
             generation,
             display: params.display,
-            mobile: params.mobile,
+            portable: params.portable,
             ended: AtomicBool::new(false),
             watched: watched.clone(),
             signals,
@@ -1104,7 +1095,7 @@ impl Connection {
                 ..record_info
             };
             let reply = AttachResult {
-                mobile_approval_replay: params.mobile,
+                approval_replay: params.portable,
                 session: record,
                 default_branch: record_default,
                 turn_id,
@@ -1133,11 +1124,11 @@ impl Connection {
         drop(admitted);
         drop(scoped_admission);
         forward.release(pending_notices, &pending_ids).await;
-        if params.mobile {
+        if params.portable {
             self.notify(
                 &session_id,
                 generation,
-                Notification::MobileApprovalsReady {
+                Notification::ApprovalReplayComplete {
                     session_id: session_id.clone(),
                 },
             );

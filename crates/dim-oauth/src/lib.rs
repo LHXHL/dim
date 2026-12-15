@@ -13,8 +13,8 @@ use dim_agent_capabilities::file_storage::FileStorage;
 use dim_agent_runtime::{Names, register_part};
 use dim_app_server::{
     managed_provider::{
-        AccountSnapshot, CredentialLease, LeaseOwner, ManagedCatalog, ManagedError, ManagedFuture,
-        ManagedProvider, ManagedProviderRow, ProviderDescriptor, StoreExecutionIdentity,
+        AccountSnapshot, CredentialLease, ExecutionAuthorization, LeaseOwner, ManagedCatalog,
+        ManagedError, ManagedFuture, ManagedProvider, ManagedProviderRow, ProviderDescriptor,
         SubscriptionExpiration, WebSearchHit, WebSearchRequest, WebSearchResponse,
         management::{
             ApplyReset, BrowserLogin, BrowserLoginBegin, DeviceLogin, LoginBegin, LoginState,
@@ -1364,11 +1364,11 @@ impl ManagedProvider for DimOAuth {
         let (provider, model) = (provider.to_owned(), model.to_owned());
         self.owned(|inner| inner.credential(provider, model))
     }
-    fn authorize_store_execution<'a>(
+    fn authorize_execution<'a>(
         &'a self,
         lease: &'a CredentialLease,
         model: &'a str,
-        identity: &'a StoreExecutionIdentity,
+        identity: &'a ExecutionAuthorization,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {

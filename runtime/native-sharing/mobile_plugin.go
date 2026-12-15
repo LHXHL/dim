@@ -31,15 +31,23 @@ type mobileAdmissionService struct {
 	Check func(context.Context, mobileAdmissionRequest) (mobileAdmissionReply, error)
 }
 
+type mobileSource string
+
+const (
+	ordinarySource   mobileSource = "ordinary"
+	restrictedSource mobileSource = "restricted"
+)
+
 type mobilePluginOpen struct {
-	AdmissionID string   `json:"admissionId"`
-	AccountID   string   `json:"accountId"`
-	ComputerID  string   `json:"computerId"`
-	DeviceID    string   `json:"deviceId"`
-	GrantID     string   `json:"grantId"`
-	Generation  string   `json:"generation"`
-	Input       bool     `json:"input"`
-	Controls    []string `json:"controls,omitempty"`
+	AdmissionID string       `json:"admissionId"`
+	AccountID   string       `json:"accountId"`
+	ComputerID  string       `json:"computerId"`
+	DeviceID    string       `json:"deviceId"`
+	GrantID     string       `json:"grantId"`
+	Source      mobileSource `json:"source"`
+	Generation  string       `json:"generation"`
+	Input       bool         `json:"input"`
+	Controls    []string     `json:"controls,omitempty"`
 }
 
 type mobilePluginConnectionID struct {
@@ -115,13 +123,19 @@ func (p *mobilePlugin) Open(ctx context.Context, request mobilePluginOpen) (mobi
 	check := func(ctx context.Context, write bool) (mobileAdmissionReply, error) {
 		return p.admission.Check(ctx, mobileAdmissionRequest{request.AdmissionID, write})
 	}
-	backend, err := openMobileBackend(ctx, p.dial)
+	approved, err := check(ctx, false)
 	if err != nil {
 		return opened, err
 	}
-	approved, err := check(ctx, false)
+	expected := ordinarySource
+	if approved.Eligibility != nil {
+		expected = restrictedSource
+	}
+	if request.Source != expected {
+		return opened, errIOSMobilePolicy
+	}
+	backend, err := openMobileBackend(ctx, p.dial, approved.Eligibility.authorization())
 	if err != nil {
-		_ = backend.conn.Close()
 		return opened, err
 	}
 	if approved.Eligibility != nil && (!backend.mobileRead || !backend.modelQuery) {
@@ -243,7 +257,8 @@ func (c *mobilePluginConnection) run(business *mobileBusiness, check func(contex
 		ctx, cancel := context.WithTimeout(c.ctx, accountCheckTimeout)
 		defer cancel()
 		admitted, err := check(ctx, false)
-		if err != nil || (admitted.Eligibility == nil) != (business.eligibility == nil) {
+		if err != nil || admitted.Eligibility == nil || admitted.Eligibility.Owner != business.eligibility.Owner ||
+			admitted.Eligibility.ProviderID != business.eligibility.ProviderID || admitted.Eligibility.ClientPolicy != business.eligibility.ClientPolicy {
 			return false
 		}
 		business.eligibility = admitted.Eligibility

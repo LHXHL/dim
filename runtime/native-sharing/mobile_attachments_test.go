@@ -60,10 +60,6 @@ func checkMobileAttachmentRecovery(t *testing.T, policy *accountIOSPolicy) {
 	expectReceipt := fmt.Sprintf(`{"status":"accepted","event":{"id":"written","type":"input","name":"message","data":{"submission_id":%q}}}`, nativeID)
 	authorizedReceipt := strings.Replace(expectReceipt, `"status":"accepted"`, `"status":"accepted","executionAuthorized":true`, 1)
 	var authorized atomic.Bool
-	dispatch := "session.submit"
-	if policy != nil {
-		dispatch = mobileIOSSubmitMethod
-	}
 	handle := func(request mobileInputTestRequest) string {
 		if request.Method == "session.methods" {
 			return attachmentMethods(t, request, "s")
@@ -86,16 +82,16 @@ func checkMobileAttachmentRecovery(t *testing.T, policy *accountIOSPolicy) {
 			}
 			return expectReceipt
 		}
-		var input v4MobileStoreSubmit
-		if request.Method != dispatch || json.Unmarshal(request.Params, &input) != nil ||
+		var input v4MobileSubmit
+		if request.Method != "session.submit" || json.Unmarshal(request.Params, &input) != nil ||
 			input.SessionID != "s" || input.BranchID != "real-branch" || input.UUID != nativeID ||
-			input.Text != "" || input.User == nil || len(input.User.Content) != 1 ||
+			(policy == nil) != (input.Authorization == nil) || input.Text != "" || input.User == nil || len(input.User.Content) != 1 ||
 			input.User.Content[0].Source == nil || input.User.Content[0].Source.FileID != "native-image" {
 			t.Errorf("unexpected native input: %s %s", request.Method, request.Params)
 			return ""
 		}
-		if policy != nil && (input.Identity.Owner != "credential/1" || input.Identity.Issuer != policy.Issuer || input.Identity.Subject != policy.Subject) {
-			t.Errorf("Store attachment lost its execution authority: %+v", input.Identity)
+		if policy != nil && (input.Authorization == nil || input.Authorization.ProviderID != "dimcode-api-oauth" || input.Mode != "queue" || input.Authorization.Claims.Owner != "credential/1" || input.Authorization.Claims.ClientPolicy.Issuer != policy.Issuer || input.Authorization.Claims.ClientPolicy.Subject != policy.Subject) {
+			t.Errorf("Store attachment lost its execution authority: %+v", input.Authorization)
 			return ""
 		}
 		if attempts.Add(1) == 1 {
@@ -108,7 +104,7 @@ func checkMobileAttachmentRecovery(t *testing.T, policy *accountIOSPolicy) {
 		b := inputTestBusiness(t, newMobileInputStore(dir, ticket), handle)
 		b.attachments = &mobileAttachmentStore{dir}
 		if policy != nil {
-			b.eligibility = &accountIOSEligibility{Owner: "credential/1", ClientPolicy: *policy}
+			b.eligibility = &accountIOSEligibility{ProviderID: "dimcode-api-oauth", Owner: "credential/1", ClientPolicy: *policy}
 		}
 		b.fileImport = func(_ context.Context, header mobileNativeUploadHeader, input io.Reader, _ func(context.Context) error) (mobileNativeFile, bool, error) {
 			got, err := io.ReadAll(input)
@@ -342,7 +338,7 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 				return ""
 			}
 			return fmt.Sprintf(`{"sessionId":"new","cwd":%q,"defaultBranch":{"branchId":"main","sequence":0}}`, child)
-		case "session.history.mobile":
+		case "session.history.display":
 			return `{"items":[],"through":0,"nextAfter":0,"done":true,"historySource":"live_owner","execution":"idle"}`
 		case "session.input_lookup":
 			if interruption != "session.submit" || submitted.Load() != 0 {

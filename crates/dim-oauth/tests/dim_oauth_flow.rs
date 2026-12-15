@@ -21,8 +21,8 @@ use dim_agent_types::{
 use dim_app_server::{
     RunningServer, ServerConfig,
     managed_provider::{
-        AccountSnapshot, ManagedError, ManagedModel, ManagedProvider, ManagedProviderBinding,
-        ManagedProviders, ManagedProvidersPlugin, StoreExecutionIdentity,
+        AccountSnapshot, ExecutionAuthorization, ManagedError, ManagedModel, ManagedProvider,
+        ManagedProviderBinding, ManagedProviders, ManagedProvidersPlugin,
         management::{
             BrowserLoginBegin, LoginBegin, LoginState, ManagedBrowserLoginComplete,
             ManagedLoginAttempt,
@@ -159,11 +159,14 @@ async fn store_execution_requires_the_current_account_and_exact_leased_model() {
     let Process { root, providers } = process(&home).await;
     let account = login(&providers, &fixture.base).await;
     let view = account.account.unwrap();
-    let identity = StoreExecutionIdentity {
-        owner: format!("{}/{}", account.credential_epoch, account.generation),
-        issuer: view.issuer,
-        subject: view.subject,
-    };
+    let identity: ExecutionAuthorization = serde_json::from_value(json!({
+        "providerId": PROVIDER,
+        "claims": {
+            "owner": format!("{}/{}", account.credential_epoch, account.generation),
+            "clientPolicy": {"name":"ios_store_v1","issuer":view.issuer,"subject":view.subject},
+        }
+    }))
+    .unwrap();
     let target = ModelId {
         provider_id: PROVIDER.into(),
         model_id: "fixture-model".into(),
@@ -181,8 +184,21 @@ async fn store_execution_requires_the_current_account_and_exact_leased_model() {
         .credential(PROVIDER, &other_model.model_id, &cancel)
         .await
         .unwrap();
-    let verify =
-        |lease, model| providers.authorize_store_execution(lease, model, &identity, &cancel);
+    let verify = |lease, model| providers.authorize_execution(lease, model, &identity, &cancel);
+    let mut mismatched = identity.clone();
+    mismatched.provider_id = "another-provider".into();
+    let mut invalid = identity.clone();
+    invalid.claims["clientPolicy"]["name"] = json!("unrecognized");
+    for authorization in [mismatched, invalid] {
+        assert_eq!(
+            providers
+                .authorize_execution(&lease, &target, &authorization, &cancel)
+                .await
+                .unwrap_err()
+                .code,
+            "execution_authorization_denied"
+        );
+    }
     let denied = verify(&lease, &other_model).await.unwrap_err();
     assert_eq!(denied.code, "execution_authorization_denied");
     assert_eq!(fixture.service.calls("GET Store eligibility"), 0);
@@ -294,12 +310,12 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
     let (server, providers) = store_server(&home, model.clone()).await;
     let account = login(&providers, &fixture.base).await;
     let mut native = client_for(&server).await;
-    let mut mobile = client_for(&server).await;
+
     assert!(
-        mobile
+        !native
             .features()
             .iter()
-            .any(|feature| feature == "session.submit.store")
+            .any(|feature| feature == "session.submit.authorization")
     );
     native
         .rpc("provider.refresh", json!({"providerId": PROVIDER}))
@@ -318,20 +334,25 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
     let id = created["sessionId"].as_str().unwrap();
     let target =
         |submission: &str| json!({"sessionId": id, "branchId":"main", "submissionId": submission});
+    let authorization = json!({
+        "providerId": PROVIDER,
+        "claims":{
+            "owner": format!("{}/{}", account.credential_epoch, account.generation),
+            "clientPolicy":{"name":"ios_store_v1","issuer":fixture.base,"subject":"fixture-subject"},
+        }
+    });
+    let mut mobile = restricted_client(&server, &authorization).await;
     let submit = |submission: &str, text: &str| {
         let mut params = target(submission);
         params["text"] = json!(text);
-        params["identity"] = json!({
-            "owner": format!("{}/{}", account.credential_epoch, account.generation),
-            "issuer": fixture.base,
-            "subject": "fixture-subject",
-        });
+        params["mode"] = json!("queue");
+        params["authorization"] = authorization.clone();
         params
     };
     let select = |name: &str| json!({"sessionId": id,"branchId":"main","providerId":PROVIDER,"modelId":name});
     let branch = json!({"sessionId": id,"branchId":"main"});
     let forward_history = |after: u64, through: Option<u64>| {
-        let mut params = json!({"sessionId": id, "branchId": "main", "after": after, "limit": 128});
+        let mut params = json!({"portableBytes":524288,"sessionId": id, "branchId": "main", "after": after, "limit": 128});
         if let Some(through) = through {
             params["through"] = json!(through);
         }
@@ -357,8 +378,58 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
         "fixture-model"
     );
     let refused = uuid::Uuid::new_v4().to_string();
+    for (field, value) in [
+        ("mode", json!("steer")),
+        ("webSearch", json!(false)),
+        ("webSearch", Value::Null),
+        ("references", json!([])),
+        ("references", Value::Null),
+        ("user", json!({"content":[{"type":"text","text":"extra"}]})),
+        ("authorization", Value::Null),
+        ("branchId", Value::Null),
+        ("submissionId", Value::Null),
+    ] {
+        let mut malformed = submit(&refused, "invalid restricted input");
+        malformed[field] = value;
+        let error = mobile.rpc("session.submit", malformed).await.unwrap_err();
+        assert_eq!(dim_client::app_error(&error), Some("invalid_params"));
+    }
+    for field in ["mode", "branchId", "submissionId", "authorization", "text"] {
+        let mut malformed = submit(&refused, "invalid restricted input");
+        malformed.as_object_mut().unwrap().remove(field);
+        let error = mobile.rpc("session.submit", malformed).await.unwrap_err();
+        assert_eq!(
+            dim_client::app_error(&error),
+            Some("invalid_params"),
+            "{field}"
+        );
+    }
+    for field in ["providerId", "claims"] {
+        let mut changed = submit(&refused, "invalid restricted input");
+        changed["authorization"][field] = if field == "claims" {
+            json!({"owner":"other"})
+        } else {
+            json!("other")
+        };
+        let error = mobile.rpc("session.submit", changed).await.unwrap_err();
+        assert_eq!(dim_client::app_error(&error), Some("invalid_params"));
+    }
+    let error = native
+        .rpc(
+            "session.submit",
+            submit(&refused, "invalid restricted input"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(dim_client::app_error(&error), Some("invalid_params"));
+    assert!(requests.try_recv().is_err());
+    let unsubmitted = mobile
+        .rpc("session.input_lookup", target(&refused))
+        .await
+        .unwrap();
+    assert_eq!(unsubmitted["status"], "unknown");
     let busy = mobile
-        .rpc("session.submit.store", submit(&refused, "busy input"))
+        .rpc("session.submit", submit(&refused, "busy input"))
         .await
         .unwrap_err();
     assert_eq!(
@@ -372,7 +443,7 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
     fixture.service.store_wait.store(true, Ordering::SeqCst);
     let (reply, ()) = tokio::join!(
         mobile.rpc(
-            "session.submit.store",
+            "session.submit",
             submit(&moved, "guarded input after switch")
         ),
         async {
@@ -404,10 +475,7 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
         .store(true, Ordering::SeqCst);
     let accepted_id = uuid::Uuid::new_v4().to_string();
     let next = submit(&accepted_id, "guarded input on the original branch");
-    let original = mobile
-        .rpc("session.submit.store", next.clone())
-        .await
-        .unwrap();
+    let original = mobile.rpc("session.submit", next.clone()).await.unwrap();
     let actual = tokio::time::timeout(HANG, requests.recv())
         .await
         .unwrap()
@@ -433,7 +501,7 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
         let op = uuid::Uuid::new_v4().to_string();
         let error = mobile
             .rpc(
-                "session.submit.store",
+                "session.submit",
                 submit(&op, "guarded input denied at execution"),
             )
             .await
@@ -454,7 +522,7 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
     fixture.service.store_wait.store(true, Ordering::SeqCst);
     let (reply, ()) = tokio::join!(
         mobile.rpc(
-            "session.submit.store",
+            "session.submit",
             submit(&switched, "guarded input denied at execution")
         ),
         async {
@@ -477,7 +545,8 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
 
     let (server, _providers) = store_server(&home, model.clone()).await;
     let mut native = client_for(&server).await;
-    let mut reconnected = client_for(&server).await;
+    let mut reconnected = restricted_client(&server, &authorization).await;
+    let mut concurrent = restricted_client(&server, &authorization).await;
     native
         .rpc("provider.refresh", json!({"providerId":PROVIDER}))
         .await
@@ -502,8 +571,8 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
     assert_eq!(recovered["event"]["id"], original["event"]["id"]);
     assert_eq!(recovered["executionAuthorized"], true);
     let (a, b) = tokio::join!(
-        native.rpc("session.submit.store", next.clone()),
-        reconnected.rpc("session.submit.store", next)
+        concurrent.rpc("session.submit", next.clone()),
+        reconnected.rpc("session.submit", next)
     );
     for replay in [a, b] {
         assert_eq!(replay.unwrap()["event"]["id"], original["event"]["id"]);
@@ -531,7 +600,7 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
     let mut accepted_count = 0;
     loop {
         let visible = reconnected
-            .rpc("session.history.mobile", forward_history(after, through))
+            .rpc("session.history.display", forward_history(after, through))
             .await
             .unwrap();
         for item in visible["items"].as_array().unwrap() {
@@ -539,9 +608,11 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
             assert!(!text.contains("guarded input after switch"));
             assert!(!text.contains("guarded input denied at execution"));
             if item["kind"] == "user"
-                && item["text"] == json!(["guarded input on the original branch"])
+                && item["content"]
+                    == json!([{"type":"text","text":"guarded input on the original branch"}])
             {
                 assert_eq!(item["id"], original["event"]["id"]);
+                assert!(item.get("submissionId").is_none());
                 accepted_count += 1;
             }
         }
@@ -1341,8 +1412,35 @@ impl ModelDriver for RecordingModel {
     }
 }
 
+async fn restricted_client(server: &RunningServer, authorization: &Value) -> Client {
+    let mut client = Client::open(&client_config(server), false).await.unwrap();
+    let hello = client
+        .rpc(
+            "hello",
+            json!({
+                "protocolVersion":4, "clientKind":"other",
+                "features":["session.submit.authorization"],
+                "submissionAuthorization":authorization
+            }),
+        )
+        .await
+        .unwrap();
+    client.complete_hello(hello).unwrap();
+    assert!(
+        client
+            .features()
+            .iter()
+            .any(|f| f == "session.submit.authorization")
+    );
+    client
+}
+
 async fn client_for(server: &RunningServer) -> Client {
-    Client::connect(&ConnectionConfig {
+    Client::connect(&client_config(server)).await.unwrap()
+}
+
+fn client_config(server: &RunningServer) -> ConnectionConfig {
+    ConnectionConfig {
         endpoint: server.unix_path.clone().unwrap(),
         server: Server {
             program: std::env::current_exe().unwrap(),
@@ -1352,9 +1450,7 @@ async fn client_for(server: &RunningServer) -> Client {
         client_kind: "cli",
         client_name: "dim-oauth-shared-home-test",
         protocol_version: 4,
-    })
-    .await
-    .unwrap()
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

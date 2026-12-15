@@ -23,9 +23,9 @@ var mobileControls = []mobileControl{
 	{capability: mobileWorktreeGroupCapability, native: []string{mobileWorktreeListMethod, "session.catalog.workspaces"}, restricted: true},
 	{capability: mobileCatalogMergeCapability, restricted: true},
 	{capability: mobileAttachmentCapability, native: []string{mobileNativeUploadMethod, "session.methods"}, requiresInput: true},
-	{capability: mobileApprovalCapability, native: []string{"session.attach.mobile.approvals"}, requiresInput: true},
+	{capability: mobileApprovalCapability, native: []string{"session.attach.approvalReplay"}, requiresInput: true},
 	{capability: mobileHistoryResumeCapability, native: []string{mobileHistoryForwardFeature}, restricted: true},
-	{capability: mobileQuestionCapability, native: []string{"session.attach.mobile.questions", "session.methods"}, requiresInput: true},
+	{capability: mobileQuestionCapability, native: []string{"session.attach.questions", "session.methods"}, requiresInput: true},
 	{capability: mobileForkCapability, native: []string{"session.fork", mobileForkResolve}, requiresInput: true},
 	{capability: mobileForkAnchorCapability, native: []string{"session.fork", mobileForkResolve}, requiresInput: true},
 	{capability: mobileCreatePreferencesCapability, native: []string{"session.create", mobileModelQuery}, requiresInput: true},
@@ -39,12 +39,8 @@ func negotiateMobileControls(request, features []string, policy *accountIOSPolic
 	var negotiated []string
 	for _, control := range mobileControls {
 		store := policy != nil && policy.Name == iosStorePolicy
-		storeAttachment := store && control.capability == mobileAttachmentCapability
-		storeControl := store && (storeAttachment || control.capability == mobileApprovalCapability || control.capability == mobileInputResumeCapability)
+		storeControl := store && (control.capability == mobileAttachmentCapability || control.capability == mobileApprovalCapability || control.capability == mobileInputResumeCapability)
 		if (policy != nil && !control.restricted && !storeControl) || (control.requiresInput && !input) || !slices.Contains(request, control.capability) {
-			continue
-		}
-		if storeAttachment && features != nil && !slices.Contains(features, mobileIOSAttachmentFeature) {
 			continue
 		}
 		if control.capability == mobileForkAnchorCapability && !slices.Contains(request, mobileForkCapability) {

@@ -22,7 +22,7 @@ use std::{
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-const TOOL: &str = "ask_user";
+pub const TOOL: &str = "ask_user";
 const NAMESPACE: &str = "session.question";
 const RESPOND: &str = "session.question.respond";
 const PENDING: &str = "session.question.pending";
@@ -151,10 +151,25 @@ struct Answer {
     custom: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Answered {
     answers: Vec<Answer>,
     declined: bool,
+}
+
+pub fn is_question_call(call: &ToolCall) -> bool {
+    call.name == TOOL && parse(call.input.clone()).is_ok()
+}
+
+pub fn is_question_result(fields: &dim_agent_types::JsonObject, allowed: fn(&str) -> bool) -> bool {
+    Answered::deserialize(Value::Object(fields.clone())).is_ok_and(|result| {
+        result.answers.iter().all(|answer| {
+            allowed(&answer.question_id)
+                && answer.selected.iter().all(|label| allowed(label))
+                && answer.custom.as_deref().is_none_or(allowed)
+        })
+    })
 }
 
 fn check(questions: &[Question], mut answers: Vec<Answer>) -> Result<Vec<Answer>, String> {

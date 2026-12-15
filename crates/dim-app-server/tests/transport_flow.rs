@@ -1788,28 +1788,29 @@ async fn approvals_survive_disconnect_compete_and_cancel_before_execution() {
     drop(a);
     let mut b = Client::new(&server, true).await;
     let mut c = Client::new(&server, false).await;
-    let mut phone = Client::new_version(&server, false, 4).await;
+    let mut phone =
+        Client::new_version_offering(&server, false, 4, &["session.attach.approvalReplay"]).await;
     assert!(
         phone
             .features
             .as_array()
             .unwrap()
-            .contains(&json!("session.attach.mobile.approvals"))
+            .contains(&json!("session.attach.approvalReplay"))
     );
     let attached = phone
-        .rpc("session.attach", json!({"sessionId":sid,"mobile":true}))
+        .rpc("session.attach", json!({"sessionId":sid,"portable":true}))
         .await;
     assert_ok(&attached);
-    assert_eq!(attached["result"]["mobileApprovalReplay"], true);
+    assert_eq!(attached["result"]["approvalReplay"], true);
     let replayed = phone.notice("approval.request").await;
     assert!(
         phone
             .notices
             .iter()
-            .all(|frame| frame["method"] != "session.mobile.approvals_ready"),
+            .all(|frame| frame["method"] != "session.approval.replay_complete"),
         "approval replay completed before the pending request was delivered"
     );
-    let ready = phone.notice("session.mobile.approvals_ready").await;
+    let ready = phone.notice("session.approval.replay_complete").await;
     assert_eq!(ready["params"]["sessionId"], sid);
     assert_eq!(replayed["params"]["requestId"], request);
     assert_eq!(replayed["params"]["branchId"], "main");

@@ -50,12 +50,7 @@ impl Connection {
             })
     }
 
-    pub(super) async fn submit(
-        &self,
-        rpc: &RpcService,
-        params: Submit,
-        identity: Option<crate::managed_provider::StoreExecutionIdentity>,
-    ) -> Result<Reply, RpcError> {
+    pub(super) async fn submit(&self, rpc: &RpcService, params: Submit) -> Result<Reply, RpcError> {
         if params.text.is_some() && params.user.is_some() {
             return Err(RpcError::invalid("text and user are mutually exclusive"));
         }
@@ -73,7 +68,7 @@ impl Connection {
                 "The selected execution context is no longer available",
             )
         };
-        let (adopted, guard) = if let Some(identity) = identity {
+        let (adopted, guard) = if let Some(authorization) = params.authorization {
             let id = params.submission_id.as_ref().ok_or_else(unavailable)?;
             if let Some(event) = line.context().lookup(id.clone()).await? {
                 return Ok(Reply::Submit(SubmitResult {
@@ -98,7 +93,7 @@ impl Connection {
             {
                 return Err(unavailable());
             }
-            (Some(config), Some((through, identity)))
+            (Some(config), Some((through, authorization)))
         } else {
             (
                 line.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
@@ -134,7 +129,7 @@ impl Connection {
             user,
             mode: params.mode,
             web_search: params.web_search,
-            references: params.references,
+            references: params.references.unwrap_or_default(),
             ..InputMessageData::default()
         };
         if data
@@ -294,7 +289,7 @@ impl Connection {
                 "Server is draining for shutdown",
             ));
         }
-        let written = if let Some((through, identity)) = guard {
+        let written = if let Some((through, authorization)) = guard {
             use dim_agent_capabilities::host::{HostError, HostErrorKind};
             let target = dim_agent_types::ModelId {
                 provider_id: provider_id.clone(),
@@ -310,7 +305,7 @@ impl Connection {
                 biased;
                 _ = self.closed.cancelled() => return Err(unavailable()),
                 _ = cancel.cancelled() => return Err(unavailable()),
-                result = provider.prepare_store(&target, &identity, &cancel) => result,
+                result = provider.prepare_authorized(&target, &authorization, &cancel) => result,
             }
             .map_err(|error| match error {
                 HostError::Failed {
@@ -319,7 +314,7 @@ impl Connection {
                 } => RpcError::app(
                     -32000,
                     "execution_authorization_denied",
-                    "The selected model is unavailable for this Store input",
+                    "Execution of the selected model was not authorized",
                 ),
                 _ => unavailable(),
             })?;
@@ -438,11 +433,14 @@ impl Connection {
             tail,
             transcript,
             entries,
-            mobile,
+            portable_bytes,
         } = options;
-        let mobile_forward = mobile && params.after.is_some();
-        let tail = tail && !mobile_forward;
-        let transcript = transcript && !mobile_forward;
+        let portable_bytes =
+            portable_bytes.map(|bytes| (bytes.get() as usize).min(HISTORY_TURN_BYTES));
+        let portable = portable_bytes.is_some();
+        let portable_forward = portable && params.after.is_some();
+        let transcript = transcript || (portable && params.after.is_none());
+        let tail = tail || (portable && params.after.is_none());
         if let Some(entries) = entries {
             if !tail || !transcript {
                 return Err(RpcError::invalid("entries requires tail and transcript"));
@@ -456,7 +454,7 @@ impl Connection {
         if transcript && !tail {
             return Err(RpcError::invalid("transcript requires tail"));
         }
-        if (transcript || mobile_forward)
+        if (transcript || portable_forward)
             && params.limit.is_some_and(|limit| limit > HISTORY_PAGE_LIMIT)
         {
             return Err(RpcError::invalid(format!(
@@ -494,7 +492,7 @@ impl Connection {
             params.limit.unwrap_or(HISTORY_PAGE_LIMIT)
         };
         let window = tail || params.latest_turn || params.before.is_some();
-        if (window || mobile_forward) && !rpc.index.has_session_store() {
+        if (window || portable_forward) && !rpc.index.has_session_store() {
             return Err(RpcError::invalid(
                 "history windows require the native Session store",
             ));
@@ -596,7 +594,16 @@ impl Connection {
             };
             let mut persisted = open.is_none();
             let reply = if transcript {
-                display_transcript(&read, branch, before, limit, through, entries, mobile).await
+                display_transcript(
+                    &read,
+                    branch,
+                    before,
+                    limit,
+                    through,
+                    entries,
+                    portable_bytes,
+                )
+                .await
             } else if tail {
                 display_tail(&read, branch, before, limit, through).await
             } else {
@@ -618,8 +625,16 @@ impl Connection {
                         self.thread_ref_input(),
                     );
                     if transcript {
-                        display_transcript(&ended, branch, before, limit, through, entries, mobile)
-                            .await
+                        display_transcript(
+                            &ended,
+                            branch,
+                            before,
+                            limit,
+                            through,
+                            entries,
+                            portable_bytes,
+                        )
+                        .await
                     } else if tail {
                         display_tail(&ended, branch, before, limit, through).await
                     } else {
@@ -629,8 +644,8 @@ impl Connection {
                 other => other,
             };
             let page = reply?;
-            if mobile {
-                use crate::mobile_projection::{HistorySource, MobileHistory};
+            if portable {
+                use crate::transcript::{HistorySource, PortableHistory};
                 let execution = if params.through.is_none() && params.before.is_none() {
                     let state_read = if persisted {
                         HistoryRead::Ended(
@@ -643,11 +658,11 @@ impl Connection {
                     } else {
                         read
                     };
-                    Some(mobile_execution_at(&state_read, branch, through).await?)
+                    Some(portable_execution_at(&state_read, branch, through).await?)
                 } else {
                     None
                 };
-                return Ok(Reply::HistoryMobile(MobileHistory {
+                return Ok(Reply::HistoryPortable(PortableHistory {
                     page: page.into(),
                     execution,
                     history_source: if persisted {
@@ -689,8 +704,8 @@ impl Connection {
                 self.thread_ref_input(),
             ),
         };
-        let projection = if mobile_forward {
-            HistoryProjection::Mobile
+        let projection = if let Some(bytes) = portable_bytes {
+            HistoryProjection::Portable(bytes)
         } else if display {
             HistoryProjection::Display
         } else {
@@ -725,9 +740,9 @@ impl Connection {
             other => other,
         };
         reply.map(|page| {
-            if mobile_forward {
-                use crate::mobile_projection::{HistorySource, MobileHistory};
-                Reply::HistoryMobile(MobileHistory {
+            if portable_forward {
+                use crate::transcript::{HistorySource, PortableHistory};
+                Reply::HistoryPortable(PortableHistory {
                     page: page.into(),
                     execution: None,
                     history_source: if persisted {
@@ -1271,7 +1286,6 @@ const DISPLAY_ANCHOR_KINDS: [&str; 13] = [
     "context/compaction",
 ];
 const HISTORY_TURN_LIMIT: usize = 4096;
-const MOBILE_HISTORY_BYTES: usize = 512 * 1024;
 const HISTORY_TURN_BYTES: usize = 4 * 1024 * 1024;
 const REPLY_FRAME_BYTES: usize = crate::outbound::MAX_FRAME_BYTES - 64 * 1024;
 const KEYS_PAGE: u64 = 256;
@@ -1760,12 +1774,12 @@ async fn window_at(
     history_window(read, branch, events, through, turn).await
 }
 
-async fn mobile_execution_at(
+async fn portable_execution_at(
     read: &HistoryRead<'_>,
     branch: &str,
     through: u64,
-) -> Result<crate::mobile_projection::Execution, RpcError> {
-    use crate::mobile_projection::Execution;
+) -> Result<crate::transcript::Execution, RpcError> {
+    use crate::transcript::Execution;
     let page = read
         .read(
             branch,
@@ -1821,7 +1835,7 @@ async fn mobile_execution_at(
     }
 }
 
-fn mobile_history_filter(snapshot_top: Option<u64>) -> QueryFilter {
+fn portable_history_filter(snapshot_top: Option<u64>) -> QueryFilter {
     let kinds = |values: &[&str]| QueryFilter::In {
         value: QueryOperand::Field {
             path: "kind".into(),
@@ -1847,28 +1861,25 @@ fn mobile_history_filter(snapshot_top: Option<u64>) -> QueryFilter {
             }),
         });
     }
-    let events = QueryFilter::Or {
-        conditions: vec![
-            kinds(&[
-                "step/text",
-                "step/thinking",
-                "step/model-content",
-                "step/tool-use",
-                "step/tool-call",
-                "step/tool-start",
-                "step/tool-completed",
-                "step/tool-result",
-                "turn/start",
-                "turn/end",
-            ]),
-            QueryFilter::And { conditions: user },
-            if snapshot_top.is_some() {
-                kinds(&["input/consumed"])
-            } else {
-                kinds(&["input/consumed", "input/deleted"])
-            },
-        ],
-    };
+    let mut conditions = vec![
+        kinds(&[
+            "step/text",
+            "step/thinking",
+            "step/model-content",
+            "step/tool-use",
+            "step/tool-call",
+            "step/tool-start",
+            "step/tool-completed",
+            "step/tool-result",
+            "turn/start",
+            "turn/end",
+        ]),
+        QueryFilter::And { conditions: user },
+    ];
+    if snapshot_top.is_none() {
+        conditions.push(kinds(&["input/deleted"]));
+    }
+    let events = QueryFilter::Or { conditions };
     if let Some(top) = snapshot_top {
         QueryFilter::And {
             conditions: vec![
@@ -1894,7 +1905,7 @@ async fn display_transcript(
     limit: usize,
     through: u64,
     entries: Option<u32>,
-    mobile: bool,
+    portable_bytes: Option<usize>,
 ) -> Result<wire::HistoryResult, RpcError> {
     let top = before.saturating_sub(1).min(through);
     if top == 0 {
@@ -2000,12 +2011,13 @@ async fn display_transcript(
         ),
         (true, kinds(&["context/compaction"])),
     ];
-    let mobile_only = [(false, mobile_history_filter(Some(top)))];
-    let filters: &[_] = if mobile { &mobile_only } else { &standard };
+    let portable = portable_bytes.is_some();
+    let portable_only = [(false, portable_history_filter(Some(top)))];
+    let filters: &[_] = if portable { &portable_only } else { &standard };
     let mut candidates = std::collections::BTreeMap::new();
     for (compaction, filter) in filters {
         let mut query = template.clone();
-        if mobile {
+        if portable {
             query.through = Some(through);
         }
         query.query.filter = Some(filter.clone());
@@ -2038,16 +2050,8 @@ async fn display_transcript(
     let version = match read {
         HistoryRead::Open(_, v, _, _, _) | HistoryRead::Ended(_, v, _, _, _) => *v,
     };
-    let byte_limit = if mobile {
-        MOBILE_HISTORY_BYTES
-    } else {
-        HISTORY_TURN_BYTES
-    };
-    let frame_limit = if mobile {
-        byte_limit
-    } else {
-        REPLY_FRAME_BYTES
-    };
+    let byte_limit = portable_bytes.unwrap_or(HISTORY_TURN_BYTES);
+    let frame_limit = portable_bytes.unwrap_or(REPLY_FRAME_BYTES);
     let mut kept = Vec::new();
     let mut bytes = 0;
     let mut resolver = IdentityResolver::new(*oldest);
@@ -2072,9 +2076,9 @@ async fn display_transcript(
             let QueryOutput::Events { events } = page.result else {
                 unreachable!("selected transcript events")
             };
-            if mobile {
+            if portable {
                 for row in events {
-                    items.push(HistoryItem::mobile(read, branch, &row.event).await?);
+                    items.push(HistoryItem::portable(&row.event, read, branch).await?);
                 }
             } else {
                 let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
@@ -2275,7 +2279,7 @@ async fn batch_start(
 enum HistoryProjection {
     Native,
     Display,
-    Mobile,
+    Portable(usize),
 }
 
 async fn window_items(
@@ -2306,7 +2310,7 @@ async fn window_items(
                 },
             ],
         },
-        HistoryProjection::Mobile => mobile_history_filter(None),
+        HistoryProjection::Portable(_) => portable_history_filter(None),
         HistoryProjection::Native => wire::ProductEvent::query_filter(),
     };
     let reply = read
@@ -2343,10 +2347,10 @@ async fn window_items(
             *version
         }
     };
-    let mut visible = if projection == HistoryProjection::Mobile {
+    let mut visible = if let HistoryProjection::Portable(_) = projection {
         let mut items = Vec::with_capacity(events.len());
         for row in events {
-            items.push(HistoryItem::mobile(read, branch, &row.event).await?);
+            items.push(HistoryItem::portable(&row.event, read, branch).await?);
         }
         items
     } else {
@@ -2559,22 +2563,16 @@ struct HistoryItem {
 }
 
 impl HistoryItem {
-    async fn mobile(
+    async fn portable(
+        event: &AgentEvent,
         read: &HistoryRead<'_>,
         branch: &str,
-        event: &AgentEvent,
     ) -> Result<Self, RpcError> {
         let sequence = event.sequence;
         let event =
-            crate::mobile_projection::MobileEvent::project(event, |query| read.read(branch, query))
+            crate::transcript::PortableEvent::project(event, |query| read.read(branch, query))
                 .await
                 .map_err(history_error)?
-                .filter(|item| {
-                    !matches!(
-                        item.fact,
-                        crate::mobile_projection::MobileFact::SteerInserted { .. }
-                    )
-                })
                 .map(|item| serde_json::value::to_raw_value(&item))
                 .transpose()
                 .map_err(|error| RpcError::wire(-32603, error.to_string()))?;
@@ -3036,8 +3034,8 @@ async fn forward_page(
     } else {
         Vec::new()
     };
-    let (byte_limit, frame_limit) = if projection == HistoryProjection::Mobile {
-        (MOBILE_HISTORY_BYTES, MOBILE_HISTORY_BYTES)
+    let (byte_limit, frame_limit) = if let HistoryProjection::Portable(bytes) = projection {
+        (bytes, bytes)
     } else {
         (HISTORY_TURN_BYTES, REPLY_FRAME_BYTES)
     };

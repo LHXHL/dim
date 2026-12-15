@@ -18,7 +18,7 @@ import (
 
 const (
 	mobileHistoryResumeCapability = "history_resume_v1"
-	mobileHistoryForwardFeature   = "session.history.mobile.forward"
+	mobileHistoryForwardFeature   = "session.history.display.portable.forward"
 	mobileHistorySyncPageLimit    = 32
 )
 
@@ -38,7 +38,7 @@ type mobileHistoryPosition struct {
 
 func newMobileHistoryTokens(historyKey []byte, ticket accountTicket) mobileHistoryTokens {
 	signer := hmac.New(sha256.New, historyKey)
-	signer.Write([]byte("dim-mobile-history-v2:" + mobileTicketScope(ticket)))
+	signer.Write([]byte("dim-mobile-history-v3:" + mobileTicketScope(ticket)))
 	return mobileHistoryTokens{key: signer.Sum(nil), link: rand.Text()}
 }
 
@@ -136,7 +136,7 @@ func (b *mobileBusiness) historySync(ctx context.Context, raw json.RawMessage) (
 		return mobileHistoryReset{"reset", "target_changed"}, nil
 	}
 	after := checkpoint.After
-	request := v4MobileHistoryParams{v4MobileTarget: target, Limit: mobileHistorySyncPageLimit, After: &after}
+	request := v4MobileHistoryParams{PortableBytes: mobileReplyBytes, v4MobileTarget: target, Limit: mobileHistorySyncPageLimit, After: &after}
 	if params.Page != nil {
 		var token string
 		if json.Unmarshal(params.Page, &token) != nil || token == "" {
@@ -150,7 +150,7 @@ func (b *mobileBusiness) historySync(ctx context.Context, raw json.RawMessage) (
 	}
 
 	var page v4MobilePage
-	if err := b.call(ctx, "session.history.mobile", request, &page); err != nil {
+	if err := b.call(ctx, "session.history.display", request, &page); err != nil {
 		if errors.Is(err, errMobileBackendInvalidParams) {
 			return mobileHistoryReset{"reset", "checkpoint_invalid"}, nil
 		}
@@ -223,7 +223,7 @@ func (b *mobileBusiness) historySync(ctx context.Context, raw json.RawMessage) (
 			if err != nil {
 				return nil, err
 			}
-			b.projectInputIDs(target, rows)
+			b.projectInputIDs(ctx, target, rows)
 		}
 		for _, row := range rows {
 			published := endedAfter && row.artifactWindow != nil && row.artifactWindow.sequence > after &&

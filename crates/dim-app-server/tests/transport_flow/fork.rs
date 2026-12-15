@@ -1855,7 +1855,8 @@ async fn fork_expecting(client: &mut Client, session: &str, at: u64, expected: V
 async fn mobile_fork_resolves_message_boundaries_without_creating_a_session() {
     let store = Store::new();
     let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
-    let mut client = Client::new_version(&server, false, 4).await;
+    let mut client =
+        Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
     let sid = session(&mut client).await;
     let request = |anchor: Value| json!({"sessionId":sid,"branchId":"main","anchor":anchor});
     let unattached = client
@@ -1867,7 +1868,7 @@ async fn mobile_fork_resolves_message_boundaries_without_creating_a_session() {
     assert_eq!(error(&unattached).0, "invalid_params");
     assert_ok(
         &client
-            .rpc("session.attach", json!({"sessionId":sid,"mobile":true}))
+            .rpc("session.attach", json!({"sessionId":sid,"portable":true}))
             .await,
     );
     assert!(
@@ -1953,18 +1954,199 @@ async fn mobile_fork_resolves_message_boundaries_without_creating_a_session() {
     assert_eq!(found["result"]["sessions"][0]["sessionId"], copy);
     assert_ok(
         &client
-            .rpc("session.attach", json!({"sessionId":copy,"mobile":true}))
+            .rpc("session.attach", json!({"sessionId":copy,"portable":true}))
             .await,
     );
     let read = client
         .rpc(
-            "session.history.mobile",
-            json!({"sessionId":copy,"branchId":"main"}),
+            "session.history.display",
+            json!({"portableBytes":524288,"sessionId":copy,"branchId":"main"}),
         )
         .await;
     assert_ok(&read);
     assert!(read.to_string().contains("first phone message"));
     assert!(!read.to_string().contains("second phone message"));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mobile_fork_distinguishes_image_only_user_input_from_injected_blocks() {
+    use dim_agent_types::{InputBlock, InputMessageData};
+
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client =
+        Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
+    let sid = session(&mut client).await;
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":sid,"portable":true}))
+            .await,
+    );
+    turn(&mut client, &sid, "before both inputs").await;
+    let source = agent.get_session(&sid).unwrap();
+    let root = json!({"sessionId":sid,"branchId":"main"});
+    let anchor =
+        |id: &str| json!({"sessionId":sid,"branchId":"main","anchor":{"kind":"user","id":id}});
+    let rest = client.rpc("session.fork.resolve", root.clone()).await;
+    assert_ok(&rest);
+    let injected = source
+        .input(
+            InputMessageData {
+                blocks: vec![InputBlock::Raw {
+                    text: "injected context".into(),
+                    key: None,
+                    retire: false,
+                }],
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest["result"]["at"], injected.sequence - 1);
+    let sessions = || count(&store, "SELECT count(*) FROM session_catalog", []);
+    let before = sessions();
+    let refused = client
+        .rpc("session.fork.resolve", anchor(&injected.id))
+        .await;
+    assert_eq!(error(&refused).0, "session_invalid_input", "{refused}");
+    assert_eq!(sessions(), before);
+
+    source.idle("main").await.unwrap();
+    let rest = client.rpc("session.fork.resolve", root).await;
+    assert_ok(&rest);
+    let image = source
+        .input(
+            serde_json::from_value(json!({
+                "user": {"content": [{"type":"image", "source": {
+                    "type":"url", "mediaType":"image/png", "url":"https://example.test/image.png"
+                }}]}
+            }))
+            .unwrap(),
+            "main",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest["result"]["at"], image.sequence - 1);
+    source.idle("main").await.unwrap();
+    let point = client.rpc("session.fork.resolve", anchor(&image.id)).await;
+    assert_ok(&point);
+    assert_eq!(point["result"]["at"], image.sequence - 1);
+    let copy = forked(&fork(&mut client, &sid, point["result"]["at"].as_u64().unwrap()).await);
+    let copied = agent.get_session(&copy).unwrap();
+    copied.idle("main").await.unwrap();
+    let events = history(&copied, "main").await;
+    assert!(events.iter().any(|event| event.id == injected.id));
+    assert!(!events.iter().any(|event| event.id == image.id));
+    assert!(
+        events
+            .iter()
+            .filter(|event| event.sequence >= image.sequence)
+            .all(|event| !WORK.contains(&event.kind.key()))
+    );
+    assert_eq!(sessions(), before + 1);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mobile_fork_rejects_withdrawn_and_replaced_message_ids_after_reconnect() {
+    let store = Store::new();
+    let (server, mut requests, release) = session_typescript::start(store.config()).await;
+    let mut desktop = Client::new_version(&server, false, 4).await;
+    let mut params = create(json!(["native_slow"]));
+    params["permissionPolicy"]["allowedTools"] = json!(["native_slow"]);
+    let sid = forked(&desktop.rpc("session.create", params).await);
+    assert_ok(
+        &desktop
+            .rpc(
+                "session.submit",
+                json!({"sessionId":sid,"branchId":"main","text":"tool:native_slow {}"}),
+            )
+            .await,
+    );
+    requests.recv().await.unwrap();
+    let mut phone =
+        Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
+    let attach = json!({"sessionId":sid,"portable":true});
+    assert_ok(&phone.rpc("session.attach", attach.clone()).await);
+    let mut originals = vec![];
+    for text in ["edit me", "withdraw me"] {
+        let submission = uuid::Uuid::new_v4().to_string();
+        let sent = phone
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": sid, "branchId": "main", "submissionId": submission,
+                    "mode": "queue", "text": text
+                }),
+            )
+            .await;
+        assert_ok(&sent);
+        originals.push((submission, sent["result"]["event"]["id"].clone()));
+    }
+    drop(phone);
+    let deleted = desktop
+        .rpc(
+            "session.input.withdraw",
+            json!({"sessionId":sid,"branchId":"main","inputId":originals[1].1}),
+        )
+        .await;
+    assert_eq!(deleted["result"]["status"], "deleted", "{deleted}");
+    let edited = desktop
+        .rpc(
+            "session.input.update",
+            json!({
+                "sessionId": sid, "branchId": "main", "inputId": originals[0].1,
+                "user": {"content": [{"type": "text", "text": "replacement"}]}
+            }),
+        )
+        .await;
+    assert_eq!(edited["result"]["status"], "updated", "{edited}");
+    assert_ne!(edited["result"]["inputId"], originals[0].1);
+    release.notify_one();
+    let source = server.agent().unwrap().get_session(&sid).unwrap();
+    source.idle("main").await.unwrap();
+    let mut phone =
+        Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
+    assert_ok(&phone.rpc("session.attach", attach).await);
+    let anchor =
+        |id: &Value| json!({"sessionId":sid,"branchId":"main","anchor":{"kind":"user","id":id}});
+    let missing = phone
+        .rpc("session.fork.resolve", anchor(&json!("missing")))
+        .await;
+    assert_eq!(error(&missing).0, "session_invalid_input");
+    let page = phone
+        .rpc(
+            "session.history.display",
+            json!({"sessionId": sid,"branchId": "main","portableBytes": 524288}),
+        )
+        .await;
+    assert_ok(&page);
+    let rows = page["result"]["items"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row["id"] == edited["result"]["inputId"])
+    );
+    let before = count(&store, "SELECT count(*) FROM session_catalog", []);
+    for (submission, id) in originals {
+        assert!(rows.iter().all(|row| row["id"] != id));
+        let stale = phone.rpc("session.fork.resolve", anchor(&id)).await;
+        assert_eq!(error(&stale), error(&missing), "{stale}");
+        let receipt = phone
+            .rpc(
+                "session.input_lookup",
+                json!({"sessionId":sid,"branchId":"main","submissionId":submission}),
+            )
+            .await;
+        assert_eq!(receipt["result"]["event"]["id"], id, "{receipt}");
+    }
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM session_catalog", []),
+        before
+    );
     server.shutdown();
     server.join().await.unwrap();
 }

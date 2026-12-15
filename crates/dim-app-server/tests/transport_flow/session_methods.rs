@@ -1059,8 +1059,8 @@ async fn held_input_update_replaces_queued_message_in_order_and_rejects_races() 
     }
     let queue_snapshot = mobile
         .rpc(
-            "session.history.mobile",
-            json!({"sessionId": sid, "branchId": "main"}),
+            "session.history.display",
+            json!({"portableBytes":524288,"sessionId": sid, "branchId": "main"}),
         )
         .await;
     assert_ok(&queue_snapshot);
@@ -1185,8 +1185,8 @@ async fn held_input_update_replaces_queued_message_in_order_and_rejects_races() 
 
     let delta = mobile
         .rpc(
-            "session.history.mobile",
-            json!({"sessionId": sid, "branchId": "main", "after": before_edit, "limit": 128}),
+            "session.history.display",
+            json!({"portableBytes":524288,"sessionId": sid, "branchId": "main", "after": before_edit, "limit": 128}),
         )
         .await;
     assert_ok(&delta);
@@ -1200,8 +1200,8 @@ async fn held_input_update_replaces_queued_message_in_order_and_rejects_races() 
     }
     let earlier_page = mobile
         .rpc(
-            "session.history.mobile",
-            json!({
+            "session.history.display",
+            json!({"portableBytes":524288,
                 "sessionId": sid, "branchId": "main", "before": before_edit + 1,
                 "through": delta["result"]["through"], "limit": 128
             }),
@@ -1223,8 +1223,8 @@ async fn held_input_update_replaces_queued_message_in_order_and_rejects_races() 
     let events = chain_events(&session, "main", ..).await.unwrap();
     let snapshot = mobile
         .rpc(
-            "session.history.mobile",
-            json!({"sessionId": sid, "branchId": "main", "limit": 128}),
+            "session.history.display",
+            json!({"portableBytes":524288,"sessionId": sid, "branchId": "main", "limit": 128}),
         )
         .await;
     assert_ok(&snapshot);
@@ -1273,6 +1273,77 @@ async fn held_input_update_replaces_queued_message_in_order_and_rejects_races() 
     assert!(!events.iter().any(|event| {
         matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == queued_ids[1])
     }));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn portable_unknown_tool_keeps_only_status_live_and_on_replay() {
+    let store = super::deletion::Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client.rpc("session.create", create(json!(["echo"]))).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":id,"portable":true}))
+            .await,
+    );
+    let input = r#"tool:echo {"text":"ordinary output"}"#;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","text":input}),
+            )
+            .await,
+    );
+    agent.get_session(id).unwrap().idle("main").await.unwrap();
+    let mut live = Vec::new();
+    loop {
+        let notice = client.notice("session.transcript.event").await;
+        let event = &notice["params"]["event"];
+        match event["kind"].as_str() {
+            Some("tool_calls") => {
+                assert_eq!(event["calls"][0]["name"], "echo");
+                assert_eq!(event["calls"][0]["input"], json!({}));
+            }
+            Some("tool_completed" | "tool_results") => {
+                let result = if event["kind"] == "tool_completed" {
+                    &event["result"]
+                } else {
+                    &event["results"][0]
+                };
+                assert!(result["callId"].is_string(), "{event}");
+                assert_eq!(result.get("content"), Some(&Value::Null));
+                assert!(result.get("structuredContent").is_none());
+            }
+            Some("turn_end") => break,
+            Some("incomplete") => panic!("{event}"),
+            _ => continue,
+        }
+        live.push(event.clone());
+    }
+    for kind in ["tool_calls", "tool_results"] {
+        assert!(live.iter().any(|event| event["kind"] == kind), "{live:?}");
+    }
+    let replay = client
+        .rpc(
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","portableBytes":524288}),
+        )
+        .await;
+    assert_ok(&replay);
+    for event in live {
+        assert!(
+            replay["result"]["items"]
+                .as_array()
+                .unwrap()
+                .contains(&event),
+            "{event} {replay}"
+        );
+    }
     server.shutdown();
     server.join().await.unwrap();
 }

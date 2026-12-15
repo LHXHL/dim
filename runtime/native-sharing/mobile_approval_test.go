@@ -45,7 +45,7 @@ func TestMobileApprovalUsesThePendingBranchAndFirstTerminal(t *testing.T) {
 		t.Fatalf("unnegotiated approval: %+v, notices=%+v", reply, received)
 	}
 	offer := []string{mobileApprovalCapability, mobileAttachmentCapability}
-	features := []string{"session.attach.mobile.approvals", mobileNativeUploadMethod}
+	features := []string{"session.attach.approvalReplay", mobileNativeUploadMethod}
 	storePolicy := &accountIOSPolicy{Name: iosStorePolicy}
 	if got := negotiateMobileControls(offer, features, storePolicy, false); len(got) != 0 {
 		t.Fatalf("read-only Store link obtained controls: %v", got)
@@ -60,10 +60,7 @@ func TestMobileApprovalUsesThePendingBranchAndFirstTerminal(t *testing.T) {
 	if !slices.Equal(b.controls, []string{mobileApprovalCapability}) {
 		t.Fatalf("wrong Store capabilities: %v", b.controls)
 	}
-	if got := negotiateMobileControls(offer, append(features, mobileIOSAttachmentFeature), storePolicy, true); slices.Contains(got, mobileAttachmentCapability) {
-		t.Fatalf("upload without a session method inventory: %v", got)
-	}
-	current := append(features, mobileIOSAttachmentFeature, "session.methods")
+	current := append(features, "session.methods")
 	if got := negotiateMobileControls(offer, current, storePolicy, true); !slices.Equal(got, []string{mobileAttachmentCapability, mobileApprovalCapability}) {
 		t.Fatalf("Store attachment was not negotiated with the current App Server: %v", got)
 	}
