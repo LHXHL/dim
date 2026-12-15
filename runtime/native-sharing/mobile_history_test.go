@@ -176,7 +176,7 @@ func TestMobileConversationToolsKeepTheSameCallAcrossHistoryAndLive(t *testing.T
 	target := v4MobileTarget{SessionID: "session", BranchID: "branch"}
 	created := uint64(1720000000000)
 	raw := func(what string) json.RawMessage { return json.RawMessage(what) }
-	call := v4MobileCall{ID: "call", Name: "read", Input: raw(`{"path":"notes.md","command":"unrelated"}`)}
+	call := v4MobileCall{ID: "call", Name: "read", Input: raw(`{"path":"notes.md"}`)}
 	textResult := v4MobileToolResult{CallID: "call", Content: raw(`"1\tdim2446-fixture-tool-output"`), Structured: raw(`{"kind":"text","size":28}`)}
 	facts := []v4MobileFact{
 		{ID: "turn", Sequence: 1, Created: &created, Kind: "turn_start", TurnID: "turn"},
@@ -220,12 +220,40 @@ func TestMobileConversationToolsKeepTheSameCallAcrossHistoryAndLive(t *testing.T
 	if start, end := notices[0].Params.(mobileToolNotice), notices[1].Params.(mobileToolNotice); start.CallID != toolID || end.CallID != toolID || start.Input != `{"path":"notes.md"}` || end.Result != "1	dim2446-fixture-tool-output" {
 		t.Fatalf("live tool identity or payload differs from history: %+v, %+v", start, end)
 	}
-	var hidden v4MobileFact
-	if err := json.Unmarshal([]byte(`{"id":"other","sequence":7,"createAt":1720000000001,"kind":"tool_results","requestId":"request","callEventId":"dispatch","results":[{"callId":"call","content":null,"structuredContent":{"exitCode":0}}]}`), &hidden); err != nil {
-		t.Fatal(err)
-	}
-	if projected, err := mobileHistoryRows(target, []v4MobileFact{hidden}); err != nil || len(projected) != 1 || string(projected[0].Parts[0].Content) != `"Additional tool output is available on the host."` || string(projected[0].Parts[0].Structured) != `{"exitCode":0}` {
-		t.Fatalf("withheld tool payload broke the transcript: %+v, %v", projected, err)
+	for _, tc := range []struct {
+		name, metadata, want string
+	}{
+		{"exec", `{"exitCode":0}`, "Exit code: 0"},
+		{"exec", `{"exitCode":1}`, "Exit code: 1"},
+		{"edit", `{"path":"notes.md","diff":"-old\n+new"}`, "-old\n+new"},
+		{"read", `{"kind":"text","size":28}`, "Additional tool output is available on the host."},
+	} {
+		var settled v4MobileFact
+		wire := fmt.Sprintf(`{"id":"other","sequence":7,"createAt":1720000000001,"kind":"tool_results","requestId":"request","callEventId":"dispatch","results":[{"callId":"call","content":null,"structuredContent":%s}]}`, tc.metadata)
+		if err := json.Unmarshal([]byte(wire), &settled); err != nil {
+			t.Fatal(err)
+		}
+		projected, err := mobileHistoryRows(target, []v4MobileFact{settled})
+		want, _ := json.Marshal(tc.want)
+		if err != nil || len(projected) != 1 || string(projected[0].Parts[0].Content) != string(want) || string(projected[0].Parts[0].Structured) != tc.metadata {
+			t.Fatalf("incorrect history for %s: %+v, %v", tc.name, projected, err)
+		}
+		active := mobileSubscription{v4MobileTarget: target}
+		dispatch := facts[2]
+		dispatch.Calls = []v4MobileCall{{ID: "call", Name: tc.name, Input: raw("{}")}}
+		if err := active.toolFacts(dispatch, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := active.toolFacts(facts[3], nil); err != nil {
+			t.Fatal(err)
+		}
+		var completed []mobileToolNotice
+		if err := active.toolFacts(settled, func(n mobileNotification) error {
+			completed = append(completed, n.Params.(mobileToolNotice))
+			return nil
+		}); err != nil || len(completed) != 1 || completed[0].Result != tc.want {
+			t.Fatalf("incorrect live result for %s: %+v, %v", tc.name, completed, err)
+		}
 	}
 	if rows, err := mobileHistoryRows(target, append(facts, v4MobileFact{Kind: "incomplete"})); err == nil || rows != nil {
 		t.Fatalf("an unrepresentable native result yielded a successful partial page: %+v, %v", rows, err)

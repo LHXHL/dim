@@ -770,6 +770,12 @@ impl Connection {
                                                 .expect("first handshake");
                                             Ok((
                                                 instance,
+                                                params
+                                                    .submission_authorization
+                                                    .as_ref()
+                                                    .is_some_and(|auth| {
+                                                        rpc.supports_submission(auth)
+                                                    }),
                                                 rpc.management
                                                     .listed()
                                                     .into_iter()
@@ -782,7 +788,7 @@ impl Connection {
                                 }
                             }
                         };
-                        let (instance_id, methods) = match handshake {
+                        let (instance_id, authorized_submit, methods) = match handshake {
                             Ok(instance) => instance,
                             Err((closing, error)) => {
                                 if closing {
@@ -933,8 +939,7 @@ impl Connection {
                                                     ("session.model.update.expectedModel", product),
                                                     (
                                                         "session.submit.authorization",
-                                                        product
-                                                            && config.managed_provider.is_some(),
+                                                        authorized_submit,
                                                     ),
                                                     ("session.history.display.portable", stored),
                                                     (
@@ -1628,11 +1633,10 @@ impl Connection {
                         "Submission authorization does not match this connection",
                     ));
                 }
-                if p.authorization.is_some()
+                if let Some(auth) = &p.authorization
                     && (self.entry != Entry::Local
                         || self.protocol_version() != 4
-                        || rpc.config.product_home.is_none()
-                        || rpc.config.managed_provider.is_none())
+                        || !rpc.supports_submission(auth))
                 {
                     return Err(RpcError::app(
                         -32601,
@@ -4175,6 +4179,16 @@ pub(crate) struct RpcService {
 }
 
 impl RpcService {
+    fn supports_submission(&self, auth: &crate::managed_provider::ExecutionAuthorization) -> bool {
+        self.config.product_home.is_some()
+            && self
+                .ctx
+                .get_at(&crate::managed_provider::owner_key())
+                .is_some_and(|owner| {
+                    owner.supports_execution_authorization(&auth.provider_id, &self.stopping)
+                })
+    }
+
     pub(crate) fn request(self: &Arc<Self>, connection: &Arc<Connection>, request: Request) {
         let id = request.id.clone();
         let admitted = (|| -> Result<(), RpcError> {

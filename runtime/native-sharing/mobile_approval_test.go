@@ -39,7 +39,7 @@ func TestMobileApprovalUsesThePendingBranchAndFirstTerminal(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const requested = `{"sessionId":"s","branchId":"real-branch","requestId":"same","call":{"name":"echo","input":{ "test": true }},"reason":"fixture"}`
+	const requested = `{"sessionId":"s","branchId":"real-branch","requestId":"same","call":{"name":"write","input":{ "path": "notes.txt" }},"reason":""}`
 	push("approval.request", requested)
 	if reply := answer("s", mainID, ""); len(received) != 0 || reply.Error == nil || reply.Error.Code != -32601 {
 		t.Fatalf("unnegotiated approval: %+v, notices=%+v", reply, received)
@@ -87,7 +87,7 @@ func TestMobileApprovalUsesThePendingBranchAndFirstTerminal(t *testing.T) {
 		return fields
 	}
 	first := assertNotice(0, "event/permission:requested", mainID)
-	if string(first["toolInput"]) != `"{\"test\":true}"` || string(first["options"]) != `[{"id":"allow","kind":"allow_once"},{"id":"deny","kind":"reject_once"}]` {
+	if string(first["toolInput"]) != `"{\"path\":\"notes.txt\"}"` || string(first["options"]) != `[{"id":"allow","kind":"allow_once"},{"id":"deny","kind":"reject_once"}]` {
 		t.Fatalf("incorrect card content: %+v", first)
 	}
 	assertNotice(1, "event/permission:requested", childID)

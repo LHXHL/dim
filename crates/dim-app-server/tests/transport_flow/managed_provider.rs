@@ -362,6 +362,35 @@ async fn managed_model_writes_expose_typed_catalog_recovery() {
         },
     )
     .await;
+    let mut restricted = Client {
+        transport: Transport::Unix(BufReader::new(
+            UnixStream::connect(server.unix_path.as_ref().unwrap())
+                .await
+                .unwrap(),
+        )),
+        id: 0,
+        notices: vec![],
+        instance: Value::Null,
+        features: Value::Null,
+    };
+    let auth = json!({"providerId":"managed-fixture","claims":{}});
+    let hello = restricted
+        .rpc(
+            "hello",
+            json!({"protocolVersion":4,"clientKind":"other",
+        "features":["session.submit.authorization"],"submissionAuthorization":auth}),
+        )
+        .await;
+    assert_ok(&hello);
+    let features = hello["result"]["features"].as_array().unwrap();
+    assert!(features.contains(&json!("session.history")));
+    assert!(!features.contains(&json!("session.submit.authorization")));
+    let denied = restricted.rpc("session.submit",json!({"sessionId":"missing","branchId":"main",
+        "submissionId":uuid::Uuid::new_v4().to_string(),"mode":"queue","text":"denied","authorization":auth})).await;
+    assert_eq!(
+        denied["error"]["data"]["appError"], "unknown_method",
+        "{denied}"
+    );
     let mut client = Client::new_version(&server, false, 3).await;
     let refreshed = client
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))

@@ -8,7 +8,6 @@ use dim_agent_types::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::path::Path;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,141 +156,131 @@ pub enum PortablePart {
     Attachment { name: String },
 }
 
-fn portable_fields(name: &str) -> Option<&'static [&'static str]> {
-    Some(match name {
-        "read" => &["path", "encoding"],
-        "exec" => &["command", "title", "cwd"],
-        "write" => &["path", "content"],
-        "edit" => &["path"],
-        "glob" | "grep" => &["pattern", "path", "glob"],
-        "codemode" => &["code"],
-        _ => return None,
-    })
+fn display_file(path: &str) -> Option<&str> {
+    let file = path.rsplit(['/', '\\']).next()?;
+    (!file.is_empty() && file != "." && file != ".." && portable_tool_text(file)).then_some(file)
+}
+
+pub(crate) fn operation_summary(name: &str, input: &JsonObject) -> JsonObject {
+    let mut summary = JsonObject::new();
+    if dim_agent_capabilities::workspace_tools::files::FileTools::handles(name) {
+        if let Some(file) = input
+            .get("path")
+            .and_then(Value::as_str)
+            .and_then(display_file)
+        {
+            summary.insert("path".into(), file.into());
+        }
+    } else if name == "exec"
+        && let Some(title) = input.get("title").and_then(Value::as_str)
+        && title.len() <= 256
+        && portable_tool_detail(title)
+    {
+        summary.insert("title".into(), title.into());
+    }
+    summary
 }
 
 impl PortableToolResult {
     fn new(call_id: &str, result: &ToolResult, batch: Option<&ToolCallData>) -> Self {
-        let call = batch.and_then(|batch| batch.calls.iter().find(|call| call.id == call_id));
-        if !call.is_some_and(|call| {
-            portable_fields(&call.name).is_some() || dim_agent_questions::is_question_call(call)
-        }) {
-            return Self {
-                call_id: call_id.to_owned(),
-                content: None,
-                structured_content: None,
-                is_error: result.is_error,
-            };
-        }
-        let content_supported = match &result.content {
-            ToolContent::Text(text) => portable_tool_text(text),
-            ToolContent::Blocks(blocks) => blocks
-                .iter()
-                .all(|block| block.text().is_some_and(portable_tool_text)),
-        };
-        let content_supported = content_supported
-            && !result
-                .blob_refs
-                .as_ref()
-                .is_some_and(|blobs| !blobs.is_empty());
-        let structured_content = match result.structured_content.as_ref() {
-            Some(fields) if portable_tool_fields(fields, &[]) => Some(fields.clone()),
-            Some(fields)
-                if result.is_error == Some(true) && portable_tool_fields(fields, &["code"]) =>
-            {
-                Some(fields.clone())
-            }
-            Some(fields) if dim_agent_questions::is_question_result(fields, portable_tool_text) => {
-                Some(fields.clone())
-            }
-            Some(fields) => safe_result_metadata(fields),
-            None => None,
-        };
-        Self {
+        let mut exported = Self {
             call_id: call_id.to_owned(),
-            content: content_supported.then(|| result.content.clone()),
-            structured_content,
+            content: None,
+            structured_content: None,
             is_error: result.is_error,
+        };
+        let Some(call) = batch.and_then(|batch| batch.calls.iter().find(|call| call.id == call_id))
+        else {
+            return exported;
+        };
+        let Some(fields) = result.structured_content.as_ref() else {
+            return exported;
+        };
+        let mut metadata = JsonObject::new();
+        match call.name.as_str() {
+            "exec" if fields.get("type").and_then(Value::as_str) == Some("finished") => {
+                if let Some(code) = fields.get("exitCode").and_then(Value::as_i64) {
+                    metadata.insert("exitCode".into(), code.into());
+                }
+                if let Some(preview) = fields.get("preview").and_then(Value::as_str)
+                    && !preview.is_empty()
+                    && preview.len() <= 8192
+                    && portable_tool_detail(preview)
+                    && result.blob_refs.as_ref().is_none_or(Vec::is_empty)
+                {
+                    exported.content = Some(ToolContent::Text(preview.to_owned()));
+                }
+            }
+            "read" if fields.get("kind").is_some_and(|kind| kind == "text") => {
+                if let Some(size) = fields.get("size").and_then(Value::as_u64) {
+                    metadata.insert("size".into(), size.into());
+                    metadata.insert("kind".into(), "text".into());
+                }
+            }
+            "edit" | "write" => {
+                if let Some(file) = fields
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .and_then(display_file)
+                {
+                    metadata.insert("path".into(), file.into());
+                    if call.name == "edit"
+                        && let Some(diff) = fields.get("diff").and_then(Value::as_str)
+                        && diff.len() <= 16384
+                        && portable_tool_detail(diff)
+                    {
+                        metadata.insert("diff".into(), diff.into());
+                    }
+                }
+            }
+            dim_agent_questions::TOOL
+                if dim_agent_questions::is_question_call(call)
+                    && dim_agent_questions::is_question_result(fields, portable_tool_text) =>
+            {
+                metadata = fields.clone();
+            }
+            _ => {}
         }
+        exported.structured_content = (!metadata.is_empty()).then_some(metadata);
+        exported
     }
-}
-
-fn safe_result_metadata(fields: &JsonObject) -> Option<JsonObject> {
-    if let Some(size) = fields.get("size").and_then(Value::as_u64)
-        && fields.get("kind").is_none_or(|kind| kind == "text")
-        && fields.get("revision").is_some()
-        && fields.get("encoding").is_some()
-    {
-        return Some(JsonObject::from_iter([
-            ("size".into(), Value::from(size)),
-            ("kind".into(), Value::from("text")),
-        ]));
-    }
-    if let Some(path) = fields.get("path").and_then(Value::as_str)
-        && let Some(diff) = fields.get("diff").and_then(Value::as_str)
-    {
-        let file = Path::new(path).file_name()?.to_str()?;
-        if !portable_tool_text(file) || file.contains('\\') {
-            return None;
-        }
-        let mut display = JsonObject::from_iter([("path".into(), Value::from(file))]);
-        if portable_tool_text(diff) {
-            display.insert("diff".into(), Value::from(diff));
-        }
-        return Some(display);
-    }
-    fields
-        .get("exitCode")
-        .and_then(Value::as_i64)
-        .map(|code| JsonObject::from_iter([("exitCode".into(), Value::from(code))]))
 }
 
 fn portable_tool_text(text: &str) -> bool {
-    !text.contains('\0') && text.split(|c: char| c.is_whitespace() || "\"'=`()[]{}<>,;|".contains(c)).all(|word| {
-        let bytes = word.as_bytes();
-        !word.starts_with('/')
-            && !word.starts_with("\\\\")
-            && !["file:", "blob:", "resource:", "img:"].into_iter().any(|scheme| {
-                word.get(..scheme.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
-            })
-            && !matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
-    })
-}
-
-fn portable_tool_fields(object: &JsonObject, text_fields: &[&str]) -> bool {
-    object
-        .iter()
-        .all(|(key, value)| portable_field(key, value, text_fields))
-}
-
-fn portable_field(key: &str, value: &Value, text_fields: &[&str]) -> bool {
-    let field = key.replace('_', "").to_ascii_lowercase();
-    !matches!(
-        field.as_str(),
-        "fileid"
-            | "blobid"
-            | "resourceid"
-            | "resourceuri"
-            | "imageid"
-            | "attachmentid"
-            | "absolutepath"
-            | "outputpath"
-    ) && !key.is_empty()
-        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && match value {
-            Value::String(text) => text_fields.contains(&key) && portable_tool_text(text),
-            Value::Array(values) => values.iter().all(portable_tool_value),
-            Value::Object(object) => portable_tool_fields(object, &[]),
-            _ => true,
-        }
-}
-
-fn portable_tool_value(value: &Value) -> bool {
-    match value {
-        Value::String(_) => false,
-        Value::Array(values) => values.iter().all(portable_tool_value),
-        Value::Object(object) => portable_tool_fields(object, &[]),
-        _ => true,
+    if text.contains('\0') {
+        return false;
     }
+    text.split(|c: char| c.is_whitespace() || "\"'=`()[]{}<>,;|".contains(c))
+        .all(|word| {
+            let word = word.trim_start_matches(['+', '-']);
+            let lower = word.to_ascii_lowercase();
+            !word.starts_with('/')
+                && !word.starts_with('\\')
+                && !word.contains(":/")
+                && !word.contains(":\\")
+                && !["file:", "blob:", "resource:", "img:"]
+                    .iter()
+                    .any(|prefix| lower.starts_with(prefix))
+        })
+}
+
+fn portable_tool_detail(text: &str) -> bool {
+    portable_tool_text(text)
+        && text
+            .split(|c: char| c.is_whitespace() || r#""'=:,;"#.contains(c))
+            .all(|word| {
+                let lower = word.to_ascii_lowercase();
+                ![
+                    "token",
+                    "password",
+                    "secret",
+                    "api_key",
+                    "apikey",
+                    "authorization",
+                ]
+                .iter()
+                .any(|suffix| lower.ends_with(suffix))
+            })
 }
 
 fn project_tool_calls(request_id: &str, calls: &[ToolCall], dispatched: bool) -> PortableFact {
@@ -310,21 +299,7 @@ fn project_tool_calls(request_id: &str, calls: &[ToolCall], dispatched: bool) ->
                 return exported;
             }
             exported.name = call.name.clone();
-            let Some(fields) = portable_fields(&call.name) else {
-                return exported;
-            };
-            exported.input = if portable_tool_fields(&call.input, fields) {
-                call.input.clone()
-            } else {
-                ["path", "title", "command"]
-                    .into_iter()
-                    .filter(|key| fields.contains(key))
-                    .filter_map(|key| {
-                        let value = call.input.get(key)?.as_str()?;
-                        portable_tool_text(value).then(|| (key.into(), Value::from(value)))
-                    })
-                    .collect()
-            };
+            exported.input = operation_summary(&call.name, &call.input);
             exported
         })
         .collect();
@@ -611,8 +586,8 @@ mod tests {
         let wire = serde_json::to_value(safe).unwrap();
         assert_eq!(wire["kind"], "tool_results");
         assert_eq!(wire["callEventId"], "batch");
-        assert_eq!(wire["results"][0]["structuredContent"]["count"], 4);
-        assert_eq!(wire["results"][0]["content"], "done");
+        assert!(wire["results"][0].get("structuredContent").is_none());
+        assert!(wire["results"][0]["content"].is_null());
         let read = event_with(
             fields(json!({
                 "path":"/private/native/path", "kind":"text", "size":27,
@@ -622,10 +597,7 @@ mod tests {
             "1\tdim2446-fixture-tool-output",
         );
         let wire = serde_json::to_value(project(&read, "read")).unwrap();
-        assert_eq!(
-            wire["results"][0]["content"],
-            "1\tdim2446-fixture-tool-output"
-        );
+        assert!(wire["results"][0]["content"].is_null());
         assert_eq!(
             wire["results"][0]["structuredContent"],
             json!({"kind":"text","size":27})
@@ -655,10 +627,11 @@ mod tests {
 
         let exec = event_with(
             fields(json!({
-                "taskId":"internal-task", "command":"python3 -m unittest",
+                "type":"finished","preview":"Ran 3 tests\nOK","taskId":"internal-task", "command":"python3 -m unittest",
+                "internal":true,"nested":{"count":17},"other":[1],
                 "cwd":"/private/native", "exitCode":0, "status":"completed"
             })),
-            "Ran 3 tests\nOK",
+            "private raw stdout",
         );
         let wire = serde_json::to_value(project(&exec, "exec")).unwrap();
         assert_eq!(wire["results"][0]["content"], "Ran 3 tests\nOK");
@@ -668,6 +641,41 @@ mod tests {
         );
         assert!(!wire.to_string().contains("internal-task"));
         assert!(!wire.to_string().contains("/private/native"));
+
+        for detail in [
+            "+/private/work/foo",
+            "-C:\\private\\work",
+            "+file:///private",
+            "+API_TOKEN=fixture",
+            "- resource:local",
+        ] {
+            let event = event_with(fields(json!({"path":"ledger.py","diff":detail})), "hidden");
+            let wire = serde_json::to_value(project(&event, "edit")).unwrap();
+            assert_eq!(
+                wire["results"][0]["structuredContent"],
+                json!({"path":"ledger.py"})
+            );
+            let event = event_with(
+                fields(json!({"type":"finished","exitCode":1,"preview":detail})),
+                "hidden",
+            );
+            let wire = serde_json::to_value(project(&event, "exec")).unwrap();
+            assert!(wire["results"][0]["content"].is_null());
+            assert_eq!(
+                wire["results"][0]["structuredContent"],
+                json!({"exitCode":1})
+            );
+        }
+        let foreground = event_with(
+            fields(json!({"type":"finished","exitCode":0,"outputBytes":40})),
+            "unapproved raw output",
+        );
+        let wire = serde_json::to_value(project(&foreground, "exec")).unwrap();
+        assert!(wire["results"][0]["content"].is_null());
+        assert_eq!(
+            wire["results"][0]["structuredContent"],
+            json!({"exitCode":0})
+        );
 
         let edit = event_with(
             fields(json!({
@@ -695,7 +703,7 @@ mod tests {
                     id: "edit".into(),
                     name: "edit".into(),
                     input: fields(json!({
-                        "path":"ledger.py", "edits":[{"old":"old text","new":"new text"}]
+                        "path":"ledger.py","private":true,"count":33,"nested":{"field":3},"edits":[{"old":"old text","new":"new text"}]
                     })),
                 },
                 ToolCall {
@@ -728,7 +736,7 @@ mod tests {
             true,
         );
         let wire = serde_json::to_value(fact).unwrap();
-        assert_eq!(wire["calls"][2]["input"], json!({}));
+        assert_eq!(wire["calls"][2]["input"], json!({"path":"notes"}));
         assert_eq!(
             wire["calls"][3],
             json!({"id":"custom","name":"custom","input":{}})

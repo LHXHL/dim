@@ -1364,6 +1364,10 @@ impl ManagedProvider for DimOAuth {
         let (provider, model) = (provider.to_owned(), model.to_owned());
         self.owned(|inner| inner.credential(provider, model))
     }
+    fn supports_execution_authorization(&self, provider: &str) -> bool {
+        provider == PROVIDER_ID
+    }
+
     fn authorize_execution<'a>(
         &'a self,
         lease: &'a CredentialLease,

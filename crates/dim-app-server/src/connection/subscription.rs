@@ -518,6 +518,7 @@ impl Forward {
                             branch_id,
                             event.clone(),
                             Projection {
+                                portable: self.portable,
                                 identities,
                                 mcp_identity: connection.mcp_identity(),
                                 web_search: connection.web_search_input(),
@@ -558,6 +559,7 @@ impl Forward {
 }
 
 struct Projection {
+    portable: bool,
     identities: Option<Arc<ToolIdentities>>,
     mcp_identity: bool,
     web_search: bool,
@@ -573,6 +575,7 @@ fn project(
     projection: Projection,
 ) -> Option<Notification> {
     let Projection {
+        portable,
         identities,
         mcp_identity,
         web_search,
@@ -589,6 +592,7 @@ fn project(
     match &event.kind {
         EventKind::ApprovalRequest(data) => Some(approval_request(
             version,
+            portable,
             session_id,
             branch_id.to_owned(),
             data.clone(),
@@ -607,7 +611,11 @@ fn project(
                 session_id: session_id.to_owned(),
                 branch_id: branch_id.to_owned(),
                 request_id: data.approval_id.clone(),
-                reason: data.reason.clone(),
+                reason: if portable {
+                    String::new()
+                } else {
+                    data.reason.clone()
+                },
             },
         )),
         EventKind::ApprovalRespond(_) => None,
@@ -640,9 +648,10 @@ fn project(
 
 fn approval_request(
     version: u32,
+    portable: bool,
     session_id: &str,
     branch_id: String,
-    request: dim_agent_types::ApprovalRequestData,
+    mut request: dim_agent_types::ApprovalRequestData,
     identities: Option<&Arc<ToolIdentities>>,
     approval_tool: Option<ApprovalToolMeta>,
 ) -> Notification {
@@ -657,7 +666,10 @@ fn approval_request(
             reason: request.reason,
         })
     } else {
-        let mcp = if version >= 3 {
+        if portable {
+            crate::approval::portable_summary(&mut request);
+        }
+        let mcp = if version >= 3 && !portable {
             identities.and_then(|identities| identities.get(&request.call.name).cloned())
         } else {
             None
@@ -674,7 +686,7 @@ fn approval_request(
             },
             reason: request.reason,
             env: request.env,
-            tool: approval_tool,
+            tool: if portable { None } else { approval_tool },
         })
     }
 }
@@ -984,6 +996,7 @@ impl Connection {
                 .flatten();
             pending_notices.push(approval_request(
                 version,
+                params.portable,
                 &session_id,
                 branch_id,
                 request,

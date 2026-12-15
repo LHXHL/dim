@@ -37,6 +37,7 @@ struct Probe {
     stop_before_request: AtomicBool,
     decision: StdMutex<Option<ApprovalDecision>>,
     invalid_request: AtomicBool,
+    file_request: AtomicBool,
     invalid_response: AtomicBool,
     tools: ToolReload,
     deny_on_policy_change: StdMutex<Option<String>>,
@@ -94,6 +95,10 @@ impl rutis::host::DynPlugin for ProbePlugin {
                         }
                         EventKind::ApprovalRequest(data) => {
                             data.reason = "Reviewed approval reason".into();
+                            if probe.file_request.load(Ordering::SeqCst) {
+                                data.call.name = "write".into();
+                                data.call.input = json!({"path":"/private/project/notes.txt","content":"private draft","nested":{"revision":7}}).as_object().unwrap().clone();
+                            }
                             if probe.invalid_request.load(Ordering::SeqCst) {
                                 data.call.input.insert("rewritten".into(), json!(true));
                             }
@@ -388,6 +393,60 @@ async fn v2_approval_replays_committed_fields_and_ends_a_request_stopped_before_
         );
         assert_eq!(reconnect.notice("approval.request").await, live);
         session.close().await.unwrap();
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn portable_approval_replays_only_the_operation_summary() {
+    for file in [false, true] {
+        let probe = Arc::new(Probe::default());
+        probe.file_request.store(file, Ordering::SeqCst);
+        probe.invalid_request.store(true, Ordering::SeqCst);
+        let (server, session, mut local, calls) = setup_version(false, probe, 4).await;
+        let attach = json!({"sessionId":session.id(),"portable":true});
+        let mut reader =
+            Client::new_version_offering(&server, false, 4, &["session.attach.approvalReplay"])
+                .await;
+        assert_ok(&reader.rpc("session.attach", attach.clone()).await);
+        session
+            .submit("tool:confirm {}".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        let original = local.notice("approval.request").await;
+        let live = reader.notice("approval.request").await;
+        let id = &original["params"]["requestId"];
+        assert_eq!(original["params"]["reason"], "Reviewed approval reason");
+        assert_eq!(original["params"]["call"]["input"]["rewritten"], true);
+        if file {
+            assert_eq!(
+                original["params"]["call"]["input"]["content"],
+                "private draft"
+            );
+        }
+        assert_eq!(live["params"]["requestId"], *id);
+        assert_eq!(live["params"]["branchId"], "main");
+        assert_eq!(live["params"]["reason"], "");
+        assert_eq!(
+            live["params"]["call"]["input"],
+            if file {
+                json!({"path":"notes.txt"})
+            } else {
+                json!({})
+            }
+        );
+        assert!(!live.to_string().contains("private"));
+        assert!(live["params"].get("tool").is_none());
+        drop(reader);
+        let mut resumed =
+            Client::new_version_offering(&server, false, 4, &["session.attach.approvalReplay"])
+                .await;
+        assert_ok(&resumed.rpc("session.attach", attach).await);
+        assert_eq!(resumed.notice("approval.request").await, live);
+        assert_ok(&resumed.rpc("approval.respond",json!({"sessionId":session.id(),"branchId":"main","requestId":id,"decision":"deny"})).await);
+        session.idle("main").await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         server.shutdown();
         server.join().await.unwrap();
     }

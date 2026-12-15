@@ -258,6 +258,9 @@ pub trait ManagedProvider: Send + Sync + 'static {
     ) -> ManagedFuture<WebSearchResponse>;
     fn catalog(&self, provider: &str, cancel: CancellationToken) -> ManagedFuture<ManagedCatalog>;
     fn credential(&self, provider: &str, model: &str) -> ManagedFuture<CredentialLease>;
+    fn supports_execution_authorization(&self, _provider: &str) -> bool {
+        false
+    }
     fn authorize_execution<'a>(
         &'a self,
         _lease: &'a CredentialLease,
@@ -691,6 +694,15 @@ impl ManagedProviders {
             model_id: model.into(),
         });
         Ok(lease)
+    }
+
+    pub(crate) fn supports_execution_authorization(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> bool {
+        self.bound(cancel)
+            .is_ok_and(|bound| bound.provider.supports_execution_authorization(id))
     }
 
     pub async fn authorize_execution(

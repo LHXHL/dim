@@ -1868,7 +1868,11 @@ async function exerciseStandaloneMobilePlugin(t, product) {
     }
     await second.call('close', { connectionId: store.connectionId });
     const storeWithInput = await second.call('open', { ...storeAdmission, input: true });
-    const authorized = native.hello.features.includes('session.submit.authorization');
+    assert.ok(!native.hello.features.includes('session.submit.authorization'));
+    const { providerId, owner, clientPolicy } = storePolicy;
+    const probe = await rpc(appSocket, ['session.submit.authorization'], { providerId, claims: { owner, clientPolicy } });
+    probe.stream.destroy();
+    const authorized = probe.hello.features.includes('session.submit.authorization');
     assert.equal(storeWithInput.ping.capabilities.includes('input_accepted_v1'), authorized);
     assert.equal(storeWithInput.ping.capabilities.includes('attachment_slot_resume_v1'), authorized);
     assert.equal(storeWithInput.ping.capabilities.includes('permission_preset_read_v1'), authorized);

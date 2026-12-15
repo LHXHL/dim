@@ -2,7 +2,7 @@ package main
 
 import (
 	"encoding/json"
-	"slices"
+	"strconv"
 )
 
 type v4MobileCall struct {
@@ -23,39 +23,10 @@ func (call *v4MobileCall) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, (*wire)(call)); err != nil {
 		return err
 	}
-	if call.Name == "ask_user" {
-		return nil
-	}
 	if call.Name == "" {
 		call.Name = "tool"
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(call.Input, &fields); err != nil {
-		return err
-	}
-	var allowed []string
-	switch call.Name {
-	case "read":
-		allowed = []string{"path", "encoding"}
-	case "exec":
-		allowed = []string{"command", "title", "cwd"}
-	case "write":
-		allowed = []string{"path", "content"}
-	case "edit":
-		allowed = []string{"path"}
-	case "glob", "grep":
-		allowed = []string{"pattern", "path", "glob"}
-	case "codemode":
-		allowed = []string{"code"}
-	}
-	for key, value := range fields {
-		if value[0] == '"' && !slices.Contains(allowed, key) {
-			delete(fields, key)
-		}
-	}
-	var err error
-	call.Input, err = json.Marshal(fields)
-	return err
+	return nil
 }
 
 func (result *v4MobileToolResult) UnmarshalJSON(data []byte) error {
@@ -64,7 +35,22 @@ func (result *v4MobileToolResult) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	if string(result.Content) == "null" {
-		result.Content = json.RawMessage(`"Additional tool output is available on the host."`)
+		var details struct {
+			Diff     string `json:"diff"`
+			ExitCode *int64 `json:"exitCode"`
+		}
+		if len(result.Structured) != 0 {
+			if err := json.Unmarshal(result.Structured, &details); err != nil {
+				return err
+			}
+		}
+		text := "Additional tool output is available on the host."
+		if details.Diff != "" {
+			text = details.Diff
+		} else if details.ExitCode != nil {
+			text = "Exit code: " + strconv.FormatInt(*details.ExitCode, 10)
+		}
+		result.Content, _ = json.Marshal(text)
 	}
 	return nil
 }
