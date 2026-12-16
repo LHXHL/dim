@@ -267,6 +267,7 @@ pub struct FileStorage {
     write_locks: Arc<crate::workspace_tools::files::FileWriteCoordinator>,
     resolution_home: PathBuf,
     mentions: Arc<MentionIndex>,
+    target: crate::environment::MountTarget,
 }
 
 pub(crate) struct Operation(Arc<FileStorage>);
@@ -278,7 +279,11 @@ impl Drop for Operation {
 }
 
 impl FileStorage {
-    fn open(roots: Arc<Mutex<Vec<PathBuf>>>, resolution_home: PathBuf) -> Result<Arc<Self>> {
+    fn open(
+        roots: Arc<Mutex<Vec<PathBuf>>>,
+        resolution_home: PathBuf,
+        target: crate::environment::MountTarget,
+    ) -> Result<Arc<Self>> {
         if cfg!(not(any(unix, windows))) {
             return Err(FileStorageError::Unsupported);
         }
@@ -305,6 +310,7 @@ impl FileStorage {
             write_locks: Arc::default(),
             resolution_home,
             mentions: Arc::default(),
+            target,
         }))
     }
 
@@ -654,8 +660,12 @@ mod roots {
         let path = directory.join("project");
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("state.json"), b"first").unwrap();
-        let storage =
-            FileStorage::open(Arc::new(Mutex::new(Vec::new())), default_resolution_home()).unwrap();
+        let storage = FileStorage::open(
+            Arc::new(Mutex::new(Vec::new())),
+            default_resolution_home(),
+            crate::environment::MountTarget::Local,
+        )
+        .unwrap();
         (directory.canonicalize().unwrap(), storage)
     }
 
@@ -1306,6 +1316,7 @@ impl FileStoragePlugin {
             roots: Arc::new(Mutex::new(roots)),
             target: Some(target),
             workspace_boundary: None,
+            resolution_home: None,
         }
     }
 
@@ -1342,8 +1353,12 @@ impl Plugin for FileStoragePlugin {
             .resolution_home
             .clone()
             .unwrap_or_else(default_resolution_home);
+        let target = self
+            .target
+            .clone()
+            .unwrap_or(crate::environment::MountTarget::Local);
         let storage =
-            tokio::task::spawn_blocking(move || FileStorage::open(roots, resolution_home))
+            tokio::task::spawn_blocking(move || FileStorage::open(roots, resolution_home, target))
                 .await
                 .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?
                 .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
@@ -2203,8 +2218,12 @@ fn lock_keys_stay_exclusive_across_concurrent_directory_removal() {
         .join(format!("file-storage-race-{}", Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
     let _fixture = Fixture(root.clone());
-    let storage =
-        FileStorage::open(Arc::new(Mutex::new(vec![root.clone()])), root.clone()).unwrap();
+    let storage = FileStorage::open(
+        Arc::new(Mutex::new(vec![root.clone()])),
+        root.clone(),
+        crate::environment::MountTarget::Local,
+    )
+    .unwrap();
     let directory = |name: &str| {
         std::fs::create_dir(root.join(name)).unwrap();
         let parent = native::open_root(&root).unwrap();

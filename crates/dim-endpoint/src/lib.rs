@@ -87,10 +87,12 @@ pub async fn mount_endpoint_plugins(
     ctx: &Ctx,
     config: &EndpointConfig,
 ) -> Result<MountedEndpoint, EndpointError> {
-    let files = ctx.plugin(FileStoragePlugin::for_target(
-        config.roots.clone(),
-        config.target.clone(),
-    ));
+    let mut files_plugin =
+        FileStoragePlugin::for_target(config.roots.clone(), config.target.clone());
+    if let Some(home) = &config.home {
+        files_plugin = files_plugin.resolution_home(home.clone());
+    }
+    let files = ctx.plugin(files_plugin);
     wait_fiber_active(&files, PLUGIN_WAIT_TIMEOUT).await?;
 
     let platform = ctx.plugin(HostPlatformPlugin::standalone(

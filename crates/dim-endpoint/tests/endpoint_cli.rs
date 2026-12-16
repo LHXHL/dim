@@ -4,7 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dim_agent_capabilities::environment::{EnvironmentManifest, MountTarget, SERVICE_FS_HOST};
-use dim_agent_capabilities::file_storage::ReadReply;
+use dim_agent_capabilities::file_storage::{
+    MentionsReply, MentionsRequest, ReadReply, WorkspaceEditRequest, WorkspaceResolveReply,
+    WorkspaceResolveRequest, WorkspaceToolRequest, WorkspaceWriteRequest,
+};
+use dim_agent_capabilities::workspace_tools::files::{
+    WorkspaceReadReply, WorkspaceWriteReply, WriteBindingInput,
+};
 use rutis::Ctx;
 use rutis::host::{CtxHost, FiberState};
 use rutis_bridge::channel::{Close, Closer, PeerId};
@@ -71,7 +77,10 @@ fn version_flag_prints_endpoint_version() {
 async fn standalone_binary_serves_stdio_with_and_without_endpoint_subcommand() {
     for (idx, with_subcommand) in [false, true].into_iter().enumerate() {
         let dir = scratch_dir(&format!("cli-{idx}"));
-        let sample_path = dir.join("note.txt");
+        let workspace = dir.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = std::fs::canonicalize(&workspace).unwrap();
+        let sample_path = workspace.join("note.txt");
         let expected_body = format!("payload-{idx}");
         std::fs::write(&sample_path, &expected_body).unwrap();
 
@@ -88,7 +97,7 @@ async fn standalone_binary_serves_stdio_with_and_without_endpoint_subcommand() {
                 "--name",
                 &target_name,
                 "--root",
-                &dir.to_string_lossy(),
+                &workspace.to_string_lossy(),
                 "--home",
                 &dir.to_string_lossy(),
             ])
@@ -145,6 +154,149 @@ async fn standalone_binary_serves_stdio_with_and_without_endpoint_subcommand() {
         assert_eq!(
             String::from_utf8(read.data.unwrap().decode().unwrap()).unwrap(),
             expected_body
+        );
+
+        let fs_service = target.service_name(SERVICE_FS_HOST);
+        let cwd = workspace.to_string_lossy().into_owned();
+
+        let resolved: WorkspaceResolveReply = call_service(
+            &root,
+            &fs_service,
+            "resolve",
+            (WorkspaceResolveRequest {
+                path: "note.txt".into(),
+                cwd: cwd.clone(),
+                workspace: cwd.clone(),
+                roots: Vec::new(),
+                recognize: false,
+            },),
+        )
+        .await
+        .expect("resolve over dim-endpoint");
+        assert!(resolved.workspace);
+        assert_eq!(PathBuf::from(&resolved.path), sample_path);
+
+        let ws_write: WorkspaceWriteReply = call_service(
+            &root,
+            &fs_service,
+            "workspaceWrite",
+            (WorkspaceWriteRequest {
+                cwd: cwd.clone(),
+                input: json!({ "path": "sub/hello.rs", "content": "fn main() {}\n" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                binding: Some(WriteBindingInput::None),
+                boundary: None,
+            },),
+        )
+        .await
+        .expect("workspaceWrite over dim-endpoint");
+        assert_ne!(ws_write.result.is_error, Some(true));
+
+        let ws_read: WorkspaceReadReply = call_service(
+            &root,
+            &fs_service,
+            "workspaceRead",
+            (WorkspaceToolRequest {
+                cwd: cwd.clone(),
+                input: json!({ "path": "sub/hello.rs" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                boundary: None,
+            },),
+        )
+        .await
+        .expect("workspaceRead over dim-endpoint");
+        assert!(
+            serde_json::to_value(&ws_read.result)
+                .unwrap()
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .contains("fn main()")
+        );
+        assert!(ws_read.binding.is_some());
+
+        let ws_edit: WorkspaceWriteReply = call_service(
+            &root,
+            &fs_service,
+            "edit",
+            (WorkspaceEditRequest {
+                cwd: cwd.clone(),
+                input: json!({
+                    "path": "sub/hello.rs",
+                    "edits": [{ "oldText": "fn main() {}", "newText": "fn main() { println!(\"ok\"); }" }]
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                binding: ws_read.binding,
+                boundary: None,
+            },),
+        )
+        .await
+        .expect("edit over dim-endpoint");
+        assert_ne!(ws_edit.result.is_error, Some(true));
+
+        let ws_glob: serde_json::Value = call_service(
+            &root,
+            &fs_service,
+            "glob",
+            (WorkspaceToolRequest {
+                cwd: cwd.clone(),
+                input: json!({ "pattern": "**/*.rs" }).as_object().unwrap().clone(),
+                boundary: None,
+            },),
+        )
+        .await
+        .expect("glob over dim-endpoint");
+        assert!(
+            ws_glob["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("hello.rs"),
+            "unexpected glob reply: {ws_glob}"
+        );
+
+        let ws_grep: serde_json::Value = call_service(
+            &root,
+            &fs_service,
+            "grep",
+            (WorkspaceToolRequest {
+                cwd: cwd.clone(),
+                input: json!({ "pattern": "println" }).as_object().unwrap().clone(),
+                boundary: None,
+            },),
+        )
+        .await
+        .expect("grep over dim-endpoint");
+        assert!(
+            ws_grep["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("hello.rs"),
+            "unexpected grep reply: {ws_grep}"
+        );
+
+        let ws_mentions: MentionsReply = call_service(
+            &root,
+            &fs_service,
+            "mentions",
+            (MentionsRequest {
+                cwd,
+                query: "hello".into(),
+                limit: Some(10),
+            },),
+        )
+        .await
+        .expect("mentions over dim-endpoint");
+        assert!(
+            ws_mentions
+                .candidates
+                .iter()
+                .any(|c| c.relative_path.ends_with("hello.rs"))
         );
 
         let _ = closer_stdin.lock().unwrap().take();

@@ -295,12 +295,43 @@ fn intersect_boundaries(
 }
 
 pub(crate) fn host_platform(storage: &FileStorage) -> Option<Arc<HostPlatform>> {
+    if !storage.target.is_local() {
+        return None;
+    }
     storage
         .ctx
         .lock()
         .unwrap()
         .as_ref()
         .and_then(|ctx| ctx.get::<HostPlatform>())
+}
+
+async fn platform_roots(storage: &FileStorage) -> Vec<PathBuf> {
+    if let Some(platform) = host_platform(storage)
+        && let Ok(info) = platform.info().await
+    {
+        return info.platform_roots.iter().map(PathBuf::from).collect();
+    }
+    let ctx = storage.ctx.lock().unwrap().clone();
+    if let Some(ctx) = ctx
+        && !storage.target.is_local()
+    {
+        #[derive(Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PlatformRootsReply {
+            platform_roots: Vec<String>,
+        }
+        let service = storage
+            .target
+            .service_name(crate::environment::SERVICE_HOST_PLATFORM);
+        if let Ok(info) =
+            rutis_bridge::session::call_service::<PlatformRootsReply>(&ctx, &service, "info", ())
+                .await
+        {
+            return info.platform_roots.iter().map(PathBuf::from).collect();
+        }
+    }
+    Vec::new()
 }
 
 pub(crate) async fn workspace_resolve(
@@ -350,16 +381,7 @@ pub(crate) async fn workspace_resolve(
         return Err(FileError::cancelled());
     }
     let (path, workspace) = resolved;
-    let mut platform_roots = Vec::new();
-    if let Some(platform) = host_platform(storage)
-        && let Ok(info) = platform.info().await
-    {
-        platform_roots = info
-            .platform_roots
-            .iter()
-            .map(PathBuf::from)
-            .collect::<Vec<_>>();
-    }
+    let platform_roots = platform_roots(storage).await;
     let workspace_inside = path.starts_with(&workspace);
     let system = platform_roots.iter().any(|root| path.starts_with(root));
     let mut roots = Vec::with_capacity(request.roots.len());
