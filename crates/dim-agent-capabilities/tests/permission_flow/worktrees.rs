@@ -531,3 +531,105 @@ async fn a_source_that_becomes_a_git_worktree_is_rechecked_after_a_negative_prob
     assert_eq!(associations.0.load(Ordering::SeqCst), 1);
     agent.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_probe_inside_the_associated_tree_keeps_the_original_target() {
+    let probes = Probes::new();
+    let associations = Arc::new(Associations::default());
+    let agent = granted_agent_with(
+        Arc::new(RiskTools::default()),
+        TestGrants::new(vec![]),
+        TestFiles::new(),
+        probes.platform(),
+        Some(associations.port()),
+    )
+    .await;
+    std::fs::create_dir_all(probes.repo.join("pkg")).unwrap();
+    let session = agent
+        .create_session(
+            config_in(&probes.repo.join("pkg"), writable()),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
+    let target = probes.tree.join("pkg/new.txt");
+    let decision = judge(
+        &permission,
+        &ApprovalCallData {
+            name: "write".into(),
+            input: serde_json::json!({"path": target})
+                .as_object()
+                .unwrap()
+                .clone(),
+        },
+        Some("write_filesystem"),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        decision,
+        Decision::Allow,
+        "the original target tree/pkg/new.txt maps to the relative subtree tree/pkg"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recreated_unrelated_tree_does_not_inherit_the_confirmed_identity() {
+    let probes = Probes::new();
+    let associations = Arc::new(Associations::default());
+    let agent = granted_agent_with(
+        Arc::new(RiskTools::default()),
+        TestGrants::new(vec![]),
+        TestFiles::new(),
+        probes.platform(),
+        Some(associations.port()),
+    )
+    .await;
+    let session = agent
+        .create_session(config_in(&probes.repo, writable()), Default::default())
+        .await
+        .unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
+    let call = |name: &str| ApprovalCallData {
+        name: "write".into(),
+        input: serde_json::json!({"path": probes.tree.join(name)})
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    assert_eq!(
+        judge(
+            &permission,
+            &call("confirmed.txt"),
+            Some("write_filesystem"),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap(),
+        Decision::Allow,
+        "the original linked tree is confirmed"
+    );
+    std::fs::remove_dir_all(&probes.tree).unwrap();
+    std::fs::create_dir_all(&probes.tree).unwrap();
+    std::fs::write(probes.tree.join("unrelated.txt"), "unrelated").unwrap();
+    let decision = judge(
+        &permission,
+        &call("unrelated.txt"),
+        Some("write_filesystem"),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        decision != Decision::Allow,
+        "a recreated unrelated directory must not inherit the confirmed worktree identity: {decision:?}"
+    );
+}

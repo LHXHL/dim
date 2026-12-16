@@ -243,6 +243,121 @@ export type Listing = {
 
 export type RemoveTarget = { path: string } | { parent: string; name: import('./plugin.js').FsEntryName }
 
+export type DirectoryIdentity = {
+  device: number | bigint
+  inode: number | bigint
+}
+
+export type WorkspaceResolveRootInput = {
+  root: string
+  subtree: string
+  identity?: DirectoryIdentity | null
+}
+
+export type WorkspaceBoundary = {
+  workspace: string
+  home: string
+  readOnlyRoots?: string[]
+}
+
+export type WorkspaceResolveRequest = {
+  path: string
+  cwd: string
+  workspace: string
+  roots?: WorkspaceResolveRootInput[]
+  recognize?: boolean
+  boundary?: WorkspaceBoundary | null
+}
+
+export type WorkspaceResolveRootReply = {
+  root: string
+  contains: boolean
+  valid: boolean
+}
+
+export type WorktreeCandidate = {
+  repository: string
+  root: string
+  subtree: string
+  rootIdentity?: DirectoryIdentity | null
+}
+
+export type WorkspaceResolveReply = {
+  path: string
+  workspace: boolean
+  system: boolean
+  roots?: WorkspaceResolveRootReply[]
+  worktree?: WorktreeCandidate | null
+  discoveryError?: string | null
+}
+
+export type WorkspaceToolRequest = {
+  cwd: string
+  input: import('./plugin.js').BridgeJsonObject
+  boundary?: WorkspaceBoundary | null
+}
+
+export type EncodingSource = "bom" | "user" | "utf8Policy"
+
+export type Bom = "none" | "utf8" | "utf16Le" | "utf16Be"
+
+export type Eol = "none" | "lf" | "crlf" | "mixed"
+
+export type TextFileBinding = {
+  rawRevision: number[]
+  encoding: { kind: "utf8" } | { kind: "utf16Le" } | { kind: "utf16Be" } | { kind: "legacy"; name: string }
+  encodingSource: EncodingSource
+  bom: Bom
+  eol: Eol
+}
+
+export type WorkspaceReadReply = {
+  result: import('./plugin.js').ToolResult
+  path: string
+  binding?: TextFileBinding | null
+}
+
+export type WriteBindingInput =
+  | { state: "none" }
+  | { state: "compacted" }
+  | { state: "text"; binding: TextFileBinding }
+
+export type WorkspaceWriteRequest = {
+  cwd: string
+  input: import('./plugin.js').BridgeJsonObject
+  binding?: WriteBindingInput | null
+  boundary?: WorkspaceBoundary | null
+}
+
+export type WorkspaceWriteReply = {
+  result: import('./plugin.js').ToolResult
+  path: string
+  binding?: TextFileBinding | null
+}
+
+export type WorkspaceEditRequest = {
+  cwd: string
+  input: import('./plugin.js').BridgeJsonObject
+  binding?: TextFileBinding | null
+  boundary?: WorkspaceBoundary | null
+}
+
+export type MentionsRequest = {
+  cwd: string
+  query: string
+  limit?: number | bigint | null
+}
+
+export type MentionCandidate = {
+  relativePath: string
+  absolutePath: string
+  dir: boolean
+}
+
+export type MentionsReply = {
+  candidates: MentionCandidate[]
+}
+
 export interface FileStorage {
   /** @throws {FileErrorThrown} */
   read(request: ReadRequest): Promise<ReadReply>
@@ -262,6 +377,20 @@ export interface FileStorage {
   list(request: PathRequest): Promise<Listing>
   /** @throws {FileErrorThrown} */
   remove(request: RemoveTarget): Promise<void>
+  /** @throws {FileErrorThrown} */
+  resolve(request: WorkspaceResolveRequest): Promise<WorkspaceResolveReply>
+  /** @throws {FileErrorThrown} */
+  workspaceRead(request: WorkspaceToolRequest): Promise<WorkspaceReadReply>
+  /** @throws {FileErrorThrown} */
+  workspaceWrite(request: WorkspaceWriteRequest): Promise<WorkspaceWriteReply>
+  /** @throws {FileErrorThrown} */
+  edit(request: WorkspaceEditRequest): Promise<WorkspaceWriteReply>
+  /** @throws {FileErrorThrown} */
+  glob(request: WorkspaceToolRequest): Promise<import('./plugin.js').ToolResult>
+  /** @throws {FileErrorThrown} */
+  grep(request: WorkspaceToolRequest): Promise<import('./plugin.js').ToolResult>
+  /** @throws {FileErrorThrown} */
+  mentions(request: MentionsRequest): Promise<MentionsReply>
 }
 
 export type CredentialVariablesReply = {

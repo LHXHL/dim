@@ -122,6 +122,75 @@ fn positive_integer(value: &Value) -> Option<u64> {
     (number.fract() == 0.0 && number >= 1.0 && number <= u64::MAX as f64).then_some(number as u64)
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceReadReply {
+    pub result: ToolResult,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<TextFileBinding>,
+}
+
+pub(super) async fn op(
+    fs: &super::WorkspaceFs,
+    cwd: &Path,
+    input: &JsonObject,
+    cancel: CancellationToken,
+) -> Result<WorkspaceReadReply, HostError> {
+    let input = match parse(input) {
+        Ok(input) => input,
+        Err(result) => {
+            return Ok(WorkspaceReadReply {
+                result,
+                path: String::new(),
+                binding: None,
+            });
+        }
+    };
+    let (cwd, home, boundary) = (cwd.to_owned(), fs.home().to_owned(), fs.boundary.clone());
+    let outcome = blocking(move || {
+        let path = match resolve_path(&cwd, &home, boundary.as_ref(), Access::Read, &input.path) {
+            Ok(path) => path,
+            Err(PathError::Refused(path)) => {
+                return Ok((refused(&path), path, None));
+            }
+            Err(PathError::Message(message)) => {
+                return Ok((invalid_input(message), PathBuf::new(), None));
+            }
+        };
+        if path.as_os_str().to_str().is_none() {
+            return Ok((
+                super::failed(
+                    format!(
+                        "The resolved read target is not representable text: {}",
+                        input.path
+                    ),
+                    serde_json::json!({ "code": "unrepresentable_path" }),
+                ),
+                PathBuf::new(),
+                None,
+            ));
+        }
+        let target = match Target::for_read(&path, boundary.is_some()) {
+            Ok(target) => target,
+            Err(TargetError::Refused) => return Ok((refused(&path), path, None)),
+            Err(TargetError::Io(error)) => {
+                return Ok((stat_failure(&error, &path, &input.path), path, None));
+            }
+        };
+        read_text(&input, &target, &cancel)
+            .map(|(result, binding)| (result, path.clone(), binding.map(|(_, binding)| binding)))
+    })
+    .await?
+    .map_err(|Cancelled| cancelled())?;
+    let (result, path, binding) = outcome;
+    Ok(WorkspaceReadReply {
+        result,
+        path: path.to_string_lossy().into_owned(),
+        binding,
+    })
+}
+
 pub(super) async fn run(
     tools: &FileTools,
     call_id: &str,
@@ -129,37 +198,19 @@ pub(super) async fn run(
     reads: &FileReads,
     cancel: CancellationToken,
 ) -> Result<ToolResult, HostError> {
-    let input = match parse(input) {
-        Ok(input) => input,
-        Err(result) => return Ok(result),
-    };
     let established = reads.established();
-    let (cwd, home, boundary) = (
-        tools.cwd.clone(),
-        tools.home.clone(),
-        tools.boundary.clone(),
-    );
-    let outcome = blocking(move || {
-        let path = match resolve_path(&cwd, &home, boundary.as_ref(), Access::Read, &input.path) {
-            Ok(path) => path,
-            Err(PathError::Refused(path)) => return Ok((refused(&path), None)),
-            Err(PathError::Message(message)) => return Ok((invalid_input(message), None)),
-        };
-        let target = match Target::for_read(&path, boundary.is_some()) {
-            Ok(target) => target,
-            Err(TargetError::Refused) => return Ok((refused(&path), None)),
-            Err(TargetError::Io(error)) => {
-                return Ok((stat_failure(&error, &path, &input.path), None));
-            }
-        };
-        read_text(&input, &target, &cancel)
-    })
-    .await?
-    .map_err(|Cancelled| cancelled())?;
-    let (result, binding) = outcome;
-    let result = offload(tools, call_id, result).await?;
-    if let Some((path, binding)) = binding {
-        reads.set(path, binding, established);
+    let reply = match tools.resolve_fs_host(&cancel).await.as_ref() {
+        Some(host) => {
+            host.read(&tools.cwd, input.clone(), tools.wire_boundary(), cancel)
+                .await?
+        }
+        None => op(&tools.fs, &tools.cwd, input, cancel).await?,
+    };
+    let result = offload(tools, call_id, reply.result).await?;
+    if let (Some(binding), path) = (reply.binding, reply.path)
+        && !path.is_empty()
+    {
+        reads.set(PathBuf::from(path), binding, established);
     }
     Ok(result)
 }

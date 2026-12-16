@@ -87,10 +87,28 @@ pub async fn mount_endpoint_plugins(
     ctx: &Ctx,
     config: &EndpointConfig,
 ) -> Result<MountedEndpoint, EndpointError> {
-    let files = ctx.plugin(FileStoragePlugin::for_target(
-        config.roots.clone(),
-        config.target.clone(),
-    ));
+    let mut files_plugin =
+        FileStoragePlugin::for_target(config.roots.clone(), config.target.clone());
+    if let Some(workspace) = config.roots.first() {
+        let boundary_home = config
+            .home
+            .as_ref()
+            .filter(|home| config.roots.iter().any(|root| home.starts_with(root)))
+            .cloned()
+            .unwrap_or_else(|| workspace.clone());
+        files_plugin = files_plugin.workspace_boundary(
+            dim_agent_capabilities::workspace_tools::FileToolBoundary {
+                workspace: workspace.clone(),
+                home: boundary_home,
+                write_roots: config.roots[1..].to_vec(),
+                read_only_roots: Vec::new(),
+            },
+        );
+    }
+    if let Some(home) = &config.home {
+        files_plugin = files_plugin.resolution_home(home.clone());
+    }
+    let files = ctx.plugin(files_plugin);
     wait_fiber_active(&files, PLUGIN_WAIT_TIMEOUT).await?;
 
     let platform = ctx.plugin(HostPlatformPlugin::standalone(

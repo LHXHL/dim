@@ -4532,6 +4532,7 @@ fn run_boundary(
     let boundary = FileToolBoundary {
         workspace: workspace.to_owned(),
         home: env_home.to_owned(),
+        write_roots: Vec::new(),
         read_only_roots,
     }
     .canonicalize()

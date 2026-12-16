@@ -1,12 +1,13 @@
 use crate::{
-    host::{HostError, HostFuture, SessionFiles},
-    host_platform::{
-        HostPlatform, HostPlatformError, OutputLimits, SpawnWithStdinRequest, SpawnWithStdinStatus,
+    file_storage::{
+        DirectoryIdentity, FileStorage, WorkspaceResolveReply, WorkspaceResolveRequest,
+        WorkspaceResolveRootInput,
     },
+    host::{HostError, HostFuture, SessionFiles},
+    host_platform::HostPlatform,
     session_grants::SessionGrantsHost,
     workspace_tools::files::canonical_prefix,
 };
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use dim_agent_runtime::{
     AgentBuilder, Feature, Names, SessionConfig, SessionLifecycle, SessionPhase, SessionScope,
 };
@@ -15,8 +16,7 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use std::{
     collections::HashMap,
-    fs::File,
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -102,6 +102,9 @@ pub trait ReadFileAccessFacts: Send + Sync + 'static {
         cwd: &Path,
         cancel: CancellationToken,
     ) -> HostFuture<'_, Vec<PathBuf>>;
+    fn home(&self, _cancel: CancellationToken) -> HostFuture<'_, Option<PathBuf>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 pub struct FileAccessFacts(pub Arc<dyn ReadFileAccessFacts>);
 
@@ -119,6 +122,7 @@ struct Facts {
     files: Arc<SessionFiles>,
     grants: Arc<SessionGrantsHost>,
     worktrees: Arc<Worktrees>,
+    storage: Arc<crate::file_storage::FileStorage>,
 }
 impl ReadFileAccessFacts for Facts {
     fn facts(
@@ -133,12 +137,20 @@ impl ReadFileAccessFacts for Facts {
         let session_id = session_id.to_owned();
         Box::pin(async move {
             let cwd = PathBuf::from(&self.config.cwd);
-            let workspace = tokio::task::spawn_blocking(move || canonical_prefix(cwd))
-                .await
-                .map_err(|error| {
-                    HostError::failed(format!("file access facts task failed: {error}"))
-                })?
-                .map_err(HostError::failed)?;
+            let resolved = crate::file_storage::workspace::workspace_resolve(
+                &self.storage,
+                crate::file_storage::WorkspaceResolveRequest {
+                    path: path.to_string_lossy().into_owned(),
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    workspace: cwd.to_string_lossy().into_owned(),
+                    roots: Vec::new(),
+                    recognize: false,
+                    boundary: None,
+                },
+                cancel.clone(),
+            )
+            .await
+            .map_err(|error| HostError::failed(error.to_string()))?;
             let owned = self
                 .files
                 .0
@@ -151,8 +163,9 @@ impl ReadFileAccessFacts for Facts {
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
             let grants = self.grants.0.grants(cancel.clone()).await?;
+            let path = PathBuf::from(&resolved.path);
             let mut facts = FileFacts {
-                workspace: path.starts_with(&workspace),
+                workspace: resolved.workspace,
                 system: info
                     .platform_roots
                     .iter()
@@ -189,11 +202,19 @@ impl ReadFileAccessFacts for Facts {
         let cwd = cwd.to_path_buf();
         Box::pin(async move { self.worktrees.roots(&cwd, cancel).await })
     }
+    fn home(&self, _cancel: CancellationToken) -> HostFuture<'_, Option<PathBuf>> {
+        Box::pin(async move {
+            Ok(Some(
+                crate::file_storage::workspace::effective_resolution_home(&self.storage).await,
+            ))
+        })
+    }
 }
 
 struct FileAccessFactsPlugin {
     config: Key<SessionScope>,
     platform: Key<HostPlatform>,
+    storage: Key<FileStorage>,
     files: Key<SessionFiles>,
     grants: Key<SessionGrantsHost>,
     identity: Key<SessionScope>,
@@ -205,6 +226,7 @@ impl FileAccessFactsPlugin {
         Ok(Self {
             config: names.key()?,
             platform: names.key()?,
+            storage: names.key()?,
             files: names.key()?,
             grants: names.key()?,
             identity: names.key()?,
@@ -221,6 +243,7 @@ impl DynPlugin for FileAccessFactsPlugin {
         vec![
             self.config.erase(),
             self.platform.erase(),
+            self.storage.erase(),
             self.files.erase(),
             self.grants.erase(),
             self.identity.erase(),
@@ -238,10 +261,11 @@ impl DynPlugin for FileAccessFactsPlugin {
                     .config,
             );
             let platform = ctx.require_at(&self.platform)?;
+            let storage = ctx.require_at(&self.storage)?;
             let identity = ctx.require_at(&self.identity)?;
             let worktrees = Worktrees::new(
                 ctx.clone(),
-                platform.clone(),
+                storage.clone(),
                 ctx.require_at(&self.lifecycle)?,
                 identity.clone(),
                 identity.session_id(),
@@ -260,6 +284,7 @@ impl DynPlugin for FileAccessFactsPlugin {
                     files: ctx.require_at(&self.files)?,
                     grants: ctx.require_at(&self.grants)?,
                     worktrees,
+                    storage,
                 }))),
             )?;
             Ok(Effect::Done)
@@ -267,27 +292,33 @@ impl DynPlugin for FileAccessFactsPlugin {
     }
 }
 
-const METADATA_LIMIT_BYTES: u64 = 64 * 1024;
-
 #[derive(Clone)]
 struct Root {
     directory: WorktreeDirectory,
     subtree: PathBuf,
-    identity: Arc<File>,
+    identity: Option<DirectoryIdentity>,
+    pin: Option<Arc<std::fs::File>>,
 }
 impl Root {
-    fn valid(&self) -> bool {
-        let Ok(current) = open_directory(&self.directory.root) else {
-            return false;
-        };
-        matches!((identity(&current), identity(&self.identity)), (Ok(a), Ok(b)) if a == b)
-            && std::fs::canonicalize(&self.directory.root)
-                .is_ok_and(|path| path == self.directory.root)
-            && canonical_prefix(self.subtree.clone()).is_ok_and(|path| path == self.subtree)
+    fn input(&self) -> WorkspaceResolveRootInput {
+        WorkspaceResolveRootInput {
+            root: self.directory.root.to_string_lossy().into_owned(),
+            subtree: self.subtree.to_string_lossy().into_owned(),
+            identity: self.identity,
+        }
+    }
+    fn pin(root: &Path) -> Option<Arc<std::fs::File>> {
+        crate::file_storage::workspace::open_directory(root)
+            .ok()
+            .map(Arc::new)
     }
 }
 
-type ProbeResult = Result<Option<Root>, HostError>;
+fn pinned_identity(pin: &std::fs::File) -> Option<DirectoryIdentity> {
+    let (device, inode) = crate::file_storage::workspace::identity(pin).ok()?;
+    Some(DirectoryIdentity { device, inode })
+}
+
 #[derive(Default)]
 struct State {
     roots: Vec<Root>,
@@ -296,20 +327,20 @@ struct State {
 
 struct Worktrees {
     ctx: Ctx,
-    platform: Arc<HostPlatform>,
+    storage: Arc<FileStorage>,
     lifecycle: Arc<SessionLifecycle>,
     scope: Arc<SessionScope>,
     session: String,
     workspace: PathBuf,
-    source: Mutex<Option<(WorktreeDirectory, PathBuf)>>,
     state: Mutex<State>,
     stopping: CancellationToken,
     tasks: TaskTracker,
 }
+type ProbeResult = Result<Option<Root>, HostError>;
 impl Worktrees {
     fn new(
         ctx: Ctx,
-        platform: Arc<HostPlatform>,
+        storage: Arc<FileStorage>,
         lifecycle: Arc<SessionLifecycle>,
         scope: Arc<SessionScope>,
         session: String,
@@ -318,12 +349,11 @@ impl Worktrees {
         let stopping = ctx.cancellation_token().child_token();
         Arc::new(Self {
             ctx,
-            platform,
+            storage,
             lifecycle,
             scope,
             session,
             workspace,
-            source: Mutex::new(None),
             state: Mutex::new(State::default()),
             stopping,
             tasks: TaskTracker::new(),
@@ -338,7 +368,60 @@ impl Worktrees {
             state.roots.clear();
         }
         self.tasks.wait().await;
-        *self.source.lock().await = None;
+    }
+
+    async fn resolve(
+        &self,
+        path: String,
+        roots: Vec<WorkspaceResolveRootInput>,
+        recognize: bool,
+        cancel: CancellationToken,
+    ) -> Result<WorkspaceResolveReply, HostError> {
+        match crate::file_storage::workspace::workspace_resolve(
+            &self.storage,
+            WorkspaceResolveRequest {
+                cwd: self.workspace.to_string_lossy().into_owned(),
+                workspace: self.workspace.to_string_lossy().into_owned(),
+                path,
+                roots,
+                recognize,
+                boundary: None,
+            },
+            cancel,
+        )
+        .await
+        {
+            Ok(reply) => Ok(reply),
+            Err(crate::file_storage::FileError::Cancelled { .. }) => Err(cancelled()),
+            Err(error) => Err(HostError::failed(error.to_string())),
+        }
+    }
+
+    async fn valid(&self, root: &Root) -> bool {
+        if let Some(pin) = &root.pin {
+            let pin = pin.clone();
+            let pinned = tokio::task::spawn_blocking(move || pinned_identity(&pin)).await;
+            let fresh = tokio::task::spawn_blocking({
+                let path = root.directory.root.clone();
+                move || crate::file_storage::workspace::directory_identity(&path)
+            })
+            .await;
+            match (pinned, fresh) {
+                (Ok(pinned), Ok(fresh)) if pinned.is_some() && pinned != fresh => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        let reply = self
+            .resolve(
+                self.workspace.to_string_lossy().into_owned(),
+                vec![root.input()],
+                false,
+                self.stopping.clone(),
+            )
+            .await;
+        matches!(reply, Ok(reply) if reply.roots.first().is_some_and(|valid| valid.valid))
     }
 
     async fn contains(
@@ -384,7 +467,7 @@ impl Worktrees {
             state.probes.insert(directory.clone(), receiver.clone());
             let owner = self.clone();
             self.tasks.spawn(async move {
-                let result = owner.discover(&directory).await;
+                let result = owner.probe(&directory).await;
                 sender.send_replace(Some(result));
                 owner.state.lock().await.probes.remove(&directory);
             });
@@ -413,8 +496,7 @@ impl Worktrees {
         {
             return Ok(true);
         }
-        let check = root.clone();
-        if !blocking(move || Ok(check.valid())).await? {
+        if !self.valid(&root).await {
             return Ok(false);
         }
         if self.stopping.is_cancelled() || self.scope.phase() != SessionPhase::Active {
@@ -428,8 +510,7 @@ impl Worktrees {
         if self.stopping.is_cancelled() || self.scope.phase() != SessionPhase::Active {
             return Err(cancelled());
         }
-        let check = root.clone();
-        if !blocking(move || Ok(check.valid())).await? {
+        if !self.valid(&root).await {
             return Ok(false);
         }
         state.roots.push(root);
@@ -437,8 +518,13 @@ impl Worktrees {
     }
 
     async fn refresh(&self, state: &mut State) -> Result<(), HostError> {
-        let roots = state.roots.clone();
-        state.roots = blocking(move || Ok(roots.into_iter().filter(Root::valid).collect())).await?;
+        let mut kept = Vec::with_capacity(state.roots.len());
+        for root in std::mem::take(&mut state.roots) {
+            if self.valid(&root).await {
+                kept.push(root);
+            }
+        }
+        state.roots = kept;
         Ok(())
     }
 
@@ -474,247 +560,43 @@ impl Worktrees {
         }
     }
 
-    async fn discover(&self, candidate: &Path) -> ProbeResult {
-        let mut cached = self.source.lock().await;
-        if cached.is_none() {
-            let workspace = self.workspace.clone();
-            let workspace =
-                blocking(move || canonical_prefix(workspace).map_err(HostError::failed)).await?;
-            let existing = workspace.clone();
-            let existing = blocking(move || existing_directory(&existing)).await?;
-            let Some(source) = self.probe(&existing, None).await? else {
-                return Ok(None);
-            };
-            let relative = workspace
-                .strip_prefix(&source.root)
-                .map_err(|_| HostError::failed("The source workspace is outside its Git root"))?
-                .to_path_buf();
-            *cached = Some((source, relative));
-        }
-        let (source, relative) = cached
-            .as_ref()
-            .expect("a verified source was cached")
-            .clone();
-        drop(cached);
-        let Some(directory) = self.probe(candidate, Some(&source.repository)).await? else {
-            return Ok(None);
-        };
-        let subtree = directory.root.join(relative);
-        blocking(move || {
-            if canonical_prefix(subtree.clone()).map_err(HostError::failed)? != subtree {
-                return Ok(None);
-            }
-            let identity = Arc::new(open_directory(&directory.root).map_err(failed)?);
-            Ok(Some(Root {
-                directory,
-                subtree,
-                identity,
-            }))
-        })
-        .await
-    }
-
-    async fn probe(
-        &self,
-        cwd: &Path,
-        expected: Option<&Path>,
-    ) -> Result<Option<WorktreeDirectory>, HostError> {
-        let Some(root) = self.git_path(cwd, "--show-toplevel").await? else {
-            return Ok(None);
-        };
-        let repository = self
-            .git_path(cwd, "--git-common-dir")
-            .await?
-            .ok_or_else(|| HostError::failed("Git did not report a common directory"))?;
-        let repository =
-            blocking(move || std::fs::canonicalize(repository).map_err(failed)).await?;
-        if expected.is_some_and(|expected| expected != repository) {
-            return Ok(None);
-        }
-        let git_dir = self
-            .git_path(cwd, "--git-dir")
-            .await?
-            .ok_or_else(|| HostError::failed("Git did not report an administrative directory"))?;
-        blocking(move || {
-            let root = std::fs::canonicalize(root).map_err(failed)?;
-            let git_dir = std::fs::canonicalize(git_dir).map_err(failed)?;
-            let entry = root.join(".git");
-            let actual = if std::fs::metadata(&entry).map_err(failed)?.is_dir() {
-                std::fs::canonicalize(&entry).map_err(failed)?
-            } else {
-                let text = metadata_text(&entry)?;
-                let value = text
-                    .strip_prefix("gitdir: ")
-                    .ok_or_else(|| HostError::failed("Invalid worktree gitfile"))?;
-                let value = path_line(value)?;
-                std::fs::canonicalize(root.join(value)).map_err(failed)?
-            };
-            if actual != git_dir {
-                return Err(HostError::failed(
-                    "Worktree Git directory does not match its gitfile",
-                ));
-            }
-            if git_dir == repository {
-                if root.join(".git") != repository {
-                    return Err(HostError::failed(
-                        "The main worktree relationship cannot be verified",
-                    ));
-                }
-            } else {
-                if git_dir.parent() != Some(repository.join("worktrees").as_path()) {
-                    return Err(HostError::failed(
-                        "Invalid linked worktree administrative directory",
-                    ));
-                }
-                let back = path_line(&metadata_text(&git_dir.join("gitdir"))?)?;
-                let back = git_dir.join(back);
-                if back.file_name() != Some(std::ffi::OsStr::new(".git"))
-                    || back
-                        .parent()
-                        .and_then(|parent| std::fs::canonicalize(parent).ok())
-                        .as_ref()
-                        != Some(&root)
-                {
-                    return Err(HostError::failed(
-                        "Worktree Git backlink names another root",
-                    ));
-                }
-                if std::fs::canonicalize(back).map_err(failed)?
-                    != std::fs::canonicalize(&entry).map_err(failed)?
-                {
-                    return Err(HostError::failed("Worktree Git backlink does not match"));
-                }
-                let common = path_line(&metadata_text(&git_dir.join("commondir"))?)?;
-                if std::fs::canonicalize(git_dir.join(common)).map_err(failed)? != repository {
-                    return Err(HostError::failed(
-                        "Worktree common directory does not match",
-                    ));
-                }
-            }
-            Ok(Some(WorktreeDirectory { repository, root }))
-        })
-        .await
-    }
-
-    async fn git_path(&self, cwd: &Path, option: &str) -> Result<Option<PathBuf>, HostError> {
+    async fn probe(&self, directory: &Path) -> ProbeResult {
         if self.stopping.is_cancelled() || self.scope.phase() != SessionPhase::Active {
             return Err(cancelled());
         }
-        let cwd_text = cwd.to_string_lossy().into_owned();
-        let request = SpawnWithStdinRequest {
-            command: String::new(),
-            program: Some("git".into()),
-            args: vec![
-                "-C".into(),
-                cwd_text.clone(),
-                "rev-parse".into(),
-                "--path-format=absolute".into(),
-                option.into(),
-            ],
-            cwd: cwd_text,
-            env: [("LC_ALL".to_owned(), Some("C".to_owned()))].into(),
-            remove_env_prefixes: vec!["GIT_".into()],
-            stdin: None,
-            timeout_ms: 3_000,
-            limits: OutputLimits {
-                stdout: METADATA_LIMIT_BYTES as usize,
-                stderr: 16 * 1024,
+        let roots = {
+            let state = self.state.lock().await;
+            state.roots.iter().map(Root::input).collect()
+        };
+        let reply = self
+            .resolve(
+                directory.to_string_lossy().into_owned(),
+                roots,
+                true,
+                self.stopping.clone(),
+            )
+            .await?;
+        if let Some(error) = reply.discovery_error {
+            return Err(HostError::failed(error));
+        }
+        let Some(worktree) = reply.worktree else {
+            return Ok(None);
+        };
+        let root = PathBuf::from(&worktree.root);
+        let subtree = PathBuf::from(&worktree.subtree);
+        let pin = Root::pin(&root);
+        Ok(Some(Root {
+            directory: WorktreeDirectory {
+                repository: PathBuf::from(&worktree.repository),
+                root,
             },
-        };
-        let stop = self.stopping.clone();
-        let lifecycle = self.lifecycle.clone();
-        let cancelled_by: crate::host::CancelledFn = Arc::new(move || {
-            let stop = stop.clone();
-            let lifecycle = lifecycle.clone();
-            Box::pin(async move {
-                tokio::select! {
-                    _ = stop.cancelled() => {}
-                    _ = lifecycle.closing() => {}
-                }
-                Ok(())
-            })
-        });
-        let reply = match self.platform.spawn_with_stdin(request, cancelled_by).await {
-            Ok(reply) => reply,
-            Err(HostPlatformError::Cancelled) => return Err(cancelled()),
-            Err(error) => return Err(failed(error.to_string())),
-        };
-        match reply.status {
-            SpawnWithStdinStatus::Exited => {}
-            SpawnWithStdinStatus::Cancelled => return Err(cancelled()),
-            SpawnWithStdinStatus::TimedOut => {
-                return Err(HostError::failed("Git worktree discovery timed out"));
-            }
-            SpawnWithStdinStatus::Signaled => {
-                return Err(HostError::failed("Git worktree discovery was killed"));
-            }
-        }
-        if reply.stdout_truncated {
-            return Err(HostError::failed("Git metadata exceeds the path limit"));
-        }
-        if reply.exit_code != Some(0) {
-            let errors = BASE64.decode(&reply.stderr).unwrap_or_default();
-            let diagnostic = String::from_utf8_lossy(&errors);
-            if diagnostic.contains("not a git repository")
-                || diagnostic.contains("must be run in a work tree")
-            {
-                return Ok(None);
-            }
-            return Err(HostError::failed(format!(
-                "Git rejected worktree metadata: exited with {}",
-                reply
-                    .exit_code
-                    .map_or_else(|| "unknown status".to_owned(), |code| code.to_string())
-            )));
-        }
-        let output = BASE64.decode(&reply.stdout).unwrap_or_default();
-        let text = String::from_utf8(output).map_err(failed)?;
-        let path = path_line(&text)?;
-        if !path.is_absolute() {
-            return Err(HostError::failed("Git returned a relative directory"));
-        }
-        Ok(Some(path))
+            subtree,
+            identity: worktree.root_identity,
+            pin,
+        }))
     }
 }
 
-fn metadata_text(path: &Path) -> Result<String, HostError> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path).map_err(failed)?;
-    let metadata = file.metadata().map_err(failed)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(HostError::failed("Git metadata is not a regular file"));
-    }
-    let mut text = String::new();
-    file.take(METADATA_LIMIT_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(failed)?;
-    if text.len() as u64 > METADATA_LIMIT_BYTES {
-        return Err(HostError::failed("Git metadata exceeds the path limit"));
-    }
-    Ok(text)
-}
-fn path_line(text: &str) -> Result<PathBuf, HostError> {
-    let text = text.trim_suffix('\n');
-    #[cfg(windows)]
-    let text = text.trim_suffix('\r');
-    if text.is_empty() || text.contains(['\n', '\r', '\0']) {
-        return Err(HostError::failed(
-            "Git path cannot be represented without ambiguity",
-        ));
-    }
-    Ok(PathBuf::from(text))
-}
 fn existing_directory(path: &Path) -> Result<PathBuf, HostError> {
     let mut path = path;
     loop {
@@ -741,40 +623,6 @@ fn association(session: &str, root: &Root) -> Result<WorktreeAssociation, HostEr
         root: path(&root.directory.root)?,
         subtree: path(&root.subtree)?,
     })
-}
-fn open_directory(path: &Path) -> io::Result<File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS);
-    }
-    options.open(path)
-}
-#[cfg(unix)]
-fn identity(file: &File) -> io::Result<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = file.metadata()?;
-    Ok((metadata.dev(), metadata.ino()))
-}
-#[cfg(windows)]
-fn identity(file: &File) -> io::Result<(u64, u64)> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-    // SAFETY: the file owns a live handle and info is writable for the call.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the successful call initialized info.
-    let info = unsafe { info.assume_init() };
-    Ok((
-        u64::from(info.dwVolumeSerialNumber),
-        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-    ))
 }
 fn failed(error: impl std::fmt::Display) -> HostError {
     HostError::failed(format!("Worktree discovery unavailable: {error}"))

@@ -239,17 +239,9 @@ impl ToolDriver for WorkspaceTools {
                 && let Some(path) = call.input.get("path").and_then(|value| value.as_str())
                 && !path.is_empty()
             {
-                let (cwd, home, path) = (
-                    self.cwd.clone(),
-                    self.files.home().to_owned(),
-                    path.to_owned(),
-                );
-                let target = tokio::task::spawn_blocking(move || {
-                    files::resolve_path(&cwd, &home, None, files::Access::Write, &path)
-                });
                 let path = tokio::select! {
-                    result = target => result.map_err(|error| HostError::failed(error.to_string()))?
-                        .map_err(HostError::failed)?,
+                    target = self.files.resolve_write_target(path, &cancel) => target
+                        .map_err(|error| HostError::failed(error.to_string()))?,
                     _ = cancel.cancelled() => return Err(HostError::Cancelled("Tool execution cancelled.".into())),
                 };
                 let path = path
@@ -376,7 +368,26 @@ impl DynPlugin for WorkspaceToolsPlugin {
                     output_dir.clone(),
                     self.coordinator.clone(),
                     self.config.boundary.clone(),
-                ),
+                )
+                .with_fs_host_resolver({
+                    let ctx = ctx.clone();
+                    Arc::new(move |cancel: CancellationToken| {
+                        let ctx = ctx.clone();
+                        Box::pin(async move {
+                            let storage = {
+                                let lookup = ctx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    lookup.get::<crate::file_storage::FileStorage>()
+                                })
+                            };
+                            tokio::select! {
+                                resolved = storage => resolved.ok().flatten()
+                                    .map(crate::workspace_tools::files::FsHost::Local),
+                                _ = cancel.cancelled() => None,
+                            }
+                        })
+                    })
+                }),
                 output_dir,
                 owner: ctx.get::<SessionFiles>(),
                 session_id: identity.session_id().clone(),
@@ -398,6 +409,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
             })?;
             let mentions = ctx.require_at(&self.mentions)?;
             let search_root = tools.cwd.clone();
+            let tools_host = tools.clone();
             SessionMethods::register_handler(
                 &methods,
                 ctx,
@@ -412,8 +424,10 @@ impl DynPlugin for WorkspaceToolsPlugin {
                         params: value,
                         ..
                     } = call;
-                    let (mentions, root) = (mentions.clone(), search_root.clone());
+                    let files_host = tools_host.clone();
+                    let (root, mentions) = (search_root.clone(), mentions.clone());
                     Box::pin(async move {
+                        let fs_host = files_host.files.resolve_fs_host(&cancel).await;
                         if method == CHANGES_METHOD {
                             #[derive(serde::Deserialize)]
                             #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -441,15 +455,58 @@ impl DynPlugin for WorkspaceToolsPlugin {
                         if session_id.is_empty() {
                             return Err(RpcError::invalid("sessionId must not be empty"));
                         }
-                        let limit = mentions::parse_limit(limit);
-                        let found = tokio::task::spawn_blocking(move || {
-                            mentions.search(&root, &query, limit)
-                        })
-                        .await
-                        .map_err(|error| {
-                            RpcError::app(-32000, "session_files_failed", error.to_string())
-                        })?;
-                        reply(serde_json::json!({"candidates": mentions::candidates(&found)}))
+                        let candidates = match fs_host {
+                            Some(host) => {
+                                let found = host
+                                    .mentions(&root, query, limit, cancel)
+                                    .await
+                                    .map_err(|error| {
+                                        RpcError::app(
+                                            -32000,
+                                            "session_files_failed",
+                                            error.to_string(),
+                                        )
+                                    })?;
+                                found
+                                    .candidates
+                                    .iter()
+                                    .map(|candidate| {
+                                        serde_json::json!({
+                                            "relativePath": candidate.relative_path,
+                                            "absolutePath": candidate.absolute_path,
+                                            "dir": candidate.dir,
+                                        })
+                                    })
+                                    .collect::<Vec<_>>()
+                            }
+                            None => {
+                                let (index, root, query) =
+                                    (mentions.clone(), root.clone(), query.clone());
+                                let limit = crate::workspace_tools::mentions::parse_limit(limit);
+                                let found = tokio::task::spawn_blocking(move || {
+                                    index.search(&root, &query, limit)
+                                })
+                                .await
+                                .map_err(|error| {
+                                    RpcError::app(
+                                        -32000,
+                                        "session_files_failed",
+                                        format!("the mention search failed: {error}"),
+                                    )
+                                })?;
+                                found
+                                    .iter()
+                                    .map(|candidate| {
+                                        serde_json::json!({
+                                            "relativePath": candidate.relative_path,
+                                            "absolutePath": candidate.absolute_path.to_string_lossy(),
+                                            "dir": candidate.dir,
+                                        })
+                                    })
+                                    .collect::<Vec<_>>()
+                            }
+                        };
+                        reply(serde_json::json!({"candidates": candidates}))
                     })
                 }),
             )?;

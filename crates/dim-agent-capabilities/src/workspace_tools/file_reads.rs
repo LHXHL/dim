@@ -24,14 +24,69 @@ pub enum TextEncoding {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub fn legacy_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
+    let canonical: String = name
+        .to_lowercase()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let encoding = match canonical.as_str() {
+        "cp936" => Some(encoding_rs::GBK),
+        "cp932" => Some(encoding_rs::SHIFT_JIS),
+        "cp949" => Some(encoding_rs::EUC_KR),
+        "cp950" => Some(encoding_rs::BIG5),
+        _ => encoding_rs::Encoding::for_label(name.as_bytes()),
+    };
+    encoding.filter(|encoding| *encoding != encoding_rs::REPLACEMENT)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum TextEncodingWire {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+    Legacy { name: String },
+}
+impl serde::Serialize for TextEncoding {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Utf8 => TextEncodingWire::Utf8,
+            Self::Utf16Le => TextEncodingWire::Utf16Le,
+            Self::Utf16Be => TextEncodingWire::Utf16Be,
+            Self::Legacy { name, .. } => TextEncodingWire::Legacy { name: name.clone() },
+        }
+        .serialize(serializer)
+    }
+}
+impl<'de> serde::Deserialize<'de> for TextEncoding {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match TextEncodingWire::deserialize(deserializer)? {
+            TextEncodingWire::Utf8 => Self::Utf8,
+            TextEncodingWire::Utf16Le => Self::Utf16Le,
+            TextEncodingWire::Utf16Be => Self::Utf16Be,
+            TextEncodingWire::Legacy { name } => match legacy_encoding(&name) {
+                Some(encoding) => Self::Legacy { name, encoding },
+                None => {
+                    return Err(serde::de::Error::custom(format!(
+                        "unsupported text encoding: {name}"
+                    )));
+                }
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum EncodingSource {
     Bom,
     User,
     Utf8Policy,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Bom {
     None,
     Utf8,
@@ -39,7 +94,8 @@ pub enum Bom {
     Utf16Be,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Eol {
     None,
     Lf,
@@ -47,7 +103,8 @@ pub enum Eol {
     Mixed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TextFileBinding {
     pub raw_revision: [u8; 32],
     pub encoding: TextEncoding,

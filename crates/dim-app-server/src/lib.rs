@@ -130,6 +130,7 @@ pub struct ServerConfig {
     pub provider_adoption: provider::CatalogAdoption,
     pub user_agent: Option<String>,
     pub file_roots: Vec<PathBuf>,
+    pub workspace_boundary: Option<dim_agent_capabilities::workspace_tools::FileToolBoundary>,
     pub session_defaults: SessionConfig,
     pub hello_timeout: Duration,
     pub write_timeout: Duration,
@@ -175,6 +176,7 @@ impl Default for ServerConfig {
             provider_adoption: Default::default(),
             user_agent: None,
             file_roots: vec![],
+            workspace_boundary: None,
             session_defaults: SessionConfig::default(),
             hello_timeout: Duration::from_secs(5),
             write_timeout: Duration::from_secs(10),
@@ -997,6 +999,13 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     let native_home = execution_root.filter(|_| config.database_path.is_some());
     let mut files =
         dim_agent_capabilities::file_storage::FileStoragePlugin::new(config.file_roots.clone());
+    if let Some(boundary) = &config.workspace_boundary {
+        files = files
+            .resolution_home(boundary.home.clone())
+            .workspace_boundary(boundary.clone());
+    } else if let Some(home) = &config.platform_home {
+        files = files.resolution_home(home.clone());
+    }
     if execution_root.is_some() {
         files = files.with_mount_target(dim_agent_capabilities::environment::MountTarget::Local);
     }
