@@ -654,6 +654,8 @@ pub struct ApprovalRequest {
     pub call: ApprovalCallView,
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<ApprovalToolMeta>,
 }
 #[derive(Debug, Serialize)]

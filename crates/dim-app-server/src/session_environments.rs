@@ -1,8 +1,9 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use dim_agent_capabilities::environment::{
-    EnvironmentManifest, MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM, SessionEnvError,
-    SessionEnvironments, SessionEnvironmentsState,
+    EnvironmentManifest, MountTarget, SessionEnvError, SessionEnvironments,
+    SessionEnvironmentsState,
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params,
@@ -10,21 +11,23 @@ use dim_agent_capabilities::methods::{
 use dim_agent_capabilities::prompt_sources;
 use dim_agent_capabilities::session_broadcast::{SessionNotice, notify};
 use dim_agent_capabilities::timeline_tree::TimelineTree;
-use dim_agent_runtime::{LineCall, Names, SessionLifecycle, SessionScope};
+use dim_agent_runtime::{LineCall, Names, SessionLifecycle, SessionPhase, SessionScope};
 use dim_agent_types::ROOT_BRANCH_ID;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::e2b_environment::E2bEnvironments;
-use crate::environment::ExecutionEnvironments;
+use crate::environment::{EnvironmentAvailabilityChanged, ExecutionEnvironments};
 use crate::storage::SessionStore;
 
 pub(crate) const NAMESPACE: &str = "session.env";
 const UNAVAILABLE: &str = "environments_unavailable";
 const FAILED: &str = "environments_failed";
+const REFRESH_UNHEALTHY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -99,10 +102,11 @@ impl EnvHandler {
         self.ctx.root_ctx().get::<E2bEnvironments>()
     }
 
-    async fn render(
+    fn render_snapshot(
         &self,
         snapshot: SessionEnvironmentsState,
         outcome: Option<&'static str>,
+        event_override: Option<(&MountTarget, bool, Option<EnvironmentManifest>)>,
     ) -> SessionEnvironmentsReply {
         let registry = self.registry();
         let mut envs = Vec::with_capacity(snapshot.envs.len());
@@ -110,19 +114,18 @@ impl EnvHandler {
             let Ok(target) = MountTarget::parse(&raw_target) else {
                 continue;
             };
-            let (online, manifest) = match &registry {
-                Some(registry) => {
-                    let services = registry.available_services(&target);
-                    let ready = services.iter().any(|name| name == SERVICE_FS_HOST)
-                        && services.iter().any(|name| name == SERVICE_HOST_PLATFORM);
-                    let manifest = if ready {
-                        registry.describe(&target).await.ok()
-                    } else {
-                        None
-                    };
-                    (ready, manifest)
+            let (online, manifest) = match event_override {
+                Some((event_target, online, ref manifest)) if event_target == &target => {
+                    (online, manifest.clone())
                 }
-                None => (target.is_local(), None),
+                _ => match registry.as_deref() {
+                    Some(registry) => match registry.readiness(&target) {
+                        Some(manifest) => (true, Some(manifest)),
+                        None if target.is_local() => (true, None),
+                        None => (false, None),
+                    },
+                    None => (target.is_local(), None),
+                },
             };
             envs.push(SessionEnvView {
                 target,
@@ -142,7 +145,22 @@ impl EnvHandler {
 
     async fn get(&self) -> Result<Value, RpcError> {
         let cell = self.cell()?;
-        let reply = self.render(cell.get(), None).await;
+        if let Some(registry) = self.registry() {
+            let snapshot = cell.get();
+            let unhealthy: Vec<MountTarget> = snapshot
+                .envs
+                .keys()
+                .filter_map(|raw| MountTarget::parse(raw).ok())
+                .filter(|target| registry.is_unhealthy(target))
+                .collect();
+            if !unhealthy.is_empty() {
+                let refreshes = unhealthy
+                    .iter()
+                    .map(|target| registry.refresh_unhealthy(target, REFRESH_UNHEALTHY_TIMEOUT));
+                futures_util::future::join_all(refreshes).await;
+            }
+        }
+        let reply = self.render_snapshot(cell.get(), None, None);
         serialize_reply(&reply)
     }
 
@@ -227,15 +245,18 @@ impl EnvHandler {
                 let registry = self.registry().ok_or_else(|| {
                     RpcError::app(-32000, UNAVAILABLE, "Execution environments unavailable")
                 })?;
-                let manifest = registry.describe(&target).await.map_err(|_| {
-                    RpcError::app(
-                        -32000,
-                        "env_offline",
-                        format!(
-                            "Environment `{target}` is offline; provide cwd or connect it first"
-                        ),
-                    )
-                })?;
+                let manifest = match registry.readiness(&target) {
+                    Some(manifest) => manifest,
+                    None => registry.describe(&target).await.map_err(|_| {
+                        RpcError::app(
+                            -32000,
+                            "env_offline",
+                            format!(
+                                "Environment `{target}` is offline; provide cwd or connect it first"
+                            ),
+                        )
+                    })?,
+                };
                 if let Some(first) = manifest
                     .roots
                     .first()
@@ -282,7 +303,7 @@ impl EnvHandler {
             e2b.bind_owner_session(&target, session_id.clone());
         }
         let outcome = self.adopt_all(&cancel).await?;
-        let reply = self.render(updated, Some(outcome)).await;
+        let reply = self.render_snapshot(updated, Some(outcome), None);
         self.broadcast(&session_id, &reply);
         serialize_reply(&reply)
     }
@@ -326,7 +347,7 @@ impl EnvHandler {
         }
         let updated = cell.set(persisted).map_err(map_env_error)?;
         let outcome = self.adopt_all(&cancel).await?;
-        let reply = self.render(updated, Some(outcome)).await;
+        let reply = self.render_snapshot(updated, Some(outcome), None);
         self.broadcast(&session_id, &reply);
         serialize_reply(&reply)
     }
@@ -379,7 +400,7 @@ impl EnvHandler {
             let _ = e2b.disconnect_if_owned_by(&target, &session_id).await;
         }
         let outcome = self.adopt_all(&cancel).await?;
-        let reply = self.render(updated, Some(outcome)).await;
+        let reply = self.render_snapshot(updated, Some(outcome), None);
         self.broadcast(&session_id, &reply);
         serialize_reply(&reply)
     }
@@ -416,15 +437,7 @@ impl DynPlugin for SessionEnvironmentsPlugin {
 
             let session_id = scope.session_id().clone();
             let cleanup_root = ctx.root_ctx();
-            ctx.effect(move || async move {
-                if !lifecycle.unloading()
-                    && let Some(e2b) = cleanup_root.get::<E2bEnvironments>()
-                {
-                    e2b.disconnect_owned_by(&session_id).await;
-                }
-                Ok(())
-            })?;
-
+            let tasks = TaskTracker::new();
             let handler = Arc::new(EnvHandler {
                 tree,
                 scope,
@@ -433,6 +446,68 @@ impl DynPlugin for SessionEnvironmentsPlugin {
                 gate: tokio::sync::Mutex::new(()),
                 store,
             });
+            let availability_handler = handler.clone();
+            let availability_session_id = session_id.clone();
+            let availability_cancel = ctx.cancellation_token();
+            let availability_lifecycle = lifecycle.clone();
+            let availability_root = ctx.root_ctx();
+            tasks.spawn(async move {
+                let activated = tokio::select! {
+                    _ = availability_cancel.cancelled() => false,
+                    active = availability_lifecycle.activated() => active,
+                };
+                if !activated {
+                    return;
+                }
+                let (availability_tx, mut availability_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<EnvironmentAvailabilityChanged>();
+                let Ok(subscription) = availability_root.on::<EnvironmentAvailabilityChanged>(
+                    move |event: Arc<EnvironmentAvailabilityChanged>, _| {
+                        let _ = availability_tx.send((*event).clone());
+                        async { Ok(None) }
+                    },
+                ) else {
+                    return;
+                };
+                loop {
+                    let event = tokio::select! {
+                        biased;
+                        _ = availability_cancel.cancelled() => break,
+                        _ = availability_lifecycle.closing() => break,
+                        received = availability_rx.recv() => match received {
+                            Some(event) => event,
+                            None => break,
+                        },
+                    };
+                    if availability_handler.scope.phase() != SessionPhase::Active {
+                        continue;
+                    }
+                    let Ok(cell) = availability_handler.cell() else {
+                        continue;
+                    };
+                    let current = cell.get();
+                    if !current.envs.contains_key(event.target.as_str()) {
+                        continue;
+                    }
+                    let reply = availability_handler.render_snapshot(
+                        current,
+                        None,
+                        Some((&event.target, event.online, event.manifest)),
+                    );
+                    availability_handler.broadcast(&availability_session_id, &reply);
+                }
+                drop(subscription);
+            });
+            ctx.effect(move || async move {
+                tasks.close();
+                tasks.wait().await;
+                if !lifecycle.unloading()
+                    && let Some(e2b) = cleanup_root.get::<E2bEnvironments>()
+                {
+                    e2b.disconnect_owned_by(&session_id).await;
+                }
+                Ok(())
+            })?;
             SessionMethods::register_handler(
                 &methods,
                 ctx,

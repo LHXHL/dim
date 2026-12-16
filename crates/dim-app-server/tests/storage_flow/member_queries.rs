@@ -179,6 +179,7 @@ fn origin(family: usize, sequence: u64, other_group: bool) -> EventKind {
                 input: Default::default(),
             },
             reason: "choose".into(),
+            env: None,
         }),
         5 => EventKind::CollaborationMessage(CollaborationMessageData {
             turn_id: "turn".into(),

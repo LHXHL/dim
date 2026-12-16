@@ -43,6 +43,7 @@ export type ApprovalRequestData = {
   source: BranchSource
   call: ApprovalCallData
   reason: string
+  env?: string | null
 }
 
 export type PendingRequestSummary = {
@@ -63,6 +64,7 @@ export type AdmitRequest = {
   call: ApprovalCallData
   source: BranchSource
   risk?: string | null
+  env?: string | null
 }
 
 export type AdmitError = { denied: { reason: string } } | { cancelled: { reason: string } } | "closed"

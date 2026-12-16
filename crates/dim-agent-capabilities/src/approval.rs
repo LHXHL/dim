@@ -35,6 +35,8 @@ pub struct AdmitRequest {
     pub call: ApprovalCallData,
     pub source: BranchSource,
     pub risk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
 }
 
 #[derive(Clone)]
@@ -81,7 +83,13 @@ impl AdmitRequest {
             call,
             source,
             risk: risk.map(str::to_owned),
+            env: None,
         }
+    }
+
+    pub fn with_env(mut self, env: Option<String>) -> Self {
+        self.env = env;
+        self
     }
 }
 
@@ -255,7 +263,12 @@ impl Approval {
         if self.inner.lock().unwrap().closed {
             return Err(AdmitError::Closed);
         }
-        let AdmitRequest { call, source, risk } = request;
+        let AdmitRequest {
+            call,
+            source,
+            risk,
+            env,
+        } = request;
         let risk = risk.as_deref();
         let mut policies = self.policy.subscribe();
         let admission = self
@@ -314,6 +327,7 @@ impl Approval {
                     source,
                     call,
                     reason,
+                    env,
                 })
                 .into(),
             );

@@ -2887,13 +2887,16 @@ async fn resolve_create_environments(
                         "Execution environments unavailable",
                     )
                 })?;
-                let manifest = registry.describe(&target).await.map_err(|_| {
-                    RpcError::app(
-                        -32000,
-                        "env_offline",
-                        format!("Environment `{target}` is offline; connect it or provide cwd"),
-                    )
-                })?;
+                let manifest = match registry.readiness(&target) {
+                    Some(manifest) => manifest,
+                    None => registry.describe(&target).await.map_err(|_| {
+                        RpcError::app(
+                            -32000,
+                            "env_offline",
+                            format!("Environment `{target}` is offline; connect it or provide cwd"),
+                        )
+                    })?,
+                };
                 if let Some(root) = manifest
                     .roots
                     .first()
