@@ -285,7 +285,7 @@ async fn standalone_binary_serves_stdio_with_and_without_endpoint_subcommand() {
             &fs_service,
             "mentions",
             (MentionsRequest {
-                cwd,
+                cwd: cwd.clone(),
                 query: "hello".into(),
                 limit: Some(10),
             },),
@@ -297,6 +297,194 @@ async fn standalone_binary_serves_stdio_with_and_without_endpoint_subcommand() {
                 .candidates
                 .iter()
                 .any(|c| c.relative_path.ends_with("hello.rs"))
+        );
+
+        let outside_dir = dir.join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("outside-secret.txt");
+        std::fs::write(&outside_file, "OUTSIDE_SECRET_MARKER\n").unwrap();
+        let outside_path = outside_file.to_string_lossy().into_owned();
+
+        let outside_resolve: Result<WorkspaceResolveReply, _> = call_service(
+            &root,
+            &fs_service,
+            "resolve",
+            (WorkspaceResolveRequest {
+                path: outside_path.clone(),
+                cwd: cwd.clone(),
+                workspace: cwd.clone(),
+                roots: Vec::new(),
+                recognize: false,
+            },),
+        )
+        .await;
+        assert!(
+            outside_resolve.is_err(),
+            "resolve outside --root must fail: {outside_resolve:?}"
+        );
+
+        let outside_read: WorkspaceReadReply = call_service(
+            &root,
+            &fs_service,
+            "workspaceRead",
+            (WorkspaceToolRequest {
+                cwd: cwd.clone(),
+                input: json!({ "path": outside_path }).as_object().unwrap().clone(),
+                boundary: None,
+            },),
+        )
+        .await
+        .expect("workspaceRead outside --root returns structured refusal");
+        assert_eq!(outside_read.result.is_error, Some(true));
+        let read_json = serde_json::to_value(&outside_read.result).unwrap();
+        assert_eq!(
+            read_json["structuredContent"]["code"], "outside_file_roots",
+            "{read_json}"
+        );
+        assert!(
+            !read_json.to_string().contains("OUTSIDE_SECRET_MARKER"),
+            "{read_json}"
+        );
+
+        let outside_write: WorkspaceWriteReply = call_service(
+            &root,
+            &fs_service,
+            "workspaceWrite",
+            (WorkspaceWriteRequest {
+                cwd: cwd.clone(),
+                input: json!({ "path": outside_path, "content": "overwritten\n" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                binding: Some(WriteBindingInput::None),
+                boundary: None,
+            },),
+        )
+        .await
+        .expect("workspaceWrite outside --root returns structured refusal");
+        assert_eq!(outside_write.result.is_error, Some(true));
+        assert_eq!(
+            serde_json::to_value(&outside_write.result).unwrap()["structuredContent"]["code"],
+            "outside_file_roots"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).unwrap(),
+            "OUTSIDE_SECRET_MARKER\n"
+        );
+
+        let outside_edit: WorkspaceWriteReply = call_service(
+            &root,
+            &fs_service,
+            "edit",
+            (WorkspaceEditRequest {
+                cwd: cwd.clone(),
+                input: json!({
+                    "path": outside_path,
+                    "edits": [{ "oldText": "OUTSIDE", "newText": "HACKED" }]
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                binding: None,
+                boundary: None,
+            },),
+        )
+        .await
+        .expect("edit outside --root returns structured refusal");
+        assert_eq!(outside_edit.result.is_error, Some(true));
+        assert_eq!(
+            serde_json::to_value(&outside_edit.result).unwrap()["structuredContent"]["code"],
+            "outside_file_roots"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).unwrap(),
+            "OUTSIDE_SECRET_MARKER\n"
+        );
+
+        let outside_glob: serde_json::Value = call_service(
+            &root,
+            &fs_service,
+            "glob",
+            (WorkspaceToolRequest {
+                cwd: cwd.clone(),
+                input: json!({ "pattern": "*.txt", "path": outside_dir.to_string_lossy() })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                boundary: None,
+            },),
+        )
+        .await
+        .expect("glob outside --root returns structured refusal");
+        assert_eq!(outside_glob["isError"], true, "{outside_glob}");
+        assert_eq!(
+            outside_glob["structuredContent"]["code"], "outside_file_roots",
+            "{outside_glob}"
+        );
+        assert!(
+            !outside_glob.to_string().contains("outside-secret"),
+            "{outside_glob}"
+        );
+
+        let outside_grep: serde_json::Value = call_service(
+            &root,
+            &fs_service,
+            "grep",
+            (WorkspaceToolRequest {
+                cwd: cwd.clone(),
+                input: json!({ "pattern": "OUTSIDE_SECRET_MARKER", "path": outside_dir.to_string_lossy() })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                boundary: None,
+            },),
+        )
+        .await
+        .expect("grep outside --root returns structured refusal");
+        assert_eq!(outside_grep["isError"], true, "{outside_grep}");
+        assert_eq!(
+            outside_grep["structuredContent"]["code"], "outside_file_roots",
+            "{outside_grep}"
+        );
+        assert!(
+            !outside_grep.to_string().contains("OUTSIDE_SECRET_MARKER"),
+            "{outside_grep}"
+        );
+
+        let outside_mentions: Result<MentionsReply, _> = call_service(
+            &root,
+            &fs_service,
+            "mentions",
+            (MentionsRequest {
+                cwd: outside_dir.to_string_lossy().into_owned(),
+                query: "outside".into(),
+                limit: Some(10),
+            },),
+        )
+        .await;
+        assert!(
+            outside_mentions.is_err(),
+            "mentions outside --root must fail: {outside_mentions:?}"
+        );
+
+        let widened_read: Result<WorkspaceReadReply, _> = call_service(
+            &root,
+            &fs_service,
+            "workspaceRead",
+            (WorkspaceToolRequest {
+                cwd: cwd.clone(),
+                input: json!({ "path": outside_path }).as_object().unwrap().clone(),
+                boundary: Some(dim_agent_capabilities::file_storage::WorkspaceBoundary {
+                    workspace: outside_dir.to_string_lossy().into_owned(),
+                    home: outside_dir.to_string_lossy().into_owned(),
+                    read_only_roots: vec![outside_dir.to_string_lossy().into_owned()],
+                }),
+            },),
+        )
+        .await;
+        assert!(
+            widened_read.is_err(),
+            "widening boundary beyond --root must be rejected: {widened_read:?}"
         );
 
         let _ = closer_stdin.lock().unwrap().take();

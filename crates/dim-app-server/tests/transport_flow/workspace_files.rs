@@ -532,3 +532,118 @@ async fn web_can_search_only_an_authorized_project_without_starting_a_session() 
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&assets);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn configured_platform_home_unifies_tilde_resolution_in_app_server() {
+    let home = home();
+    let custom_home = home.join("configured-home");
+    std::fs::create_dir_all(&custom_home).unwrap();
+    let custom_home = custom_home.canonicalize().unwrap();
+    std::fs::write(custom_home.join("tilde-note.txt"), "hello custom home\n").unwrap();
+
+    let (mut cfg, socket_dir) = config(&home);
+    cfg.platform_home = Some(custom_home.clone());
+    cfg.session_defaults.tools = Some(vec![
+        "read".into(),
+        "write".into(),
+        "edit".into(),
+        "grep".into(),
+    ]);
+    cfg.session_defaults.permission_policy = dim_agent_types::PermissionPolicy {
+        preset: dim_agent_types::PermissionPreset::WorkspaceWrite,
+        ..Default::default()
+    };
+
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        ModelProviderPlugin::new,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: home.join("outputs"),
+        },
+        BranchToolConfig::default(),
+    );
+    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::session_grants::install(&mut builder);
+    dim_agent_capabilities::file_access::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    let server = serve(builder, cfg).await.unwrap();
+    hold_temp_dir(socket_dir);
+
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc("session.create", json!({"cwd": custom_home}))
+        .await;
+    assert_ok(&created);
+    let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    async fn submit_and_wait(client: &mut Client, session: &str, text: String) {
+        let sent = client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": session, "branchId": "main", "text": text}),
+            )
+            .await;
+        assert_ok(&sent);
+        let idle = client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": session, "branchId": "main"}),
+            )
+            .await;
+        assert_ok(&idle);
+    }
+
+    submit_and_wait(
+        &mut client,
+        &session,
+        format!("tool:read {}", json!({"path": "~/tilde-note.txt"})),
+    )
+    .await;
+    submit_and_wait(
+        &mut client,
+        &session,
+        format!(
+            "tool:edit {}",
+            json!({
+                "path": "~/tilde-note.txt",
+                "edits": [{"oldText": "hello", "newText": "updated"}]
+            })
+        ),
+    )
+    .await;
+    submit_and_wait(
+        &mut client,
+        &session,
+        format!(
+            "tool:write {}",
+            json!({"path": "~/created.txt", "content": "created via tilde\n"})
+        ),
+    )
+    .await;
+    submit_and_wait(
+        &mut client,
+        &session,
+        format!(
+            "tool:grep {}",
+            json!({"pattern": "updated custom home", "path": "~/tilde-note.txt"})
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        std::fs::read_to_string(custom_home.join("tilde-note.txt")).unwrap(),
+        "updated custom home\n",
+        "~ read/edit/approval must resolve to configured platform_home"
+    );
+    assert_eq!(
+        std::fs::read_to_string(custom_home.join("created.txt")).unwrap(),
+        "created via tilde\n",
+        "~ write must resolve to configured platform_home without prompting"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+}

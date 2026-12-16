@@ -198,9 +198,9 @@ pub(crate) fn workspace_fs(
     let requested = boundary.map(|boundary| boundary.boundary()).transpose()?;
     let effective = match (host, requested) {
         (None, None) => None,
-        (None, Some(boundary)) => {
+        (None, Some(mut boundary)) => {
             let roots = storage.roots.lock().unwrap().clone();
-            let boundary = canonicalize_boundary(&boundary)?;
+            boundary = canonicalize_boundary(&boundary)?;
             let covered = |target: &PathBuf| roots.iter().any(|root| target.starts_with(root));
             if !covered(&boundary.workspace) {
                 return Err(FileError::invalid(
@@ -212,17 +212,25 @@ pub(crate) fn workspace_fs(
                     "the workspace boundary home is outside the authorized file roots",
                 ));
             }
-            Some(boundary)
+            boundary.read_only_roots.retain(covered);
+            Some((boundary, true))
         }
-        (Some(host), None) => Some(canonicalize_boundary(&host)?),
-        (Some(host), Some(boundary)) => Some(intersect_boundaries(
-            &canonicalize_boundary(&host)?,
-            &canonicalize_boundary(&boundary)?,
-        )?),
+        (Some(host), None) => Some((canonicalize_boundary(&host)?, false)),
+        (Some(host), Some(boundary)) => Some((
+            intersect_boundaries(
+                &canonicalize_boundary(&host)?,
+                &canonicalize_boundary(&boundary)?,
+            )?,
+            true,
+        )),
     };
     Ok(match effective {
-        Some(boundary) => {
-            let home = boundary.home.clone();
+        Some((boundary, requested_home)) => {
+            let home = if requested_home {
+                boundary.home.clone()
+            } else {
+                storage.resolution_home.clone()
+            };
             Arc::new(WorkspaceFs::with_locks(home, locks, Some(boundary)))
         }
         None => {
@@ -598,7 +606,19 @@ pub(crate) async fn workspace_mentions_op(
             ));
         }
     }
-    let index = storage.mentions.clone();
+    let index = storage
+        .ctx
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|ctx| {
+            storage
+                .target
+                .is_local()
+                .then(|| ctx.get::<crate::workspace_tools::mentions::MentionIndex>())
+                .flatten()
+        })
+        .unwrap_or_else(|| storage.mentions.clone());
     let query = request.query.clone();
     let limit = crate::workspace_tools::mentions::parse_limit(request.limit);
     let token = cancel.clone();
