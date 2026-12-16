@@ -234,6 +234,8 @@ export type {
 /** `SessionLanguage.set` updates the in-memory session cell and returns `{ previous, version }`; callers persisting or adopting a language change must also write the session record and trigger `dim/language` prompt adoption with that version. */
 export type {
   SessionLanguage, SessionLanguageReply, SessionLanguageChange, ReplyLanguage,
+  SessionEnvironments, SessionEnvironmentsState, SessionEnvironmentsConfig, SessionEnvEntry,
+  SessionEnvError, SessionEnvErrorThrown,
 } from './branch-services.js';
 export type SessionsErrorCode = import('./branch-services.js').SessionsErrorThrown['code'];
 

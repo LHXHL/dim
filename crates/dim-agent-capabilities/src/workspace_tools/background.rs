@@ -1,9 +1,10 @@
 use super::exec::{background_result, recovered_result};
 use crate::{
     context_block,
+    environment::{MountTarget, RemotePlatformClient, remote_error_to_platform_error},
     host_platform::{
-        HostPlatform, HostPlatformError, OutputRequest, TaskFailure, TaskRequest, WaitReply,
-        WaitRequest, WaitStatus,
+        HostPlatform, HostPlatformError, OutputPageReply, OutputRequest, TaskFailure, TaskRequest,
+        WaitReply, WaitRequest, WaitStatus,
     },
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
 };
@@ -33,6 +34,8 @@ pub struct AdoptRequest {
     pub description: String,
     pub title: Option<String>,
     pub output_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
@@ -77,10 +80,113 @@ pub const OUTPUT_PAGE_BYTES_MAX: u64 = 4 * 1024 * 1024;
 
 const STOP_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+#[derive(Clone)]
+enum ExecPlatform {
+    Local(Arc<HostPlatform>),
+    Remote(RemotePlatformClient),
+}
+
+impl ExecPlatform {
+    fn for_target(
+        local: &Arc<HostPlatform>,
+        ctx: &Ctx,
+        target: &MountTarget,
+    ) -> Result<Self, HostPlatformError> {
+        match target {
+            MountTarget::Local => Ok(Self::Local(local.clone())),
+            MountTarget::Remote(_) => RemotePlatformClient::resolve(ctx, target)
+                .map(Self::Remote)
+                .map_err(remote_error_to_platform_error),
+        }
+    }
+
+    async fn wait(
+        &self,
+        request: WaitRequest,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<WaitReply, HostPlatformError> {
+        match self {
+            Self::Local(platform) => {
+                let cb = match cancel {
+                    Some(token) => cancelled_fn(token),
+                    None => never_cancelled(),
+                };
+                platform.wait(request, cb).await
+            }
+            Self::Remote(remote) => remote
+                .wait(&request, cancel.cloned())
+                .await
+                .map_err(remote_error_to_platform_error),
+        }
+    }
+
+    async fn kill(&self, host_task_id: &str) -> Result<(), HostPlatformError> {
+        match self {
+            Self::Local(platform) => {
+                platform
+                    .kill(TaskRequest {
+                        task_id: host_task_id.to_owned(),
+                    })
+                    .await
+            }
+            Self::Remote(remote) => remote
+                .kill(host_task_id.to_owned())
+                .await
+                .map_err(remote_error_to_platform_error),
+        }
+    }
+
+    async fn settle(&self, host_task_id: &str) -> Result<(), HostPlatformError> {
+        match self {
+            Self::Local(platform) => {
+                platform
+                    .settle(TaskRequest {
+                        task_id: host_task_id.to_owned(),
+                    })
+                    .await
+            }
+            Self::Remote(remote) => remote
+                .settle(host_task_id.to_owned())
+                .await
+                .map_err(remote_error_to_platform_error),
+        }
+    }
+
+    async fn tail(
+        &self,
+        host_task_id: &str,
+    ) -> Result<crate::host_platform::command::OutputTail, HostPlatformError> {
+        match self {
+            Self::Local(platform) => {
+                platform
+                    .tail(TaskRequest {
+                        task_id: host_task_id.to_owned(),
+                    })
+                    .await
+            }
+            Self::Remote(remote) => remote
+                .tail(host_task_id.to_owned())
+                .await
+                .map_err(remote_error_to_platform_error),
+        }
+    }
+
+    async fn output(&self, request: OutputRequest) -> Result<OutputPageReply, HostPlatformError> {
+        match self {
+            Self::Local(platform) => platform.output(request).await,
+            Self::Remote(remote) => remote
+                .output(&request)
+                .await
+                .map_err(remote_error_to_platform_error),
+        }
+    }
+}
+
 struct Task {
     description: String,
     cancel: CancellationToken,
     host_task_id: Option<String>,
+    target: MountTarget,
     output_path: String,
     final_preview: Option<String>,
     ended: watch::Sender<Option<ExecEndedData>>,
@@ -91,12 +197,14 @@ impl Task {
         description: String,
         cancel: CancellationToken,
         host_task_id: Option<String>,
+        target: MountTarget,
         output_path: String,
     ) -> Self {
         Self {
             description,
             cancel,
             host_task_id,
+            target,
             output_path,
             final_preview: None,
             ended: watch::Sender::new(None),
@@ -123,7 +231,7 @@ fn missing_reply(output_path: &str) -> WaitReply {
 }
 
 async fn wait_owner(
-    platform: &HostPlatform,
+    platform: &ExecPlatform,
     host_task_id: &str,
     cancel: &CancellationToken,
     pending: Option<&watch::Sender<bool>>,
@@ -134,17 +242,13 @@ async fn wait_owner(
                 task_id: host_task_id.to_owned(),
                 timeout_ms: None,
             },
-            cancelled_fn(cancel),
+            Some(cancel),
         )
         .await;
     match waited {
         Ok(reply) => Some(reply),
         Err(HostPlatformError::Cancelled) => {
-            let killed = platform
-                .kill(TaskRequest {
-                    task_id: host_task_id.to_owned(),
-                })
-                .await;
+            let killed = platform.kill(host_task_id).await;
             match killed {
                 Ok(()) | Err(HostPlatformError::TaskUnknown | HostPlatformError::TaskEnded) => {}
                 Err(_) => {
@@ -159,7 +263,7 @@ async fn wait_owner(
                         task_id: host_task_id.to_owned(),
                         timeout_ms: None,
                     },
-                    never_cancelled(),
+                    None,
                 )
                 .await
                 .ok()
@@ -168,26 +272,18 @@ async fn wait_owner(
     }
 }
 
-async fn stop_owner(platform: &HostPlatform, host_task_id: &str) {
-    let _ = platform
-        .kill(TaskRequest {
-            task_id: host_task_id.to_owned(),
-        })
-        .await;
+async fn stop_owner(platform: &ExecPlatform, host_task_id: &str) {
+    let _ = platform.kill(host_task_id).await;
     let _ = platform
         .wait(
             WaitRequest {
                 task_id: host_task_id.to_owned(),
                 timeout_ms: None,
             },
-            never_cancelled(),
+            None,
         )
         .await;
-    let _ = platform
-        .settle(TaskRequest {
-            task_id: host_task_id.to_owned(),
-        })
-        .await;
+    let _ = platform.settle(host_task_id).await;
 }
 
 fn cancelled_fn(token: &CancellationToken) -> crate::host::CancelledFn {
@@ -240,8 +336,18 @@ impl BackgroundExec {
         #[cfg(feature = "testing")]
         testing::pause(&request.output_path).await;
         let _handover = self.inner.tasks.token();
+        let target = request
+            .env
+            .as_deref()
+            .and_then(|raw| MountTarget::parse(raw).ok())
+            .unwrap_or(MountTarget::Local);
+        let exec_platform =
+            match ExecPlatform::for_target(&self.inner.platform, &self.inner.ctx, &target) {
+                Ok(platform) => platform,
+                Err(_) => return Err(AdoptError::Closing),
+            };
         if self.inner.state.lock().unwrap().closing {
-            stop_owner(&self.inner.platform, &request.host_task_id).await;
+            stop_owner(&exec_platform, &request.host_task_id).await;
             return Err(AdoptError::Closing);
         }
         let (acquired_tx, acquired_rx) = oneshot::channel::<()>();
@@ -264,7 +370,7 @@ impl BackgroundExec {
         if acquired_rx.await.is_err() {
             drop(release_hold);
             let _ = hold_task.await;
-            stop_owner(&self.inner.platform, &request.host_task_id).await;
+            stop_owner(&exec_platform, &request.host_task_id).await;
             return Err(AdoptError::Closing);
         }
         let cancel = self.inner.lifecycle.child_token();
@@ -299,6 +405,7 @@ impl BackgroundExec {
                             description.clone(),
                             cancel.clone(),
                             Some(host_task_id.clone()),
+                            target.clone(),
                             data.output_path.clone(),
                         ),
                     );
@@ -309,7 +416,7 @@ impl BackgroundExec {
         let event = match committed {
             Ok(event) => event,
             Err(error) => {
-                stop_owner(&self.inner.platform, &host_task_id).await;
+                stop_owner(&exec_platform, &host_task_id).await;
                 drop(release_hold);
                 let _ = hold_task.await;
                 return Err(if self.inner.state.lock().unwrap().closing {
@@ -327,7 +434,7 @@ impl BackgroundExec {
         let task_id = data.task_id.clone();
         let output_path = data.output_path.clone();
         let owner = Arc::clone(&self.inner);
-        let platform = self.inner.platform.clone();
+        let platform = exec_platform;
         let supervised = task_id.clone();
         let parent = dim_agent_runtime::core::current_parent_call_id();
         let pending = self.pending_stop(&supervised);
@@ -352,11 +459,7 @@ impl BackgroundExec {
                     })
                     .into(),
                 );
-                let _ = platform
-                    .settle(TaskRequest {
-                        task_id: host_task_id,
-                    })
-                    .await;
+                let _ = platform.settle(&host_task_id).await;
                 drop(release_hold);
                 let _ = hold_task.await;
                 if let Ok(event) = &ended {
@@ -386,7 +489,7 @@ impl BackgroundExec {
     }
 
     pub async fn output(&self, task_id: String) -> Result<String, TaskError> {
-        let (host_task_id, _) = {
+        let (host_task_id, target) = {
             let state = self.inner.state.lock().unwrap();
             if state.closed {
                 return Err(TaskError::Closed);
@@ -397,19 +500,17 @@ impl BackgroundExec {
             {
                 return Ok(preview.clone());
             }
-            (task.host_task_id.clone(), task.output_path.clone())
+            (task.host_task_id.clone(), task.target.clone())
         };
         let Some(host_task_id) = host_task_id else {
             return Err(TaskError::Unknown);
         };
-        match self
-            .inner
-            .platform
-            .tail(TaskRequest {
-                task_id: host_task_id.clone(),
-            })
-            .await
-        {
+        let platform =
+            match ExecPlatform::for_target(&self.inner.platform, &self.inner.ctx, &target) {
+                Ok(platform) => platform,
+                Err(_) => return Err(TaskError::Unknown),
+            };
+        match platform.tail(&host_task_id).await {
             Ok(tail) => Ok(tail.text),
             Err(HostPlatformError::TaskUnknown | HostPlatformError::OutputUnavailable(_)) => {
                 let done = self
@@ -462,12 +563,15 @@ impl BackgroundExec {
             if state.closed {
                 return Err(OutputPageError::Closed);
             }
-            state
-                .tasks
-                .get(task_id)
-                .map(|task| (task.host_task_id.clone(), task.output_path.clone()))
+            state.tasks.get(task_id).map(|task| {
+                (
+                    task.host_task_id.clone(),
+                    task.target.clone(),
+                    task.output_path.clone(),
+                )
+            })
         };
-        let (host_task_id, output_path) = match current {
+        let (host_task_id, target, output_path) = match current {
             Some(current) => current,
             None => {
                 let start = self
@@ -478,13 +582,14 @@ impl BackgroundExec {
                 if self.inner.state.lock().unwrap().closed {
                     return Err(OutputPageError::Closed);
                 }
-                (None, start.output_path)
+                (None, MountTarget::Local, start.output_path)
             }
         };
-        if let Some(host_task_id) = host_task_id {
-            match self
-                .inner
-                .platform
+        if let Some(host_task_id) = host_task_id
+            && let Ok(platform) =
+                ExecPlatform::for_target(&self.inner.platform, &self.inner.ctx, &target)
+        {
+            match platform
                 .output(OutputRequest {
                     task_id: host_task_id,
                     cursor: Some(cursor),
@@ -815,6 +920,7 @@ impl BackgroundExec {
                         data.description,
                         CancellationToken::new(),
                         None,
+                        MountTarget::Local,
                         data.output_path.clone(),
                     ),
                 );

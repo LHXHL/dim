@@ -31,7 +31,8 @@ fn execute_definition(platform: &HostInfo) -> dim_agent_types::ToolDefinition {
                 "command": { "type": "string", "description": "Shell command to execute." },
                 "title": { "type": "string", "minLength": 1, "description": "A 2-5 word noun phrase naming what the command does, such as \"CLI check\" or \"Diff review\", with a capitalized first word; for other languages use a short single-line label, capitalizing the first word where it applies. Shown in the background task list; separate from the command." },
                 "runInBackground": { "type": "boolean", "description": "Run in background without waiting. Returns a taskId and an output file path; the session wakes when the command completes." },
-                "timeoutMs": { "type": "number", "description": "Optional milliseconds to wait before returning; a command still running keeps running. Default 300000." }
+                "timeoutMs": { "type": "number", "description": "Optional milliseconds to wait before returning; a command still running keeps running. Default 300000." },
+                "env": { "type": "string", "description": "Optional execution environment ID when multiple environments are available in this session. Defaults to the session default environment." }
             },
             "required": ["command", "title"]
         }),
@@ -69,6 +70,10 @@ impl ToolHandler for ShellTool {
                 .get("timeoutMs")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(300_000);
+            let env = input
+                .get("env")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
             let call_context = CallContext {
                 turn_id: context.turn_id,
                 request_id: context.request_id,
@@ -80,6 +85,8 @@ impl ToolHandler for ShellTool {
                 context: call_context,
                 timeout_ms,
                 run_in_background,
+                env,
+                expected_cwd: context.env_cwd,
             };
             let reply = tokio::select! {
                 reply = self.scope.line_call(LineCall::new(

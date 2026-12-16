@@ -3,6 +3,7 @@ use crate::{
     protocol::Empty,
     settings::{
         DeclaredSource, DeclaredSources, ReadUser, ReplaceUser, Settings, SettingsFaceError,
+        SettingsSnapshot,
     },
 };
 use dim_agent_capabilities::{
@@ -32,6 +33,58 @@ struct SourceListing {
     scopes: Vec<&'static str>,
     user_only: Vec<String>,
     write_only: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RedactedSnapshot {
+    revision: String,
+    document: Value,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    write_only_set: Vec<String>,
+}
+
+fn redact_sandbox_snapshot(mut snapshot: SettingsSnapshot<Value>) -> RedactedSnapshot {
+    let mut write_only_set = Vec::new();
+    if let Some(e2b) = snapshot
+        .document
+        .get_mut("e2b")
+        .and_then(Value::as_object_mut)
+        && let Some(raw) = e2b.remove("apiKey")
+        && raw.as_str().is_some_and(|value| !value.trim().is_empty())
+    {
+        write_only_set.push("/e2b/apiKey".to_owned());
+    }
+    RedactedSnapshot {
+        revision: snapshot.revision,
+        document: snapshot.document,
+        write_only_set,
+    }
+}
+
+fn prepare_sandbox_update(document: &mut Value, existing: Option<&Value>) {
+    let Some(e2b) = document.get_mut("e2b").and_then(Value::as_object_mut) else {
+        return;
+    };
+    match e2b.get("apiKey") {
+        None => {
+            if let Some(existing_key) = existing
+                .and_then(|doc| doc.get("e2b"))
+                .and_then(|section| section.get("apiKey"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+            {
+                e2b.insert("apiKey".into(), Value::String(existing_key.to_owned()));
+            }
+        }
+        Some(Value::Null) => {
+            e2b.remove("apiKey");
+        }
+        Some(Value::String(value)) if value.trim().is_empty() => {
+            e2b.remove("apiKey");
+        }
+        Some(_) => {}
+    }
 }
 
 #[derive(Serialize)]
@@ -123,21 +176,45 @@ impl DynPlugin for SettingsMethodsPlugin {
                         match method.as_str() {
                             "settings.read" => {
                                 let request: ReadUser = params(value)?;
-                                reply(
-                                    service
-                                        .read_user(request, cancelled_on(&stopping))
-                                        .await
-                                        .map_err(|error| wire(error, false))?,
-                                )
+                                let is_sandbox = request.source == crate::sandbox_settings::SOURCE;
+                                let snapshot = service
+                                    .read_user(request, cancelled_on(&stopping))
+                                    .await
+                                    .map_err(|error| wire(error, false))?;
+                                if is_sandbox {
+                                    reply(redact_sandbox_snapshot(snapshot))
+                                } else {
+                                    reply(snapshot)
+                                }
                             }
                             "settings.update" => {
-                                let update: ReplaceUser = params(value)?;
-                                reply(
-                                    service
-                                        .replace_user(update, cancelled_on(&stopping))
+                                let mut update: ReplaceUser = params(value)?;
+                                let is_sandbox = update.source == crate::sandbox_settings::SOURCE;
+                                if is_sandbox {
+                                    let existing = service
+                                        .read_user(
+                                            ReadUser {
+                                                source: update.source.clone(),
+                                                scope: update.scope,
+                                            },
+                                            cancelled_on(&stopping),
+                                        )
                                         .await
-                                        .map_err(|error| wire(error, true))?,
-                                )
+                                        .ok();
+                                    prepare_sandbox_update(
+                                        &mut update.document,
+                                        existing.as_ref().map(|snap| &snap.document),
+                                    );
+                                }
+                                let snapshot = service
+                                    .replace_user(update, cancelled_on(&stopping))
+                                    .await
+                                    .map_err(|error| wire(error, true))?;
+                                if is_sandbox {
+                                    reply(redact_sandbox_snapshot(snapshot))
+                                } else {
+                                    reply(snapshot)
+                                }
                             }
                             "settings.sources" => {
                                 let _: Empty = params(value)?;

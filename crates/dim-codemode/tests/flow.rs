@@ -1579,6 +1579,7 @@ async fn code_mode_line_direct_routed_and_host_dispatch_parity() {
                 turn_id: "t1".into(),
                 request_id: "r1".into(),
                 branch_id: "main".into(),
+                env_cwd: None,
             },
         },
         RunProgram {
@@ -1588,6 +1589,7 @@ async fn code_mode_line_direct_routed_and_host_dispatch_parity() {
                 turn_id: "t1".into(),
                 request_id: "r1".into(),
                 branch_id: "main".into(),
+                env_cwd: None,
             },
         },
         RunProgram {
@@ -1597,6 +1599,7 @@ async fn code_mode_line_direct_routed_and_host_dispatch_parity() {
                 turn_id: "t1".into(),
                 request_id: "r1".into(),
                 branch_id: "main".into(),
+                env_cwd: None,
             },
         },
         RunProgram {
@@ -1606,6 +1609,7 @@ async fn code_mode_line_direct_routed_and_host_dispatch_parity() {
                 turn_id: "".into(),
                 request_id: "r1".into(),
                 branch_id: "main".into(),
+                env_cwd: None,
             },
         },
     ];
@@ -1664,6 +1668,7 @@ async fn code_mode_line_direct_routed_and_host_dispatch_parity() {
             turn_id: "t1".into(),
             request_id: "r1".into(),
             branch_id: "main".into(),
+            env_cwd: None,
         },
     };
     let direct_no_batch = face.run(valid.clone()).await.unwrap();
@@ -1786,6 +1791,7 @@ async fn program_slots_bound_concurrency_and_cancel_waiting_callers() {
             turn_id: "t1".into(),
             request_id: "r1".into(),
             branch_id: "main".into(),
+            env_cwd: None,
         },
     };
     let dropped =

@@ -1,5 +1,9 @@
 use crate::{
     context_block,
+    environment::{
+        MountTarget, RemoteFsClient, RemoteHostInfo, RemotePlatformClient, RemoteShellStatus,
+        SessionEnvSnapshot, SessionEnvironments, describe_env, env_online, resolve_remote_path,
+    },
     host::{
         CancelledFn, HostError, HostErrorKind, HostFuture, LoadPrompt, call_until_cancelled,
         cancelled_on,
@@ -84,6 +88,7 @@ pub fn install_with_config(
                     configure: names.key()?,
                     prompts: names.state_cell()?,
                     language: names.key()?,
+                    environments: names.key()?,
                     every,
                 }))
             }),
@@ -137,6 +142,13 @@ pub fn refresh() -> crate::prompt::PromptConfigure {
 pub fn language_update() -> crate::prompt::PromptConfigure {
     crate::prompt::PromptConfigure {
         reload: targets([LANGUAGE]),
+        ..Default::default()
+    }
+}
+
+pub fn environments_update() -> crate::prompt::PromptConfigure {
+    crate::prompt::PromptConfigure {
+        reload: targets([ENVIRONMENT, PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS]),
         ..Default::default()
     }
 }
@@ -313,6 +325,217 @@ fn environment(
         entries.push(xml_tag("timezone", timezone));
     }
     format!("\n{}\n", entries.join("\n"))
+}
+
+fn push_remote_shell_entries(
+    entries: &mut Vec<String>,
+    os: Os,
+    exec_shell: &RemoteShellStatus,
+    policy: &PromptSourcesConfig,
+    shell_mode: bool,
+) {
+    match exec_shell {
+        RemoteShellStatus::Available(ExecShellRuntime {
+            executable_path,
+            edition,
+            output_encoding,
+            ..
+        }) => {
+            let shell = *edition;
+            let (edition, built_in) = shell_guidance(shell);
+            let guidance = match &policy.shell_guidance {
+                Some(custom) => custom(shell),
+                None => built_in.to_owned(),
+            };
+            entries.push(xml_tag("shell", executable_path));
+            entries.push(xml_tag("shell_edition", edition));
+            entries.push(xml_tag("shell_guidance", &guidance));
+            entries.push(xml_tag(
+                "shell_output_encoding",
+                match output_encoding {
+                    OutputEncoding::Utf8 => "utf8",
+                    OutputEncoding::Unknown => "unknown",
+                },
+            ));
+            if os == Os::Windows && !shell_mode {
+                let guidance = policy
+                    .file_encoding_guidance
+                    .as_deref()
+                    .unwrap_or(FILE_ENCODING_GUIDANCE);
+                entries.push(xml_tag("file_encoding_guidance", guidance));
+            }
+        }
+        RemoteShellStatus::Unavailable { reason, .. } => {
+            entries.push(xml_tag("shell", &format!("unavailable: {reason}")));
+        }
+    }
+}
+
+async fn render_session_environments(
+    ctx: &Ctx,
+    platform: &HostPlatform,
+    snapshot: &SessionEnvSnapshot,
+    policy: &PromptSourcesConfig,
+    shell_mode: bool,
+) -> Result<String, HostError> {
+    if snapshot.is_local_only() {
+        let info = platform
+            .info()
+            .await
+            .map_err(|error| HostError::failed(error.to_string()))?;
+        let cwd = snapshot
+            .envs
+            .get(&MountTarget::Local)
+            .map(|entry| entry.cwd.as_str())
+            .unwrap_or(".");
+        return Ok(environment(&info, cwd, policy, shell_mode));
+    }
+
+    let mut sections = Vec::new();
+    for (target, entry) in &snapshot.envs {
+        let is_default = target == &snapshot.default_env;
+        let mut fields = vec![xml_tag("cwd", &entry.cwd)];
+        let status = match target {
+            MountTarget::Local => {
+                if let Ok(info) = platform.info().await {
+                    fields.push(xml_tag("home", &info.home));
+                    let remote_shell = match &info.exec_shell {
+                        ShellStatus::Available(runtime) => {
+                            RemoteShellStatus::Available(runtime.clone())
+                        }
+                        ShellStatus::Unavailable { code, reason } => {
+                            RemoteShellStatus::Unavailable {
+                                code: (*code).to_owned(),
+                                reason: reason.clone(),
+                            }
+                        }
+                    };
+                    push_remote_shell_entries(
+                        &mut fields,
+                        info.os,
+                        &remote_shell,
+                        policy,
+                        shell_mode,
+                    );
+                    fields.push(xml_tag("platform", info.os.node_platform()));
+                    fields.push(xml_tag("arch", &info.arch));
+                    if let Some(timezone) = &info.timezone {
+                        fields.push(xml_tag("timezone", timezone));
+                    }
+                    "online"
+                } else {
+                    "offline"
+                }
+            }
+            MountTarget::Remote(_) => {
+                let online = env_online(ctx, target);
+                if online {
+                    if let Ok(remote) = RemotePlatformClient::resolve(ctx, target)
+                        && let Ok(RemoteHostInfo {
+                            os,
+                            arch,
+                            home,
+                            timezone,
+                            exec_shell,
+                            ..
+                        }) = remote.info().await
+                    {
+                        fields.push(xml_tag("home", &home));
+                        push_remote_shell_entries(&mut fields, os, &exec_shell, policy, shell_mode);
+                        fields.push(xml_tag("platform", os.node_platform()));
+                        fields.push(xml_tag("arch", &arch));
+                        if let Some(timezone) = &timezone {
+                            fields.push(xml_tag("timezone", timezone));
+                        }
+                    } else if let Some(manifest) = describe_env(ctx, target).await {
+                        fields.push(xml_tag("home", &manifest.home));
+                        fields.push(xml_tag("platform", manifest.os.node_platform()));
+                        fields.push(xml_tag("arch", &manifest.arch));
+                    }
+                    "online"
+                } else {
+                    "offline"
+                }
+            }
+        };
+        let attrs = format!(
+            "id=\"{}\" status=\"{status}\" default=\"{is_default}\"",
+            context_block::text(target.as_str())
+        );
+        sections.push(format!(
+            "<environment {attrs}>\n{}\n</environment>",
+            fields.join("\n")
+        ));
+    }
+
+    let mut rules = Vec::new();
+    if snapshot.envs.len() == 1 {
+        rules.push(format!(
+            "All file and command tools in this session run exclusively in environment `{}`.",
+            snapshot.default_env
+        ));
+    } else {
+        rules.push(format!(
+            "File and command tools run in default environment `{}` unless you pass the optional `env` parameter matching one of the allowed environment IDs listed above.",
+            snapshot.default_env
+        ));
+    }
+    if !snapshot.envs.contains_key(&MountTarget::Local) {
+        rules.push(
+            "Local host access is disabled for this session. Do not target `local` or assume local filesystem paths exist."
+                .into(),
+        );
+    }
+    rules.push(
+        "If a target environment is offline, report it to the user instead of falling back to another environment."
+            .into(),
+    );
+
+    Ok(format!(
+        "\n<execution_environments default=\"{}\">\n{}\n{}\n</execution_environments>\n",
+        context_block::text(snapshot.default_env.as_str()),
+        sections.join("\n"),
+        xml_tag("environment_rules", &rules.join(" ")),
+    ))
+}
+
+async fn load_remote_instructions(
+    ctx: &Ctx,
+    target: &MountTarget,
+    cwd: &str,
+    project: bool,
+) -> Option<String> {
+    let fs = RemoteFsClient::resolve(ctx, target).ok()?;
+    let manifest = describe_env(ctx, target).await?;
+    let path = if project {
+        resolve_remote_path(cwd, &manifest.home, "AGENTS.md").ok()?
+    } else {
+        let user = resolve_remote_path(cwd, &manifest.home, "~/AGENTS.md").ok()?;
+        let proj = resolve_remote_path(cwd, &manifest.home, "AGENTS.md").ok()?;
+        if user == proj {
+            return None;
+        }
+        user
+    };
+    let reply = fs.read(path.clone()).await.ok()?;
+    let bytes = reply.data?.decode().ok()?;
+    let content = String::from_utf8(bytes).ok()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if project {
+        Some(format!(
+            "# Project instructions ({}; applies to this directory and below)\n{}",
+            context_block::text(&path),
+            context_block::text(trimmed)
+        ))
+    } else {
+        Some(format!(
+            "# User instructions (~/AGENTS.md)\n{}",
+            context_block::text(trimmed)
+        ))
+    }
 }
 
 fn read_project_instructions(path: &Path) -> Result<String, HostError> {
@@ -902,6 +1125,7 @@ impl DynPlugin for EmptyPromptSourcesPlugin {
 }
 
 struct Sources {
+    ctx: Ctx,
     platform: Arc<HostPlatform>,
     config: Arc<SessionConfig>,
     tools: Arc<ToolRegistry>,
@@ -909,6 +1133,7 @@ struct Sources {
     stopped: CancellationToken,
     policy: PromptSourcesConfig,
     language: Arc<SessionLanguage>,
+    environments: Arc<SessionEnvironments>,
 }
 
 impl LoadPrompt for Sources {
@@ -934,40 +1159,49 @@ impl LoadPrompt for Sources {
                     0,
                 ),
                 PROJECT_INSTRUCTIONS | USER_INSTRUCTIONS => {
-                    let info = self
-                        .platform
-                        .info()
-                        .await
-                        .map_err(|error| HostError::failed(error.to_string()))?;
-                    let body = load_instructions(
-                        &self.config.cwd,
-                        Path::new(&info.home),
-                        target.source == PROJECT_INSTRUCTIONS,
-                    )
-                    .await?;
-                    let order = if target.source == PROJECT_INSTRUCTIONS {
-                        100
+                    let state = self.environments.get();
+                    let project = target.source == PROJECT_INSTRUCTIONS;
+                    let body = if state.invalid.is_some() {
+                        None
                     } else {
-                        110
+                        let snapshot = state.snapshot();
+                        match &snapshot.default_env {
+                            MountTarget::Local => {
+                                if let Some(entry) = snapshot.envs.get(&MountTarget::Local) {
+                                    let info =
+                                        self.platform.info().await.map_err(|error| {
+                                            HostError::failed(error.to_string())
+                                        })?;
+                                    load_instructions(&entry.cwd, Path::new(&info.home), project)
+                                        .await?
+                                } else {
+                                    None
+                                }
+                            }
+                            remote => {
+                                if let Some(entry) = snapshot.envs.get(remote) {
+                                    load_remote_instructions(&self.ctx, remote, &entry.cwd, project)
+                                        .await
+                                } else {
+                                    None
+                                }
+                            }
+                        }
                     };
+                    let order = if project { 100 } else { 110 };
                     (body, PromptDelivery::Context, order)
                 }
                 ENVIRONMENT => {
-                    let info = self
-                        .platform
-                        .info()
-                        .await
-                        .map_err(|error| HostError::failed(error.to_string()))?;
-                    (
-                        Some(environment(
-                            &info,
-                            &self.config.cwd,
-                            &self.policy,
-                            self.tools.effective_mode() == dim_agent_types::ToolMode::Shell,
-                        )),
-                        PromptDelivery::State,
-                        200,
+                    let snapshot = self.environments.get().snapshot();
+                    let body = render_session_environments(
+                        &self.ctx,
+                        &self.platform,
+                        &snapshot,
+                        &self.policy,
+                        self.tools.effective_mode() == dim_agent_types::ToolMode::Shell,
                     )
+                    .await?;
+                    (Some(body), PromptDelivery::State, 200)
                 }
                 DATE => (
                     Some(context_block::text(&(self.today)())),
@@ -1011,6 +1245,7 @@ pub struct PromptSourcesPlugin {
     sources: Key<PromptSources>,
     registry: Key<PromptRegistryReady>,
     language: Key<SessionLanguage>,
+    environments: Key<SessionEnvironments>,
     settings: Option<Key<crate::prompt_settings::PromptSettings>>,
     pub today: Today,
     policy: PromptSourcesConfig,
@@ -1032,6 +1267,7 @@ impl PromptSourcesPlugin {
             sources: names.key()?,
             registry: registry_ready_key(session),
             language: names.key()?,
+            environments: names.key()?,
             settings: names
                 .registered::<crate::prompt_settings::PromptSettings>()
                 .then(|| names.key::<crate::prompt_settings::PromptSettings>())
@@ -1065,6 +1301,7 @@ impl DynPlugin for PromptSourcesPlugin {
             );
             let tools = ctx.require_at(&self.tools)?;
             let language = Arc::new(SessionLanguage::new(config.language));
+            let environments = Arc::new(SessionEnvironments::from_config(&config));
             let mut policy = self.policy.clone();
             if policy.base.is_none() {
                 let settings = match &self.settings {
@@ -1090,6 +1327,7 @@ impl DynPlugin for PromptSourcesPlugin {
                 }
             }
             let sources: Arc<dyn LoadPrompt> = Arc::new(Sources {
+                ctx: ctx.clone(),
                 platform,
                 config: config.clone(),
                 tools,
@@ -1097,6 +1335,7 @@ impl DynPlugin for PromptSourcesPlugin {
                 stopped: ctx.cancellation_token(),
                 policy,
                 language: language.clone(),
+                environments: environments.clone(),
             });
             let prompt_sources =
                 Arc::new(PromptSources::registry(config, ctx.cancellation_token()));
@@ -1110,6 +1349,7 @@ impl DynPlugin for PromptSourcesPlugin {
             ctx.provide_at(self.sources.clone(), prompt_sources)?;
             ctx.provide_at(self.registry.clone(), Arc::new(PromptRegistryReady))?;
             ctx.provide_at(self.language.clone(), language)?;
+            ctx.provide_at(self.environments.clone(), environments)?;
             Ok(Effect::Done)
         })
     }
@@ -1121,6 +1361,7 @@ pub struct PromptSourcesBranchPlugin {
     configure: Key<Prompt>,
     prompts: Key<StateCell<PromptSnapshot>>,
     language: Key<SessionLanguage>,
+    environments: Key<SessionEnvironments>,
     every: Duration,
 }
 impl DynPlugin for PromptSourcesBranchPlugin {
@@ -1134,6 +1375,7 @@ impl DynPlugin for PromptSourcesBranchPlugin {
             self.configure.erase(),
             self.prompts.erase(),
             self.language.erase(),
+            self.environments.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -1143,6 +1385,7 @@ impl DynPlugin for PromptSourcesBranchPlugin {
             let configure = ctx.require_at(&self.configure)?;
             let prompts = ctx.require_at(&self.prompts)?;
             let language = ctx.require_at(&self.language)?;
+            let environments = ctx.require_at(&self.environments)?;
             let (every, lifecycle) = (self.every, ctx.cancellation_token());
             let initial_opening = branch.phase() != BranchPhase::Active;
             let prompts = prompts.subscribe();
@@ -1155,6 +1398,17 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                 if initial_opening {
                     if !reconcile_language(&lifecycle, &branch, &configure, &prompts, &language)
                         .await
+                    {
+                        return;
+                    }
+                    if !reconcile_environments(
+                        &lifecycle,
+                        &branch,
+                        &host,
+                        &configure,
+                        &environments,
+                    )
+                    .await
                     {
                         return;
                     }
@@ -1212,6 +1466,17 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                     }
                     if !reconcile_language(&lifecycle, &branch, &configure, &prompts, &language)
                         .await
+                    {
+                        return;
+                    }
+                    if !reconcile_environments(
+                        &lifecycle,
+                        &branch,
+                        &host,
+                        &configure,
+                        &environments,
+                    )
+                    .await
                     {
                         return;
                     }
@@ -1277,6 +1542,60 @@ async fn reconcile_language(
             Ok(_) => return true,
             Err(error) => {
                 tracing::warn!(%error, source = LANGUAGE, "language prompt source was not adopted");
+                return true;
+            }
+        }
+    }
+}
+
+async fn reconcile_environments(
+    lifecycle: &CancellationToken,
+    branch: &BranchLifecycle,
+    host: &PromptSources,
+    configure: &Prompt,
+    environments: &SessionEnvironments,
+) -> bool {
+    let env_target = targets([ENVIRONMENT]).pop().expect("environment target");
+    loop {
+        let current = environments.get();
+        let adopted = configure.adopted_version(env_target.clone());
+        if adopted == Some(current.version) {
+            return true;
+        }
+        if adopted.is_none() && current.version == 0 {
+            return true;
+        }
+        let loaded = tokio::select! {
+            _ = lifecycle.cancelled() => return false,
+            _ = branch.closing() => return false,
+            result = host.load(env_target.clone(), cancelled_on(lifecycle)) => result,
+        };
+        let desired = match loaded {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(%error, source = ENVIRONMENT, "environment prompt source was not loaded");
+                return true;
+            }
+        };
+        let request = crate::prompt::PromptConfigure {
+            model: None,
+            sources: vec![crate::prompt::PromptSourceAdoption {
+                target: env_target.clone(),
+                entry: desired,
+                version: Some(current.version),
+            }],
+            reload: Vec::new(),
+        };
+        let outcome = tokio::select! {
+            _ = lifecycle.cancelled() => return false,
+            _ = branch.closing() => return false,
+            result = configure.configure(request) => result,
+        };
+        match outcome {
+            Ok(_) if environments.get().version != current.version => continue,
+            Ok(_) => return true,
+            Err(error) => {
+                tracing::warn!(%error, source = ENVIRONMENT, "environment prompt source was not adopted");
                 return true;
             }
         }

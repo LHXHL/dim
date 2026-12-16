@@ -324,9 +324,13 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "schedule.set_enabled",
     "schedule.run_now",
     "schedule.history",
+    "environments.list",
+    "environments.e2b.connect",
+    "environments.e2b.disconnect",
+    "environments.e2b.status",
 ];
 
-pub const WEB_SETTINGS_SOURCES: &[&str] = &["model-log", "execution"];
+pub const WEB_SETTINGS_SOURCES: &[&str] = &["model-log", "execution", "sandbox"];
 
 pub const LOCAL_EXECUTION_METHODS: [&str; 10] = [
     "session.permission.get",
@@ -545,10 +549,30 @@ pub struct ModelPreview {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub agent_id: Option<String>,
 }
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateEnvEntry {
+    pub target: String,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub owner: bool,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum CreateEnvSpec {
+    Target(String),
+    Detailed(CreateEnvEntry),
+}
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Create {
+    #[serde(default)]
     pub cwd: String,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub envs: Option<Vec<CreateEnvSpec>>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub default_env: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub model: Option<ModelSelection>,
     #[serde(default, deserialize_with = "optional_non_null")]

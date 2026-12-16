@@ -1511,6 +1511,7 @@ async fn mock_hosts_enforce_the_declared_output_byte_limit() {
                         turn_id: "turn".into(),
                         request_id: "request".into(),
                         branch_id: "main".into(),
+                        env_cwd: None,
                     },
                     CancellationToken::new(),
                 )

@@ -2607,6 +2607,7 @@ async fn node_session_typescript_row_reload_settles_tools_and_rejects_retained_h
                     turn_id: "retained".into(),
                     request_id: "retained".into(),
                     branch_id: "main".into(),
+                    env_cwd: None,
                 },
             },
             dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),

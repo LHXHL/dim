@@ -323,6 +323,16 @@ impl PostgresStorage {
         field: &str,
         value: Option<&str>,
     ) -> Result<()> {
+        let json_value = value.map(|text| serde_json::Value::String(text.to_owned()));
+        self.set_config_json(id, field, json_value.as_ref()).await
+    }
+
+    pub(in crate::storage) async fn set_config_json(
+        &self,
+        id: &str,
+        field: &str,
+        value: Option<&serde_json::Value>,
+    ) -> Result<()> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(db_error)?;
         let row = tx
@@ -339,7 +349,7 @@ impl PostgresStorage {
             Some(value) => {
                 members.insert(
                     field.to_owned(),
-                    serde_json::value::to_raw_value(&value)
+                    serde_json::value::to_raw_value(value)
                         .map_err(|err| AgentError::Storage(err.to_string()))?,
                 );
             }

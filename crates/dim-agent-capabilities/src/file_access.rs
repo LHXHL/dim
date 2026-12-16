@@ -1,4 +1,5 @@
 use crate::{
+    environment::{LOCAL_TARGET, SessionEnvironments},
     file_storage::{
         DirectoryIdentity, FileStorage, WorkspaceResolveReply, WorkspaceResolveRequest,
         WorkspaceResolveRootInput,
@@ -117,12 +118,27 @@ pub fn install(builder: &mut AgentBuilder) {
 }
 
 struct Facts {
+    ctx: Ctx,
+    environments: Key<SessionEnvironments>,
     config: Arc<SessionConfig>,
     platform: Arc<HostPlatform>,
     files: Arc<SessionFiles>,
     grants: Arc<SessionGrantsHost>,
     worktrees: Arc<Worktrees>,
     storage: Arc<crate::file_storage::FileStorage>,
+}
+impl Facts {
+    fn local_workspace(&self) -> PathBuf {
+        self.ctx
+            .get_at(&self.environments)
+            .and_then(|envs| {
+                envs.get()
+                    .envs
+                    .get(LOCAL_TARGET)
+                    .map(|entry| PathBuf::from(&entry.cwd))
+            })
+            .unwrap_or_else(|| PathBuf::from(&self.config.cwd))
+    }
 }
 impl ReadFileAccessFacts for Facts {
     fn facts(
@@ -136,7 +152,7 @@ impl ReadFileAccessFacts for Facts {
         let path = path.to_path_buf();
         let session_id = session_id.to_owned();
         Box::pin(async move {
-            let cwd = PathBuf::from(&self.config.cwd);
+            let cwd = self.local_workspace();
             let resolved = crate::file_storage::workspace::workspace_resolve(
                 &self.storage,
                 crate::file_storage::WorkspaceResolveRequest {
@@ -219,6 +235,7 @@ struct FileAccessFactsPlugin {
     grants: Key<SessionGrantsHost>,
     identity: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
+    environments: Key<SessionEnvironments>,
     service: Key<FileAccessFacts>,
 }
 impl FileAccessFactsPlugin {
@@ -231,6 +248,7 @@ impl FileAccessFactsPlugin {
             grants: names.key()?,
             identity: names.key()?,
             lifecycle: names.key()?,
+            environments: names.key()?,
             service: names.key()?,
         })
     }
@@ -263,13 +281,20 @@ impl DynPlugin for FileAccessFactsPlugin {
             let platform = ctx.require_at(&self.platform)?;
             let storage = ctx.require_at(&self.storage)?;
             let identity = ctx.require_at(&self.identity)?;
+            let initial_workspace = config
+                .environments
+                .as_ref()
+                .and_then(|envs| envs.envs.get(LOCAL_TARGET))
+                .map(|entry| PathBuf::from(&entry.cwd))
+                .unwrap_or_else(|| PathBuf::from(&config.cwd));
             let worktrees = Worktrees::new(
                 ctx.clone(),
+                self.environments.clone(),
                 storage.clone(),
                 ctx.require_at(&self.lifecycle)?,
                 identity.clone(),
                 identity.session_id(),
-                PathBuf::from(&config.cwd),
+                initial_workspace,
             );
             let owner = worktrees.clone();
             ctx.effect(move || async move {
@@ -279,6 +304,8 @@ impl DynPlugin for FileAccessFactsPlugin {
             ctx.provide_at(
                 self.service.clone(),
                 Arc::new(FileAccessFacts(Arc::new(Facts {
+                    ctx: ctx.clone(),
+                    environments: self.environments.clone(),
                     config,
                     platform,
                     files: ctx.require_at(&self.files)?,
@@ -321,12 +348,27 @@ fn pinned_identity(pin: &std::fs::File) -> Option<DirectoryIdentity> {
 
 #[derive(Default)]
 struct State {
+    workspace: PathBuf,
+    generation: u64,
     roots: Vec<Root>,
     probes: HashMap<PathBuf, watch::Receiver<Option<ProbeResult>>>,
 }
 
+impl State {
+    fn sync_workspace(&mut self, current: &Path) -> u64 {
+        if self.workspace != current {
+            self.workspace = current.to_path_buf();
+            self.generation += 1;
+            self.roots.clear();
+            self.probes.clear();
+        }
+        self.generation
+    }
+}
+
 struct Worktrees {
     ctx: Ctx,
+    environments: Key<SessionEnvironments>,
     storage: Arc<FileStorage>,
     lifecycle: Arc<SessionLifecycle>,
     scope: Arc<SessionScope>,
@@ -340,6 +382,7 @@ type ProbeResult = Result<Option<Root>, HostError>;
 impl Worktrees {
     fn new(
         ctx: Ctx,
+        environments: Key<SessionEnvironments>,
         storage: Arc<FileStorage>,
         lifecycle: Arc<SessionLifecycle>,
         scope: Arc<SessionScope>,
@@ -349,6 +392,7 @@ impl Worktrees {
         let stopping = ctx.cancellation_token().child_token();
         Arc::new(Self {
             ctx,
+            environments,
             storage,
             lifecycle,
             scope,
@@ -358,6 +402,18 @@ impl Worktrees {
             stopping,
             tasks: TaskTracker::new(),
         })
+    }
+
+    fn current_workspace(&self) -> PathBuf {
+        self.ctx
+            .get_at(&self.environments)
+            .and_then(|envs| {
+                envs.get()
+                    .envs
+                    .get(LOCAL_TARGET)
+                    .map(|entry| PathBuf::from(&entry.cwd))
+            })
+            .unwrap_or_else(|| self.workspace.clone())
     }
 
     async fn close(&self) {
@@ -377,11 +433,12 @@ impl Worktrees {
         recognize: bool,
         cancel: CancellationToken,
     ) -> Result<WorkspaceResolveReply, HostError> {
+        let workspace = self.current_workspace().to_string_lossy().into_owned();
         match crate::file_storage::workspace::workspace_resolve(
             &self.storage,
             WorkspaceResolveRequest {
-                cwd: self.workspace.to_string_lossy().into_owned(),
-                workspace: self.workspace.to_string_lossy().into_owned(),
+                cwd: workspace.clone(),
+                workspace,
                 path,
                 roots,
                 recognize,
@@ -415,7 +472,7 @@ impl Worktrees {
         }
         let reply = self
             .resolve(
-                self.workspace.to_string_lossy().into_owned(),
+                self.current_workspace().to_string_lossy().into_owned(),
                 vec![root.input()],
                 false,
                 self.stopping.clone(),
@@ -443,6 +500,8 @@ impl Worktrees {
             return Err(cancelled());
         }
         let mut state = self.state.lock().await;
+        let current_ws = self.current_workspace();
+        let probe_generation = state.sync_workspace(&current_ws);
         self.refresh(&mut state).await?;
         if state
             .roots
@@ -469,7 +528,10 @@ impl Worktrees {
             self.tasks.spawn(async move {
                 let result = owner.probe(&directory).await;
                 sender.send_replace(Some(result));
-                owner.state.lock().await.probes.remove(&directory);
+                let mut state = owner.state.lock().await;
+                if state.generation == probe_generation {
+                    state.probes.remove(&directory);
+                }
             });
             receiver
         };
@@ -488,6 +550,10 @@ impl Worktrees {
             return Ok(false);
         }
         let mut state = self.state.lock().await;
+        let current_ws = self.current_workspace();
+        if state.sync_workspace(&current_ws) != probe_generation {
+            return Ok(false);
+        }
         self.refresh(&mut state).await?;
         if state
             .roots
@@ -509,6 +575,10 @@ impl Worktrees {
             .map_err(|error| HostError::failed(error.to_string()))?;
         if self.stopping.is_cancelled() || self.scope.phase() != SessionPhase::Active {
             return Err(cancelled());
+        }
+        let current_ws = self.current_workspace();
+        if state.sync_workspace(&current_ws) != probe_generation {
+            return Ok(false);
         }
         if !self.valid(&root).await {
             return Ok(false);
@@ -534,12 +604,15 @@ impl Worktrees {
         cancel: CancellationToken,
     ) -> Result<Vec<PathBuf>, HostError> {
         let cwd = cwd.to_path_buf();
-        let workspace = self.workspace.clone();
-        let (cwd, workspace) = blocking(move || {
-            Ok((
-                canonical_prefix(cwd).map_err(HostError::failed)?,
-                canonical_prefix(workspace).map_err(HostError::failed)?,
-            ))
+        let initial_ws = self.current_workspace();
+        let (cwd, mut workspace) = blocking({
+            let initial_ws = initial_ws.clone();
+            move || {
+                Ok((
+                    canonical_prefix(cwd).map_err(HostError::failed)?,
+                    canonical_prefix(initial_ws).map_err(HostError::failed)?,
+                ))
+            }
         })
         .await?;
         if !cwd.starts_with(&workspace) {
@@ -552,6 +625,14 @@ impl Worktrees {
             _ = self.lifecycle.closing() => Err(cancelled()),
             result = async {
                 let mut state = self.state.lock().await;
+                let current_ws = self.current_workspace();
+                state.sync_workspace(&current_ws);
+                if current_ws != initial_ws {
+                    workspace = blocking(move || {
+                        canonical_prefix(current_ws).map_err(HostError::failed)
+                    })
+                    .await?;
+                }
                 self.refresh(&mut state).await?;
                 Ok(std::iter::once(workspace)
                     .chain(state.roots.iter().map(|root| root.subtree.clone()))

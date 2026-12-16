@@ -8,6 +8,7 @@ pub mod repository;
 pub use pending::call_positions;
 
 use crate::{
+    environment::{ResolvedSessionEnv, SessionEnvError, SessionEnvironments},
     host::{HostError, HostFuture, SessionFiles, ToolDriver, ToolExecutionContext, ToolHost},
     host_platform::{HostInfo, HostPlatform, OutputPageError},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
@@ -123,6 +124,8 @@ pub(crate) struct WorkspaceTools {
     tree: Arc<TimelineTree>,
     scope: Arc<SessionScope>,
     files: FileTools,
+    environments_key: Option<Key<SessionEnvironments>>,
+    fallback_environments: Arc<SessionEnvironments>,
     lifecycle: CancellationToken,
     calls: TaskTracker,
 }
@@ -135,6 +138,55 @@ fn tool_concurrency(name: &str) -> ToolConcurrency {
 }
 
 impl WorkspaceTools {
+    fn environments(&self) -> Arc<SessionEnvironments> {
+        self.environments_key
+            .as_ref()
+            .and_then(|key| self.ctx.get_at(key))
+            .unwrap_or_else(|| self.fallback_environments.clone())
+    }
+
+    pub(crate) fn resolve_env_checked(
+        &self,
+        input: &JsonObject,
+        expected_cwd: Option<&str>,
+    ) -> Result<ResolvedSessionEnv, Box<ToolResult>> {
+        let resolved = self.resolve_env(input)?;
+        if let Some(expected) = expected_cwd
+            && resolved.cwd != expected
+        {
+            return Err(Box::new(ToolResult::error(format!(
+                "Execution environment `{}` changed after approval; resend the tool call.",
+                resolved.target
+            ))));
+        }
+        Ok(resolved)
+    }
+
+    pub(crate) fn resolve_env(
+        &self,
+        input: &JsonObject,
+    ) -> Result<ResolvedSessionEnv, Box<ToolResult>> {
+        let requested = input.get("env").and_then(serde_json::Value::as_str);
+        self.environments()
+            .get()
+            .resolve(requested)
+            .map_err(|error| {
+                Box::new(match error {
+                    SessionEnvError::NotAllowed { target } => {
+                        files::env_not_allowed_result(&target)
+                    }
+                    SessionEnvError::Offline { target } => {
+                        if let Ok(parsed) = crate::environment::MountTarget::parse(&target) {
+                            files::env_offline_result(&parsed)
+                        } else {
+                            files::env_not_allowed_result(&target)
+                        }
+                    }
+                    other => ToolResult::error(other.to_string()),
+                })
+            })
+    }
+
     async fn run(
         &self,
         call: ToolCall,
@@ -165,7 +217,42 @@ impl WorkspaceTools {
             } else if FileTools::handles(&call.name) {
                 let reads = line_owner::<FileReads>(&self.scope, &context.branch_id)
                     .map_err(|error| HostError::from_agent(error.into()))?;
-                self.files.execute(&call, &reads, combined.clone()).await
+                let resolved =
+                    match self.resolve_env_checked(&call.input, context.env_cwd.as_deref()) {
+                        Ok(resolved) => resolved,
+                        Err(denied) => return Ok(*denied),
+                    };
+                if resolved.target.is_local() {
+                    self.files
+                        .execute_for_env(
+                            &resolved.target,
+                            std::path::Path::new(&resolved.cwd),
+                            None,
+                            &call,
+                            &reads,
+                            combined.clone(),
+                        )
+                        .await
+                } else {
+                    match crate::environment::RemoteFsClient::resolve(&self.ctx, &resolved.target) {
+                        Ok(client) => {
+                            self.files
+                                .execute_for_env(
+                                    &resolved.target,
+                                    std::path::Path::new(&resolved.cwd),
+                                    Some(files::FsHost::Remote(client)),
+                                    &call,
+                                    &reads,
+                                    combined.clone(),
+                                )
+                                .await
+                        }
+                        Err(crate::environment::RemoteEnvError::Offline { target }) => {
+                            Ok(files::env_offline_result(&target))
+                        }
+                        Err(error) => Err(HostError::failed(error.to_string())),
+                    }
+                }
             } else {
                 Ok(ToolResult::error(format!("Unknown tool: {}", call.name)))
             }
@@ -195,6 +282,13 @@ impl WorkspaceTools {
         let Some(fields) = &result.structured_content else {
             return Ok(());
         };
+        if fields
+            .get("env")
+            .and_then(|value| value.as_str())
+            .is_some_and(|env| env != crate::environment::LOCAL_TARGET)
+        {
+            return Ok(());
+        }
         let Some(path) = fields.get("outputPath").and_then(|value| value.as_str()) else {
             return Ok(());
         };
@@ -239,10 +333,27 @@ impl ToolDriver for WorkspaceTools {
                 && let Some(path) = call.input.get("path").and_then(|value| value.as_str())
                 && !path.is_empty()
             {
+                let Ok(resolved) = self.resolve_env(&call.input) else {
+                    return Ok(call);
+                };
+                let remote_host = if resolved.target.is_local() {
+                    None
+                } else {
+                    match crate::environment::RemoteFsClient::resolve(&self.ctx, &resolved.target) {
+                        Ok(client) => Some(files::FsHost::Remote(client)),
+                        Err(_) => return Ok(call),
+                    }
+                };
+                let cwd = PathBuf::from(&resolved.cwd);
+                let resolve =
+                    self.files
+                        .resolve_write_target_in(&cwd, remote_host.as_ref(), path, &cancel);
                 let path = tokio::select! {
-                    target = self.files.resolve_write_target(path, &cancel) => target
+                    target = resolve => target
                         .map_err(|error| HostError::failed(error.to_string()))?,
-                    _ = cancel.cancelled() => return Err(HostError::Cancelled("Tool execution cancelled.".into())),
+                    _ = cancel.cancelled() => {
+                        return Err(HostError::Cancelled("Tool execution cancelled.".into()));
+                    }
                 };
                 let path = path
                     .into_os_string()
@@ -250,6 +361,12 @@ impl ToolDriver for WorkspaceTools {
                     .map_err(|_| HostError::failed("The resolved write path is not UTF-8"))?;
                 call.input
                     .insert("path".into(), serde_json::Value::String(path));
+                if call.input.get("env").is_none_or(serde_json::Value::is_null) {
+                    call.input.insert(
+                        "env".into(),
+                        serde_json::Value::String(resolved.target.as_str().to_owned()),
+                    );
+                }
             }
             Ok(call)
         })
@@ -273,6 +390,7 @@ struct WorkspaceToolsPlugin {
     tree: Key<TimelineTree>,
     methods: Key<SessionMethods>,
     mentions: Key<mentions::MentionIndex>,
+    environments: Option<Key<SessionEnvironments>>,
     config: WorkspaceToolsConfig,
     coordinator: Arc<FileWriteCoordinator>,
 }
@@ -291,6 +409,10 @@ impl WorkspaceToolsPlugin {
             tree: names.key()?,
             methods: names.key()?,
             mentions: names.key()?,
+            environments: names
+                .registered::<SessionEnvironments>()
+                .then(|| names.key::<SessionEnvironments>())
+                .transpose()?,
             config,
             coordinator,
         })
@@ -359,6 +481,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 || PathBuf::from(&host.home),
                 |boundary| boundary.home.clone(),
             );
+            let fallback_environments = Arc::new(SessionEnvironments::from_config(&config));
             let tools = Arc::new(WorkspaceTools {
                 ctx: ctx.clone(),
                 facts: self.facts.clone(),
@@ -397,6 +520,8 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 host,
                 tree,
                 scope: identity.clone(),
+                environments_key: self.environments.clone(),
+                fallback_environments,
                 lifecycle: CancellationToken::new(),
                 calls: TaskTracker::new(),
             });
@@ -427,7 +552,6 @@ impl DynPlugin for WorkspaceToolsPlugin {
                     let files_host = tools_host.clone();
                     let (root, mentions) = (search_root.clone(), mentions.clone());
                     Box::pin(async move {
-                        let fs_host = files_host.files.resolve_fs_host(&cancel).await;
                         if method == CHANGES_METHOD {
                             #[derive(serde::Deserialize)]
                             #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -455,16 +579,42 @@ impl DynPlugin for WorkspaceToolsPlugin {
                         if session_id.is_empty() {
                             return Err(RpcError::invalid("sessionId must not be empty"));
                         }
+                        let active_env =
+                            files_host
+                                .environments()
+                                .get()
+                                .resolve(None)
+                                .map_err(|error| {
+                                    RpcError::app(-32000, "env_invalid", error.to_string())
+                                })?;
+                        let (active_root, fs_host) = if !active_env.target.is_local() {
+                            let client = crate::environment::RemoteFsClient::resolve(
+                                &files_host.ctx,
+                                &active_env.target,
+                            )
+                            .map_err(|error| {
+                                RpcError::app(-32000, "env_offline", error.to_string())
+                            })?;
+                            (
+                                PathBuf::from(active_env.cwd),
+                                Some(files::FsHost::Remote(client)),
+                            )
+                        } else {
+                            (
+                                PathBuf::from(active_env.cwd),
+                                files_host.files.resolve_fs_host(&cancel).await,
+                            )
+                        };
                         let candidates = match fs_host {
                             Some(host) => {
                                 let found = host
-                                    .mentions(&root, query, limit, cancel)
+                                    .mentions(&active_root, query, limit, cancel)
                                     .await
                                     .map_err(|error| {
                                         RpcError::app(
                                             -32000,
                                             "session_files_failed",
-                                            error.to_string(),
+                                            error.into_host_error().to_string(),
                                         )
                                     })?;
                                 found

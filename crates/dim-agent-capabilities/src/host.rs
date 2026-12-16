@@ -843,6 +843,8 @@ pub struct ToolExecutionContext {
     pub turn_id: String,
     pub request_id: String,
     pub branch_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_cwd: Option<String>,
 }
 pub trait ToolDriver: Send + Sync + 'static {
     fn definitions(&self) -> Vec<ToolDefinition> {

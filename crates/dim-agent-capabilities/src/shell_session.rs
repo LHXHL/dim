@@ -1,10 +1,15 @@
 use crate::workspace_tools::background::{AdoptError, AdoptRequest, BackgroundExec, WaitError};
+use crate::workspace_tools::files::{env_not_allowed_result, env_offline_result};
 use crate::{
+    environment::{
+        MountTarget, RemoteEnvError, RemotePlatformClient, RemoteShellStatus, SessionEnvError,
+        SessionEnvironments, remote_error_to_platform_error,
+    },
     host::{HostError, SessionFiles},
     host_platform::{
-        HostPlatform, HostPlatformError, OutputRequest, ShellCommandStart, ShellEdition,
-        ShellJobStart, ShellRequest, ShellStatus, ShellWrite, TaskRequest, WaitReply, WaitRequest,
-        WaitStatus,
+        HostPlatform, HostPlatformError, OutputPageReply, OutputRequest, ShellCommandStart,
+        ShellEdition, ShellJobStart, ShellRequest, ShellStatus, ShellWrite, SpawnReply,
+        TaskRequest, WaitReply, WaitRequest, WaitStatus, command::OutputTail,
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -14,7 +19,7 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::json;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -60,6 +65,10 @@ pub struct ShellCommandRequest {
     pub context: CallContext,
     pub timeout_ms: u64,
     pub run_in_background: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_cwd: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, thiserror::Error)]
@@ -69,6 +78,17 @@ pub struct ShellCommandError {
     pub reason: String,
 }
 
+#[derive(Clone)]
+struct QueuedScope {
+    target: MountTarget,
+    cwd: PathBuf,
+}
+
+enum ShellReady {
+    Ready(Option<String>),
+    Refused(Box<ToolResult>),
+}
+
 struct QueuedCommand {
     command: String,
     title: Option<String>,
@@ -76,6 +96,7 @@ struct QueuedCommand {
     run_in_background: bool,
     cancel: CancellationToken,
     context: CallContext,
+    scope: Option<QueuedScope>,
     done: oneshot::Sender<Result<ToolResult, String>>,
 }
 
@@ -86,8 +107,154 @@ struct OccupyingTask {
     delivered: usize,
 }
 
+#[derive(Clone)]
+enum ShellBackend {
+    Local(Arc<HostPlatform>),
+    Remote {
+        target: MountTarget,
+        client: RemotePlatformClient,
+    },
+}
+
+impl ShellBackend {
+    fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
+    fn env_name(&self) -> Option<String> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote { target, .. } => Some(target.as_str().to_owned()),
+        }
+    }
+
+    fn matches_remote(&self, other: &RemotePlatformClient) -> bool {
+        match self {
+            Self::Remote { client, .. } => client.same_dispatch(other),
+            Self::Local(_) => false,
+        }
+    }
+
+    fn task_alive(&self, id: &str) -> bool {
+        match self {
+            Self::Local(host) => host.task(id).is_some_and(|record| !record.is_terminal()),
+            Self::Remote { .. } => true,
+        }
+    }
+
+    fn task_terminal_note(&self, id: &str) -> Option<String> {
+        match self {
+            Self::Local(host) => host
+                .task(id)
+                .and_then(|record| record.terminal())
+                .map(|terminal| shell_exit_note(terminal.signal.as_deref(), terminal.exit_code)),
+            Self::Remote { .. } => None,
+        }
+    }
+
+    async fn persistent_shell(&self) -> Result<ShellStatus, RemoteEnvError> {
+        match self {
+            Self::Local(host) => Ok(host.persistent_shell().await),
+            Self::Remote { client, .. } => match client.persistent_shell().await? {
+                RemoteShellStatus::Available(runtime) => Ok(ShellStatus::Available(runtime)),
+                RemoteShellStatus::Unavailable { reason, .. } => Ok(ShellStatus::Unavailable {
+                    code: "remote_shell_unavailable",
+                    reason,
+                }),
+            },
+        }
+    }
+
+    async fn shell(&self, request: ShellRequest) -> Result<SpawnReply, HostPlatformError> {
+        match self {
+            Self::Local(host) => host.shell(request).await,
+            Self::Remote { client, .. } => client
+                .shell(&request)
+                .await
+                .map_err(remote_error_to_platform_error),
+        }
+    }
+
+    async fn write(&self, request: ShellWrite) -> Result<(), HostPlatformError> {
+        match self {
+            Self::Local(host) => host.write(request).await,
+            Self::Remote { client, .. } => client
+                .write(&request)
+                .await
+                .map_err(remote_error_to_platform_error),
+        }
+    }
+
+    async fn wait(
+        &self,
+        request: WaitRequest,
+        cancel: Option<CancellationToken>,
+    ) -> Result<WaitReply, HostPlatformError> {
+        match self {
+            Self::Local(host) => {
+                let cancelled = match cancel {
+                    Some(token) => cancelled_fn(&token),
+                    None => never_cancelled(),
+                };
+                host.wait(request, cancelled).await
+            }
+            Self::Remote { client, .. } => client
+                .wait(&request, cancel)
+                .await
+                .map_err(remote_error_to_platform_error),
+        }
+    }
+
+    async fn kill(&self, request: TaskRequest) -> Result<(), HostPlatformError> {
+        match self {
+            Self::Local(host) => host.kill(request).await,
+            Self::Remote { client, .. } => client
+                .kill(request.task_id)
+                .await
+                .map_err(remote_error_to_platform_error),
+        }
+    }
+
+    async fn settle(&self, request: TaskRequest) -> Result<(), HostPlatformError> {
+        match self {
+            Self::Local(host) => host.settle(request).await,
+            Self::Remote { client, .. } => client
+                .settle(request.task_id)
+                .await
+                .map_err(remote_error_to_platform_error),
+        }
+    }
+
+    async fn tail(&self, request: TaskRequest) -> Result<OutputTail, HostPlatformError> {
+        match self {
+            Self::Local(host) => host.tail(request).await,
+            Self::Remote { client, .. } => client
+                .tail(request.task_id)
+                .await
+                .map_err(remote_error_to_platform_error),
+        }
+    }
+
+    async fn output(&self, request: OutputRequest) -> Result<OutputPageReply, HostPlatformError> {
+        match self {
+            Self::Local(host) => host.output(request).await,
+            Self::Remote { client, .. } => client
+                .output(&request)
+                .await
+                .map_err(remote_error_to_platform_error),
+        }
+    }
+}
+
+enum RemoteShellLookup {
+    Ready(Arc<ShellSession>),
+    Offline(Box<ToolResult>),
+    Failed(ShellCommandError),
+}
+
 struct Inner {
     shell: Option<String>,
+    cwd: Option<PathBuf>,
     generation: u64,
     dialect: ShellDialect,
     shell_exe: Option<PathBuf>,
@@ -100,12 +267,19 @@ struct Inner {
 
 pub struct ShellSession {
     facts: Option<(Ctx, Key<crate::file_access::FileAccessFacts>)>,
+    env_routing: Option<(
+        Ctx,
+        Option<Key<SessionEnvironments>>,
+        Arc<SessionEnvironments>,
+    )>,
     inner: tokio::sync::Mutex<Inner>,
+    remote_shells: tokio::sync::Mutex<BTreeMap<MountTarget, Arc<ShellSession>>>,
     config: ShellSessionConfig,
     lifecycle: CancellationToken,
-    host: Arc<HostPlatform>,
+    host: ShellBackend,
     owner: Option<Arc<SessionFiles>>,
     session_id: String,
+    branch_id: String,
     background: Arc<BackgroundExec>,
     tasks: Arc<tokio::sync::Mutex<TaskTracker>>,
     this: std::sync::OnceLock<std::sync::Weak<Self>>,
@@ -120,10 +294,30 @@ impl ShellSession {
         session_id: String,
         background: Arc<BackgroundExec>,
     ) -> Self {
+        Self::with_backend(
+            config,
+            ShellBackend::Local(host),
+            owner,
+            session_id,
+            dim_agent_types::ROOT_BRANCH_ID.to_owned(),
+            background,
+        )
+    }
+
+    fn with_backend(
+        config: ShellSessionConfig,
+        host: ShellBackend,
+        owner: Option<Arc<SessionFiles>>,
+        session_id: String,
+        branch_id: String,
+        background: Arc<BackgroundExec>,
+    ) -> Self {
         Self {
             facts: None,
+            env_routing: None,
             inner: tokio::sync::Mutex::new(Inner {
                 shell: None,
+                cwd: None,
                 generation: 0,
                 dialect: ShellDialect::Posix,
                 shell_exe: None,
@@ -133,11 +327,13 @@ impl ShellSession {
                 shell_exit: None,
                 had_reset: false,
             }),
+            remote_shells: tokio::sync::Mutex::new(BTreeMap::new()),
             config,
             lifecycle: CancellationToken::new(),
             host,
             owner,
             session_id,
+            branch_id,
             background,
             tasks: Arc::new(tokio::sync::Mutex::new(TaskTracker::new())),
             this: std::sync::OnceLock::new(),
@@ -146,6 +342,107 @@ impl ShellSession {
 
     fn bind(self: &Arc<Self>) {
         let _ = self.this.set(Arc::downgrade(self));
+    }
+
+    async fn close_session(&self) {
+        self.lifecycle.cancel();
+        let children: Vec<Arc<ShellSession>> = {
+            let mut map = self.remote_shells.lock().await;
+            std::mem::take(&mut *map).into_values().collect()
+        };
+        for child in children {
+            Box::pin(child.close_session()).await;
+        }
+        {
+            let mut inner = self.inner.lock().await;
+            let task_id = inner.shell.take();
+            inner.cwd = None;
+            for queued in inner.queue.drain(..) {
+                let _ = queued.done.send(Err("shell session closed".into()));
+            }
+            drop(inner);
+            if let Some(task_id) = task_id {
+                self.stop_shell(&task_id).await;
+            }
+        }
+        let tasks = self.tasks.lock().await.clone();
+        tasks.close();
+        tasks.wait().await;
+        if let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) {
+            let generation = self.inner.lock().await.generation;
+            this.handle_shell_exit(generation, None).await;
+        }
+    }
+
+    async fn remote_shell(&self, ctx: &Ctx, target: &MountTarget, cwd: &str) -> RemoteShellLookup {
+        let client = match RemotePlatformClient::resolve(ctx, target) {
+            Ok(client) => client,
+            Err(_) => return RemoteShellLookup::Offline(Box::new(env_offline_result(target))),
+        };
+        let desired_cwd = PathBuf::from(cwd);
+        let stale = {
+            let mut map = self.remote_shells.lock().await;
+            if let Some(existing) = map.get(target)
+                && existing.host.matches_remote(&client)
+                && existing.config.cwd == desired_cwd
+                && !existing.lifecycle.is_cancelled()
+            {
+                return RemoteShellLookup::Ready(existing.clone());
+            }
+            map.remove(target)
+        };
+        if let Some(stale) = stale {
+            stale.close_session().await;
+        }
+        let info = match client.info().await {
+            Ok(info) => info,
+            Err(RemoteEnvError::Offline { .. }) => {
+                return RemoteShellLookup::Offline(Box::new(env_offline_result(target)));
+            }
+            Err(error) => {
+                return RemoteShellLookup::Failed(ShellCommandError {
+                    reason: error.to_string(),
+                });
+            }
+        };
+        let output_dir = PathBuf::from(format!(
+            "{}/.dim/exec/{}/{}",
+            info.home.trim_end_matches('/'),
+            self.session_id,
+            self.branch_id
+        ));
+        let mut child = ShellSession::with_backend(
+            ShellSessionConfig {
+                cwd: desired_cwd,
+                member: self.config.member,
+                output_dir,
+            },
+            ShellBackend::Remote {
+                target: target.clone(),
+                client,
+            },
+            None,
+            self.session_id.clone(),
+            self.branch_id.clone(),
+            self.background.clone(),
+        );
+        child.env_routing = self.env_routing.clone();
+        let child = Arc::new(child);
+        child.bind();
+        let mut map = self.remote_shells.lock().await;
+        if self.lifecycle.is_cancelled() {
+            drop(map);
+            child.close_session().await;
+            return RemoteShellLookup::Failed(ShellCommandError {
+                reason: "shell session closed".into(),
+            });
+        }
+        let replaced = map.insert(target.clone(), child.clone());
+        drop(map);
+        if let Some(replaced) = replaced {
+            replaced.close_session().await;
+        }
+        RemoteShellLookup::Ready(child)
     }
 
     pub async fn run_command(
@@ -160,6 +457,67 @@ impl ShellSession {
                 reason: INVALID_TITLE_REASON.into(),
             });
         }
+        let scope = if let Some((ctx, key, fallback)) = &self.env_routing {
+            let envs = key
+                .as_ref()
+                .and_then(|key| ctx.get_at(key))
+                .unwrap_or_else(|| fallback.clone());
+            let resolved = match envs.get().resolve(request.env.as_deref()) {
+                Ok(resolved) => resolved,
+                Err(SessionEnvError::NotAllowed { target }) => {
+                    return Ok(env_not_allowed_result(&target));
+                }
+                Err(SessionEnvError::Offline { target }) => {
+                    return Ok(MountTarget::parse(&target)
+                        .map(|parsed| env_offline_result(&parsed))
+                        .unwrap_or_else(|_| env_not_allowed_result(&target)));
+                }
+                Err(error) => {
+                    return Err(ShellCommandError {
+                        reason: error.to_string(),
+                    });
+                }
+            };
+            if let Some(expected_cwd) = request.expected_cwd.as_deref()
+                && resolved.cwd != expected_cwd
+            {
+                return Ok(ToolResult::error(format!(
+                    "Execution environment `{}` changed after approval; resend the tool call.",
+                    resolved.target
+                )));
+            }
+            let scope = QueuedScope {
+                target: resolved.target.clone(),
+                cwd: PathBuf::from(&resolved.cwd),
+            };
+            if !resolved.target.is_local() {
+                let remote = match self
+                    .remote_shell(ctx, &resolved.target, &resolved.cwd)
+                    .await
+                {
+                    RemoteShellLookup::Ready(remote) => remote,
+                    RemoteShellLookup::Offline(result) => return Ok(*result),
+                    RemoteShellLookup::Failed(error) => return Err(error),
+                };
+                return match remote.run_in_queue(request, Some(scope)).await {
+                    Ok(result) => Ok(result),
+                    Err(error) => {
+                        if !crate::environment::env_online(ctx, &resolved.target) {
+                            let stale = self.remote_shells.lock().await.remove(&resolved.target);
+                            if let Some(stale) = stale {
+                                stale.close_session().await;
+                            }
+                            Ok(env_offline_result(&resolved.target))
+                        } else {
+                            Err(error)
+                        }
+                    }
+                };
+            }
+            Some(scope)
+        } else {
+            None
+        };
         let this = self
             .this
             .get()
@@ -167,12 +525,13 @@ impl ShellSession {
             .ok_or_else(|| ShellCommandError {
                 reason: "shell session closed".into(),
             })?;
-        this.run_in_queue(request).await
+        this.run_in_queue(request, scope).await
     }
 
     async fn run_in_queue(
         self: &Arc<Self>,
         request: ShellCommandRequest,
+        scope: Option<QueuedScope>,
     ) -> Result<ToolResult, ShellCommandError> {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
@@ -182,12 +541,17 @@ impl ShellSession {
             request.context,
             request.timeout_ms,
             request.run_in_background,
+            scope,
             cancel,
         )
         .await
         .map_err(|reason| ShellCommandError { reason })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "enqueues one shell command with its bound scope and cancellation handle"
+    )]
     async fn run(
         self: &Arc<Self>,
         command: String,
@@ -195,6 +559,7 @@ impl ShellSession {
         context: CallContext,
         timeout_ms: u64,
         run_in_background: bool,
+        scope: Option<QueuedScope>,
         cancel: CancellationToken,
     ) -> Result<ToolResult, String> {
         let timeout_ms = timeout_ms.min(MAX_TIMEOUT_MS);
@@ -208,6 +573,7 @@ impl ShellSession {
                 run_in_background,
                 cancel: cancel.clone(),
                 context,
+                scope,
                 done: done_tx,
             });
         }
@@ -252,14 +618,81 @@ impl ShellSession {
         }
     }
 
+    fn verify_scope(&self, scope: Option<&QueuedScope>) -> Result<PathBuf, Box<ToolResult>> {
+        let Some((ctx, key, fallback)) = &self.env_routing else {
+            return Ok(scope
+                .map(|scope| scope.cwd.clone())
+                .unwrap_or_else(|| self.config.cwd.clone()));
+        };
+        let target = match scope {
+            Some(scope) => scope.target.clone(),
+            None => match &self.host {
+                ShellBackend::Local(_) => MountTarget::Local,
+                ShellBackend::Remote { target, .. } => target.clone(),
+            },
+        };
+        let envs = key
+            .as_ref()
+            .and_then(|key| ctx.get_at(key))
+            .unwrap_or_else(|| fallback.clone());
+        let resolved = match envs.get().resolve(Some(target.as_str())) {
+            Ok(resolved) => resolved,
+            Err(SessionEnvError::NotAllowed { target }) => {
+                return Err(Box::new(env_not_allowed_result(&target)));
+            }
+            Err(SessionEnvError::Offline { target }) => {
+                return Err(Box::new(
+                    MountTarget::parse(&target)
+                        .map(|parsed| env_offline_result(&parsed))
+                        .unwrap_or_else(|_| env_not_allowed_result(&target)),
+                ));
+            }
+            Err(error) => return Err(Box::new(ToolResult::error(error.to_string()))),
+        };
+        let live_cwd = PathBuf::from(&resolved.cwd);
+        if let Some(scope) = scope
+            && live_cwd != scope.cwd
+        {
+            return Err(Box::new(ToolResult::error(format!(
+                "Execution environment `{}` changed after approval; resend the tool call.",
+                scope.target
+            ))));
+        }
+        if let ShellBackend::Remote { target, .. } = &self.host {
+            match RemotePlatformClient::resolve(ctx, target) {
+                Ok(live) if self.host.matches_remote(&live) => {}
+                Ok(_) => {
+                    return Err(Box::new(ToolResult::error(format!(
+                        "Execution environment `{target}` was replaced after approval; resend the tool call."
+                    ))));
+                }
+                Err(_) => return Err(Box::new(env_offline_result(target))),
+            }
+        }
+        Ok(live_cwd)
+    }
+
     async fn execute_queued(
         self: &Arc<Self>,
         queued: &QueuedCommand,
     ) -> Result<ToolResult, String> {
+        if let Err(refused) = self.verify_scope(queued.scope.as_ref()) {
+            return Ok(*refused);
+        }
         if let Some(result) = self.occupied_wait(queued).await {
             return result;
         }
-        let reset_note = self.ensure_shell().await.map_err(|e| e.to_string())?;
+        let reset_note = match self
+            .ensure_shell(queued.scope.as_ref())
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            ShellReady::Ready(note) => note,
+            ShellReady::Refused(refused) => return Ok(*refused),
+        };
+        if let Err(refused) = self.verify_scope(queued.scope.as_ref()) {
+            return Ok(*refused);
+        }
         let mut result = if queued.run_in_background && !self.config.member {
             self.run_background(&queued.command, queued.title.as_deref(), &queued.context)
                 .await?
@@ -411,51 +844,73 @@ impl ShellSession {
             .await;
     }
 
-    async fn ensure_shell(self: &Arc<Self>) -> Result<Option<String>, HostError> {
-        tokio::fs::create_dir_all(&self.config.output_dir)
-            .await
-            .map_err(|error| HostError::failed(format!("Shell output directory: {error}")))?;
-        let previous = {
-            let inner = self.inner.lock().await;
+    async fn ensure_shell(
+        self: &Arc<Self>,
+        scope: Option<&QueuedScope>,
+    ) -> Result<ShellReady, HostError> {
+        let desired_cwd = match self.verify_scope(scope) {
+            Ok(cwd) => cwd,
+            Err(refused) => return Ok(ShellReady::Refused(refused)),
+        };
+        if self.host.is_local() {
+            tokio::fs::create_dir_all(&self.config.output_dir)
+                .await
+                .map_err(|error| HostError::failed(format!("Shell output directory: {error}")))?;
+        }
+        let (previous, stale_shell) = {
+            let mut inner = self.inner.lock().await;
             if self.lifecycle.is_cancelled() {
                 return Err(HostError::Cancelled("shell session closed".into()));
             }
-            let alive = inner.shell.as_ref().is_some_and(|id| {
-                self.host
-                    .task(id)
-                    .is_some_and(|record| !record.is_terminal())
-            });
-            if alive {
-                return Ok(None);
+            let alive = inner
+                .shell
+                .as_ref()
+                .is_some_and(|id| self.host.task_alive(id));
+            if alive && inner.cwd.as_ref() == Some(&desired_cwd) {
+                return Ok(ShellReady::Ready(None));
             }
-            inner.generation
+            let stale = if alive { inner.shell.take() } else { None };
+            if stale.is_some() {
+                inner.cwd = None;
+                inner.generation += 1;
+            }
+            (inner.generation, stale)
         };
-        if previous > 0 {
+        if let Some(old_task) = stale_shell {
+            self.stop_shell(&old_task).await;
+        } else if previous > 0 {
             self.handle_shell_exit(previous, None).await;
         }
         let reset_note = {
             let inner = self.inner.lock().await;
             inner.had_reset.then(|| "[shell was reset]".to_owned())
         };
-        let roots = match self.facts.as_ref().and_then(|(ctx, key)| ctx.get_at(key)) {
-            Some(facts) => {
-                facts
-                    .0
-                    .workspace_roots(&self.config.cwd, self.lifecycle.clone())
-                    .await?
+        let roots = if self.host.is_local() {
+            match self.facts.as_ref().and_then(|(ctx, key)| ctx.get_at(key)) {
+                Some(facts) => {
+                    facts
+                        .0
+                        .workspace_roots(&desired_cwd, self.lifecycle.clone())
+                        .await?
+                }
+                None => vec![desired_cwd.clone()],
             }
-            None => vec![self.config.cwd.clone()],
+        } else {
+            vec![desired_cwd.clone()]
         };
-        let runtime = match self.host.persistent_shell().await {
+        let runtime = match self
+            .host
+            .persistent_shell()
+            .await
+            .map_err(|error| HostError::failed(error.to_string()))?
+        {
             ShellStatus::Available(shell) => shell,
             ShellStatus::Unavailable { code, reason } => {
                 return Err(HostError::failed(format!("{code}: {reason}")));
             }
         };
         let id = format!("shell-{}", uuid::Uuid::new_v4());
-        let cwd = self
-            .config
-            .cwd
+        let cwd = desired_cwd
             .to_str()
             .ok_or_else(|| HostError::failed("the shell cwd is not UTF-8"))?
             .to_owned();
@@ -473,6 +928,9 @@ impl ShellSession {
                     .ok_or_else(|| HostError::failed("a shell workspace root is not UTF-8"))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if let Err(refused) = self.verify_scope(scope) {
+            return Ok(ShellReady::Refused(refused));
+        }
         let reply = self
             .host
             .shell(ShellRequest {
@@ -491,9 +949,10 @@ impl ShellSession {
             .output_path
             .as_deref()
             .ok_or_else(|| HostError::failed("the persistent shell has no output path"))?;
-        if let Err(error) = self
-            .register_output(std::path::Path::new(output_path))
-            .await
+        if self.host.is_local()
+            && let Err(error) = self
+                .register_output(std::path::Path::new(output_path))
+                .await
         {
             let _ = self
                 .host
@@ -508,7 +967,7 @@ impl ShellSession {
                         task_id: task_id.clone(),
                         timeout_ms: None,
                     },
-                    never_cancelled(),
+                    None,
                 )
                 .await;
             let _ = self
@@ -539,6 +998,7 @@ impl ShellSession {
             inner.shell_exit = None;
             inner.had_reset = false;
             inner.shell = Some(task_id.clone());
+            inner.cwd = Some(desired_cwd);
             inner.generation
         };
         let this = self.clone();
@@ -552,7 +1012,7 @@ impl ShellSession {
                             task_id,
                             timeout_ms: None,
                         },
-                        cancelled_fn(&this.lifecycle),
+                        Some(this.lifecycle.clone()),
                     )
                     .await
                     .ok();
@@ -585,7 +1045,7 @@ impl ShellSession {
         self.send_initial(&format!("{init}{shell_extra}"))
             .await
             .map_err(HostError::failed)?;
-        Ok(reset_note)
+        Ok(ShellReady::Ready(reset_note))
     }
 
     async fn send_initial(self: &Arc<Self>, command: &str) -> Result<(), String> {
@@ -635,10 +1095,7 @@ impl ShellSession {
                 write_at = now + INIT_RETRY;
             }
             if let Err(_) = &tail
-                && self
-                    .host
-                    .task(&task_id)
-                    .is_none_or(|record| record.is_terminal())
+                && (!self.host.task_alive(&task_id) || self.inner.lock().await.shell.is_none())
             {
                 return Err("shell exited during initialization".into());
             }
@@ -731,18 +1188,12 @@ impl ShellSession {
         };
         let command_id = format!("exec-{}", uuid::Uuid::new_v4().simple());
         let output_path = self.config.output_dir.join(format!("{command_id}.log"));
-        self.register_output(&output_path).await?;
+        if self.host.is_local() {
+            self.register_output(&output_path).await?;
+        }
         self.start_command(&command_id, &start_marker, &end_marker, &wrapped)
             .await
             .map_err(|e| e.to_string())?;
-        let cancel_token = cancel.clone();
-        let cancelled: crate::host::CancelledFn = Arc::new(move || {
-            let cancel = cancel_token.clone();
-            Box::pin(async move {
-                cancel.cancelled().await;
-                Ok(())
-            })
-        });
         match self
             .host
             .wait(
@@ -750,7 +1201,7 @@ impl ShellSession {
                     task_id: command_id.clone(),
                     timeout_ms: Some(timeout_ms),
                 },
-                cancelled,
+                Some(cancel.clone()),
             )
             .await
         {
@@ -766,14 +1217,9 @@ impl ShellSession {
                                 let inner = self.inner.lock().await;
                                 (inner.shell.clone(), inner.shell_exit.clone())
                             };
-                            let terminal = shell_id
-                                .as_ref()
-                                .and_then(|id| self.host.task(id))
-                                .and_then(|record| record.terminal());
-                            terminal
-                                .map(|terminal| {
-                                    shell_exit_note(terminal.signal.as_deref(), terminal.exit_code)
-                                })
+                            shell_id
+                                .as_deref()
+                                .and_then(|id| self.host.task_terminal_note(id))
                                 .or(shell_exit)
                         }
                     };
@@ -879,14 +1325,6 @@ impl ShellSession {
             }
         }
         let deadline = tokio::time::Instant::now() + STOP_WAIT;
-        let never = CancellationToken::new();
-        let cancelled: crate::host::CancelledFn = Arc::new(move || {
-            let never = never.clone();
-            Box::pin(async move {
-                never.cancelled().await;
-                Ok(())
-            })
-        });
         loop {
             if self.inner.lock().await.shell.is_none() {
                 let _ = self
@@ -906,7 +1344,7 @@ impl ShellSession {
                         task_id: command_id.to_owned(),
                         timeout_ms: Some(10),
                     },
-                    cancelled.clone(),
+                    None,
                 )
                 .await
             {
@@ -1010,6 +1448,7 @@ impl ShellSession {
                 description: describe(command),
                 title: title.map(str::to_owned),
                 output_path: output_path.to_string_lossy().into_owned(),
+                env: self.host.env_name(),
             })
             .await
             .map_err(|error| match error {
@@ -1055,7 +1494,9 @@ impl ShellSession {
             .to_str()
             .ok_or_else(|| "the job output path is not UTF-8".to_owned())?
             .to_owned();
-        self.register_output(&output_path).await?;
+        if self.host.is_local() {
+            self.register_output(&output_path).await?;
+        }
         let completion = marker_pair().1;
         let pid_marker = marker_pair().1;
         let description = describe(command);
@@ -1111,6 +1552,7 @@ impl ShellSession {
                 description,
                 title: title.map(str::to_owned),
                 output_path: output_path_text,
+                env: self.host.env_name(),
             })
             .await
             .map_err(|error| match error {
@@ -1153,6 +1595,7 @@ impl ShellSession {
 pub struct ShellSessionPlugin {
     background: Key<BackgroundExec>,
     facts: Key<crate::file_access::FileAccessFacts>,
+    environments: Option<Key<SessionEnvironments>>,
     session: Key<ShellSession>,
     host: Key<HostPlatform>,
     session_config: Key<SessionScope>,
@@ -1172,6 +1615,10 @@ impl ShellSessionPlugin {
         Ok(Self {
             background: names.key()?,
             facts: names.key()?,
+            environments: names
+                .registered::<SessionEnvironments>()
+                .then(|| names.key::<SessionEnvironments>())
+                .transpose()?,
             session: names.key()?,
             host: names.key()?,
             session_config: names.key()?,
@@ -1213,7 +1660,7 @@ impl DynPlugin for ShellSessionPlugin {
                 .await
                 .map_err(|error| rutis::Error::msg(error.to_string()))?
                 .home;
-            let mut session = ShellSession::new(
+            let mut session = ShellSession::with_backend(
                 self.config.clone().unwrap_or_else(|| ShellSessionConfig {
                     cwd: PathBuf::from(&config.cwd),
                     member: config.collaboration_role
@@ -1223,33 +1670,23 @@ impl DynPlugin for ShellSessionPlugin {
                         .join(&identity.session_id)
                         .join(&identity.branch_id),
                 }),
-                host,
+                ShellBackend::Local(host),
                 owner,
                 identity.session_id,
+                identity.branch_id,
                 background,
             );
             session.facts = Some((ctx.clone(), self.facts.clone()));
+            session.env_routing = Some((
+                ctx.clone(),
+                self.environments.clone(),
+                Arc::new(SessionEnvironments::from_config(&config)),
+            ));
             let session = Arc::new(session);
             session.bind();
             let service = session.clone();
             ctx.effect(move || async move {
-                service.lifecycle.cancel();
-                {
-                    let mut inner = service.inner.lock().await;
-                    let task_id = inner.shell.take();
-                    for queued in inner.queue.drain(..) {
-                        let _ = queued.done.send(Err("shell session closed".into()));
-                    }
-                    drop(inner);
-                    if let Some(task_id) = task_id {
-                        service.stop_shell(&task_id).await;
-                    }
-                }
-                let tasks = service.tasks.lock().await.clone();
-                tasks.close();
-                tasks.wait().await;
-                let generation = service.inner.lock().await.generation;
-                service.handle_shell_exit(generation, None).await;
+                service.close_session().await;
                 Ok(())
             })?;
             ctx.provide_at(

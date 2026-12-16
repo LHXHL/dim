@@ -13,7 +13,10 @@ pub use read::WorkspaceReadReply;
 pub use write::WorkspaceWriteReply;
 
 use super::file_reads::{FileReads, TextFileBinding, WriteBinding};
-use crate::file_storage::{WorkspaceEditRequest, WorkspaceToolRequest, WorkspaceWriteRequest};
+use crate::environment::{MountTarget, RemoteEnvError, RemoteFsClient};
+use crate::file_storage::{
+    WorkspaceBoundary, WorkspaceEditRequest, WorkspaceToolRequest, WorkspaceWriteRequest,
+};
 use crate::host::HostError;
 use dim_agent_types::{JsonObject, ToolCall, ToolDefinition, ToolEffect, ToolResult};
 use serde_json::{Value, json};
@@ -168,9 +171,51 @@ impl WorkspaceFs {
     }
 }
 
+pub(crate) fn env_offline_result(target: &MountTarget) -> ToolResult {
+    failed(
+        format!(
+            "Environment `{target}` is currently offline. Do not fall back to another environment; ask the user to reconnect or switch environments."
+        ),
+        json!({ "code": "env_offline", "env": target.as_str() }),
+    )
+}
+
+pub(crate) fn env_not_allowed_result(target: &str) -> ToolResult {
+    failed(
+        format!("Environment `{target}` is not allowed in this session."),
+        json!({ "code": "env_not_allowed", "env": target }),
+    )
+}
+
+pub(crate) fn reads_key(target: &MountTarget, path: &str) -> PathBuf {
+    match target {
+        MountTarget::Local => PathBuf::from(path),
+        MountTarget::Remote(name) => {
+            PathBuf::from(format!("env://{name}/{}", path.trim_start_matches('/')))
+        }
+    }
+}
+
+pub(crate) enum FsHostError {
+    Offline(MountTarget),
+    Host(HostError),
+}
+
+impl FsHostError {
+    pub(crate) fn into_host_error(self) -> HostError {
+        match self {
+            Self::Offline(target) => {
+                HostError::failed(format!("environment `{target}` is offline"))
+            }
+            Self::Host(error) => error,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum FsHost {
     Local(Arc<crate::file_storage::FileStorage>),
+    Remote(RemoteFsClient),
 }
 impl FsHost {
     pub(crate) async fn resolve(
@@ -180,22 +225,25 @@ impl FsHost {
         workspace: &Path,
         boundary: Option<crate::file_storage::WorkspaceBoundary>,
         cancel: CancellationToken,
-    ) -> Result<crate::file_storage::WorkspaceResolveReply, HostError> {
+    ) -> Result<crate::file_storage::WorkspaceResolveReply, FsHostError> {
+        let request = crate::file_storage::WorkspaceResolveRequest {
+            path: path.to_owned(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            workspace: workspace.to_string_lossy().into_owned(),
+            roots: Vec::new(),
+            recognize: false,
+            boundary,
+        };
         match self {
-            Self::Local(storage) => crate::file_storage::workspace::workspace_resolve(
-                storage,
-                crate::file_storage::WorkspaceResolveRequest {
-                    path: path.to_owned(),
-                    cwd: cwd.to_string_lossy().into_owned(),
-                    workspace: workspace.to_string_lossy().into_owned(),
-                    roots: Vec::new(),
-                    recognize: false,
-                    boundary,
-                },
-                cancel,
-            )
-            .await
-            .map_err(file_host_error),
+            Self::Local(storage) => {
+                crate::file_storage::workspace::workspace_resolve(storage, request, cancel)
+                    .await
+                    .map_err(|error| FsHostError::Host(file_host_error(error)))
+            }
+            Self::Remote(client) => client
+                .workspace_resolve(&request, &cancel)
+                .await
+                .map_err(remote_host_error),
         }
     }
 
@@ -203,22 +251,24 @@ impl FsHost {
         &self,
         cwd: &Path,
         input: JsonObject,
-        boundary: Option<crate::file_storage::WorkspaceBoundary>,
+        boundary: Option<WorkspaceBoundary>,
         cancel: CancellationToken,
-    ) -> Result<WorkspaceReadReply, HostError> {
-        let cwd = cwd.to_string_lossy().into_owned();
+    ) -> Result<WorkspaceReadReply, FsHostError> {
+        let request = WorkspaceToolRequest {
+            cwd: cwd.to_string_lossy().into_owned(),
+            input,
+            boundary,
+        };
         match self {
-            Self::Local(storage) => crate::file_storage::workspace::workspace_read_op(
-                storage,
-                WorkspaceToolRequest {
-                    cwd,
-                    input,
-                    boundary,
-                },
-                cancel,
-            )
-            .await
-            .map_err(file_host_error),
+            Self::Local(storage) => {
+                crate::file_storage::workspace::workspace_read_op(storage, request, cancel)
+                    .await
+                    .map_err(|error| FsHostError::Host(file_host_error(error)))
+            }
+            Self::Remote(client) => client
+                .workspace_read(&request, &cancel)
+                .await
+                .map_err(remote_host_error),
         }
     }
 
@@ -227,23 +277,25 @@ impl FsHost {
         cwd: &Path,
         input: JsonObject,
         binding: WriteBindingInput,
-        boundary: Option<crate::file_storage::WorkspaceBoundary>,
+        boundary: Option<WorkspaceBoundary>,
         cancel: CancellationToken,
-    ) -> Result<WorkspaceWriteReply, HostError> {
-        let cwd = cwd.to_string_lossy().into_owned();
+    ) -> Result<WorkspaceWriteReply, FsHostError> {
+        let request = WorkspaceWriteRequest {
+            cwd: cwd.to_string_lossy().into_owned(),
+            input,
+            binding: Some(binding),
+            boundary,
+        };
         match self {
-            Self::Local(storage) => crate::file_storage::workspace::workspace_write_op(
-                storage,
-                WorkspaceWriteRequest {
-                    cwd,
-                    input,
-                    binding: Some(binding),
-                    boundary,
-                },
-                cancel,
-            )
-            .await
-            .map_err(file_host_error),
+            Self::Local(storage) => {
+                crate::file_storage::workspace::workspace_write_op(storage, request, cancel)
+                    .await
+                    .map_err(|error| FsHostError::Host(file_host_error(error)))
+            }
+            Self::Remote(client) => client
+                .workspace_write(&request, &cancel)
+                .await
+                .map_err(remote_host_error),
         }
     }
 
@@ -252,23 +304,25 @@ impl FsHost {
         cwd: &Path,
         input: JsonObject,
         binding: Option<TextFileBinding>,
-        boundary: Option<crate::file_storage::WorkspaceBoundary>,
+        boundary: Option<WorkspaceBoundary>,
         cancel: CancellationToken,
-    ) -> Result<WorkspaceWriteReply, HostError> {
-        let cwd = cwd.to_string_lossy().into_owned();
+    ) -> Result<WorkspaceWriteReply, FsHostError> {
+        let request = WorkspaceEditRequest {
+            cwd: cwd.to_string_lossy().into_owned(),
+            input,
+            binding,
+            boundary,
+        };
         match self {
-            Self::Local(storage) => crate::file_storage::workspace::workspace_edit_op(
-                storage,
-                WorkspaceEditRequest {
-                    cwd,
-                    input,
-                    binding,
-                    boundary,
-                },
-                cancel,
-            )
-            .await
-            .map_err(file_host_error),
+            Self::Local(storage) => {
+                crate::file_storage::workspace::workspace_edit_op(storage, request, cancel)
+                    .await
+                    .map_err(|error| FsHostError::Host(file_host_error(error)))
+            }
+            Self::Remote(client) => client
+                .workspace_edit(&request, &cancel)
+                .await
+                .map_err(remote_host_error),
         }
     }
 
@@ -276,22 +330,24 @@ impl FsHost {
         &self,
         cwd: &Path,
         input: JsonObject,
-        boundary: Option<crate::file_storage::WorkspaceBoundary>,
+        boundary: Option<WorkspaceBoundary>,
         cancel: CancellationToken,
-    ) -> Result<ToolResult, HostError> {
-        let cwd = cwd.to_string_lossy().into_owned();
+    ) -> Result<ToolResult, FsHostError> {
+        let request = WorkspaceToolRequest {
+            cwd: cwd.to_string_lossy().into_owned(),
+            input,
+            boundary,
+        };
         match self {
-            Self::Local(storage) => crate::file_storage::workspace::workspace_glob_op(
-                storage,
-                WorkspaceToolRequest {
-                    cwd,
-                    input,
-                    boundary,
-                },
-                cancel,
-            )
-            .await
-            .map_err(file_host_error),
+            Self::Local(storage) => {
+                crate::file_storage::workspace::workspace_glob_op(storage, request, cancel)
+                    .await
+                    .map_err(|error| FsHostError::Host(file_host_error(error)))
+            }
+            Self::Remote(client) => client
+                .workspace_glob(&request, &cancel)
+                .await
+                .map_err(remote_host_error),
         }
     }
 
@@ -299,22 +355,24 @@ impl FsHost {
         &self,
         cwd: &Path,
         input: JsonObject,
-        boundary: Option<crate::file_storage::WorkspaceBoundary>,
+        boundary: Option<WorkspaceBoundary>,
         cancel: CancellationToken,
-    ) -> Result<ToolResult, HostError> {
-        let cwd = cwd.to_string_lossy().into_owned();
+    ) -> Result<ToolResult, FsHostError> {
+        let request = WorkspaceToolRequest {
+            cwd: cwd.to_string_lossy().into_owned(),
+            input,
+            boundary,
+        };
         match self {
-            Self::Local(storage) => crate::file_storage::workspace::workspace_grep_op(
-                storage,
-                WorkspaceToolRequest {
-                    cwd,
-                    input,
-                    boundary,
-                },
-                cancel,
-            )
-            .await
-            .map_err(file_host_error),
+            Self::Local(storage) => {
+                crate::file_storage::workspace::workspace_grep_op(storage, request, cancel)
+                    .await
+                    .map_err(|error| FsHostError::Host(file_host_error(error)))
+            }
+            Self::Remote(client) => client
+                .workspace_grep(&request, &cancel)
+                .await
+                .map_err(remote_host_error),
         }
     }
 
@@ -324,16 +382,22 @@ impl FsHost {
         query: String,
         limit: Option<usize>,
         cancel: CancellationToken,
-    ) -> Result<crate::file_storage::MentionsReply, HostError> {
-        let cwd = cwd.to_string_lossy().into_owned();
+    ) -> Result<crate::file_storage::MentionsReply, FsHostError> {
+        let request = crate::file_storage::MentionsRequest {
+            cwd: cwd.to_string_lossy().into_owned(),
+            query,
+            limit,
+        };
         match self {
-            Self::Local(storage) => crate::file_storage::workspace::workspace_mentions_op(
-                storage,
-                crate::file_storage::MentionsRequest { cwd, query, limit },
-                cancel,
-            )
-            .await
-            .map_err(file_host_error),
+            Self::Local(storage) => {
+                crate::file_storage::workspace::workspace_mentions_op(storage, request, cancel)
+                    .await
+                    .map_err(|error| FsHostError::Host(file_host_error(error)))
+            }
+            Self::Remote(client) => client
+                .workspace_mentions(&request, &cancel)
+                .await
+                .map_err(remote_host_error),
         }
     }
 }
@@ -344,6 +408,21 @@ fn file_host_error(error: crate::file_storage::FileError) -> HostError {
         FileError::Cancelled { .. } => cancelled(),
         other => HostError::failed(other.to_string()),
     }
+}
+
+fn remote_host_error(error: RemoteEnvError) -> FsHostError {
+    match error {
+        RemoteEnvError::Cancelled => FsHostError::Host(cancelled()),
+        RemoteEnvError::Offline { target } => FsHostError::Offline(target),
+        RemoteEnvError::CallFailed { message, .. } => FsHostError::Host(HostError::failed(message)),
+    }
+}
+
+pub(crate) struct FileEnv<'a> {
+    pub(crate) target: &'a MountTarget,
+    pub(crate) cwd: &'a Path,
+    pub(crate) host: Option<FsHost>,
+    pub(crate) boundary: Option<WorkspaceBoundary>,
 }
 
 pub(crate) type FsHostResolver = Arc<
@@ -424,25 +503,28 @@ impl FileTools {
         }
     }
 
-    pub(crate) async fn resolve_write_target(
+    pub(crate) async fn resolve_write_target_in(
         &self,
+        cwd: &Path,
+        host: Option<&FsHost>,
         input_path: &str,
         cancel: &CancellationToken,
     ) -> Result<PathBuf, PathError> {
-        if let Some(host) = self.resolve_fs_host(cancel).await {
+        let resolved_host = match host {
+            Some(host) => Some(host.clone()),
+            None => self.resolve_fs_host(cancel).await,
+        };
+        if let Some(host) = resolved_host {
+            let boundary = matches!(host, FsHost::Local(_))
+                .then(|| self.wire_boundary())
+                .flatten();
             match host
-                .resolve(
-                    input_path,
-                    &self.cwd,
-                    &self.cwd,
-                    self.wire_boundary(),
-                    cancel.clone(),
-                )
+                .resolve(input_path, cwd, cwd, boundary, cancel.clone())
                 .await
             {
                 Ok(reply) => return Ok(PathBuf::from(reply.path)),
                 Err(error) => {
-                    let message = error.to_string();
+                    let message = error.into_host_error().to_string();
                     if message.contains("outside the configured file roots") {
                         return Err(PathError::Refused(PathBuf::from(input_path)));
                     }
@@ -451,7 +533,7 @@ impl FileTools {
             }
         }
         let (cwd, home, path) = (
-            self.cwd.clone(),
+            cwd.to_owned(),
             self.home().to_owned(),
             input_path.to_owned(),
         );
@@ -489,17 +571,53 @@ impl FileTools {
         reads: &FileReads,
         cancel: CancellationToken,
     ) -> Result<ToolResult, HostError> {
+        self.execute_for_env(&MountTarget::Local, &self.cwd, None, call, reads, cancel)
+            .await
+    }
+
+    pub async fn execute_for_env(
+        &self,
+        target: &MountTarget,
+        cwd: &Path,
+        remote_host: Option<FsHost>,
+        call: &ToolCall,
+        reads: &FileReads,
+        cancel: CancellationToken,
+    ) -> Result<ToolResult, HostError> {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
+        let host = match remote_host {
+            Some(host) => Some(host),
+            None if target.is_local() => self.resolve_fs_host(&cancel).await,
+            None => return Ok(env_offline_result(target)),
+        };
+        let boundary = if target.is_local() {
+            self.wire_boundary()
+        } else {
+            None
+        };
+        let env = FileEnv {
+            target,
+            cwd,
+            host,
+            boundary,
+        };
         let input = &call.input;
-        match call.name.as_str() {
-            "read" => read::run(self, &call.id, input, reads, cancel).await,
-            "write" => write::run(self, input, reads, cancel).await,
-            "edit" => edit::run(self, input, reads, cancel).await,
-            "glob" => search::glob(self, input, cancel).await,
-            "grep" => search::grep(self, input, cancel).await,
-            name => Err(HostError::failed(format!("unknown file tool: {name}"))),
+        let outcome = match call.name.as_str() {
+            "read" => read::run(self, &env, &call.id, input, reads, cancel).await,
+            "write" => write::run(self, &env, input, reads, cancel).await,
+            "edit" => edit::run(self, &env, input, reads, cancel).await,
+            "glob" => search::glob(self, &env, input, cancel).await,
+            "grep" => search::grep(self, &env, input, cancel).await,
+            name => Err(FsHostError::Host(HostError::failed(format!(
+                "unknown file tool: {name}"
+            )))),
+        };
+        match outcome {
+            Ok(result) => Ok(result),
+            Err(FsHostError::Offline(target)) => Ok(env_offline_result(&target)),
+            Err(FsHostError::Host(error)) => Err(error),
         }
     }
 }

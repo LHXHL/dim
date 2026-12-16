@@ -44,6 +44,7 @@ pub(super) fn definition() -> Value {
                 "offset": { "type": "number", "description": "Starting line number (1-indexed). Default: 1." },
                 "limit": { "type": "number", "description": format!("Maximum number of lines to return. Default: {DEFAULT_READ_LINES}; values above {READ_MAX_LINES} are clamped to it.") },
                 "encoding": { "type": "string" },
+                "env": { "type": "string", "description": "Optional execution environment ID when multiple environments are available in this session. Defaults to the session default environment." },
             },
             "required": ["path"],
         },
@@ -193,24 +194,29 @@ pub(super) async fn op(
 
 pub(super) async fn run(
     tools: &FileTools,
+    env: &super::FileEnv<'_>,
     call_id: &str,
     input: &JsonObject,
     reads: &FileReads,
     cancel: CancellationToken,
-) -> Result<ToolResult, HostError> {
+) -> Result<ToolResult, super::FsHostError> {
     let established = reads.established();
-    let reply = match tools.resolve_fs_host(&cancel).await.as_ref() {
+    let reply = match env.host.as_ref() {
         Some(host) => {
-            host.read(&tools.cwd, input.clone(), tools.wire_boundary(), cancel)
+            host.read(env.cwd, input.clone(), env.boundary.clone(), cancel)
                 .await?
         }
-        None => op(&tools.fs, &tools.cwd, input, cancel).await?,
+        None => op(&tools.fs, env.cwd, input, cancel)
+            .await
+            .map_err(super::FsHostError::Host)?,
     };
-    let result = offload(tools, call_id, reply.result).await?;
+    let result = offload(tools, call_id, reply.result)
+        .await
+        .map_err(super::FsHostError::Host)?;
     if let (Some(binding), path) = (reply.binding, reply.path)
         && !path.is_empty()
     {
-        reads.set(PathBuf::from(path), binding, established);
+        reads.set(super::reads_key(env.target, &path), binding, established);
     }
     Ok(result)
 }

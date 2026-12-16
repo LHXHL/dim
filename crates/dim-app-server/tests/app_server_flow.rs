@@ -26,6 +26,8 @@ mod provider_flow;
 #[cfg(unix)]
 mod read_image_flow;
 mod remote_environment_flow;
+#[cfg(unix)]
+mod session_environments_flow;
 mod session_files_flow;
 #[cfg(unix)]
 mod session_language_flow;

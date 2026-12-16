@@ -2,12 +2,14 @@ pub mod read;
 
 use crate::{
     approval::{AdmitError, AdmitRequest, Approval},
+    environment::{SessionEnvError, SessionEnvironments},
     host::*,
     tool_binding::ToolBinding,
     tool_registry::{
         AdoptionId, ReleaseClaims, ResolveWrite, RunCall, ToolCallPublication, ToolConcurrency,
         ToolError, ToolRegistry,
     },
+    workspace_tools::files::{env_not_allowed_result, env_offline_result},
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison,
@@ -55,6 +57,8 @@ pub struct ToolExecutor {
     registry: Arc<ToolRegistry>,
     approval: Arc<Approval>,
     timeline: Arc<Timeline>,
+    ctx: Ctx,
+    environments: Key<SessionEnvironments>,
 }
 
 pub trait NestedGate: Send + Sync + 'static {
@@ -170,6 +174,8 @@ async fn run_child(
                 &executor.binding,
                 &executor.registry,
                 &executor.approval,
+                &executor.ctx,
+                &executor.environments,
                 call.clone(),
                 &context,
                 cancel.clone(),
@@ -180,6 +186,9 @@ async fn run_child(
                 Err(AdmissionFailure::Unoffered(message)) => {
                     disposition = Some(SettlementDisposition::Unoffered);
                     return Ok(ToolResult::error(message));
+                }
+                Err(AdmissionFailure::Rejected(result)) => {
+                    return Ok(*result);
                 }
                 Err(AdmissionFailure::Failed(error)) => return Err(error),
             };
@@ -237,7 +246,11 @@ impl ToolExecutor {
         state
             .current
             .as_ref()
-            .filter(|current| current.context == *context)
+            .filter(|current| {
+                current.context.turn_id == context.turn_id
+                    && current.context.request_id == context.request_id
+                    && current.context.branch_id == context.branch_id
+            })
             .map(|current| current.cancel.clone())
     }
     pub fn open(
@@ -286,6 +299,7 @@ pub struct ToolExecutorPlugin {
     registry: Key<ToolRegistry>,
     approval: Key<Approval>,
     lifecycle: Key<BranchLifecycle>,
+    environments: Key<SessionEnvironments>,
 }
 impl ToolExecutorPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -298,6 +312,7 @@ impl ToolExecutorPlugin {
             registry: names.key()?,
             approval: names.key()?,
             lifecycle: names.key()?,
+            environments: names.key()?,
         })
     }
 }
@@ -332,6 +347,8 @@ impl DynPlugin for ToolExecutorPlugin {
                 registry: registry.clone(),
                 approval: approval.clone(),
                 timeline: timeline.clone(),
+                ctx: ctx.clone(),
+                environments: self.environments.clone(),
             });
             let closing = service.clone();
             ctx.effect(move || async move {
@@ -439,6 +456,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                 turn_id: batch.turn_id.clone(),
                                 request_id: batch.request_id.clone(),
                                 branch_id: branch.identity().branch_id,
+                                env_cwd: None,
                             },
                         });
                         let batch = batch.clone();
@@ -485,6 +503,8 @@ impl DynPlugin for ToolExecutorPlugin {
                                     let registry = registry.clone();
                                     let approval = approval.clone();
                                     let timeline = timeline.clone();
+                                    let executor_ctx = worker.ctx.clone();
+                                    let environments_key = worker.environments.clone();
                                     let cancel = cancel.clone();
                                     let event_id = call_event_id.clone();
                                     let session_id = branch.identity().session_id;
@@ -498,6 +518,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                         turn_id: batch.turn_id.clone(),
                                         request_id: batch.request_id.clone(),
                                         branch_id: branch.identity().branch_id,
+                                        env_cwd: None,
                                     };
                                     async move {
                                         let _settled = Settled { turn, segment };
@@ -549,6 +570,8 @@ impl DynPlugin for ToolExecutorPlugin {
                                                 &binding,
                                                 &registry,
                                                 &approval,
+                                                &executor_ctx,
+                                                &environments_key,
                                                 call.clone(),
                                                 &context,
                                                 cancel.clone(),
@@ -565,30 +588,27 @@ impl DynPlugin for ToolExecutorPlugin {
                                                         )
                                                     };
                                                     let ahead = |head: &usize| *head >= segment;
-                                                    if segment > 0 {
+                                                    let ready = if segment > 0 {
                                                         let waited = barrier.wait_for(ahead);
-                                                        let ready = tokio::select! {
+                                                        tokio::select! {
                                                             biased;
                                                             _ = cancel.cancelled() => false,
                                                             waited = waited => waited.is_ok(),
-                                                        };
-                                                        if !ready {
-                                                            (ToolResult::error("Tool cancelled before execution"), "interrupted")
-                                                        } else {
-                                                            claim_guard.disarm();
-                                                            let outcome = AssertUnwindSafe(run(
-                                                                &registry,
-                                                                admitted,
-                                                                context.clone(),
-                                                                cancel.clone(),
-                                                                None,
-                                                            ))
-                                                            .catch_unwind()
-                                                            .await;
-                                                            let call = settle(outcome);
-                                                            how = call.2;
-                                                            (call.0, call.1)
                                                         }
+                                                    } else {
+                                                        true
+                                                    };
+                                                    if !ready {
+                                                        (
+                                                            ToolResult::error(
+                                                                "Tool cancelled before execution",
+                                                            ),
+                                                            "interrupted",
+                                                        )
+                                                    } else if let Some(failed) =
+                                                        admitted.check(&executor_ctx, &mut how)
+                                                    {
+                                                        failed
                                                     } else {
                                                         claim_guard.disarm();
                                                         let outcome = AssertUnwindSafe(run(
@@ -608,6 +628,9 @@ impl DynPlugin for ToolExecutorPlugin {
                                                 Ok(Err(AdmissionFailure::Unoffered(message))) => {
                                                     how = Some(SettlementDisposition::Unoffered);
                                                     (ToolResult::error(message), "failure")
+                                                }
+                                                Ok(Err(AdmissionFailure::Rejected(result))) => {
+                                                    (*result, "failure")
                                                 }
                                                 Ok(Err(AdmissionFailure::Failed(error))) => {
                                                     let reloading = match &error {
@@ -803,13 +826,77 @@ impl Drop for ClaimGuard<'_> {
     }
 }
 
+struct BoundEnv {
+    environments: Arc<SessionEnvironments>,
+    resolved: crate::environment::ResolvedSessionEnv,
+    mount: crate::environment::EnvMountIdentity,
+}
+
+impl BoundEnv {
+    fn verify(&self, ctx: &Ctx) -> Result<(), AdmissionFailure> {
+        match self
+            .environments
+            .get()
+            .resolve(Some(self.resolved.target.as_str()))
+        {
+            Ok(current) if current.cwd == self.resolved.cwd => {}
+            Err(SessionEnvError::NotAllowed { target }) => {
+                return Err(AdmissionFailure::Rejected(Box::new(
+                    env_not_allowed_result(&target),
+                )));
+            }
+            _ => {
+                return Err(AdmissionFailure::Failed(HostError::failed(format!(
+                    "Execution environment `{}` changed while approval was pending; resend the tool call.",
+                    self.resolved.target
+                ))));
+            }
+        }
+        if !self.resolved.target.is_local() && !self.mount.matches(ctx, &self.resolved.target) {
+            if !crate::environment::env_online(ctx, &self.resolved.target) {
+                return Err(AdmissionFailure::Rejected(Box::new(env_offline_result(
+                    &self.resolved.target,
+                ))));
+            }
+            return Err(AdmissionFailure::Failed(HostError::failed(format!(
+                "Execution environment `{}` was replaced while approval was pending; resend the tool call.",
+                self.resolved.target
+            ))));
+        }
+        Ok(())
+    }
+}
+
 struct Admitted {
     adoption: AdoptionId,
     call: ToolCall,
+    bound_env: Option<BoundEnv>,
+}
+
+impl Admitted {
+    fn check(
+        &self,
+        ctx: &Ctx,
+        how: &mut Option<SettlementDisposition>,
+    ) -> Option<(ToolResult, &'static str)> {
+        let bound = self.bound_env.as_ref()?;
+        match bound.verify(ctx) {
+            Ok(()) => None,
+            Err(AdmissionFailure::Rejected(result)) => Some((*result, "failure")),
+            Err(AdmissionFailure::Failed(error)) => {
+                Some((ToolResult::error(error.to_string()), "failure"))
+            }
+            Err(AdmissionFailure::Unoffered(message)) => {
+                *how = Some(SettlementDisposition::Unoffered);
+                Some((ToolResult::error(message), "failure"))
+            }
+        }
+    }
 }
 
 enum AdmissionFailure {
     Unoffered(String),
+    Rejected(Box<ToolResult>),
     Failed(HostError),
 }
 impl From<HostError> for AdmissionFailure {
@@ -818,10 +905,23 @@ impl From<HostError> for AdmissionFailure {
     }
 }
 
+fn is_env_routed_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read" | "write" | "edit" | "glob" | "grep" | "exec" | "execute"
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "admission checks binding, registry, approval, and session environments in one step"
+)]
 async fn admit(
     binding: &ToolBinding,
     registry: &ToolRegistry,
     approval: &Approval,
+    ctx: &Ctx,
+    environments_key: &Key<SessionEnvironments>,
     call: ToolCall,
     context: &ToolExecutionContext,
     cancel: CancellationToken,
@@ -837,6 +937,57 @@ async fn admit(
                 AdmissionFailure::Unoffered(message)
             }
         })?;
+    let mut call = call;
+    let bound_env = if is_env_routed_tool(&call.name)
+        && let Some(environments) = ctx.get_at(environments_key)
+    {
+        let requested = match call.input.get("env") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(value)) => Some(value.as_str()),
+            Some(other) => {
+                return Err(AdmissionFailure::Rejected(Box::new(
+                    env_not_allowed_result(&other.to_string()),
+                )));
+            }
+        };
+        match environments.get().resolve(requested) {
+            Ok(resolved) => {
+                let mount = if resolved.target.is_local() {
+                    crate::environment::EnvMountIdentity::Local
+                } else {
+                    match crate::environment::env_mount_identity(ctx, &resolved.target) {
+                        Some(identity) => identity,
+                        None => {
+                            return Err(AdmissionFailure::Rejected(Box::new(env_offline_result(
+                                &resolved.target,
+                            ))));
+                        }
+                    }
+                };
+                call.input.insert(
+                    "env".into(),
+                    serde_json::Value::String(resolved.target.as_str().to_owned()),
+                );
+                Some(BoundEnv {
+                    environments,
+                    resolved,
+                    mount,
+                })
+            }
+            Err(SessionEnvError::NotAllowed { target }) => {
+                return Err(AdmissionFailure::Rejected(Box::new(
+                    env_not_allowed_result(&target),
+                )));
+            }
+            Err(error) => {
+                return Err(AdmissionFailure::Failed(HostError::failed(
+                    error.to_string(),
+                )));
+            }
+        }
+    } else {
+        None
+    };
     let adoption = binding
         .adoption(&context.request_id)
         .map_err(|message| AdmissionFailure::Failed(HostError::failed(message)))?;
@@ -884,16 +1035,24 @@ async fn admit(
                 HostError::classified(HostErrorKind::OwnerClosed, CAPABILITY_RELOADING)
             }
         })?;
-    Ok(Admitted { adoption, call })
+    if let Some(bound) = &bound_env {
+        bound.verify(ctx)?;
+    }
+    Ok(Admitted {
+        adoption,
+        call,
+        bound_env,
+    })
 }
 
 async fn run(
     registry: &ToolRegistry,
     admitted: Admitted,
-    context: ToolExecutionContext,
+    mut context: ToolExecutionContext,
     cancel: CancellationToken,
     publication: Option<ToolCallPublication>,
 ) -> Result<ToolResult, HostError> {
+    context.env_cwd = admitted.bound_env.map(|bound| bound.resolved.cwd);
     let request = RunCall {
         adoption: admitted.adoption,
         call: admitted.call,

@@ -634,6 +634,8 @@ async fn shell(session: &Session, command: String) -> ToolResult {
             },
             timeout_ms: 10_000,
             run_in_background: false,
+            env: None,
+            expected_cwd: None,
         })
         .await
         .unwrap()
@@ -1777,6 +1779,8 @@ async fn committed_shell_completion_recovers_after_notice_failure_and_host_loss(
                 },
                 timeout_ms: 10_000,
                 run_in_background: true,
+                env: None,
+                expected_cwd: None,
             })
             .await
             .unwrap();

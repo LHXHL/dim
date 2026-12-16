@@ -474,6 +474,7 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
         turn_id: "r62-turn".to_owned(),
         request_id: "r62-request".to_owned(),
         branch_id: child.clone(),
+        env_cwd: None,
     };
     let early = tools
         .run(

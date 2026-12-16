@@ -45,6 +45,7 @@ pub mod provider;
 pub mod provider_settings;
 pub mod runtime_manager;
 pub mod sandbox_settings;
+pub mod session_environments;
 pub mod session_grants;
 pub mod session_language;
 mod session_tool_mode;

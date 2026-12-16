@@ -100,6 +100,10 @@ struct CreateLaunchFingerprint<'a> {
     language: &'a Option<dim_agent_runtime::ReplyLanguage>,
     tool_mode: &'a Option<dim_agent_runtime::ToolMode>,
     worktree: &'a Option<CreateWorktree>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    envs: &'a Option<Vec<CreateEnvSpec>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_env: &'a Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -163,6 +167,8 @@ pub(crate) fn create_launch_fingerprint(
         language: &params.language,
         tool_mode: &params.tool_mode,
         worktree: &params.worktree,
+        envs: &params.envs,
+        default_env: &params.default_env,
     };
     serde_json::to_string(&fingerprint)
         .map_err(|error| RpcError::invalid(format!("launchId fingerprint: {error}")))
@@ -893,6 +899,7 @@ impl Connection {
                                             }
                                             if params.protocol_version >= 3 {
                                                 features.extend([
+                                                    "session.create.envs",
                                                     "session.history.display",
                                                     "session.history.detail",
                                                     dim_agent_types::MCP_IDENTITY_FEATURE,
@@ -2428,7 +2435,7 @@ impl Connection {
         } else {
             None
         };
-        let cwd = session_cwd(&params.cwd).await?;
+        let (cwd, environments, owned_envs) = resolve_create_environments(rpc, &params).await?;
         if params
             .tools
             .as_ref()
@@ -2455,6 +2462,7 @@ impl Connection {
         })?;
         let mut config = crate::agents::session_config(&host.profile, &rpc.config.session_defaults);
         config.cwd = cwd.clone();
+        config.environments = environments;
         if let Some(prompt) = params.system_prompt {
             config.system_prompt = prompt;
         }
@@ -2768,6 +2776,13 @@ impl Connection {
                 };
                 (session, worktree, None)
             };
+        if !owned_envs.is_empty()
+            && let Some(e2b) = rpc.ctx.get::<crate::e2b_environment::E2bEnvironments>()
+        {
+            for target in owned_envs {
+                e2b.bind_owner_session(&target, session.id().to_owned());
+            }
+        }
         if let Some(claim) = &launch {
             rpc.index
                 .set_launch_published(claim.launch_id().to_owned(), session.id().to_owned())
@@ -2822,6 +2837,118 @@ impl Connection {
             _ => unreachable!("validated ui method"),
         })
     }
+}
+
+async fn resolve_create_environments(
+    rpc: &RpcService,
+    params: &Create,
+) -> Result<
+    (
+        String,
+        Option<dim_agent_runtime::SessionEnvironmentsConfig>,
+        Vec<dim_agent_capabilities::environment::MountTarget>,
+    ),
+    RpcError,
+> {
+    let Some(specs) = &params.envs else {
+        if params.default_env.is_some() {
+            return Err(RpcError::invalid("defaultEnv requires envs"));
+        }
+        return Ok((session_cwd(&params.cwd).await?, None, Vec::new()));
+    };
+    if specs.is_empty() {
+        return Err(RpcError::invalid("envs must not be empty"));
+    }
+    let mut envs = BTreeMap::new();
+    let mut first_target = None;
+    let mut owned = Vec::new();
+    let registry = rpc.ctx.get::<crate::environment::ExecutionEnvironments>();
+    for spec in specs {
+        let (raw_target, raw_cwd, owner) = match spec {
+            CreateEnvSpec::Target(target) => (target.as_str(), None, false),
+            CreateEnvSpec::Detailed(entry) => {
+                (entry.target.as_str(), entry.cwd.as_deref(), entry.owner)
+            }
+        };
+        let target = dim_agent_capabilities::environment::MountTarget::parse(raw_target)
+            .map_err(|error| RpcError::invalid(error.to_string()))?;
+        if first_target.is_none() {
+            first_target = Some(target.clone());
+        }
+        let cwd = match raw_cwd.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(path) if target.is_local() => session_cwd(path).await?,
+            Some(path) => path.to_owned(),
+            None if target.is_local() => session_cwd(&params.cwd).await?,
+            None => {
+                let registry = registry.as_ref().ok_or_else(|| {
+                    RpcError::app(
+                        -32000,
+                        "environments_unavailable",
+                        "Execution environments unavailable",
+                    )
+                })?;
+                let manifest = registry.describe(&target).await.map_err(|_| {
+                    RpcError::app(
+                        -32000,
+                        "env_offline",
+                        format!("Environment `{target}` is offline; connect it or provide cwd"),
+                    )
+                })?;
+                if let Some(root) = manifest
+                    .roots
+                    .first()
+                    .map(|value| value.trim())
+                    .filter(|value| !value.is_empty())
+                {
+                    root.to_owned()
+                } else if !manifest.home.trim().is_empty() {
+                    manifest.home
+                } else {
+                    "/".to_owned()
+                }
+            }
+        };
+        if owner {
+            owned.push(target.clone());
+        }
+        envs.insert(
+            target.as_str().to_owned(),
+            dim_agent_runtime::SessionEnvEntry { cwd },
+        );
+    }
+    if params.worktree.is_some() && !envs.contains_key("local") {
+        return Err(RpcError::invalid("worktree requires the local environment"));
+    }
+    let default_target = match params.default_env.as_deref() {
+        Some(raw) => {
+            let parsed = dim_agent_capabilities::environment::MountTarget::parse(raw)
+                .map_err(|error| RpcError::invalid(error.to_string()))?;
+            if !envs.contains_key(parsed.as_str()) {
+                return Err(RpcError::invalid("defaultEnv must be included in envs"));
+            }
+            parsed
+        }
+        None => first_target.expect("envs is non-empty"),
+    };
+    let primary_cwd = if params.worktree.is_some() {
+        envs.get("local")
+            .expect("local validated for worktree")
+            .cwd
+            .clone()
+    } else {
+        envs.get(default_target.as_str())
+            .expect("default env exists")
+            .cwd
+            .clone()
+    };
+    Ok((
+        primary_cwd,
+        Some(dim_agent_runtime::SessionEnvironmentsConfig {
+            envs,
+            default_env: default_target.as_str().to_owned(),
+        }),
+        owned,
+    ))
 }
 
 pub(crate) fn configuration_outcome(
@@ -3828,8 +3955,8 @@ impl RpcService {
                         {
                             break;
                         }
-                        let sleep_until = (tokio::time::Instant::now() + DRAIN_POLL_INTERVAL)
-                            .min(deadline);
+                        let sleep_until =
+                            (tokio::time::Instant::now() + DRAIN_POLL_INTERVAL).min(deadline);
                         tokio::select! {
                             biased;
                             _ = self.control.closing() => break,
@@ -3894,7 +4021,9 @@ impl RpcService {
             Call::ModelPreview(params) => self.preview_model(params).await,
             Call::AccountExpiration(params) => {
                 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
                 let remaining = Duration::from_millis(params.deadline_unix_ms)
                     .saturating_sub(now)
                     .min(Duration::from_secs(5));
@@ -4136,7 +4265,12 @@ impl RpcService {
             Call::InputLookup(params) => connection.input_lookup(self, params).await,
             Call::History(params) => {
                 connection
-                    .history(self, params, false, crate::protocol::DisplayOptions::default())
+                    .history(
+                        self,
+                        params,
+                        false,
+                        crate::protocol::DisplayOptions::default(),
+                    )
                     .await
             }
             Call::HistoryDisplay(params, options) => {
@@ -4221,18 +4355,30 @@ impl RpcService {
                 }
                 Err(e) => Err(e),
             },
-            Call::Close(params) => self
-                .index
-                .close_session(&params.session_id)
-                .await
-                .map_err(|error| {
-                    tracing::error!(%error, session_id=%params.session_id, "Session cleanup failed");
-                    RpcError::wire(-32000, "Session cleanup failed")
-                })
-                .map(|_| Reply::empty()),
+            Call::Close(params) => {
+                let result = self
+                    .index
+                    .close_session(&params.session_id)
+                    .await
+                    .map_err(|error| {
+                        tracing::error!(%error, session_id=%params.session_id, "Session cleanup failed");
+                        RpcError::wire(-32000, "Session cleanup failed")
+                    })
+                    .map(|_| Reply::empty());
+                if result.is_ok()
+                    && let Some(e2b) = self.ctx.get::<crate::e2b_environment::E2bEnvironments>()
+                {
+                    e2b.disconnect_owned_by(&params.session_id).await;
+                }
+                result
+            }
             Call::Delete(params) if params.require_inactive => {
                 match self.index.delete_if_inactive(&params.session_id).await {
                     Ok(DeleteOutcome::Removed(deleted)) => {
+                        if let Some(e2b) = self.ctx.get::<crate::e2b_environment::E2bEnvironments>()
+                        {
+                            e2b.disconnect_owned_by(&params.session_id).await;
+                        }
                         Ok(Reply::Deleted(DeleteResult { deleted }))
                     }
                     Ok(DeleteOutcome::InUse(reason)) => {
@@ -4244,15 +4390,23 @@ impl RpcService {
                     }
                 }
             }
-            Call::Delete(params) => self
-                .index
-                .delete(&params.session_id)
-                .await
-                .map(|deleted| Reply::Deleted(DeleteResult { deleted }))
-                .map_err(|error| {
-                    tracing::error!(%error, session_id=%params.session_id, "Session delete failed");
-                    RpcError::from(error)
-                }),
+            Call::Delete(params) => {
+                let result = self
+                    .index
+                    .delete(&params.session_id)
+                    .await
+                    .map(|deleted| Reply::Deleted(DeleteResult { deleted }))
+                    .map_err(|error| {
+                        tracing::error!(%error, session_id=%params.session_id, "Session delete failed");
+                        RpcError::from(error)
+                    });
+                if result.is_ok()
+                    && let Some(e2b) = self.ctx.get::<crate::e2b_environment::E2bEnvironments>()
+                {
+                    e2b.disconnect_owned_by(&params.session_id).await;
+                }
+                result
+            }
             Call::Fork(params) => match self
                 .index
                 .fork(
@@ -4296,9 +4450,7 @@ impl RpcService {
                 .await
                 .map(|_| Reply::empty());
                 result.map_err(|error| {
-                    let closing = usage
-                        .as_ref()
-                        .is_some_and(|used| used.session.is_closing());
+                    let closing = usage.as_ref().is_some_and(|used| used.session.is_closing());
                     let live = !closing
                         && self
                             .index
