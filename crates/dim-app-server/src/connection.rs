@@ -979,6 +979,8 @@ impl Connection {
                                             if params.protocol_version == PROTOCOL_VERSION
                                                 && self.hub.config().local_execution()
                                                 && self.hub.config().database_path.is_some()
+                                                && (params.submission_authorization.is_none()
+                                                    || authorized_submit)
                                             {
                                                 features
                                                     .push(dim_agent_types::native_files::UPLOAD);
@@ -1348,6 +1350,20 @@ impl Connection {
         )?;
         Ok((accepted, usage))
     }
+    pub(crate) fn require_submission_support(&self, rpc: &RpcService) -> Result<(), RpcError> {
+        if let Some(auth) = self.submission_authorization.get()
+            && (self.entry != Entry::Local
+                || self.protocol_version() != 4
+                || !rpc.supports_submission(auth))
+        {
+            return Err(RpcError::app(
+                -32601,
+                "unknown_method",
+                "Execution authorization requires a local v4 product connection",
+            ));
+        }
+        Ok(())
+    }
     fn admit_entry(&self, rpc: &RpcService, call: &Call) -> Result<(), RpcError> {
         if matches!(call, Call::Contributed { method, .. } if method == "attachment.import")
             && self.entry != Entry::Local
@@ -1357,6 +1373,11 @@ impl Connection {
                 "local_transport_required",
                 "File-path import requires a local connection",
             ));
+        }
+        if let Call::Contributed { method, .. } = call
+            && matches!(method.as_str(), "attachment.import" | "attachment.put")
+        {
+            self.require_submission_support(rpc)?;
         }
         match self.entry {
             Entry::Local => Ok(()),
@@ -1633,17 +1654,7 @@ impl Connection {
                         "Submission authorization does not match this connection",
                     ));
                 }
-                if let Some(auth) = &p.authorization
-                    && (self.entry != Entry::Local
-                        || self.protocol_version() != 4
-                        || !rpc.supports_submission(auth))
-                {
-                    return Err(RpcError::app(
-                        -32601,
-                        "unknown_method",
-                        "Execution authorization requires a local v4 product connection",
-                    ));
-                }
+                self.require_submission_support(rpc)?;
                 if p.submission_id.is_some() && self.protocol_version() < 3 {
                     return Err(RpcError::invalid("submissionId requires protocol v3"));
                 }

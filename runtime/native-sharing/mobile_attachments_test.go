@@ -547,6 +547,46 @@ func attachmentPipe(t *testing.T, payload []byte, reply string, imports *atomic.
 	return backend.importFile(dial)
 }
 
+func TestMobileNativeFileKeepsTheGrantWhenTheUploadConnectionLacksAuthorizationSupport(t *testing.T) {
+	auth := &v4ExecutionAuthorization{ProviderID: "managed"}
+	auth.Claims.Owner = "original"
+	backend := mobileBackend{instanceID: "owner", authorization: auth, iosInput: true}
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	if err := peer.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	upload := backend.importFile(func(context.Context) (io.ReadWriteCloser, error) { return conn, nil })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, sent, err := upload(ctx, mobileNativeUploadHeader{"s", "test.txt", 1, false}, strings.NewReader("x"), func(context.Context) error { return nil })
+		if err == nil || sent {
+			t.Errorf("unsupported transfer dispatched: %v %v", sent, err)
+		}
+	}()
+	var hello struct {
+		Params struct {
+			Authorization *v4ExecutionAuthorization `json:"submissionAuthorization"`
+		} `json:"params"`
+	}
+	reader := json.NewDecoder(peer)
+	if err := reader.Decode(&hello); err != nil || hello.Params.Authorization == nil || *hello.Params.Authorization != *auth {
+		t.Fatalf("transfer lost the original authorization: %+v %v", hello, err)
+	}
+	if _, err := fmt.Fprintln(peer, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"owner","features":["native.uploadSessionFile"]}}`); err != nil {
+		t.Fatal(err)
+	}
+	var header json.RawMessage
+	if err := reader.Decode(&header); err != io.EOF {
+		t.Fatalf("expected disconnect before the upload header: %s %v", header, err)
+	}
+	<-done
+}
+
 func TestMobileNativeFileUsesTheOriginalInstanceAndWaitsForReceipt(t *testing.T) {
 	payload := []byte{0, 10, 128, 255}
 	upload := attachmentPipe(t, payload, `{"jsonrpc":"2.0","id":2,"result":{"path":"/session/attachment.bin"}}`, new(atomic.Int32))

@@ -35,6 +35,7 @@ pub(crate) async fn receive(
     {
         return Err(RpcError::reloading());
     }
+    connection.require_submission_support(&rpc)?;
     connection.authorize(&rpc, &header.session_id)?;
     crate::ProcessActivity::keep_typed(&rpc.control, &hub.ctx, || async {
         let _permit = hub
@@ -115,6 +116,7 @@ pub(crate) async fn receive(
     .map_err(|e| RpcError::invalid(e.to_string()))?;
     let cancel = rpc.unloading.child_token();
     let guard = cancel.clone().drop_guard();
+    connection.require_submission_support(&rpc)?;
     let mut accepted = crate::methods::session_call(
         &rpc.loader,
         &usage.session,
