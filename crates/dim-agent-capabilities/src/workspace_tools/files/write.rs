@@ -16,7 +16,7 @@ use dim_agent_types::{JsonObject, ToolEffect, ToolResult};
 use serde_json::{Value, json};
 use std::{
     io::{ErrorKind, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -43,26 +43,63 @@ pub(super) fn definition() -> Value {
     })
 }
 
-pub(super) async fn run(
-    tools: &FileTools,
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceWriteReply {
+    pub result: ToolResult,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<TextFileBinding>,
+}
+impl WorkspaceWriteReply {
+    fn bare(result: ToolResult) -> Self {
+        Self {
+            result,
+            path: PathBuf::new(),
+            binding: None,
+        }
+    }
+}
+
+pub(super) enum WriteBindingSource<'a> {
+    Provided(super::WriteBindingInput),
+    Reads(&'a FileReads),
+}
+
+pub(super) async fn op(
+    fs: &super::WorkspaceFs,
+    cwd: &Path,
     input: &JsonObject,
-    reads: &FileReads,
+    binding: super::WriteBindingInput,
     cancel: CancellationToken,
-) -> Result<ToolResult, HostError> {
+) -> Result<WorkspaceWriteReply, HostError> {
+    op_inner(fs, cwd, input, WriteBindingSource::Provided(binding), cancel).await
+}
+
+async fn op_inner(
+    fs: &super::WorkspaceFs,
+    cwd: &Path,
+    input: &JsonObject,
+    binding: WriteBindingSource<'_>,
+    cancel: CancellationToken,
+) -> Result<WorkspaceWriteReply, HostError> {
     let Some(Value::String(display)) =
         field(input, "path").filter(|path| path.as_str() != Some(""))
     else {
-        return Ok(invalid_input("write requires a non-empty string path."));
+        return Ok(WorkspaceWriteReply::bare(invalid_input(
+            "write requires a non-empty string path.",
+        )));
     };
     let Some(Value::String(content)) = field(input, "content") else {
-        return Ok(invalid_input("write requires a string content."));
+        return Ok(WorkspaceWriteReply::bare(invalid_input(
+            "write requires a string content.",
+        )));
     };
-    let established = reads.established();
     let (cwd, home, requested, boundary) = (
-        tools.cwd.clone(),
-        tools.home.clone(),
+        cwd.to_owned(),
+        fs.home().to_owned(),
         display.clone(),
-        tools.boundary.clone(),
+        fs.boundary.clone(),
     );
     let path = match blocking(move || {
         resolve_path(&cwd, &home, boundary.as_ref(), Access::Write, &requested)
@@ -70,26 +107,31 @@ pub(super) async fn run(
     .await?
     {
         Ok(path) => path,
-        Err(PathError::Refused(path)) => return Ok(refused(&path)),
-        Err(PathError::Message(message)) => return Ok(invalid_input(message)),
+        Err(PathError::Refused(path)) => return Ok(WorkspaceWriteReply::bare(refused(&path))),
+        Err(PathError::Message(message)) => {
+            return Ok(WorkspaceWriteReply::bare(invalid_input(message)));
+        }
     };
     #[cfg(test)]
-    if let Some(hook) = &tools.before_lock {
+    if let Some(hook) = &fs.before_lock {
         hook(&path);
     }
-    let _lock = tools.locks.lock(&path, &cancel).await?;
-    let binding = reads.write_binding(&path).await?;
+    let _lock = fs.locks.lock(&path, &cancel).await?;
+    let binding = match binding {
+        WriteBindingSource::Provided(binding) => WriteBinding::from(binding),
+        WriteBindingSource::Reads(reads) => reads.write_binding(&path).await?,
+    };
     let (display, content, target, bounded) = (
         display.clone(),
         content.clone(),
         path.clone(),
-        tools.boundary.is_some(),
+        fs.boundary.is_some(),
     );
     #[cfg(test)]
     let hooks = super::MutationHooks {
-        before_commit: tools.before_commit.clone(),
+        before_commit: fs.before_commit.clone(),
         #[cfg(unix)]
-        before_sync: tools.before_sync.clone(),
+        before_sync: fs.before_sync.clone(),
     };
     let (_lock, written) = blocking(move || {
         let written = write_locked(
@@ -106,10 +148,58 @@ pub(super) async fn run(
     })
     .await?;
     let (result, binding) = written.map_err(|Cancelled| cancelled())?;
-    if let Some(binding) = binding {
-        reads.set(path, binding, established);
+    Ok(WorkspaceWriteReply {
+        result,
+        path,
+        binding,
+    })
+}
+
+pub(super) async fn run(
+    tools: &FileTools,
+    input: &JsonObject,
+    reads: &FileReads,
+    cancel: CancellationToken,
+) -> Result<ToolResult, HostError> {
+    let established = reads.established();
+    if let Some(host) = tools.fs_host() {
+        let capture_path = match input.get("path").and_then(Value::as_str) {
+            Some(display) if !display.is_empty() => {
+                let cwd = tools.cwd.clone();
+                let home = tools.home().to_owned();
+                let boundary = tools.boundary.clone();
+                let display = display.to_owned();
+                blocking(move || {
+                    resolve_path(&cwd, &home, boundary.as_ref(), Access::Write, &display)
+                })
+                .await?
+                .ok()
+            }
+            _ => None,
+        };
+        let fifo = match &capture_path {
+            Some(path) => Some(tools.locks.lock(path, &cancel).await?),
+            None => None,
+        };
+        let binding = match &capture_path {
+            Some(path) => super::WriteBindingInput::from(reads.write_binding(path).await?),
+            None => super::WriteBindingInput::None,
+        };
+        let reply = host
+            .write(&tools.cwd, input.clone(), binding, tools.wire_boundary(), cancel)
+            .await?;
+        if let Some(binding) = reply.binding {
+            reads.set(reply.path, binding, established);
+        }
+        drop(fifo);
+        return Ok(reply.result);
     }
-    Ok(result)
+    let reply =
+        op_inner(&tools.fs, &tools.cwd, input, WriteBindingSource::Reads(reads), cancel).await?;
+    if let Some(binding) = reply.binding {
+        reads.set(reply.path, binding, established);
+    }
+    Ok(reply.result)
 }
 
 fn write_locked(

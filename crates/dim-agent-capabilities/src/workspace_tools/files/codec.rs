@@ -110,18 +110,11 @@ fn resolve_explicit(input: &str, bom: Option<&TextEncoding>) -> Result<TextEncod
         }
         _ => {}
     }
-    let encoding = match canonical.as_str() {
-        "cp936" => Some(encoding_rs::GBK),
-        "cp932" => Some(encoding_rs::SHIFT_JIS),
-        "cp949" => Some(encoding_rs::EUC_KR),
-        "cp950" => Some(encoding_rs::BIG5),
-        _ => Encoding::for_label(name.as_bytes()),
-    };
-    match encoding {
+    match super::super::file_reads::legacy_encoding(name) {
         Some(encoding) if encoding == encoding_rs::UTF_8 => Ok(TextEncoding::Utf8),
         Some(encoding) if encoding == encoding_rs::UTF_16LE => Ok(TextEncoding::Utf16Le),
         Some(encoding) if encoding == encoding_rs::UTF_16BE => Ok(TextEncoding::Utf16Be),
-        Some(encoding) if encoding != encoding_rs::REPLACEMENT => Ok(TextEncoding::Legacy {
+        Some(encoding) => Ok(TextEncoding::Legacy {
             name: name.to_lowercase(),
             encoding,
         }),

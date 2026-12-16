@@ -376,6 +376,10 @@ impl DynPlugin for WorkspaceToolsPlugin {
                     output_dir.clone(),
                     self.coordinator.clone(),
                     self.config.boundary.clone(),
+                )
+                .with_fs_host(
+                    ctx.get::<crate::file_storage::FileStorage>()
+                        .map(crate::workspace_tools::files::FsHost::Local),
                 ),
                 output_dir,
                 owner: ctx.get::<SessionFiles>(),
@@ -396,8 +400,9 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 owner.calls.wait().await;
                 Ok(())
             })?;
-            let mentions = ctx.require_at(&self.mentions)?;
+            let _ = ctx.require_at(&self.mentions)?;
             let search_root = tools.cwd.clone();
+            let fs_host = tools.files.fs_host().cloned();
             SessionMethods::register_handler(
                 &methods,
                 ctx,
@@ -412,7 +417,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                         params: value,
                         ..
                     } = call;
-                    let (mentions, root) = (mentions.clone(), search_root.clone());
+                    let (fs_host, root) = (fs_host.clone(), search_root.clone());
                     Box::pin(async move {
                         if method == CHANGES_METHOD {
                             #[derive(serde::Deserialize)]
@@ -441,15 +446,23 @@ impl DynPlugin for WorkspaceToolsPlugin {
                         if session_id.is_empty() {
                             return Err(RpcError::invalid("sessionId must not be empty"));
                         }
-                        let limit = mentions::parse_limit(limit);
-                        let found = tokio::task::spawn_blocking(move || {
-                            mentions.search(&root, &query, limit)
-                        })
-                        .await
-                        .map_err(|error| {
-                            RpcError::app(-32000, "session_files_failed", error.to_string())
-                        })?;
-                        reply(serde_json::json!({"candidates": mentions::candidates(&found)}))
+                        let Some(host) = fs_host else {
+                            return Err(RpcError::app(
+                                -32000,
+                                "session_files_failed",
+                                "the host file storage is unavailable",
+                            ));
+                        };
+                        let found = host.mentions(&root, query, limit, cancel).await.map_err(
+                            |error| RpcError::app(-32000, "session_files_failed", error.to_string()),
+                        )?;
+                        reply(serde_json::json!({"candidates": found.candidates.iter().map(|candidate| {
+                            serde_json::json!({
+                                "relativePath": candidate.relative_path,
+                                "absolutePath": candidate.absolute_path,
+                                "dir": candidate.dir,
+                            })
+                        }).collect::<Vec<_>>()}))
                     })
                 }),
             )?;

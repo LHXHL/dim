@@ -344,18 +344,30 @@ fn is_file(entry: &ignore::DirEntry) -> bool {
     entry.file_type().is_some_and(|kind| kind.is_file())
 }
 
+pub(super) async fn op_glob(
+    fs: &super::WorkspaceFs,
+    cwd: &Path,
+    input: &JsonObject,
+    cancel: CancellationToken,
+) -> Result<ToolResult, HostError> {
+    let (cwd, home, boundary, input) = (
+        cwd.to_owned(),
+        fs.home().to_owned(),
+        fs.boundary.clone(),
+        input.clone(),
+    );
+    run(move || run_glob(&cwd, &home, boundary.as_ref(), &input, cancel)).await
+}
+
 pub(super) async fn glob(
     tools: &FileTools,
     input: &JsonObject,
     cancel: CancellationToken,
 ) -> Result<ToolResult, HostError> {
-    let (cwd, home, boundary, input) = (
-        tools.cwd.clone(),
-        tools.home.clone(),
-        tools.boundary.clone(),
-        input.clone(),
-    );
-    run(move || run_glob(&cwd, &home, boundary.as_ref(), &input, cancel)).await
+    match tools.fs_host() {
+        Some(host) => host.glob(&tools.cwd, input.clone(), tools.wire_boundary(), cancel).await,
+        None => op_glob(&tools.fs, &tools.cwd, input, cancel).await,
+    }
 }
 
 #[derive(Serialize)]
@@ -561,22 +573,34 @@ fn has_literal_anchor(chars: &[char]) -> bool {
     false
 }
 
+pub(super) async fn op_grep(
+    fs: &super::WorkspaceFs,
+    cwd: &Path,
+    input: &JsonObject,
+    cancel: CancellationToken,
+) -> Result<ToolResult, HostError> {
+    let (cwd, home, boundary, input) = (
+        cwd.to_owned(),
+        fs.home().to_owned(),
+        fs.boundary.clone(),
+        input.clone(),
+    );
+    #[cfg(test)]
+    let hook = fs.before_search.clone();
+    #[cfg(not(test))]
+    let hook = None;
+    run(move || run_grep(&cwd, &home, boundary.as_ref(), &input, cancel, hook)).await
+}
+
 pub(super) async fn grep(
     tools: &FileTools,
     input: &JsonObject,
     cancel: CancellationToken,
 ) -> Result<ToolResult, HostError> {
-    let (cwd, home, boundary, input) = (
-        tools.cwd.clone(),
-        tools.home.clone(),
-        tools.boundary.clone(),
-        input.clone(),
-    );
-    #[cfg(test)]
-    let hook = tools.before_search.clone();
-    #[cfg(not(test))]
-    let hook = None;
-    run(move || run_grep(&cwd, &home, boundary.as_ref(), &input, cancel, hook)).await
+    match tools.fs_host() {
+        Some(host) => host.grep(&tools.cwd, input.clone(), tools.wire_boundary(), cancel).await,
+        None => op_grep(&tools.fs, &tools.cwd, input, cancel).await,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

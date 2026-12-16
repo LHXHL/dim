@@ -13,12 +13,20 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod service;
+mod workspace;
 pub use service::{
     AddRoot, AddedRoot, Bytes, CHUNK_LIMIT, Entry, FileError, FileStorageRoots, ImportRequest,
     Listing, Name, PAGE_LIMIT, PathRequest, Permissions, ReadReply, ReadRequest, RemoveTarget,
     RootPathReply, RootRef, Stat, StatKind, UpdateRequest, Updated, WHOLE_LIMIT, WriteRequest,
     Written,
 };
+pub use workspace::{
+    DirectoryIdentity, MentionCandidate, MentionsReply, MentionsRequest, ResolveReply,
+    ResolveRequest, ResolveRootInput, ResolveRootReply, WorktreeCandidate, WorkspaceBoundary,
+    WorkspaceEditRequest, WorkspaceToolRequest, WorkspaceWriteRequest,
+};
+use crate::workspace_tools::files::{FileToolBoundary, WorkspaceFs};
+use crate::workspace_tools::mentions::MentionIndex;
 
 pub fn process_owns_marker(pid: u32, created_at: u64) -> io::Result<bool> {
     native::process_owns_marker(pid, created_at)
@@ -252,6 +260,10 @@ pub struct FileStorage {
     state: Mutex<State>,
     stopping: CancellationToken,
     drained: Notify,
+    ctx: Mutex<Option<Ctx>>,
+    workspace_boundary: Mutex<Option<FileToolBoundary>>,
+    workspace: Mutex<Option<Arc<WorkspaceFs>>>,
+    mentions: Arc<MentionIndex>,
 }
 
 pub(crate) struct Operation(Arc<FileStorage>);
@@ -284,7 +296,16 @@ impl FileStorage {
             }),
             stopping: CancellationToken::new(),
             drained: Notify::new(),
+            ctx: Mutex::new(None),
+            workspace_boundary: Mutex::new(None),
+            workspace: Mutex::new(None),
+            mentions: Arc::default(),
         }))
+    }
+
+    fn set_workspace_boundary(&self, boundary: Option<FileToolBoundary>) {
+        *self.workspace_boundary.lock().unwrap() = boundary;
+        self.workspace.lock().unwrap().take();
     }
 
     async fn register_root(&self, root: PathBuf, cancel: &CancellationToken) -> Result<usize> {
@@ -433,7 +454,7 @@ impl FileStorage {
         })
     }
 
-    fn resolve(&self, absolute: &Path) -> Result<FilePath> {
+    fn locate_path(&self, absolute: &Path) -> Result<FilePath> {
         let found = self
             .roots
             .lock()
@@ -1261,12 +1282,14 @@ pub fn release_root(files: &FileStorage, root: usize) {
 pub struct FileStoragePlugin {
     roots: Arc<Mutex<Vec<PathBuf>>>,
     target: Option<crate::environment::MountTarget>,
+    workspace_boundary: Option<FileToolBoundary>,
 }
 impl FileStoragePlugin {
     pub fn new(roots: Vec<PathBuf>) -> Self {
         Self {
             roots: Arc::new(Mutex::new(roots)),
             target: None,
+            workspace_boundary: None,
         }
     }
 
@@ -1274,11 +1297,17 @@ impl FileStoragePlugin {
         Self {
             roots: Arc::new(Mutex::new(roots)),
             target: Some(target),
+            workspace_boundary: None,
         }
     }
 
     pub fn with_mount_target(mut self, target: crate::environment::MountTarget) -> Self {
         self.target = Some(target);
+        self
+    }
+
+    pub fn workspace_boundary(mut self, boundary: FileToolBoundary) -> Self {
+        self.workspace_boundary = Some(boundary);
         self
     }
 }
@@ -1293,6 +1322,8 @@ impl Plugin for FileStoragePlugin {
             .await
             .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?
             .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
+        storage.set_workspace_boundary(self.workspace_boundary.clone());
+        *storage.ctx.lock().unwrap() = Some(ctx.clone());
         let owner = storage.clone();
         ctx.effect(move || async move {
             owner

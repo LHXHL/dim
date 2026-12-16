@@ -9,7 +9,11 @@ mod read;
 mod search;
 mod write;
 
-use super::file_reads::FileReads;
+pub use read::WorkspaceReadReply;
+pub use write::WorkspaceWriteReply;
+
+use super::file_reads::{FileReads, TextFileBinding, WriteBinding};
+use crate::file_storage::{WorkspaceEditRequest, WorkspaceToolRequest, WorkspaceWriteRequest};
 use crate::host::HostError;
 use dim_agent_types::{JsonObject, ToolCall, ToolDefinition, ToolEffect, ToolResult};
 use serde_json::{Value, json};
@@ -55,10 +59,8 @@ fn creation_umask() -> Option<u32> {
     }
 }
 
-pub struct FileTools {
-    cwd: PathBuf,
+pub struct WorkspaceFs {
     home: PathBuf,
-    output_dir: PathBuf,
     boundary: Option<FileToolBoundary>,
     locks: Arc<FileWriteCoordinator>,
     #[cfg(test)]
@@ -85,6 +87,259 @@ type ResolveHook = Arc<dyn Fn(&Path) + Send + Sync>;
 #[cfg(test)]
 type SearchHook = Arc<dyn Fn(&Path) + Send + Sync>;
 
+impl WorkspaceFs {
+    pub fn new(home: PathBuf, boundary: Option<FileToolBoundary>) -> Self {
+        Self::with_locks(home, Arc::default(), boundary)
+    }
+
+    pub fn boundary(&self) -> Option<&FileToolBoundary> {
+        self.boundary.as_ref()
+    }
+
+    pub fn with_locks(
+        home: PathBuf,
+        locks: Arc<FileWriteCoordinator>,
+        boundary: Option<FileToolBoundary>,
+    ) -> Self {
+        Self {
+            home,
+            boundary,
+            locks,
+            #[cfg(test)]
+            before_lock: None,
+            #[cfg(test)]
+            before_commit: None,
+            #[cfg(all(test, unix))]
+            before_sync: None,
+            #[cfg(test)]
+            before_search: None,
+        }
+    }
+
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
+    }
+
+
+    pub async fn workspace_read(
+        &self,
+        cwd: &Path,
+        input: &JsonObject,
+        cancel: CancellationToken,
+    ) -> Result<read::WorkspaceReadReply, HostError> {
+        read::op(self, cwd, input, cancel).await
+    }
+
+    pub async fn workspace_write(
+        &self,
+        cwd: &Path,
+        input: &JsonObject,
+        binding: WriteBindingInput,
+        cancel: CancellationToken,
+    ) -> Result<write::WorkspaceWriteReply, HostError> {
+        write::op(self, cwd, input, binding, cancel).await
+    }
+
+    pub async fn workspace_edit(
+        &self,
+        cwd: &Path,
+        input: &JsonObject,
+        binding: Option<TextFileBinding>,
+        cancel: CancellationToken,
+    ) -> Result<write::WorkspaceWriteReply, HostError> {
+        edit::op(self, cwd, input, binding, cancel).await
+    }
+
+    pub async fn glob(
+        &self,
+        cwd: &Path,
+        input: &JsonObject,
+        cancel: CancellationToken,
+    ) -> Result<ToolResult, HostError> {
+        search::op_glob(self, cwd, input, cancel).await
+    }
+
+    pub async fn grep(
+        &self,
+        cwd: &Path,
+        input: &JsonObject,
+        cancel: CancellationToken,
+    ) -> Result<ToolResult, HostError> {
+        search::op_grep(self, cwd, input, cancel).await
+    }
+}
+
+#[derive(Clone)]
+pub enum FsHost {
+    Local(Arc<crate::file_storage::FileStorage>),
+}
+impl FsHost {
+    pub(crate) async fn read(
+        &self,
+        cwd: &Path,
+        input: JsonObject,
+        boundary: Option<crate::file_storage::WorkspaceBoundary>,
+        cancel: CancellationToken,
+    ) -> Result<WorkspaceReadReply, HostError> {
+        let cwd = cwd.to_string_lossy().into_owned();
+        match self {
+            Self::Local(storage) => storage
+                .workspace_read_op(
+                    WorkspaceToolRequest {
+                        cwd,
+                        input,
+                        boundary,
+                    },
+                    cancel,
+                )
+                .await
+                .map_err(file_host_error),
+        }
+    }
+
+    pub(crate) async fn write(
+        &self,
+        cwd: &Path,
+        input: JsonObject,
+        binding: WriteBindingInput,
+        boundary: Option<crate::file_storage::WorkspaceBoundary>,
+        cancel: CancellationToken,
+    ) -> Result<WorkspaceWriteReply, HostError> {
+        let cwd = cwd.to_string_lossy().into_owned();
+        match self {
+            Self::Local(storage) => storage
+                .workspace_write_op(
+                    WorkspaceWriteRequest {
+                        cwd,
+                        input,
+                        binding: Some(binding),
+                        boundary,
+                    },
+                    cancel,
+                )
+                .await
+                .map_err(file_host_error),
+        }
+    }
+
+    pub(crate) async fn edit(
+        &self,
+        cwd: &Path,
+        input: JsonObject,
+        binding: Option<TextFileBinding>,
+        boundary: Option<crate::file_storage::WorkspaceBoundary>,
+        cancel: CancellationToken,
+    ) -> Result<WorkspaceWriteReply, HostError> {
+        let cwd = cwd.to_string_lossy().into_owned();
+        match self {
+            Self::Local(storage) => storage
+                .workspace_edit_op(
+                    WorkspaceEditRequest {
+                        cwd,
+                        input,
+                        binding,
+                        boundary,
+                    },
+                    cancel,
+                )
+                .await
+                .map_err(file_host_error),
+        }
+    }
+
+    pub(crate) async fn glob(
+        &self,
+        cwd: &Path,
+        input: JsonObject,
+        boundary: Option<crate::file_storage::WorkspaceBoundary>,
+        cancel: CancellationToken,
+    ) -> Result<ToolResult, HostError> {
+        let cwd = cwd.to_string_lossy().into_owned();
+        match self {
+            Self::Local(storage) => storage
+                .workspace_glob_op(
+                    WorkspaceToolRequest {
+                        cwd,
+                        input,
+                        boundary,
+                    },
+                    cancel,
+                )
+                .await
+                .map_err(file_host_error),
+        }
+    }
+
+    pub(crate) async fn grep(
+        &self,
+        cwd: &Path,
+        input: JsonObject,
+        boundary: Option<crate::file_storage::WorkspaceBoundary>,
+        cancel: CancellationToken,
+    ) -> Result<ToolResult, HostError> {
+        let cwd = cwd.to_string_lossy().into_owned();
+        match self {
+            Self::Local(storage) => storage
+                .workspace_grep_op(
+                    WorkspaceToolRequest {
+                        cwd,
+                        input,
+                        boundary,
+                    },
+                    cancel,
+                )
+                .await
+                .map_err(file_host_error),
+        }
+    }
+
+    pub(crate) async fn mentions(
+        &self,
+        cwd: &Path,
+        query: String,
+        limit: Option<usize>,
+        cancel: CancellationToken,
+    ) -> Result<crate::file_storage::MentionsReply, HostError> {
+        let cwd = cwd.to_string_lossy().into_owned();
+        match self {
+            Self::Local(storage) => storage
+                .workspace_mentions_op(
+                    crate::file_storage::MentionsRequest { cwd, query, limit },
+                    cancel,
+                )
+                .await
+                .map_err(file_host_error),
+        }
+    }
+}
+
+fn file_host_error(error: crate::file_storage::FileError) -> HostError {
+    use crate::file_storage::FileError;
+    match error {
+        FileError::Cancelled { .. } => cancelled(),
+        other => HostError::failed(other.to_string()),
+    }
+}
+
+pub struct FileTools {
+    cwd: PathBuf,
+    output_dir: PathBuf,
+    fs: WorkspaceFs,
+    fs_host: Option<FsHost>,
+}
+impl std::ops::Deref for FileTools {
+    type Target = WorkspaceFs;
+    fn deref(&self) -> &WorkspaceFs {
+        &self.fs
+    }
+}
+#[cfg(test)]
+impl std::ops::DerefMut for FileTools {
+    fn deref_mut(&mut self) -> &mut WorkspaceFs {
+        &mut self.fs
+    }
+}
+
 impl FileTools {
     pub fn new(cwd: PathBuf, home: PathBuf, output_dir: PathBuf) -> Self {
         Self::with_coordinator(cwd, home, output_dir, Arc::default(), None)
@@ -109,19 +364,25 @@ impl FileTools {
     ) -> Self {
         Self {
             cwd,
-            home,
             output_dir,
-            boundary,
-            locks,
-            #[cfg(test)]
-            before_lock: None,
-            #[cfg(test)]
-            before_commit: None,
-            #[cfg(all(test, unix))]
-            before_sync: None,
-            #[cfg(test)]
-            before_search: None,
+            fs: WorkspaceFs::with_locks(home, locks, boundary),
+            fs_host: None,
         }
+    }
+
+    pub fn with_fs_host(mut self, fs_host: Option<FsHost>) -> Self {
+        self.fs_host = fs_host;
+        self
+    }
+
+    pub(crate) fn fs_host(&self) -> Option<&FsHost> {
+        self.fs_host.as_ref()
+    }
+
+    pub(crate) fn wire_boundary(&self) -> Option<crate::file_storage::WorkspaceBoundary> {
+        self.fs
+            .boundary()
+            .map(crate::file_storage::WorkspaceBoundary::from)
     }
 
     pub fn definitions() -> Vec<ToolDefinition> {
@@ -141,10 +402,6 @@ impl FileTools {
         TOOL_NAMES.contains(&name)
     }
 
-    pub(crate) fn home(&self) -> &Path {
-        &self.home
-    }
-
     pub async fn execute(
         &self,
         call: &ToolCall,
@@ -162,6 +419,32 @@ impl FileTools {
             "glob" => search::glob(self, input, cancel).await,
             "grep" => search::grep(self, input, cancel).await,
             name => Err(HostError::failed(format!("unknown file tool: {name}"))),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WriteBindingInput {
+    None,
+    Compacted,
+    Text { binding: TextFileBinding },
+}
+impl From<WriteBinding> for WriteBindingInput {
+    fn from(binding: WriteBinding) -> Self {
+        match binding {
+            WriteBinding::None => Self::None,
+            WriteBinding::Compacted => Self::Compacted,
+            WriteBinding::Text(binding) => Self::Text { binding },
+        }
+    }
+}
+impl From<WriteBindingInput> for WriteBinding {
+    fn from(input: WriteBindingInput) -> Self {
+        match input {
+            WriteBindingInput::None => Self::None,
+            WriteBindingInput::Compacted => Self::Compacted,
+            WriteBindingInput::Text { binding } => Self::Text(binding),
         }
     }
 }

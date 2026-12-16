@@ -1,8 +1,10 @@
 use dim_agent_capabilities::file_storage::{
     AddRoot, Bytes, EntryKind, FileError, FileStorage, FileStoragePlugin, FileStorageRoots,
-    ImportRequest, Name, PathRequest, Permissions, ReadRequest, RemoveTarget, RootRef, StatKind,
-    UpdateRequest, WriteRequest,
+    ImportRequest, MentionsRequest, Name, PathRequest, Permissions, ReadRequest, RemoveTarget,
+    ResolveRequest, ResolveRootInput, RootRef, StatKind, UpdateRequest, WorkspaceEditRequest,
+    WorkspaceToolRequest, WorkspaceWriteRequest, WriteRequest,
 };
+use dim_agent_capabilities::workspace_tools::files::{FileToolBoundary, WriteBindingInput};
 use rutis::host::{BoxFuture, CtxHost, FiberState, FiberView};
 use rutis::{Ctx, Plugin};
 use std::{
@@ -595,4 +597,619 @@ async fn token_cancelled_file_operations_cancel_cleanly_and_do_not_leak_tasks() 
         "token-based FileStorage operations leaked tasks: baseline={baseline}, after={after}"
     );
     ctx.shutdown().await.unwrap();
+}
+
+async fn mount_workspace(
+    root_path: PathBuf,
+    boundary: Option<FileToolBoundary>,
+) -> (Ctx, FiberView, Arc<FileStorage>, Arc<FileStorageRoots>) {
+    let root = Ctx::root().unwrap();
+    let plugin = root.plugin({
+        let plugin = FileStoragePlugin::new(vec![root_path]);
+        match boundary {
+            Some(boundary) => plugin.workspace_boundary(boundary),
+            None => plugin,
+        }
+    });
+    let captured = Arc::new(OnceLock::new());
+    let consumer = root.plugin(Consumer {
+        captured: captured.clone(),
+    });
+    let mut status = consumer.watch();
+    while status.borrow().state != FiberState::Active {
+        assert_ne!(
+            status.borrow().state,
+            FiberState::Failed,
+            "{:?}",
+            *status.borrow()
+        );
+        status.changed().await.unwrap();
+    }
+    let storage = captured.get().unwrap().clone();
+    let roots = root.get::<FileStorageRoots>().unwrap();
+    (root, plugin, storage, roots)
+}
+
+fn tool_output(result: &dim_agent_types::ToolResult) -> String {
+    match &result.content {
+        dim_agent_types::ToolContent::Text(text) => text.clone(),
+        other => panic!("expected text content, got {other:?}"),
+    }
+}
+
+fn tool_error_code(result: &dim_agent_types::ToolResult) -> Option<String> {
+    result
+        .structured_content
+        .as_ref()?
+        .get("code")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+#[tokio::test]
+async fn workspace_operations_round_trip_through_the_data_face() {
+    let directory = Directory::new();
+    let workspace = directory.0.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let outside = directory.0.join("outside.txt");
+    fs::write(&outside, "not the workspace\n").unwrap();
+    let (_ctx, _plugin, storage, _roots) = mount_workspace(directory.0.clone(), None).await;
+    let cwd = text(&workspace);
+    let request = |input: serde_json::Value| WorkspaceToolRequest {
+        cwd: cwd.clone(),
+        input: serde_json::from_value(input).unwrap(),
+            boundary: None,
+        };
+
+    let inside = workspace.join("notes.txt");
+    fs::write(&inside, "first line\nsecond line\n").unwrap();
+
+    let read = storage
+        .workspace_read(
+            request(serde_json::json!({"path": inside.to_string_lossy()})),
+        )
+        .await
+        .unwrap();
+    assert_ne!(read.result.is_error, Some(true), "{read:?}");
+    assert!(tool_output(&read.result).contains("first line"));
+    let binding = read.binding.expect("a text read returns its binding");
+
+    let resolve = storage
+        .resolve(
+            ResolveRequest {
+                path: "notes.txt".into(),
+                cwd: cwd.clone(),
+                workspace: cwd.clone(),
+                roots: vec![],
+                recognize: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(resolve.workspace, "{resolve:?}");
+    assert!(!resolve.system);
+    assert!(resolve.worktree.is_none());
+    assert_eq!(resolve.path, text(&inside));
+
+    let resolve = storage
+        .resolve(
+            ResolveRequest {
+                path: text(&outside),
+                cwd: cwd.clone(),
+                workspace: cwd.clone(),
+                roots: vec![],
+                recognize: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!resolve.workspace, "{resolve:?}");
+    assert!(resolve.roots.is_empty());
+
+    let unknown_root = workspace.join("subtree");
+    let resolve = storage
+        .resolve(
+            ResolveRequest {
+                path: "notes.txt".into(),
+                cwd: cwd.clone(),
+                workspace: cwd.clone(),
+                roots: vec![ResolveRootInput {
+                    root: text(&unknown_root),
+                    subtree: text(&unknown_root),
+                    identity: None,
+                }],
+                recognize: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolve.roots.len(), 1);
+    assert!(!resolve.roots[0].valid, "a missing root is invalid");
+    assert!(!resolve.roots[0].contains);
+
+    let write = storage
+        .workspace_write(
+            WorkspaceWriteRequest {
+                cwd: cwd.clone(),
+                input: serde_json::from_value(serde_json::json!({
+                    "path": inside.to_string_lossy(),
+                    "content": "written whole\ncontent here\n",
+                }))
+                .unwrap(),
+                binding: Some(WriteBindingInput::Text { binding }),
+            boundary: None,
+        },
+        )
+        .await
+        .unwrap();
+    assert_ne!(write.result.is_error, Some(true), "{write:?}");
+    assert_eq!(fs::read_to_string(&inside).unwrap(), "written whole\ncontent here\n");
+    let binding = write.binding.expect("the write returns a fresh binding");
+
+    let edited = storage
+        .edit(
+            WorkspaceEditRequest {
+                cwd: cwd.clone(),
+                input: serde_json::from_value(serde_json::json!({
+                    "path": inside.to_string_lossy(),
+                    "edits": [{"oldText": "whole", "newText": "partial"}],
+                }))
+                .unwrap(),
+                binding: Some(binding),
+                boundary: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(edited.result.is_error, Some(true), "{edited:?}");
+    assert_eq!(
+        fs::read_to_string(&inside).unwrap(),
+        "written partial\ncontent here\n"
+    );
+
+    let binding = edited.binding.expect("the edit returns a fresh binding");
+    fs::write(&inside, "written partial\ncontent here\nmutated\n").unwrap();
+    let conflicted = storage
+        .edit(
+            WorkspaceEditRequest {
+                cwd: cwd.clone(),
+                input: serde_json::from_value(serde_json::json!({
+                    "path": inside.to_string_lossy(),
+                    "edits": [{"oldText": "content", "newText": "nope"}],
+                }))
+                .unwrap(),
+                binding: Some(binding),
+                boundary: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflicted.result.is_error, Some(true));
+    assert_eq!(
+        tool_error_code(&conflicted.result).as_deref(),
+        Some("file_modified_since_read"),
+        "{conflicted:?}"
+    );
+
+    let glob = storage
+        .glob(request(serde_json::json!({"pattern": "*.txt"})))
+        .await
+        .unwrap();
+    assert_ne!(glob.is_error, Some(true), "{glob:?}");
+    assert!(tool_output(&glob).contains("notes.txt"), "{glob:?}");
+
+    let grep = storage
+        .grep(request(serde_json::json!({"pattern": "partial"})))
+        .await
+        .unwrap();
+    assert_ne!(grep.is_error, Some(true), "{grep:?}");
+    assert!(tool_output(&grep).contains("notes.txt"), "{grep:?}");
+
+    let mentions = storage
+        .mentions(
+            MentionsRequest {
+                cwd: cwd.clone(),
+                query: "notes".into(),
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        mentions
+            .candidates
+            .iter()
+            .any(|candidate| candidate.relative_path == "notes.txt"),
+        "{mentions:?}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_operations_enforce_the_host_boundary() {
+    let directory = Directory::new();
+    let workspace = directory.0.join("bounded");
+    fs::create_dir_all(&workspace).unwrap();
+    let inside = workspace.join("within.txt");
+    fs::write(&inside, "inside\n").unwrap();
+    let outside = directory.0.join("outside.txt");
+    fs::write(&outside, "outside\n").unwrap();
+    let home = workspace.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let boundary = FileToolBoundary {
+        workspace: workspace.clone(),
+        home,
+        read_only_roots: vec![],
+    }
+    .canonicalize()
+    .unwrap();
+    let (_ctx, _plugin, storage, _roots) = mount_workspace(directory.0.clone(), Some(boundary)).await;
+    let cwd = text(&workspace);
+    let request = |input: serde_json::Value| WorkspaceToolRequest {
+        cwd: cwd.clone(),
+        input: serde_json::from_value(input).unwrap(),
+            boundary: None,
+        };
+
+    let read = storage
+        .workspace_read(
+            request(serde_json::json!({"path": inside.to_string_lossy()})),
+        )
+        .await
+        .unwrap();
+    assert_ne!(read.result.is_error, Some(true), "{read:?}");
+
+    let read = storage
+        .workspace_read(
+            request(serde_json::json!({"path": outside.to_string_lossy()})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read.result.is_error, Some(true));
+    assert_eq!(
+        tool_error_code(&read.result).as_deref(),
+        Some("outside_file_roots"),
+        "{read:?}"
+    );
+
+    let write = storage
+        .workspace_write(
+            WorkspaceWriteRequest {
+                cwd: cwd.clone(),
+                input: serde_json::from_value(serde_json::json!({
+                    "path": outside.to_string_lossy(),
+                    "content": "nope\n",
+                }))
+                .unwrap(),
+                binding: Some(WriteBindingInput::Compacted),
+            boundary: None,
+        },
+        )
+        .await
+        .unwrap();
+    assert_eq!(write.result.is_error, Some(true));
+    assert_eq!(
+        tool_error_code(&write.result).as_deref(),
+        Some("outside_file_roots"),
+        "{write:?}"
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "outside\n");
+}
+
+#[tokio::test]
+async fn workspace_operations_reject_missing_required_binding() {
+    let directory = Directory::new();
+    let workspace = directory.0.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let document = workspace.join("existing.txt");
+    fs::write(&document, "existing content\n").unwrap();
+    let (_ctx, _plugin, storage, _roots) = mount_workspace(directory.0.clone(), None).await;
+    let cwd = text(&workspace);
+
+    let write = storage
+        .workspace_write(
+            WorkspaceWriteRequest {
+                cwd: cwd.clone(),
+                input: serde_json::from_value(serde_json::json!({
+                    "path": document.to_string_lossy(),
+                    "content": "overwrite\n",
+                }))
+                .unwrap(),
+                binding: None,
+            boundary: None,
+        },
+        )
+        .await
+        .unwrap();
+    assert_eq!(write.result.is_error, Some(true));
+    assert_eq!(
+        tool_error_code(&write.result).as_deref(),
+        Some("text_binding_required"),
+        "{write:?}"
+    );
+
+    let edit = storage
+        .edit(
+            WorkspaceEditRequest {
+                cwd: cwd.clone(),
+                input: serde_json::from_value(serde_json::json!({
+                    "path": document.to_string_lossy(),
+                    "edits": [{"oldText": "existing", "newText": "changed"}],
+                }))
+                .unwrap(),
+                binding: None,
+                boundary: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(edit.result.is_error, Some(true));
+    assert_eq!(
+        tool_error_code(&edit.result).as_deref(),
+        Some("text_binding_required"),
+        "{edit:?}"
+    );
+}
+
+fn git(directory: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim_end().to_owned()
+}
+
+fn git_init(directory: &Path) {
+    fs::create_dir_all(directory).unwrap();
+    git(directory, &["init", "-b", "main"]);
+    git(directory, &["config", "user.email", "test@example.com"]);
+    git(directory, &["config", "user.name", "Test"]);
+    fs::write(directory.join("README"), "test\n").unwrap();
+    git(directory, &["add", "README"]);
+    git(directory, &["commit", "-m", "initial"]);
+}
+
+async fn host_platform(ctx: &Ctx) {
+    let catalog = dim_agent_capabilities::catalog();
+    let build = Default::default();
+    let names = dim_agent_runtime::Names::copy(&catalog, &build);
+    ctx.provide(dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
+        Default::default(),
+    ))
+    .unwrap();
+    ctx.provide(dim_agent_capabilities::toolchain::ToolchainSourceHost::fixed(vec![]))
+        .unwrap();
+    let plugin = ctx
+        .plugin(
+            dim_agent_capabilities::host_platform::HostPlatformPlugin::new(
+                &names,
+                dim_agent_capabilities::host_platform::HostPlatformConfig {
+                    execution: names.key().unwrap(),
+                    toolchain: names.key().unwrap(),
+                    exec_shell_file: None,
+                    home: None,
+                },
+            )
+            .unwrap(),
+        );
+    (&plugin).await.unwrap();
+}
+
+#[tokio::test]
+async fn resolve_recognizes_a_linked_worktree() {
+    let directory = Directory::new();
+    let main_repo = directory.0.join("main-repo");
+    git_init(&main_repo);
+    let linked = directory.0.join("linked-checkout");
+    git(&main_repo, &["worktree", "add", "--detach", &text(&linked), "HEAD"]);
+
+    let (ctx, _plugin, storage, _roots) = mount_workspace(directory.0.clone(), None).await;
+    host_platform(&ctx).await;
+
+    let workspace = main_repo.canonicalize().unwrap();
+    let target = linked.join("nested");
+    fs::create_dir_all(&target).unwrap();
+    let target = target.canonicalize().unwrap();
+    let resolve = storage
+        .resolve(
+            ResolveRequest {
+                path: text(&target),
+                cwd: text(&workspace),
+                workspace: text(&workspace),
+                roots: vec![],
+                recognize: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        resolve.discovery_error.is_none(),
+        "discovery error: {:?}",
+        resolve.discovery_error
+    );
+    let worktree = resolve
+        .worktree
+        .expect("the linked worktree is recognized");
+    let linked_canonical = linked.canonicalize().unwrap();
+    assert_eq!(worktree.root, text(&linked_canonical), "{worktree:?}");
+    assert_eq!(worktree.subtree, text(&linked_canonical), "{worktree:?}");
+    assert!(worktree.root_identity.is_some());
+    let repository = std::fs::canonicalize(main_repo.join(".git")).unwrap();
+    assert_eq!(worktree.repository, text(&repository), "{worktree:?}");
+
+    let resolve = storage
+        .resolve(
+            ResolveRequest {
+                path: text(&target),
+                cwd: text(&workspace),
+                workspace: text(&workspace),
+                roots: vec![ResolveRootInput {
+                    root: worktree.root.clone(),
+                    subtree: worktree.subtree.clone(),
+                    identity: worktree.root_identity,
+                }],
+                recognize: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolve.roots.len(), 1);
+    assert!(resolve.roots[0].valid, "{resolve:?}");
+    assert!(resolve.roots[0].contains, "{resolve:?}");
+    assert!(resolve.worktree.is_none(), "in-root paths skip discovery");
+}
+
+#[tokio::test]
+async fn resolve_leaves_non_git_paths_without_a_worktree() {
+    let directory = Directory::new();
+    let workspace = directory.0.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let other = directory.0.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let (ctx, _plugin, storage, _roots) = mount_workspace(directory.0.clone(), None).await;
+    host_platform(&ctx).await;
+
+    let resolve = storage
+        .resolve(
+            ResolveRequest {
+                path: text(&other.canonicalize().unwrap()),
+                cwd: text(&workspace),
+                workspace: text(&workspace),
+                roots: vec![],
+                recognize: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(resolve.worktree.is_none(), "{resolve:?}");
+    assert!(
+        resolve.discovery_error.is_none(),
+        "non-git directories are not errors: {:?}",
+        resolve.discovery_error
+    );
+}
+
+#[tokio::test]
+async fn a_request_carried_boundary_governs_workspace_operations() {
+    let directory = Directory::new();
+    let workspace = directory.0.join("workspace");
+    let home = directory.0.join("home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let outside = directory.0.join("outside.txt");
+    fs::write(&outside, "outside\n").unwrap();
+    let stored = workspace.join("stored.txt");
+    fs::write(&stored, "stored\n").unwrap();
+    let (_ctx, _plugin, storage, _roots) = mount_workspace(directory.0.clone(), None).await;
+    let cwd = text(&workspace);
+    let boundary = Some(dim_agent_capabilities::file_storage::WorkspaceBoundary::from(
+        &FileToolBoundary {
+            workspace: workspace.clone(),
+            home: home.clone(),
+            read_only_roots: vec![],
+        },
+    ));
+    let written = storage
+        .workspace_write(
+            WorkspaceWriteRequest {
+                cwd: cwd.clone(),
+                input: serde_json::from_value(serde_json::json!({
+                    "path": "fresh.txt",
+                    "content": "written\n",
+                }))
+                .unwrap(),
+                binding: Some(WriteBindingInput::None),
+                boundary: boundary.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(written.result.is_error, Some(true), "{written:?}");
+    assert_eq!(fs::read_to_string(workspace.join("fresh.txt")).unwrap(), "written\n");
+    let refused = storage
+        .workspace_write(
+            WorkspaceWriteRequest {
+                cwd: cwd.clone(),
+                input: serde_json::from_value(serde_json::json!({
+                    "path": outside.to_string_lossy(),
+                    "content": "escape\n",
+                }))
+                .unwrap(),
+                binding: Some(WriteBindingInput::None),
+                boundary: boundary.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tool_error_code(&refused.result).as_deref(),
+        Some("outside_file_roots"),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "outside\n");
+    let read = storage
+        .workspace_read(
+            WorkspaceToolRequest {
+                cwd: cwd.clone(),
+                input: serde_json::from_value(serde_json::json!({
+                    "path": outside.to_string_lossy(),
+                }))
+                .unwrap(),
+                boundary: boundary.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tool_error_code(&read.result).as_deref(),
+        Some("outside_file_roots"),
+        "{read:?}"
+    );
+    let read = storage
+        .workspace_read(
+            WorkspaceToolRequest {
+                cwd: cwd.clone(),
+                input: serde_json::from_value(serde_json::json!({
+                    "path": stored.to_string_lossy(),
+                }))
+                .unwrap(),
+                boundary,
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(read.result.is_error, Some(true), "{read:?}");
+    assert!(tool_output(&read.result).contains("stored"), "{read:?}");
+    let foreign = directory.0.join("foreign-workspace");
+    fs::create_dir_all(&foreign).unwrap();
+    let escaped = storage
+        .workspace_write(
+            WorkspaceWriteRequest {
+                cwd: cwd.clone(),
+                input: serde_json::from_value(serde_json::json!({
+                    "path": stored.to_string_lossy(),
+                    "content": "rebound\n",
+                }))
+                .unwrap(),
+                binding: Some(WriteBindingInput::None),
+                boundary: Some(dim_agent_capabilities::file_storage::WorkspaceBoundary {
+                    workspace: "/etc".to_owned(),
+                    home: text(&home),
+                    read_only_roots: vec![],
+                }),
+            },
+        )
+        .await;
+    assert!(
+        matches!(escaped, Err(FileError::Invalid { .. })),
+        "a boundary outside the authorized roots must be rejected: {escaped:?}"
+    );
+    assert_eq!(fs::read_to_string(&stored).unwrap(), "stored\n");
 }

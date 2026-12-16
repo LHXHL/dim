@@ -757,6 +757,10 @@ fn declarations(root: &Path) -> Result<String> {
             "import('./plugin.js').FsEntryName",
         )
         .declared(
+            "dim_agent_capabilities::workspace_tools::file_reads::TextEncoding",
+            r#"{ kind: "utf8" } | { kind: "utf16Le" } | { kind: "utf16Be" } | { kind: "legacy"; name: string }"#,
+        )
+        .declared(
             "dim_agent_capabilities::skills::SkillIssue",
             "import('./plugin.js').SkillIssue",
         )

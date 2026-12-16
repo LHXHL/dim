@@ -139,48 +139,69 @@ fn replacement(fields: &JsonObject) -> Result<Replacement, ToolResult> {
     })
 }
 
-pub(super) async fn run(
-    tools: &FileTools,
+pub(super) enum EditBinding<'a> {
+    Provided(Option<TextFileBinding>),
+    Reads(&'a FileReads),
+}
+
+pub(super) async fn op(
+    fs: &super::WorkspaceFs,
+    cwd: &Path,
     input: &JsonObject,
-    reads: &FileReads,
+    binding: Option<TextFileBinding>,
     cancel: CancellationToken,
-) -> Result<ToolResult, HostError> {
+) -> Result<super::write::WorkspaceWriteReply, HostError> {
+    op_inner(fs, cwd, input, EditBinding::Provided(binding), cancel).await
+}
+
+async fn op_inner(
+    fs: &super::WorkspaceFs,
+    cwd: &Path,
+    input: &JsonObject,
+    binding: EditBinding<'_>,
+    cancel: CancellationToken,
+) -> Result<super::write::WorkspaceWriteReply, HostError> {
+    use super::write::WorkspaceWriteReply;
+    let bare = |result: ToolResult| WorkspaceWriteReply {
+        result,
+        path: std::path::PathBuf::new(),
+        binding: None,
+    };
     let input = match parse(input) {
         Ok(input) => input,
-        Err(result) => return Ok(result),
+        Err(result) => return Ok(bare(result)),
     };
-    let established = reads.established();
     let chars = input
         .edits
         .iter()
         .map(|replacement| js_len(&replacement.old_text) + js_len(&replacement.new_text))
         .sum::<usize>();
     if chars > EDIT_INPUT_MAX_UTF16_UNITS {
-        return Ok(failed(
+        return Ok(bare(failed(
             format!(
                 "edit input too large: the replacements' oldText and newText total {chars} UTF-16 code units, limit is {EDIT_INPUT_MAX_UTF16_UNITS} UTF-16 code units. Split the change into multiple edit calls, or use write only when replacing the entire file."
             ),
             json!({ "code": "input_too_large", "chars": chars, "limit": EDIT_INPUT_MAX_UTF16_UNITS }),
-        ));
+        )));
     }
     if let Some(index) = input
         .edits
         .iter()
         .position(|replacement| replacement.old_text == replacement.new_text)
     {
-        return Ok(for_index(
+        return Ok(bare(for_index(
             failed(
                 "oldText and newText are identical; no change needed.",
                 json!({ "code": "no_change" }),
             ),
             index,
-        ));
+        )));
     }
     let (cwd, home, requested, boundary) = (
-        tools.cwd.clone(),
-        tools.home.clone(),
+        cwd.to_owned(),
+        fs.home().to_owned(),
         input.path.clone(),
-        tools.boundary.clone(),
+        fs.boundary.clone(),
     );
     let path = match blocking(move || {
         resolve_path(&cwd, &home, boundary.as_ref(), Access::Write, &requested)
@@ -188,18 +209,21 @@ pub(super) async fn run(
     .await?
     {
         Ok(path) => path,
-        Err(PathError::Refused(path)) => return Ok(refused(&path)),
-        Err(PathError::Message(message)) => return Ok(invalid_input(message)),
+        Err(PathError::Refused(path)) => return Ok(bare(refused(&path))),
+        Err(PathError::Message(message)) => return Ok(bare(invalid_input(message))),
     };
     #[cfg(test)]
-    if let Some(hook) = &tools.before_lock {
+    if let Some(hook) = &fs.before_lock {
         hook(&path);
     }
-    let _lock = tools.locks.lock(&path, &cancel).await?;
-    let binding = reads.get(&path);
-    let (target, bounded) = (path.clone(), tools.boundary.is_some());
+    let _lock = fs.locks.lock(&path, &cancel).await?;
+    let binding = match binding {
+        EditBinding::Provided(binding) => binding,
+        EditBinding::Reads(reads) => reads.get(&path),
+    };
+    let (target, bounded) = (path.clone(), fs.boundary.is_some());
     #[cfg(test)]
-    let hook = tools.before_commit.clone();
+    let hook = fs.before_commit.clone();
     let (_lock, written) = blocking(move || {
         let written = edit_locked(
             &target,
@@ -214,10 +238,54 @@ pub(super) async fn run(
     })
     .await?;
     let (result, binding) = written.map_err(|Cancelled| cancelled())?;
-    if let Some(binding) = binding {
-        reads.set(path, binding, established);
+    Ok(WorkspaceWriteReply {
+        result,
+        path,
+        binding,
+    })
+}
+
+pub(super) async fn run(
+    tools: &FileTools,
+    input: &JsonObject,
+    reads: &FileReads,
+    cancel: CancellationToken,
+) -> Result<ToolResult, HostError> {
+    let established = reads.established();
+    if let Some(host) = tools.fs_host() {
+        let capture_path = match input.get("path").and_then(Value::as_str) {
+            Some(display) if !display.is_empty() => {
+                let cwd = tools.cwd.clone();
+                let home = tools.home().to_owned();
+                let boundary = tools.boundary.clone();
+                let display = display.to_owned();
+                blocking(move || {
+                    resolve_path(&cwd, &home, boundary.as_ref(), Access::Write, &display)
+                })
+                .await?
+                .ok()
+            }
+            _ => None,
+        };
+        let fifo = match &capture_path {
+            Some(path) => Some(tools.locks.lock(path, &cancel).await?),
+            None => None,
+        };
+        let binding = capture_path.as_ref().and_then(|path| reads.get(path));
+        let reply = host
+            .edit(&tools.cwd, input.clone(), binding, tools.wire_boundary(), cancel)
+            .await?;
+        if let Some(binding) = reply.binding {
+            reads.set(reply.path, binding, established);
+        }
+        drop(fifo);
+        return Ok(reply.result);
     }
-    Ok(result)
+    let reply = op_inner(&tools.fs, &tools.cwd, input, EditBinding::Reads(reads), cancel).await?;
+    if let Some(binding) = reply.binding {
+        reads.set(reply.path, binding, established);
+    }
+    Ok(reply.result)
 }
 
 fn edit_locked(
