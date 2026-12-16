@@ -29,7 +29,7 @@ type mobileInputTestRequest struct {
 	Params json.RawMessage `json:"params"`
 }
 
-func inputTestBusiness(t *testing.T, store mobileInputStore, handle func(mobileInputTestRequest) string) *mobileBusiness {
+func inputTestConnection(t *testing.T, store mobileInputStore) (*mobileBusiness, net.Conn) {
 	t.Helper()
 	conn, native := net.Pipe()
 	t.Cleanup(func() { _ = conn.Close(); _ = native.Close() })
@@ -41,6 +41,12 @@ func inputTestBusiness(t *testing.T, store mobileInputStore, handle func(mobileI
 		active: &mobileSubscription{v4MobileTarget: v4MobileTarget{"s", "real-branch"}},
 	}
 	business.directory.call = business.call
+	return business, native
+}
+
+func inputTestBusiness(t *testing.T, store mobileInputStore, handle func(mobileInputTestRequest) string) *mobileBusiness {
+	t.Helper()
+	business, native := inputTestConnection(t, store)
 	go func() {
 		defer native.Close()
 		input, output := json.NewDecoder(native), json.NewEncoder(native)
