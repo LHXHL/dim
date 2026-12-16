@@ -2,6 +2,7 @@ use dim_agent_types::ModelSelection;
 pub use dim_agent_types::{ModelId, ToolMode};
 use rutis::service;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -26,6 +27,19 @@ impl Default for AgentConfig {
         }
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionEnvEntry {
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionEnvironmentsConfig {
+    pub envs: BTreeMap<String, SessionEnvEntry>,
+    pub default_env: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionConfig {
@@ -53,6 +67,8 @@ pub struct SessionConfig {
     pub tool_mode: ToolMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environments: Option<SessionEnvironmentsConfig>,
 }
 fn default_interactive() -> bool {
     true
@@ -167,6 +183,7 @@ impl Default for SessionConfig {
             interactive: default_interactive(),
             language: None,
             initial_title: None,
+            environments: None,
         }
     }
 }

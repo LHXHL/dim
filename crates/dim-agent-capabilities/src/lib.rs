@@ -89,6 +89,8 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared_instance("promptSources", SESSION_GROUP);
     register::<prompt_sources::SessionLanguage>(catalog, session);
     catalog.register_shared_instance("sessionLanguage", SESSION_GROUP);
+    register::<environment::SessionEnvironments>(catalog, session);
+    catalog.register_shared_instance("sessionEnvironments", SESSION_GROUP);
     register::<host::PrepareModelHost>(catalog, session);
     register::<host::PrepareContextHost>(catalog, session);
     register::<host::ContextModelHost>(catalog, session);
@@ -176,6 +178,7 @@ impl PublicService for prompt::Prompt {}
 impl PublicService for prompt_guide::GuideEntries {}
 impl PublicService for prompt_sources::PromptSources {}
 impl PublicService for prompt_sources::SessionLanguage {}
+impl PublicService for environment::SessionEnvironments {}
 impl PublicService for tool_registry::ToolSourcesView {}
 impl PublicService for methods::SessionMethods {}
 impl PublicService for agent_loop::AgentLoop {}

@@ -217,13 +217,13 @@ pub enum OutputPageError {
 
 pub(crate) const PAGE_CHAR_TRAILING_BYTES: usize = 3;
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputPage {
     pub text: String,
     pub bytes: u64,
     pub total_bytes: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<u64>,
     pub truncated: bool,
 }

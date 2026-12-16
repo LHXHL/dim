@@ -62,6 +62,7 @@ pub(super) fn definition() -> Value {
                         "required": ["oldText", "newText"],
                     },
                 },
+                "env": { "type": "string", "description": "Optional execution environment ID when multiple environments are available in this session. Defaults to the session default environment." },
             },
             "required": ["path", "edits"],
         },
@@ -256,48 +257,60 @@ async fn op_inner(
 
 pub(super) async fn run(
     tools: &FileTools,
+    env: &super::FileEnv<'_>,
     input: &JsonObject,
     reads: &FileReads,
     cancel: CancellationToken,
-) -> Result<ToolResult, HostError> {
+) -> Result<ToolResult, super::FsHostError> {
     let established = reads.established();
-    if let Some(host) = tools.resolve_fs_host(&cancel).await.as_ref() {
+    if let Some(host) = env.host.as_ref() {
         let capture_path = match input.get("path").and_then(Value::as_str) {
-            Some(display) if !display.is_empty() => {
-                tools.resolve_write_target(display, &cancel).await.ok()
-            }
+            Some(display) if !display.is_empty() => tools
+                .resolve_write_target_in(env.cwd, Some(host), display, &cancel)
+                .await
+                .ok()
+                .map(|path| super::reads_key(env.target, &path.to_string_lossy())),
             _ => None,
         };
         let fifo = match &capture_path {
-            Some(path) => Some(tools.locks.lock(path, &cancel).await?),
+            Some(path) => Some(
+                tools
+                    .locks
+                    .lock(path, &cancel)
+                    .await
+                    .map_err(super::FsHostError::Host)?,
+            ),
             None => None,
         };
         let binding = capture_path.as_ref().and_then(|path| reads.get(path));
         let reply = host
             .edit(
-                &tools.cwd,
+                env.cwd,
                 input.clone(),
                 binding,
-                tools.wire_boundary(),
+                env.boundary.clone(),
                 cancel,
             )
             .await?;
         if let Some(binding) = reply.binding {
-            reads.set(std::path::PathBuf::from(&reply.path), binding, established);
+            reads.set(
+                super::reads_key(env.target, &reply.path),
+                binding,
+                established,
+            );
         }
         drop(fifo);
         return Ok(reply.result);
     }
-    let reply = op_inner(
-        &tools.fs,
-        &tools.cwd,
-        input,
-        EditBinding::Reads(reads),
-        cancel,
-    )
-    .await?;
+    let reply = op_inner(&tools.fs, env.cwd, input, EditBinding::Reads(reads), cancel)
+        .await
+        .map_err(super::FsHostError::Host)?;
     if let Some(binding) = reply.binding {
-        reads.set(std::path::PathBuf::from(&reply.path), binding, established);
+        reads.set(
+            super::reads_key(env.target, &reply.path),
+            binding,
+            established,
+        );
     }
     Ok(reply.result)
 }

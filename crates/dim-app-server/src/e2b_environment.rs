@@ -87,6 +87,8 @@ pub struct E2bConnectRequest {
     pub remote_binary_path: Option<String>,
     #[serde(default)]
     pub ready_timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub owner_session: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -103,6 +105,8 @@ pub struct E2bEnvironmentStatus {
     pub pid: Option<u32>,
     pub template: String,
     pub remote_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_session: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,12 +133,14 @@ struct ActiveE2bEnvironment {
     handle: E2bLinkHandle,
     template: String,
     remote_root: String,
+    owner_session: Option<String>,
 }
 
 enum TargetSlot {
     Connecting {
         attempt: u64,
         view: Option<FiberView>,
+        owner_session: Option<String>,
     },
     Connected(ActiveE2bEnvironment),
     Cleaning {
@@ -166,6 +172,7 @@ impl ConnectGuard {
             && let Some(TargetSlot::Connecting {
                 attempt,
                 view: slot_view,
+                ..
             }) = state.slots.get_mut(&self.target)
             && *attempt == self.attempt
         {
@@ -177,25 +184,37 @@ impl ConnectGuard {
         None
     }
 
-    fn commit(&mut self, entry: ActiveE2bEnvironment) -> Result<(), ActiveE2bEnvironment> {
+    fn commit(
+        &mut self,
+        mut entry: ActiveE2bEnvironment,
+    ) -> Result<Option<String>, ActiveE2bEnvironment> {
         let mut state = self.state.lock().unwrap();
         if state.closing {
             self.committed = true;
             return Err(entry);
         }
-        let matches_attempt = matches!(
-            state.slots.get(&self.target),
-            Some(TargetSlot::Connecting { attempt, .. }) if *attempt == self.attempt
-        );
-        if !matches_attempt {
+        let Some(TargetSlot::Connecting {
+            attempt,
+            owner_session,
+            ..
+        }) = state.slots.get(&self.target)
+        else {
+            self.committed = true;
+            return Err(entry);
+        };
+        if *attempt != self.attempt {
             self.committed = true;
             return Err(entry);
         }
+        if entry.owner_session.is_none() {
+            entry.owner_session = owner_session.clone();
+        }
+        let published_owner = entry.owner_session.clone();
         state
             .slots
             .insert(self.target.clone(), TargetSlot::Connected(entry));
         self.committed = true;
-        Ok(())
+        Ok(published_owner)
     }
 
     fn begin_cleanup(&mut self) -> Option<watch::Receiver<bool>> {
@@ -382,7 +401,13 @@ impl E2bEnvironments {
             ));
         };
 
-        let mut guard = self.reserve_target(&target).await?;
+        let owner_session = request
+            .owner_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        let mut guard = self.reserve_target(&target, owner_session.clone()).await?;
 
         let mut uploads = Vec::new();
         if let Some(bytes) = match prepare_endpoint_binary(
@@ -484,26 +509,30 @@ impl E2bEnvironments {
             ));
         };
         let pid = handle.pid().await;
+        let entry = ActiveE2bEnvironment {
+            view,
+            handle,
+            template: template.clone(),
+            remote_root: remote_root.clone(),
+            owner_session,
+        };
+        let published_owner = match guard.commit(entry) {
+            Ok(owner) => owner,
+            Err(entry) => {
+                let _ = entry.view.dispose().await;
+                return Err(E2bEnvironmentError::Runtime(
+                    "e2b connect was cancelled".into(),
+                ));
+            }
+        };
         let status = E2bEnvironmentStatus {
             target: target.clone(),
             sandbox_id,
             pid,
-            template: template.clone(),
-            remote_root: remote_root.clone(),
-        };
-
-        let entry = ActiveE2bEnvironment {
-            view,
-            handle,
             template,
             remote_root,
+            owner_session: published_owner,
         };
-        if let Err(entry) = guard.commit(entry) {
-            let _ = entry.view.dispose().await;
-            return Err(E2bEnvironmentError::Runtime(
-                "e2b connect was cancelled".into(),
-            ));
-        }
 
         Ok(E2bConnectReply {
             status,
@@ -514,6 +543,7 @@ impl E2bEnvironments {
     async fn reserve_target(
         &self,
         target: &MountTarget,
+        owner_session: Option<String>,
     ) -> Result<ConnectGuard, E2bEnvironmentError> {
         loop {
             let wait_cleanup = {
@@ -538,6 +568,7 @@ impl E2bEnvironments {
                             TargetSlot::Connecting {
                                 attempt,
                                 view: None,
+                                owner_session: owner_session.clone(),
                             },
                         );
                         return Ok(ConnectGuard {
@@ -626,8 +657,151 @@ impl E2bEnvironments {
         Ok(disconnected)
     }
 
+    pub fn bind_owner_session(&self, target: &MountTarget, session_id: String) -> bool {
+        let mut state = self.state.lock().unwrap();
+        match state.slots.get_mut(target) {
+            Some(TargetSlot::Connected(entry)) if entry.owner_session.is_none() => {
+                entry.owner_session = Some(session_id);
+                true
+            }
+            Some(TargetSlot::Connecting { owner_session, .. }) if owner_session.is_none() => {
+                *owner_session = Some(session_id);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_owned_by(&self, target: &MountTarget, session_id: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        match state.slots.get(target) {
+            Some(TargetSlot::Connected(entry)) => {
+                entry.owner_session.as_deref() == Some(session_id)
+            }
+            Some(TargetSlot::Connecting { owner_session, .. }) => {
+                owner_session.as_deref() == Some(session_id)
+            }
+            _ => false,
+        }
+    }
+
+    pub async fn disconnect_if_owned_by(
+        &self,
+        target: &MountTarget,
+        session_id: &str,
+    ) -> Result<bool, E2bEnvironmentError> {
+        let (cleanup_done, disconnected) = {
+            let mut state = self.state.lock().unwrap();
+            let owned = match state.slots.get(target) {
+                Some(TargetSlot::Connected(entry)) => {
+                    entry.owner_session.as_deref() == Some(session_id)
+                }
+                Some(TargetSlot::Connecting { owner_session, .. }) => {
+                    owner_session.as_deref() == Some(session_id)
+                }
+                _ => false,
+            };
+            if !owned {
+                return Ok(false);
+            }
+            match state.slots.remove(target) {
+                Some(TargetSlot::Connected(entry)) => (
+                    Some(spawn_cleaning(
+                        &mut state,
+                        &self.state,
+                        target.clone(),
+                        entry.view,
+                        &self.environments,
+                        &self.cleanup_tasks,
+                        &self.runtime,
+                    )),
+                    true,
+                ),
+                Some(TargetSlot::Connecting {
+                    view: Some(view), ..
+                }) => (
+                    Some(spawn_cleaning(
+                        &mut state,
+                        &self.state,
+                        target.clone(),
+                        view,
+                        &self.environments,
+                        &self.cleanup_tasks,
+                        &self.runtime,
+                    )),
+                    true,
+                ),
+                Some(TargetSlot::Connecting { view: None, .. }) => (None, true),
+                _ => (None, false),
+            }
+        };
+        if let Some(mut done) = cleanup_done {
+            let _ = done.wait_for(|finished| *finished).await;
+        }
+        Ok(disconnected)
+    }
+
+    pub async fn disconnect_owned_by(&self, session_id: &str) {
+        let cleanups: Vec<watch::Receiver<bool>> = {
+            let mut state = self.state.lock().unwrap();
+            let owned_targets: Vec<MountTarget> = state
+                .slots
+                .iter()
+                .filter_map(|(target, slot)| {
+                    let owned = match slot {
+                        TargetSlot::Connected(entry) => {
+                            entry.owner_session.as_deref() == Some(session_id)
+                        }
+                        TargetSlot::Connecting { owner_session, .. } => {
+                            owner_session.as_deref() == Some(session_id)
+                        }
+                        TargetSlot::Cleaning { .. } => false,
+                    };
+                    owned.then(|| target.clone())
+                })
+                .collect();
+            let mut waits = Vec::new();
+            for target in owned_targets {
+                match state.slots.remove(&target) {
+                    Some(TargetSlot::Connected(entry)) => {
+                        waits.push(spawn_cleaning(
+                            &mut state,
+                            &self.state,
+                            target,
+                            entry.view,
+                            &self.environments,
+                            &self.cleanup_tasks,
+                            &self.runtime,
+                        ));
+                    }
+                    Some(TargetSlot::Connecting {
+                        view: Some(view), ..
+                    }) => {
+                        waits.push(spawn_cleaning(
+                            &mut state,
+                            &self.state,
+                            target,
+                            view,
+                            &self.environments,
+                            &self.cleanup_tasks,
+                            &self.runtime,
+                        ));
+                    }
+                    Some(TargetSlot::Connecting { view: None, .. }) | None => {}
+                    Some(TargetSlot::Cleaning { done }) => {
+                        state.slots.insert(target, TargetSlot::Cleaning { done });
+                    }
+                }
+            }
+            waits
+        };
+        for mut done in cleanups {
+            let _ = done.wait_for(|finished| *finished).await;
+        }
+    }
+
     pub async fn status(&self) -> Vec<E2bEnvironmentStatus> {
-        let entries: Vec<(MountTarget, E2bLinkHandle, String, String)> = {
+        let entries: Vec<(MountTarget, E2bLinkHandle, String, String, Option<String>)> = {
             let state = self.state.lock().unwrap();
             state
                 .slots
@@ -638,13 +812,14 @@ impl E2bEnvironments {
                         entry.handle.clone(),
                         entry.template.clone(),
                         entry.remote_root.clone(),
+                        entry.owner_session.clone(),
                     )),
                     TargetSlot::Connecting { .. } | TargetSlot::Cleaning { .. } => None,
                 })
                 .collect()
         };
         let mut list = Vec::with_capacity(entries.len());
-        for (target, handle, template, remote_root) in entries {
+        for (target, handle, template, remote_root, owner_session) in entries {
             if let Some(sandbox_id) = handle.sandbox_id().await {
                 list.push(E2bEnvironmentStatus {
                     target,
@@ -652,6 +827,7 @@ impl E2bEnvironments {
                     pid: handle.pid().await,
                     template,
                     remote_root,
+                    owner_session,
                 });
             }
         }

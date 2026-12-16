@@ -748,6 +748,7 @@ async fn invalid_input_non_interactive_sessions_and_duplicate_ids_never_wait() {
         turn_id: "t".into(),
         request_id: "r".into(),
         branch_id: "main".into(),
+        env_cwd: None,
     };
     let dup: Asked = ("main".into(), "r".into(), "dup".into());
     let (first_registry, first_adoption, first_call, first_context) = (
@@ -921,6 +922,7 @@ async fn interrupt_reload_and_close_settle_a_waiting_call() {
         turn_id: "t".into(),
         request_id: "r".into(),
         branch_id: "main".into(),
+        env_cwd: None,
     };
     let closed = tokio::time::timeout(
         Duration::from_secs(10),
@@ -1237,6 +1239,7 @@ async fn a_dropped_claim_unregisters_the_call() {
         turn_id: "t".into(),
         request_id: "r".into(),
         branch_id: "main".into(),
+        env_cwd: None,
     };
     let asked: Asked = ("main".into(), "r".into(), "c1".into());
     let claimed = registry
@@ -1295,6 +1298,7 @@ async fn an_execute_without_a_claim_waits_for_its_answer() {
         turn_id: "t".into(),
         request_id: "r".into(),
         branch_id: "main".into(),
+        env_cwd: None,
     };
     let asked: Asked = ("main".into(), "r".into(), "c1".into());
     let (executed_call, executed_context) = (call.clone(), context.clone());

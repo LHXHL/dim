@@ -61,6 +61,10 @@ pub(super) fn glob_definition() -> Value {
                     "type": "integer",
                     "description": "Optional preview record limit from 1 to 100. A value outside that range is clamped, and the result states the limit it used.",
                 },
+                "env": {
+                    "type": "string",
+                    "description": "Optional execution environment ID when multiple environments are available in this session. Defaults to the session default environment.",
+                },
             },
             "required": ["pattern"],
         },
@@ -115,6 +119,10 @@ pub(super) fn grep_definition() -> Value {
                 "limit": {
                     "type": "integer",
                     "description": "Optional preview record limit from 1 to 100. A value outside that range is clamped, and the result states the limit it used.",
+                },
+                "env": {
+                    "type": "string",
+                    "description": "Optional execution environment ID when multiple environments are available in this session. Defaults to the session default environment.",
                 },
                 "matchesPerFile": {
                     "type": "integer",
@@ -361,15 +369,18 @@ pub(super) async fn op_glob(
 
 pub(super) async fn glob(
     tools: &FileTools,
+    env: &super::FileEnv<'_>,
     input: &JsonObject,
     cancel: CancellationToken,
-) -> Result<ToolResult, HostError> {
-    match tools.resolve_fs_host(&cancel).await.as_ref() {
+) -> Result<ToolResult, super::FsHostError> {
+    match env.host.as_ref() {
         Some(host) => {
-            host.glob(&tools.cwd, input.clone(), tools.wire_boundary(), cancel)
+            host.glob(env.cwd, input.clone(), env.boundary.clone(), cancel)
                 .await
         }
-        None => op_glob(&tools.fs, &tools.cwd, input, cancel).await,
+        None => op_glob(&tools.fs, env.cwd, input, cancel)
+            .await
+            .map_err(super::FsHostError::Host),
     }
 }
 
@@ -597,15 +608,18 @@ pub(super) async fn op_grep(
 
 pub(super) async fn grep(
     tools: &FileTools,
+    env: &super::FileEnv<'_>,
     input: &JsonObject,
     cancel: CancellationToken,
-) -> Result<ToolResult, HostError> {
-    match tools.resolve_fs_host(&cancel).await.as_ref() {
+) -> Result<ToolResult, super::FsHostError> {
+    match env.host.as_ref() {
         Some(host) => {
-            host.grep(&tools.cwd, input.clone(), tools.wire_boundary(), cancel)
+            host.grep(env.cwd, input.clone(), env.boundary.clone(), cancel)
                 .await
         }
-        None => op_grep(&tools.fs, &tools.cwd, input, cancel).await,
+        None => op_grep(&tools.fs, env.cwd, input, cancel)
+            .await
+            .map_err(super::FsHostError::Host),
     }
 }
 

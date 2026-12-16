@@ -1565,6 +1565,53 @@ impl SessionStore {
             })
             .await
     }
+    pub async fn set_session_environments(
+        &self,
+        session_id: &str,
+        environments: Option<dim_agent_runtime::SessionEnvironmentsConfig>,
+    ) -> Result<()> {
+        let session = session_id.to_owned();
+        let encoded = environments
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|err| AgentError::Storage(err.to_string()))?;
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => {
+                return t
+                    .db
+                    .set_config_json(&session, "environments", encoded.as_ref())
+                    .await;
+            }
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        let encoded_str = encoded
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|err| AgentError::Storage(err.to_string()))?;
+        sqlite
+            .run(move |connection| {
+                let changed = match encoded_str {
+                    Some(json_str) => connection.execute(
+                        "UPDATE agent_sessions SET config = json_set(config, '$.environments', json(?2)) \
+                         WHERE session_id = ?1",
+                        params![&session, json_str],
+                    ),
+                    None => connection.execute(
+                        "UPDATE agent_sessions SET config = json_remove(config, '$.environments') \
+                         WHERE session_id = ?1",
+                        params![&session],
+                    ),
+                }
+                .map_err(error)?;
+                if changed != 1 {
+                    return Err(AgentError::Closed(session));
+                }
+                Ok(())
+            })
+            .await
+    }
     pub async fn grants(&self, session_id: &str) -> Result<Vec<SessionGrant>> {
         let id = session_id.to_owned();
         let sqlite = match &self.backend {

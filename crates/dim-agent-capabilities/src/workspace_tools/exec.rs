@@ -1,8 +1,12 @@
 use super::{
     WorkspaceTools,
     background::{AdoptError, AdoptRequest, BackgroundExec},
+    files::env_offline_result,
 };
 use crate::{
+    environment::{
+        MountTarget, RemoteEnvError, RemotePlatformClient, RemoteShellStatus, resolve_remote_path,
+    },
     host::{HostError, ToolExecutionContext},
     host_platform::{
         HostInfo, HostPlatform, HostPlatformError, ISOLATION_SUMMARY, Os, ShellEdition, ShellKind,
@@ -56,6 +60,10 @@ pub fn definition_for(platform: &HostInfo) -> ToolDefinition {
                 "timeoutMs": {
                     "type": "number",
                     "description": "Optional timeout in milliseconds. Estimate how long this command should be allowed to run. If omitted, the command times out after 300000 ms. Negative values disable the total timeout only when runInBackground is true; foreground negative values use the default timeout."
+                },
+                "env": {
+                    "type": "string",
+                    "description": "Optional execution environment ID when multiple environments are available in this session. Defaults to the session default environment."
                 },
             },
             "required": ["command", "title"]
@@ -1731,11 +1739,29 @@ pub(super) async fn execute(
         Ok(input) => input,
         Err((message, code)) => return Ok(failed(message, code)),
     };
+    let resolved_env = match tools.resolve_env_checked(&call.input, context.env_cwd.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(denied) => return Ok(*denied),
+    };
+    if !resolved_env.target.is_local() {
+        return execute_remote(
+            tools,
+            background,
+            call,
+            context,
+            &input,
+            &resolved_env.target,
+            &resolved_env.cwd,
+            cancel,
+        )
+        .await;
+    }
+    let session_cwd = PathBuf::from(&resolved_env.cwd);
     let platform = &tools.platform;
     let info = &tools.host;
     let cwd = match &input.cwd {
-        Some(value) => resolve_cwd(value, &tools.cwd, Path::new(&info.home), info.os),
-        None => tools.cwd.clone(),
+        Some(value) => resolve_cwd(value, &session_cwd, Path::new(&info.home), info.os),
+        None => session_cwd.clone(),
     };
     let shell = match platform.exec_shell().await {
         ShellStatus::Available(shell) => shell,
@@ -1783,7 +1809,7 @@ pub(super) async fn execute(
                 task_id: host_task_id,
                 command: input.command.clone(),
                 cwd: request.cwd.clone(),
-                workspace: tools.cwd.to_string_lossy().into_owned(),
+                workspace: session_cwd.to_string_lossy().into_owned(),
                 roots: roots
                     .iter()
                     .map(|root| root.to_string_lossy().into_owned())
@@ -2064,6 +2090,7 @@ async fn hand_off(
                 .collect(),
             title: request.title.map(String::from),
             output_path: retained.clone(),
+            env: None,
         })
         .await;
     let task_id = match started {
@@ -2182,6 +2209,366 @@ fn start_failed(reason: &str) -> ToolResult {
         ),
         "background_start_failed",
     )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "remote execution forwards the parsed call, target, and background supervisor"
+)]
+async fn execute_remote(
+    tools: &WorkspaceTools,
+    background: &Arc<BackgroundExec>,
+    call: &ToolCall,
+    context: &ToolExecutionContext,
+    input: &Input,
+    target: &MountTarget,
+    env_cwd: &str,
+    cancel: CancellationToken,
+) -> Result<ToolResult, HostError> {
+    let remote = match RemotePlatformClient::resolve(&tools.ctx, target) {
+        Ok(remote) => remote,
+        Err(_) => return Ok(env_offline_result(target)),
+    };
+    let info = match remote.info().await {
+        Ok(info) => info,
+        Err(RemoteEnvError::Offline { .. }) => return Ok(env_offline_result(target)),
+        Err(RemoteEnvError::Cancelled) => {
+            return Err(HostError::Cancelled("Tool execution cancelled.".into()));
+        }
+        Err(error) => return Ok(failed(error.to_string(), "remote_exec_failed")),
+    };
+    let shell = match info.exec_shell {
+        RemoteShellStatus::Available(shell) => shell,
+        RemoteShellStatus::Unavailable { code, reason } => {
+            return Ok(failed(
+                format!("exec shell is unavailable ({code}) on {target}: {reason}"),
+                "exec_shell_unavailable",
+            ));
+        }
+    };
+    if let Some(marker) = background_marker(&input.command, shell.edition) {
+        let (line, column) = marker.position(&input.command);
+        let token = marker.token;
+        return Ok(failed(
+            format!(
+                "exec manages background tasks; remove shell background markers such as & and set runInBackground to true when the result can be handled later. The {token} at line {line}, column {column} starts a background job."
+            ),
+            "exec_invalid_request",
+        ));
+    }
+    let cwd_text = match &input.cwd {
+        Some(value) => match resolve_remote_path(env_cwd, &info.home, value) {
+            Ok(path) => path,
+            Err(message) => return Ok(failed(message, "exec_invalid_request")),
+        },
+        None => env_cwd.to_owned(),
+    };
+    if let Some(refused) = check_heavy_search(&input.command, &cwd_text, &info.home) {
+        return Ok(refused);
+    }
+    let host_task_id = format!("exec-{}", uuid::Uuid::new_v4());
+    let run_in_background = input.run_in_background && !tools.member;
+    let effective_timeout =
+        (!(input.disable_timeout && run_in_background)).then_some(input.timeout_ms);
+    let output_dir = format!(
+        "{}/.dim/exec/{}",
+        info.home.trim_end_matches('/'),
+        tools.session_id
+    );
+    let request = Call {
+        task_id: host_task_id.clone(),
+        command: &input.command,
+        title: input.title.as_deref(),
+        cwd: cwd_text.clone(),
+        timeout_ms: effective_timeout.map_or(-1, |timeout| timeout as i64),
+    };
+    let spawn = match remote
+        .spawn(&SpawnRequest {
+            task_id: host_task_id.clone(),
+            command: input.command.clone(),
+            cwd: cwd_text,
+            workspace: env_cwd.to_owned(),
+            roots: vec![env_cwd.to_owned()],
+            output_dir,
+            timeout_ms: effective_timeout,
+            confine: SpawnConfine::Settings,
+            program: None,
+            args: Vec::new(),
+            stdin: SpawnStdin::Null,
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Merge,
+            env: Default::default(),
+            remove_env_prefixes: Vec::new(),
+        })
+        .await
+    {
+        Ok(spawn) => spawn,
+        Err(RemoteEnvError::Offline { .. }) => return Ok(env_offline_result(target)),
+        Err(RemoteEnvError::Cancelled) => {
+            return Err(HostError::Cancelled("Tool execution cancelled.".into()));
+        }
+        Err(error) => return Ok(failed(error.to_string(), "remote_exec_failed")),
+    };
+    let output_path = spawn
+        .output_path
+        .unwrap_or_else(|| format!("{host_task_id}.log"));
+    let (mut result, exit) = if run_in_background {
+        hand_off_remote(
+            &remote,
+            target,
+            background,
+            call,
+            context,
+            &request,
+            &spawn.task_id,
+            &output_path,
+            None,
+            true,
+            &cancel,
+        )
+        .await?
+    } else {
+        let timeout = (!tools.member).then_some(DEFAULT_WAIT_TIME.as_millis() as u64);
+        match remote
+            .wait(
+                &WaitRequest {
+                    task_id: spawn.task_id.clone(),
+                    timeout_ms: timeout,
+                },
+                Some(cancel.clone()),
+            )
+            .await
+        {
+            Ok(reply) if reply.status == WaitStatus::Running => {
+                hand_off_remote(
+                    &remote,
+                    target,
+                    background,
+                    call,
+                    context,
+                    &request,
+                    &spawn.task_id,
+                    &output_path,
+                    Some(reply),
+                    false,
+                    &cancel,
+                )
+                .await?
+            }
+            Ok(reply) => finish_remote_foreground(&remote, &request, &spawn.task_id, reply).await,
+            Err(RemoteEnvError::Cancelled) => {
+                let _ = remote.kill(spawn.task_id.clone()).await;
+                let reply = remote
+                    .wait(
+                        &WaitRequest {
+                            task_id: spawn.task_id.clone(),
+                            timeout_ms: None,
+                        },
+                        None,
+                    )
+                    .await
+                    .ok();
+                let _ = remote.settle(spawn.task_id).await;
+                let res = match reply {
+                    Some(reply) => {
+                        let (settled, _) = settled_from_reply(&reply);
+                        ToolResult::error(settled_content(&settled, Some("Command cancelled.")))
+                    }
+                    None => cancelled_result(),
+                };
+                (res, None)
+            }
+            Err(RemoteEnvError::Offline { .. }) => (env_offline_result(target), None),
+            Err(error) => {
+                let _ = remote.kill(spawn.task_id.clone()).await;
+                let _ = remote.settle(spawn.task_id).await;
+                (
+                    failed(format!("exec wait failed: {error}"), "exec_wait_failed"),
+                    None,
+                )
+            }
+        }
+    };
+    if let Some(fields) = result.structured_content.as_mut() {
+        fields.insert("env".into(), target.as_str().into());
+    }
+    Ok(ran(result, request.command, exit))
+}
+
+async fn finish_remote_foreground(
+    remote: &RemotePlatformClient,
+    request: &Call<'_>,
+    host_task_id: &str,
+    reply: WaitReply,
+) -> (ToolResult, Option<CommandExit>) {
+    let (settled, exit) = settled_from_reply(&reply);
+    let _ = remote.settle(host_task_id.to_owned()).await;
+    let completed = reply.status == WaitStatus::Exited
+        && exit.as_ref().is_some_and(CommandExit::success)
+        && settled.failure.is_none();
+    if let Some(TaskFailure::OutputWriteFailed { message }) = &settled.failure {
+        let note = format!("exec output offload failed: {message}");
+        let mut result = failed(note.clone(), "exec_output_offload_failed");
+        result.content = ToolContent::Text(settled_content(&settled, Some(&note)));
+        return (result, None);
+    }
+    if reply.status == WaitStatus::Cancelled {
+        return (
+            ToolResult::error(settled_content(&settled, Some("Command cancelled."))),
+            None,
+        );
+    }
+    if reply.status == WaitStatus::TimedOut {
+        let mut fields = json!({
+            "type": "finished",
+            "status": "timed_out",
+            "outputBytes": settled.output_bytes,
+            "outputTruncated": settled.truncated,
+            "wallTimeMs": reply.duration_ms,
+            "timeoutMs": request.timeout_ms,
+            "timedOut": true,
+        });
+        if let Some(path) = &settled.output_path {
+            fields["outputPath"] = path.clone().into();
+        }
+        return (
+            ToolResult {
+                structured_content: Some(request.structured(fields)),
+                ..ToolResult::error(settled_content(&settled, Some("Command timed out.")))
+            },
+            None,
+        );
+    }
+    let note = (!completed).then(|| {
+        let base = match &exit {
+            Some(exit) => exit_failure_summary(exit),
+            None => settled.failure.as_ref().map_or_else(
+                || "Command failed without an exit code.".to_owned(),
+                ToString::to_string,
+            ),
+        };
+        match &reply.failure_note {
+            Some(hint) => format!("{base}\n\n{hint}"),
+            None => base,
+        }
+    });
+    let mut fields = object(json!({
+        "type": "finished",
+        "status": if completed { "completed" } else { "failed" },
+        "outputBytes": settled.output_bytes,
+        "outputTruncated": settled.truncated,
+        "wallTimeMs": reply.duration_ms,
+        "timeoutMs": request.timeout_ms,
+    }));
+    if let Some(path) = &settled.output_path {
+        fields.insert("outputPath".into(), path.clone().into());
+    }
+    insert_exit(&mut fields, exit.as_ref());
+    (
+        ToolResult {
+            content: ToolContent::Text(settled_content(&settled, note.as_deref())),
+            is_error: (!completed).then_some(true),
+            structured_content: Some(request.structured(Value::Object(fields))),
+            ..ToolResult::default()
+        },
+        exit,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one parameter per input a remote handoff carries"
+)]
+async fn hand_off_remote(
+    remote: &RemotePlatformClient,
+    target: &MountTarget,
+    background: &Arc<BackgroundExec>,
+    call: &ToolCall,
+    context: &ToolExecutionContext,
+    request: &Call<'_>,
+    host_task_id: &str,
+    output_path: &str,
+    reply: Option<WaitReply>,
+    immediate: bool,
+    cancel: &CancellationToken,
+) -> Result<(ToolResult, Option<CommandExit>), HostError> {
+    let retained = match remote.retain_output(host_task_id.to_owned()).await {
+        Ok(path) => path.output_path,
+        Err(error) => {
+            let _ = remote.kill(host_task_id.to_owned()).await;
+            let _ = remote.settle(host_task_id.to_owned()).await;
+            return Ok((offload_failed(&error.to_string()), None));
+        }
+    };
+    if cancel.is_cancelled() {
+        let _ = remote.kill(host_task_id.to_owned()).await;
+        let _ = remote.settle(host_task_id.to_owned()).await;
+        return Ok((cancelled_result(), None));
+    }
+    let started = background
+        .adopt(AdoptRequest {
+            turn_id: context.turn_id.clone(),
+            request_id: context.request_id.clone(),
+            call_id: call.id.clone(),
+            task_id: request.task_id.clone(),
+            host_task_id: host_task_id.to_owned(),
+            description: request
+                .command
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(DESCRIPTION_CHARS)
+                .collect(),
+            title: request.title.map(String::from),
+            output_path: retained.clone(),
+            env: Some(target.as_str().to_owned()),
+        })
+        .await;
+    let task_id = match started {
+        Ok(task_id) => task_id,
+        Err(AdoptError::Closing) => {
+            return Ok((start_failed("the branch is closing"), None));
+        }
+        Err(AdoptError::Timeline { reason }) => {
+            return Ok((start_failed(&reason), None));
+        }
+    };
+    let preview = match remote.tail(host_task_id.to_owned()).await {
+        Ok(tail) => tail.text,
+        Err(_) => reply
+            .as_ref()
+            .map(|reply| reply.preview.clone())
+            .unwrap_or_default(),
+    };
+    let wall = reply.as_ref().map(|reply| reply.duration_ms).unwrap_or(0);
+    let mut structured = request.structured(json!({
+        "type": "running",
+        "status": "running",
+        "outputPath": retained,
+        "wallTimeMs": wall,
+        "timeoutMs": request.timeout_ms,
+        "notification": "completion-will-be-sent",
+        "env": target.as_str(),
+    }));
+    structured.insert("taskId".into(), task_id.clone().into());
+    structured.insert("chunkId".into(), task_id.clone().into());
+    let reason = if immediate {
+        structured.insert("runInBackground".into(), true.into());
+        "Command started in background.".to_owned()
+    } else {
+        format!(
+            "Command still running after {}ms.",
+            DEFAULT_WAIT_TIME.as_millis()
+        )
+    };
+    Ok((
+        ToolResult {
+            structured_content: Some(structured),
+            ..ToolResult::text(running_content(&reason, &task_id, output_path, &preview))
+        },
+        None,
+    ))
 }
 
 #[cfg(test)]

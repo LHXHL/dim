@@ -1,17 +1,35 @@
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use dim_agent_runtime::{SessionConfig, SessionEnvEntry, SessionEnvironmentsConfig};
+use dim_agent_types::ToolResult;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key};
-use rutis_bridge::session::{HostDispatch, host_key, host_key_in};
+use rutis_bridge::session::{
+    Error as SessionError, HostDispatch, Value as SessionValue, call_service, host_key,
+    host_key_in, settle,
+};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
-use crate::host_platform::Os;
+use crate::file_storage::{
+    MentionsReply, MentionsRequest, ReadReply, ReadRequest, WorkspaceEditRequest,
+    WorkspaceResolveReply, WorkspaceResolveRequest, WorkspaceToolRequest, WorkspaceWriteRequest,
+};
+use crate::host_platform::command::OutputTail;
+use crate::host_platform::{
+    ExecShellRuntime, HostPlatformError, Os, OutputPageReply, OutputPathReply, OutputRequest,
+    ShellRequest, ShellWrite, SpawnReply, SpawnRequest, TaskRequest, WaitReply, WaitRequest,
+};
+use crate::workspace_tools::files::{WorkspaceReadReply, WorkspaceWriteReply};
 
 pub const LOCAL_TARGET: &str = "local";
 pub const SERVICE_FS_HOST: &str = "fsHost";
 pub const SERVICE_HOST_PLATFORM: &str = "hostPlatform";
 pub const ENV_MANIFEST_PREFIX: &str = "env@";
 const MAX_TARGET_LEN: usize = 64;
+const REMOTE_DESCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MountTargetError {
@@ -212,4 +230,729 @@ pub fn provide_targeted_marked_service<T: Send + Sync + 'static>(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SessionEnvError {
+    #[error("environment `{target}` is not allowed in this session")]
+    NotAllowed { target: String },
+    #[error("environment `{target}` is offline")]
+    Offline { target: String },
+    #[error("cannot remove the last environment from a session")]
+    LastEnvironment,
+    #[error("invalid environment configuration: {message}")]
+    Invalid { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEnvSnapshot {
+    pub envs: BTreeMap<MountTarget, SessionEnvEntry>,
+    pub default_env: MountTarget,
+    pub version: u64,
+}
+
+impl SessionEnvSnapshot {
+    pub fn is_local_only(&self) -> bool {
+        self.envs.len() == 1 && self.envs.contains_key(&MountTarget::Local)
+    }
+
+    pub fn to_config(&self) -> SessionEnvironmentsConfig {
+        SessionEnvironmentsConfig {
+            envs: self
+                .envs
+                .iter()
+                .map(|(target, entry)| (target.as_str().to_owned(), entry.clone()))
+                .collect(),
+            default_env: self.default_env.as_str().to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSessionEnv {
+    pub target: MountTarget,
+    pub cwd: String,
+}
+
+struct SessionEnvState {
+    envs: BTreeMap<MountTarget, SessionEnvEntry>,
+    default_env: MountTarget,
+    version: u64,
+    invalid: Option<String>,
+}
+
+pub struct SessionEnvironments {
+    state: Mutex<SessionEnvState>,
+}
+
+impl SessionEnvironments {
+    pub fn from_config(config: &SessionConfig) -> Self {
+        if let Some(configured) = &config.environments {
+            return match parse_session_env_config(configured) {
+                Ok((envs, default_env)) => Self {
+                    state: Mutex::new(SessionEnvState {
+                        envs,
+                        default_env,
+                        version: 0,
+                        invalid: None,
+                    }),
+                },
+                Err(error) => Self {
+                    state: Mutex::new(SessionEnvState {
+                        envs: BTreeMap::new(),
+                        default_env: MountTarget::Local,
+                        version: 0,
+                        invalid: Some(error.to_string()),
+                    }),
+                },
+            };
+        }
+        let mut envs = BTreeMap::new();
+        envs.insert(
+            MountTarget::Local,
+            SessionEnvEntry {
+                cwd: config.cwd.clone(),
+            },
+        );
+        Self {
+            state: Mutex::new(SessionEnvState {
+                envs,
+                default_env: MountTarget::Local,
+                version: 0,
+                invalid: None,
+            }),
+        }
+    }
+
+    fn render_state(state: &SessionEnvState) -> SessionEnvironmentsState {
+        SessionEnvironmentsState {
+            envs: state
+                .envs
+                .iter()
+                .map(|(target, entry)| (target.as_str().to_owned(), entry.clone()))
+                .collect(),
+            default_env: state.default_env.as_str().to_owned(),
+            version: state.version,
+            invalid: state.invalid.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEnvironmentsState {
+    pub envs: BTreeMap<String, SessionEnvEntry>,
+    pub default_env: String,
+    pub version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid: Option<String>,
+}
+
+impl SessionEnvironmentsState {
+    pub fn snapshot(&self) -> SessionEnvSnapshot {
+        let envs: BTreeMap<MountTarget, SessionEnvEntry> = self
+            .envs
+            .iter()
+            .filter_map(|(target, entry)| {
+                MountTarget::parse(target)
+                    .ok()
+                    .map(|parsed| (parsed, entry.clone()))
+            })
+            .collect();
+        let default_env = MountTarget::parse(&self.default_env).unwrap_or(MountTarget::Local);
+        SessionEnvSnapshot {
+            envs,
+            default_env,
+            version: self.version,
+        }
+    }
+
+    pub fn resolve(&self, requested: Option<&str>) -> Result<ResolvedSessionEnv, SessionEnvError> {
+        if let Some(message) = &self.invalid {
+            return Err(SessionEnvError::Invalid {
+                message: message.clone(),
+            });
+        }
+        let target = match requested {
+            None => MountTarget::parse(&self.default_env).unwrap_or(MountTarget::Local),
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(SessionEnvError::NotAllowed {
+                        target: raw.to_owned(),
+                    });
+                }
+                MountTarget::parse(trimmed).map_err(|_| SessionEnvError::NotAllowed {
+                    target: raw.to_owned(),
+                })?
+            }
+        };
+        let Some(entry) = self.envs.get(target.as_str()) else {
+            return Err(SessionEnvError::NotAllowed {
+                target: target.as_str().to_owned(),
+            });
+        };
+        Ok(ResolvedSessionEnv {
+            target,
+            cwd: entry.cwd.clone(),
+        })
+    }
+}
+
+#[rutis::service]
+impl SessionEnvironments {
+    pub fn get(&self) -> SessionEnvironmentsState {
+        let state = self.state.lock().expect("session environments");
+        Self::render_state(&state)
+    }
+
+    pub fn set(
+        &self,
+        config: SessionEnvironmentsConfig,
+    ) -> Result<SessionEnvironmentsState, SessionEnvError> {
+        let (envs, default_env) = parse_session_env_config(&config)?;
+        let mut state = self.state.lock().expect("session environments");
+        state.envs = envs;
+        state.default_env = default_env;
+        state.version += 1;
+        state.invalid = None;
+        Ok(Self::render_state(&state))
+    }
+}
+
+pub fn parse_session_env_config(
+    config: &SessionEnvironmentsConfig,
+) -> Result<(BTreeMap<MountTarget, SessionEnvEntry>, MountTarget), SessionEnvError> {
+    if config.envs.is_empty() {
+        return Err(SessionEnvError::Invalid {
+            message: "environments.envs must not be empty".into(),
+        });
+    }
+    let mut parsed = BTreeMap::new();
+    for (raw_target, entry) in &config.envs {
+        let target = MountTarget::parse(raw_target).map_err(|error| SessionEnvError::Invalid {
+            message: error.to_string(),
+        })?;
+        let cwd = entry.cwd.trim();
+        if cwd.is_empty() {
+            return Err(SessionEnvError::Invalid {
+                message: format!("cwd for environment `{target}` must not be empty"),
+            });
+        }
+        parsed.insert(
+            target,
+            SessionEnvEntry {
+                cwd: cwd.to_owned(),
+            },
+        );
+    }
+    let default_env =
+        MountTarget::parse(&config.default_env).map_err(|error| SessionEnvError::Invalid {
+            message: error.to_string(),
+        })?;
+    if !parsed.contains_key(&default_env) {
+        return Err(SessionEnvError::Invalid {
+            message: format!("defaultEnv `{default_env}` must be present in envs"),
+        });
+    }
+    Ok((parsed, default_env))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum RemoteShellStatus {
+    Available(ExecShellRuntime),
+    Unavailable { code: String, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHostInfo {
+    pub os: Os,
+    pub arch: String,
+    pub home: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    pub exec_root: String,
+    #[serde(default)]
+    pub platform_roots: Vec<String>,
+    pub exec_shell: RemoteShellStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RemoteEnvError {
+    #[error("environment `{target}` is offline")]
+    Offline { target: MountTarget },
+    #[error("remote call {service}@{target}.{method} failed: {message}")]
+    CallFailed {
+        target: MountTarget,
+        service: &'static str,
+        method: &'static str,
+        message: String,
+    },
+    #[error("remote operation cancelled")]
+    Cancelled,
+}
+
+#[derive(Clone)]
+pub enum EnvMountIdentity {
+    Local,
+    Remote {
+        fs_host: Arc<dyn HostDispatch>,
+        host_platform: Arc<dyn HostDispatch>,
+        manifest: Arc<dyn HostDispatch>,
+    },
+}
+
+impl EnvMountIdentity {
+    pub fn matches(&self, root: &Ctx, target: &MountTarget) -> bool {
+        match (self, target) {
+            (Self::Local, MountTarget::Local) => true,
+            (
+                Self::Remote {
+                    fs_host,
+                    host_platform,
+                    manifest,
+                },
+                MountTarget::Remote(_),
+            ) => {
+                let root = root.root_ctx();
+                let cur_fs = root
+                    .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_FS_HOST)));
+                let cur_platform = root.get_at::<dyn HostDispatch>(&host_key(
+                    &target.service_name(SERVICE_HOST_PLATFORM),
+                ));
+                let cur_manifest =
+                    root.get_at::<dyn HostDispatch>(&host_key(&target.manifest_name()));
+                matches!(
+                    (cur_fs, cur_platform, cur_manifest),
+                    (Some(a), Some(b), Some(c))
+                        if Arc::ptr_eq(fs_host, &a)
+                            && Arc::ptr_eq(host_platform, &b)
+                            && Arc::ptr_eq(manifest, &c)
+                )
+            }
+            _ => false,
+        }
+    }
+}
+
+pub fn env_mount_identity(root: &Ctx, target: &MountTarget) -> Option<EnvMountIdentity> {
+    if target.is_local() {
+        return Some(EnvMountIdentity::Local);
+    }
+    let root = root.root_ctx();
+    let fs_host =
+        root.get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_FS_HOST)))?;
+    let host_platform =
+        root.get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_HOST_PLATFORM)))?;
+    let manifest = root.get_at::<dyn HostDispatch>(&host_key(&target.manifest_name()))?;
+    Some(EnvMountIdentity::Remote {
+        fs_host,
+        host_platform,
+        manifest,
+    })
+}
+
+pub fn env_online(root: &Ctx, target: &MountTarget) -> bool {
+    if target.is_local() {
+        let root = root.root_ctx();
+        let has_fs = root
+            .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_FS_HOST)))
+            .is_some();
+        let has_platform = root
+            .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_HOST_PLATFORM)))
+            .is_some();
+        return has_fs && has_platform;
+    }
+    env_mount_identity(root, target).is_some()
+}
+
+pub async fn describe_env(root: &Ctx, target: &MountTarget) -> Option<EnvironmentManifest> {
+    let root = root.root_ctx();
+    let name = target.manifest_name();
+    root.get_at::<dyn HostDispatch>(&host_key(&name))?;
+    tokio::time::timeout(
+        REMOTE_DESCRIBE_TIMEOUT,
+        call_service::<EnvironmentManifest>(&root, &name, "describe", ()),
+    )
+    .await
+    .ok()?
+    .ok()
+}
+
+pub fn resolve_remote_path(cwd: &str, home: &str, input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("path must not be empty".into());
+    }
+    if trimmed.contains('\0') {
+        return Err("path must not contain NUL bytes".into());
+    }
+    let expanded = if trimmed == "~" {
+        home.to_owned()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        format!("{}/{}", home.trim_end_matches('/'), rest)
+    } else if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("{}/{}", cwd.trim_end_matches('/'), trimmed)
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in expanded.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    Ok(format!("/{}", parts.join("/")))
+}
+
+fn cancel_callback(cancel: CancellationToken) -> SessionValue {
+    SessionValue::callback(move |_| {
+        let cancel = cancel.clone();
+        Ok(SessionValue::future(async move {
+            cancel.cancelled().await;
+            Ok(SessionValue::from(serde_json::Value::Null))
+        }))
+    })
+}
+
+fn never_cancel_callback() -> SessionValue {
+    SessionValue::callback(move |_| {
+        Ok(SessionValue::future(std::future::pending::<
+            Result<SessionValue, SessionError>,
+        >()))
+    })
+}
+
+fn map_session_error(
+    target: &MountTarget,
+    service: &'static str,
+    method: &'static str,
+    error: SessionError,
+) -> RemoteEnvError {
+    if error.code() == Some("cancelled") {
+        return RemoteEnvError::Cancelled;
+    }
+    if matches!(
+        error.code(),
+        Some("closed" | "disconnected" | "unavailable")
+    ) {
+        return RemoteEnvError::Offline {
+            target: target.clone(),
+        };
+    }
+    RemoteEnvError::CallFailed {
+        target: target.clone(),
+        service,
+        method,
+        message: error.to_string(),
+    }
+}
+
+#[derive(Clone)]
+pub struct RemoteFsClient {
+    target: MountTarget,
+    dispatch: Arc<dyn HostDispatch>,
+}
+
+impl RemoteFsClient {
+    pub fn resolve(ctx: &Ctx, target: &MountTarget) -> Result<Self, RemoteEnvError> {
+        let root = ctx.root_ctx();
+        let dispatch = root
+            .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_FS_HOST)))
+            .ok_or_else(|| RemoteEnvError::Offline {
+                target: target.clone(),
+            })?;
+        Ok(Self {
+            target: target.clone(),
+            dispatch,
+        })
+    }
+
+    pub fn target(&self) -> &MountTarget {
+        &self.target
+    }
+
+    pub fn same_dispatch(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.dispatch, &other.dispatch)
+    }
+
+    async fn call<Req: Serialize, Res: serde::de::DeserializeOwned>(
+        &self,
+        method: &'static str,
+        request: &Req,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Res, RemoteEnvError> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(RemoteEnvError::Cancelled);
+        }
+        let value = serde_json::to_value(request).map_err(|error| RemoteEnvError::CallFailed {
+            target: self.target.clone(),
+            service: SERVICE_FS_HOST,
+            method,
+            message: error.to_string(),
+        })?;
+        let reply = self
+            .dispatch
+            .invoke(method, SessionValue::List(vec![value.into()]))
+            .map_err(|error| map_session_error(&self.target, SERVICE_FS_HOST, method, error))?;
+        let settled = match cancel {
+            Some(token) => tokio::select! {
+                settled = settle(reply) => settled,
+                _ = token.cancelled() => return Err(RemoteEnvError::Cancelled),
+            },
+            None => settle(reply).await,
+        }
+        .map_err(|error| map_session_error(&self.target, SERVICE_FS_HOST, method, error))?;
+        let json = settled
+            .json()
+            .map_err(|error| map_session_error(&self.target, SERVICE_FS_HOST, method, error))?;
+        serde_json::from_value(json).map_err(|error| RemoteEnvError::CallFailed {
+            target: self.target.clone(),
+            service: SERVICE_FS_HOST,
+            method,
+            message: error.to_string(),
+        })
+    }
+
+    pub async fn read(&self, path: String) -> Result<ReadReply, RemoteEnvError> {
+        self.call(
+            "read",
+            &ReadRequest {
+                path,
+                offset: None,
+                length: None,
+            },
+            None,
+        )
+        .await
+    }
+
+    pub async fn workspace_resolve(
+        &self,
+        request: &WorkspaceResolveRequest,
+        cancel: &CancellationToken,
+    ) -> Result<WorkspaceResolveReply, RemoteEnvError> {
+        self.call("resolve", request, Some(cancel)).await
+    }
+
+    pub async fn workspace_read(
+        &self,
+        request: &WorkspaceToolRequest,
+        cancel: &CancellationToken,
+    ) -> Result<WorkspaceReadReply, RemoteEnvError> {
+        self.call("workspaceRead", request, Some(cancel)).await
+    }
+
+    pub async fn workspace_write(
+        &self,
+        request: &WorkspaceWriteRequest,
+        cancel: &CancellationToken,
+    ) -> Result<WorkspaceWriteReply, RemoteEnvError> {
+        self.call("workspaceWrite", request, Some(cancel)).await
+    }
+
+    pub async fn workspace_edit(
+        &self,
+        request: &WorkspaceEditRequest,
+        cancel: &CancellationToken,
+    ) -> Result<WorkspaceWriteReply, RemoteEnvError> {
+        self.call("edit", request, Some(cancel)).await
+    }
+
+    pub async fn workspace_glob(
+        &self,
+        request: &WorkspaceToolRequest,
+        cancel: &CancellationToken,
+    ) -> Result<ToolResult, RemoteEnvError> {
+        self.call("glob", request, Some(cancel)).await
+    }
+
+    pub async fn workspace_grep(
+        &self,
+        request: &WorkspaceToolRequest,
+        cancel: &CancellationToken,
+    ) -> Result<ToolResult, RemoteEnvError> {
+        self.call("grep", request, Some(cancel)).await
+    }
+
+    pub async fn workspace_mentions(
+        &self,
+        request: &MentionsRequest,
+        cancel: &CancellationToken,
+    ) -> Result<MentionsReply, RemoteEnvError> {
+        self.call("mentions", request, Some(cancel)).await
+    }
+}
+
+#[derive(Clone)]
+pub struct RemotePlatformClient {
+    target: MountTarget,
+    dispatch: Arc<dyn HostDispatch>,
+}
+
+impl RemotePlatformClient {
+    pub fn resolve(ctx: &Ctx, target: &MountTarget) -> Result<Self, RemoteEnvError> {
+        let root = ctx.root_ctx();
+        let dispatch = root
+            .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_HOST_PLATFORM)))
+            .ok_or_else(|| RemoteEnvError::Offline {
+                target: target.clone(),
+            })?;
+        Ok(Self {
+            target: target.clone(),
+            dispatch,
+        })
+    }
+
+    pub fn target(&self) -> &MountTarget {
+        &self.target
+    }
+
+    pub fn same_dispatch(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.dispatch, &other.dispatch)
+    }
+
+    async fn call_raw(
+        &self,
+        method: &'static str,
+        args: Vec<SessionValue>,
+    ) -> Result<serde_json::Value, RemoteEnvError> {
+        let reply = self
+            .dispatch
+            .invoke(method, SessionValue::List(args))
+            .map_err(|error| {
+                map_session_error(&self.target, SERVICE_HOST_PLATFORM, method, error)
+            })?;
+        let settled = settle(reply).await.map_err(|error| {
+            map_session_error(&self.target, SERVICE_HOST_PLATFORM, method, error)
+        })?;
+        settled
+            .json()
+            .map_err(|error| map_session_error(&self.target, SERVICE_HOST_PLATFORM, method, error))
+    }
+
+    fn serialize_arg<T: Serialize>(
+        &self,
+        method: &'static str,
+        value: &T,
+    ) -> Result<SessionValue, RemoteEnvError> {
+        serde_json::to_value(value)
+            .map(Into::into)
+            .map_err(|error| RemoteEnvError::CallFailed {
+                target: self.target.clone(),
+                service: SERVICE_HOST_PLATFORM,
+                method,
+                message: error.to_string(),
+            })
+    }
+
+    fn deserialize_reply<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &'static str,
+        value: serde_json::Value,
+    ) -> Result<T, RemoteEnvError> {
+        serde_json::from_value(value).map_err(|error| RemoteEnvError::CallFailed {
+            target: self.target.clone(),
+            service: SERVICE_HOST_PLATFORM,
+            method,
+            message: error.to_string(),
+        })
+    }
+
+    pub async fn info(&self) -> Result<RemoteHostInfo, RemoteEnvError> {
+        let value = self.call_raw("info", Vec::new()).await?;
+        self.deserialize_reply("info", value)
+    }
+
+    pub async fn exec_shell(&self) -> Result<RemoteShellStatus, RemoteEnvError> {
+        let value = self.call_raw("execShell", Vec::new()).await?;
+        self.deserialize_reply("execShell", value)
+    }
+
+    pub async fn persistent_shell(&self) -> Result<RemoteShellStatus, RemoteEnvError> {
+        let value = self.call_raw("persistentShell", Vec::new()).await?;
+        self.deserialize_reply("persistentShell", value)
+    }
+
+    pub async fn spawn(&self, request: &SpawnRequest) -> Result<SpawnReply, RemoteEnvError> {
+        let arg = self.serialize_arg("spawn", request)?;
+        let value = self
+            .call_raw("spawn", vec![arg, never_cancel_callback()])
+            .await?;
+        self.deserialize_reply("spawn", value)
+    }
+
+    pub async fn wait(
+        &self,
+        request: &WaitRequest,
+        cancel: Option<CancellationToken>,
+    ) -> Result<WaitReply, RemoteEnvError> {
+        let arg = self.serialize_arg("wait", request)?;
+        let cb = match cancel {
+            Some(token) => cancel_callback(token),
+            None => never_cancel_callback(),
+        };
+        let value = self.call_raw("wait", vec![arg, cb]).await?;
+        self.deserialize_reply("wait", value)
+    }
+
+    pub async fn kill(&self, task_id: String) -> Result<(), RemoteEnvError> {
+        let arg = self.serialize_arg("kill", &TaskRequest { task_id })?;
+        let _ = self.call_raw("kill", vec![arg]).await?;
+        Ok(())
+    }
+
+    pub async fn settle(&self, task_id: String) -> Result<(), RemoteEnvError> {
+        let arg = self.serialize_arg("settle", &TaskRequest { task_id })?;
+        let _ = self.call_raw("settle", vec![arg]).await?;
+        Ok(())
+    }
+
+    pub async fn output(&self, request: &OutputRequest) -> Result<OutputPageReply, RemoteEnvError> {
+        let arg = self.serialize_arg("output", request)?;
+        let value = self.call_raw("output", vec![arg]).await?;
+        self.deserialize_reply("output", value)
+    }
+
+    pub async fn shell(&self, request: &ShellRequest) -> Result<SpawnReply, RemoteEnvError> {
+        let arg = self.serialize_arg("shell", request)?;
+        let value = self.call_raw("shell", vec![arg]).await?;
+        self.deserialize_reply("shell", value)
+    }
+
+    pub async fn write(&self, request: &ShellWrite) -> Result<(), RemoteEnvError> {
+        let arg = self.serialize_arg("write", request)?;
+        let _ = self.call_raw("write", vec![arg]).await?;
+        Ok(())
+    }
+
+    pub async fn tail(&self, task_id: String) -> Result<OutputTail, RemoteEnvError> {
+        let arg = self.serialize_arg("tail", &TaskRequest { task_id })?;
+        let value = self.call_raw("tail", vec![arg]).await?;
+        self.deserialize_reply("tail", value)
+    }
+
+    pub async fn retain_output(&self, task_id: String) -> Result<OutputPathReply, RemoteEnvError> {
+        let arg = self.serialize_arg("retainOutput", &TaskRequest { task_id })?;
+        let value = self.call_raw("retainOutput", vec![arg]).await?;
+        self.deserialize_reply("retainOutput", value)
+    }
+}
+
+pub fn remote_error_to_platform_error(error: RemoteEnvError) -> HostPlatformError {
+    match error {
+        RemoteEnvError::Cancelled => HostPlatformError::Cancelled,
+        RemoteEnvError::Offline { target } => {
+            HostPlatformError::Failed(format!("environment `{target}` is offline"))
+        }
+        RemoteEnvError::CallFailed { message, .. } => HostPlatformError::Failed(message),
+    }
 }

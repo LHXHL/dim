@@ -2384,6 +2384,7 @@ async fn a_failed_exec_started_commit_releases_its_session_hold() {
                 .join("failed.log")
                 .to_string_lossy()
                 .into_owned(),
+            env: None,
         })
         .await
         .unwrap_err();

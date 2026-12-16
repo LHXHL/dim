@@ -115,6 +115,34 @@ export interface EnvManifestService {
   describe(): Promise<EnvironmentManifest>
 }
 
+export type SessionEnvEntry = {
+  cwd: string
+}
+
+export type SessionEnvironmentsState = {
+  envs: Record<string, SessionEnvEntry>
+  defaultEnv: string
+  version: number | bigint
+  invalid?: string | null
+}
+
+export type SessionEnvironmentsConfig = {
+  envs: Record<string, SessionEnvEntry>
+  defaultEnv: string
+}
+
+export type SessionEnvError =
+  | { code: "not_allowed"; target: string }
+  | { code: "offline"; target: string }
+  | { code: "last_environment" }
+  | { code: "invalid"; message: string }
+
+export interface SessionEnvironments {
+  get(): Promise<SessionEnvironmentsState>
+  /** @throws {SessionEnvErrorThrown} */
+  set(config: SessionEnvironmentsConfig): Promise<SessionEnvironmentsState>
+}
+
 export type SessionPresenceRequest = {
   sessionId: string
 }
@@ -405,6 +433,7 @@ export type ToolExecutionContext = {
   turnId: string
   requestId: string
   branchId: string
+  envCwd?: string | null
 }
 
 export type SchemaType = "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
@@ -1638,6 +1667,8 @@ export type ShellCommandRequest = {
   context: CallContext
   timeoutMs: number | bigint
   runInBackground: boolean
+  env?: string | null
+  expectedCwd?: string | null
 }
 
 export type ShellCommandError = {
@@ -2064,6 +2095,7 @@ export type AdoptRequest = {
   description: string
   title?: string | null
   outputPath: string
+  env?: string | null
 }
 
 export type AdoptError = "closing" | { timeline: { reason: string } }
@@ -3544,6 +3576,8 @@ export interface SessionStore {
   /** @throws {AgentErrorThrown} */
   setSessionLanguage(sessionId: string, language?: ReplyLanguage | null): Promise<void>
   /** @throws {AgentErrorThrown} */
+  setSessionEnvironments(sessionId: string, environments?: SessionEnvironmentsConfig | null): Promise<void>
+  /** @throws {AgentErrorThrown} */
   grants(sessionId: string): Promise<SessionGrant[]>
   /** @throws {AgentErrorThrown} */
   creationRecord(sessionId: string): Promise<[SessionOrigin, string | null]>
@@ -4334,6 +4368,9 @@ export type RouteErrorThrown = RustError<"RouteError", "noSession" | "sessionClo
 /** What a method returning `Err(SchedulerError)` throws. */
 export type SchedulerErrorThrown = RustError<"SchedulerError", "schedule_invalid" | "schedule_not_found" | "schedule_conflict" | "invalid_data" | "invalid_params" | "loop_invalid" | "loop_limit" | "loop_not_found" | "session_closed" | "service_reloading" | "service_unavailable" | "io" | "unsynced" | "storage" | "cancelled", SchedulerError>
 
+/** What a method returning `Err(SessionEnvError)` throws. */
+export type SessionEnvErrorThrown = RustError<"SessionEnvError", "not_allowed" | "offline" | "last_environment" | "invalid", SessionEnvError>
+
 /** What a method returning `Err(SessionFault)` throws. */
 export type SessionFaultThrown = RustError<"SessionFault", "invalidInput" | "inputBlocked" | "closed" | "unknownBranch" | "branchEnded" | "branchRefused" | "storage" | "publicationUnknown" | "build" | "cancelled" | "reloading" | "ambiguousSubmission" | "partialSubmission" | "fault" | "framework" | "multiple", SessionFault>
 
@@ -4400,6 +4437,7 @@ export interface Services {
   approval: Approval
   contextPreparation: ContextPreparation
   envManifest: EnvManifestService
+  sessionEnvironments: SessionEnvironments
   connection: Connection
   executionSettings: ExecutionSettings
   worktreeAssociations: WorktreeAssociations
@@ -4498,6 +4536,7 @@ export type SessionFaces = {
   permissionRules: Omit<PermissionRules, 'rules'>
   promptSources: Omit<PromptSources, 'load' | 'register'>
   questions: Questions
+  sessionEnvironments: SessionEnvironments
   sessionLanguage: SessionLanguage
   sessionLoader: SessionLoader
   timelineStore: Omit<TimelineStoreFace, 'commits'>

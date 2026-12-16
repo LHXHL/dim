@@ -524,6 +524,7 @@ async fn sandbox_settings_redacts_api_key_and_mounts_e2b_remote_environment() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(15),
+            owner_session: None,
         })
         .await
         .expect("connect e2b environment");
@@ -687,6 +688,7 @@ async fn aborted_connect_cleans_up_sandbox_and_allows_same_name_reconnect_and_sh
                 endpoint_binary: None,
                 remote_binary_path: None,
                 ready_timeout_seconds: Some(15),
+                owner_session: None,
             })
             .await
     });
@@ -732,6 +734,7 @@ async fn aborted_connect_cleans_up_sandbox_and_allows_same_name_reconnect_and_sh
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(15),
+            owner_session: None,
         })
         .await
         .expect("same-name reconnect after abort must succeed");
@@ -803,6 +806,7 @@ async fn validates_renew_and_ready_timeouts_and_runs_automatic_renewal() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(15),
+            owner_session: None,
         })
         .await
         .expect_err("timeoutSeconds=60 with default renewIntervalSeconds=180 must be rejected");
@@ -837,6 +841,7 @@ async fn validates_renew_and_ready_timeouts_and_runs_automatic_renewal() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(15),
+            owner_session: None,
         })
         .await
         .expect_err("request timeoutSeconds=60 below renewIntervalSeconds=180 must be rejected");
@@ -855,6 +860,7 @@ async fn validates_renew_and_ready_timeouts_and_runs_automatic_renewal() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(u64::MAX),
+            owner_session: None,
         })
         .await
         .expect_err("u64::MAX readyTimeoutSeconds must return InvalidArgument without panic");
@@ -873,6 +879,7 @@ async fn validates_renew_and_ready_timeouts_and_runs_automatic_renewal() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(0),
+            owner_session: None,
         })
         .await
         .expect_err("0 readyTimeoutSeconds must return InvalidArgument");
@@ -911,6 +918,7 @@ async fn validates_renew_and_ready_timeouts_and_runs_automatic_renewal() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(1),
+            owner_session: None,
         })
         .await
         .expect_err("normal short readyTimeoutSeconds must time out");
@@ -929,6 +937,7 @@ async fn validates_renew_and_ready_timeouts_and_runs_automatic_renewal() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(15),
+            owner_session: None,
         })
         .await
         .expect("connect with automatic renewal enabled");
@@ -1013,6 +1022,7 @@ async fn cancelled_rollback_and_disconnect_finish_cleaning_and_reconnect() {
                 endpoint_binary: None,
                 remote_binary_path: None,
                 ready_timeout_seconds: Some(1),
+                owner_session: None,
             })
             .await
     });
@@ -1042,6 +1052,7 @@ async fn cancelled_rollback_and_disconnect_finish_cleaning_and_reconnect() {
                 endpoint_binary: None,
                 remote_binary_path: None,
                 ready_timeout_seconds: Some(15),
+                owner_session: None,
             })
             .await
     });
@@ -1089,6 +1100,7 @@ async fn cancelled_rollback_and_disconnect_finish_cleaning_and_reconnect() {
                 endpoint_binary: None,
                 remote_binary_path: None,
                 ready_timeout_seconds: Some(15),
+                owner_session: None,
             })
             .await
     });
@@ -1180,6 +1192,7 @@ async fn cancelled_disconnect_all_finishes_both_targets_and_repeat_waits() {
         endpoint_binary: None,
         remote_binary_path: None,
         ready_timeout_seconds: Some(15),
+        owner_session: None,
     })
     .await
     .expect("connect first target");
@@ -1191,6 +1204,7 @@ async fn cancelled_disconnect_all_finishes_both_targets_and_repeat_waits() {
         endpoint_binary: None,
         remote_binary_path: None,
         ready_timeout_seconds: Some(15),
+        owner_session: None,
     })
     .await
     .expect("connect second target");
@@ -1331,6 +1345,7 @@ async fn pre_mount_disconnect_and_disconnect_all_race_with_atomic_mount() {
                 endpoint_binary: Some(fifo_one_arg),
                 remote_binary_path: Some("/tmp/dimcode".into()),
                 ready_timeout_seconds: Some(15),
+                owner_session: None,
             })
             .await
     });
@@ -1389,6 +1404,7 @@ async fn pre_mount_disconnect_and_disconnect_all_race_with_atomic_mount() {
                 endpoint_binary: None,
                 remote_binary_path: None,
                 ready_timeout_seconds: Some(15),
+                owner_session: None,
             })
             .await
     });
@@ -1452,6 +1468,7 @@ async fn pre_mount_disconnect_and_disconnect_all_race_with_atomic_mount() {
                 endpoint_binary: Some(fifo_three_arg),
                 remote_binary_path: Some("/tmp/dimcode".into()),
                 ready_timeout_seconds: Some(15),
+                owner_session: None,
             })
             .await
     });
@@ -1484,6 +1501,7 @@ async fn pre_mount_disconnect_and_disconnect_all_race_with_atomic_mount() {
                 endpoint_binary: None,
                 remote_binary_path: None,
                 ready_timeout_seconds: Some(15),
+                owner_session: None,
             })
             .await
     });
@@ -1814,6 +1832,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
             endpoint_binary: Some("preinstalled".into()),
             remote_binary_path: Some("/usr/local/bin/dimcode".into()),
             ready_timeout_seconds: Some(15),
+            owner_session: None,
         })
         .await
         .expect("preinstalled override on cold cache must skip download and upload");
@@ -1871,6 +1890,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(1),
+            owner_session: None,
         })
         .await
         .expect_err("stalled download must respect readyTimeoutSeconds before sandbox creation");
@@ -1912,6 +1932,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(15),
+            owner_session: None,
         })
         .await
         .expect_err("SHA-256 mismatch must abort connect before creating sandbox");
@@ -1949,6 +1970,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(15),
+            owner_session: None,
         })
         .await
         .expect_err("redirect to non-loopback HTTP must be rejected");
@@ -1990,6 +2012,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(15),
+            owner_session: None,
         })
         .await
         .expect("timed-out target must be reusable and auto-prepare must download, verify, cache, and upload");
@@ -2023,6 +2046,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(15),
+            owner_session: None,
         })
         .await
         .expect("second auto-prepare connect must reuse local cache for same source");
@@ -2058,6 +2082,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(15),
+            owner_session: None,
         })
         .await
         .expect(
@@ -2093,6 +2118,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(15),
+            owner_session: None,
         })
         .await
         .expect("reconnecting to source B must reuse source B cache");
@@ -2127,6 +2153,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(15),
+            owner_session: None,
         })
         .await
         .expect_err("switching to an unverified source must fail before sandbox creation");
@@ -2148,6 +2175,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
             endpoint_binary: Some("   ".into()),
             remote_binary_path: None,
             ready_timeout_seconds: Some(15),
+            owner_session: None,
         })
         .await
         .expect_err("whitespace endpointBinary override must be rejected");
@@ -2274,6 +2302,7 @@ async fn live_e2b_sandbox_full_dim_remote_execution_environment() {
             endpoint_binary: None,
             remote_binary_path: None,
             ready_timeout_seconds: Some(180),
+            owner_session: None,
         })
         .await
         .expect("connect live e2b sandbox");
@@ -2386,6 +2415,306 @@ async fn live_e2b_sandbox_full_dim_remote_execution_environment() {
         .await
         .expect("disconnect and kill live sandbox");
     assert!(disconnected);
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_e2b_sandboxes_disconnect_on_session_detach_and_close() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    async fn rpc(
+        stream: &mut BufReader<UnixStream>,
+        id: &mut u64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        *id += 1;
+        let target = *id;
+        let req = json!({"jsonrpc": "2.0", "id": target, "method": method, "params": params});
+        stream
+            .get_mut()
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        loop {
+            let mut line = String::new();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg.get("id") == Some(&json!(target)) {
+                return msg;
+            }
+        }
+    }
+
+    let home = PathBuf::from("/tmp").join(format!("dim-e2b-own-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = std::fs::canonicalize(&home).unwrap();
+    let local_dir = home.join("local");
+    let remote_dir = home.join("remote");
+    std::fs::create_dir_all(&local_dir).unwrap();
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let fake_binary = home.join("fake-dim-endpoint");
+    std::fs::write(&fake_binary, b"fake-endpoint-binary").unwrap();
+
+    let (api_url, sandbox_url, mock) = start_mock_e2b(remote_dir.clone()).await;
+    let rust_home = home.join("rust");
+    std::fs::create_dir_all(&rust_home).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&rust_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let sock = rust_home.join("server.sock");
+    let models = dim_agent_aimux::AimuxModels::from_config(
+        serde_json::from_value::<dim_agent_aimux::config::ModelConfigFile>(json!({
+            "defaultModel": {"providerId": "local", "modelId": "scripted"},
+            "providers": [{
+                "id": "local",
+                "kind": "openai-compatible",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "models": [{
+                    "id": "scripted",
+                    "contextWindow": 128000,
+                    "maxOutputTokens": 4096,
+                    "config": {"maxTokens": 64}
+                }]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut builder =
+        dim_agent_runtime::AgentBuilder::new(dim_agent_runtime::AgentConfig::default());
+    dim_agent_capabilities::defaults::install_local_execution(
+        &mut builder,
+        dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+        dim_agent_capabilities::workspace_tools::WorkspaceToolsConfig {
+            boundary: None,
+            output_root: home.join("outputs"),
+        },
+        Default::default(),
+    );
+    dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
+    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::session_grants::install(&mut builder);
+    dim_agent_capabilities::file_access::install(&mut builder);
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(sock.clone()),
+            websocket_address: None,
+            target_home: Some(home.join("rust")),
+            platform_home: Some(home.clone()),
+            file_roots: vec![local_dir.clone()],
+            model_catalog: Some(Arc::new(models)),
+            startup_timeout: Duration::from_secs(30),
+            ..ServerConfig::default()
+        },
+    )
+    .await
+    .expect("start app server");
+    let settings = server.service::<Settings>().expect("Settings");
+    let cancel = CancellationToken::new();
+    let initial = settings
+        .read_user(
+            ReadUser {
+                source: SANDBOX_SOURCE.into(),
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .expect("read initial sandbox settings");
+    settings
+        .replace_user(
+            ReplaceUser {
+                source: SANDBOX_SOURCE.into(),
+                scope: SettingsScope::User,
+                expected_revision: initial.revision,
+                document: json!({
+                    "e2b": {
+                        "apiUrl": api_url,
+                        "sandboxUrl": sandbox_url,
+                        "apiKey": TEST_API_KEY,
+                        "template": "base",
+                        "timeoutSeconds": 60,
+                        "renewIntervalSeconds": 0,
+                        "renewTimeoutSeconds": 600,
+                        "endpointBinary": fake_binary.to_string_lossy(),
+                        "remoteBinaryPath": "/tmp/dimcode",
+                        "remoteRoot": remote_dir.to_string_lossy(),
+                    }
+                }),
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .expect("save sandbox settings");
+
+    let sandbox_settings = server
+        .service::<SandboxSettings>()
+        .expect("SandboxSettings");
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    while sandbox_settings.resolve_e2b().is_err() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for sandbox settings refresh"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let e2b = server
+        .service::<E2bEnvironments>()
+        .expect("E2bEnvironments");
+    for name in ["owned-detach", "owned-close", "shared-keep"] {
+        e2b.connect(E2bConnectRequest {
+            name: name.into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+            owner_session: None,
+        })
+        .await
+        .expect("connect mock sandbox");
+    }
+
+    let mut stream = BufReader::new(UnixStream::connect(&sock).await.unwrap());
+    let mut id = 0;
+    let hello = rpc(
+        &mut stream,
+        &mut id,
+        "hello",
+        json!({"protocolVersion": 4, "clientKind": "other"}),
+    )
+    .await;
+    assert!(hello.get("error").is_none(), "{hello}");
+
+    let created = rpc(
+        &mut stream,
+        &mut id,
+        "session.create",
+        json!({
+            "cwd": local_dir,
+            "envs": [
+                {"target": "local"},
+                {"target": "owned-detach", "owner": true},
+                {"target": "owned-close", "owner": true},
+                {"target": "shared-keep", "owner": false}
+            ],
+            "defaultEnv": "owned-detach"
+        }),
+    )
+    .await;
+    let sid = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+
+    let detached = rpc(
+        &mut stream,
+        &mut id,
+        "session.env.detach",
+        json!({"sessionId": sid, "target": "owned-detach"}),
+    )
+    .await;
+    assert!(detached.get("error").is_none(), "{detached}");
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 1);
+    let active_after_detach: Vec<String> = e2b
+        .status()
+        .await
+        .into_iter()
+        .map(|entry| entry.target.as_str().to_owned())
+        .collect();
+    assert!(
+        !active_after_detach
+            .iter()
+            .any(|name| name == "owned-detach")
+    );
+    assert!(active_after_detach.iter().any(|name| name == "owned-close"));
+    assert!(active_after_detach.iter().any(|name| name == "shared-keep"));
+
+    let closed = rpc(
+        &mut stream,
+        &mut id,
+        "session.close",
+        json!({"sessionId": sid}),
+    )
+    .await;
+    assert!(closed.get("error").is_none(), "{closed}");
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 2);
+    let active_after_close: Vec<String> = e2b
+        .status()
+        .await
+        .into_iter()
+        .map(|entry| entry.target.as_str().to_owned())
+        .collect();
+    assert!(!active_after_close.iter().any(|name| name == "owned-close"));
+    assert!(active_after_close.iter().any(|name| name == "shared-keep"));
+
+    assert!(
+        e2b.disconnect(&MountTarget::remote("shared-keep").unwrap())
+            .await
+            .unwrap()
+    );
+
+    mock.pause_next_start.store(true, Ordering::SeqCst);
+    let e2b_connect = e2b.clone();
+    let inflight = tokio::spawn(async move {
+        e2b_connect
+            .connect(E2bConnectRequest {
+                name: "inflight-bind".into(),
+                template: None,
+                timeout_seconds: None,
+                remote_root: None,
+                endpoint_binary: None,
+                remote_binary_path: None,
+                ready_timeout_seconds: Some(15),
+                owner_session: None,
+            })
+            .await
+    });
+    tokio::time::timeout(WAIT_TIMEOUT, mock.start_paused.notified())
+        .await
+        .expect("connect must pause during startup");
+    let inflight_target = MountTarget::remote("inflight-bind").unwrap();
+    assert!(e2b.bind_owner_session(&inflight_target, "sess-inflight".into()));
+    mock.resume_start.notify_one();
+    let connected = inflight
+        .await
+        .unwrap()
+        .expect("connect with in-flight bind succeeds");
+    assert_eq!(
+        connected.status.owner_session.as_deref(),
+        Some("sess-inflight"),
+        "bind made during Connecting must survive commit"
+    );
+    assert!(
+        !e2b.disconnect_if_owned_by(&inflight_target, "other-session")
+            .await
+            .unwrap(),
+        "other session must not disconnect a sandbox it does not own"
+    );
+    e2b.disconnect_owned_by("other-session").await;
+    assert!(
+        e2b.status()
+            .await
+            .iter()
+            .any(|entry| entry.target == inflight_target),
+        "disconnect_owned_by for another session must preserve replacement"
+    );
+    assert!(
+        e2b.disconnect_if_owned_by(&inflight_target, "sess-inflight")
+            .await
+            .unwrap()
+    );
+
     server.shutdown();
     server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(&home);

@@ -1362,6 +1362,7 @@ impl Env {
                         turn_id: "turn".into(),
                         request_id: "request".into(),
                         branch_id: branch.into(),
+                        env_cwd: None,
                     },
                 },
                 dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),

@@ -125,7 +125,7 @@ impl Output {
         }
     }
 }
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputTail {
     pub text: String,

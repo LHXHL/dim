@@ -633,3 +633,85 @@ async fn a_recreated_unrelated_tree_does_not_inherit_the_confirmed_identity() {
         "a recreated unrelated directory must not inherit the confirmed worktree identity: {decision:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changing_local_environment_cwd_invalidates_cached_worktree_roots() {
+    let probes = Probes::new();
+    let other_workspace = probes.root.join("other-workspace");
+    std::fs::create_dir_all(&other_workspace).unwrap();
+    let associations = Arc::new(Associations::default());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+            MemoryTimelineStore::default(),
+        )))
+        .session_value(Arc::new(PermissionRules::empty()))
+        .session_value(Arc::new(SessionGrantsHost(TestGrants::new(vec![]))))
+        .process_value(Arc::new(SessionFiles(TestFiles::new())))
+        .process_value(Arc::new(probes.platform()))
+        .process_value(Arc::new(associations.port()));
+    let storage_root = std::env::temp_dir().canonicalize().unwrap();
+    builder.plugin(move |_| {
+        Ok(Box::new(
+            dim_agent_capabilities::file_storage::FileStoragePlugin::new(vec![
+                storage_root.clone(),
+            ]),
+        ) as Box<dyn DynPlugin>)
+    });
+    prompt_sources::install(&mut builder);
+    defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
+    file_access::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    defaults::tool_host(&mut builder, Arc::new(RiskTools::default()));
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = agent
+        .create_session(config_in(&probes.repo, writable()), Default::default())
+        .await
+        .unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
+    assert_eq!(
+        judge(
+            &permission,
+            &probes.call("before-switch.txt"),
+            Some("write_filesystem"),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap(),
+        Decision::Allow,
+        "linked worktree of initial repo is confirmed"
+    );
+
+    let envs = session
+        .session_service::<dim_agent_capabilities::environment::SessionEnvironments>()
+        .unwrap();
+    let mut updated = std::collections::BTreeMap::new();
+    updated.insert(
+        "local".to_owned(),
+        dim_agent_runtime::SessionEnvEntry {
+            cwd: other_workspace.to_string_lossy().into_owned(),
+        },
+    );
+    envs.set(dim_agent_runtime::SessionEnvironmentsConfig {
+        envs: updated,
+        default_env: "local".to_owned(),
+    })
+    .unwrap();
+
+    let decision = judge(
+        &permission,
+        &probes.call("after-switch.txt"),
+        Some("write_filesystem"),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(decision, Decision::Ask { .. }),
+        "reattaching local to another directory must invalidate cached linked worktrees: {decision:?}"
+    );
+    agent.close().await.unwrap();
+}

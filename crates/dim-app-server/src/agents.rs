@@ -193,6 +193,16 @@ fn process_default(defaults: &SessionConfig) -> AgentProfile {
         model: None,
     }
 }
+fn local_project_cwd(config: &SessionConfig) -> Option<String> {
+    match &config.environments {
+        Some(environments) => environments
+            .envs
+            .get("local")
+            .map(|entry| entry.cwd.clone()),
+        None => Some(config.cwd.clone()),
+    }
+}
+
 pub(crate) fn session_config(profile: &AgentProfile, defaults: &SessionConfig) -> SessionConfig {
     let mut config = defaults.clone();
     config.system_prompt = profile.system_prompt.clone();
@@ -1371,11 +1381,13 @@ impl AgentIndex {
                             "Session cwd does not match expectedCwd".into(),
                         ));
                     }
-                    if let Some(settings) = &self.settings {
+                    if let Some(settings) = &self.settings
+                        && let Some(local_cwd) = local_project_cwd(&config)
+                    {
                         settings
                             .authorize_project(
                                 crate::settings::AuthorizeProject {
-                                    cwd: config.cwd.clone(),
+                                    cwd: local_cwd.clone(),
                                 },
                                 dim_agent_capabilities::host::cancelled_on(&self.stopping),
                             )
@@ -1383,7 +1395,7 @@ impl AgentIndex {
                             .map_err(|error| {
                                 AgentError::fault("project authorization", error.to_string())
                             })?;
-                        ownership = Some(self.directory.own(id, &host.agent_id, &config.cwd));
+                        ownership = Some(self.directory.own(id, &host.agent_id, &local_cwd));
                     }
                 }
                 let version = self
@@ -1943,7 +1955,7 @@ impl AgentIndex {
         let agent_id = host.agent_id.clone();
         let leader = leader.map(str::to_owned);
         Some(
-            self.prepared(config.cwd.clone(), &host.agent_id, move |id| {
+            self.prepared(local_project_cwd(config), &host.agent_id, move |id| {
                 Box::pin(async move {
                     store
                         .create_owned_session_with_launch(
@@ -1963,7 +1975,7 @@ impl AgentIndex {
     }
     fn prepared<F>(
         &self,
-        cwd: String,
+        local_cwd: Option<String>,
         agent: &str,
         step: F,
     ) -> (String, CreateSessionOptions, Option<ProjectOwnership>)
@@ -1975,10 +1987,13 @@ impl AgentIndex {
         let stopping = self.stopping.clone();
         let ownership = settings
             .as_ref()
-            .map(|_| self.directory.own(&id, agent, &cwd));
+            .and(local_cwd.as_deref())
+            .map(|cwd| self.directory.own(&id, agent, cwd));
         let options = CreateSessionOptions::default().prepare(id.clone(), move |id: String| {
             Box::pin(async move {
-                if let Some(settings) = settings {
+                if let Some(settings) = settings
+                    && let Some(cwd) = local_cwd
+                {
                     settings
                         .authorize_project(
                             crate::settings::AuthorizeProject { cwd },
@@ -2057,6 +2072,11 @@ impl AgentIndex {
                 let host = host.clone();
                 Box::pin(async move {
                     config.cwd = prepared.subtree.to_string_lossy().into_owned();
+                    if let Some(environments) = &mut config.environments
+                        && let Some(local) = environments.envs.get_mut("local")
+                    {
+                        local.cwd = config.cwd.clone();
+                    }
                     let mut launch = launch;
                     if let Some(input) = &mut launch {
                         input.worktree = serde_json::to_string(&reply).ok();
@@ -2720,10 +2740,13 @@ impl AgentIndex {
                 .map_err(|error| AgentError::Storage(format!("the fork configuration: {error}")))?;
         }
         let source = source.to_owned();
-        let (id, options, ownership) =
-            self.prepared(config.cwd.clone(), &usage.host.agent_id, move |fork| {
+        let (id, options, ownership) = self.prepared(
+            local_project_cwd(&config),
+            &usage.host.agent_id,
+            move |fork| {
                 Box::pin(async move { store.fork_session(&source, &fork, at, &record).await })
-            });
+            },
+        );
         let creation = usage.host.agent.create_session(config, options);
         let fork = self
             .admit(&id, &usage.host.agent_id, version, creation, ownership)
@@ -3078,6 +3101,19 @@ impl DynPlugin for AgentsPlugin {
                 move |mount| {
                     Ok(Some(
                         Box::new(crate::session_tool_mode::SessionToolModePlugin::new(
+                            mount.names,
+                            with_store,
+                        )?) as Box<dyn DynPlugin>,
+                    ))
+                },
+            )?;
+            parts.register(
+                ctx,
+                dim_agent_runtime::PartScope::Session,
+                "SessionEnvironments",
+                move |mount| {
+                    Ok(Some(
+                        Box::new(crate::session_environments::SessionEnvironmentsPlugin::new(
                             mount.names,
                             with_store,
                         )?) as Box<dyn DynPlugin>,
