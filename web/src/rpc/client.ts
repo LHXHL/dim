@@ -25,6 +25,9 @@ export class RpcError extends Error {
 /** The request could not complete because the socket closed. */
 export class ConnectionLost extends Error {
   override name = "ConnectionLost"
+  constructor(message: string, readonly notSent = false) {
+    super(message)
+  }
 }
 
 export type ClientHandlers = {
@@ -94,7 +97,7 @@ export class RpcClient {
   /** Sends one request and decodes its result with `read`. */
   call<T>(method: string, params: Record<string, unknown>, read: (value: unknown) => T, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
     const socket = this.socket
-    if (socket === undefined || socket.readyState !== WebSocket.OPEN) return Promise.reject(new ConnectionLost("Not connected"))
+    if (socket === undefined || socket.readyState !== WebSocket.OPEN) return Promise.reject(new ConnectionLost("Not connected", true))
     const id = this.nextId++
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -107,7 +110,8 @@ export class RpcClient {
       } catch (error) {
         clearTimeout(timer)
         this.pending.delete(id)
-        reject(error instanceof Error ? error : new ConnectionLost("Failed to send frame"))
+        const message = error instanceof Error ? error.message : "Failed to send frame"
+        reject(new ConnectionLost(message, true))
       }
     }).then(read)
   }

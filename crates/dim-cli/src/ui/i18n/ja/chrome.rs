@@ -1162,6 +1162,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "p pause · r resume · x stop workflow · Esc close" => {
             "p 一時停止 · r 再開 · x ワークフロー停止 · Esc 閉じる"
         }
+        "manage execution environments" => "実行環境を管理",
+        "Environments" => "実行環境",
+        "Enter default/attach · Ctrl+X detach · Ctrl+R refresh · Esc close" => {
+            "Enter デフォルト/接続 · Ctrl+X 解除 · Ctrl+R 更新 · Esc 閉じる"
+        }
+        "Loading environments…" => "実行環境を読み込み中…",
+        "No environments available" => "利用可能な実行環境がありません",
+        "No matching environments" => "一致する実行環境がありません",
+        "New E2B sandbox" => "新しい E2B サンドボックス",
+        "Session environments" => "セッション環境",
+        "Available environments" => "利用可能な環境",
         _ => return None,
     })
 }

@@ -1,9 +1,9 @@
 use dim_agent_types::{
     BranchCreateAt, BranchCreateFailedData, BranchSource, CollaborationDelivery,
     CollaborationOutcome, CollaborationTarget, ContentBlock, ContextCompactionResult, ExecStatus,
-    InputMode, InsufficientSpacePartName, JsonObject, Message, MessageContent, MessagePart,
-    ModelFailure, ModelFailureKind, ModelOutputOutcome, ROOT_BRANCH_ID, ReplacementParts,
-    ToolContent, ToolResult, TurnOutcome, UserInput, markup,
+    InputMode, InsufficientSpacePartName, Message, MessageContent, MessagePart, ModelFailure,
+    ModelFailureKind, ModelOutputOutcome, ROOT_BRANCH_ID, ReplacementParts, ToolContent,
+    ToolResult, TurnOutcome, UserInput, markup,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -926,38 +926,20 @@ impl Projection {
         Some((input.sequence, input.user.as_ref()?))
     }
 
-    pub fn add_approval(
-        &mut self,
-        branch_id: String,
-        request_id: String,
-        name: String,
-        input: JsonObject,
-        reason: String,
-        always: Option<String>,
-    ) {
-        if self
-            .approvals
-            .iter()
-            .any(|approval| approval.branch_id == branch_id && approval.request_id == request_id)
-        {
+    pub fn add_approval(&mut self, approval: ApprovalView) {
+        if self.approvals.iter().any(|existing| {
+            existing.branch_id == approval.branch_id && existing.request_id == approval.request_id
+        }) {
             return;
         }
         if let Some(index) = self
             .tool_rows
             .iter()
-            .find_map(|((_, call), index)| (call == &request_id).then_some(*index))
+            .find_map(|((_, call), index)| (call == &approval.request_id).then_some(*index))
         {
             self.row(index).parked = true;
         }
-        self.approvals.push(ApprovalView {
-            member: None,
-            request_id,
-            branch_id,
-            reason,
-            tool_name: name,
-            tool_input: Value::Object(input),
-            always,
-        });
+        self.approvals.push(approval);
     }
 
     pub fn approval_always(&self, branch_id: &str, request_id: &str) -> Option<String> {

@@ -9,6 +9,7 @@ mod config;
 mod configure;
 mod devices;
 mod display;
+mod env_command;
 mod export;
 mod goal;
 mod goal_command;
@@ -690,8 +691,21 @@ pub(crate) fn session_create_params(options: &Options) -> serde_json::Value {
     params
 }
 
-pub(crate) async fn session_create_from_options(
-    client: &mut client::Client,
+pub(crate) fn is_verified_local_approval(env: Option<&str>, environments_supported: bool) -> bool {
+    match env {
+        Some(target) => target == "local",
+        None => !environments_supported,
+    }
+}
+
+pub(crate) fn is_definite_rpc_rejection(error: &Error) -> bool {
+    error.downcast_ref::<dim_client::RpcError>().is_some()
+        && !client::is_reconnectable_error(error)
+        && dim_client::app_error(error) != Some("operation_interrupted")
+}
+
+pub(crate) fn session_create_from_options(
+    client: &client::Client,
     options: &Options,
 ) -> Result<serde_json::Value> {
     let mut params = session_create_params(options);
@@ -702,6 +716,191 @@ pub(crate) async fn session_create_from_options(
         params["modelPreferences"] = preferences;
     }
     Ok(params)
+}
+
+const ENVS_UNSUPPORTED: &str =
+    "This daemon does not support session execution environments; upgrade it or omit --env";
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct E2bConnectRequest<'a> {
+    pub(crate) name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_session: Option<&'a str>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct E2bConnectStatus {
+    pub(crate) target: String,
+    pub(crate) remote_root: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct E2bConnectReply {
+    pub(crate) status: E2bConnectStatus,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct E2bDisconnectRequest<'a> {
+    name: &'a str,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateEnvEntry {
+    target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    owner: bool,
+}
+
+const E2B_CLEANUP_RECONNECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+const E2B_CLEANUP_RECONNECT_INITIAL_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(100);
+const E2B_CLEANUP_RECONNECT_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+async fn reconnect_for_e2b_cleanup(
+    config: &client::ConnectionConfig,
+    deadline: tokio::time::Instant,
+    delay: &mut std::time::Duration,
+    immediate: bool,
+) -> Option<client::Client> {
+    let mut first = immediate;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        if !first {
+            let wake = (tokio::time::Instant::now() + *delay).min(deadline);
+            tokio::time::sleep_until(wake).await;
+            *delay = (*delay * 2).min(E2B_CLEANUP_RECONNECT_MAX_DELAY);
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+        }
+        first = false;
+        match tokio::time::timeout_at(deadline, client::reconnect_client(config, &[])).await {
+            Ok(Ok(fresh)) => return Some(fresh),
+            Ok(Err(error)) if client::is_reconnectable_error(&error) => {}
+            Ok(Err(_)) | Err(_) => return None,
+        }
+    }
+}
+
+pub(crate) async fn disconnect_e2b_targets(client: &mut client::Client, targets: &[String]) {
+    if targets.is_empty() || !client.supports(&["environments.e2b.disconnect"]) {
+        return;
+    }
+    let config = client.connection_config().clone();
+    let deadline =
+        tokio::time::Instant::now() + client::reconnect_budget().min(E2B_CLEANUP_RECONNECT_BUDGET);
+    let mut delay = E2B_CLEANUP_RECONNECT_INITIAL_DELAY;
+    let mut immediate_reconnect = true;
+    let mut fallback: Option<client::Client> = None;
+    for name in targets {
+        let Ok(params) = serde_json::to_value(E2bDisconnectRequest { name }) else {
+            continue;
+        };
+        loop {
+            let result = match fallback.as_mut() {
+                Some(reconnected) => {
+                    reconnected
+                        .rpc("environments.e2b.disconnect", params.clone())
+                        .await
+                }
+                None => {
+                    client
+                        .rpc("environments.e2b.disconnect", params.clone())
+                        .await
+                }
+            };
+            match result {
+                Ok(_) => break,
+                Err(error) if client::is_reconnectable_error(&error) => {
+                    drop(fallback.take());
+                    let immediate = std::mem::replace(&mut immediate_reconnect, false);
+                    let Some(fresh) =
+                        reconnect_for_e2b_cleanup(&config, deadline, &mut delay, immediate).await
+                    else {
+                        return;
+                    };
+                    if !fresh.supports(&["environments.e2b.disconnect"]) {
+                        return;
+                    }
+                    fallback = Some(fresh);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+pub(crate) async fn provision_creation_envs(
+    client: &mut client::Client,
+    options: &Options,
+    params: &mut serde_json::Value,
+) -> Result<Vec<String>> {
+    if options.envs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !client.offers("session.create.envs") {
+        return Err(ENVS_UNSUPPORTED.into());
+    }
+    let mut specs = Vec::with_capacity(options.envs.len());
+    let mut default_env = None;
+    let mut provisioned = Vec::new();
+    for raw in &options.envs {
+        if raw == "e2b" {
+            if !client.supports(&["environments.e2b.connect"]) {
+                disconnect_e2b_targets(client, &provisioned).await;
+                return Err("This daemon does not support E2B sandbox environments".into());
+            }
+            let suffix = uuid::Uuid::new_v4().simple().to_string();
+            let name = format!("e2b-{}", &suffix[..8]);
+            let request = serde_json::to_value(E2bConnectRequest {
+                name: &name,
+                owner_session: None,
+            })?;
+            match client
+                .typed::<E2bConnectReply>("environments.e2b.connect", request)
+                .await
+            {
+                Ok(reply) => {
+                    let target = reply.status.target;
+                    provisioned.push(target.clone());
+                    if default_env.is_none() {
+                        default_env = Some(target.clone());
+                    }
+                    specs.push(serde_json::to_value(CreateEnvEntry {
+                        target,
+                        cwd: Some(reply.status.remote_root),
+                        owner: true,
+                    })?);
+                }
+                Err(error) => {
+                    if !is_definite_rpc_rejection(&error) {
+                        provisioned.push(name);
+                    }
+                    disconnect_e2b_targets(client, &provisioned).await;
+                    return Err(error);
+                }
+            }
+        } else {
+            if default_env.is_none() {
+                default_env = Some(raw.clone());
+            }
+            specs.push(serde_json::Value::String(raw.clone()));
+        }
+    }
+    params["envs"] = serde_json::Value::Array(specs);
+    if let Some(default_env) = default_env {
+        params["defaultEnv"] = serde_json::Value::String(default_env);
+    }
+    Ok(provisioned)
 }
 
 const WORKTREE_UNSUPPORTED: &str = "This daemon cannot create a Session in a managed worktree; upgrade it or start the Session without --worktree";
@@ -1335,6 +1534,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         Action::Settings(command) => {
             settings_command::run(&mut client, &options, command.clone()).await
         }
+        Action::Env(command) => env_command::run(&mut client, &options, command.clone()).await,
         Action::ManagementEdit { area, id } => {
             management_command::edit(&mut client, &options, area.clone(), id.clone()).await
         }

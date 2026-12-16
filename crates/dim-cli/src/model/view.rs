@@ -242,6 +242,7 @@ pub struct ApprovalView {
     pub tool_name: String,
     pub tool_input: serde_json::Value,
     pub always: Option<String>,
+    pub env: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -12,8 +12,8 @@ use crate::model::session::submission::{Delivery, PreparedDraft, SubmissionKey};
 use crate::model::session::{
     Area, Command, CompactReply, CompactionSetting, ContextReading, DIM_OAUTH_ID, DeleteOutcome,
     DeleteReply, DraftPart, ManagementAction, ManagementRefusal, ManagementRequest,
-    ManagementResult, Origin, PromptField, PromptSetting, RenameReply, SessionPort, SubmitMode,
-    SuggestionSetting, SwitchKind, Update,
+    ManagementResult, Origin, PromptField, PromptSetting, RenameReply, SessionEnvs, SessionPort,
+    SubmitMode, SuggestionSetting, SwitchKind, Update,
 };
 #[cfg(test)]
 use crate::model::shell::Outcome as ShellOutcome;
@@ -29,6 +29,7 @@ use crate::ui::commands::{COMMANDS, Context as CommandContext, Needs};
 use crate::ui::composer::{
     Composer, Outcome as ComposerOutcome, SavedDraft, Shell, history, is_branch_command_text,
 };
+use crate::ui::env_panel::EnvPanel;
 use crate::ui::i18n::{self, t, tf};
 use crate::ui::language_panel::LanguagePanel;
 use crate::ui::lines_panel::{LinesPanel, short_id};
@@ -1422,6 +1423,8 @@ struct App {
     tool_mode: String,
     tool_mode_effective: String,
     tool_mode_available: Vec<String>,
+    environments_supported: bool,
+    session_envs: Option<SessionEnvs>,
     context: Option<ContextReading>,
     login_attempts: u64,
     theme_context: Option<ThemeContext>,
@@ -1823,6 +1826,7 @@ enum Prompt {
     Approvals(ApprovalsPanel),
     Theme(ThemePanel),
     Language(LanguagePanel),
+    Env(EnvPanel),
     Settings(Box<SettingsPanel>),
     RemoteAccess(Box<super::remote_access::RemoteAccess>),
     Isolation(Box<crate::ui::isolation_panel::IsolationPanel>),
@@ -1956,6 +1960,8 @@ impl App {
             tool_mode: tool_mode.clone(),
             tool_mode_effective: tool_mode,
             tool_mode_available: Vec::new(),
+            environments_supported: false,
+            session_envs: None,
             permission_policy: Some(dim_agent_types::PermissionPolicy {
                 preset: dim_agent_types::PermissionPreset::WorkspaceWrite,
                 ..Default::default()
@@ -2327,6 +2333,7 @@ impl App {
                 | Prompt::Approvals(_)
                 | Prompt::Theme(_)
                 | Prompt::Language(_)
+                | Prompt::Env(_)
                 | Prompt::Settings(_)
                 | Prompt::RemoteAccess(_)
                 | Prompt::Isolation(_)
@@ -2865,6 +2872,7 @@ impl App {
             | Some(Prompt::Approvals(_))
             | Some(Prompt::Theme(_))
             | Some(Prompt::Language(_))
+            | Some(Prompt::Env(_))
             | Some(Prompt::RemoteAccess(_))
             | Some(Prompt::Devices(_))
             | Some(Prompt::Settings(_))
@@ -2894,6 +2902,10 @@ impl App {
                         a.tool_name.clone(),
                         a.tool_input.clone(),
                         a.always.is_some(),
+                    )
+                    .with_env(
+                        a.env.clone(),
+                        self.environments_supported || self.session_envs.is_some(),
                     );
                     prompt.set_member(a.member.clone());
                     Some(Prompt::Permission(prompt))
@@ -3568,6 +3580,30 @@ impl App {
                     ));
                 }
             }
+            Update::SessionEnvironments(envs) => {
+                if envs.is_some() {
+                    self.environments_supported = true;
+                }
+                self.session_envs = envs;
+                if let Some(Prompt::Env(panel)) = &mut self.prompt {
+                    panel.update_session(self.session_envs.as_ref());
+                } else if let Some(Prompt::Permission(prompt)) = &mut self.prompt {
+                    prompt.set_environments_supported(
+                        self.environments_supported || self.session_envs.is_some(),
+                    );
+                }
+            }
+            Update::EnvironmentsPanel { session, available } => {
+                if session.is_some() {
+                    self.session_envs = session;
+                }
+                if let Some(Prompt::Env(panel)) = &mut self.prompt {
+                    panel.update(
+                        self.session_envs.as_ref(),
+                        available.as_deref().map_err(Clone::clone),
+                    );
+                }
+            }
             Update::PermissionSelected(preset) => {
                 if let Some(error) = crate::ui::config::write(
                     &self.home,
@@ -4095,8 +4131,17 @@ impl App {
             Update::DimSubscriptionExpired(url) => {
                 self.expired_dim_plan_url = url;
             }
-            Update::DaemonCapabilities { can_drain } => {
+            Update::DaemonCapabilities {
+                can_drain,
+                environments_supported,
+            } => {
                 self.daemon_can_drain = can_drain;
+                self.environments_supported = environments_supported;
+                if let Some(Prompt::Permission(prompt)) = &mut self.prompt {
+                    prompt.set_environments_supported(
+                        self.environments_supported || self.session_envs.is_some(),
+                    );
+                }
             }
             Update::Reconnecting => {
                 for pending in self.deliveries.values_mut() {
@@ -4454,6 +4499,7 @@ impl App {
                     }
                     Some(Prompt::Theme(panel)) => panel.paste(&text),
                     Some(Prompt::Language(panel)) => panel.paste(&text),
+                    Some(Prompt::Env(panel)) => panel.paste(&text),
                     Some(Prompt::RemoteAccess(panel)) => panel.paste(&text),
                     Some(Prompt::Settings(panel)) => panel.paste(&text),
                     Some(Prompt::Isolation(panel)) => panel.paste(&text),
@@ -4656,6 +4702,7 @@ impl App {
                 Prompt::Approvals(p) => p.handle_key(key),
                 Prompt::Theme(p) => p.handle_key(key),
                 Prompt::Language(p) => p.handle_key(key),
+                Prompt::Env(p) => p.handle_key(key),
                 Prompt::RemoteAccess(p) => p.handle_key(key),
                 Prompt::Settings(p) => p.handle_key(key),
                 Prompt::Isolation(p) => p.handle_key(key),
@@ -6009,6 +6056,25 @@ impl App {
                     }
                     (None, None) => t("Language set to system default").to_owned(),
                 });
+            }
+            Effect::EnvRefresh => {
+                self.host.send(Command::ListEnvironments);
+            }
+            Effect::EnvSetDefault(target) => {
+                self.host.send(Command::EnvSetDefault { target });
+            }
+            Effect::EnvAttach(target) => {
+                self.host.send(Command::EnvAttach {
+                    target,
+                    make_default: true,
+                });
+            }
+            Effect::EnvConnectE2b => {
+                self.host
+                    .send(Command::EnvConnectE2b { make_default: true });
+            }
+            Effect::EnvDetach(target) => {
+                self.host.send(Command::EnvDetach { target });
             }
             Effect::Setting(setting) => {
                 let from_permissions = setting == Setting::Isolation
@@ -7622,6 +7688,14 @@ impl App {
                 ))));
                 Outcome::Continue
             }
+            "env" => {
+                self.open_prompt(Prompt::Env(EnvPanel::new(
+                    !self.session_id.is_empty(),
+                    self.session_envs.as_ref(),
+                )));
+                self.host.send(Command::ListEnvironments);
+                Outcome::Continue
+            }
             other => unreachable!("{other} is not in the command table"),
         }
     }
@@ -8418,6 +8492,7 @@ impl App {
             Some(Prompt::Providers(prompt)) => Some(prompt.cursor(width, height)),
             Some(Prompt::Login(prompt)) => Some(prompt.cursor(width, height)),
             Some(Prompt::Settings(prompt)) => Some(prompt.cursor(width)),
+            Some(Prompt::Env(prompt)) => Some(prompt.cursor(width)),
             _ if command_entry => None,
             Some(Prompt::Ask(prompt)) => Some(prompt.cursor(width, panel_rows)),
             Some(_) => Some(None),
@@ -8482,6 +8557,7 @@ impl App {
                         Some(Prompt::Language(prompt)) => {
                             Some(prompt.render(list_width, budget, p))
                         }
+                        Some(Prompt::Env(prompt)) => Some(prompt.render(list_width, budget, p)),
                         Some(Prompt::RemoteAccess(prompt)) => {
                             Some(prompt.render(list_width, budget, p))
                         }
@@ -8530,6 +8606,7 @@ impl App {
             Some(Prompt::Approvals(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Theme(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Language(prompt)) => Some(prompt.render(outer, panel_rows, p)),
+            Some(Prompt::Env(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::RemoteAccess(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Settings(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Isolation(prompt)) => Some(prompt.render(outer, panel_rows, p)),
@@ -9700,6 +9777,7 @@ impl App {
             self.tool_mode_effective = self.tool_mode.clone();
         }
         self.session_id = session_id;
+        self.session_envs = None;
         self.planner.reset();
         self.thoughts.clear();
         self.commits = CommitState::default();
@@ -11043,8 +11121,34 @@ impl App {
             }
             None => fg(&format!("⏵⏵ {}", t("Permission unavailable")), &p.muted),
         };
+        let env_suffix = match &self.session_envs {
+            Some(envs) if !envs.is_local_only() => envs.active().map(|active| {
+                let extra = if envs.envs.len() > 1 {
+                    format!(" (+{})", envs.envs.len() - 1)
+                } else {
+                    String::new()
+                };
+                if active.online {
+                    format!(
+                        " {} {}",
+                        fg("·", &p.muted),
+                        fg(&format!("● {}{extra}", active.target), &p.highlight)
+                    )
+                } else {
+                    format!(
+                        " {} {}",
+                        fg("·", &p.muted),
+                        fg(&format!("○ {} (offline){extra}", active.target), &p.warning)
+                    )
+                }
+            }),
+            _ => None,
+        };
         let total = cols.saturating_sub(2);
-        let prefix = format!("{}{permission}", " ".repeat(MARGIN));
+        let prefix = match env_suffix {
+            Some(env) => format!("{}{permission}{env}", " ".repeat(MARGIN)),
+            None => format!("{}{permission}", " ".repeat(MARGIN)),
+        };
         clip(&prefix, total).0
     }
 
@@ -12709,9 +12813,10 @@ mod tests {
         for fullscreen in [false, true] {
             let mut drawn = Drawn::new((80, 24), None, true);
             drawn.app.fullscreen = fullscreen;
-            drawn
-                .app
-                .apply(Update::DaemonCapabilities { can_drain: true });
+            drawn.app.apply(Update::DaemonCapabilities {
+                can_drain: true,
+                environments_supported: false,
+            });
             drawn.app.apply(Update::Upgrade(offer.clone()));
             drawn.app.snapshot = Some(ViewSnapshot {
                 session_id: "s1".into(),
@@ -15311,6 +15416,7 @@ mod tests {
                     reason: "shell command".into(),
                     tool_name: "exec".into(),
                     tool_input: serde_json::Value::Null,
+                    env: None,
                     always: None,
                 }],
                 ..ViewSnapshot::default()
@@ -15380,6 +15486,7 @@ mod tests {
                     reason: "shell command".into(),
                     tool_name: "exec".into(),
                     tool_input: serde_json::Value::Null,
+                    env: None,
                     always: None,
                 }],
                 ..ViewSnapshot::default()
@@ -15419,6 +15526,7 @@ mod tests {
                     reason: "shell command".into(),
                     tool_name: "exec".into(),
                     tool_input: serde_json::Value::Null,
+                    env: None,
                     always: None,
                 }],
                 ..ViewSnapshot::default()
@@ -15785,6 +15893,7 @@ mod tests {
                 tool_name: "exec".into(),
                 reason: "run".into(),
                 tool_input: serde_json::json!({"command": "echo hi"}),
+                env: None,
                 always: None,
             }],
             ..ViewSnapshot::default()
@@ -15875,6 +15984,7 @@ mod tests {
                 tool_name: "exec".into(),
                 reason: "run".into(),
                 tool_input: serde_json::json!({"command": "echo hi"}),
+                env: None,
                 always: None,
             }],
             ..ViewSnapshot::default()
@@ -18804,6 +18914,7 @@ mod tests {
                     reason: "shell command".into(),
                     tool_name: "exec".into(),
                     tool_input: serde_json::Value::Null,
+                    env: None,
                     always: None,
                 }],
                 ..ViewSnapshot::default()
@@ -18913,6 +19024,7 @@ mod tests {
                     reason: "source: tool_rule".into(),
                     tool_name: "edit".into(),
                     tool_input: serde_json::json!({"path": "src/lib.rs", "edits": edits}),
+                    env: None,
                     always: None,
                 }],
                 ..ViewSnapshot::default()

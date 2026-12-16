@@ -462,6 +462,17 @@ const en = {
   "work.unknown": "{count} tool | {count} tools",
   "work.webFetch": "{count} fetch | {count} fetches",
   "work.webSearch": "{count} web search | {count} web searches",
+  "env.label": "Execution environments",
+  "env.newSessionTitle": "Allowed environments",
+  "env.sessionTitle": "Session environments",
+  "env.availableTitle": "Available environments",
+  "env.newE2b": "New E2B sandbox",
+  "env.pendingE2b": "created on send",
+  "env.offline": "offline",
+  "env.unknown": "state unknown",
+  "env.refresh": "Refresh environments",
+  "env.setDefault": "Set {target} as default",
+  "env.detach": "Detach {target}",
 } as const
 
 export type TranslationKey = keyof typeof en

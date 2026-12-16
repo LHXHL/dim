@@ -122,6 +122,14 @@ Commands:
   dimcode settings manages server-shared configuration; <home>/config.json
   holds dimcode-TUI visual preferences only
 
+  env list [--json]               List local and connected remote execution
+                                  environments
+  env connect NAME [--template T] [--timeout SECONDS] [--remote-root PATH]
+                   [--endpoint-binary PATH] [--remote-binary-path PATH]
+                   [--ready-timeout SECONDS] [--json]
+                                  Start and mount an E2B sandbox environment
+  env disconnect NAME [--json]    Disconnect and terminate an E2B environment
+
   scheduled list                  List scheduled jobs, their windows and
                                   last runs
   scheduled enable|disable ID     Pause or resume one job
@@ -273,6 +281,9 @@ Options:
                                   (default: HEAD)
   --worktree-branch NAME          The branch its creation makes (default:
                                   dim/TASK_ID); an existing branch is refused
+  --env TARGET                    Allow execution environment TARGET in a new
+                                  session (repeatable; use `e2b` for a new
+                                  session-owned E2B sandbox)
   -h, --help                      Show this help without starting a daemon
   -V, --version                   Show version without starting a daemon
 
@@ -454,6 +465,7 @@ pub enum Action {
     Management(crate::model::session::ManagementRequest),
     Prompt(crate::prompt_command::Command),
     Settings(crate::settings_command::Command),
+    Env(crate::env_command::Command),
     ManagementEdit {
         area: crate::model::session::Area,
         id: Option<String>,
@@ -568,6 +580,7 @@ pub struct Options {
     pub worktree: bool,
     pub worktree_base: Option<String>,
     pub worktree_branch: Option<String>,
+    pub envs: Vec<String>,
     pub directory: Option<String>,
     pub device: bool,
     pub no_tui: bool,
@@ -612,6 +625,7 @@ impl Options {
             worktree: false,
             worktree_base: None,
             worktree_branch: None,
+            envs: Vec::new(),
             directory: None,
             device: false,
             no_tui: false,
@@ -963,6 +977,13 @@ impl Options {
                     if options.worktree_branch.replace(value(&mut args)?).is_some() {
                         return Err("Supply --worktree-branch only once".into());
                     }
+                }
+                "--env" => {
+                    let target = value(&mut args)?;
+                    if target.trim().is_empty() {
+                        return Err("--env requires a non-empty environment name".into());
+                    }
+                    options.envs.push(target);
                 }
                 "--directory" => options.directory = Some(value(&mut args)?),
                 "--redirect-uri" => options.redirect_uri = value(&mut args)?,
@@ -1396,6 +1417,80 @@ impl Options {
                         }
                     };
                 }
+                "env" if matches!(options.action, Action::Chat) => {
+                    use crate::env_command::Command;
+                    options.action = match args.next().as_deref() {
+                        None | Some("list") => Action::Env(Command::List),
+                        Some("connect") => {
+                            let name = value(&mut args)?;
+                            let mut template = None;
+                            let mut timeout_seconds = None;
+                            let mut remote_root = None;
+                            let mut endpoint_binary = None;
+                            let mut remote_binary_path = None;
+                            let mut ready_timeout_seconds = None;
+                            while let Some(flag) = args.next() {
+                                match flag.as_str() {
+                                    "--template" => template = Some(value(&mut args)?),
+                                    "--timeout" => {
+                                        timeout_seconds =
+                                            Some(value(&mut args)?.parse::<u64>().map_err(
+                                                |_| "--timeout must be a positive integer",
+                                            )?);
+                                    }
+                                    "--remote-root" => remote_root = Some(value(&mut args)?),
+                                    "--endpoint-binary" => {
+                                        endpoint_binary = Some(value(&mut args)?)
+                                    }
+                                    "--remote-binary-path" => {
+                                        remote_binary_path = Some(value(&mut args)?)
+                                    }
+                                    "--ready-timeout" => {
+                                        ready_timeout_seconds =
+                                            Some(value(&mut args)?.parse::<u64>().map_err(
+                                                |_| "--ready-timeout must be a positive integer",
+                                            )?);
+                                    }
+                                    "--json" => options.json = true,
+                                    "--home" => {
+                                        options.home = PathBuf::from(value(&mut args)?);
+                                        options.home_explicit = true;
+                                    }
+                                    "--target" => {
+                                        let target = value(&mut args)?;
+                                        options.named_target = Some((target, 0));
+                                    }
+                                    "--server" => {
+                                        options.server = Some(PathBuf::from(value(&mut args)?));
+                                    }
+                                    other => {
+                                        return Err(
+                                            format!("Unknown env connect option: {other}").into()
+                                        );
+                                    }
+                                }
+                            }
+                            Action::Env(Command::Connect {
+                                name,
+                                template,
+                                timeout_seconds,
+                                remote_root,
+                                endpoint_binary,
+                                remote_binary_path,
+                                ready_timeout_seconds,
+                            })
+                        }
+                        Some("disconnect") => Action::Env(Command::Disconnect {
+                            name: value(&mut args)?,
+                        }),
+                        Some(other) => {
+                            return Err(format!(
+                                "Use env list, env connect NAME [...] or env disconnect NAME; {other} is not an env command"
+                            )
+                            .into());
+                        }
+                    };
+                }
                 "hooks" if matches!(options.action, Action::Chat) => {
                     use crate::model::session::{Area, ManagementAction, ManagementRequest};
                     let verb = value(&mut args)?;
@@ -1812,9 +1907,13 @@ impl Options {
                 || options.permission.is_some()
                 || options.worktree
                 || options.worktree_base.is_some()
-                || options.worktree_branch.is_some())
+                || options.worktree_branch.is_some()
+                || !options.envs.is_empty())
         {
             return Err("Commands cannot be combined with chat options".into());
+        }
+        if !options.envs.is_empty() && options.resume.is_some() {
+            return Err("--env creates a new Session and cannot be combined with --resume".into());
         }
         if (options.worktree_base.is_some() || options.worktree_branch.is_some())
             && !options.worktree
@@ -1829,7 +1928,11 @@ impl Options {
         if options.json
             && !matches!(
                 options.action,
-                Action::Exec | Action::Migration(_) | Action::Modality(_) | Action::Worktree(_)
+                Action::Exec
+                    | Action::Migration(_)
+                    | Action::Modality(_)
+                    | Action::Worktree(_)
+                    | Action::Env(_)
             )
         {
             return Err(
@@ -2189,6 +2292,7 @@ impl Options {
         self.worktree = false;
         self.worktree_branch = None;
         self.worktree_base = None;
+        self.envs.clear();
         self.startup = None;
         self.model = None;
         self.permission = None;
@@ -2229,6 +2333,7 @@ impl Options {
             Action::Modality(_)
             | Action::Prompt(_)
             | Action::Settings(_)
+            | Action::Env(_)
             | Action::WorkflowControl { .. }
             | Action::Realtime { .. }
             | Action::Migration(_)
@@ -2915,5 +3020,70 @@ mod worktree_tests {
             .to_string(),
             "Supply --worktree-base only once"
         );
+    }
+
+    #[test]
+    fn env_subcommands_and_repeatable_env_flag() {
+        let options = parse(&["tui", "--env", "local", "--env", "gpu-box"]).unwrap();
+        assert_eq!(options.envs, vec!["local", "gpu-box"]);
+
+        let options = parse(&["exec", "-p", "hi", "--env", "e2b"]).unwrap();
+        assert_eq!(options.envs, vec!["e2b"]);
+
+        assert_eq!(
+            parse(&["tui", "--env", "e2b", "--resume", "s1"])
+                .err()
+                .unwrap()
+                .to_string(),
+            "--env creates a new Session and cannot be combined with --resume"
+        );
+        assert_eq!(
+            parse(&["skills", "list", "--env", "e2b"])
+                .err()
+                .unwrap()
+                .to_string(),
+            "Commands cannot be combined with chat options"
+        );
+
+        let list = parse(&["env", "list", "--json"]).unwrap();
+        assert!(list.json);
+        assert!(matches!(
+            list.action,
+            Action::Env(crate::env_command::Command::List)
+        ));
+
+        let connect = parse(&[
+            "env",
+            "connect",
+            "sandbox-1",
+            "--template",
+            "base",
+            "--timeout",
+            "120",
+            "--remote-root",
+            "/workspace",
+            "--json",
+        ])
+        .unwrap();
+        assert!(connect.json);
+        assert!(matches!(
+            connect.action,
+            Action::Env(crate::env_command::Command::Connect {
+                ref name,
+                ref template,
+                timeout_seconds,
+                ref remote_root,
+                ..
+            }) if name == "sandbox-1"
+                && template.as_deref() == Some("base")
+                && timeout_seconds == Some(120)
+                && remote_root.as_deref() == Some("/workspace")
+        ));
+
+        let disconnect = parse(&["env", "disconnect", "sandbox-1"]).unwrap();
+        assert!(matches!(
+            disconnect.action,
+            Action::Env(crate::env_command::Command::Disconnect { ref name }) if name == "sandbox-1"
+        ));
     }
 }

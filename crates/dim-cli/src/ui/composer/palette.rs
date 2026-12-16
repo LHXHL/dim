@@ -526,6 +526,7 @@ mod tests {
             "tui",
             "theme",
             "language",
+            "env",
             "keys",
             "update",
             "report",

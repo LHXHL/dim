@@ -12,7 +12,7 @@ import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID } from "../rpc/protocol"
 import { SKILL_TOKEN_PREFIX } from "../skill-token"
 import type { SessionView } from "../stores/chat"
 import { useModels } from "../stores/models"
-import { groupWorkspaces, workspaceName } from "../stores/sessions"
+import { groupWorkspaces, workspaceName, type CreateSessionEnv } from "../stores/sessions"
 import { useUiStore } from "../stores/ui"
 import { randomId } from "../uuid"
 import { AccountSettings } from "./account-settings"
@@ -23,6 +23,7 @@ import { Composer, DraftImage, type ComposerHandle } from "./composer"
 import { CommandPalette, useCommandPalette, type CommandName, type SkillChoice } from "./composer-commands"
 import { ModelPicker, type PickerHandle } from "./composer-controls"
 import { DiagnosticsSettings } from "./diagnostics-settings"
+import { NewSessionEnvPicker } from "./env-picker"
 import { readDelegationInventory, useDelegations, type TaskReference } from "./delegations"
 import { ErrorReport, type ErrorReportTarget } from "./error-report"
 import { ExtensionMenu, ExtensionPanel, useExtensionDirectory } from "./extensions"
@@ -30,6 +31,7 @@ import { FileMentions, projectFileSearch, useFileMentions } from "./file-mention
 import { McpSettings } from "./mcp-settings"
 import { ModalitySettings } from "./modality-settings"
 import { PermissionsSettings } from "./permissions-settings"
+import { SandboxSettings } from "./sandbox-settings"
 import { PluginSettings } from "./plugin-settings"
 import { ProviderSettings } from "./provider-settings"
 import { archive, chat, connection, errorMessage, readFixedModelConfig, readHiddenBranches, readLocale, readPhase, sessions, useStoreValue } from "./stores"
@@ -63,6 +65,7 @@ const settingsPages = [
   { id: "plugins", en: "Plugins", zh: "插件" },
   { id: "skills", en: "Skills", zh: "技能" },
   { id: "permissions", en: "Permissions", zh: "权限" },
+  { id: "sandbox", en: "Sandbox", zh: "沙箱" },
   { id: "scheduled", en: "Scheduled tasks", zh: "定时任务" },
   { id: "archived", en: "Archived sessions", zh: "已归档的会话" },
   { id: "diagnostics", en: "Diagnostics", zh: "诊断" },
@@ -566,6 +569,7 @@ export function WorkspaceApp() {
               {settingsPage === "plugins" && <PluginSettings text={text} detail={route.detail} onDirty={markSettingsDirty} />}
               {settingsPage === "skills" && <SkillSettings text={text} detail={route.detail} />}
               {settingsPage === "permissions" && <PermissionsSettings text={text} onDirty={markSettingsDirty} />}
+              {settingsPage === "sandbox" && <SandboxSettings text={text} onDirty={markSettingsDirty} />}
               {settingsPage === "scheduled" && <ScheduledSettings page={route.schedule ?? { kind: "list" }} text={text}
                 onDirty={markSettingsDirty} openSession={select} open={openSettingsPath} />}
               {settingsPage === "archived" && <ArchiveSettings openSession={select} />}
@@ -998,9 +1002,20 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
   openScheduled: (cwd: string) => void
 }) {
   const [cwd, setCwd] = useState(preferredWorkspace ?? workspaces[0])
+  const [selectedEnvs, setSelectedEnvs] = useState<CreateSessionEnv[]>([{ target: "local" }])
+  const [defaultEnv, setDefaultEnv] = useState("local")
   const [draft, setDraft] = useState("")
   const [files, setFiles] = useState<File[]>([])
   const [created, setCreated] = useState<{ id: string; text: string; files: File[]; submissionId: string }>()
+  const selectedEnvsRef = useRef(selectedEnvs)
+  selectedEnvsRef.current = selectedEnvs
+  const createdRef = useRef(created)
+  createdRef.current = created
+  useEffect(() => () => {
+    if (createdRef.current !== undefined) return
+    const pending = selectedEnvsRef.current.filter((entry) => entry.provisionE2b).map((entry) => entry.target)
+    if (pending.length > 0) void sessions.releaseDraftE2b(pending)
+  }, [])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [uploadProgress, setUploadProgress] = useState<number>()
@@ -1025,10 +1040,13 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
     .filter(path => path.toLowerCase().includes(query))
   const customPath = absoluteWorkspacePath.test(queryPath) && !paths.includes(queryPath) ? queryPath : undefined
   const text = linkMentions(draft.trim(), fileMentions)
-  const canSend = enabled && absolute && (text !== "" || files.length > 0)
+  const includesLocal = selectedEnvs.some((entry) => entry.target === "local")
+  const hasCustomEnvs = !(selectedEnvs.length === 1 && selectedEnvs[0]!.target === "local")
+  const canSend = enabled && (!includesLocal || absolute) && (text !== "" || files.length > 0)
   const setupLocked = busy || created !== undefined
   const fixedModelConfig = useStoreValue(readFixedModelConfig)
   const canChooseModel = connection.supports("provider.models.query")
+  const canChooseEnvs = connection.supports("session.create.envs")
   const canReadSkills = enabled && absolute && connection.supports("skills.catalog")
   const autocomplete = enabled && !busy && !composing
   const available = new Set<CommandName>()
@@ -1108,9 +1126,17 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
     setBusy(true)
     setError("")
     try {
-      const id = created?.id ?? await sessions.create(directory, modelChoice.override)
+      const envOptions = hasCustomEnvs
+        ? {
+          envs: selectedEnvs.map((entry) => entry.target === "local" ? { ...entry, cwd: directory } : entry),
+          defaultEnv,
+        }
+        : undefined
+      const id = created?.id ?? await sessions.create(includesLocal ? directory : "", modelChoice.override, envOptions)
       const submissionId = created?.text === text && created.files === files ? created.submissionId : randomId()
-      setCreated({ id, text, files, submissionId })
+      const nextCreated = { id, text, files, submissionId }
+      createdRef.current = nextCreated
+      setCreated(nextCreated)
       await chat.submit(id, ROOT_BRANCH_ID, text, files.length ? {
         images: files.filter(file => file.type.startsWith("image/")),
         files: files.filter(file => !file.type.startsWith("image/")),
@@ -1166,7 +1192,7 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
       {uploadProgress !== undefined && <ProgressBar className="rw-upload-progress" aria-label={translate("composer.uploadingFiles")} value={uploadProgress}>
         <ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track>
       </ProgressBar>}
-      {!absolute && <p className="rw-muted">{translate("newThread.workspaceRequired")}</p>}
+      {includesLocal && !absolute && <p className="rw-muted">{translate("newThread.workspaceRequired")}</p>}
       {resolution.state === "failed" && <p className="rw-muted">{resolution.message}</p>}
       {error && <p className="rw-error" role="alert">{error}</p>}
       {fixedModelConfig && <p className="rw-muted">{translate("composer.fixedModelConfig")}</p>}
@@ -1221,6 +1247,16 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
         </Popover>
         {canChooseModel && <ModelPicker ref={modelPicker} model={model} disabled={!enabled || setupLocked}
           choose={modelChoice.choose} follow={modelChoice.follow} />}
+        {canChooseEnvs && <NewSessionEnvPicker selected={selectedEnvs} defaultEnv={defaultEnv} disabled={!enabled || setupLocked}
+          onChange={(envs, nextDefault) => {
+            const nextTargets = new Set(envs.map((entry) => entry.target))
+            const removed = selectedEnvs
+              .filter((entry) => entry.provisionE2b && !nextTargets.has(entry.target))
+              .map((entry) => entry.target)
+            if (removed.length > 0) void sessions.releaseDraftE2b(removed)
+            setSelectedEnvs(envs)
+            setDefaultEnv(nextDefault)
+          }} />}
         <div className="rw-send-actions">
           <Button type="submit" size="sm" variant="primary" isIconOnly aria-label={translate("composer.send")}
             isDisabled={!canSend} isPending={busy}><ArrowUp size={19} aria-hidden="true" /></Button>

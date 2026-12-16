@@ -1218,6 +1218,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "p pause · r resume · x stop workflow · Esc close" => {
             "p pausieren · r fortsetzen · x Workflow stoppen · Esc schließen"
         }
+        "manage execution environments" => "Ausführungsumgebungen verwalten",
+        "Environments" => "Umgebungen",
+        "Enter default/attach · Ctrl+X detach · Ctrl+R refresh · Esc close" => {
+            "Enter Standard/verbinden · Ctrl+X trennen · Ctrl+R aktualisieren · Esc schließen"
+        }
+        "Loading environments…" => "Umgebungen werden geladen…",
+        "No environments available" => "Keine Umgebungen verfügbar",
+        "No matching environments" => "Keine passenden Umgebungen",
+        "New E2B sandbox" => "Neue E2B-Sandbox",
+        "Session environments" => "Sitzungsumgebungen",
+        "Available environments" => "Verfügbare Umgebungen",
         _ => return None,
     })
 }

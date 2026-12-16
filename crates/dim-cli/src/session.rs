@@ -43,6 +43,8 @@ struct Approval {
     request_id: String,
     call: ApprovalCallView,
     reason: String,
+    #[serde(default)]
+    env: Option<String>,
     #[serde(skip)]
     once: bool,
     #[serde(skip)]
@@ -343,10 +345,14 @@ pub async fn chat(
     let session_id = if let Some(id) = &options.resume {
         id.clone()
     } else {
-        let params = crate::session_create_from_options(client, options).await?;
+        let mut params = crate::session_create_from_options(client, options)?;
+        let provisioned_e2b = crate::provision_creation_envs(client, options, &mut params).await?;
         let created: Created = match client.typed("session.create", params).await {
             Ok(created) => created,
             Err(error) => {
+                if crate::is_definite_rpc_rejection(&error) && !provisioned_e2b.is_empty() {
+                    crate::disconnect_e2b_targets(client, &provisioned_e2b).await;
+                }
                 let error = crate::model_adoption_error(
                     client,
                     options.provider.as_deref().zip(options.model.as_deref()),
@@ -1137,8 +1143,13 @@ async fn wait_turn(
                 prompted = true;
                 continue;
             }
+            let env_tag = approval
+                .env
+                .as_deref()
+                .map(|env| format!(" [{env}]"))
+                .unwrap_or_default();
             display.record(&format!(
-                "[approval] {}: {}",
+                "[approval]{env_tag} {}: {}",
                 approval.call.name, approval.reason
             ))?;
             let keys: &[&str] = match approval.call.name.as_str() {

@@ -253,6 +253,7 @@ mod tests {
                 tool_name: tool.into(),
                 tool_input: serde_json::Value::Null,
                 always: None,
+                env: None,
             });
             self.publish()
         }

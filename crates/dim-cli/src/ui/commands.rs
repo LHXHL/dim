@@ -304,6 +304,12 @@ pub const COMMANDS: &[Command] = &[
         &["lang", "locale"],
         Needs::Nothing,
     ),
+    slash(
+        "env",
+        "manage execution environments",
+        &["envs", "sandbox"],
+        Needs::Nothing,
+    ),
     slash("keys", "show the key bindings", &[], Needs::Nothing),
     slash("update", "check for a newer version", &[], Needs::Nothing),
     Command {
