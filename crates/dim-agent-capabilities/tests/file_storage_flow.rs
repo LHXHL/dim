@@ -684,6 +684,7 @@ async fn workspace_operations_round_trip_through_the_data_face() {
             workspace: cwd.clone(),
             roots: vec![],
             recognize: false,
+            boundary: None,
         })
         .await
         .unwrap();
@@ -699,6 +700,7 @@ async fn workspace_operations_round_trip_through_the_data_face() {
             workspace: cwd.clone(),
             roots: vec![],
             recognize: false,
+            boundary: None,
         })
         .await
         .unwrap();
@@ -717,6 +719,7 @@ async fn workspace_operations_round_trip_through_the_data_face() {
                 identity: None,
             }],
             recognize: false,
+            boundary: None,
         })
         .await
         .unwrap();
@@ -1016,6 +1019,7 @@ async fn resolve_recognizes_a_linked_worktree() {
             workspace: text(&workspace),
             roots: vec![],
             recognize: true,
+            boundary: None,
         })
         .await
         .unwrap();
@@ -1043,6 +1047,7 @@ async fn resolve_recognizes_a_linked_worktree() {
                 identity: worktree.root_identity,
             }],
             recognize: true,
+            boundary: None,
         })
         .await
         .unwrap();
@@ -1069,6 +1074,7 @@ async fn resolve_leaves_non_git_paths_without_a_worktree() {
             workspace: text(&workspace),
             roots: vec![],
             recognize: true,
+            boundary: None,
         })
         .await
         .unwrap();

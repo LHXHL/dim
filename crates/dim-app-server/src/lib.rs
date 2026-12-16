@@ -999,11 +999,12 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     let native_home = execution_root.filter(|_| config.database_path.is_some());
     let mut files =
         dim_agent_capabilities::file_storage::FileStoragePlugin::new(config.file_roots.clone());
-    if let Some(home) = &config.platform_home {
-        files = files.resolution_home(home.clone());
-    }
     if let Some(boundary) = &config.workspace_boundary {
-        files = files.workspace_boundary(boundary.clone());
+        files = files
+            .resolution_home(boundary.home.clone())
+            .workspace_boundary(boundary.clone());
+    } else if let Some(home) = &config.platform_home {
+        files = files.resolution_home(home.clone());
     }
     if execution_root.is_some() {
         files = files.with_mount_target(dim_agent_capabilities::environment::MountTarget::Local);

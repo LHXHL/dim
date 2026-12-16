@@ -361,6 +361,11 @@ pub struct HostFacts {
     pub toolchain: Option<ToolchainSourceHost>,
 }
 
+pub(crate) fn process_home() -> PathBuf {
+    let env: Vec<_> = std::env::vars_os().collect();
+    native::home(&env).unwrap_or_else(|_| std::env::temp_dir())
+}
+
 impl HostFacts {
     pub fn with_home(mut self, home: impl Into<PathBuf>) -> Self {
         self.home = home.into();

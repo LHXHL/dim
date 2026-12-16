@@ -647,3 +647,193 @@ async fn configured_platform_home_unifies_tilde_resolution_in_app_server() {
     server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn boundary_home_distinct_from_platform_home_unifies_admission_read_search_and_edit() {
+    let home = home();
+    let app_home = home.join("app-home");
+    let boundary_home = home.join("boundary-home");
+    std::fs::create_dir_all(&app_home).unwrap();
+    std::fs::create_dir_all(&boundary_home).unwrap();
+    let app_home = app_home.canonicalize().unwrap();
+    let boundary_home = boundary_home.canonicalize().unwrap();
+    std::fs::write(app_home.join("tilde-note.txt"), "WRONG_APP_HOME\n").unwrap();
+    std::fs::write(
+        boundary_home.join("tilde-note.txt"),
+        "RIGHT_BOUNDARY_HOME\n",
+    )
+    .unwrap();
+
+    let boundary = dim_agent_capabilities::workspace_tools::FileToolBoundary {
+        workspace: boundary_home.clone(),
+        home: boundary_home.clone(),
+        write_roots: Vec::new(),
+        read_only_roots: Vec::new(),
+    };
+
+    let (mut cfg, socket_dir) = config(&home);
+    cfg.platform_home = Some(app_home.clone());
+    cfg.workspace_boundary = Some(boundary.clone());
+    cfg.session_defaults.tools = Some(vec![
+        "read".into(),
+        "write".into(),
+        "edit".into(),
+        "glob".into(),
+        "grep".into(),
+    ]);
+    cfg.session_defaults.permission_policy = dim_agent_types::PermissionPolicy {
+        preset: dim_agent_types::PermissionPreset::WorkspaceWrite,
+        ..Default::default()
+    };
+
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        ModelProviderPlugin::new,
+        WorkspaceToolsConfig {
+            boundary: Some(boundary),
+            output_root: home.join("outputs"),
+        },
+        BranchToolConfig::default(),
+    );
+    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::session_grants::install(&mut builder);
+    dim_agent_capabilities::file_access::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    let server = serve(builder, cfg).await.unwrap();
+    hold_temp_dir(socket_dir);
+
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc("session.create", json!({"cwd": boundary_home}))
+        .await;
+    assert_ok(&created);
+    let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    async fn submit_and_wait(client: &mut Client, session: &str, text: String) {
+        let sent = client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": session, "branchId": "main", "text": text}),
+            )
+            .await;
+        assert_ok(&sent);
+        let idle = client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": session, "branchId": "main"}),
+            )
+            .await;
+        assert_ok(&idle);
+    }
+
+    submit_and_wait(
+        &mut client,
+        &session,
+        format!("tool:read {}", json!({"path": "~/tilde-note.txt"})),
+    )
+    .await;
+    submit_and_wait(
+        &mut client,
+        &session,
+        format!(
+            "tool:edit {}",
+            json!({
+                "path": "~/tilde-note.txt",
+                "edits": [{"oldText": "RIGHT_BOUNDARY_HOME", "newText": "EDITED_BOUNDARY_HOME"}]
+            })
+        ),
+    )
+    .await;
+    submit_and_wait(
+        &mut client,
+        &session,
+        format!(
+            "tool:write {}",
+            json!({"path": "~/created.txt", "content": "created in boundary\n"})
+        ),
+    )
+    .await;
+    submit_and_wait(
+        &mut client,
+        &session,
+        format!(
+            "tool:grep {}",
+            json!({"pattern": "EDITED_BOUNDARY_HOME", "path": "~/tilde-note.txt"})
+        ),
+    )
+    .await;
+    submit_and_wait(
+        &mut client,
+        &session,
+        format!("tool:glob {}", json!({"pattern": "*.txt", "path": "~"})),
+    )
+    .await;
+
+    assert_eq!(
+        std::fs::read_to_string(boundary_home.join("tilde-note.txt")).unwrap(),
+        "EDITED_BOUNDARY_HOME\n",
+        "admission, read, revision binding, and edit must agree on boundary.home"
+    );
+    assert_eq!(
+        std::fs::read_to_string(boundary_home.join("created.txt")).unwrap(),
+        "created in boundary\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(app_home.join("tilde-note.txt")).unwrap(),
+        "WRONG_APP_HOME\n",
+        "app_home must stay untouched when boundary.home differs"
+    );
+    assert!(!app_home.join("created.txt").exists());
+
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (mut default_cfg, default_socket) = config(&home);
+    default_cfg.platform_home = None;
+    default_cfg.workspace_boundary = None;
+    let mut default_builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut default_builder,
+        ModelProviderPlugin::new,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: home.join("outputs-default"),
+        },
+        BranchToolConfig::default(),
+    );
+    defaults::mock_model_hosts(&mut default_builder);
+    let default_server = serve(default_builder, default_cfg).await.unwrap();
+    hold_temp_dir(default_socket);
+    let storage = default_server
+        .service::<dim_agent_capabilities::file_storage::FileStorage>()
+        .unwrap();
+    let platform = default_server
+        .service::<dim_agent_capabilities::host_platform::HostPlatform>()
+        .unwrap();
+    let platform_home = platform.info().await.unwrap().home;
+    let resolved = storage
+        .resolve(
+            dim_agent_capabilities::file_storage::WorkspaceResolveRequest {
+                path: "~/probe-default-home".into(),
+                cwd: boundary_home.to_string_lossy().into_owned(),
+                workspace: boundary_home.to_string_lossy().into_owned(),
+                roots: Vec::new(),
+                recognize: false,
+                boundary: None,
+            },
+        )
+        .await
+        .unwrap();
+    let expected_default = std::fs::canonicalize(&platform_home)
+        .unwrap()
+        .join("probe-default-home");
+    assert_eq!(
+        PathBuf::from(&resolved.path),
+        expected_default,
+        "without explicit overrides, FileStorage and HostPlatform must agree on home"
+    );
+    default_server.shutdown();
+    default_server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+}

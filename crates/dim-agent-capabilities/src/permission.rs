@@ -384,16 +384,33 @@ impl Permission {
         let category = PermissionRisk::of(risk);
         let write = category == PermissionRisk::WriteFilesystem;
         let needs_home = write || category == PermissionRisk::ReadFilesystem;
-        let home = match (needs_home, self.ctx.get_at(&self.platform)) {
-            (true, Some(platform)) => match platform.info().await {
-                Ok(info) => Some(PathBuf::from(info.home)),
-                Err(error) => {
-                    return Ok(Decision::Deny {
-                        reason: format!("Host home could not be read: {error}"),
-                    });
+        let home = if needs_home {
+            let from_facts = if let Some(facts) = self.ctx.get_at(&self.facts) {
+                tokio::select! {
+                    result = facts.0.home(cancel.clone()) => result.ok().flatten(),
+                    _ = cancel.cancelled() => {
+                        return Err(DecisionError::Cancelled {
+                            reason: CANCELLED.into(),
+                        });
+                    }
                 }
-            },
-            _ => None,
+            } else {
+                None
+            };
+            match (from_facts, self.ctx.get_at(&self.platform)) {
+                (Some(home), _) => Some(home),
+                (None, Some(platform)) => match platform.info().await {
+                    Ok(info) => Some(PathBuf::from(info.home)),
+                    Err(error) => {
+                        return Ok(Decision::Deny {
+                            reason: format!("Host home could not be read: {error}"),
+                        });
+                    }
+                },
+                (None, None) => None,
+            }
+        } else {
+            None
         };
         let read_facts = (category == PermissionRisk::ReadFilesystem)
             .then(|| self.ctx.get_at(&self.facts))

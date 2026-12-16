@@ -170,6 +170,61 @@ struct Root {
     io_gate: Arc<Mutex<()>>,
     slot: Slot,
     releases: u64,
+    pinned_identity: Option<native::RootIdentity>,
+    canonical_path: PathBuf,
+}
+
+#[derive(Clone)]
+pub(crate) struct PinnedBoundary {
+    pub(crate) boundary: FileToolBoundary,
+    pins: Vec<(PathBuf, native::RootIdentity)>,
+}
+
+impl PinnedBoundary {
+    fn pin(boundary: FileToolBoundary) -> Result<Self> {
+        let canonical = boundary.canonicalize()?;
+        let mut candidates = Vec::new();
+        for root in canonical.write_space() {
+            candidates.push(root.clone());
+        }
+        candidates.push(canonical.home.clone());
+        for root in &canonical.read_only_roots {
+            candidates.push(root.clone());
+        }
+        let mut pins = Vec::new();
+        for dir in candidates {
+            if pins.iter().any(|(existing, _)| existing == &dir) {
+                continue;
+            }
+            if dir.is_dir() {
+                let handle = native::open_root(&dir)?;
+                if let Ok(identity) = native::root_identity(&handle) {
+                    pins.push((dir, identity));
+                }
+            }
+        }
+        Ok(Self {
+            boundary: canonical,
+            pins,
+        })
+    }
+
+    fn verify(&self) -> std::result::Result<(), FileError> {
+        for (dir, expected) in &self.pins {
+            let handle = native::open_root(dir).map_err(|_| {
+                FileError::invalid("authorized file boundary is unavailable or changed identity")
+            })?;
+            let current = native::root_identity(&handle).map_err(|_| {
+                FileError::invalid("authorized file boundary could not verify identity")
+            })?;
+            if &current != expected {
+                return Err(FileError::invalid(
+                    "authorized file boundary changed directory identity",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 enum Slot {
@@ -184,15 +239,18 @@ enum Slot {
     },
 }
 impl Root {
-    fn held(handle: File) -> Self {
+    fn held(handle: File, canonical_path: PathBuf) -> Self {
+        let identity = native::root_identity(&handle).ok();
         Self {
             io_gate: Arc::new(Mutex::new(())),
             slot: Slot::Open {
-                identity: native::root_identity(&handle).ok(),
+                identity,
                 handle: Some(handle),
                 generation: 0,
             },
             releases: 0,
+            pinned_identity: identity,
+            canonical_path,
         }
     }
     #[cfg(feature = "testing")]
@@ -262,10 +320,11 @@ pub struct FileStorage {
     stopping: CancellationToken,
     drained: Notify,
     ctx: Mutex<Option<Ctx>>,
-    workspace_boundary: Mutex<Option<FileToolBoundary>>,
+    workspace_boundary: Mutex<Option<PinnedBoundary>>,
     workspace: Mutex<Option<Arc<WorkspaceFs>>>,
     write_locks: Arc<crate::workspace_tools::files::FileWriteCoordinator>,
     resolution_home: PathBuf,
+    resolution_home_explicit: bool,
     mentions: Arc<MentionIndex>,
     target: crate::environment::MountTarget,
 }
@@ -282,6 +341,7 @@ impl FileStorage {
     fn open(
         roots: Arc<Mutex<Vec<PathBuf>>>,
         resolution_home: PathBuf,
+        resolution_home_explicit: bool,
         target: crate::environment::MountTarget,
     ) -> Result<Arc<Self>> {
         if cfg!(not(any(unix, windows))) {
@@ -291,14 +351,21 @@ impl FileStorage {
             .lock()
             .unwrap()
             .iter()
-            .map(|root| native::open_root(root))
+            .map(|root| {
+                let handle = native::open_root(root)?;
+                let canonical = std::fs::canonicalize(root)?;
+                Ok((handle, canonical))
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(Arc::new_cyclic(|own| Self {
             own: own.clone(),
             generation: Uuid::new_v4(),
             roots,
             state: Mutex::new(State {
-                roots: handles.into_iter().map(Root::held).collect(),
+                roots: handles
+                    .into_iter()
+                    .map(|(handle, canonical)| Root::held(handle, canonical))
+                    .collect(),
                 active: 0,
                 cleanup_errors: Vec::new(),
             }),
@@ -309,14 +376,17 @@ impl FileStorage {
             workspace: Mutex::new(None),
             write_locks: Arc::default(),
             resolution_home,
+            resolution_home_explicit,
             mentions: Arc::default(),
             target,
         }))
     }
 
-    fn set_workspace_boundary(&self, boundary: Option<FileToolBoundary>) {
-        *self.workspace_boundary.lock().unwrap() = boundary;
+    fn set_workspace_boundary(&self, boundary: Option<FileToolBoundary>) -> Result<()> {
+        let pinned = boundary.map(PinnedBoundary::pin).transpose()?;
+        *self.workspace_boundary.lock().unwrap() = pinned;
         self.workspace.lock().unwrap().take();
+        Ok(())
     }
 
     async fn register_root(&self, root: PathBuf, cancel: &CancellationToken) -> Result<usize> {
@@ -341,6 +411,7 @@ impl FileStorage {
             self.check(cancel)?;
             let Some((index, gate, releases)) = self.observe(root) else {
                 let opened = native::open_root(root);
+                let canonical = std::fs::canonicalize(root);
                 self.check(cancel)?;
                 let mut state = self.state.lock().unwrap();
                 let mut paths = self.roots.lock().unwrap();
@@ -348,7 +419,7 @@ impl FileStorage {
                     continue;
                 }
                 let index = paths.len();
-                state.roots.push(Root::held(opened?));
+                state.roots.push(Root::held(opened?, canonical?));
                 paths.push(root.to_path_buf());
                 return Ok(index);
             };
@@ -663,6 +734,7 @@ mod roots {
         let storage = FileStorage::open(
             Arc::new(Mutex::new(Vec::new())),
             default_resolution_home(),
+            false,
             crate::environment::MountTarget::Local,
         )
         .unwrap();
@@ -1337,10 +1409,51 @@ impl FileStoragePlugin {
 }
 
 fn default_resolution_home() -> PathBuf {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+    crate::host_platform::process_home()
+}
+
+pub(crate) fn verify_pinned_boundary(
+    storage: &FileStorage,
+) -> std::result::Result<Option<FileToolBoundary>, FileError> {
+    let pinned = storage.workspace_boundary.lock().unwrap().clone();
+    match pinned {
+        Some(pinned) => {
+            pinned.verify()?;
+            Ok(Some(pinned.boundary))
+        }
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn verify_registered_roots(storage: &FileStorage) -> Vec<PathBuf> {
+    let entries: Vec<(PathBuf, PathBuf, Option<native::RootIdentity>)> = {
+        let state = storage.state.lock().unwrap();
+        let paths = storage.roots.lock().unwrap();
+        paths
+            .iter()
+            .zip(state.roots.iter())
+            .map(|(path, root)| {
+                (
+                    path.clone(),
+                    root.canonical_path.clone(),
+                    root.pinned_identity,
+                )
+            })
+            .collect()
+    };
+    let mut verified = Vec::with_capacity(entries.len());
+    for (path, canonical, expected) in entries {
+        let Ok(handle) = native::open_root(&path) else {
+            continue;
+        };
+        if let Some(expected) = expected
+            && native::root_identity(&handle).ok() != Some(expected)
+        {
+            continue;
+        }
+        verified.push(canonical);
+    }
+    verified
 }
 impl Plugin for FileStoragePlugin {
     type Deps = ();
@@ -1349,20 +1462,27 @@ impl Plugin for FileStoragePlugin {
     }
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
         let roots = self.roots.clone();
+        let resolution_home_explicit =
+            self.resolution_home.is_some() || self.workspace_boundary.is_some();
         let resolution_home = self
             .resolution_home
             .clone()
+            .or_else(|| self.workspace_boundary.as_ref().map(|b| b.home.clone()))
             .unwrap_or_else(default_resolution_home);
+        let workspace_boundary = self.workspace_boundary.clone();
         let target = self
             .target
             .clone()
             .unwrap_or(crate::environment::MountTarget::Local);
-        let storage =
-            tokio::task::spawn_blocking(move || FileStorage::open(roots, resolution_home, target))
-                .await
-                .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?
-                .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
-        storage.set_workspace_boundary(self.workspace_boundary.clone());
+        let storage = tokio::task::spawn_blocking(move || -> Result<Arc<FileStorage>> {
+            let storage =
+                FileStorage::open(roots, resolution_home, resolution_home_explicit, target)?;
+            storage.set_workspace_boundary(workspace_boundary)?;
+            Ok(storage)
+        })
+        .await
+        .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?
+        .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
         *storage.ctx.lock().unwrap() = Some(ctx.clone());
         let owner = storage.clone();
         ctx.effect(move || async move {
@@ -2221,6 +2341,7 @@ fn lock_keys_stay_exclusive_across_concurrent_directory_removal() {
     let storage = FileStorage::open(
         Arc::new(Mutex::new(vec![root.clone()])),
         root.clone(),
+        true,
         crate::environment::MountTarget::Local,
     )
     .unwrap();

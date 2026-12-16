@@ -178,6 +178,7 @@ impl FsHost {
         path: &str,
         cwd: &Path,
         workspace: &Path,
+        boundary: Option<crate::file_storage::WorkspaceBoundary>,
         cancel: CancellationToken,
     ) -> Result<crate::file_storage::WorkspaceResolveReply, HostError> {
         match self {
@@ -189,6 +190,7 @@ impl FsHost {
                     workspace: workspace.to_string_lossy().into_owned(),
                     roots: Vec::new(),
                     recognize: false,
+                    boundary,
                 },
                 cancel,
             )
@@ -429,7 +431,13 @@ impl FileTools {
     ) -> Result<PathBuf, PathError> {
         if let Some(host) = self.resolve_fs_host(cancel).await {
             match host
-                .resolve(input_path, &self.cwd, &self.cwd, cancel.clone())
+                .resolve(
+                    input_path,
+                    &self.cwd,
+                    &self.cwd,
+                    self.wire_boundary(),
+                    cancel.clone(),
+                )
                 .await
             {
                 Ok(reply) => return Ok(PathBuf::from(reply.path)),
@@ -634,20 +642,23 @@ impl FileToolBoundary {
                 .collect::<std::io::Result<_>>()?,
         })
     }
+    pub(crate) fn allows(&self, path: &Path, access: Access) -> bool {
+        if self.write_space().any(|root| path.starts_with(root)) {
+            true
+        } else if access == Access::Write {
+            false
+        } else {
+            path.starts_with(&self.home)
+                || self
+                    .read_only_roots
+                    .iter()
+                    .any(|root| path.starts_with(root))
+        }
+    }
 }
 
 fn inside(boundary: &FileToolBoundary, path: &Path, access: Access) -> bool {
-    if boundary.write_space().any(|root| path.starts_with(root)) {
-        true
-    } else if access == Access::Write {
-        false
-    } else {
-        path.starts_with(&boundary.home)
-            || boundary
-                .read_only_roots
-                .iter()
-                .any(|root| path.starts_with(root))
-    }
+    boundary.allows(path, access)
 }
 
 pub(crate) fn refused(path: &Path) -> ToolResult {

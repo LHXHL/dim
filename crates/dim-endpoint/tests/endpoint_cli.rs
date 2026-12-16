@@ -169,6 +169,7 @@ async fn standalone_binary_serves_stdio_with_and_without_endpoint_subcommand() {
                 workspace: cwd.clone(),
                 roots: Vec::new(),
                 recognize: false,
+                boundary: None,
             },),
         )
         .await
@@ -315,6 +316,7 @@ async fn standalone_binary_serves_stdio_with_and_without_endpoint_subcommand() {
                 workspace: cwd.clone(),
                 roots: Vec::new(),
                 recognize: false,
+                boundary: None,
             },),
         )
         .await;
@@ -485,6 +487,90 @@ async fn standalone_binary_serves_stdio_with_and_without_endpoint_subcommand() {
         assert!(
             widened_read.is_err(),
             "widening boundary beyond --root must be rejected: {widened_read:?}"
+        );
+
+        let outside_workspace_resolve: Result<WorkspaceResolveReply, _> = call_service(
+            &root,
+            &fs_service,
+            "resolve",
+            (WorkspaceResolveRequest {
+                path: "note.txt".into(),
+                cwd: cwd.clone(),
+                workspace: outside_dir.to_string_lossy().into_owned(),
+                roots: Vec::new(),
+                recognize: false,
+                boundary: None,
+            },),
+        )
+        .await;
+        assert!(
+            outside_workspace_resolve.is_err(),
+            "resolve with workspace outside --root must fail: {outside_workspace_resolve:?}"
+        );
+
+        let outside_roots_resolve: Result<WorkspaceResolveReply, _> = call_service(
+            &root,
+            &fs_service,
+            "resolve",
+            (WorkspaceResolveRequest {
+                path: "note.txt".into(),
+                cwd: cwd.clone(),
+                workspace: cwd.clone(),
+                roots: vec![
+                    dim_agent_capabilities::file_storage::WorkspaceResolveRootInput {
+                        root: outside_dir.to_string_lossy().into_owned(),
+                        subtree: outside_dir.to_string_lossy().into_owned(),
+                        identity: None,
+                    },
+                ],
+                recognize: false,
+                boundary: None,
+            },),
+        )
+        .await;
+        assert!(
+            outside_roots_resolve.is_err(),
+            "resolve with roots outside --root must fail: {outside_roots_resolve:?}"
+        );
+
+        let moved_workspace = dir.join("moved-workspace");
+        std::fs::rename(&workspace, &moved_workspace).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("note.txt"), "DECOY_SWAPPED_ROOT").unwrap();
+
+        let swapped_resolve: Result<WorkspaceResolveReply, _> = call_service(
+            &root,
+            &fs_service,
+            "resolve",
+            (WorkspaceResolveRequest {
+                path: "note.txt".into(),
+                cwd: cwd.clone(),
+                workspace: cwd.clone(),
+                roots: Vec::new(),
+                recognize: false,
+                boundary: None,
+            },),
+        )
+        .await;
+        assert!(
+            swapped_resolve.is_err(),
+            "replaced root directory must not acquire authorization on resolve: {swapped_resolve:?}"
+        );
+
+        let swapped_read: Result<WorkspaceReadReply, _> = call_service(
+            &root,
+            &fs_service,
+            "workspaceRead",
+            (WorkspaceToolRequest {
+                cwd: cwd.clone(),
+                input: json!({ "path": "note.txt" }).as_object().unwrap().clone(),
+                boundary: None,
+            },),
+        )
+        .await;
+        assert!(
+            swapped_read.is_err(),
+            "replaced root directory must not acquire authorization on read: {swapped_read:?}"
         );
 
         let _ = closer_stdin.lock().unwrap().take();

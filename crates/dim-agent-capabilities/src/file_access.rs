@@ -102,6 +102,9 @@ pub trait ReadFileAccessFacts: Send + Sync + 'static {
         cwd: &Path,
         cancel: CancellationToken,
     ) -> HostFuture<'_, Vec<PathBuf>>;
+    fn home(&self, _cancel: CancellationToken) -> HostFuture<'_, Option<PathBuf>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 pub struct FileAccessFacts(pub Arc<dyn ReadFileAccessFacts>);
 
@@ -142,6 +145,7 @@ impl ReadFileAccessFacts for Facts {
                     workspace: cwd.to_string_lossy().into_owned(),
                     roots: Vec::new(),
                     recognize: false,
+                    boundary: None,
                 },
                 cancel.clone(),
             )
@@ -197,6 +201,13 @@ impl ReadFileAccessFacts for Facts {
     ) -> HostFuture<'_, Vec<PathBuf>> {
         let cwd = cwd.to_path_buf();
         Box::pin(async move { self.worktrees.roots(&cwd, cancel).await })
+    }
+    fn home(&self, _cancel: CancellationToken) -> HostFuture<'_, Option<PathBuf>> {
+        Box::pin(async move {
+            Ok(Some(
+                crate::file_storage::workspace::effective_resolution_home(&self.storage).await,
+            ))
+        })
     }
 }
 
@@ -374,6 +385,7 @@ impl Worktrees {
                 path,
                 roots,
                 recognize,
+                boundary: None,
             },
             cancel,
         )

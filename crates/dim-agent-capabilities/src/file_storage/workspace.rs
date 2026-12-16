@@ -48,6 +48,8 @@ pub struct WorkspaceResolveRequest {
     pub roots: Vec<WorkspaceResolveRootInput>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recognize: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<WorkspaceBoundary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,17 +191,30 @@ pub(crate) fn host_error(error: crate::host::HostError) -> FileError {
 
 impl FileStorage {}
 
-pub(crate) fn workspace_fs(
+pub(crate) async fn effective_resolution_home(storage: &FileStorage) -> PathBuf {
+    if storage.resolution_home_explicit {
+        return storage.resolution_home.clone();
+    }
+    if let Some(platform) = host_platform(storage)
+        && let Ok(info) = platform.info().await
+        && !info.home.is_empty()
+    {
+        return PathBuf::from(info.home);
+    }
+    storage.resolution_home.clone()
+}
+
+pub(crate) async fn workspace_fs(
     storage: &FileStorage,
     boundary: Option<&WorkspaceBoundary>,
 ) -> Result<Arc<WorkspaceFs>, FileError> {
-    let host = storage.workspace_boundary.lock().unwrap().clone();
+    let host = super::verify_pinned_boundary(storage)?;
     let locks = storage.write_locks.clone();
     let requested = boundary.map(|boundary| boundary.boundary()).transpose()?;
     let effective = match (host, requested) {
         (None, None) => None,
         (None, Some(mut boundary)) => {
-            let roots = storage.roots.lock().unwrap().clone();
+            let roots = super::verify_registered_roots(storage);
             boundary = canonicalize_boundary(&boundary)?;
             let covered = |target: &PathBuf| roots.iter().any(|root| target.starts_with(root));
             if !covered(&boundary.workspace) {
@@ -215,32 +230,33 @@ pub(crate) fn workspace_fs(
             boundary.read_only_roots.retain(covered);
             Some((boundary, true))
         }
-        (Some(host), None) => Some((canonicalize_boundary(&host)?, false)),
+        (Some(host), None) => Some((host, false)),
         (Some(host), Some(boundary)) => Some((
-            intersect_boundaries(
-                &canonicalize_boundary(&host)?,
-                &canonicalize_boundary(&boundary)?,
-            )?,
+            intersect_boundaries(&host, &canonicalize_boundary(&boundary)?)?,
             true,
         )),
     };
     Ok(match effective {
-        Some((boundary, requested_home)) => {
-            let home = if requested_home {
+        Some((boundary, use_request_home)) => {
+            let home = if use_request_home {
                 boundary.home.clone()
             } else {
-                storage.resolution_home.clone()
+                effective_resolution_home(storage).await
             };
             Arc::new(WorkspaceFs::with_locks(home, locks, Some(boundary)))
         }
         None => {
-            let home = storage.resolution_home.clone();
-            storage
-                .workspace
-                .lock()
-                .unwrap()
-                .get_or_insert_with(|| Arc::new(WorkspaceFs::with_locks(home, locks, None)))
-                .clone()
+            let home = effective_resolution_home(storage).await;
+            let mut slot = storage.workspace.lock().unwrap();
+            if let Some(existing) = slot.as_ref()
+                && existing.home() == home
+            {
+                existing.clone()
+            } else {
+                let created = Arc::new(WorkspaceFs::with_locks(home, locks, None));
+                *slot = Some(created.clone());
+                created
+            }
         }
     })
 }
@@ -347,7 +363,7 @@ pub(crate) async fn workspace_resolve(
     request: WorkspaceResolveRequest,
     cancel: CancellationToken,
 ) -> Result<WorkspaceResolveReply, FileError> {
-    let fs = workspace_fs(storage, None)?;
+    let fs = workspace_fs(storage, request.boundary.as_ref()).await?;
     if request.path.is_empty() {
         return Err(FileError::invalid("resolve requires a non-empty path"));
     }
@@ -368,16 +384,25 @@ pub(crate) async fn workspace_resolve(
         workspace.clone(),
     );
     let cwd_blocking = cwd.clone();
+    let boundary_blocking = boundary.clone();
     let resolved = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf), String> {
         let path = crate::workspace_tools::files::resolve_path(
             &cwd_blocking,
             &home,
-            boundary.as_ref(),
+            boundary_blocking.as_ref(),
             Access::Read,
             &path_input,
         )
         .map_err(|error| error.to_string())?;
         let workspace = canonical_prefix(workspace_input).map_err(|error| error.to_string())?;
+        if let Some(boundary) = boundary_blocking.as_ref()
+            && !boundary.allows(&workspace, Access::Read)
+        {
+            return Err(format!(
+                "Path is outside the configured file roots: {}",
+                workspace.display()
+            ));
+        }
         Ok((path, workspace))
     })
     .await
@@ -397,20 +422,44 @@ pub(crate) async fn workspace_resolve(
     for input in &request.roots {
         let root = input.clone();
         let target = path.clone();
-        let checked = tokio::task::spawn_blocking(move || {
+        let boundary_check = boundary.clone();
+        let checked = tokio::task::spawn_blocking(move || -> Result<(bool, bool), String> {
+            let root_path = PathBuf::from(&root.root);
             let subtree = PathBuf::from(&root.subtree);
-            let valid = std::fs::canonicalize(&root.root)
-                .is_ok_and(|canonical| canonical == Path::new(&root.root))
-                && canonical_prefix(subtree.clone()).is_ok_and(|canonical| canonical == subtree)
-                && root.identity.is_none_or(|expected| {
-                    directory_identity(Path::new(&root.root)) == Some(expected)
-                });
-            (valid, target.starts_with(&subtree))
+            if let Some(boundary) = boundary_check.as_ref() {
+                let root_canonical =
+                    canonical_prefix(root_path.clone()).map_err(|error| error.to_string())?;
+                let subtree_canonical =
+                    canonical_prefix(subtree.clone()).map_err(|error| error.to_string())?;
+                if !boundary.allows(&root_canonical, Access::Read)
+                    || !boundary.allows(&subtree_canonical, Access::Read)
+                {
+                    return Err(format!(
+                        "Path is outside the configured file roots: {}",
+                        root.root
+                    ));
+                }
+            }
+            let valid = std::fs::canonicalize(&root_path).is_ok_and(|canonical| {
+                canonical == root_path
+                    && boundary_check
+                        .as_ref()
+                        .is_none_or(|b| b.allows(&canonical, Access::Read))
+            }) && canonical_prefix(subtree.clone()).is_ok_and(|canonical| {
+                canonical == subtree
+                    && boundary_check
+                        .as_ref()
+                        .is_none_or(|b| b.allows(&canonical, Access::Read))
+            }) && root
+                .identity
+                .is_none_or(|expected| directory_identity(&root_path) == Some(expected));
+            Ok((valid, target.starts_with(&subtree)))
         })
         .await
         .map_err(|error| FileError::Io {
             message: format!("resolve task failed: {error}"),
-        })?;
+        })?
+        .map_err(FileError::invalid)?;
         let (valid, contains) = checked;
         inside_roots |= valid && contains;
         roots.push(WorkspaceResolveRootReply {
@@ -423,7 +472,19 @@ pub(crate) async fn workspace_resolve(
     let mut discovery_error = None;
     if request.recognize && !workspace_inside && !system && !inside_roots {
         match recognize(&host_platform(storage), &path, &workspace, &cancel).await {
-            Ok(candidate) => worktree = candidate,
+            Ok(Some(candidate)) => {
+                let allowed = match boundary.as_ref() {
+                    Some(b) => {
+                        b.allows(Path::new(&candidate.root), Access::Read)
+                            && b.allows(Path::new(&candidate.subtree), Access::Read)
+                    }
+                    None => true,
+                };
+                if allowed {
+                    worktree = Some(candidate);
+                }
+            }
+            Ok(None) => {}
             Err(error) => discovery_error = Some(error),
         }
     }
@@ -509,7 +570,8 @@ pub(crate) async fn workspace_read_op(
     cancel: CancellationToken,
 ) -> Result<WorkspaceReadReply, FileError> {
     workspace_tool_input(&request)?;
-    workspace_fs(storage, request.boundary.as_ref())?
+    workspace_fs(storage, request.boundary.as_ref())
+        .await?
         .workspace_read(Path::new(&request.cwd), &request.input, cancel.clone())
         .await
         .map_err(host_error)
@@ -522,7 +584,8 @@ pub(crate) async fn workspace_write_op(
 ) -> Result<WorkspaceWriteReply, FileError> {
     workspace_tool_input_cwd(&request.cwd)?;
     let binding = request.binding.unwrap_or(WriteBindingInput::None);
-    workspace_fs(storage, request.boundary.as_ref())?
+    workspace_fs(storage, request.boundary.as_ref())
+        .await?
         .workspace_write(
             Path::new(&request.cwd),
             &request.input,
@@ -539,7 +602,8 @@ pub(crate) async fn workspace_edit_op(
     cancel: CancellationToken,
 ) -> Result<WorkspaceWriteReply, FileError> {
     workspace_tool_input_cwd(&request.cwd)?;
-    workspace_fs(storage, request.boundary.as_ref())?
+    workspace_fs(storage, request.boundary.as_ref())
+        .await?
         .workspace_edit(
             Path::new(&request.cwd),
             &request.input,
@@ -556,7 +620,8 @@ pub(crate) async fn workspace_glob_op(
     cancel: CancellationToken,
 ) -> Result<ToolResult, FileError> {
     workspace_tool_input_cwd(&request.cwd)?;
-    workspace_fs(storage, request.boundary.as_ref())?
+    workspace_fs(storage, request.boundary.as_ref())
+        .await?
         .glob(Path::new(&request.cwd), &request.input, cancel.clone())
         .await
         .map_err(host_error)
@@ -568,7 +633,8 @@ pub(crate) async fn workspace_grep_op(
     cancel: CancellationToken,
 ) -> Result<ToolResult, FileError> {
     workspace_tool_input_cwd(&request.cwd)?;
-    workspace_fs(storage, request.boundary.as_ref())?
+    workspace_fs(storage, request.boundary.as_ref())
+        .await?
         .grep(Path::new(&request.cwd), &request.input, cancel.clone())
         .await
         .map_err(host_error)
@@ -579,7 +645,7 @@ pub(crate) async fn workspace_mentions_op(
     request: MentionsRequest,
     cancel: CancellationToken,
 ) -> Result<MentionsReply, FileError> {
-    let fs = workspace_fs(storage, None)?;
+    let fs = workspace_fs(storage, None).await?;
     let cwd = PathBuf::from(&request.cwd);
     if !cwd.is_absolute() {
         return Err(FileError::invalid("mentions cwd must be an absolute path"));
@@ -594,13 +660,7 @@ pub(crate) async fn workspace_mentions_op(
             message: format!("mentions cwd task failed: {error}"),
         })?
         .map_err(FileError::invalid)?;
-        let inside = boundary.write_space().any(|root| scoped.starts_with(root))
-            || scoped.starts_with(&boundary.home)
-            || boundary
-                .read_only_roots
-                .iter()
-                .any(|root| scoped.starts_with(root));
-        if !inside {
+        if !boundary.allows(&scoped, Access::Read) {
             return Err(FileError::invalid(
                 "mentions cwd is outside the host file boundary",
             ));

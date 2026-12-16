@@ -254,12 +254,19 @@ export type WorkspaceResolveRootInput = {
   identity?: DirectoryIdentity | null
 }
 
+export type WorkspaceBoundary = {
+  workspace: string
+  home: string
+  readOnlyRoots?: string[]
+}
+
 export type WorkspaceResolveRequest = {
   path: string
   cwd: string
   workspace: string
   roots?: WorkspaceResolveRootInput[]
   recognize?: boolean
+  boundary?: WorkspaceBoundary | null
 }
 
 export type WorkspaceResolveRootReply = {
@@ -282,12 +289,6 @@ export type WorkspaceResolveReply = {
   roots?: WorkspaceResolveRootReply[]
   worktree?: WorktreeCandidate | null
   discoveryError?: string | null
-}
-
-export type WorkspaceBoundary = {
-  workspace: string
-  home: string
-  readOnlyRoots?: string[]
 }
 
 export type WorkspaceToolRequest = {
