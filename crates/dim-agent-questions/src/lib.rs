@@ -162,14 +162,19 @@ pub fn is_question_call(call: &ToolCall) -> bool {
     call.name == TOOL && parse(call.input.clone()).is_ok()
 }
 
-pub fn is_question_result(fields: &dim_agent_types::JsonObject, allowed: fn(&str) -> bool) -> bool {
-    Answered::deserialize(Value::Object(fields.clone())).is_ok_and(|result| {
-        result.answers.iter().all(|answer| {
-            allowed(&answer.question_id)
-                && answer.selected.iter().all(|label| allowed(label))
-                && answer.custom.as_deref().is_none_or(allowed)
+pub fn is_question_result(
+    call: &ToolCall,
+    fields: &dim_agent_types::JsonObject,
+    allowed: fn(&str) -> bool,
+) -> bool {
+    is_question_call(call)
+        && Answered::deserialize(Value::Object(fields.clone())).is_ok_and(|result| {
+            result.answers.iter().all(|answer| {
+                allowed(&answer.question_id)
+                    && answer.selected.iter().all(|label| allowed(label))
+                    && answer.custom.as_deref().is_none_or(allowed)
+            })
         })
-    })
 }
 
 fn check(questions: &[Question], mut answers: Vec<Answer>) -> Result<Vec<Answer>, String> {

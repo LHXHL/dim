@@ -1,3 +1,4 @@
+use dim_agent_capabilities::workspace_tools;
 use dim_agent_runtime::{
     QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec,
     TimelineQuery, TimelineQueryReply, TimelineQueryScope,
@@ -7,7 +8,6 @@ use dim_agent_types::{
     ToolCall, ToolCallData, ToolContent, ToolResult, TurnOutcome, markup::runtime_context,
 };
 use serde::Serialize;
-use serde_json::Value;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -156,29 +156,13 @@ pub enum PortablePart {
     Attachment { name: String },
 }
 
-fn display_file(path: &str) -> Option<&str> {
-    let file = path.rsplit(['/', '\\']).next()?;
-    (!file.is_empty() && file != "." && file != ".." && portable_tool_text(file)).then_some(file)
-}
-
 pub(crate) fn operation_summary(name: &str, input: &JsonObject) -> JsonObject {
-    let mut summary = JsonObject::new();
-    if dim_agent_capabilities::workspace_tools::files::FileTools::handles(name) {
-        if let Some(file) = input
-            .get("path")
-            .and_then(Value::as_str)
-            .and_then(display_file)
-        {
-            summary.insert("path".into(), file.into());
-        }
-    } else if name == "exec"
-        && let Some(title) = input.get("title").and_then(Value::as_str)
-        && title.len() <= 256
-        && portable_tool_detail(title)
-    {
-        summary.insert("title".into(), title.into());
-    }
-    summary
+    workspace_tools::portable::operation_summary(
+        name,
+        input,
+        portable_tool_text,
+        portable_tool_detail,
+    )
 }
 
 impl PortableToolResult {
@@ -196,51 +180,20 @@ impl PortableToolResult {
         let Some(fields) = result.structured_content.as_ref() else {
             return exported;
         };
-        let mut metadata = JsonObject::new();
-        match call.name.as_str() {
-            "exec" if fields.get("type").and_then(Value::as_str) == Some("finished") => {
-                if let Some(code) = fields.get("exitCode").and_then(Value::as_i64) {
-                    metadata.insert("exitCode".into(), code.into());
-                }
-                if let Some(preview) = fields.get("preview").and_then(Value::as_str)
-                    && !preview.is_empty()
-                    && preview.len() <= 8192
-                    && portable_tool_detail(preview)
-                    && result.blob_refs.as_ref().is_none_or(Vec::is_empty)
-                {
-                    exported.content = Some(ToolContent::Text(preview.to_owned()));
-                }
-            }
-            "read" if fields.get("kind").is_some_and(|kind| kind == "text") => {
-                if let Some(size) = fields.get("size").and_then(Value::as_u64) {
-                    metadata.insert("size".into(), size.into());
-                    metadata.insert("kind".into(), "text".into());
-                }
-            }
-            "edit" | "write" => {
-                if let Some(file) = fields
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .and_then(display_file)
-                {
-                    metadata.insert("path".into(), file.into());
-                    if call.name == "edit"
-                        && let Some(diff) = fields.get("diff").and_then(Value::as_str)
-                        && diff.len() <= 16384
-                        && portable_tool_detail(diff)
-                    {
-                        metadata.insert("diff".into(), diff.into());
-                    }
-                }
-            }
-            dim_agent_questions::TOOL
-                if dim_agent_questions::is_question_call(call)
-                    && dim_agent_questions::is_question_result(fields, portable_tool_text) =>
-            {
-                metadata = fields.clone();
-            }
-            _ => {}
-        }
+        let metadata = if dim_agent_questions::is_question_result(call, fields, portable_tool_text)
+        {
+            fields.clone()
+        } else {
+            let (content, fields) = workspace_tools::portable::result_summary(
+                &call.name,
+                result,
+                fields,
+                portable_tool_text,
+                portable_tool_detail,
+            );
+            exported.content = content;
+            fields
+        };
         exported.structured_content = (!metadata.is_empty()).then_some(metadata);
         exported
     }
