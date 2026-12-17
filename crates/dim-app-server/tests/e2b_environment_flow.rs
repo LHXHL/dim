@@ -2910,6 +2910,145 @@ async fn owned_e2b_sandboxes_disconnect_on_session_detach_and_close() {
     );
     assert!(e2b.status().await.is_empty());
 
+    let mut stream2 = BufReader::new(UnixStream::connect(&sock).await.unwrap());
+    let mut id2 = 0;
+    let hello2 = rpc(
+        &mut stream2,
+        &mut id2,
+        "hello",
+        json!({"protocolVersion": 4, "clientKind": "other"}),
+    )
+    .await;
+    assert!(hello2.get("error").is_none(), "{hello2}");
+
+    mock.pause_next_start.store(true, Ordering::SeqCst);
+    let first_paused = mock.start_paused.notified();
+    tokio::pin!(first_paused);
+    first_paused.as_mut().enable();
+
+    let pending_local_dir = local_dir.clone();
+    let create_pending = tokio::spawn(async move {
+        let reply = rpc(
+            &mut stream2,
+            &mut id2,
+            "session.create",
+            json!({
+                "cwd": pending_local_dir,
+                "envs": [
+                    {"target": "e2b-pending-1", "provision": "e2b"},
+                    {"target": "e2b-pending-2", "provision": "e2b"}
+                ],
+                "defaultEnv": "e2b-pending-1"
+            }),
+        )
+        .await;
+        (stream2, id2, reply)
+    });
+
+    tokio::time::timeout(WAIT_TIMEOUT, first_paused)
+        .await
+        .expect("first provisioned sandbox must pause during Connecting");
+
+    let killed_before_pending_reject = mock.killed.load(Ordering::SeqCst);
+    let reject_connecting = rpc(
+        &mut stream,
+        &mut id,
+        "environments.e2b.disconnect",
+        json!({"name": "e2b-pending-1"}),
+    )
+    .await;
+    assert_eq!(
+        reject_connecting["error"]["data"]["appError"], "e2b_provisioning_in_progress",
+        "{reject_connecting}"
+    );
+
+    let second_paused = mock.start_paused.notified();
+    tokio::pin!(second_paused);
+    second_paused.as_mut().enable();
+    mock.pause_next_start.store(true, Ordering::SeqCst);
+    mock.resume_start.notify_one();
+
+    tokio::time::timeout(WAIT_TIMEOUT, second_paused)
+        .await
+        .expect("second provisioned sandbox must pause after first connects");
+
+    let reject_connected = rpc(
+        &mut stream,
+        &mut id,
+        "environments.e2b.disconnect",
+        json!({"name": "e2b-pending-1"}),
+    )
+    .await;
+    assert_eq!(
+        reject_connected["error"]["data"]["appError"], "e2b_provisioning_in_progress",
+        "{reject_connected}"
+    );
+    let reject_second_connecting = rpc(
+        &mut stream,
+        &mut id,
+        "environments.e2b.disconnect",
+        json!({"name": "e2b-pending-2"}),
+    )
+    .await;
+    assert_eq!(
+        reject_second_connecting["error"]["data"]["appError"], "e2b_provisioning_in_progress",
+        "{reject_second_connecting}"
+    );
+    assert_eq!(
+        mock.killed.load(Ordering::SeqCst),
+        killed_before_pending_reject,
+        "rejected external disconnects must not destroy in-flight sandboxes"
+    );
+
+    mock.resume_start.notify_one();
+    let (_stream2, _id2, pending_created) = tokio::time::timeout(WAIT_TIMEOUT, create_pending)
+        .await
+        .expect("session.create must finish once second sandbox resumes")
+        .unwrap();
+    let sid_pending = pending_created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{pending_created}"))
+        .to_owned();
+    assert!(e2b.is_owned_by(&MountTarget::remote("e2b-pending-1").unwrap(), &sid_pending));
+    assert!(e2b.is_owned_by(&MountTarget::remote("e2b-pending-2").unwrap(), &sid_pending));
+
+    let pending_envs = rpc(
+        &mut stream,
+        &mut id,
+        "session.env.get",
+        json!({"sessionId": sid_pending}),
+    )
+    .await;
+    assert_eq!(
+        pending_envs["result"]["defaultEnv"], "e2b-pending-1",
+        "{pending_envs}"
+    );
+    for expected in ["e2b-pending-1", "e2b-pending-2"] {
+        let entry = pending_envs["result"]["envs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["target"] == expected)
+            .unwrap_or_else(|| panic!("missing {expected} in {pending_envs}"));
+        assert_eq!(entry["online"], true, "{pending_envs}");
+    }
+
+    let killed_before_pending_close = mock.killed.load(Ordering::SeqCst);
+    let closed_pending = rpc(
+        &mut stream,
+        &mut id,
+        "session.close",
+        json!({"sessionId": sid_pending}),
+    )
+    .await;
+    assert!(closed_pending.get("error").is_none(), "{closed_pending}");
+    assert_eq!(
+        mock.killed.load(Ordering::SeqCst),
+        killed_before_pending_close + 2,
+        "closing session must destroy both committed sandboxes"
+    );
+    assert!(e2b.status().await.is_empty());
+
     server.shutdown();
     server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(&home);

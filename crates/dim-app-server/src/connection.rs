@@ -2479,6 +2479,7 @@ impl Connection {
         };
         let envs_plan = plan_create_environments(rpc, &params).await?;
         let mut config = crate::agents::session_config(&host.profile, &rpc.config.session_defaults);
+        config.cwd = envs_plan.pre_provision_cwd();
         if let Some(prompt) = params.system_prompt {
             config.system_prompt = prompt;
         }
@@ -2508,251 +2509,283 @@ impl Connection {
         if let Some(mode) = params.tool_mode {
             config.tool_mode = mode;
         }
-        let (session, worktree, auto_compact_window_elevation, owned_envs, provision_guard) =
-            if let Some(startup) = params.startup {
-                let preferences = params.model_preferences.unwrap_or_default();
-                if !rpc.index.selects_models() && !preferences.is_empty() {
-                    return Err(RpcError::invalid(
-                        "Model preferences require the product provider",
-                    ));
+        let (session, worktree, auto_compact_window_elevation, owned_envs) = if let Some(startup) =
+            params.startup
+        {
+            let preferences = params.model_preferences.unwrap_or_default();
+            if !rpc.index.selects_models() && !preferences.is_empty() {
+                return Err(RpcError::invalid(
+                    "Model preferences require the product provider",
+                ));
+            }
+            if preferences.clears_reasoning() || preferences.clears_service_tier() {
+                return Err(RpcError::invalid(
+                    "Startup preferences accept set values only",
+                ));
+            }
+            let provider = rpc
+                .ctx
+                .get::<ProviderFace>()
+                .ok_or_else(RpcError::reloading)?;
+            let launch_input = match reserve_create_launch(rpc, &mut launch).await? {
+                CreateLaunchReservation::None => None,
+                CreateLaunchReservation::Reserved(input) => Some(input),
+                CreateLaunchReservation::Replay(result) => {
+                    return Ok(Reply::Create(*result));
                 }
-                if preferences.clears_reasoning() || preferences.clears_service_tier() {
-                    return Err(RpcError::invalid(
-                        "Startup preferences accept set values only",
-                    ));
-                }
-                let provider = rpc
-                    .ctx
-                    .get::<ProviderFace>()
-                    .ok_or_else(RpcError::reloading)?;
-                let launch_input = match reserve_create_launch(rpc, &mut launch).await? {
-                    CreateLaunchReservation::None => None,
-                    CreateLaunchReservation::Reserved(input) => Some(input),
-                    CreateLaunchReservation::Replay(result) => {
-                        return Ok(Reply::Create(*result));
-                    }
-                };
-                let release_key = launch_input.clone();
-                let (cwd, environments, owned_envs, mut provision_guard) =
-                    match provision_create_environments(envs_plan, &rpc.unloading).await {
-                        Ok(resolved) => resolved,
-                        Err(error) => {
-                            if let Some(input) = &release_key {
-                                let _ = rpc
-                                    .index
-                                    .release_launch_key(
-                                        input.launch_id.clone(),
-                                        input.reserved_at_ms,
-                                    )
-                                    .await;
-                            }
-                            return Err(error);
-                        }
-                    };
-                config.cwd = cwd;
-                config.environments = environments;
-                let target = params.model.unwrap_or_else(|| {
-                    host.profile
-                        .model
-                        .clone()
-                        .map(|model| ModelSelection {
-                            provider: Some(model.provider_id),
-                            model_id: Some(model.model_id),
-                        })
-                        .unwrap_or_default()
-                });
-                let request = AdoptStartupRequest {
-                    target: StartupTarget {
-                        provider: target.provider,
-                        model_id: target.model_id,
-                    },
-                    cwd: config.cwd.clone(),
-                    preferences: preferences.values(),
-                    input: startup,
-                    current: None,
-                    selection_scope: Some(self.id.clone()),
-                };
-                let pending_slot = Arc::new(Mutex::new(None::<crate::agents::PendingSession>));
-                let adopt_error_slot = Arc::new(Mutex::new(None::<RpcError>));
-                let adopt_state = Arc::new(Mutex::new(Some((config, params.worktree))));
-                let adopt_index = rpc.index.clone();
-                let adopt_host = host.clone();
-                let adopt_version = self.protocol_version();
-                let adopt_pending = pending_slot.clone();
-                let adopt_error = adopt_error_slot.clone();
-                let adopt = move |model: dim_agent_types::ModelSelection| -> BoxFuture<
-                    'static,
-                    Result<AdoptStartupAdopted, ModelPortError>,
-                > {
-                    let state = adopt_state.clone();
-                    let index = adopt_index.clone();
-                    let host = adopt_host.clone();
-                    let pending_slot = adopt_pending.clone();
-                    let adopt_error = adopt_error.clone();
-                    let launch_input = launch_input.clone();
-                    Box::pin(async move {
-                        let (mut config, worktree) = state
-                            .lock()
-                            .unwrap()
-                            .take()
-                            .expect("adoptStartup calls adopt once");
-                        config.model = model;
-                        let pending = match index
-                            .start_with_worktree(
-                                &host,
-                                config,
-                                adopt_version,
-                                origin,
-                                worktree,
-                                launch_input.clone(),
-                                |_| Box::pin(async { Ok(()) }),
-                            )
-                            .await
-                        {
-                            Ok(pending) => pending,
-                            Err(error) => {
-                                let rpc_error = RpcError::from(error);
-                                let message = rpc_error.message.clone();
-                                *adopt_error.lock().unwrap() = Some(rpc_error);
-                                return Err(ModelPortError::Failed { message });
-                            }
-                        };
-                        let session_id = pending.session().id().to_owned();
-                        let generation = pending.session().instance().ok().map(|id| id.to_string());
-                        *pending_slot.lock().unwrap() = Some(pending);
-                        Ok(AdoptStartupAdopted {
-                            session_id,
-                            generation,
-                        })
-                    })
-                };
-                let adopted = tokio::select! {
-                    biased;
-                    result = provider.adopt_startup(request, adopt) => result,
-                    _ = rpc.unloading.cancelled() => Err(ModelPortError::Cancelled {
-                        message: "Provider operation cancelled".into(),
-                    }),
-                };
-                match adopted {
-                    Ok(reply) => {
-                        let (session, worktree) = pending_slot
-                            .lock()
-                            .unwrap()
-                            .take()
-                            .expect("adopt created a Session")
-                            .adopt();
-                        (
-                            session,
-                            worktree,
-                            reply.auto_compact_window_elevation,
-                            owned_envs,
-                            provision_guard,
-                        )
-                    }
+            };
+            let release_key = launch_input.clone();
+            let (cwd, environments, owned_envs, mut provision_guard) =
+                match provision_create_environments(envs_plan, &rpc.unloading).await {
+                    Ok(resolved) => resolved,
                     Err(error) => {
-                        let pending = pending_slot.lock().unwrap().take();
-                        if let Some(pending) = pending {
-                            pending.discard().await;
-                        }
-                        if let Some(guard) = provision_guard.take() {
-                            guard.rollback().await;
-                        }
                         if let Some(input) = &release_key {
                             let _ = rpc
                                 .index
                                 .release_launch_key(input.launch_id.clone(), input.reserved_at_ms)
                                 .await;
                         }
-                        let rpc_error = adopt_error_slot.lock().unwrap().take();
-                        if let Some(rpc_error) = rpc_error {
-                            return Err(rpc_error);
-                        }
-                        return Err(port_error(error));
+                        return Err(error);
                     }
+                };
+            config.cwd = cwd;
+            config.environments = environments;
+            let target = params.model.unwrap_or_else(|| {
+                host.profile
+                    .model
+                    .clone()
+                    .map(|model| ModelSelection {
+                        provider: Some(model.provider_id),
+                        model_id: Some(model.model_id),
+                    })
+                    .unwrap_or_default()
+            });
+            let request = AdoptStartupRequest {
+                target: StartupTarget {
+                    provider: target.provider,
+                    model_id: target.model_id,
+                },
+                cwd: config.cwd.clone(),
+                preferences: preferences.values(),
+                input: startup,
+                current: None,
+                selection_scope: Some(self.id.clone()),
+            };
+            let pending_slot = Arc::new(Mutex::new(None::<crate::agents::PendingSession>));
+            let adopt_error_slot = Arc::new(Mutex::new(None::<RpcError>));
+            let adopt_state = Arc::new(Mutex::new(Some((config, params.worktree))));
+            let adopt_index = rpc.index.clone();
+            let adopt_host = host.clone();
+            let adopt_version = self.protocol_version();
+            let adopt_pending = pending_slot.clone();
+            let adopt_error = adopt_error_slot.clone();
+            let adopt = move |model: dim_agent_types::ModelSelection| -> BoxFuture<
+                'static,
+                Result<AdoptStartupAdopted, ModelPortError>,
+            > {
+                let state = adopt_state.clone();
+                let index = adopt_index.clone();
+                let host = adopt_host.clone();
+                let pending_slot = adopt_pending.clone();
+                let adopt_error = adopt_error.clone();
+                let launch_input = launch_input.clone();
+                Box::pin(async move {
+                    let (mut config, worktree) = state
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("adoptStartup calls adopt once");
+                    config.model = model;
+                    let pending = match index
+                        .start_with_worktree(
+                            &host,
+                            config,
+                            adopt_version,
+                            origin,
+                            worktree,
+                            launch_input.clone(),
+                            |_| Box::pin(async { Ok(()) }),
+                        )
+                        .await
+                    {
+                        Ok(pending) => pending,
+                        Err(error) => {
+                            let rpc_error = RpcError::from(error);
+                            let message = rpc_error.message.clone();
+                            *adopt_error.lock().unwrap() = Some(rpc_error);
+                            return Err(ModelPortError::Failed { message });
+                        }
+                    };
+                    let session_id = pending.session().id().to_owned();
+                    let generation = pending.session().instance().ok().map(|id| id.to_string());
+                    *pending_slot.lock().unwrap() = Some(pending);
+                    Ok(AdoptStartupAdopted {
+                        session_id,
+                        generation,
+                    })
+                })
+            };
+            let adopted = tokio::select! {
+                biased;
+                result = provider.adopt_startup(request, adopt) => result,
+                _ = rpc.unloading.cancelled() => Err(ModelPortError::Cancelled {
+                    message: "Provider operation cancelled".into(),
+                }),
+            };
+            match adopted {
+                Ok(reply) => {
+                    let pending = pending_slot
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("adopt created a Session");
+                    if let Some(guard) = provision_guard.take()
+                        && !guard.commit_owner(pending.session().id())
+                    {
+                        pending.discard().await;
+                        if let Some(input) = &release_key {
+                            let _ = rpc
+                                .index
+                                .release_launch_key(input.launch_id.clone(), input.reserved_at_ms)
+                                .await;
+                        }
+                        return Err(RpcError::reloading());
+                    }
+                    let (session, worktree) = pending.adopt();
+                    (
+                        session,
+                        worktree,
+                        reply.auto_compact_window_elevation,
+                        owned_envs,
+                    )
+                }
+                Err(error) => {
+                    let pending = pending_slot.lock().unwrap().take();
+                    if let Some(pending) = pending {
+                        pending.discard().await;
+                    }
+                    if let Some(guard) = provision_guard.take() {
+                        guard.rollback().await;
+                    }
+                    if let Some(input) = &release_key {
+                        let _ = rpc
+                            .index
+                            .release_launch_key(input.launch_id.clone(), input.reserved_at_ms)
+                            .await;
+                    }
+                    let rpc_error = adopt_error_slot.lock().unwrap().take();
+                    if let Some(rpc_error) = rpc_error {
+                        return Err(rpc_error);
+                    }
+                    return Err(port_error(error));
+                }
+            }
+        } else {
+            let mut startup_admission = None;
+            if let Some(source) = &source {
+                let adopted = source
+                    .session
+                    .line(ROOT_BRANCH_ID)
+                    .map(|owner| {
+                        owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                    })?
+                    .and_then(|state| state.configuration.clone())
+                    .ok_or_else(|| RpcError::invalid("Source Session has no adopted model"))?;
+                config.model = dim_agent_types::ModelSelection {
+                    provider_id: adopted.provider_id,
+                    model_id: adopted.model_id,
+                    capability_snapshot: adopted.capability_snapshot,
+                    config: adopted.config,
+                    metadata: adopted
+                        .metadata
+                        .map(|metadata| dim_agent_types::RequestMetadata {
+                            startup: metadata.startup,
+                            extensions: {
+                                let mut extensions = metadata.extensions;
+                                extensions.remove("requestId");
+                                extensions
+                            },
+                            ..Default::default()
+                        }),
+                };
+                if let Some(connection) = config
+                    .model
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.startup.as_ref())
+                    .and_then(|startup| startup.connection.as_ref())
+                {
+                    let provider = rpc
+                        .ctx
+                        .get::<crate::provider::ProviderService>()
+                        .ok_or_else(RpcError::reloading)?;
+                    provider.scoped_connection_owner(
+                        &self.id,
+                        config.model.metadata.as_ref(),
+                        false,
+                    )?;
+                    provider
+                        .startup_connection(connection)
+                        .map_err(provider_error)?;
                 }
             } else {
-                let mut startup_admission = None;
-                if let Some(source) = &source {
-                    let adopted = source
-                        .session
-                        .line(ROOT_BRANCH_ID)
-                        .map(|owner| {
-                            owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
-                        })?
-                        .and_then(|state| state.configuration.clone())
-                        .ok_or_else(|| RpcError::invalid("Source Session has no adopted model"))?;
-                    config.model = dim_agent_types::ModelSelection {
-                        provider_id: adopted.provider_id,
-                        model_id: adopted.model_id,
-                        capability_snapshot: adopted.capability_snapshot,
-                        config: adopted.config,
-                        metadata: adopted.metadata.map(|metadata| {
-                            dim_agent_types::RequestMetadata {
-                                startup: metadata.startup,
-                                extensions: {
-                                    let mut extensions = metadata.extensions;
-                                    extensions.remove("requestId");
-                                    extensions
-                                },
-                                ..Default::default()
-                            }
-                        }),
-                    };
-                    if let Some(connection) = config
-                        .model
-                        .metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.startup.as_ref())
-                        .and_then(|startup| startup.connection.as_ref())
-                    {
-                        let provider = rpc
-                            .ctx
-                            .get::<crate::provider::ProviderService>()
-                            .ok_or_else(RpcError::reloading)?;
-                        provider.scoped_connection_owner(
-                            &self.id,
-                            config.model.metadata.as_ref(),
-                            false,
-                        )?;
-                        provider
-                            .startup_connection(connection)
-                            .map_err(provider_error)?;
-                    }
-                } else {
-                    rpc.session_model(
-                        &mut config,
-                        &host.profile,
-                        params.model,
-                        params.model_preferences.unwrap_or_default(),
-                        None,
-                        Some(&self.id),
-                    )
-                    .await?;
+                rpc.session_model(
+                    &mut config,
+                    &host.profile,
+                    params.model,
+                    params.model_preferences.unwrap_or_default(),
+                    None,
+                    Some(&self.id),
+                )
+                .await?;
+            }
+            if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
+                && let Some(admission) = provider.scoped_model(&self.id, &config.model)?
+            {
+                config.model = admission.model.clone();
+                startup_admission = Some(admission);
+            }
+            let retain = (startup_admission.is_some() || source.is_some())
+                && config
+                    .model
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.startup.as_ref())
+                    .is_some_and(|startup| startup.connection.is_some());
+            let provider = rpc.ctx.get::<ProviderFace>();
+            let launch_input = match reserve_create_launch(rpc, &mut launch).await? {
+                CreateLaunchReservation::None => None,
+                CreateLaunchReservation::Reserved(input) => Some(input),
+                CreateLaunchReservation::Replay(result) => {
+                    return Ok(Reply::Create(*result));
                 }
-                if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
-                    && let Some(admission) = provider.scoped_model(&self.id, &config.model)?
-                {
-                    config.model = admission.model.clone();
-                    startup_admission = Some(admission);
-                }
-                let retain = (startup_admission.is_some() || source.is_some())
-                    && config
-                        .model
-                        .metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.startup.as_ref())
-                        .is_some_and(|startup| startup.connection.is_some());
-                let provider = rpc.ctx.get::<ProviderFace>();
-                let finish = move |session: Session| -> BoxFuture<
-                    'static,
-                    Result<(), crate::agents::CreateSessionError>,
-                > {
-                    Box::pin(async move {
-                        let _source = source;
-                        let _admission = startup_admission;
-                        if !retain {
-                            return Ok(());
+            };
+            let release_key = launch_input.clone();
+            let (cwd, environments, owned_envs, provision_guard) =
+                match provision_create_environments(envs_plan, &rpc.unloading).await {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        if let Some(input) = &release_key {
+                            let _ = rpc
+                                .index
+                                .release_launch_key(input.launch_id.clone(), input.reserved_at_ms)
+                                .await;
                         }
+                        return Err(error);
+                    }
+                };
+            config.cwd = cwd;
+            config.environments = environments;
+            let provision_slot = Arc::new(Mutex::new(provision_guard));
+            let finish_provision = provision_slot.clone();
+            let finish = move |session: Session| -> BoxFuture<
+                'static,
+                Result<(), crate::agents::CreateSessionError>,
+            > {
+                Box::pin(async move {
+                    let _source = source;
+                    let _admission = startup_admission;
+                    if retain {
                         let provider = provider.ok_or_else(|| {
                             crate::agents::CreateSessionError::Rpc(RpcError::reloading())
                         })?;
@@ -2766,74 +2799,52 @@ impl Connection {
                             .map_err(|error| {
                                 crate::agents::CreateSessionError::Rpc(port_error(error))
                             })?;
-                        drop(_admission);
-                        drop(_source);
-                        Ok(())
-                    })
-                };
-                let launch_input = match reserve_create_launch(rpc, &mut launch).await? {
-                    CreateLaunchReservation::None => None,
-                    CreateLaunchReservation::Reserved(input) => Some(input),
-                    CreateLaunchReservation::Replay(result) => {
-                        return Ok(Reply::Create(*result));
                     }
-                };
-                let release_key = launch_input.clone();
-                let (cwd, environments, owned_envs, mut provision_guard) =
-                    match provision_create_environments(envs_plan, &rpc.unloading).await {
-                        Ok(resolved) => resolved,
-                        Err(error) => {
-                            if let Some(input) = &release_key {
-                                let _ = rpc
-                                    .index
-                                    .release_launch_key(
-                                        input.launch_id.clone(),
-                                        input.reserved_at_ms,
-                                    )
-                                    .await;
-                            }
-                            return Err(error);
-                        }
-                    };
-                config.cwd = cwd;
-                config.environments = environments;
-                let created = rpc
-                    .index
-                    .create_with_worktree(
-                        &host,
-                        config,
-                        self.protocol_version(),
-                        origin,
-                        params.worktree,
-                        launch_input,
-                        finish,
-                    )
-                    .await;
-                let (session, worktree) = match created {
-                    Ok(created) => created,
-                    Err(error) => {
-                        if let Some(guard) = provision_guard.take() {
-                            guard.rollback().await;
-                        }
-                        if let Some(input) = &release_key
-                            && !matches!(
-                                &error,
-                                crate::agents::CreateSessionError::Agent(AgentError::Reloading(_))
-                            )
-                        {
-                            let _ = rpc
-                                .index
-                                .release_launch_key(input.launch_id.clone(), input.reserved_at_ms)
-                                .await;
-                        }
-                        return Err(error.into());
+                    if let Some(guard) = finish_provision.lock().unwrap().take()
+                        && !guard.commit_owner(session.id())
+                    {
+                        return Err(crate::agents::CreateSessionError::Rpc(RpcError::reloading()));
                     }
-                };
-                (session, worktree, None, owned_envs, provision_guard)
+                    drop(_admission);
+                    drop(_source);
+                    Ok(())
+                })
             };
-        if let Some(guard) = provision_guard {
-            guard.commit_owner(session.id());
-        }
+            let created = rpc
+                .index
+                .create_with_worktree(
+                    &host,
+                    config,
+                    self.protocol_version(),
+                    origin,
+                    params.worktree,
+                    launch_input,
+                    finish,
+                )
+                .await;
+            let (session, worktree) = match created {
+                Ok(created) => created,
+                Err(error) => {
+                    let guard = provision_slot.lock().unwrap().take();
+                    if let Some(guard) = guard {
+                        guard.rollback().await;
+                    }
+                    if let Some(input) = &release_key
+                        && !matches!(
+                            &error,
+                            crate::agents::CreateSessionError::Agent(AgentError::Reloading(_))
+                        )
+                    {
+                        let _ = rpc
+                            .index
+                            .release_launch_key(input.launch_id.clone(), input.reserved_at_ms)
+                            .await;
+                    }
+                    return Err(error.into());
+                }
+            };
+            (session, worktree, None, owned_envs)
+        };
         if !owned_envs.is_empty()
             && let Some(e2b) = rpc.ctx.get::<crate::e2b_environment::E2bEnvironments>()
         {
@@ -2910,6 +2921,39 @@ struct CreateEnvsPlan {
     owned: Vec<dim_agent_capabilities::environment::MountTarget>,
     provisions: Vec<PlannedProvisionEnv>,
     e2b: Option<Arc<crate::e2b_environment::E2bEnvironments>>,
+}
+
+impl CreateEnvsPlan {
+    fn pre_provision_cwd(&self) -> String {
+        if let Some(fallback) = &self.primary_cwd_fallback {
+            return fallback.clone();
+        }
+        if self.worktree_requested
+            && let Some(local) = self.envs.get("local")
+        {
+            return local.cwd.clone();
+        }
+        if let Some(default_target) = &self.default_target {
+            if let Some(entry) = self.envs.get(default_target.as_str()) {
+                return entry.cwd.clone();
+            }
+            if let Some(cwd) = self
+                .provisions
+                .iter()
+                .find(|entry| &entry.target == default_target)
+                .and_then(|entry| entry.cwd.as_ref())
+            {
+                return cwd.clone();
+            }
+        }
+        if let Some(local) = self.envs.get("local") {
+            return local.cwd.clone();
+        }
+        if let Some(first) = self.envs.values().next() {
+            return first.cwd.clone();
+        }
+        "/".to_owned()
+    }
 }
 
 async fn plan_create_environments(
@@ -3083,7 +3127,7 @@ async fn provision_create_environments(
         None
     } else {
         let e2b = plan.e2b.expect("e2b manager validated");
-        let mut guard = crate::e2b_environment::ProvisionedE2bGuard::new(e2b.clone());
+        let mut guard = crate::e2b_environment::ProvisionedE2bGuard::new(e2b);
         for entry in plan.provisions {
             let connected = tokio::select! {
                 biased;
@@ -3091,7 +3135,7 @@ async fn provision_create_environments(
                     guard.rollback().await;
                     return Err(RpcError::reloading());
                 }
-                result = e2b.connect_session_sandbox(
+                result = guard.connect(
                     entry.target.as_str().to_owned(),
                     entry.cwd.clone(),
                     None,
@@ -3106,7 +3150,6 @@ async fn provision_create_environments(
             };
             let actual_target = reply.status.target;
             let cwd = entry.cwd.unwrap_or(reply.status.remote_root);
-            guard.track(actual_target.clone());
             plan.envs.insert(
                 actual_target.as_str().to_owned(),
                 dim_agent_runtime::SessionEnvEntry { cwd },

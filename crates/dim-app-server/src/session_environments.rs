@@ -258,18 +258,17 @@ impl EnvHandler {
                 let e2b = self.e2b().ok_or_else(|| {
                     RpcError::app(-32000, UNAVAILABLE, "E2B sandbox environments unavailable")
                 })?;
+                let mut guard = ProvisionedE2bGuard::new(e2b);
                 let reply = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                    result = e2b.connect_session_sandbox(
+                    result = guard.connect(
                         target.as_str().to_owned(),
                         explicit_cwd.clone(),
                         Some(session_id.clone()),
                     ) => result.map_err(map_rpc_error)?,
                 };
                 let actual_target = reply.status.target;
-                let mut guard = ProvisionedE2bGuard::new(e2b);
-                guard.track(actual_target.clone());
                 let resolved_cwd = explicit_cwd.unwrap_or(reply.status.remote_root);
                 (actual_target, resolved_cwd, Some(guard))
             }
@@ -348,6 +347,14 @@ impl EnvHandler {
                 return Err(error);
             }
         };
+        if let Some(guard) = provision_guard.as_ref()
+            && !guard.claims_intact()
+        {
+            if let Some(guard) = provision_guard.take() {
+                guard.rollback().await;
+            }
+            return Err(RpcError::closed());
+        }
 
         let current = cell.get();
         let mut envs = current.envs;
@@ -383,7 +390,9 @@ impl EnvHandler {
             }
         };
         if let Some(guard) = provision_guard.take() {
-            guard.commit_owner(&session_id);
+            if !guard.commit_owner(&session_id) {
+                return Err(RpcError::closed());
+            }
         } else if owner && let Some(e2b) = self.e2b() {
             e2b.bind_owner_session(&target, session_id.clone());
         }

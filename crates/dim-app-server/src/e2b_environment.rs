@@ -53,6 +53,8 @@ pub enum E2bEnvironmentError {
     InvalidArgument(String),
     #[error("environment {target} is already connected")]
     AlreadyConnected { target: MountTarget },
+    #[error("environment {target} is being provisioned for a session")]
+    ProvisioningInProgress { target: MountTarget },
     #[error(transparent)]
     Settings(#[from] SandboxSettingsError),
     #[error("failed to read endpoint binary {path}: {source}")]
@@ -128,19 +130,53 @@ struct E2bStatusReply {
     environments: Vec<E2bEnvironmentStatus>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SandboxOwner {
+    Standalone,
+    PendingSession {
+        claim_id: u64,
+        session_id: Option<String>,
+    },
+    Session(String),
+}
+
+impl SandboxOwner {
+    fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Standalone => None,
+            Self::PendingSession { session_id, .. } => session_id.as_deref(),
+            Self::Session(id) => Some(id.as_str()),
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        matches!(self, Self::PendingSession { .. })
+    }
+
+    fn matches_claim(&self, claim_id: u64) -> bool {
+        matches!(
+            self,
+            Self::PendingSession {
+                claim_id: current,
+                ..
+            } if *current == claim_id
+        )
+    }
+}
+
 struct ActiveE2bEnvironment {
     view: FiberView,
     handle: E2bLinkHandle,
     template: String,
     remote_root: String,
-    owner_session: Option<String>,
+    owner: SandboxOwner,
 }
 
 enum TargetSlot {
     Connecting {
         attempt: u64,
         view: Option<FiberView>,
-        owner_session: Option<String>,
+        owner: SandboxOwner,
     },
     Connected(ActiveE2bEnvironment),
     Cleaning {
@@ -152,6 +188,7 @@ enum TargetSlot {
 struct E2bManagerState {
     closing: bool,
     next_attempt: u64,
+    next_claim: u64,
     slots: BTreeMap<MountTarget, TargetSlot>,
 }
 
@@ -193,11 +230,7 @@ impl ConnectGuard {
             self.committed = true;
             return Err(entry);
         }
-        let Some(TargetSlot::Connecting {
-            attempt,
-            owner_session,
-            ..
-        }) = state.slots.get(&self.target)
+        let Some(TargetSlot::Connecting { attempt, owner, .. }) = state.slots.get(&self.target)
         else {
             self.committed = true;
             return Err(entry);
@@ -206,10 +239,8 @@ impl ConnectGuard {
             self.committed = true;
             return Err(entry);
         }
-        if entry.owner_session.is_none() {
-            entry.owner_session = owner_session.clone();
-        }
-        let published_owner = entry.owner_session.clone();
+        entry.owner = owner.clone();
+        let published_owner = entry.owner.session_id().map(ToOwned::to_owned);
         state
             .slots
             .insert(self.target.clone(), TargetSlot::Connected(entry));
@@ -314,30 +345,63 @@ pub(crate) fn generated_e2b_target_name() -> String {
 
 pub(crate) struct ProvisionedE2bGuard {
     e2b: Arc<E2bEnvironments>,
+    claim_id: u64,
     targets: Vec<MountTarget>,
 }
 
 impl ProvisionedE2bGuard {
     pub(crate) fn new(e2b: Arc<E2bEnvironments>) -> Self {
+        let claim_id = e2b.allocate_claim_id();
         Self {
             e2b,
+            claim_id,
             targets: Vec::new(),
         }
     }
 
-    pub(crate) fn track(&mut self, target: MountTarget) {
-        self.targets.push(target);
+    pub(crate) async fn connect(
+        &mut self,
+        name: String,
+        remote_root: Option<String>,
+        pending_session: Option<String>,
+    ) -> Result<E2bConnectReply, E2bEnvironmentError> {
+        let reply = self
+            .e2b
+            .connect_with_owner(
+                E2bConnectRequest {
+                    name,
+                    template: None,
+                    timeout_seconds: None,
+                    remote_root,
+                    endpoint_binary: None,
+                    remote_binary_path: None,
+                    ready_timeout_seconds: None,
+                    owner_session: None,
+                },
+                SandboxOwner::PendingSession {
+                    claim_id: self.claim_id,
+                    session_id: pending_session,
+                },
+            )
+            .await?;
+        self.targets.push(reply.status.target.clone());
+        Ok(reply)
     }
 
-    pub(crate) fn commit_owner(mut self, session_id: &str) {
-        for target in std::mem::take(&mut self.targets) {
-            self.e2b.bind_owner_session(&target, session_id.to_owned());
-        }
+    pub(crate) fn claims_intact(&self) -> bool {
+        self.e2b.claims_intact(self.claim_id, &self.targets)
+    }
+
+    pub(crate) fn commit_owner(mut self, session_id: &str) -> bool {
+        let targets = std::mem::take(&mut self.targets);
+        self.e2b
+            .commit_claim_owner(self.claim_id, &targets, session_id)
     }
 
     pub(crate) async fn rollback(mut self) {
-        for target in std::mem::take(&mut self.targets) {
-            let _ = self.e2b.disconnect(&target).await;
+        let targets = std::mem::take(&mut self.targets);
+        for target in targets {
+            self.e2b.disconnect_claim(self.claim_id, &target).await;
         }
     }
 }
@@ -345,7 +409,7 @@ impl ProvisionedE2bGuard {
 impl Drop for ProvisionedE2bGuard {
     fn drop(&mut self) {
         for target in std::mem::take(&mut self.targets) {
-            self.e2b.schedule_disconnect(&target);
+            self.e2b.schedule_disconnect_claim(self.claim_id, &target);
         }
     }
 }
@@ -383,6 +447,23 @@ impl E2bEnvironments {
     pub async fn connect(
         &self,
         request: E2bConnectRequest,
+    ) -> Result<E2bConnectReply, E2bEnvironmentError> {
+        let owner = match request
+            .owner_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(session_id) => SandboxOwner::Session(session_id.to_owned()),
+            None => SandboxOwner::Standalone,
+        };
+        self.connect_with_owner(request, owner).await
+    }
+
+    async fn connect_with_owner(
+        &self,
+        request: E2bConnectRequest,
+        owner: SandboxOwner,
     ) -> Result<E2bConnectReply, E2bEnvironmentError> {
         let target = MountTarget::remote(request.name)?;
         let ready_timeout = match request.ready_timeout_seconds {
@@ -444,13 +525,7 @@ impl E2bEnvironments {
             ));
         };
 
-        let owner_session = request
-            .owner_session
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned);
-        let mut guard = self.reserve_target(&target, owner_session.clone()).await?;
+        let mut guard = self.reserve_target(&target, owner.clone()).await?;
 
         let mut uploads = Vec::new();
         if let Some(bytes) = match prepare_endpoint_binary(
@@ -557,7 +632,7 @@ impl E2bEnvironments {
             handle,
             template: template.clone(),
             remote_root: remote_root.clone(),
-            owner_session,
+            owner,
         };
         let published_owner = match guard.commit(entry) {
             Ok(owner) => owner,
@@ -583,65 +658,105 @@ impl E2bEnvironments {
         })
     }
 
-    pub(crate) async fn connect_session_sandbox(
-        &self,
-        name: String,
-        remote_root: Option<String>,
-        owner_session: Option<String>,
-    ) -> Result<E2bConnectReply, E2bEnvironmentError> {
-        self.connect(E2bConnectRequest {
-            name,
-            template: None,
-            timeout_seconds: None,
-            remote_root,
-            endpoint_binary: None,
-            remote_binary_path: None,
-            ready_timeout_seconds: None,
-            owner_session,
-        })
-        .await
+    fn allocate_claim_id(&self) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        state.next_claim += 1;
+        state.next_claim
     }
 
-    pub(crate) fn schedule_disconnect(&self, target: &MountTarget) {
-        let mut state = self.state.lock().unwrap();
+    fn claims_intact(&self, claim_id: u64, targets: &[MountTarget]) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.closing
+            && targets.iter().all(|target| match state.slots.get(target) {
+                Some(TargetSlot::Connected(entry)) => entry.owner.matches_claim(claim_id),
+                _ => false,
+            })
+    }
+
+    fn remove_claimed_slot(
+        &self,
+        state: &mut E2bManagerState,
+        claim_id: u64,
+        target: &MountTarget,
+    ) -> Option<watch::Receiver<bool>> {
+        if state.closing {
+            return None;
+        }
+        let owns_slot = match state.slots.get(target) {
+            Some(TargetSlot::Connected(entry)) => entry.owner.matches_claim(claim_id),
+            Some(TargetSlot::Connecting { owner, .. }) => owner.matches_claim(claim_id),
+            _ => false,
+        };
+        if !owns_slot {
+            return None;
+        }
         match state.slots.remove(target) {
-            Some(TargetSlot::Connected(entry)) => {
-                let _ = spawn_cleaning(
-                    &mut state,
-                    &self.state,
-                    target.clone(),
-                    entry.view,
-                    &self.environments,
-                    &self.cleanup_tasks,
-                    &self.runtime,
-                );
-            }
+            Some(TargetSlot::Connected(entry)) => Some(spawn_cleaning(
+                state,
+                &self.state,
+                target.clone(),
+                entry.view,
+                &self.environments,
+                &self.cleanup_tasks,
+                &self.runtime,
+            )),
             Some(TargetSlot::Connecting {
                 view: Some(view), ..
-            }) => {
-                let _ = spawn_cleaning(
-                    &mut state,
-                    &self.state,
-                    target.clone(),
-                    view,
-                    &self.environments,
-                    &self.cleanup_tasks,
-                    &self.runtime,
-                );
+            }) => Some(spawn_cleaning(
+                state,
+                &self.state,
+                target.clone(),
+                view,
+                &self.environments,
+                &self.cleanup_tasks,
+                &self.runtime,
+            )),
+            _ => None,
+        }
+    }
+
+    fn commit_claim_owner(&self, claim_id: u64, targets: &[MountTarget], session_id: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.closing {
+            return false;
+        }
+        let all_match = targets.iter().all(|target| match state.slots.get(target) {
+            Some(TargetSlot::Connected(entry)) => entry.owner.matches_claim(claim_id),
+            _ => false,
+        });
+        if !all_match {
+            for target in targets {
+                let _ = self.remove_claimed_slot(&mut state, claim_id, target);
             }
-            Some(TargetSlot::Connecting { view: None, .. }) | None => {}
-            Some(TargetSlot::Cleaning { done }) => {
-                state
-                    .slots
-                    .insert(target.clone(), TargetSlot::Cleaning { done });
+            return false;
+        }
+        for target in targets {
+            if let Some(TargetSlot::Connected(entry)) = state.slots.get_mut(target) {
+                entry.owner = SandboxOwner::Session(session_id.to_owned());
             }
         }
+        true
+    }
+
+    async fn disconnect_claim(&self, claim_id: u64, target: &MountTarget) {
+        let cleanup_done = {
+            let mut state = self.state.lock().unwrap();
+            self.remove_claimed_slot(&mut state, claim_id, target)
+        };
+        if let Some(mut done) = cleanup_done {
+            let _ = done.wait_for(|finished| *finished).await;
+        }
+    }
+
+    fn schedule_disconnect_claim(&self, claim_id: u64, target: &MountTarget) {
+        let mut state = self.state.lock().unwrap();
+        let _ = self.remove_claimed_slot(&mut state, claim_id, target);
     }
 
     async fn reserve_target(
         &self,
         target: &MountTarget,
-        owner_session: Option<String>,
+        owner: SandboxOwner,
     ) -> Result<ConnectGuard, E2bEnvironmentError> {
         loop {
             let wait_cleanup = {
@@ -666,7 +781,7 @@ impl E2bEnvironments {
                             TargetSlot::Connecting {
                                 attempt,
                                 view: None,
-                                owner_session: owner_session.clone(),
+                                owner: owner.clone(),
                             },
                         );
                         return Ok(ConnectGuard {
@@ -711,6 +826,16 @@ impl E2bEnvironments {
     pub async fn disconnect(&self, target: &MountTarget) -> Result<bool, E2bEnvironmentError> {
         let (cleanup_done, disconnected) = {
             let mut state = self.state.lock().unwrap();
+            let pending = match state.slots.get(target) {
+                Some(TargetSlot::Connected(entry)) => entry.owner.is_pending(),
+                Some(TargetSlot::Connecting { owner, .. }) => owner.is_pending(),
+                _ => false,
+            };
+            if pending {
+                return Err(E2bEnvironmentError::ProvisioningInProgress {
+                    target: target.clone(),
+                });
+            }
             match state.slots.remove(target) {
                 Some(TargetSlot::Connected(entry)) => (
                     Some(spawn_cleaning(
@@ -758,12 +883,16 @@ impl E2bEnvironments {
     pub fn bind_owner_session(&self, target: &MountTarget, session_id: String) -> bool {
         let mut state = self.state.lock().unwrap();
         match state.slots.get_mut(target) {
-            Some(TargetSlot::Connected(entry)) if entry.owner_session.is_none() => {
-                entry.owner_session = Some(session_id);
+            Some(TargetSlot::Connected(entry))
+                if matches!(entry.owner, SandboxOwner::Standalone) =>
+            {
+                entry.owner = SandboxOwner::Session(session_id);
                 true
             }
-            Some(TargetSlot::Connecting { owner_session, .. }) if owner_session.is_none() => {
-                *owner_session = Some(session_id);
+            Some(TargetSlot::Connecting { owner, .. })
+                if matches!(owner, SandboxOwner::Standalone) =>
+            {
+                *owner = SandboxOwner::Session(session_id);
                 true
             }
             _ => false,
@@ -773,12 +902,8 @@ impl E2bEnvironments {
     pub fn is_owned_by(&self, target: &MountTarget, session_id: &str) -> bool {
         let state = self.state.lock().unwrap();
         match state.slots.get(target) {
-            Some(TargetSlot::Connected(entry)) => {
-                entry.owner_session.as_deref() == Some(session_id)
-            }
-            Some(TargetSlot::Connecting { owner_session, .. }) => {
-                owner_session.as_deref() == Some(session_id)
-            }
+            Some(TargetSlot::Connected(entry)) => entry.owner.session_id() == Some(session_id),
+            Some(TargetSlot::Connecting { owner, .. }) => owner.session_id() == Some(session_id),
             _ => false,
         }
     }
@@ -791,11 +916,9 @@ impl E2bEnvironments {
         let (cleanup_done, disconnected) = {
             let mut state = self.state.lock().unwrap();
             let owned = match state.slots.get(target) {
-                Some(TargetSlot::Connected(entry)) => {
-                    entry.owner_session.as_deref() == Some(session_id)
-                }
-                Some(TargetSlot::Connecting { owner_session, .. }) => {
-                    owner_session.as_deref() == Some(session_id)
+                Some(TargetSlot::Connected(entry)) => entry.owner.session_id() == Some(session_id),
+                Some(TargetSlot::Connecting { owner, .. }) => {
+                    owner.session_id() == Some(session_id)
                 }
                 _ => false,
             };
@@ -848,10 +971,10 @@ impl E2bEnvironments {
                 .filter_map(|(target, slot)| {
                     let owned = match slot {
                         TargetSlot::Connected(entry) => {
-                            entry.owner_session.as_deref() == Some(session_id)
+                            entry.owner.session_id() == Some(session_id)
                         }
-                        TargetSlot::Connecting { owner_session, .. } => {
-                            owner_session.as_deref() == Some(session_id)
+                        TargetSlot::Connecting { owner, .. } => {
+                            owner.session_id() == Some(session_id)
                         }
                         TargetSlot::Cleaning { .. } => false,
                     };
@@ -910,7 +1033,7 @@ impl E2bEnvironments {
                         entry.handle.clone(),
                         entry.template.clone(),
                         entry.remote_root.clone(),
-                        entry.owner_session.clone(),
+                        entry.owner.session_id().map(ToOwned::to_owned),
                     )),
                     TargetSlot::Connecting { .. } | TargetSlot::Cleaning { .. } => None,
                 })
@@ -1082,6 +1205,9 @@ pub(crate) fn map_rpc_error(error: E2bEnvironmentError) -> RpcError {
         }
         E2bEnvironmentError::AlreadyConnected { .. } => {
             RpcError::app(-32000, "e2b_already_connected", error.to_string())
+        }
+        E2bEnvironmentError::ProvisioningInProgress { .. } => {
+            RpcError::app(-32000, "e2b_provisioning_in_progress", error.to_string())
         }
         E2bEnvironmentError::Settings(_) => {
             RpcError::app(-32000, "e2b_settings_invalid", error.to_string())
