@@ -128,6 +128,8 @@ pub enum Call {
     AgentCreate(AgentCreate),
     AgentList,
     AgentClose(AgentClose),
+    HostConfigGet(SessionId),
+    HostConfigUpdate(UpdateHostConfig),
     PermissionGet(BranchRequest),
     PermissionUpdate(UpdatePermission),
     ExecStop(StopExec),
@@ -156,7 +158,9 @@ impl Call {
     pub(crate) fn is_execution_session(&self) -> bool {
         matches!(
             self,
-            Self::PermissionGet(_)
+            Self::HostConfigGet(_)
+                | Self::HostConfigUpdate(_)
+                | Self::PermissionGet(_)
                 | Self::PermissionUpdate(_)
                 | Self::ExecStop(_)
                 | Self::SessionSkills(_)
@@ -332,7 +336,9 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
 
 pub const WEB_SETTINGS_SOURCES: &[&str] = &["model-log", "execution", "sandbox"];
 
-pub const LOCAL_EXECUTION_METHODS: [&str; 10] = [
+pub const LOCAL_EXECUTION_METHODS: [&str; 12] = [
+    "session.host_config.get",
+    "session.host_config.update",
     "session.permission.get",
     "session.permission.update",
     "session.exec.stop",
@@ -400,6 +406,27 @@ pub struct GetModel {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub through: Option<u64>,
 }
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateHostConfig {
+    pub session_id: String,
+    #[serde(deserialize_with = "cursor")]
+    pub expected_version: u64,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub tools: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub append_system_prompt: Option<String>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub previous_append_system_prompt: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HostConfigResult {
+    pub version: u64,
+    #[serde(flatten)]
+    pub settings: dim_agent_capabilities::host_config::Settings,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdatePermission {
@@ -1206,6 +1233,8 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                 Call::AgentList
             }
             "agent.close" => Call::AgentClose(params(raw_params)?),
+            "session.host_config.get" => Call::HostConfigGet(params(raw_params)?),
+            "session.host_config.update" => Call::HostConfigUpdate(params(raw_params)?),
             "session.permission.get" => Call::PermissionGet(params(raw_params)?),
             "session.permission.update" => Call::PermissionUpdate(params(raw_params)?),
             "session.exec.stop" => Call::ExecStop(params(raw_params)?),
@@ -1707,6 +1736,7 @@ pub enum Reply {
     Barrier(crate::tree_protocol::BarrierResult),
     AgentCreated(AgentCreated),
     Agents(Vec<AgentInfo>),
+    HostConfig(HostConfigResult),
     Permission(PermissionResult),
     ExecEnded(dim_agent_types::ExecEndedData),
     SessionSkills(SessionSkillsResult),

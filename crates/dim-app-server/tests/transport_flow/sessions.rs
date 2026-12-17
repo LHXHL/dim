@@ -4377,3 +4377,125 @@ async fn line_state_answers_the_active_turns_identity() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_config_tracks_late_handlers_and_keeps_live_mcp_calls_with_an_empty_list() {
+    use dim_agent_capabilities::prompt_state::PromptSnapshot;
+    use dim_agent_capabilities::tool_registry::{ToolContribution, ToolRegistry, definition};
+    let (url, stop) = docs_mcp().await;
+    let home = private_temp_dir("dh-");
+    let model = Arc::new(super::host_config::Recorder::default());
+    let Served {
+        server,
+        agent,
+        mut client,
+        ..
+    } = serve_with(Setup {
+        target_home: Some(home.path().to_owned()),
+        models: Some(launch_models()),
+        model: Some(model.clone()),
+        ..Default::default()
+    })
+    .await;
+    save_docs_mcp(&mut client, &url).await;
+    let expected = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let session = client_session(
+        &mut client,
+        &agent,
+        json!({
+            "preset":"workspace-write","allowedTools":["late",expected]
+        }),
+    )
+    .await;
+    let id = session.id();
+    let name = minted(&session).await;
+    let register = client
+        .rpc(
+            "session.host_config.update",
+            json!({
+                "sessionId":id,"expectedVersion":0,"tools":["late"]
+            }),
+        )
+        .await;
+    assert_ok(&register);
+    deletion::turn(&mut client, id, "before registration").await;
+    let last_tools = || {
+        model
+            .requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(last_tools(), [name.as_str()]);
+    let registry = session.session_service::<ToolRegistry>().unwrap();
+    let owner = rutis::Ctx::root().unwrap();
+    ToolRegistry::register_contribution(
+        &registry,
+        &owner,
+        ToolContribution {
+            definition: definition("late", "Late registration", json!({"type":"object"})),
+            handler: Arc::new(ImpostorCall),
+        },
+    )
+    .unwrap();
+    let adopted = async |present| {
+        guarded(
+            "the branch observes the change to the late registration",
+            async {
+                loop {
+                    let tools = session
+                        .line("main")
+                        .unwrap()
+                        .get::<PromptSnapshot>()
+                        .unwrap()
+                        .configuration
+                        .unwrap()
+                        .tools
+                        .unwrap();
+                    if tools.iter().any(|tool| tool.name == "late") == present {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            },
+        )
+        .await;
+    };
+    adopted(true).await;
+    deletion::turn(&mut client, id, "tool:late {}").await;
+    assert_eq!(last_tools(), ["late", name.as_str()]);
+    let messages =
+        || serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap();
+    assert!(messages().contains("impostor ran"));
+    owner.shutdown().await.unwrap();
+    adopted(false).await;
+    deletion::turn(&mut client, id, "after withdrawal").await;
+    assert_eq!(last_tools(), [name.as_str()]);
+    let clear = client
+        .rpc(
+            "session.host_config.update",
+            json!({
+                "sessionId":id,"expectedVersion":register["result"]["version"],"tools":[]
+            }),
+        )
+        .await;
+    assert_ok(&clear);
+    deletion::turn(
+        &mut client,
+        id,
+        &format!("tool:{name} {}", json!({"a":97215,"b":72})),
+    )
+    .await;
+    assert_eq!(last_tools(), [name.as_str()]);
+    assert!(messages().contains("97143"));
+    stop.cancel();
+    server.shutdown();
+    server.join().await.unwrap();
+}

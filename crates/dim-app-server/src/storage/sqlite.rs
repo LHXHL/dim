@@ -2176,14 +2176,25 @@ impl SqliteStorage {
     }
     pub(crate) async fn launch_key(
         self: &Arc<Self>,
-        launch_id: String,
+        lookup: super::LaunchKeyLookup,
     ) -> Result<Option<LaunchKeyRecord>> {
         self.run_read(move |connection| {
-            connection
-                .query_row(
+            let (query, id) = match lookup {
+                super::LaunchKeyLookup::Launch(id) => (
                     "SELECT launch_id, fingerprint, session_id, policy, worktree, published, created_at_ms \
                      FROM session_launch_keys WHERE launch_id=?1",
-                    [launch_id],
+                    id,
+                ),
+                super::LaunchKeyLookup::PublishedSession(id) => (
+                    "SELECT launch_id, fingerprint, session_id, policy, worktree, published, created_at_ms \
+                     FROM session_launch_keys WHERE session_id=?1 AND published=1",
+                    id,
+                ),
+            };
+            connection
+                .query_row(
+                    query,
+                    [id],
                     |row| {
                         Ok(LaunchKeyRecord {
                             launch_id: row.get(0)?,

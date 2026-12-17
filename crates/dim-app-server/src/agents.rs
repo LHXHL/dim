@@ -3,7 +3,7 @@ use crate::{
     ProcessActivity, ServerConfig,
     protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
     settings::Settings,
-    storage::{LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionStore},
+    storage::{LaunchKeyInput, LaunchKeyLookup, LaunchKeyRecord, PreparedWorktree, SessionStore},
     worktrees::{
         CreateError as WorktreeCreateError, CreatedWorktreeReply, ManagedWorktrees, WorktreeError,
     },
@@ -2172,7 +2172,7 @@ impl AgentIndex {
             .records
             .as_ref()
             .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
-        store.launch_key(launch_id).await
+        store.launch_key(LaunchKeyLookup::Launch(launch_id)).await
     }
 
     pub(crate) async fn reserve_launch_key(
