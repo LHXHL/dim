@@ -37,7 +37,7 @@ func inputTestConnection(t *testing.T, store mobileInputStore) (*mobileBusiness,
 	reader, _ := backend.readFrames(t.Context())
 	business := &mobileBusiness{
 		reader: reader, writer: json.NewEncoder(conn), closer: conn,
-		mobileRead: true, input: &store, inputAuthorize: func(context.Context) error { return nil },
+		mobileRead: true, input: &store, historyAuthorize: func(context.Context) error { return nil }, inputAuthorize: func(context.Context) error { return nil },
 		active: &mobileSubscription{v4MobileTarget: v4MobileTarget{"s", "real-branch"}},
 	}
 	business.directory.call = business.call
@@ -335,12 +335,25 @@ func TestRestrictedMobileInputRecoversTheExecutionDecision(t *testing.T) {
 			reconnected := inputTestBusiness(t, newMobileInputStore(dir, ticket), handle)
 			reconnected.eligibility = eligibility
 			reconnected.legacy = scenario.legacy
+			reconnected.readOnly = true
+			reconnected.inputAuthorize = func(context.Context) error {
+				t.Error("receipt recovery requested execution eligibility")
+				return errIOSMobilePolicy
+			}
+			rejected := reconnected.respond(t.Context(), mobileRequest{Version: "2.0", ID: json.RawMessage("1"), Method: "session.send_input", Params: json.RawMessage(params)})
+			if rejected.Error == nil || rejected.Error.Code != -32601 {
+				t.Fatalf("read-only link admitted a send: %+v", rejected)
+			}
 			want := mobileInputReply{State: "accepted", ID: fixtureInputID, Session: "s", Branch: "real-branch", Event: "saved"}
 			if scenario.reason != "" {
 				want.State, want.Reason = "executionRejected", scenario.reason
 			}
 			if got := inputTestCall(t, reconnected, "session.send_status", status); got != want {
 				t.Fatalf("reopened connection lost the execution decision: %+v", got)
+			}
+			reconnected.historyAuthorize = func(context.Context) error { return errIOSMobilePolicy }
+			if got := inputTestCall(t, reconnected, "session.send_status", status); got.State != "unknown" {
+				t.Fatalf("revoked device recovered receipt: %+v", got)
 			}
 			reopened := inputTestBusiness(t, newMobileInputStore(dir, ticket), func(request mobileInputTestRequest) string {
 				t.Errorf("settled input reached the App Server: %s", request.Method)

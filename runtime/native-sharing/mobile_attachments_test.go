@@ -123,6 +123,16 @@ func checkMobileAttachmentRecovery(t *testing.T, policy *accountIOSPolicy) {
 	if startError != nil || startResult.Offset != 2 || startResult.Complete || imports.Load() != 0 {
 		t.Fatalf("first block: %+v %+v", startResult, startError)
 	}
+	if policy != nil {
+		first.inputAuthorize = func(context.Context) error { return errIOSMobilePolicy }
+		if _, failure := mobileAttachmentTestCall(t, first, end); failure == nil || imports.Load() != 0 || sends.Load() != 0 {
+			t.Fatalf("expired Store eligibility imported the attachment: %+v", failure)
+		}
+		pending, err := first.attachments.read(startResult.ID)
+		if err != nil || pending.Offset != startResult.Offset || pending.Imported != nil {
+			t.Fatalf("interrupted attachment changed while read-only: %+v %v", pending, err)
+		}
+	}
 	next := configure(ticket)
 	final, finalError := mobileAttachmentTestCall(t, next, end)
 	if finalError != nil || final.ID != startResult.ID || final.Offset != int64(len(data)) || !final.Complete {
