@@ -141,6 +141,8 @@ pub struct ExecStartedData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub output_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

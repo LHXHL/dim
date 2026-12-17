@@ -490,6 +490,10 @@ async fn render_session_environments(
         "If a target environment is offline, report it to the user instead of falling back to another environment."
             .into(),
     );
+    rules.push(
+        "Tool outputs and attachments annotated with `Env: <id>` or `env: <id>` exist on that environment; pass `env: \"<id>\"` when reading or inspecting them."
+            .into(),
+    );
 
     Ok(format!(
         "\n<execution_environments default=\"{}\">\n{}\n{}\n</execution_environments>\n",

@@ -139,10 +139,21 @@ export type SessionEnvError =
   | { code: "last_environment" }
   | { code: "invalid"; message: string }
 
+export type RemoteOwnedPath = {
+  target: string
+  path: string
+}
+
+export type RemoteOwnedStatus = {
+  owned: boolean
+}
+
 export interface SessionEnvironments {
   get(): Promise<SessionEnvironmentsState>
   /** @throws {SessionEnvErrorThrown} */
   set(config: SessionEnvironmentsConfig): Promise<SessionEnvironmentsState>
+  registerRemoteOwned(request: RemoteOwnedPath): Promise<RemoteOwnedStatus>
+  ownsRemotePath(request: RemoteOwnedPath): Promise<RemoteOwnedStatus>
 }
 
 export type SessionPresenceRequest = {
@@ -388,6 +399,18 @@ export type MentionsReply = {
   candidates: MentionCandidate[]
 }
 
+export type StageSessionFileRequest = {
+  sessionId: string
+  key: string
+  name: string
+  readOnly?: boolean
+}
+
+export type StageSessionFileReply = {
+  path: string
+  bytes: number | bigint
+}
+
 export interface FileStorage {
   /** @throws {FileErrorThrown} */
   read(request: ReadRequest): Promise<ReadReply>
@@ -421,6 +444,8 @@ export interface FileStorage {
   grep(request: WorkspaceToolRequest): Promise<import('./plugin.js').ToolResult>
   /** @throws {FileErrorThrown} */
   mentions(request: MentionsRequest): Promise<MentionsReply>
+  /** @throws {FileErrorThrown} */
+  stageSessionFile(request: StageSessionFileRequest, source: () => Bytes | null | Promise<Bytes | null>): Promise<StageSessionFileReply>
 }
 
 export type CredentialVariablesReply = {
@@ -723,6 +748,12 @@ export type OutputPageReply = {
   reset?: boolean | null
 }
 
+export type OutputFileRequest = {
+  path: string
+  cursor?: number | bigint | null
+  limit?: number | bigint | null
+}
+
 export type ReadOutputRequest = {
   taskId: string
   waitMs?: number | bigint | null
@@ -786,6 +817,8 @@ export interface HostPlatform {
   resize(request: ShellResize): Promise<void>
   /** @throws {HostPlatformErrorThrown} */
   output(request: OutputRequest): Promise<OutputPageReply>
+  /** @throws {HostPlatformErrorThrown} */
+  outputFile(request: OutputFileRequest): Promise<OutputPageReply>
   /** @throws {HostPlatformErrorThrown} */
   readOutput(request: ReadOutputRequest, cancelled: () => void | Promise<void>): Promise<ReadOutputReply>
   /** @throws {HostPlatformErrorThrown} */

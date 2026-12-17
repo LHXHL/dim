@@ -1916,6 +1916,7 @@ async fn restoring_shell_exec_prefixes_settles_orphans_and_reposts_only_missing_
             description: format!("{description} # {task}"),
             title: None,
             output_path: output.to_string_lossy().into_owned(),
+            env: None,
         })
     };
     let end = |task: &str, status| {

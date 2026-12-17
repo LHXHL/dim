@@ -1567,6 +1567,7 @@ async fn display_entries_validates_parameters_and_preserves_complete_entry_bound
                 description: "cargo test".into(),
                 title: None,
                 output_path: "/tmp/exec-1.log".into(),
+                env: None,
             })
             .into(),
         )

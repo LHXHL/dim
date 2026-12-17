@@ -172,6 +172,10 @@ pub struct AgentLoop {
     lifecycle: CancellationToken,
     branch_lifecycle: Arc<BranchLifecycle>,
     dispatcher: Arc<Dispatcher>,
+    ctx: Ctx,
+    environments: Option<Key<crate::environment::SessionEnvironments>>,
+    files: Option<Key<crate::host::SessionFiles>>,
+    staged_files: crate::session_files::RemoteStageCache,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
@@ -1505,7 +1509,28 @@ impl AgentLoop {
                     &streamed.configuration,
                     streamed.prompt.clone(),
                 );
-                let history = prefix.messages(entries);
+                let mut history = prefix.messages(entries);
+                if let Some(environments) = owner
+                    .environments
+                    .as_ref()
+                    .and_then(|key| owner.ctx.get_at(key))
+                {
+                    let files = owner.files.as_ref().and_then(|key| owner.ctx.get_at(key));
+                    crate::session_files::stage_for_environment(
+                        &owner.ctx,
+                        &owner.timeline,
+                        through,
+                        &environments,
+                        &owner.staged_files,
+                        files.as_deref(),
+                        &owner.session_id,
+                        entries,
+                        &mut history,
+                        &cancel,
+                    )
+                    .await
+                    .map_err(|error| AgentError::fault("Loop", error.to_string()))?;
+                }
                 let mut settings = match &configuration {
                     Some(data) => crate::host::ModelSettings {
                         provider_id: data.settings.provider_id.clone(),
@@ -2156,6 +2181,8 @@ pub struct LoopPlugin {
     strategy: Key<CompactionStrategyHost>,
     guide: Key<crate::prompt_guide::GuideEntries>,
     lifecycle: Key<BranchLifecycle>,
+    environments: Option<Key<crate::environment::SessionEnvironments>>,
+    files: Option<Key<crate::host::SessionFiles>>,
 }
 impl LoopPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -2172,6 +2199,14 @@ impl LoopPlugin {
             strategy: names.key()?,
             guide: names.key()?,
             lifecycle: names.key()?,
+            environments: names
+                .registered::<crate::environment::SessionEnvironments>()
+                .then(|| names.key())
+                .transpose()?,
+            files: names
+                .registered::<crate::host::SessionFiles>()
+                .then(|| names.key())
+                .transpose()?,
         })
     }
 }
@@ -2228,6 +2263,10 @@ impl DynPlugin for LoopPlugin {
                 lifecycle: ctx.cancellation_token(),
                 branch_lifecycle: lifecycle,
                 dispatcher: dispatcher.clone(),
+                ctx: ctx.clone(),
+                environments: self.environments.clone(),
+                files: self.files.clone(),
+                staged_files: crate::session_files::RemoteStageCache::default(),
             });
             let owner = service.clone();
             ctx.effect(move || async move {

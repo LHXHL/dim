@@ -926,6 +926,7 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
             description: "completed fixture".into(),
             title: None,
             output_path: String::new(),
+            env: None,
         })
     };
     let ended_task = |id: &str| {

@@ -790,12 +790,22 @@ impl ShellSession {
                             as usize;
                     }
                 }
-                text.push_str(&format!(
-                    "Task {} still occupies the shell. The command was not executed; resend it after the task ends.\nTask ID: {}\nOutput: {}",
-                    task_id,
-                    task_id,
-                    output_path.display()
-                ));
+                if let Some(env) = self.host.env_name() {
+                    text.push_str(&format!(
+                        "Task {} still occupies the shell. The command was not executed; resend it after the task ends.\nTask ID: {}\nEnv: {}\nOutput: {}",
+                        task_id,
+                        task_id,
+                        env,
+                        output_path.display()
+                    ));
+                } else {
+                    text.push_str(&format!(
+                        "Task {} still occupies the shell. The command was not executed; resend it after the task ends.\nTask ID: {}\nOutput: {}",
+                        task_id,
+                        task_id,
+                        output_path.display()
+                    ));
+                }
                 Some(Ok(ToolResult::text(text)))
             }
             Err(error) => Some(Err(occupancy_error(&task_id, error))),
@@ -1469,16 +1479,28 @@ impl ShellSession {
         if omitted {
             text.push_str("[Output truncated]\n");
         }
-        text.push_str(&format!(
-            "Command is still running and occupies the shell.\nTask ID: {started}\nOutput: {}",
-            output_path.display()
-        ));
+        let env = self.host.env_name();
+        if let Some(env_name) = &env {
+            text.push_str(&format!(
+                "Command is still running and occupies the shell.\nTask ID: {started}\nEnv: {env_name}\nOutput: {}",
+                output_path.display()
+            ));
+        } else {
+            text.push_str(&format!(
+                "Command is still running and occupies the shell.\nTask ID: {started}\nOutput: {}",
+                output_path.display()
+            ));
+        }
         let mut result = ToolResult::text(text);
-        result.structured_content = Some(structured(json!({
+        let mut fields = structured(json!({
             "type": "started",
             "taskId": started,
             "outputPath": output_path.to_string_lossy(),
-        })));
+        }));
+        if let Some(env_name) = env {
+            fields.insert("env".into(), env_name.into());
+        }
+        result.structured_content = Some(fields);
         Ok(result)
     }
 
@@ -1559,19 +1581,30 @@ impl ShellSession {
                 AdoptError::Closing => "shell session closed".to_owned(),
                 AdoptError::Timeline { reason } => reason,
             })?;
-        let mut text = format!(
-            "Background command started.\nTask ID: {started}\nOutput: {}",
-            output_path.display()
-        );
+        let env = self.host.env_name();
+        let mut text = match &env {
+            Some(env_name) => format!(
+                "Background command started.\nTask ID: {started}\nEnv: {env_name}\nOutput: {}",
+                output_path.display()
+            ),
+            None => format!(
+                "Background command started.\nTask ID: {started}\nOutput: {}",
+                output_path.display()
+            ),
+        };
         if let Some((_, error_path)) = &pwsh_paths {
             text.push_str(&format!("\nStandard error: {}", error_path.display()));
         }
         let mut result = ToolResult::text(text);
-        result.structured_content = Some(structured(json!({
+        let mut fields = structured(json!({
             "type": "started",
             "taskId": started,
             "outputPath": output_path.to_string_lossy(),
-        })));
+        }));
+        if let Some(env_name) = env {
+            fields.insert("env".into(), env_name.into());
+        }
+        result.structured_content = Some(fields);
         Ok(ran(result, command, None))
     }
 

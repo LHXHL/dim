@@ -239,16 +239,26 @@ fn runs<'a>(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFileMention {
+    pub part_index: Option<usize>,
+    pub file_id: String,
+    pub name: String,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryEntry {
     pub operator: bool,
     pub web_search: Option<bool>,
     pub id: String,
+    pub input_id: Option<String>,
     pub message: Arc<Message>,
     pub tool_context: bool,
     pub baseline: Arc<[ContextBaselineEntry]>,
     pub event_id: String,
     pub position: TimelinePosition,
+    pub session_files: Vec<SessionFileMention>,
 }
 
 pub type RenderHistory = fn(&ContextHistory) -> Result<Vec<HistoryEntry>, String>;
@@ -945,13 +955,53 @@ enum BaselineChange {
 pub(crate) struct ProjectionEntry {
     operator: bool,
     pub(crate) id: String,
+    input_id: Option<String>,
     pub(crate) message: Arc<Message>,
     web_search: Option<bool>,
     state: Option<BaselineChange>,
+    session_files: Vec<SessionFileMention>,
+}
+
+fn user_session_files(user: &UserInput) -> Vec<SessionFileMention> {
+    if let [
+        ContentBlock::Attachment {
+            file_id,
+            name,
+            bytes,
+            ..
+        },
+    ] = user.content.as_slice()
+    {
+        return vec![SessionFileMention {
+            part_index: None,
+            file_id: file_id.clone(),
+            name: name.clone(),
+            bytes: *bytes,
+        }];
+    }
+    user.content
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| match block {
+            ContentBlock::Attachment {
+                file_id,
+                name,
+                bytes,
+                ..
+            } => Some(SessionFileMention {
+                part_index: Some(index),
+                file_id: file_id.clone(),
+                name: name.clone(),
+                bytes: *bytes,
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 pub(crate) fn render_input<'a>(
     consumed_id: &'a str,
+    input_id: &'a str,
     input: &'a InputMessageData,
 ) -> impl Iterator<Item = ProjectionEntry> + 'a {
     input
@@ -964,6 +1014,7 @@ pub(crate) fn render_input<'a>(
             ProjectionEntry {
                 operator: false,
                 id: format!("{consumed_id}:block:{index}"),
+                input_id: Some(input_id.to_owned()),
                 web_search: None,
                 state: key.as_ref().map(|key| {
                     if *retire {
@@ -977,14 +1028,17 @@ pub(crate) fn render_input<'a>(
                     }
                 }),
                 message,
+                session_files: Vec::new(),
             }
         })
         .chain(input.user.as_ref().map(move |user| ProjectionEntry {
             operator: true,
             id: consumed_id.to_owned(),
+            input_id: Some(input_id.to_owned()),
             message: Arc::new(user_message(user)),
             web_search: input.web_search,
             state: None,
+            session_files: user_session_files(user),
         }))
 }
 
@@ -1147,7 +1201,7 @@ fn replay(
                         data.input_id
                     )
                 })?;
-                for projection in render_input(&event.id, &input) {
+                for projection in render_input(&event.id, &data.input_id, &input) {
                     apply(&mut history, &mut delivered_state, projection);
                 }
             }
@@ -1761,6 +1815,7 @@ fn entry(
         operator: false,
         web_search: None,
         id,
+        input_id: None,
         message,
         tool_context,
         baseline,
@@ -1769,6 +1824,7 @@ fn entry(
             branch_id: String::new(),
             sequence: 0,
         },
+        session_files: Vec::new(),
     }
 }
 
@@ -1803,7 +1859,9 @@ fn apply(
         baseline(delivered_state),
     );
     entry.operator = projection.operator;
+    entry.input_id = projection.input_id;
     entry.web_search = projection.web_search;
+    entry.session_files = projection.session_files;
     history.push(entry);
 }
 

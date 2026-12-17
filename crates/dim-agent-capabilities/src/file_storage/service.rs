@@ -733,6 +733,19 @@ impl FileStorage {
         let _guard = cancel.clone().drop_guard();
         crate::file_storage::workspace::workspace_mentions_op(self, request, cancel).await
     }
+
+    pub async fn stage_session_file<F>(
+        &self,
+        request: super::StageSessionFileRequest,
+        source: F,
+    ) -> Result<super::StageSessionFileReply, FileError>
+    where
+        F: Fn() -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
+    {
+        let cancel = self.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        crate::file_storage::workspace::stage_session_file_op(self, request, source, cancel).await
+    }
 }
 
 #[derive(Clone)]

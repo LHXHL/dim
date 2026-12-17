@@ -145,6 +145,10 @@ impl WorkspaceTools {
             .unwrap_or_else(|| self.fallback_environments.clone())
     }
 
+    pub(crate) fn show_env_attribution(&self, target: &crate::environment::MountTarget) -> bool {
+        !target.is_local() || !self.environments().get().snapshot().is_local_only()
+    }
+
     pub(crate) fn resolve_env_checked(
         &self,
         input: &JsonObject,
@@ -222,12 +226,15 @@ impl WorkspaceTools {
                         Ok(resolved) => resolved,
                         Err(denied) => return Ok(*denied),
                     };
+                let show_env = self.show_env_attribution(&resolved.target);
                 if resolved.target.is_local() {
                     self.files
-                        .execute_for_env(
+                        .execute_for_env_in(
                             &resolved.target,
                             std::path::Path::new(&resolved.cwd),
                             None,
+                            &self.session_id,
+                            show_env,
                             &call,
                             &reads,
                             combined.clone(),
@@ -237,10 +244,12 @@ impl WorkspaceTools {
                     match crate::environment::RemoteFsClient::resolve(&self.ctx, &resolved.target) {
                         Ok(client) => {
                             self.files
-                                .execute_for_env(
+                                .execute_for_env_in(
                                     &resolved.target,
                                     std::path::Path::new(&resolved.cwd),
                                     Some(files::FsHost::Remote(client)),
+                                    &self.session_id,
+                                    show_env,
                                     &call,
                                     &reads,
                                     combined.clone(),
@@ -276,20 +285,25 @@ impl WorkspaceTools {
     }
 
     async fn register_output(&self, result: &ToolResult) -> Result<(), HostError> {
-        let Some(owner) = &self.owner else {
-            return Ok(());
-        };
         let Some(fields) = &result.structured_content else {
             return Ok(());
         };
-        if fields
+        let Some(path) = fields.get("outputPath").and_then(|value| value.as_str()) else {
+            return Ok(());
+        };
+        if let Some(env_name) = fields
             .get("env")
             .and_then(|value| value.as_str())
-            .is_some_and(|env| env != crate::environment::LOCAL_TARGET)
+            .filter(|env| *env != crate::environment::LOCAL_TARGET)
         {
+            self.environments()
+                .register_remote_owned(crate::environment::RemoteOwnedPath {
+                    target: env_name.to_owned(),
+                    path: path.to_owned(),
+                });
             return Ok(());
         }
-        let Some(path) = fields.get("outputPath").and_then(|value| value.as_str()) else {
+        let Some(owner) = &self.owner else {
             return Ok(());
         };
         let path = PathBuf::from(path);

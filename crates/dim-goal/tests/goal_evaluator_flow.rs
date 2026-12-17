@@ -1794,6 +1794,7 @@ async fn deferred_conclusion(env: Env, cancelled: bool) -> (Env, u64) {
             description: "background work".into(),
             title: None,
             output_path: "/dev/null".into(),
+            env: None,
         }),
     );
     seed.append(

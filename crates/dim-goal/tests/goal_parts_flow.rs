@@ -573,6 +573,7 @@ async fn a_reloaded_goal_does_not_wait_for_or_continue_after_an_old_task() {
             description: "background work".into(),
             title: None,
             output_path: "/dev/null".into(),
+            env: None,
         }),
     );
     seed.append("main", turn_end_with("t2", "completed"));

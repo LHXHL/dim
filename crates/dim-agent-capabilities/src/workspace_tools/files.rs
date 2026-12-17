@@ -423,6 +423,8 @@ pub(crate) struct FileEnv<'a> {
     pub(crate) cwd: &'a Path,
     pub(crate) host: Option<FsHost>,
     pub(crate) boundary: Option<WorkspaceBoundary>,
+    pub(crate) session_id: &'a str,
+    pub(crate) show_env: bool,
 }
 
 pub(crate) type FsHostResolver = Arc<
@@ -584,6 +586,34 @@ impl FileTools {
         reads: &FileReads,
         cancel: CancellationToken,
     ) -> Result<ToolResult, HostError> {
+        self.execute_for_env_in(
+            target,
+            cwd,
+            remote_host,
+            "",
+            !target.is_local(),
+            call,
+            reads,
+            cancel,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "routed file execution needs target, cwd, host, session identity, env display flag, call, reads, and cancel"
+    )]
+    pub async fn execute_for_env_in(
+        &self,
+        target: &MountTarget,
+        cwd: &Path,
+        remote_host: Option<FsHost>,
+        session_id: &str,
+        show_env: bool,
+        call: &ToolCall,
+        reads: &FileReads,
+        cancel: CancellationToken,
+    ) -> Result<ToolResult, HostError> {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
@@ -602,6 +632,8 @@ impl FileTools {
             cwd,
             host,
             boundary,
+            session_id,
+            show_env,
         };
         let input = &call.input;
         let outcome = match call.name.as_str() {
@@ -756,7 +788,21 @@ impl FileToolBoundary {
             read_only_roots: self
                 .read_only_roots
                 .iter()
-                .map(std::fs::canonicalize)
+                .map(|root| match std::fs::canonicalize(root) {
+                    Ok(path) => Ok(path),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            && root.is_absolute()
+                            && !root
+                                .components()
+                                .any(|component| matches!(component, Component::ParentDir)) =>
+                    {
+                        canonical_prefix(root.clone()).map_err(|message| {
+                            std::io::Error::new(std::io::ErrorKind::NotFound, message)
+                        })
+                    }
+                    Err(error) => Err(error),
+                })
                 .collect::<std::io::Result<_>>()?,
         })
     }

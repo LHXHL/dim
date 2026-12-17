@@ -146,6 +146,7 @@ fn origin(family: usize, sequence: u64, other_group: bool) -> EventKind {
             description: "task".into(),
             title: None,
             output_path: "output".into(),
+            env: None,
         }),
         2 => {
             let call = ToolCall {
@@ -703,6 +704,7 @@ async fn notifications_preserve_original_close_boundaries_tails_and_task_identit
                 description: task.into(),
                 title: None,
                 output_path: "output".into(),
+                env: None,
             })
         };
         let end = |task: &str, status| {

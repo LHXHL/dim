@@ -816,10 +816,10 @@ impl ContextUsage {
         match kind {
             "input/consumed" => {
                 let mut fields = self.fields(id, through, &["data.input_id"]).await?;
-                let input: String = decode(fields.remove(0))?;
-                let mut fields = self.fields(&input, through, &["data"]).await?;
+                let input_id: String = decode(fields.remove(0))?;
+                let mut fields = self.fields(&input_id, through, &["data"]).await?;
                 let input: InputMessageData = decode(fields.remove(0))?;
-                for projection in render_input(id, &input) {
+                for projection in render_input(id, &input_id, &input) {
                     message(&mut entry, counter, machine.empty, &projection.message)?;
                     entry.last_entry = Some(LastEntry {
                         at,
