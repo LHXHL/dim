@@ -269,7 +269,10 @@ async fn the_schedule_tool_saves_jobs_for_interactive_sessions_only() {
         assert_eq!(tool.risk.as_deref(), Some("persistent_configuration"));
         let schema = serde_json::to_value(&tool.input_schema).unwrap();
         let schedule = &schema["properties"]["job"]["properties"]["schedule"];
-        assert_eq!(schedule["type"], "object");
+        assert!(
+            schedule.get("type").is_none(),
+            "strict validators reject a node mixing `type` with a combinator: {schedule}"
+        );
         let variants = schedule["anyOf"].as_array().unwrap();
         assert_eq!(variants.len(), 3);
         for (variant, field) in variants.iter().zip(["cron", "every_minutes", "at"]) {

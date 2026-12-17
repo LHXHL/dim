@@ -57,7 +57,6 @@ fn declaration(description: &str) -> ToolDefinition {
                     "properties": {
                         "name": {"type": "string"},
                         "schedule": {
-                            "type": "object",
                             "description": "Exactly one schedule form; do not combine fields from different forms.",
                             "anyOf": [
                                 {
