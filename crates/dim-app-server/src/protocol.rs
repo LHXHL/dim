@@ -134,6 +134,7 @@ impl BoundAccess {
             | "session.attach.expectedCwd"
             | "session.history.display.portable"
             | "session.history.display.portable.forward"
+            | "session.submit.authorization.binding"
             | dim_agent_types::SESSION_LAGGED_FEATURE => Self::Read,
             "session.create.launchId"
             | "session.submit.authorization"

@@ -936,9 +936,12 @@ impl Connection {
                                             if local && params.protocol_version == 4 {
                                                 let config = self.hub.config();
                                                 let stored = config.database_path.is_some();
-                                                let product = config.product_home.is_some();
+                                                if config.product_home.is_some() {
+                                                    features
+                                                        .push("session.model.update.expectedModel");
+                                                }
                                                 for (name, available) in [
-                                                    ("session.model.update.expectedModel", product),
+                                                    ("session.submit.authorization.binding", true),
                                                     (
                                                         "session.submit.authorization",
                                                         authorized_submit,

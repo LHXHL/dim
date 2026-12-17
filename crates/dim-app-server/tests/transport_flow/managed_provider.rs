@@ -377,13 +377,22 @@ async fn managed_model_writes_expose_typed_catalog_recovery() {
     let hello = restricted
         .rpc(
             "hello",
-            json!({"protocolVersion":4,"clientKind":"other",
-        "features":["session.submit.authorization"],"submissionAuthorization":auth}),
+            json!({
+                "protocolVersion": 4, "clientKind": "other",
+                "features": [
+                    "session.submit.authorization",
+                    "session.submit.authorization.binding",
+                    "session.model.update.expectedModel"
+                ],
+                "submissionAuthorization": auth
+            }),
         )
         .await;
     assert_ok(&hello);
     let features = hello["result"]["features"].as_array().unwrap();
     assert!(features.contains(&json!("session.history")));
+    assert!(features.contains(&json!("session.submit.authorization.binding")));
+    assert!(!features.contains(&json!("session.model.update.expectedModel")));
     assert!(!features.contains(&json!("session.submit.authorization")));
     let denied = restricted.rpc("session.submit",json!({"sessionId":"missing","branchId":"main",
         "submissionId":uuid::Uuid::new_v4().to_string(),"mode":"queue","text":"denied","authorization":auth})).await;

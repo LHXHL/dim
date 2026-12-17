@@ -1452,6 +1452,7 @@ async fn mobile_history_resumes_at_a_fixed_head_across_empty_pages() {
     let offers = [
         "session.history.display.portable",
         "session.history.display.portable.forward",
+        "session.submit.authorization.binding",
     ];
     let ordinary = Client::new_version(&server, false, 4).await;
     let mut local = Client::new_version_offering(&server, false, 4, &offers).await;
@@ -1639,6 +1640,7 @@ async fn local_product_management_starts_without_configuration_and_isolates_inva
         "session.history.display.portable",
         "session.fork.resolve",
         "session.submit.authorization",
+        "session.submit.authorization.binding",
     ];
     let disabled = Client::new_version_offering(&server, false, 4, &offers).await;
     for feature in offers {
@@ -2563,13 +2565,7 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     assert_eq!(options.service_tier.as_deref(), Some("priority"));
     assert!(options.thinking.is_none());
     {
-        let mut remote = Client::new_version_offering(
-            &server,
-            false,
-            4,
-            &["session.model.update.expectedModel"],
-        )
-        .await;
+        let mut remote = Client::new_version_without_features(&server, false, 4).await;
         assert!(
             remote
                 .features
