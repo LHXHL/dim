@@ -132,7 +132,7 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 	}
 	var notices []mobileNotification
 	send := func(notice mobileNotification) error { notices = append(notices, notice); return nil }
-	if err := business.flushNotices(send); err != nil || len(notices) != 2 ||
+	if err := business.flushNotices(t.Context(), send); err != nil || len(notices) != 2 ||
 		notices[0].Method != "event/permission:requested" || notices[1].Method != "event/text:delta" {
 		t.Fatalf("attachment replayed a settled approval, omitted a pending approval, or reordered history: %+v, %v", notices, err)
 	}
@@ -159,15 +159,15 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 	if err != nil || second.Error != nil || (!strings.Contains(string(wire), `"messages":[]`) || !strings.Contains(string(wire), `"executionStatus":"idle"`)) || strings.Contains(string(wire), workspace) {
 		t.Fatalf("invalid empty history: %s, %v", wire, err)
 	}
-	if err := business.flushNotices(send); err != nil || len(notices) != 2 {
+	if err := business.flushNotices(t.Context(), send); err != nil || len(notices) != 2 {
 		t.Fatalf("old subscription survived newer load: %+v, %v", notices, err)
 	}
 	known := request("session.load", `{"sessionId":"rejected"}`)
-	if known.Error == nil || strings.Contains(known.Error.Message, "PRIVATE") || business.active.SessionID != "b" || business.flushNotices(send) != nil {
+	if known.Error == nil || strings.Contains(known.Error.Message, "PRIVATE") || business.active.SessionID != "b" || business.flushNotices(t.Context(), send) != nil {
 		t.Fatalf("an explicit owner rejection disrupted the active subscription or leaked owner data: %+v", known)
 	}
 	unknown := request("session.load", `{"sessionId":"unknown-attach"}`)
-	if unknown.Error == nil || business.flushNotices(send) == nil {
+	if unknown.Error == nil || business.flushNotices(t.Context(), send) == nil {
 		t.Fatalf("an unconfirmed attach left the old subscription usable: %+v", unknown)
 	}
 }
@@ -213,7 +213,7 @@ func TestMobileConversationToolsKeepTheSameCallAcrossHistoryAndLive(t *testing.T
 		business.notices = append(business.notices, v4MobileNotice{v4MobileTarget: target, Fact: fact})
 	}
 	var notices []mobileNotification
-	if err := business.flushNotices(func(n mobileNotification) error { notices = append(notices, n); return nil }); err != nil || len(notices) != 2 ||
+	if err := business.flushNotices(t.Context(), func(n mobileNotification) error { notices = append(notices, n); return nil }); err != nil || len(notices) != 2 ||
 		notices[0].Method != "event/tool:started" || notices[1].Method != "event/tool:completed" {
 		t.Fatalf("wrong real start/terminal handoff: %+v, %v", notices, err)
 	}

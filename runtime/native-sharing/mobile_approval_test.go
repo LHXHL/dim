@@ -32,7 +32,7 @@ func TestMobileApprovalUsesThePendingBranchAndFirstTerminal(t *testing.T) {
 		if err := b.bufferNotice(mobileBackendMessage{Method: method, Params: json.RawMessage(params)}); err != nil {
 			t.Fatal(err)
 		}
-		if err := b.flushNotices(func(notice mobileNotification) error {
+		if err := b.flushNotices(t.Context(), func(notice mobileNotification) error {
 			received = append(received, notice)
 			return nil
 		}); err != nil {

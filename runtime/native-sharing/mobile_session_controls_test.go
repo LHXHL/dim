@@ -145,7 +145,7 @@ func TestMobileSteerRecoversTheAcceptedInputOnTheOriginalBranch(t *testing.T) {
 				if err := reopened.bufferNotice(mobileBackendMessage{Method: "session.transcript.event", Params: json.RawMessage(wire)}); err != nil {
 					t.Fatal(err)
 				}
-				if err := reopened.flushNotices(func(notice mobileNotification) error {
+				if err := reopened.flushNotices(t.Context(), func(notice mobileNotification) error {
 					notices = append(notices, notice)
 					return nil
 				}); err != nil {
@@ -262,7 +262,7 @@ func TestMobileSteerHistoryRecoversOnlyForTheSubmittingGrant(t *testing.T) {
 			t.Fatal(err)
 		}
 		count := 0
-		err := b.flushNotices(func(notice mobileNotification) error {
+		err := b.flushNotices(t.Context(), func(notice mobileNotification) error {
 			count++
 			n, ok := notice.Params.(mobileSteerNotice)
 			if !ok || n.MessageID != live.Params.Message.ID || n.ClientMessageID != expected {

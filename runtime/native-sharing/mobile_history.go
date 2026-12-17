@@ -522,11 +522,20 @@ func (ids mobileClientIDs) project(rows []mobileMessage) {
 }
 
 func (b *mobileBusiness) projectInputIDs(ctx context.Context, target v4MobileTarget, rows []mobileMessage) {
-	if b.hasControlTarget(target) && b.active.clientIDs != nil {
-		b.active.clientIDs.project(rows)
-	} else if slices.ContainsFunc(rows, func(row mobileMessage) bool { return row.Role == "user" }) {
-		b.inputIDs(ctx, target).project(rows)
+	var ids mobileClientIDs
+	attached := b.hasControlTarget(target)
+	if attached {
+		ids = b.active.clientIDs
 	}
+	if b.input != nil && slices.ContainsFunc(rows, func(row mobileMessage) bool {
+		return row.Role == "user" && ids[row.ID] == ""
+	}) {
+		ids = b.inputIDs(ctx, target)
+		if attached {
+			b.active.clientIDs = ids
+		}
+	}
+	ids.project(rows)
 }
 
 type mobileNotification struct {
@@ -789,7 +798,7 @@ func (b *mobileBusiness) bufferNotice(message mobileBackendMessage) error {
 	return nil
 }
 
-func (b *mobileBusiness) flushNotices(send func(mobileNotification) error) error {
+func (b *mobileBusiness) flushNotices(ctx context.Context, send func(mobileNotification) error) error {
 	defer func() {
 		b.notices = nil
 		b.noticeBytes = 0
@@ -800,6 +809,26 @@ func (b *mobileBusiness) flushNotices(send func(mobileNotification) error) error
 	active := b.active
 	if active == nil {
 		return nil
+	}
+	if b.input != nil && slices.ContainsFunc(b.notices, func(notice v4MobileNotice) bool {
+		if notice.v4MobileTarget != active.v4MobileTarget {
+			return false
+		}
+		event := notice.Fact
+		switch event.Kind {
+		case "user":
+			return active.clientIDs[mobileMessageID(active.v4MobileTarget, "user", event.ID)] == ""
+		case "steer_inserted":
+			return active.clientIDs[mobileMessageID(active.v4MobileTarget, "user", event.InputID)] == ""
+		}
+		return false
+	}) {
+		lookup, cancel := context.WithTimeout(ctx, mobileBusinessWait)
+		active.clientIDs = b.inputIDs(lookup, active.v4MobileTarget)
+		cancel()
+		if b.noticeErr != nil {
+			return b.noticeErr
+		}
 	}
 	if active.questions != nil && active.questions.replay {
 		active.questions.replay = false

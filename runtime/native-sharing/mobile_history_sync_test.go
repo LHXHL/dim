@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -163,5 +164,139 @@ func TestMobileHistoryCheckpointSurvivesReconnectDuringEmptyPage(t *testing.T) {
 	reopened.historyAuthorize = func(_ context.Context) error { return errors.New("revoked") }
 	if result := call(reopened, "session.history.sync", syncParams(partial.Checkpoint, "")); result.Error == nil || result.Error.Code != -32000 {
 		t.Fatalf("revoked authorization was treated as a reset: %+v", result)
+	}
+}
+
+func TestMobileAttachedHistoryFindsLaterReceiptsWithoutResubmitting(t *testing.T) {
+	for _, scenario := range []string{"pending-steer-sync", "pending-store-older", "peer-user", "peer-insertion", "peer-sync", "peer-older"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			target := v4MobileTarget{"s", "real-branch"}
+			ticket := accountTicket{AccountID: "owner", ComputerID: "host", ClientDeviceID: "phone", AuthorizedClientID: "grant", Generation: "1"}
+			restricted := scenario == "pending-store-older"
+			if restricted {
+				ticket.ClientPolicy = &accountIOSPolicy{Name: iosStorePolicy, Issuer: "https://accounts.example.test", Subject: "owner"}
+			}
+			store := newMobileInputStore(dir, ticket)
+			clientID := "steer-without-uuid"
+			if restricted {
+				clientID = fixtureInputID
+			}
+			native, err := store.operationID(clientID, !restricted)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const event = `{"kind":"user","id":"saved","sequence":2,"createAt":8,"content":[{"type":"text","text":"continue"}]}`
+			original := fmt.Sprintf(`"event":{"id":"saved","type":"input","name":"message","data":{"submission_id":%q}}`, native.String())
+			var submissions, lookups atomic.Int32
+			backend := func(r mobileInputTestRequest) string {
+				switch r.Method {
+				case "session.submit":
+					if submissions.Add(1) != 1 {
+						t.Errorf("duplicate submission: %s", r.Params)
+					}
+					if scenario == "pending-steer-sync" {
+						return `{"code":-32000,"message":"unknown","data":{"appError":"submission_unknown"}}`
+					}
+					return `{` + original + `}`
+				case "session.input_lookup":
+					var params v4MobileInputLookup
+					if json.Unmarshal(r.Params, &params) != nil || params != (v4MobileInputLookup{target, native.String()}) {
+						t.Errorf("wrong lookup: %s", r.Params)
+					}
+					if lookups.Add(1) == 1 && restricted {
+						return `{"status":"accepted",` + original + `}`
+					}
+					return `{"status":"accepted","executionAuthorized":true,` + original + `}`
+				case "session.history.display":
+					return `{"items":[` + event + `],"through":2,"nextAfter":2,"done":true,"historySource":"live_owner"}`
+				default:
+					t.Errorf("unexpected request: %s", r.Method)
+					return ""
+				}
+			}
+			attached := inputTestBusiness(t, store, backend)
+			head := uint64(1)
+			attached.active.history.through = &head
+			attached.active.clientIDs = make(mobileClientIDs)
+			attached.controls = []string{mobileSteerCapability}
+			sender := attached
+			if strings.HasPrefix(scenario, "peer-") {
+				sender = inputTestBusiness(t, newMobileInputStore(dir, ticket), backend)
+				sender.controls = attached.controls
+			}
+			if restricted {
+				sender.eligibility = &accountIOSEligibility{ProviderID: "managed", Owner: "owner/1", ClientPolicy: *ticket.ClientPolicy}
+				reply := inputTestCall(t, sender, "session.send_input", fmt.Sprintf(`{"target":{"sessionId":"s","branchId":"real-branch"},"clientMessageId":%q,"message":"continue"}`, clientID))
+				if reply.State != "unknown" {
+					t.Fatalf("expected pending execution, got %+v", reply)
+				}
+			} else {
+				reply := callMobileControl(t, sender, "session.steer", fmt.Sprintf(`{"sessionId":"s","branchId":"real-branch","clientMessageId":%q,"message":"continue"}`, clientID))
+				if (reply.Error != nil) != (scenario == "pending-steer-sync") {
+					t.Fatalf("steer: %+v", reply)
+				}
+			}
+			var gotID, gotClient string
+			switch {
+			case strings.HasSuffix(scenario, "-sync"):
+				secret, err := loadMobileHistoryKey(t.Context(), dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tokens := newMobileHistoryTokens(secret, ticket)
+				attached.historyTokens = &tokens
+				attached.historyAuthorize = attached.inputAuthorize
+				params, _ := json.Marshal(mobileHistorySyncParams{v4MobileTarget: target, Checkpoint: tokens.seal(mobileHistoryPosition{v4MobileTarget: target, After: 1})})
+				reply := callMobileControl(t, attached, "session.history.sync", string(params))
+				delta, ok := reply.Result.(mobileHistoryDelta)
+				if !ok || len(delta.Changes) != 1 || delta.Changes[0].Message == nil {
+					t.Fatalf("sync: %+v", reply)
+				}
+				row := delta.Changes[0].Message
+				gotID, gotClient = row.ID, row.ClientMessageID
+			case strings.HasSuffix(scenario, "-older"):
+				var fact v4MobileFact
+				if err := json.Unmarshal([]byte(event), &fact); err != nil {
+					t.Fatal(err)
+				}
+				rows, err := mobileHistoryRows(target, []v4MobileFact{fact})
+				if err != nil {
+					t.Fatal(err)
+				}
+				attached.active.history = mobileHistoryCursor{through: &head, name: "cut", done: true, older: rows}
+				reply := callMobileControl(t, attached, "session.messages.load_older", `{"sessionId":"s","beforeMessageId":"cut"}`)
+				page, ok := reply.Result.(mobileLoadReply)
+				if !ok || len(page.Messages) != 1 {
+					t.Fatalf("load_older: %+v", reply)
+				}
+				gotID, gotClient = page.Messages[0].ID, page.Messages[0].ClientMessageID
+			default:
+				fact := event
+				if scenario == "peer-insertion" {
+					fact = `{"kind":"steer_inserted","inputId":"saved","id":"consumed","sequence":3,"createAt":9}`
+				}
+				wire := `{"sessionId":"s","branchId":"real-branch","event":` + fact + `}`
+				if err := attached.bufferNotice(mobileBackendMessage{Method: "session.transcript.event", Params: json.RawMessage(wire)}); err != nil {
+					t.Fatal(err)
+				}
+				err := attached.flushNotices(t.Context(), func(notice mobileNotification) error {
+					switch n := notice.Params.(type) {
+					case mobileUserNotice:
+						gotID, gotClient = n.Message.ID, n.Message.ClientMessageID
+					case mobileSteerNotice:
+						gotID, gotClient = n.MessageID, n.ClientMessageID
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := map[string]int32{"pending-steer-sync": 1, "pending-store-older": 2}[scenario]
+			if gotID != mobileMessageID(target, "user", "saved") || gotClient != clientID || submissions.Load() != 1 || lookups.Load() != want {
+				t.Fatalf("message=%q client=%q submissions=%d lookups=%d", gotID, gotClient, submissions.Load(), lookups.Load())
+			}
+		})
 	}
 }

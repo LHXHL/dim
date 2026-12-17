@@ -81,7 +81,7 @@ func TestMobileQuestionsResumeAtTheirOwnCutoffAndAnswerTheOriginalCall(t *testin
 	}
 	flush := func() {
 		t.Helper()
-		if err := b.flushNotices(send); err != nil {
+		if err := b.flushNotices(t.Context(), send); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -200,7 +200,7 @@ func TestMobileChildQuestionNoticesShareTheInventoryWithoutEnteringChat(t *testi
 	var phone []mobileNotification
 	flush := func() {
 		t.Helper()
-		if err := b.flushNotices(func(notice mobileNotification) error { phone = append(phone, notice); return nil }); err != nil {
+		if err := b.flushNotices(t.Context(), func(notice mobileNotification) error { phone = append(phone, notice); return nil }); err != nil {
 			t.Fatal(err)
 		}
 	}
