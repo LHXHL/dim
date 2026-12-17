@@ -9,14 +9,7 @@ import type { Goal, GoalCall } from "../goal"
 import { readLoops as readLoopsReply, readStartedLoop, type Loop } from "../loop"
 import { readSubmit, readUploadedImage } from "../rpc/read"
 import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEnvironmentsReply, type SessionEvent, type SubmitMode, type ToolMode, type ToolModeState, type UserInput, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
-import {
-  E2B_CONNECT_TIMEOUT_MS,
-  isDefiniteRpcRejection,
-  isInterruptedRpcError,
-  newE2bTargetName,
-  readE2bConnect,
-  readE2bDisconnect,
-} from "../rpc/environments"
+import { E2B_CONNECT_TIMEOUT_MS } from "../rpc/environments"
 import { readRevision, readRules } from "../rpc/general-settings"
 import { ProtocolError, readAdoptedConfiguration, type AdoptedConfiguration, readAttached, readBranches, readBranchDetail, readDefaultBranch, readPendingInputs, readPendingQuestions, readTurn, readGoal, readTool, readAck, readUploadedFile, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readFileCandidates, readForkedSessionId, readHistory, readDisplayHistory, readModelUpdate, readMemberApproval, readPermissionState, readPermissionVersion, readSessionEnvironments, readSessionMethods, readToolModeState, readSessionSkills, readWithdrawResult } from "../rpc/read"
 import { useConnectionStore } from "./connection"
@@ -1658,54 +1651,19 @@ function uploadReason(body: string): string {
     return state
   }
 
-  async function disconnectE2bBestEffort(target: string): Promise<void> {
-    if (!useConnectionStore().supports("environments.e2b.disconnect")) return
-    await client().call("environments.e2b.disconnect", { name: target }, readE2bDisconnect).catch(() => {})
-  }
-
-  async function isEnvironmentAttached(sessionId: string, target: string): Promise<boolean | undefined> {
-    const view = views[sessionId]
-    if (view !== undefined && !view.methods.includes("session.env.get")) return undefined
-    try {
-      const state = await client().call("session.env.get", { sessionId }, readSessionEnvironments)
-      if (view !== undefined) view.environments = state
-      return state.envs.some((entry) => entry.target === target)
-    } catch {
-      return undefined
-    }
-  }
-
   async function connectAndAttachE2b(sessionId: string, makeDefault = true): Promise<SessionEnvironmentsReply> {
-    const name = newE2bTargetName()
-    let reply
-    try {
-      reply = await client().call(
-        "environments.e2b.connect",
-        { name, ownerSession: sessionId },
-        readE2bConnect,
-        E2B_CONNECT_TIMEOUT_MS,
-      )
-    } catch (cause) {
-      if (!isDefiniteRpcRejection(cause)) await disconnectE2bBestEffort(name)
-      throw cause
+    if (!useConnectionStore().supports("session.env.provision.e2b")) {
+      throw new Error("This server does not support server-side E2B session provisioning; upgrade the daemon")
     }
-    const target = reply.status.target
-    try {
-      return await attachEnvironment(sessionId, target, {
-        cwd: reply.status.remoteRoot,
-        makeDefault,
-        owner: true,
-        timeoutMs: E2B_CONNECT_TIMEOUT_MS,
-      })
-    } catch (cause) {
-      if (isDefiniteRpcRejection(cause)) {
-        await disconnectE2bBestEffort(target)
-      } else if (isInterruptedRpcError(cause)) {
-        const attached = await isEnvironmentAttached(sessionId, target)
-        if (attached === false) await disconnectE2bBestEffort(target)
-      }
-      throw cause
-    }
+    const state = await client().call("session.env.attach", {
+      sessionId,
+      provision: "e2b",
+      makeDefault,
+      owner: true,
+    }, readSessionEnvironments, E2B_CONNECT_TIMEOUT_MS)
+    const view = views[sessionId]
+    if (view !== undefined) view.environments = state
+    return state
   }
 
   async function detachEnvironment(sessionId: string, target: string): Promise<SessionEnvironmentsReply> {

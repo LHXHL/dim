@@ -38,7 +38,7 @@ export function NewSessionEnvPicker({ selected, defaultEnv, disabled, onChange }
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
   const canList = connection.supports("environments.list")
-  const canConnectE2b = connection.supports("environments.e2b.connect")
+  const canConnectE2b = connection.supports("session.env.provision.e2b")
 
   async function refresh() {
     if (!canList) return
@@ -178,7 +178,7 @@ export function SessionEnvPicker({ sessionId, environments, disabled }: {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const canList = connection.supports("environments.list")
-  const canConnectE2b = connection.supports("environments.e2b.connect")
+  const canConnectE2b = connection.supports("session.env.provision.e2b")
 
   async function refresh() {
     setLoading(true)

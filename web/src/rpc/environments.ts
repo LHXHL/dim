@@ -1,20 +1,7 @@
-import { RpcError } from "./client"
 import type { EnvironmentManifest } from "./protocol"
 import { ProtocolError } from "./read"
 
 export const E2B_CONNECT_TIMEOUT_MS = 180_000
-
-export function isInterruptedRpcError(cause: unknown): boolean {
-  return cause instanceof RpcError && cause.appError === "operation_interrupted"
-}
-
-export function isDefiniteRpcRejection(cause: unknown): boolean {
-  return cause instanceof RpcError
-    && cause.appError !== "operation_interrupted"
-    && cause.appError !== "service_reloading"
-    && cause.appError !== "daemon_draining"
-    && !(cause.code === -32603 && cause.message === "Server is shutting down")
-}
 
 type ObjectValue = Record<string, unknown>
 
@@ -92,29 +79,6 @@ export type E2bEnvironmentStatus = {
   template: string
   remoteRoot: string
   ownerSession?: string
-}
-
-export type E2bConnectReply = {
-  status: E2bEnvironmentStatus
-  environment: EnvironmentHost
-}
-
-export function readE2bConnect(value: unknown): E2bConnectReply {
-  const source = object(value, "environments.e2b.connect")
-  const status = object(source.status, "environments.e2b.connect.status")
-  const pid = status.pid === undefined || status.pid === null ? undefined : integer(status.pid, "environments.e2b.connect.status.pid")
-  const ownerSession = optionalString(status.ownerSession, "environments.e2b.connect.status.ownerSession")
-  return {
-    status: {
-      target: string(status.target, "environments.e2b.connect.status.target"),
-      sandboxId: string(status.sandboxId, "environments.e2b.connect.status.sandboxId"),
-      ...(pid === undefined ? {} : { pid }),
-      template: string(status.template, "environments.e2b.connect.status.template"),
-      remoteRoot: string(status.remoteRoot, "environments.e2b.connect.status.remoteRoot"),
-      ...(ownerSession === undefined ? {} : { ownerSession }),
-    },
-    environment: readEnvironmentHost(source.environment, "environments.e2b.connect.environment"),
-  }
 }
 
 export function readE2bDisconnect(value: unknown): boolean {

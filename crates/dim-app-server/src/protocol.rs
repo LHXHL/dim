@@ -346,6 +346,7 @@ pub const LOCAL_EXECUTION_METHODS: [&str; 10] = [
 ];
 
 pub const BRANCH_CREATE_TITLE_FEATURE: &str = "session.branch_create.title";
+pub const SESSION_ENV_PROVISION_E2B_FEATURE: &str = "session.env.provision.e2b";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -549,6 +550,11 @@ pub struct ModelPreview {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub agent_id: Option<String>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnvProvisionProvider {
+    E2b,
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateEnvEntry {
@@ -557,6 +563,12 @@ pub struct CreateEnvEntry {
     pub cwd: Option<String>,
     #[serde(default)]
     pub owner: bool,
+    #[serde(
+        default,
+        deserialize_with = "optional_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provision: Option<EnvProvisionProvider>,
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]

@@ -1,7 +1,6 @@
 import { expect, it } from "vitest"
 import { fileGrant, isVerifiedLocalApproval } from "../approvals"
-import { RpcError } from "./client"
-import { buildSandboxDocument, isDefiniteRpcRejection, isInterruptedRpcError, readSandboxSettings } from "./environments"
+import { buildSandboxDocument, readSandboxSettings } from "./environments"
 import type { ApprovalRequest } from "./protocol"
 
 function makeApproval(overrides: Partial<ApprovalRequest> = {}): ApprovalRequest {
@@ -61,16 +60,4 @@ it("gates local session file grants on verified local approval provenance", () =
     kind: "file",
     mode: "write",
   })
-})
-
-it("classifies definite RPC rejections separately from interrupted or transport failures", () => {
-  expect(isDefiniteRpcRejection(new RpcError(-32602, "bad params", "invalid_params"))).toBe(true)
-  expect(isDefiniteRpcRejection(new RpcError(-32000, "attach refused", undefined))).toBe(true)
-  expect(isDefiniteRpcRejection(new RpcError(-32000, "interrupted", "operation_interrupted"))).toBe(false)
-  expect(isDefiniteRpcRejection(new RpcError(-32000, "reloading", "service_reloading"))).toBe(false)
-  expect(isDefiniteRpcRejection(new RpcError(-32000, "draining", "daemon_draining"))).toBe(false)
-  expect(isDefiniteRpcRejection(new RpcError(-32603, "Server is shutting down", undefined))).toBe(false)
-  expect(isDefiniteRpcRejection(new Error("timed out"))).toBe(false)
-  expect(isInterruptedRpcError(new RpcError(-32000, "interrupted", "operation_interrupted"))).toBe(true)
-  expect(isInterruptedRpcError(new Error("timed out"))).toBe(false)
 })

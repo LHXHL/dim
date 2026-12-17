@@ -1007,15 +1007,6 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
   const [draft, setDraft] = useState("")
   const [files, setFiles] = useState<File[]>([])
   const [created, setCreated] = useState<{ id: string; text: string; files: File[]; submissionId: string }>()
-  const selectedEnvsRef = useRef(selectedEnvs)
-  selectedEnvsRef.current = selectedEnvs
-  const createdRef = useRef(created)
-  createdRef.current = created
-  useEffect(() => () => {
-    if (createdRef.current !== undefined) return
-    const pending = selectedEnvsRef.current.filter((entry) => entry.provisionE2b).map((entry) => entry.target)
-    if (pending.length > 0) void sessions.releaseDraftE2b(pending)
-  }, [])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [uploadProgress, setUploadProgress] = useState<number>()
@@ -1134,9 +1125,7 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
         : undefined
       const id = created?.id ?? await sessions.create(includesLocal ? directory : "", modelChoice.override, envOptions)
       const submissionId = created?.text === text && created.files === files ? created.submissionId : randomId()
-      const nextCreated = { id, text, files, submissionId }
-      createdRef.current = nextCreated
-      setCreated(nextCreated)
+      setCreated({ id, text, files, submissionId })
       await chat.submit(id, ROOT_BRANCH_ID, text, files.length ? {
         images: files.filter(file => file.type.startsWith("image/")),
         files: files.filter(file => !file.type.startsWith("image/")),
@@ -1249,11 +1238,6 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
           choose={modelChoice.choose} follow={modelChoice.follow} />}
         {canChooseEnvs && <NewSessionEnvPicker selected={selectedEnvs} defaultEnv={defaultEnv} disabled={!enabled || setupLocked}
           onChange={(envs, nextDefault) => {
-            const nextTargets = new Set(envs.map((entry) => entry.target))
-            const removed = selectedEnvs
-              .filter((entry) => entry.provisionE2b && !nextTargets.has(entry.target))
-              .map((entry) => entry.target)
-            if (removed.length > 0) void sessions.releaseDraftE2b(removed)
             setSelectedEnvs(envs)
             setDefaultEnv(nextDefault)
           }} />}

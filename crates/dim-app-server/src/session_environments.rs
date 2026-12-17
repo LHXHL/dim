@@ -20,8 +20,11 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::e2b_environment::E2bEnvironments;
+use crate::e2b_environment::{
+    E2bEnvironments, ProvisionedE2bGuard, generated_e2b_target_name, map_rpc_error,
+};
 use crate::environment::{EnvironmentAvailabilityChanged, ExecutionEnvironments};
+use crate::protocol::EnvProvisionProvider;
 use crate::storage::SessionStore;
 
 pub(crate) const NAMESPACE: &str = "session.env";
@@ -207,13 +210,16 @@ impl EnvHandler {
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Params {
             session_id: String,
-            target: String,
+            #[serde(default)]
+            target: Option<String>,
             #[serde(default)]
             cwd: Option<String>,
             #[serde(default)]
             make_default: bool,
             #[serde(default)]
             owner: bool,
+            #[serde(default)]
+            provision: Option<EnvProvisionProvider>,
         }
         let Params {
             session_id,
@@ -221,62 +227,134 @@ impl EnvHandler {
             cwd,
             make_default,
             owner,
+            provision,
         } = params(value)?;
-        let target =
-            MountTarget::parse(&target).map_err(|error| RpcError::invalid(error.to_string()))?;
-        let resolved_cwd = match cwd.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-            Some(path) if target.is_local() => crate::protocol::session_cwd(path).await?,
-            Some(path) => path.to_owned(),
-            None if target.is_local() => {
-                let config = self
-                    .scope
-                    .describe()
-                    .map_err(|error| RpcError::app(-32000, FAILED, error.to_string()))?
-                    .config;
-                crate::protocol::session_cwd(&config.cwd)
-                    .await
-                    .map_err(|_| {
-                        RpcError::invalid(
-                            "cwd must be provided when attaching the local environment",
-                        )
-                    })?
-            }
-            None => {
-                let registry = self.registry().ok_or_else(|| {
-                    RpcError::app(-32000, UNAVAILABLE, "Execution environments unavailable")
-                })?;
-                let manifest = match registry.readiness(&target) {
-                    Some(manifest) => manifest,
-                    None => registry.describe(&target).await.map_err(|_| {
-                        RpcError::app(
-                            -32000,
-                            "env_offline",
-                            format!(
-                                "Environment `{target}` is offline; provide cwd or connect it first"
-                            ),
-                        )
-                    })?,
-                };
-                if let Some(first) = manifest
-                    .roots
-                    .first()
-                    .map(|value| value.trim())
+        let explicit_cwd = cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+        let (target, resolved_cwd, mut provision_guard) = match provision {
+            Some(EnvProvisionProvider::E2b) => {
+                let target = match target
+                    .as_deref()
+                    .map(str::trim)
                     .filter(|value| !value.is_empty())
                 {
-                    first.to_owned()
-                } else if !manifest.home.trim().is_empty() {
-                    manifest.home
-                } else {
-                    "/".to_owned()
-                }
+                    Some(raw) => {
+                        let parsed = MountTarget::parse(raw)
+                            .map_err(|error| RpcError::invalid(error.to_string()))?;
+                        if parsed.is_local() {
+                            return Err(RpcError::invalid(
+                                "local environment cannot be provisioned",
+                            ));
+                        }
+                        parsed
+                    }
+                    None => MountTarget::remote(generated_e2b_target_name())
+                        .expect("generated e2b target is valid"),
+                };
+                let _ = self.cell()?;
+                let e2b = self.e2b().ok_or_else(|| {
+                    RpcError::app(-32000, UNAVAILABLE, "E2B sandbox environments unavailable")
+                })?;
+                let mut guard = ProvisionedE2bGuard::new(e2b);
+                let reply = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+                    result = guard.connect(
+                        target.as_str().to_owned(),
+                        explicit_cwd.clone(),
+                        Some(session_id.clone()),
+                    ) => result.map_err(map_rpc_error)?,
+                };
+                let actual_target = reply.status.target;
+                let resolved_cwd = explicit_cwd.unwrap_or(reply.status.remote_root);
+                (actual_target, resolved_cwd, Some(guard))
+            }
+            None => {
+                let raw_target = target.ok_or_else(|| {
+                    RpcError::invalid("target is required unless provision is specified")
+                })?;
+                let target = MountTarget::parse(&raw_target)
+                    .map_err(|error| RpcError::invalid(error.to_string()))?;
+                let resolved_cwd = match explicit_cwd {
+                    Some(path) if target.is_local() => crate::protocol::session_cwd(&path).await?,
+                    Some(path) => path,
+                    None if target.is_local() => {
+                        let config = self
+                            .scope
+                            .describe()
+                            .map_err(|error| RpcError::app(-32000, FAILED, error.to_string()))?
+                            .config;
+                        crate::protocol::session_cwd(&config.cwd)
+                            .await
+                            .map_err(|_| {
+                                RpcError::invalid(
+                                    "cwd must be provided when attaching the local environment",
+                                )
+                            })?
+                    }
+                    None => {
+                        let registry = self.registry().ok_or_else(|| {
+                            RpcError::app(-32000, UNAVAILABLE, "Execution environments unavailable")
+                        })?;
+                        let manifest = match registry.readiness(&target) {
+                            Some(manifest) => manifest,
+                            None => registry.describe(&target).await.map_err(|_| {
+                                RpcError::app(
+                                    -32000,
+                                    "env_offline",
+                                    format!(
+                                        "Environment `{target}` is offline; provide cwd or connect it first"
+                                    ),
+                                )
+                            })?,
+                        };
+                        if let Some(first) = manifest
+                            .roots
+                            .first()
+                            .map(|value| value.trim())
+                            .filter(|value| !value.is_empty())
+                        {
+                            first.to_owned()
+                        } else if !manifest.home.trim().is_empty() {
+                            manifest.home
+                        } else {
+                            "/".to_owned()
+                        }
+                    }
+                };
+                (target, resolved_cwd, None)
             }
         };
 
-        let cell = self.cell()?;
         let _guard = tokio::select! {
             guard = self.gate.lock() => guard,
-            _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+            _ = cancel.cancelled() => {
+                if let Some(guard) = provision_guard.take() {
+                    guard.rollback().await;
+                }
+                return Err(RpcError::interrupted());
+            }
         };
+        let cell = match self.cell() {
+            Ok(cell) => cell,
+            Err(error) => {
+                if let Some(guard) = provision_guard.take() {
+                    guard.rollback().await;
+                }
+                return Err(error);
+            }
+        };
+        if let Some(guard) = provision_guard.as_ref()
+            && !guard.claims_intact()
+        {
+            if let Some(guard) = provision_guard.take() {
+                guard.rollback().await;
+            }
+            return Err(RpcError::closed());
+        }
 
         let current = cell.get();
         let mut envs = current.envs;
@@ -292,14 +370,30 @@ impl EnvHandler {
             current.default_env
         };
         let persisted = dim_agent_runtime::SessionEnvironmentsConfig { envs, default_env };
-        if let Some(store) = self.store.as_deref() {
-            store
+        if let Some(store) = self.store.as_deref()
+            && let Err(error) = store
                 .set_session_environments(&session_id, Some(persisted.clone()))
                 .await
-                .map_err(|error| RpcError::app(-32000, FAILED, error.to_string()))?;
+        {
+            if let Some(guard) = provision_guard.take() {
+                guard.rollback().await;
+            }
+            return Err(RpcError::app(-32000, FAILED, error.to_string()));
         }
-        let updated = cell.set(persisted).map_err(map_env_error)?;
-        if owner && let Some(e2b) = self.e2b() {
+        let updated = match cell.set(persisted) {
+            Ok(updated) => updated,
+            Err(error) => {
+                if let Some(guard) = provision_guard.take() {
+                    guard.rollback().await;
+                }
+                return Err(map_env_error(error));
+            }
+        };
+        if let Some(guard) = provision_guard.take() {
+            if !guard.commit_owner(&session_id) {
+                return Err(RpcError::closed());
+            }
+        } else if owner && let Some(e2b) = self.e2b() {
             e2b.bind_owner_session(&target, session_id.clone());
         }
         let outcome = self.adopt_all(&cancel).await?;
