@@ -341,6 +341,32 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
             "clientPolicy":{"name":"ios_store_v1","issuer":fixture.base,"subject":"fixture-subject"},
         }
     });
+    let mut read_binding = authorization.clone();
+    read_binding["readOnly"] = json!(true);
+    let mut reader = Client::open(&client_config(&server), false).await.unwrap();
+    let hello = reader
+        .rpc(
+            "hello",
+            json!({
+                "protocolVersion":4,"clientKind":"other",
+                "features":["session.submit.authorization","session.submit.authorization.binding"],
+                "submissionAuthorization":read_binding
+            }),
+        )
+        .await
+        .unwrap();
+    let features = hello["features"].as_array().unwrap();
+    assert!(features.contains(&json!("session.submit.authorization.binding")));
+    assert!(features.contains(&json!("session.input_lookup")));
+    for forbidden in [
+        "session.submit.authorization",
+        "session.submit",
+        "session.create",
+        "approval.respond",
+        "native.uploadSessionFile",
+    ] {
+        assert!(!features.contains(&json!(forbidden)));
+    }
     let mut mobile = restricted_client(&server, &authorization).await;
     for blocked in [
         "session.model.update",
@@ -424,6 +450,18 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
         )
         .await
         .unwrap();
+    let read_id = uuid::Uuid::new_v4().to_string();
+    for binding in [&read_binding, &authorization] {
+        let mut denied = submit(&read_id, "read only");
+        denied["authorization"] = binding.clone();
+        let error = reader.rpc("session.submit", denied).await.unwrap_err();
+        assert_eq!(dim_client::app_error(&error), Some("unknown_method"));
+    }
+    let missing = reader
+        .rpc("session.input_lookup", target(&read_id))
+        .await
+        .unwrap();
+    assert_eq!(missing["status"], "unknown");
     let held_id = held["event"]["id"].as_str().unwrap();
     for (method, params) in [
         (

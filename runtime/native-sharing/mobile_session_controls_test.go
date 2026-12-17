@@ -182,7 +182,7 @@ func TestMobileSteerHistoryRecoversOnlyForTheSubmittingGrant(t *testing.T) {
 		Params: json.RawMessage(fmt.Sprintf(`{"sessionId":"s","branchId":"real-branch","clientMessageId":%q,"message":"continue"}`, clientID))}
 	go func() {
 		defer close(link.output)
-		link.run(first, nil)
+		link.run(first)
 	}()
 	deadline, _ := ctx.Deadline()
 	if err := native.SetDeadline(deadline); err != nil {

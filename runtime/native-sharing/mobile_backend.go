@@ -83,7 +83,7 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 	}
 	if probe.legacy {
 		probe.authorization = authorization
-		probe.iosInput = slices.Contains(probe.features, legacyStoreSubmit)
+		probe.iosInput = !authorization.ReadOnly && slices.Contains(probe.features, legacyStoreSubmit)
 		if !slices.Contains(probe.features, legacyStoreAttachments) {
 			probe.features = slices.DeleteFunc(probe.features, func(name string) bool { return name == mobileNativeUploadMethod })
 		}
@@ -162,7 +162,8 @@ func dialMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 		return nil, errors.New("backend did not confirm an App Server v4 connection")
 	}
 	features := reply.Result.Features
-	if authorization != nil && !slices.Contains(features, mobileBindingFeature) {
+	if authorization != nil && (!slices.Contains(features, mobileBindingFeature) ||
+		authorization.ReadOnly && slices.Contains(features, mobileAuthorizedSubmitFeature)) {
 		return nil, errIOSMobilePolicy
 	}
 	legacy := slices.Contains(features, legacyHistory) &&

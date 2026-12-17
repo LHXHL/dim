@@ -90,6 +90,7 @@ type v4MobileSubmit struct {
 }
 
 type v4ExecutionAuthorization struct {
+	ReadOnly   bool   `json:"readOnly,omitempty"`
 	ProviderID string `json:"providerId"`
 	Claims     struct {
 		Owner        string           `json:"owner"`
@@ -287,6 +288,9 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 			}
 		}
 		if b.eligibility != nil {
+			if b.inputAuthorize(ctx) != nil {
+				return failed("execution_authorization_unavailable"), nil
+			}
 			launch.Model = b.selectIOSInputModel(ctx, launch.Model)
 			if launch.Model == nil {
 				return failed("execution_authorization_unavailable"), nil
@@ -316,6 +320,9 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 		return b.inputRejected(record, "authorization_changed"), nil
 	}
 	if record.Phase == inputCreating {
+		if b.eligibility != nil && !b.eligibility.allowsModel(launch.Model.Provider, launch.Model.Model) {
+			return b.inputRejected(record, "execution_authorization_unavailable"), nil
+		}
 		var created struct {
 			SessionID string `json:"sessionId"`
 		}
@@ -499,7 +506,7 @@ func (b *mobileBusiness) sendStatus(ctx context.Context, raw json.RawMessage) (m
 }
 
 func (b *mobileBusiness) inputReceipt(ctx context.Context, record mobileInputRecord, id string) (reply mobileInputReply, absentFromNative bool) {
-	if err := b.inputAuthorize(ctx); err != nil {
+	if err := b.historyAuthorize(ctx); err != nil {
 		return mobileInputReply{State: "unknown", ID: id}, false
 	}
 	if record.Phase == inputSubmitting && record.Target.SessionID != "" && record.Target.BranchID != "" {

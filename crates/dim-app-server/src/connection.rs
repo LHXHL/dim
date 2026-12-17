@@ -4228,7 +4228,8 @@ pub(crate) struct RpcService {
 
 impl RpcService {
     fn supports_submission(&self, auth: &crate::managed_provider::ExecutionAuthorization) -> bool {
-        self.config.session_execution
+        !auth.read_only
+            && self.config.session_execution
             && self.config.product_home.is_some()
             && self
                 .ctx

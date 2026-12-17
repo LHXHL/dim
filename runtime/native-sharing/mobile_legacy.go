@@ -28,7 +28,7 @@ func translateLegacyFeatures(features []string) {
 
 func (b *mobileBusiness) submitLegacyStore(ctx context.Context, input v4MobileSubmit, receipt *v4MobileInputReceipt) error {
 	auth := input.Authorization
-	if input.Mode != "queue" || auth.ProviderID != "dimcode-api-oauth" || auth.Claims.ClientPolicy.Name != iosStorePolicy {
+	if input.Mode != "queue" || auth.ReadOnly || auth.ProviderID != iosProviderID || auth.Claims.ClientPolicy.Name != iosStorePolicy {
 		return errIOSMobilePolicy
 	}
 	var params struct {

@@ -127,18 +127,58 @@ func (p *mobilePlugin) Open(ctx context.Context, request mobilePluginOpen) (mobi
 	if err != nil {
 		return opened, err
 	}
-	expected := ordinarySource
+	restricted := request.Source == restrictedSource
+	var identity *accountIOSEligibility
 	if approved.Eligibility != nil {
-		expected = restrictedSource
+		trusted := *approved.Eligibility
+		identity = &trusted
 	}
-	if request.Source != expected {
+	if restricted {
+		if identity == nil || identity.Owner == "" || identity.ProviderID != iosProviderID ||
+			!knownIOSPolicy(identity.ClientPolicy.Name) || identity.ClientPolicy.Subject != request.AccountID || identity.ClientPolicy.Issuer == "" {
+			return opened, errIOSMobilePolicy
+		}
+	} else if request.Source != ordinarySource || identity != nil {
 		return opened, errIOSMobilePolicy
 	}
-	backend, err := openMobileBackend(ctx, p.dial, approved.Eligibility.authorization())
+	binding := identity.authorization()
+	verify := func(ctx context.Context, write bool) error {
+		decision, err := check(ctx, write)
+		if err != nil {
+			return err
+		}
+		if !restricted {
+			if decision.Eligibility != nil {
+				return errIOSMobilePolicy
+			}
+			return nil
+		}
+		next := decision.Eligibility
+		if next == nil || next.Owner != identity.Owner || next.ProviderID != identity.ProviderID || next.ClientPolicy != identity.ClientPolicy {
+			return errIOSMobilePolicy
+		}
+		if write {
+			if len(next.AllowedModels) == 0 {
+				return errIOSMobilePolicy
+			}
+			identity.AllowedModels = next.AllowedModels
+		}
+		return nil
+	}
+	if restricted {
+		identity.AllowedModels = nil
+		binding.ReadOnly = true
+		if request.Input {
+			probe, cancel := context.WithTimeout(ctx, accountCheckTimeout/3)
+			binding.ReadOnly = verify(probe, true) != nil
+			cancel()
+		}
+	}
+	backend, err := openMobileBackend(ctx, p.dial, binding)
 	if err != nil {
 		return opened, err
 	}
-	if approved.Eligibility != nil && (!backend.mobileRead || !backend.modelQuery) {
+	if restricted && !backend.mobileRead {
 		_ = backend.conn.Close()
 		return opened, errIOSMobilePolicy
 	}
@@ -151,21 +191,34 @@ func (p *mobilePlugin) Open(ctx context.Context, request mobilePluginOpen) (mobi
 		AccountID: request.AccountID, ComputerID: request.ComputerID,
 		ClientDeviceID: request.DeviceID, AuthorizedClientID: request.GrantID, Generation: request.Generation,
 	}
-	if approved.Eligibility != nil {
-		ticket.ClientPolicy = &approved.Eligibility.ClientPolicy
+	if restricted {
+		ticket.ClientPolicy = &identity.ClientPolicy
 	}
+	canWrite := request.Input && backend.mobileInput && (!restricted || backend.iosInput && !binding.ReadOnly)
 	var input *mobileInputStore
-	if request.Input && backend.mobileInput &&
-		(approved.Eligibility == nil || (backend.iosInput && approved.Eligibility.ClientPolicy.Name == iosStorePolicy)) {
+	if canWrite || restricted {
 		store := newMobileInputStore(p.dir, ticket)
 		input = &store
 	}
+	historyAuthorize := func(ctx context.Context) error { return verify(ctx, false) }
+	inputAuthorize := func(ctx context.Context) error {
+		if !canWrite {
+			return errIOSMobilePolicy
+		}
+		if err := verify(ctx, true); err != nil {
+			if restricted {
+				identity.AllowedModels = nil
+			}
+			return err
+		}
+		return nil
+	}
 	opened.ID = uuid.NewString()
-	opened.Ping = mobileBusinessPing(backend.mobileRead, input != nil, approved.Eligibility != nil)
+	opened.Ping = mobileBusinessPing(backend.mobileRead, canWrite, restricted)
 	var controls []string
 	var historyTokens *mobileHistoryTokens
 	if backend.mobileRead {
-		controls = negotiateMobileControls(request.Controls, backend.features, ticket.ClientPolicy, input != nil)
+		controls = negotiateMobileControls(request.Controls, backend.features, ticket.ClientPolicy, canWrite)
 		if slices.Contains(controls, mobileHistoryResumeCapability) {
 			if key, err := loadMobileHistoryKey(ctx, p.dir); err == nil {
 				tokens := newMobileHistoryTokens(key, ticket)
@@ -212,16 +265,9 @@ func (p *mobilePlugin) Open(ctx context.Context, request mobilePluginOpen) (mobi
 		business := mobileBusiness{
 			reader: frames, writer: json.NewEncoder(backend.conn), closer: backend.conn, requestID: 1,
 			legacy: backend.legacy, mobileRead: backend.mobileRead, modelQuery: backend.modelQuery, controls: controls,
-			endpointID: "native-" + request.ComputerID, input: input, eligibility: approved.Eligibility,
-			historyTokens: historyTokens,
-			historyAuthorize: func(ctx context.Context) error {
-				_, err := check(ctx, false)
-				return err
-			},
-			inputAuthorize: func(ctx context.Context) error {
-				_, err := check(ctx, true)
-				return err
-			},
+			endpointID: "native-" + request.ComputerID, input: input, eligibility: identity, readOnly: !canWrite,
+			historyTokens:    historyTokens,
+			historyAuthorize: historyAuthorize, inputAuthorize: inputAuthorize,
 		}
 		business.directory.call = business.call
 		business.directory.groupWorktrees = business.control(mobileWorktreeGroupCapability)
@@ -230,12 +276,12 @@ func (p *mobilePlugin) Open(ctx context.Context, request mobilePluginOpen) (mobi
 			business.attachments = &mobileAttachmentStore{dir: p.dir}
 			business.fileImport = backend.importFile(p.dial)
 		}
-		connection.run(&business, check)
+		connection.run(&business)
 	}()
 	return opened, nil
 }
 
-func (c *mobilePluginConnection) run(business *mobileBusiness, check func(context.Context, bool) (mobileAdmissionReply, error)) {
+func (c *mobilePluginConnection) run(business *mobileBusiness) {
 	send := func(value any) error {
 		frame, err := json.Marshal(value)
 		if err != nil {
@@ -256,13 +302,7 @@ func (c *mobilePluginConnection) run(business *mobileBusiness, check func(contex
 	refresh := func() bool {
 		ctx, cancel := context.WithTimeout(c.ctx, accountCheckTimeout)
 		defer cancel()
-		admitted, err := check(ctx, false)
-		if err != nil || admitted.Eligibility == nil || admitted.Eligibility.Owner != business.eligibility.Owner ||
-			admitted.Eligibility.ProviderID != business.eligibility.ProviderID || admitted.Eligibility.ClientPolicy != business.eligibility.ClientPolicy {
-			return false
-		}
-		business.eligibility = admitted.Eligibility
-		return true
+		return business.historyAuthorize(ctx) == nil
 	}
 	var refreshAt <-chan time.Time
 	if business.eligibility != nil {

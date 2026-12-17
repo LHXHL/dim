@@ -186,7 +186,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					return nil
 				}, func(open context.Context) (*mobileRelayBusiness, error) {
 					opened, err := plugin.Open(open, mobilePluginOpen{
-						AdmissionID: "fixture", Source: source, AccountID: ticket.AccountID, ComputerID: ticket.ComputerID,
+						AdmissionID: "fixture", Source: source, Input: restricted, AccountID: ticket.AccountID, ComputerID: ticket.ComputerID,
 						DeviceID: ticket.ClientDeviceID, GrantID: ticket.AuthorizedClientID, Generation: ticket.Generation,
 					})
 					if err != nil {

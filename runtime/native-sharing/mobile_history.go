@@ -570,7 +570,7 @@ func (b *mobileBusiness) load(ctx context.Context, raw json.RawMessage) (mobileL
 	if err != nil {
 		return mobileLoadReply{}, err
 	}
-	if params.IncludeTarget && b.input == nil {
+	if params.IncludeTarget && (b.input == nil || b.readOnly) {
 		return mobileLoadReply{}, errMobileInputParams
 	}
 	if params.IncludeCheckpoint {

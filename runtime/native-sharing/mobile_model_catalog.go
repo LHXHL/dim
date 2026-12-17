@@ -147,7 +147,7 @@ func (b *mobileBusiness) modelList(ctx context.Context, raw json.RawMessage) (mo
 		return mobileModelList{}, errMobileDirectoryParams
 	}
 	readSelection := params.SessionID != "" && (b.control(mobileModelSelectCapability) || b.eligibility != nil && b.input != nil)
-	if readSelection && b.inputAuthorize(ctx) != nil {
+	if readSelection && b.historyAuthorize(ctx) != nil {
 		return mobileModelList{}, errMobileModelDenied
 	}
 	workspace := params.WorkspaceRootHash
@@ -208,7 +208,7 @@ func (b *mobileBusiness) modelList(ctx context.Context, raw json.RawMessage) (mo
 				if err != nil {
 					return mobileModelList{}, errMobileModelCatalog
 				}
-				if selected != nil && (b.eligibility == nil || b.eligibility.allowsModel(selected.ProviderID, selected.ModelID)) {
+				if selected != nil && (b.eligibility == nil || b.eligibility.allowsModel(selected.ProviderID, selected.ModelID) || b.readOnly && b.eligibility.ProviderID == selected.ProviderID) {
 					list.Selection = selected
 				}
 			}

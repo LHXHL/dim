@@ -64,6 +64,8 @@ pub struct AccountView {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExecutionAuthorization {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     pub provider_id: String,
     pub claims: serde_json::Map<String, serde_json::Value>,
 }
