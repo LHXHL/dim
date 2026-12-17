@@ -813,3 +813,76 @@ impl DynPlugin for LocalEnvironmentPlugin {
         })
     }
 }
+
+pub struct ExposedEnvironmentPlugin {
+    target: MountTarget,
+    plugin_name: String,
+    platform: Key<HostPlatform>,
+    files: Key<FileStorage>,
+    roots: Vec<String>,
+}
+
+impl ExposedEnvironmentPlugin {
+    pub fn new(names: &Names<'_>, target: MountTarget, roots: Vec<String>) -> rutis::Result<Self> {
+        let plugin_name = target.plugin_name("ExposedEnvironment");
+        Ok(Self {
+            target,
+            plugin_name,
+            platform: names.key()?,
+            files: names.key()?,
+            roots,
+        })
+    }
+}
+
+impl DynPlugin for ExposedEnvironmentPlugin {
+    fn name(&self) -> &str {
+        &self.plugin_name
+    }
+
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.platform.erase(), self.files.erase()]
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        let target = self.target.clone();
+        let roots = self.roots.clone();
+        Box::pin(async move {
+            let platform = ctx.require_at(&self.platform)?;
+            let _files = ctx.require_at(&self.files)?;
+            let fs_dispatch = ctx
+                .get_at::<dyn HostDispatch>(&host_key(SERVICE_FS_HOST))
+                .ok_or_else(|| {
+                    rutis::Error::from(ErrorKind::PluginFailed(Box::new(std::io::Error::other(
+                        "fsHost dispatcher is unavailable for exposed environment",
+                    ))))
+                })?;
+            let platform_dispatch = ctx
+                .get_at::<dyn HostDispatch>(&host_key(SERVICE_HOST_PLATFORM))
+                .ok_or_else(|| {
+                    rutis::Error::from(ErrorKind::PluginFailed(Box::new(std::io::Error::other(
+                        "hostPlatform dispatcher is unavailable for exposed environment",
+                    ))))
+                })?;
+            ctx.provide_at(host_key(&target.service_name(SERVICE_FS_HOST)), fs_dispatch)?;
+            ctx.provide_at(
+                host_key(&target.service_name(SERVICE_HOST_PLATFORM)),
+                platform_dispatch,
+            )?;
+            let info = platform
+                .info()
+                .await
+                .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(Box::new(error))))?;
+            let manifest = EnvironmentManifest {
+                target: target.as_str().to_owned(),
+                os: info.os,
+                arch: info.arch,
+                home: info.home,
+                roots,
+                services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+            };
+            let plugin = EnvManifestPlugin::new(target, manifest);
+            plugin.apply(ctx).await
+        })
+    }
+}

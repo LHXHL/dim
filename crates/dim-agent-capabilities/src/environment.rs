@@ -100,6 +100,13 @@ impl MountTarget {
     pub fn manifest_name(&self) -> String {
         format!("{ENV_MANIFEST_PREFIX}{}", self.as_str())
     }
+
+    pub fn plugin_name(&self, canonical_plugin: &str) -> String {
+        match self {
+            Self::Local => canonical_plugin.to_owned(),
+            Self::Remote(id) => format!("{canonical_plugin}@{id}"),
+        }
+    }
 }
 
 impl std::fmt::Display for MountTarget {
@@ -168,19 +175,25 @@ impl EnvManifestService {
 #[derive(Clone)]
 pub struct EnvManifestPlugin {
     target: MountTarget,
+    plugin_name: String,
     manifest: EnvironmentManifest,
 }
 
 impl EnvManifestPlugin {
     pub fn new(target: MountTarget, mut manifest: EnvironmentManifest) -> Self {
         manifest.target = target.as_str().to_owned();
-        Self { target, manifest }
+        let plugin_name = target.plugin_name("EnvManifest");
+        Self {
+            target,
+            plugin_name,
+            manifest,
+        }
     }
 }
 
 impl DynPlugin for EnvManifestPlugin {
     fn name(&self) -> &str {
-        "EnvManifest"
+        &self.plugin_name
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {

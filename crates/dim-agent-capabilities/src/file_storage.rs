@@ -1371,6 +1371,7 @@ pub fn release_root(files: &FileStorage, root: usize) {
 pub struct FileStoragePlugin {
     roots: Arc<Mutex<Vec<PathBuf>>>,
     target: Option<crate::environment::MountTarget>,
+    plugin_name: String,
     workspace_boundary: Option<FileToolBoundary>,
     resolution_home: Option<PathBuf>,
 }
@@ -1379,21 +1380,25 @@ impl FileStoragePlugin {
         Self {
             roots: Arc::new(Mutex::new(roots)),
             target: None,
+            plugin_name: "FileStorage".into(),
             workspace_boundary: None,
             resolution_home: None,
         }
     }
 
     pub fn for_target(roots: Vec<PathBuf>, target: crate::environment::MountTarget) -> Self {
+        let plugin_name = target.plugin_name("FileStorage");
         Self {
             roots: Arc::new(Mutex::new(roots)),
             target: Some(target),
+            plugin_name,
             workspace_boundary: None,
             resolution_home: None,
         }
     }
 
     pub fn with_mount_target(mut self, target: crate::environment::MountTarget) -> Self {
+        self.plugin_name = target.plugin_name("FileStorage");
         self.target = Some(target);
         self
     }
@@ -1459,7 +1464,7 @@ pub(crate) fn verify_registered_roots(storage: &FileStorage) -> Vec<PathBuf> {
 impl Plugin for FileStoragePlugin {
     type Deps = ();
     fn name(&self) -> &str {
-        "FileStorage"
+        &self.plugin_name
     }
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
         let roots = self.roots.clone();
