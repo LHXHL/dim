@@ -85,6 +85,70 @@ impl From<crate::agents::AgentOpError> for RpcError {
 pub struct Request {
     pub id: RequestId,
     pub call: Call,
+    pub bound_access: BoundAccess,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BoundAccess {
+    Read,
+    Write,
+    Denied,
+}
+
+impl BoundAccess {
+    pub fn method(name: &str) -> Self {
+        match name {
+            "daemon.ping"
+            | "session.summaries"
+            | "session.active"
+            | "session.catalog"
+            | "session.catalog.cancel"
+            | "session.workspace.summaries"
+            | "session.attach"
+            | "session.detach"
+            | "session.input_lookup"
+            | "session.history"
+            | "session.history.display"
+            | "session.methods"
+            | "session.model.get"
+            | "session.permission.get"
+            | "session.context.usage"
+            | "provider.models.query"
+            | "worktree.list" => Self::Read,
+            "session.create"
+            | "session.submit"
+            | "approval.respond"
+            | dim_agent_types::native_files::UPLOAD
+            | "attachment.import"
+            | "attachment.put" => Self::Write,
+            _ => Self::Denied,
+        }
+    }
+
+    pub fn feature(name: &str) -> Self {
+        match name {
+            "session.catalog.origins"
+            | "session.catalog.workspaces"
+            | "session.catalog.sessionIds"
+            | "session.catalog.includeClosed"
+            | "session.attach.expectedCwd"
+            | "session.history.display.portable"
+            | "session.history.display.portable.forward"
+            | dim_agent_types::SESSION_LAGGED_FEATURE => Self::Read,
+            "session.create.launchId"
+            | "session.submit.authorization"
+            | "session.attach.approvalReplay" => Self::Write,
+            _ => Self::method(name),
+        }
+    }
+
+    pub fn allowed(self, writes: bool) -> bool {
+        match self {
+            Self::Read => true,
+            Self::Write => writes,
+            Self::Denied => false,
+        }
+    }
 }
 #[derive(Debug)]
 pub enum Call {
@@ -1286,6 +1350,7 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
     let raw_params = obj
         .remove("params")
         .unwrap_or_else(|| Value::Object(Default::default()));
+    let bound_access = BoundAccess::method(&method);
     let result = (|| -> Result<Call, RpcError> {
         Ok(match method.as_str() {
             "hello" => Call::Hello(params(raw_params)?),
@@ -1435,6 +1500,7 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
     })();
     result
         .map(|call| Request {
+            bound_access,
             id: id.clone(),
             call,
         })

@@ -11,13 +11,13 @@ type mobileControl struct {
 
 var mobileControls = []mobileControl{
 	{capability: mobileInputResumeCapability, native: []string{"session.create.launchId"}, requiresInput: true},
-	{mobileModelSelectCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate}, true, true},
-	{mobileEffortCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate, "session.model.update.expectedModel"}, true, true},
+	{mobileModelSelectCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate}, false, true},
+	{mobileEffortCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate, "session.model.update.expectedModel"}, false, true},
 	{mobileCancelCapability, []string{mobileNativeStop}, false, true},
 	{mobileSteerCapability, []string{"session.submit", "session.input_lookup"}, false, true},
 	{mobileContextUsageCapability, []string{mobileNativeModelGet, "session.methods"}, true, true},
 	{mobilePermissionPresetCapability, []string{mobileModelQuery, mobileNativePermissionGet}, true, true},
-	{mobilePermissionUpdateCapability, []string{mobileModelQuery, mobileNativePermissionGet, mobileNativePermissionUpdate}, true, true},
+	{mobilePermissionUpdateCapability, []string{mobileModelQuery, mobileNativePermissionGet, mobileNativePermissionUpdate}, false, true},
 	{mobileGoalCapability, []string{mobileModelQuery, "session.methods"}, false, true},
 	{capability: mobileArtifactCapability, restricted: true},
 	{capability: mobileWorktreeGroupCapability, native: []string{mobileWorktreeListMethod, "session.catalog.workspaces"}, restricted: true},

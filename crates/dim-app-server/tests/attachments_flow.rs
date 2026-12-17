@@ -867,6 +867,26 @@ async fn a_bound_connection_without_an_authorizer_cannot_upload_to_a_readable_se
     );
     assert_eq!(failure(&refused), (-32601, "unknown_method"));
     assert!(!features.contains(&json!(UPLOAD)));
+    for name in [
+        "session.create",
+        "session.create.worktree",
+        "session.submit",
+        "session.fork",
+        "session.delete",
+        "approval.respond",
+        "session.stop",
+        "session.branch_create",
+        "session.branch_end",
+        "session.branch_set_default",
+        "session.model.update",
+        "session.permission.update",
+        "provider.refresh",
+    ] {
+        assert!(
+            !features.contains(&json!(name)),
+            "{name} advertised on a read-only connection"
+        );
+    }
 
     let mut reader = Client::open(&server).await;
     reader.rpc("hello", hello).await;
@@ -877,6 +897,53 @@ async fn a_bound_connection_without_an_authorizer_cannot_upload_to_a_readable_se
         )
         .await;
     assert!(history["result"].is_object(), "{history}");
+    let inventory = reader
+        .rpc("session.methods", json!({"sessionId":session}))
+        .await;
+    assert!(
+        inventory["result"]["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["mutating"] == false),
+        "{inventory}"
+    );
+    let target = json!({"sessionId":session,"branchId":"main"});
+    for (method, params) in [
+        ("session.create", json!({"cwd":home.0.join("work")})),
+        (
+            "session.create",
+            json!({"cwd":home.0.join("work"),"worktree":{}}),
+        ),
+        ("session.stop", target.clone()),
+        ("session.branch_end", target.clone()),
+        ("session.delete", json!({"sessionId":session})),
+        (
+            "approval.respond",
+            json!({"sessionId":session,"branchId":"main","requestId":"r","decision":"allow"}),
+        ),
+        (
+            "session.input.update",
+            json!({"sessionId":session,"branchId":"main","inputId":"i","user":{"content":[{"type":"text","text":"replacement"}]}}),
+        ),
+        (
+            "session.input.withdraw",
+            json!({"sessionId":session,"branchId":"main","inputId":"i"}),
+        ),
+        (
+            "session.question.respond",
+            json!({"sessionId":session,"branchId":"main","requestId":"r","callId":"c","declined":true}),
+        ),
+        ("provider.refresh", json!({"providerId":"absent"})),
+        ("daemon.shutdown", json!({})),
+    ] {
+        let denied = reader.rpc(method, params).await;
+        assert_eq!(
+            failure(&denied),
+            (-32601, "unknown_method"),
+            "{method}: {denied}"
+        );
+    }
     let path = home.0.join("work/test.txt");
     std::fs::write(&path, "x").unwrap();
     for (method, params) in [

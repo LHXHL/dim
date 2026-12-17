@@ -726,7 +726,9 @@ impl Connection {
             if !hello {
                 match request.call {
                     Call::Hello(params)
-                        if (1..=PROTOCOL_VERSION).contains(&params.protocol_version)
+                        if (params.submission_authorization.is_none()
+                            || (self.entry == Entry::Local && params.protocol_version == 4))
+                            && (1..=PROTOCOL_VERSION).contains(&params.protocol_version)
                             && (self.entry != Entry::Web
                                 || params.protocol_version == PROTOCOL_VERSION) =>
                     {
@@ -979,8 +981,6 @@ impl Connection {
                                             if params.protocol_version == PROTOCOL_VERSION
                                                 && self.hub.config().local_execution()
                                                 && self.hub.config().database_path.is_some()
-                                                && (params.submission_authorization.is_none()
-                                                    || authorized_submit)
                                             {
                                                 features
                                                     .push(dim_agent_types::native_files::UPLOAD);
@@ -1010,6 +1010,12 @@ impl Connection {
                                                 })
                                                 .filter(|_| trusted),
                                         );
+                                        if params.submission_authorization.is_some() {
+                                            features.retain(|name| {
+                                                BoundAccess::feature(name)
+                                                    .allowed(authorized_submit)
+                                            });
+                                        }
                                         features
                                     }),
                                 })),
@@ -1350,17 +1356,15 @@ impl Connection {
         )?;
         Ok((accepted, usage))
     }
-    pub(crate) fn require_submission_support(&self, rpc: &RpcService) -> Result<(), RpcError> {
+    pub(crate) fn require_bound_access(
+        &self,
+        rpc: &RpcService,
+        access: BoundAccess,
+    ) -> Result<(), RpcError> {
         if let Some(auth) = self.submission_authorization.get()
-            && (self.entry != Entry::Local
-                || self.protocol_version() != 4
-                || !rpc.supports_submission(auth))
+            && !access.allowed(rpc.supports_submission(auth))
         {
-            return Err(RpcError::app(
-                -32601,
-                "unknown_method",
-                "Execution authorization requires a local v4 product connection",
-            ));
+            return Err(RpcError::unknown_method());
         }
         Ok(())
     }
@@ -1374,10 +1378,41 @@ impl Connection {
                 "File-path import requires a local connection",
             ));
         }
-        if let Call::Contributed { method, .. } = call
-            && matches!(method.as_str(), "attachment.import" | "attachment.put")
-        {
-            self.require_submission_support(rpc)?;
+        if let (Some(auth), Call::Create(create)) = (self.submission_authorization.get(), call) {
+            let Create {
+                cwd: _,
+                launch_id: _,
+                interactive: Some(true),
+                model:
+                    Some(ModelSelection {
+                        provider: Some(provider),
+                        model_id: Some(model),
+                    }),
+                envs: None,
+                default_env: None,
+                model_from_session: None,
+                model_preferences: None,
+                startup: None,
+                system_prompt: None,
+                append_system_prompt: None,
+                tools: None,
+                permission_policy: None,
+                agent_id: None,
+                origin: None,
+                language: None,
+                tool_mode: None,
+                worktree: None,
+            } = create.as_ref()
+            else {
+                return Err(RpcError::invalid(
+                    "Expected a plain interactive session with an explicit model",
+                ));
+            };
+            if provider != &auth.provider_id || model.is_empty() {
+                return Err(RpcError::invalid(
+                    "Session model does not match the connection authorization",
+                ));
+            }
         }
         match self.entry {
             Entry::Local => Ok(()),
@@ -1654,7 +1689,6 @@ impl Connection {
                         "Submission authorization does not match this connection",
                     ));
                 }
-                self.require_submission_support(rpc)?;
                 if p.submission_id.is_some() && self.protocol_version() < 3 {
                     return Err(RpcError::invalid("submissionId requires protocol v3"));
                 }
@@ -4191,7 +4225,8 @@ pub(crate) struct RpcService {
 
 impl RpcService {
     fn supports_submission(&self, auth: &crate::managed_provider::ExecutionAuthorization) -> bool {
-        self.config.product_home.is_some()
+        self.config.session_execution
+            && self.config.product_home.is_some()
             && self
                 .ctx
                 .get_at(&crate::managed_provider::owner_key())
@@ -4210,9 +4245,10 @@ impl RpcService {
                 return Err(RpcError::reloading());
             }
             let guard = connection.admit(&request)?;
+            connection.require_bound_access(self, request.bound_access)?;
             connection.admit_entry(self, &request.call)?;
             let this = connection.clone();
-            let Request { id, call } = request;
+            let Request { id, call, .. } = request;
             if let Call::Contributed { method, params } = call {
                 if connection.protocol_version() >= 3 && session_candidate(self, &method, &params) {
                     if self.stopping.is_cancelled() {
@@ -5039,7 +5075,13 @@ impl RpcService {
                 &self.management,
                 &usage.expect("session.methods pins its Session").session,
             )
-            .map(|methods| Reply::SessionMethods(SessionMethodsResult { methods })),
+            .map(|mut methods| {
+                if let Some(auth) = connection.submission_authorization.get() {
+                    let writes = self.supports_submission(auth);
+                    methods.retain(|decl| BoundAccess::method(&decl.name).allowed(writes));
+                }
+                Reply::SessionMethods(SessionMethodsResult { methods })
+            }),
             Call::AgentCreate(params) => self
                 .index
                 .create(uuid::Uuid::new_v4(), params.profile, None)

@@ -146,7 +146,7 @@ func (b *mobileBusiness) modelList(ctx context.Context, raw json.RawMessage) (mo
 		params.SessionID != "" && (b.active == nil || b.active.SessionID != params.SessionID) {
 		return mobileModelList{}, errMobileDirectoryParams
 	}
-	readSelection := b.control(mobileModelSelectCapability) && params.SessionID != ""
+	readSelection := params.SessionID != "" && (b.control(mobileModelSelectCapability) || b.eligibility != nil && b.input != nil)
 	if readSelection && b.inputAuthorize(ctx) != nil {
 		return mobileModelList{}, errMobileModelDenied
 	}

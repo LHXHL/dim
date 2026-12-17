@@ -342,6 +342,46 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
         }
     });
     let mut mobile = restricted_client(&server, &authorization).await;
+    for blocked in [
+        "session.model.update",
+        "session.permission.update",
+        "session.stop",
+        "session.create.worktree",
+        "session.fork",
+        "provider.refresh",
+    ] {
+        assert!(
+            !mobile.features().iter().any(|name| name == blocked),
+            "{blocked}"
+        );
+    }
+    let inventory = mobile
+        .rpc("session.methods", json!({"sessionId":id}))
+        .await
+        .unwrap();
+    assert!(
+        inventory["methods"].as_array().unwrap().iter().all(|m| {
+            m["mutating"] == false
+                || matches!(
+                    m["name"].as_str(),
+                    Some("attachment.import" | "attachment.put")
+                )
+        }),
+        "{inventory}"
+    );
+    let mut create = json!({"cwd":home,"interactive":true,"model":{"provider":PROVIDER,"modelId":"fixture-model"}});
+    for option in ["systemPrompt", "appendSystemPrompt"] {
+        create[option] = json!("unapproved text");
+        let err = mobile
+            .rpc("session.create", create.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(dim_client::app_error(&err), Some("invalid_params"));
+        create.as_object_mut().unwrap().remove(option);
+    }
+    let created = mobile.rpc("session.create", create).await.unwrap();
+    assert!(created["sessionId"].is_string());
+
     let submit = |submission: &str, text: &str| {
         let mut params = target(submission);
         params["text"] = json!(text);
@@ -376,6 +416,53 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
             .unwrap()
             .model_id,
         "fixture-model"
+    );
+    let held = native
+        .rpc(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"host queued text","mode":"queue"}),
+        )
+        .await
+        .unwrap();
+    let held_id = held["event"]["id"].as_str().unwrap();
+    for (method, params) in [
+        (
+            "session.input.update",
+            json!({"sessionId":id,"branchId":"main","inputId":held_id,"user":{"content":[{"type":"text","text":"unapproved replacement"}]}}),
+        ),
+        (
+            "session.input.withdraw",
+            json!({"sessionId":id,"branchId":"main","inputId":held_id}),
+        ),
+        (
+            "session.question.respond",
+            json!({"sessionId":id,"branchId":"main","requestId":"r","callId":"c","answers":[{"questionId":"q","selected":[],"custom":"unapproved answer"}]}),
+        ),
+        ("session.model.update", select("fixture-claude")),
+        (
+            "session.permission.update",
+            json!({"sessionId":id,"branchId":"main","expectedVersion":1,"policy":{"preset":"read-only"}}),
+        ),
+        ("session.stop", branch.clone()),
+        ("provider.refresh", json!({"providerId":PROVIDER})),
+    ] {
+        let err = mobile.rpc(method, params).await.unwrap_err();
+        assert_eq!(
+            dim_client::app_error(&err),
+            Some("unknown_method"),
+            "{method}: {err}"
+        );
+    }
+    let removed = native
+        .rpc(
+            "session.input.withdraw",
+            json!({"sessionId":id,"branchId":"main","inputId":held_id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        removed["status"], "deleted",
+        "the original queue entry must remain held"
     );
     let refused = uuid::Uuid::new_v4().to_string();
     for (field, value) in [
@@ -594,6 +681,8 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
     assert!(context.contains("guarded input on the original branch"));
     assert!(context.contains("ordinary reply after denied input"));
     assert!(!context.contains("guarded input denied at execution"));
+    assert!(!context.contains("unapproved replacement"));
+    assert!(!context.contains("unapproved answer"));
     native.rpc("session.idle", branch).await.unwrap();
     let mut after = 0;
     let mut through = None;
