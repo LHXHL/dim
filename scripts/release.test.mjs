@@ -1127,6 +1127,29 @@ test('stages the Web workspace as one native archive and npm package with its pr
 });
 
 describe('native package staging',()=>{
+  test('the release workflow passes an endpoint only for Linux builds that include it', {skip:process.platform==='win32'}, (t)=>{
+    const workflow=readFileSync(path.join(root,'.github/workflows/release.yml'),'utf8');
+    const step=/^      - name: Stage and pack release payload\n(?:^ {8}.*\n)*?^        run: \|\n((?:^ {10}.*\n)+)/m.exec(workflow);
+    assert.ok(step,'the release workflow runs the packaging step');
+    const record='node() { if [[ "$1" == scripts/pack-release.mjs ]]; then shift; printf "%s\\0" "$@"; fi; }\n';
+    const native=fixture(t);
+    const endpoint=path.join(native,'dim-endpoint');
+    const checkPack=(runner,platform,...extra)=>{
+      const result=spawnSync('/bin/bash',['--noprofile','--norc','-c',record+step[1]],{
+        cwd:root,encoding:'utf8',
+        env:{RUNNER_OS:runner,DIM_BUILD_PLATFORM:platform,DIM_NATIVE_DIR:native,DIM_BIN_DIR:native,RELEASE_VERSION:version,SOURCE_SHA:commit},
+      });
+      assert.equal(result.status,0,result.stderr);
+      assert.deepEqual(result.stdout.split('\0'),['staging/'+platform,'release/'+platform,...extra,'']);
+    };
+
+    checkPack('macOS','darwin-x64');
+    checkPack('Linux','linux-x64');
+    writeFileSync(endpoint,'');
+    checkPack('macOS','darwin-arm64');
+    checkPack('Linux','linux-arm64','--endpoint',endpoint);
+  });
+
   /** An extended attribute is what makes macOS tar add the AppleDouble entry the account package must exclude. */
   test('an account build records the account and stages only its executable', {skip:process.platform==='win32'}, (t)=>{
     const temporary=fixture(t);

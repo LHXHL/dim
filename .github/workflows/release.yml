@@ -365,11 +365,11 @@ jobs:
             sharing=(--sharing "$DIM_NATIVE_DIR")
           fi
           node scripts/stage-release.mjs "$DIM_BIN_DIR" "staging/$DIM_BUILD_PLATFORM" "$RELEASE_VERSION" "$SOURCE_SHA" --account --plugins "staging/plugins-$DIM_BUILD_PLATFORM" --rust-notices staging/rust-notices.txt "${sharing[@]}"
-          endpoint=()
+          pack_args=("staging/$DIM_BUILD_PLATFORM" "release/$DIM_BUILD_PLATFORM")
           if [[ "$RUNNER_OS" == Linux && -f "$DIM_NATIVE_DIR/dim-endpoint" ]]; then
-            endpoint=(--endpoint "$DIM_NATIVE_DIR/dim-endpoint")
+            pack_args+=(--endpoint "$DIM_NATIVE_DIR/dim-endpoint")
           fi
-          node scripts/pack-release.mjs "staging/$DIM_BUILD_PLATFORM" "release/$DIM_BUILD_PLATFORM" "${endpoint[@]}"
+          node scripts/pack-release.mjs "${pack_args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.platform }}
