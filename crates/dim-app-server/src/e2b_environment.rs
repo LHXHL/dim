@@ -307,6 +307,49 @@ async fn dispose_target(
     let _ = done_tx.send(true);
 }
 
+pub(crate) fn generated_e2b_target_name() -> String {
+    let suffix = Uuid::new_v4().simple().to_string();
+    format!("e2b-{}", &suffix[..8])
+}
+
+pub(crate) struct ProvisionedE2bGuard {
+    e2b: Arc<E2bEnvironments>,
+    targets: Vec<MountTarget>,
+}
+
+impl ProvisionedE2bGuard {
+    pub(crate) fn new(e2b: Arc<E2bEnvironments>) -> Self {
+        Self {
+            e2b,
+            targets: Vec::new(),
+        }
+    }
+
+    pub(crate) fn track(&mut self, target: MountTarget) {
+        self.targets.push(target);
+    }
+
+    pub(crate) fn commit_owner(mut self, session_id: &str) {
+        for target in std::mem::take(&mut self.targets) {
+            self.e2b.bind_owner_session(&target, session_id.to_owned());
+        }
+    }
+
+    pub(crate) async fn rollback(mut self) {
+        for target in std::mem::take(&mut self.targets) {
+            let _ = self.e2b.disconnect(&target).await;
+        }
+    }
+}
+
+impl Drop for ProvisionedE2bGuard {
+    fn drop(&mut self) {
+        for target in std::mem::take(&mut self.targets) {
+            self.e2b.schedule_disconnect(&target);
+        }
+    }
+}
+
 pub struct E2bEnvironments {
     root: Ctx,
     settings: Arc<SandboxSettings>,
@@ -538,6 +581,61 @@ impl E2bEnvironments {
             status,
             environment,
         })
+    }
+
+    pub(crate) async fn connect_session_sandbox(
+        &self,
+        name: String,
+        remote_root: Option<String>,
+        owner_session: Option<String>,
+    ) -> Result<E2bConnectReply, E2bEnvironmentError> {
+        self.connect(E2bConnectRequest {
+            name,
+            template: None,
+            timeout_seconds: None,
+            remote_root,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: None,
+            owner_session,
+        })
+        .await
+    }
+
+    pub(crate) fn schedule_disconnect(&self, target: &MountTarget) {
+        let mut state = self.state.lock().unwrap();
+        match state.slots.remove(target) {
+            Some(TargetSlot::Connected(entry)) => {
+                let _ = spawn_cleaning(
+                    &mut state,
+                    &self.state,
+                    target.clone(),
+                    entry.view,
+                    &self.environments,
+                    &self.cleanup_tasks,
+                    &self.runtime,
+                );
+            }
+            Some(TargetSlot::Connecting {
+                view: Some(view), ..
+            }) => {
+                let _ = spawn_cleaning(
+                    &mut state,
+                    &self.state,
+                    target.clone(),
+                    view,
+                    &self.environments,
+                    &self.cleanup_tasks,
+                    &self.runtime,
+                );
+            }
+            Some(TargetSlot::Connecting { view: None, .. }) | None => {}
+            Some(TargetSlot::Cleaning { done }) => {
+                state
+                    .slots
+                    .insert(target.clone(), TargetSlot::Cleaning { done });
+            }
+        }
     }
 
     async fn reserve_target(
@@ -977,7 +1075,7 @@ impl DynPlugin for E2bEnvironmentsPlugin {
     }
 }
 
-fn map_rpc_error(error: E2bEnvironmentError) -> RpcError {
+pub(crate) fn map_rpc_error(error: E2bEnvironmentError) -> RpcError {
     match error {
         E2bEnvironmentError::InvalidTarget(_) | E2bEnvironmentError::InvalidArgument(_) => {
             RpcError::invalid(error.to_string())

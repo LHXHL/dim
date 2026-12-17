@@ -1237,12 +1237,15 @@ struct SessionEnvTargetRequest<'a> {
 #[serde(rename_all = "camelCase")]
 struct SessionEnvAttachRequest<'a> {
     session_id: &'a str,
-    target: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cwd: Option<&'a str>,
     make_default: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     owner: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provision: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -1563,8 +1566,7 @@ impl Worker {
             crate::add_creation_worktree(&self.client, &self.options, &mut params)?;
             params
         };
-        let provisioned_e2b =
-            crate::provision_creation_envs(&mut self.client, &self.options, &mut params).await?;
+        crate::add_creation_envs(&self.client, &self.options, &mut params)?;
         let from_session =
             self.model_session.is_some() && self.client.offers("session.create.modelFromSession");
         if let (false, Some((_, pending))) = (from_session, &self.pending) {
@@ -1600,17 +1602,12 @@ impl Worker {
             }
             match self.client.typed::<Created>("session.create", params).await {
                 Ok(created) => Ok(created),
-                Err(error) => {
-                    if crate::is_definite_rpc_rejection(&error) && !provisioned_e2b.is_empty() {
-                        crate::disconnect_e2b_targets(&mut self.client, &provisioned_e2b).await;
-                    }
-                    Err(crate::model_adoption_error(
-                        &mut self.client,
-                        target.as_ref().map(|(p, m)| (p.as_str(), m.as_str())),
-                        error,
-                    )
-                    .await)
-                }
+                Err(error) => Err(crate::model_adoption_error(
+                    &mut self.client,
+                    target.as_ref().map(|(p, m)| (p.as_str(), m.as_str())),
+                    error,
+                )
+                .await),
             }
         }
         .await;
@@ -3552,10 +3549,11 @@ impl Worker {
                 } else {
                     let params = serde_json::to_value(SessionEnvAttachRequest {
                         session_id: &self.session_id,
-                        target: &target,
+                        target: Some(&target),
                         cwd: None,
                         make_default,
                         owner: false,
+                        provision: None,
                     })
                     .expect("env attach request serializes");
                     match self
@@ -3587,83 +3585,36 @@ impl Worker {
                     self.send(Update::Notice(
                         "This session does not support attaching execution environments".into(),
                     ));
-                } else if !self.client.supports(&["environments.e2b.connect"]) {
+                } else if !self.client.offers("session.env.provision.e2b") {
                     self.send(Update::Notice(
-                        "This daemon does not support E2B sandbox connections".into(),
+                        "This daemon does not support server-side E2B session provisioning; upgrade the daemon".into(),
                     ));
                 } else {
-                    let suffix = uuid::Uuid::new_v4().simple().to_string();
-                    let name = format!("e2b-{}", &suffix[..8]);
-                    let connect_params = serde_json::to_value(crate::E2bConnectRequest {
-                        name: &name,
-                        owner_session: Some(&self.session_id),
+                    let attach_params = serde_json::to_value(SessionEnvAttachRequest {
+                        session_id: &self.session_id,
+                        target: None,
+                        cwd: None,
+                        make_default,
+                        owner: true,
+                        provision: Some("e2b"),
                     })
-                    .expect("e2b connect request serializes");
+                    .expect("env attach request serializes");
                     match self
                         .client
-                        .typed::<crate::E2bConnectReply>("environments.e2b.connect", connect_params)
+                        .typed::<SessionEnvsWire>("session.env.attach", attach_params)
                         .await
                     {
                         Ok(reply) => {
-                            let target = reply.status.target;
-                            let attach_params = serde_json::to_value(SessionEnvAttachRequest {
-                                session_id: &self.session_id,
-                                target: &target,
-                                cwd: Some(&reply.status.remote_root),
-                                make_default,
-                                owner: true,
-                            })
-                            .expect("env attach request serializes");
-                            match self
-                                .client
-                                .typed::<SessionEnvsWire>("session.env.attach", attach_params)
-                                .await
-                            {
-                                Ok(reply) => {
-                                    let session: crate::model::session::SessionEnvs = reply.into();
-                                    self.send(Update::SessionEnvironments(Some(session.clone())));
-                                    let available = self.fetch_available_envs().await;
-                                    self.send(Update::EnvironmentsPanel {
-                                        session: Some(session),
-                                        available,
-                                    });
-                                }
-                                Err(error) => {
-                                    let should_cleanup = if crate::is_definite_rpc_rejection(&error)
-                                    {
-                                        true
-                                    } else if dim_client::app_error(&error)
-                                        == Some("operation_interrupted")
-                                    {
-                                        self.fetch_session_envs().await.is_some_and(|session| {
-                                            !session.envs.iter().any(|entry| entry.target == target)
-                                        })
-                                    } else {
-                                        false
-                                    };
-                                    if should_cleanup {
-                                        crate::disconnect_e2b_targets(
-                                            &mut self.client,
-                                            std::slice::from_ref(&target),
-                                        )
-                                        .await;
-                                    }
-                                    self.send(Update::Notice(format!("env: {error}")));
-                                    let session = self.fetch_session_envs().await;
-                                    let available = self.fetch_available_envs().await;
-                                    self.send(Update::EnvironmentsPanel { session, available });
-                                }
-                            }
+                            let session: crate::model::session::SessionEnvs = reply.into();
+                            self.send(Update::SessionEnvironments(Some(session.clone())));
+                            let available = self.fetch_available_envs().await;
+                            self.send(Update::EnvironmentsPanel {
+                                session: Some(session),
+                                available,
+                            });
                         }
                         Err(error) => {
-                            if !crate::is_definite_rpc_rejection(&error) {
-                                crate::disconnect_e2b_targets(
-                                    &mut self.client,
-                                    std::slice::from_ref(&name),
-                                )
-                                .await;
-                            }
-                            self.send(Update::Notice(format!("E2B connect failed: {error}")));
+                            self.send(Update::Notice(format!("env: {error}")));
                             let session = self.fetch_session_envs().await;
                             let available = self.fetch_available_envs().await;
                             self.send(Update::EnvironmentsPanel { session, available });
@@ -10002,7 +9953,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn e2b_provisioning_cleans_up_on_definite_create_and_attach_rejections() {
+    async fn e2b_session_create_and_attach_delegate_provisioning_to_server() {
         use std::os::unix::fs::PermissionsExt;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -10016,6 +9967,8 @@ mod tests {
                 home.path().to_str().unwrap().to_owned(),
                 "--env".into(),
                 "e2b".into(),
+                "--env".into(),
+                "e2b".into(),
             ]
             .into_iter(),
         )
@@ -10023,12 +9976,6 @@ mod tests {
         options.set_workspace_path(home.path().to_str().unwrap().to_owned());
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = std::sync::Arc::clone(&sent);
-        let attach_mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
-        let server_attach_mode = std::sync::Arc::clone(&attach_mode);
-        let connect_interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let server_connect_interrupted = std::sync::Arc::clone(&connect_interrupted);
-        let attached_target = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
-        let server_attached_target = std::sync::Arc::clone(&attached_target);
         let server = tokio::spawn(async move {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
@@ -10046,73 +9993,31 @@ mod tests {
                         let mut features = TEST_FEATURES.to_vec();
                         features.extend([
                             "session.create.envs",
+                            "session.env.provision.e2b",
                             "session.methods",
                             "environments.list",
-                            "environments.e2b.connect",
-                            "environments.e2b.disconnect",
                         ]);
                         json!({"jsonrpc":"2.0","id":request["id"],"result":{
-                            "instanceId":"e2b-cleanup","serverVersion":"test","protocolVersion":4,
+                            "instanceId":"e2b-server-provision","serverVersion":"test","protocolVersion":4,
                             "features":features,"daemonProfile":{"kind":"product"}
                         }})
                     }
-                    "environments.e2b.connect" => {
-                        if server_connect_interrupted.load(std::sync::atomic::Ordering::SeqCst) {
-                            json!({"jsonrpc":"2.0","id":request["id"],
-                                "error":{"code":-32000,"message":"interrupted","data":{"appError":"operation_interrupted"}}
-                            })
-                        } else {
-                            let name = request["params"]["name"].as_str().unwrap().to_owned();
-                            json!({"jsonrpc":"2.0","id":request["id"],"result":{
-                                "status":{
-                                    "target": name,
-                                    "sandboxId": "sbx-1",
-                                    "template": "base",
-                                    "remoteRoot": "/srv/work",
-                                    "ownerSession": request["params"].get("ownerSession").cloned().unwrap_or(serde_json::Value::Null),
-                                },
-                                "environment":{
-                                    "target": name,
-                                    "online": true,
-                                    "services": ["fsHost", "hostPlatform"]
-                                }
-                            }})
-                        }
-                    }
-                    "environments.e2b.disconnect" => json!({
-                        "jsonrpc":"2.0","id":request["id"],"result":{"disconnected":true}
-                    }),
                     "environments.list" => json!({
                         "jsonrpc":"2.0","id":request["id"],"result":{"environments":[]}
                     }),
-                    "session.env.get" => {
-                        let mut envs = vec![json!({"target":"local","cwd":"/tmp","online":true})];
-                        if let Some(target) = server_attached_target.lock().unwrap().clone() {
-                            envs.push(json!({"target":target,"cwd":"/srv/work","online":true}));
-                        }
-                        json!({
-                            "jsonrpc":"2.0","id":request["id"],"result":{"envs":envs,"defaultEnv":"local"}
-                        })
-                    }
                     "session.create" => json!({
                         "jsonrpc":"2.0","id":request["id"],
                         "error":{"code":-32602,"message":"invalid model"}
                     }),
-                    "session.env.attach" => {
-                        if server_attach_mode.load(std::sync::atomic::Ordering::SeqCst) == 1 {
-                            let target = request["params"]["target"].as_str().unwrap().to_owned();
-                            *server_attached_target.lock().unwrap() = Some(target);
-                            json!({
-                                "jsonrpc":"2.0","id":request["id"],
-                                "error":{"code":-32000,"message":"interrupted","data":{"appError":"operation_interrupted"}}
-                            })
-                        } else {
-                            json!({
-                                "jsonrpc":"2.0","id":request["id"],
-                                "error":{"code":-32000,"message":"attach refused"}
-                            })
+                    "session.env.attach" => json!({
+                        "jsonrpc":"2.0","id":request["id"],"result":{
+                            "envs":[
+                                {"target":"local","cwd":"/tmp","online":true},
+                                {"target":"e2b-server01","cwd":"/srv/work","online":true}
+                            ],
+                            "defaultEnv":"e2b-server01"
                         }
-                    }
+                    }),
                     _ => json!({"jsonrpc":"2.0","id":request["id"],"result":{}}),
                 };
                 if writer
@@ -10143,24 +10048,24 @@ mod tests {
         assert!(worker.start_session().await.is_err());
         {
             let requests = sent.lock().unwrap().clone();
-            let connect = requests
-                .iter()
-                .find(|r| r["method"] == "environments.e2b.connect")
-                .expect("connect called");
-            let name = connect["params"]["name"].as_str().unwrap();
+            assert!(
+                !requests
+                    .iter()
+                    .any(|r| r["method"] == "environments.e2b.connect"
+                        || r["method"] == "environments.e2b.disconnect"),
+                "client must delegate E2B provisioning to session.create without standalone connect/disconnect: {requests:?}"
+            );
             let create = requests
                 .iter()
                 .find(|r| r["method"] == "session.create")
                 .expect("create called");
-            assert_eq!(create["params"]["envs"][0]["cwd"], "/srv/work");
-            assert_eq!(create["params"]["envs"][0]["owner"], true);
-            assert!(
-                requests
-                    .iter()
-                    .any(|r| r["method"] == "environments.e2b.disconnect"
-                        && r["params"]["name"] == name),
-                "definite session.create rejection must disconnect provisioned E2B: {requests:?}"
-            );
+            let envs = create["params"]["envs"].as_array().unwrap();
+            assert_eq!(envs.len(), 2);
+            assert_eq!(envs[0]["provision"], "e2b");
+            assert_eq!(envs[0]["owner"], true);
+            assert_eq!(envs[1]["provision"], "e2b");
+            assert_eq!(envs[1]["owner"], true);
+            assert_eq!(create["params"]["defaultEnv"], envs[0]["target"]);
         }
 
         sent.lock().unwrap().clear();
@@ -10173,63 +10078,22 @@ mod tests {
             .unwrap();
         {
             let requests = sent.lock().unwrap().clone();
-            let connect = requests
-                .iter()
-                .find(|r| r["method"] == "environments.e2b.connect")
-                .expect("connect called");
-            assert_eq!(connect["params"]["ownerSession"], "s-live");
-            let name = connect["params"]["name"].as_str().unwrap();
+            assert!(
+                !requests
+                    .iter()
+                    .any(|r| r["method"] == "environments.e2b.connect"
+                        || r["method"] == "environments.e2b.disconnect"),
+                "client must delegate live E2B attach provisioning to session.env.attach: {requests:?}"
+            );
             let attach = requests
                 .iter()
                 .find(|r| r["method"] == "session.env.attach")
                 .expect("attach called");
-            assert_eq!(attach["params"]["cwd"], "/srv/work");
-            assert!(
-                requests
-                    .iter()
-                    .any(|r| r["method"] == "environments.e2b.disconnect"
-                        && r["params"]["name"] == name),
-                "definite attach rejection must disconnect E2B: {requests:?}"
-            );
-        }
-
-        sent.lock().unwrap().clear();
-        attach_mode.store(1, std::sync::atomic::Ordering::SeqCst);
-        worker
-            .command(Command::EnvConnectE2b { make_default: true })
-            .await
-            .unwrap();
-        {
-            let requests = sent.lock().unwrap().clone();
-            assert!(
-                !requests
-                    .iter()
-                    .any(|r| r["method"] == "environments.e2b.disconnect"),
-                "operation_interrupted after attach committed must not disconnect E2B: {requests:?}"
-            );
-        }
-
-        sent.lock().unwrap().clear();
-        *attached_target.lock().unwrap() = None;
-        connect_interrupted.store(true, std::sync::atomic::Ordering::SeqCst);
-        worker
-            .command(Command::EnvConnectE2b { make_default: true })
-            .await
-            .unwrap();
-        {
-            let requests = sent.lock().unwrap().clone();
-            let connect = requests
-                .iter()
-                .find(|r| r["method"] == "environments.e2b.connect")
-                .expect("connect called");
-            let name = connect["params"]["name"].as_str().unwrap();
-            assert!(
-                requests
-                    .iter()
-                    .any(|r| r["method"] == "environments.e2b.disconnect"
-                        && r["params"]["name"] == name),
-                "interrupted connect must send pre-mount disconnect cancellation: {requests:?}"
-            );
+            assert_eq!(attach["params"]["sessionId"], "s-live");
+            assert_eq!(attach["params"]["provision"], "e2b");
+            assert_eq!(attach["params"]["makeDefault"], true);
+            assert_eq!(attach["params"]["owner"], true);
+            assert!(attach["params"].get("target").is_none());
         }
 
         drop(worker);
@@ -10483,154 +10347,6 @@ mod tests {
                 .iter()
                 .any(|r| r["method"] == "session.grants.add"),
             "verified local approval must call session.grants.add"
-        );
-
-        drop(worker);
-        server.await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn e2b_multi_env_transport_drop_reconnects_and_reclaims_targets() {
-        use std::collections::BTreeSet;
-        use std::os::unix::fs::PermissionsExt;
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-        let home = tempfile::tempdir().unwrap();
-        let endpoint = home.path().join("daemon.sock");
-        let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
-        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let mut options = Options::parse(
-            [
-                "--home".into(),
-                home.path().to_str().unwrap().to_owned(),
-                "--env".into(),
-                "e2b".into(),
-                "--env".into(),
-                "e2b".into(),
-            ]
-            .into_iter(),
-        )
-        .unwrap();
-        options.set_workspace_path(home.path().to_str().unwrap().to_owned());
-
-        let connected = std::sync::Arc::new(std::sync::Mutex::new(BTreeSet::<String>::new()));
-        let server_connected = std::sync::Arc::clone(&connected);
-        let requested_connects = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let server_connects = std::sync::Arc::clone(&requested_connects);
-        let reconnect_disconnects =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let server_reconnect_disconnects = std::sync::Arc::clone(&reconnect_disconnects);
-        let create_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let server_create_called = std::sync::Arc::clone(&create_called);
-
-        let server = tokio::spawn(async move {
-            let mut features = TEST_FEATURES.to_vec();
-            features.extend([
-                "session.create.envs",
-                "session.methods",
-                "environments.list",
-                "environments.e2b.connect",
-                "environments.e2b.disconnect",
-            ]);
-
-            for connection_index in 0..2usize {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let (reader, mut writer) = stream.into_split();
-                let mut lines = BufReader::new(reader).lines();
-                let mut connect_count = 0usize;
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
-                        break;
-                    };
-                    let method = request["method"].as_str().unwrap_or("");
-                    let reply = match method {
-                        "hello" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
-                            "instanceId":"e2b-reconnect-cleanup","serverVersion":"test","protocolVersion":4,
-                            "features":features,"daemonProfile":{"kind":"product"}
-                        }}),
-                        "environments.e2b.connect" => {
-                            connect_count += 1;
-                            let name = request["params"]["name"].as_str().unwrap().to_owned();
-                            server_connects.lock().unwrap().push(name.clone());
-                            server_connected.lock().unwrap().insert(name.clone());
-                            if connection_index == 0 && connect_count == 2 {
-                                break;
-                            }
-                            json!({"jsonrpc":"2.0","id":request["id"],"result":{
-                                "status":{
-                                    "target": name,
-                                    "sandboxId": format!("sbx-{connect_count}"),
-                                    "template": "base",
-                                    "remoteRoot": "/srv/work",
-                                    "ownerSession": serde_json::Value::Null,
-                                },
-                                "environment":{
-                                    "target": name,
-                                    "online": true,
-                                    "services": ["fsHost", "hostPlatform"]
-                                }
-                            }})
-                        }
-                        "environments.e2b.disconnect" => {
-                            let name = request["params"]["name"].as_str().unwrap().to_owned();
-                            server_connected.lock().unwrap().remove(&name);
-                            if connection_index == 1 {
-                                server_reconnect_disconnects.lock().unwrap().push(name);
-                            }
-                            json!({"jsonrpc":"2.0","id":request["id"],"result":{"disconnected":true}})
-                        }
-                        "session.create" => {
-                            server_create_called.store(true, std::sync::atomic::Ordering::SeqCst);
-                            json!({"jsonrpc":"2.0","id":request["id"],"result":{}})
-                        }
-                        _ => json!({"jsonrpc":"2.0","id":request["id"],"result":{}}),
-                    };
-                    if writer
-                        .write_all(format!("{reply}\n").as_bytes())
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-        });
-
-        let client = Client::connect(&dim_client::ConnectionConfig {
-            endpoint,
-            server: dim_client::Server {
-                program: std::env::current_exe().unwrap(),
-                embedded: false,
-            },
-            profile: None,
-            client_kind: "cli",
-            client_name: "dim-cli-test",
-            protocol_version: 4,
-        })
-        .await
-        .unwrap();
-        let (updates, _receiver) = mpsc::channel();
-        let mut worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
-
-        assert!(worker.start_session().await.is_err());
-        assert!(
-            !create_called.load(std::sync::atomic::Ordering::SeqCst),
-            "session.create must not be called after second E2B connect drops"
-        );
-        let expected = requested_connects.lock().unwrap().clone();
-        assert_eq!(expected.len(), 2);
-        let reclaimed = reconnect_disconnects.lock().unwrap().clone();
-        assert_eq!(
-            reclaimed, expected,
-            "reconnected cleanup must disconnect both first and uncertain second E2B targets"
-        );
-        assert!(
-            connected.lock().unwrap().is_empty(),
-            "daemon must have zero leaked unowned E2B targets left: {:?}",
-            connected.lock().unwrap()
         );
 
         drop(worker);

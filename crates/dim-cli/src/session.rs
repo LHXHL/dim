@@ -346,13 +346,10 @@ pub async fn chat(
         id.clone()
     } else {
         let mut params = crate::session_create_from_options(client, options)?;
-        let provisioned_e2b = crate::provision_creation_envs(client, options, &mut params).await?;
+        crate::add_creation_envs(client, options, &mut params)?;
         let created: Created = match client.typed("session.create", params).await {
             Ok(created) => created,
             Err(error) => {
-                if crate::is_definite_rpc_rejection(&error) && !provisioned_e2b.is_empty() {
-                    crate::disconnect_e2b_targets(client, &provisioned_e2b).await;
-                }
                 let error = crate::model_adoption_error(
                     client,
                     options.provider.as_deref().zip(options.model.as_deref()),

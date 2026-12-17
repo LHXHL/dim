@@ -42,7 +42,7 @@ use rutis::{Ctx, Error};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -971,6 +971,15 @@ impl Connection {
                                         }
                                         let mut features: Vec<String> =
                                             features.into_iter().map(str::to_owned).collect();
+                                        if trusted
+                                            && params.protocol_version >= 3
+                                            && methods
+                                                .iter()
+                                                .any(|method| method == "environments.e2b.connect")
+                                        {
+                                            features
+                                                .push(SESSION_ENV_PROVISION_E2B_FEATURE.to_owned());
+                                        }
                                         features.extend(
                                             methods
                                                 .into_iter()
@@ -2435,7 +2444,6 @@ impl Connection {
         } else {
             None
         };
-        let (cwd, environments, owned_envs) = resolve_create_environments(rpc, &params).await?;
         if params
             .tools
             .as_ref()
@@ -2460,9 +2468,17 @@ impl Connection {
                 None => agent_unknown(),
             }
         })?;
+        let origin = match params.origin {
+            None | Some(SessionOrigin::Client) => SessionOrigin::Client,
+            Some(SessionOrigin::Acp) => SessionOrigin::Acp,
+            Some(_) => {
+                return Err(RpcError::invalid(
+                    "a client may declare client or acp as a Session origin",
+                ));
+            }
+        };
+        let envs_plan = plan_create_environments(rpc, &params).await?;
         let mut config = crate::agents::session_config(&host.profile, &rpc.config.session_defaults);
-        config.cwd = cwd.clone();
-        config.environments = environments;
         if let Some(prompt) = params.system_prompt {
             config.system_prompt = prompt;
         }
@@ -2492,16 +2508,7 @@ impl Connection {
         if let Some(mode) = params.tool_mode {
             config.tool_mode = mode;
         }
-        let origin = match params.origin {
-            None | Some(SessionOrigin::Client) => SessionOrigin::Client,
-            Some(SessionOrigin::Acp) => SessionOrigin::Acp,
-            Some(_) => {
-                return Err(RpcError::invalid(
-                    "a client may declare client or acp as a Session origin",
-                ));
-            }
-        };
-        let (session, worktree, auto_compact_window_elevation) =
+        let (session, worktree, auto_compact_window_elevation, owned_envs, provision_guard) =
             if let Some(startup) = params.startup {
                 let preferences = params.model_preferences.unwrap_or_default();
                 if !rpc.index.selects_models() && !preferences.is_empty() {
@@ -2526,6 +2533,24 @@ impl Connection {
                     }
                 };
                 let release_key = launch_input.clone();
+                let (cwd, environments, owned_envs, mut provision_guard) =
+                    match provision_create_environments(envs_plan, &rpc.unloading).await {
+                        Ok(resolved) => resolved,
+                        Err(error) => {
+                            if let Some(input) = &release_key {
+                                let _ = rpc
+                                    .index
+                                    .release_launch_key(
+                                        input.launch_id.clone(),
+                                        input.reserved_at_ms,
+                                    )
+                                    .await;
+                            }
+                            return Err(error);
+                        }
+                    };
+                config.cwd = cwd;
+                config.environments = environments;
                 let target = params.model.unwrap_or_else(|| {
                     host.profile
                         .model
@@ -2616,12 +2641,21 @@ impl Connection {
                             .take()
                             .expect("adopt created a Session")
                             .adopt();
-                        (session, worktree, reply.auto_compact_window_elevation)
+                        (
+                            session,
+                            worktree,
+                            reply.auto_compact_window_elevation,
+                            owned_envs,
+                            provision_guard,
+                        )
                     }
                     Err(error) => {
                         let pending = pending_slot.lock().unwrap().take();
                         if let Some(pending) = pending {
                             pending.discard().await;
+                        }
+                        if let Some(guard) = provision_guard.take() {
+                            guard.rollback().await;
                         }
                         if let Some(input) = &release_key {
                             let _ = rpc
@@ -2745,6 +2779,24 @@ impl Connection {
                     }
                 };
                 let release_key = launch_input.clone();
+                let (cwd, environments, owned_envs, mut provision_guard) =
+                    match provision_create_environments(envs_plan, &rpc.unloading).await {
+                        Ok(resolved) => resolved,
+                        Err(error) => {
+                            if let Some(input) = &release_key {
+                                let _ = rpc
+                                    .index
+                                    .release_launch_key(
+                                        input.launch_id.clone(),
+                                        input.reserved_at_ms,
+                                    )
+                                    .await;
+                            }
+                            return Err(error);
+                        }
+                    };
+                config.cwd = cwd;
+                config.environments = environments;
                 let created = rpc
                     .index
                     .create_with_worktree(
@@ -2760,6 +2812,9 @@ impl Connection {
                 let (session, worktree) = match created {
                     Ok(created) => created,
                     Err(error) => {
+                        if let Some(guard) = provision_guard.take() {
+                            guard.rollback().await;
+                        }
                         if let Some(input) = &release_key
                             && !matches!(
                                 &error,
@@ -2774,8 +2829,11 @@ impl Connection {
                         return Err(error.into());
                     }
                 };
-                (session, worktree, None)
+                (session, worktree, None, owned_envs, provision_guard)
             };
+        if let Some(guard) = provision_guard {
+            guard.commit_owner(session.id());
+        }
         if !owned_envs.is_empty()
             && let Some(e2b) = rpc.ctx.get::<crate::e2b_environment::E2bEnvironments>()
         {
@@ -2839,45 +2897,85 @@ impl Connection {
     }
 }
 
-async fn resolve_create_environments(
+struct PlannedProvisionEnv {
+    target: dim_agent_capabilities::environment::MountTarget,
+    cwd: Option<String>,
+}
+
+struct CreateEnvsPlan {
+    envs: BTreeMap<String, dim_agent_runtime::SessionEnvEntry>,
+    default_target: Option<dim_agent_capabilities::environment::MountTarget>,
+    primary_cwd_fallback: Option<String>,
+    worktree_requested: bool,
+    owned: Vec<dim_agent_capabilities::environment::MountTarget>,
+    provisions: Vec<PlannedProvisionEnv>,
+    e2b: Option<Arc<crate::e2b_environment::E2bEnvironments>>,
+}
+
+async fn plan_create_environments(
     rpc: &RpcService,
     params: &Create,
-) -> Result<
-    (
-        String,
-        Option<dim_agent_runtime::SessionEnvironmentsConfig>,
-        Vec<dim_agent_capabilities::environment::MountTarget>,
-    ),
-    RpcError,
-> {
+) -> Result<CreateEnvsPlan, RpcError> {
     let Some(specs) = &params.envs else {
         if params.default_env.is_some() {
             return Err(RpcError::invalid("defaultEnv requires envs"));
         }
-        return Ok((session_cwd(&params.cwd).await?, None, Vec::new()));
+        return Ok(CreateEnvsPlan {
+            envs: BTreeMap::new(),
+            default_target: None,
+            primary_cwd_fallback: Some(session_cwd(&params.cwd).await?),
+            worktree_requested: params.worktree.is_some(),
+            owned: Vec::new(),
+            provisions: Vec::new(),
+            e2b: None,
+        });
     };
     if specs.is_empty() {
         return Err(RpcError::invalid("envs must not be empty"));
     }
     let mut envs = BTreeMap::new();
+    let mut seen = BTreeSet::new();
     let mut first_target = None;
     let mut owned = Vec::new();
+    let mut provisions = Vec::new();
     let registry = rpc.ctx.get::<crate::environment::ExecutionEnvironments>();
     for spec in specs {
-        let (raw_target, raw_cwd, owner) = match spec {
-            CreateEnvSpec::Target(target) => (target.as_str(), None, false),
-            CreateEnvSpec::Detailed(entry) => {
-                (entry.target.as_str(), entry.cwd.as_deref(), entry.owner)
-            }
+        let (raw_target, raw_cwd, owner, provision) = match spec {
+            CreateEnvSpec::Target(target) => (target.as_str(), None, false, None),
+            CreateEnvSpec::Detailed(entry) => (
+                entry.target.as_str(),
+                entry.cwd.as_deref(),
+                entry.owner,
+                entry.provision,
+            ),
         };
         let target = dim_agent_capabilities::environment::MountTarget::parse(raw_target)
             .map_err(|error| RpcError::invalid(error.to_string()))?;
+        if !seen.insert(target.clone()) {
+            return Err(RpcError::invalid(format!(
+                "duplicate environment target `{target}`"
+            )));
+        }
         if first_target.is_none() {
             first_target = Some(target.clone());
         }
-        let cwd = match raw_cwd.map(str::trim).filter(|value| !value.is_empty()) {
-            Some(path) if target.is_local() => session_cwd(path).await?,
-            Some(path) => path.to_owned(),
+        let explicit_cwd = raw_cwd
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(EnvProvisionProvider::E2b) = provision {
+            if target.is_local() {
+                return Err(RpcError::invalid("local environment cannot be provisioned"));
+            }
+            provisions.push(PlannedProvisionEnv {
+                target,
+                cwd: explicit_cwd,
+            });
+            continue;
+        }
+        let cwd = match explicit_cwd {
+            Some(path) if target.is_local() => session_cwd(&path).await?,
+            Some(path) => path,
             None if target.is_local() => session_cwd(&params.cwd).await?,
             None => {
                 let registry = registry.as_ref().ok_or_else(|| {
@@ -2919,27 +3017,112 @@ async fn resolve_create_environments(
             dim_agent_runtime::SessionEnvEntry { cwd },
         );
     }
-    if params.worktree.is_some() && !envs.contains_key("local") {
+    if params.worktree.is_some()
+        && !seen.contains(&dim_agent_capabilities::environment::MountTarget::Local)
+    {
         return Err(RpcError::invalid("worktree requires the local environment"));
     }
     let default_target = match params.default_env.as_deref() {
         Some(raw) => {
             let parsed = dim_agent_capabilities::environment::MountTarget::parse(raw)
                 .map_err(|error| RpcError::invalid(error.to_string()))?;
-            if !envs.contains_key(parsed.as_str()) {
+            if !seen.contains(&parsed) {
                 return Err(RpcError::invalid("defaultEnv must be included in envs"));
             }
             parsed
         }
         None => first_target.expect("envs is non-empty"),
     };
-    let primary_cwd = if params.worktree.is_some() {
-        envs.get("local")
+    let e2b = if provisions.is_empty() {
+        None
+    } else {
+        Some(
+            rpc.ctx
+                .get::<crate::e2b_environment::E2bEnvironments>()
+                .ok_or_else(|| {
+                    RpcError::app(
+                        -32000,
+                        "environments_unavailable",
+                        "E2B sandbox environments unavailable",
+                    )
+                })?,
+        )
+    };
+    Ok(CreateEnvsPlan {
+        envs,
+        default_target: Some(default_target),
+        primary_cwd_fallback: None,
+        worktree_requested: params.worktree.is_some(),
+        owned,
+        provisions,
+        e2b,
+    })
+}
+
+async fn provision_create_environments(
+    mut plan: CreateEnvsPlan,
+    unloading: &CancellationToken,
+) -> Result<
+    (
+        String,
+        Option<dim_agent_runtime::SessionEnvironmentsConfig>,
+        Vec<dim_agent_capabilities::environment::MountTarget>,
+        Option<crate::e2b_environment::ProvisionedE2bGuard>,
+    ),
+    RpcError,
+> {
+    let Some(default_target) = plan.default_target else {
+        return Ok((
+            plan.primary_cwd_fallback.expect("cwd validated"),
+            None,
+            Vec::new(),
+            None,
+        ));
+    };
+    let guard = if plan.provisions.is_empty() {
+        None
+    } else {
+        let e2b = plan.e2b.expect("e2b manager validated");
+        let mut guard = crate::e2b_environment::ProvisionedE2bGuard::new(e2b.clone());
+        for entry in plan.provisions {
+            let connected = tokio::select! {
+                biased;
+                _ = unloading.cancelled() => {
+                    guard.rollback().await;
+                    return Err(RpcError::reloading());
+                }
+                result = e2b.connect_session_sandbox(
+                    entry.target.as_str().to_owned(),
+                    entry.cwd.clone(),
+                    None,
+                ) => result,
+            };
+            let reply = match connected {
+                Ok(reply) => reply,
+                Err(error) => {
+                    guard.rollback().await;
+                    return Err(crate::e2b_environment::map_rpc_error(error));
+                }
+            };
+            let actual_target = reply.status.target;
+            let cwd = entry.cwd.unwrap_or(reply.status.remote_root);
+            guard.track(actual_target.clone());
+            plan.envs.insert(
+                actual_target.as_str().to_owned(),
+                dim_agent_runtime::SessionEnvEntry { cwd },
+            );
+        }
+        Some(guard)
+    };
+    let primary_cwd = if plan.worktree_requested {
+        plan.envs
+            .get("local")
             .expect("local validated for worktree")
             .cwd
             .clone()
     } else {
-        envs.get(default_target.as_str())
+        plan.envs
+            .get(default_target.as_str())
             .expect("default env exists")
             .cwd
             .clone()
@@ -2947,10 +3130,11 @@ async fn resolve_create_environments(
     Ok((
         primary_cwd,
         Some(dim_agent_runtime::SessionEnvironmentsConfig {
-            envs,
+            envs: plan.envs,
             default_env: default_target.as_str().to_owned(),
         }),
-        owned,
+        plan.owned,
+        guard,
     ))
 }
 

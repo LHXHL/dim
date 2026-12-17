@@ -2715,6 +2715,201 @@ async fn owned_e2b_sandboxes_disconnect_on_session_detach_and_close() {
             .unwrap()
     );
 
+    assert!(
+        hello["result"]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|feature| feature == "session.env.provision.e2b"),
+        "hello must advertise session.env.provision.e2b when E2B is enabled: {hello}"
+    );
+
+    let created_before = mock.created.load(Ordering::SeqCst);
+    let invalid_local = rpc(
+        &mut stream,
+        &mut id,
+        "session.create",
+        json!({
+            "cwd": local_dir,
+            "envs": [{"target": "local", "provision": "e2b"}]
+        }),
+    )
+    .await;
+    assert_eq!(invalid_local["error"]["code"], -32602, "{invalid_local}");
+
+    let invalid_dup = rpc(
+        &mut stream,
+        &mut id,
+        "session.create",
+        json!({
+            "cwd": local_dir,
+            "envs": [
+                {"target": "e2b-dup", "provision": "e2b"},
+                {"target": "e2b-dup", "provision": "e2b"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(invalid_dup["error"]["code"], -32602, "{invalid_dup}");
+
+    let invalid_model = rpc(
+        &mut stream,
+        &mut id,
+        "session.create",
+        json!({
+            "cwd": local_dir,
+            "envs": [{"target": "e2b-badmodel", "provision": "e2b"}],
+            "model": {"provider": "unknown-provider", "modelId": "unknown-model"}
+        }),
+    )
+    .await;
+    assert!(invalid_model.get("error").is_some(), "{invalid_model}");
+    assert_eq!(
+        mock.created.load(Ordering::SeqCst),
+        created_before,
+        "invalid session.create parameters must fail before provisioning any E2B sandbox"
+    );
+
+    e2b.connect(E2bConnectRequest {
+        name: "already-busy".into(),
+        template: None,
+        timeout_seconds: None,
+        remote_root: None,
+        endpoint_binary: None,
+        remote_binary_path: None,
+        ready_timeout_seconds: Some(15),
+        owner_session: None,
+    })
+    .await
+    .expect("connect standalone busy target");
+    let killed_before_rollback = mock.killed.load(Ordering::SeqCst);
+    let failed_second = rpc(
+        &mut stream,
+        &mut id,
+        "session.create",
+        json!({
+            "cwd": local_dir,
+            "envs": [
+                {"target": "e2b-rollback-1", "provision": "e2b"},
+                {"target": "already-busy", "provision": "e2b"}
+            ],
+            "defaultEnv": "e2b-rollback-1"
+        }),
+    )
+    .await;
+    assert_eq!(
+        failed_second["error"]["data"]["appError"], "e2b_already_connected",
+        "{failed_second}"
+    );
+    assert_eq!(
+        mock.killed.load(Ordering::SeqCst),
+        killed_before_rollback + 1,
+        "failed second E2B provision in session.create must roll back the first sandbox"
+    );
+    let active_after_rollback: Vec<String> = e2b
+        .status()
+        .await
+        .into_iter()
+        .map(|entry| entry.target.as_str().to_owned())
+        .collect();
+    assert!(
+        !active_after_rollback
+            .iter()
+            .any(|name| name == "e2b-rollback-1"),
+        "{active_after_rollback:?}"
+    );
+    assert!(
+        active_after_rollback
+            .iter()
+            .any(|name| name == "already-busy"),
+        "{active_after_rollback:?}"
+    );
+    assert!(
+        e2b.disconnect(&MountTarget::remote("already-busy").unwrap())
+            .await
+            .unwrap()
+    );
+
+    let atomic_created = rpc(
+        &mut stream,
+        &mut id,
+        "session.create",
+        json!({
+            "cwd": local_dir,
+            "envs": [
+                {"target": "local"},
+                {"target": "e2b-atomic-1", "provision": "e2b"}
+            ],
+            "defaultEnv": "e2b-atomic-1"
+        }),
+    )
+    .await;
+    let sid_atomic = atomic_created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{atomic_created}"))
+        .to_owned();
+    let atomic_envs = rpc(
+        &mut stream,
+        &mut id,
+        "session.env.get",
+        json!({"sessionId": sid_atomic}),
+    )
+    .await;
+    assert_eq!(
+        atomic_envs["result"]["defaultEnv"], "e2b-atomic-1",
+        "{atomic_envs}"
+    );
+    let atomic_entry = atomic_envs["result"]["envs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["target"] == "e2b-atomic-1")
+        .expect("provisioned sandbox present in session.env.get");
+    assert_eq!(atomic_entry["online"], true);
+    assert_eq!(atomic_entry["cwd"], remote_dir.to_string_lossy().as_ref());
+    assert!(e2b.is_owned_by(&MountTarget::remote("e2b-atomic-1").unwrap(), &sid_atomic));
+
+    let atomic_attached = rpc(
+        &mut stream,
+        &mut id,
+        "session.env.attach",
+        json!({
+            "sessionId": sid_atomic,
+            "provision": "e2b",
+            "makeDefault": true
+        }),
+    )
+    .await;
+    assert!(atomic_attached.get("error").is_none(), "{atomic_attached}");
+    let attached_default = atomic_attached["result"]["defaultEnv"]
+        .as_str()
+        .expect("server-generated defaultEnv")
+        .to_owned();
+    assert!(
+        attached_default.starts_with("e2b-") && attached_default != "e2b-atomic-1",
+        "{atomic_attached}"
+    );
+    assert!(e2b.is_owned_by(
+        &MountTarget::remote(&attached_default).unwrap(),
+        &sid_atomic
+    ));
+
+    let killed_before_close = mock.killed.load(Ordering::SeqCst);
+    let closed_atomic = rpc(
+        &mut stream,
+        &mut id,
+        "session.close",
+        json!({"sessionId": sid_atomic}),
+    )
+    .await;
+    assert!(closed_atomic.get("error").is_none(), "{closed_atomic}");
+    assert_eq!(
+        mock.killed.load(Ordering::SeqCst),
+        killed_before_close + 2,
+        "closing session must destroy all server-provisioned E2B sandboxes"
+    );
+    assert!(e2b.status().await.is_empty());
+
     server.shutdown();
     server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(&home);
