@@ -1,3 +1,5 @@
+pub mod links;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -12,6 +14,9 @@ use rutis::host::{CtxHost, FiberState, FiberView};
 use rutis_bridge::channel::PeerId;
 use rutis_bridge::session::call_service;
 use rutis_bridge::{Channel, LocalId, Session};
+use rutis_loader::runtime::binary::BinaryRuntimes;
+use rutis_loader::runtime::go::Go;
+use rutis_loader::{Chain, Loader, LoaderOptions, LoaderPlugin, ServiceCatalog};
 use serde::{Deserialize, Serialize};
 
 const PLUGIN_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -180,13 +185,18 @@ pub async fn mount_endpoint_plugins(
     })
 }
 
+fn create_endpoint_root(peer: PeerId) -> Result<Ctx, EndpointError> {
+    let root = Ctx::root().map_err(|error| EndpointError::Runtime(error.to_string()))?;
+    if let Err(error) = root.provide(LocalId(peer)) {
+        return Err(EndpointError::Runtime(error.to_string()));
+    }
+    Ok(root)
+}
+
 pub async fn serve_channel(config: EndpointConfig, channel: Channel) -> Result<(), EndpointError> {
     let peer = config.peer_id()?;
-    let root = Ctx::root().map_err(|error| EndpointError::Runtime(error.to_string()))?;
+    let root = create_endpoint_root(peer)?;
     let outcome = async {
-        root.provide(LocalId(peer))
-            .map_err(|error| EndpointError::Runtime(error.to_string()))?;
-
         let mounted = mount_endpoint_plugins(&root, &config).await?;
         let session = root.plugin(Session::new(channel));
 
@@ -216,9 +226,120 @@ pub async fn serve_channel(config: EndpointConfig, channel: Channel) -> Result<(
     outcome
 }
 
+#[derive(Debug, Clone)]
+pub struct EndpointLinksConfig {
+    pub endpoint: EndpointConfig,
+    pub peer_id: Option<String>,
+    pub go_plugin_dirs: Vec<PathBuf>,
+    pub link_rows: Vec<links::LinkRow>,
+    pub project_dir: PathBuf,
+}
+
+impl EndpointLinksConfig {
+    pub fn peer_id(&self) -> Result<PeerId, EndpointError> {
+        match &self.peer_id {
+            Some(peer_id) => Ok(PeerId::new(peer_id)?),
+            None => self.endpoint.peer_id(),
+        }
+    }
+}
+
+pub struct RunningEndpoint {
+    root: Ctx,
+    loader: Loader,
+    loader_view: FiberView,
+    go_runtimes: FiberView,
+    mounted: MountedEndpoint,
+    sessions: FiberView,
+}
+
+impl RunningEndpoint {
+    pub fn root(&self) -> &Ctx {
+        &self.root
+    }
+
+    pub fn loader(&self) -> &Loader {
+        &self.loader
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.loader.reconcile(Vec::new(), None).await;
+        let _ = self.go_runtimes.dispose().await;
+        let _ = self.loader_view.dispose().await;
+        self.mounted.dispose().await;
+        let _ = self.sessions.dispose().await;
+        let _ = self.root.shutdown().await;
+    }
+}
+
+pub async fn start_links(config: EndpointLinksConfig) -> Result<RunningEndpoint, EndpointError> {
+    links::validate_link_rows(&config.link_rows).map_err(EndpointError::InvalidArgs)?;
+    let peer = config.peer_id()?;
+    let root = create_endpoint_root(peer)?;
+    let started = async {
+        let sessions = root.plugin(Session::service());
+        wait_fiber_active(&sessions, PLUGIN_WAIT_TIMEOUT).await?;
+        let mounted = mount_endpoint_plugins(&root, &config.endpoint).await?;
+
+        let mut catalog = ServiceCatalog::default();
+        catalog.register_shared(links::RUTIS_SESSIONS_SERVICE);
+        let go_resolver = links::go_resolver(&config.go_plugin_dirs, &catalog);
+        let loader_plugin = LoaderPlugin::new(
+            Chain::new().with_shared(go_resolver.clone()),
+            LoaderOptions {
+                catalog,
+                ..Default::default()
+            },
+        );
+        let loader = loader_plugin.handle();
+        let loader_view = root.plugin(loader_plugin);
+        wait_fiber_active(&loader_view, PLUGIN_WAIT_TIMEOUT).await?;
+
+        let go_runtimes = root.plugin(BinaryRuntimes::<Go>::new(
+            go_resolver,
+            &config.project_dir,
+            links::go_spawner(),
+        ));
+        wait_fiber_active(&go_runtimes, PLUGIN_WAIT_TIMEOUT).await?;
+
+        let report = loader
+            .reconcile(vec![links::links_layer(&config.link_rows)], None)
+            .await
+            .map_err(|error| EndpointError::Runtime(error.to_string()))?;
+        if !report.issues.is_empty() || !report.failures.is_empty() {
+            return Err(EndpointError::Runtime(format!(
+                "endpoint links reconcile failed: failures={:?} issues={:?}",
+                report.failures, report.issues
+            )));
+        }
+
+        Ok(RunningEndpoint {
+            root: root.clone(),
+            loader,
+            loader_view,
+            go_runtimes,
+            mounted,
+            sessions,
+        })
+    }
+    .await;
+    if started.is_err() {
+        let _ = root.shutdown().await;
+    }
+    started
+}
+
+pub async fn serve_links(config: EndpointLinksConfig) -> Result<(), EndpointError> {
+    let running = start_links(config).await?;
+    shutdown_signal().await;
+    running.shutdown().await;
+    Ok(())
+}
+
 enum CliAction {
     Version,
-    Serve(EndpointConfig),
+    ServeStdio(EndpointConfig),
+    ServeLinks(EndpointLinksConfig),
 }
 
 pub fn run_cli(args: impl IntoIterator<Item = String>) -> Result<(), EndpointError> {
@@ -227,12 +348,18 @@ pub fn run_cli(args: impl IntoIterator<Item = String>) -> Result<(), EndpointErr
             println!("dim-endpoint {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        CliAction::Serve(parsed) => {
+        CliAction::ServeStdio(parsed) => {
             let channel = open_stdio_channel()?;
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
             runtime.block_on(serve_channel(parsed, channel))
+        }
+        CliAction::ServeLinks(parsed) => {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(serve_links(parsed))
         }
     }
 }
@@ -252,8 +379,11 @@ fn parse_cli_action(args: impl IntoIterator<Item = String>) -> Result<CliAction,
 
     let mut stdio = false;
     let mut name: Option<String> = None;
+    let mut peer_id: Option<String> = None;
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut home: Option<PathBuf> = None;
+    let mut links_file: Option<PathBuf> = None;
+    let mut go_plugin_dirs: Vec<PathBuf> = Vec::new();
 
     let mut iter = collected.into_iter();
     while let Some(arg) = iter.next() {
@@ -264,6 +394,12 @@ fn parse_cli_action(args: impl IntoIterator<Item = String>) -> Result<CliAction,
                     .next()
                     .ok_or_else(|| EndpointError::InvalidArgs("missing value for --name".into()))?;
                 name = Some(value);
+            }
+            "--peer-id" => {
+                let value = iter.next().ok_or_else(|| {
+                    EndpointError::InvalidArgs("missing value for --peer-id".into())
+                })?;
+                peer_id = Some(value);
             }
             "--root" => {
                 let value = iter
@@ -277,6 +413,18 @@ fn parse_cli_action(args: impl IntoIterator<Item = String>) -> Result<CliAction,
                     .ok_or_else(|| EndpointError::InvalidArgs("missing value for --home".into()))?;
                 home = Some(PathBuf::from(value));
             }
+            "--links" => {
+                let value = iter.next().ok_or_else(|| {
+                    EndpointError::InvalidArgs("missing value for --links".into())
+                })?;
+                links_file = Some(PathBuf::from(value));
+            }
+            "--go-plugins" => {
+                let value = iter.next().ok_or_else(|| {
+                    EndpointError::InvalidArgs("missing value for --go-plugins".into())
+                })?;
+                go_plugin_dirs.push(PathBuf::from(value));
+            }
             other => {
                 return Err(EndpointError::InvalidArgs(format!(
                     "unknown endpoint option: {other}"
@@ -285,13 +433,61 @@ fn parse_cli_action(args: impl IntoIterator<Item = String>) -> Result<CliAction,
         }
     }
 
-    if !stdio {
+    if stdio && links_file.is_some() {
         return Err(EndpointError::InvalidArgs(
-            "specify --stdio transport mode".into(),
+            "--stdio and --links cannot be combined".into(),
+        ));
+    }
+    if !stdio && links_file.is_none() {
+        return Err(EndpointError::InvalidArgs(
+            "specify --stdio or --links transport mode".into(),
         ));
     }
     let name = name.ok_or_else(|| EndpointError::InvalidArgs("--name is required".into()))?;
-    Ok(CliAction::Serve(EndpointConfig::remote(name, roots, home)?))
+    let endpoint = EndpointConfig::remote(name, roots, home)?;
+    if stdio {
+        if peer_id.is_some() || !go_plugin_dirs.is_empty() {
+            return Err(EndpointError::InvalidArgs(
+                "--peer-id and --go-plugins require --links mode".into(),
+            ));
+        }
+        return Ok(CliAction::ServeStdio(endpoint));
+    }
+
+    let links_path = links_file.expect("links_file checked");
+    if let Some(home) = &endpoint.home {
+        let default_dir = home.join("plugins").join("go");
+        if !go_plugin_dirs.contains(&default_dir) {
+            go_plugin_dirs.push(default_dir);
+        }
+    }
+    if go_plugin_dirs.is_empty() {
+        return Err(EndpointError::InvalidArgs(
+            "--links requires at least one --go-plugins directory or --home".into(),
+        ));
+    }
+    if !links_path.is_file() {
+        return Err(EndpointError::InvalidArgs(format!(
+            "links config file does not exist: {}",
+            links_path.display()
+        )));
+    }
+    let link_rows = links::read_links_file(&links_path).map_err(EndpointError::InvalidArgs)?;
+    let project_dir = links_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| endpoint.home.clone())
+        .unwrap_or_else(|| endpoint.roots[0].clone());
+    let links_config = EndpointLinksConfig {
+        endpoint,
+        peer_id,
+        go_plugin_dirs,
+        link_rows,
+        project_dir,
+    };
+    let _ = links_config.peer_id()?;
+    Ok(CliAction::ServeLinks(links_config))
 }
 
 #[cfg(unix)]

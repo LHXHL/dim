@@ -2761,6 +2761,7 @@ pub struct HostPlatformPlugin {
     toolchain: Option<Key<ToolchainSourceHost>>,
     product_home: Option<PathBuf>,
     target: crate::environment::MountTarget,
+    plugin_name: String,
 }
 impl HostPlatformPlugin {
     pub fn new(names: &Names<'_>, config: HostPlatformConfig) -> rutis::Result<Self> {
@@ -2776,10 +2777,12 @@ impl HostPlatformPlugin {
             toolchain,
             product_home: None,
             target: crate::environment::MountTarget::Local,
+            plugin_name: "HostPlatform".into(),
         })
     }
 
     pub fn standalone(target: crate::environment::MountTarget, home: Option<PathBuf>) -> Self {
+        let plugin_name = target.plugin_name("HostPlatform");
         Self {
             config: HostPlatformConfig {
                 execution: Key::<ExecutionSettings>::of(),
@@ -2792,6 +2795,7 @@ impl HostPlatformPlugin {
             toolchain: None,
             product_home: None,
             target,
+            plugin_name,
         }
     }
 
@@ -2801,6 +2805,7 @@ impl HostPlatformPlugin {
     }
 
     pub fn with_mount_target(mut self, target: crate::environment::MountTarget) -> Self {
+        self.plugin_name = target.plugin_name("HostPlatform");
         self.target = target;
         self
     }
@@ -2810,7 +2815,7 @@ fn uses_storage(config: &HostPlatformConfig) -> bool {
 }
 impl DynPlugin for HostPlatformPlugin {
     fn name(&self) -> &str {
-        "HostPlatform"
+        &self.plugin_name
     }
     fn injects(&self) -> Vec<TypeKey> {
         self.storage

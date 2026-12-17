@@ -597,3 +597,75 @@ async fn standalone_binary_serves_stdio_with_and_without_endpoint_subcommand() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn links_cli_validation_and_file_persistence_round_trip() {
+    let dir = std::env::temp_dir().join(format!("dim-endpoint-links-cli-{}", Uuid::new_v4()));
+    let workspace = dir.join("workspace");
+    let go_dir = dir.join("go-plugins");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&go_dir).unwrap();
+
+    let links_path = dir.join("links.json");
+    let rows = vec![dim_endpoint::links::LinkRow {
+        id: "edge-ws".into(),
+        name: "go:link-websocket-listen".into(),
+        config: json!({ "address": "wss://127.0.0.1:9443/rutis" }),
+        enabled: true,
+    }];
+    dim_endpoint::links::write_links_file(&links_path, &rows).unwrap();
+    assert_eq!(
+        dim_endpoint::links::read_links_file(&links_path).unwrap(),
+        rows
+    );
+
+    let combined = dim_endpoint::run_cli([
+        "--stdio".into(),
+        "--links".into(),
+        links_path.to_string_lossy().into_owned(),
+        "--name".into(),
+        "edge".into(),
+        "--root".into(),
+        workspace.to_string_lossy().into_owned(),
+    ]);
+    assert!(
+        combined
+            .unwrap_err()
+            .to_string()
+            .contains("--stdio and --links cannot be combined")
+    );
+
+    let missing_links = dim_endpoint::run_cli([
+        "--links".into(),
+        dir.join("absent.json").to_string_lossy().into_owned(),
+        "--go-plugins".into(),
+        go_dir.to_string_lossy().into_owned(),
+        "--name".into(),
+        "edge".into(),
+        "--root".into(),
+        workspace.to_string_lossy().into_owned(),
+    ]);
+    assert!(
+        missing_links
+            .unwrap_err()
+            .to_string()
+            .contains("does not exist")
+    );
+
+    let missing_go_dir = dim_endpoint::run_cli([
+        "--links".into(),
+        links_path.to_string_lossy().into_owned(),
+        "--name".into(),
+        "edge".into(),
+        "--root".into(),
+        workspace.to_string_lossy().into_owned(),
+    ]);
+    assert!(
+        missing_go_dir
+            .unwrap_err()
+            .to_string()
+            .contains("--go-plugins")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

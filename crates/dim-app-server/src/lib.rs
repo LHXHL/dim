@@ -20,7 +20,7 @@ mod exec_shell_settings;
 mod execution_settings;
 pub mod grok_oauth;
 pub mod hooks_settings;
-pub mod link;
+pub mod links;
 mod managed_oauth;
 pub mod managed_provider;
 pub mod mcp;
@@ -142,6 +142,11 @@ pub struct ServerConfig {
     pub plugin_configs: BTreeMap<String, Value>,
     pub plugin_files: Option<PathBuf>,
     pub plugin_tools: bool,
+    pub peer_id: Option<String>,
+    pub expose_env: Option<String>,
+    pub go_plugin_dirs: Vec<PathBuf>,
+    pub links_file: Option<PathBuf>,
+    pub link_rows: Vec<links::LinkRow>,
     #[cfg(feature = "testing")]
     pub publication_hold: Option<Arc<PublicationHold>>,
     #[cfg(feature = "testing")]
@@ -188,6 +193,11 @@ impl Default for ServerConfig {
             plugin_configs: BTreeMap::new(),
             plugin_files: None,
             plugin_tools: true,
+            peer_id: None,
+            expose_env: None,
+            go_plugin_dirs: Vec::new(),
+            links_file: None,
+            link_rows: Vec::new(),
             #[cfg(feature = "testing")]
             publication_hold: None,
             #[cfg(feature = "testing")]
@@ -799,6 +809,25 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             "the idle unload grace period must be positive".into(),
         ));
     }
+    let expose_target = config
+        .expose_env
+        .as_deref()
+        .map(dim_agent_capabilities::environment::MountTarget::remote)
+        .transpose()
+        .map_err(|error| ServerError::Configuration(error.to_string()))?;
+    if expose_target.is_some() && !config.local_execution() {
+        return Err(ServerError::Configuration(
+            "--expose-env requires local execution".into(),
+        ));
+    }
+    let peer_name = config
+        .peer_id
+        .as_deref()
+        .or_else(|| expose_target.as_ref().map(|target| target.as_str()))
+        .unwrap_or("dim-daemon");
+    let peer = rutis_bridge::PeerId::new(peer_name).map_err(|error| {
+        ServerError::Configuration(format!("invalid peer id {peer_name:?}: {error}"))
+    })?;
     if config.file_roots.is_empty() {
         config
             .file_roots
@@ -934,6 +963,41 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         }
         None => None,
     };
+    let links_storage_path = config
+        .links_file
+        .clone()
+        .or_else(|| plugin_home.as_ref().map(|home| home.join("links.json")));
+    let mut initial_link_rows = match &links_storage_path {
+        Some(path) => links::read_links_file(path).map_err(ServerError::Configuration)?,
+        None => Vec::new(),
+    };
+    if !config.link_rows.is_empty() {
+        links::validate_link_rows(&config.link_rows).map_err(ServerError::Configuration)?;
+        for row in &config.link_rows {
+            match initial_link_rows
+                .iter_mut()
+                .find(|existing| existing.id == row.id)
+            {
+                Some(existing) => *existing = row.clone(),
+                None => initial_link_rows.push(row.clone()),
+            }
+        }
+    }
+    let mut go_dirs = config.go_plugin_dirs.clone();
+    if let Some(home) = &plugin_home {
+        let default_dir = home.join("plugins").join("go");
+        if !go_dirs.contains(&default_dir) {
+            go_dirs.push(default_dir);
+        }
+    }
+    let go_project_dir = plugin_home
+        .clone()
+        .or_else(|| {
+            links_storage_path
+                .as_ref()
+                .and_then(|path| path.parent().map(PathBuf::from))
+        })
+        .unwrap_or_else(|| config.file_roots[0].clone());
     let config = Arc::new(config);
     let assembly_progress = config.database_path.as_deref().map(|database| {
         Arc::new(storage::AssemblyProgress::new(
@@ -977,9 +1041,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         control: handle.clone(),
         armed: true,
     };
-    let peer = rutis_bridge::PeerId::new("dim-daemon").expect("a peer id");
     root.provide(rutis_bridge::LocalId(peer))
         .map_err(|error| ServerError::Runtime(error.into()))?;
+    let sessions_service_view = root.plugin(rutis_bridge::Session::service());
     root.provide(methods::reserved_for_sessions())
         .map_err(|error| ServerError::Runtime(error.into()))?;
     let mut builtins = Modules::new();
@@ -992,6 +1056,14 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         .register_shared(dim_agent_runtime::names::name_of::<
             dim_agent_capabilities::methods::ReservedMethods,
         >());
+    let go_resolver = links::go_resolver(&go_dirs, builder.catalog());
+    let go_runtimes =
+        rutis_loader::runtime::binary::BinaryRuntimes::<rutis_loader::runtime::go::Go>::new(
+            go_resolver.clone(),
+            go_project_dir,
+            links::go_spawner(),
+        );
+    let go_runtimes_handle = go_runtimes.handle();
     let mut rows = vec![register_part(
         &mut builtins,
         builder.catalog(),
@@ -1001,9 +1073,21 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     let mut files =
         dim_agent_capabilities::file_storage::FileStoragePlugin::new(config.file_roots.clone());
     if let Some(boundary) = &config.workspace_boundary {
+        let mut boundary = boundary.clone();
+        if expose_target.is_some() {
+            let home = config.platform_home.as_ref().unwrap_or(&boundary.home);
+            if home.is_absolute() {
+                let dim_dir = home.join(".dim");
+                for dir in [dim_dir.join("exec"), dim_dir.join("session-files")] {
+                    if !boundary.read_only_roots.contains(&dir) {
+                        boundary.read_only_roots.push(dir);
+                    }
+                }
+            }
+        }
         files = files
             .resolution_home(boundary.home.clone())
-            .workspace_boundary(boundary.clone());
+            .workspace_boundary(boundary);
     } else if let Some(home) = &config.platform_home {
         files = files.resolution_home(home.clone());
     }
@@ -1130,6 +1214,23 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             names,
         )?))
     })?);
+    {
+        let storage_path = links_storage_path.clone();
+        let initial_rows = initial_link_rows.clone();
+        let go_runtimes = Some(go_runtimes_handle.clone());
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(links::LinksPlugin::new(
+                    names,
+                    storage_path.clone(),
+                    initial_rows.clone(),
+                    go_runtimes.clone(),
+                )?))
+            },
+        )?);
+    }
     if builder.requires_part("WorkspaceTools") {
         let projects = execution_root.or(product_root).is_some();
         rows.push(register_part(
@@ -1348,6 +1449,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             .iter()
             .map(|root| root.to_string_lossy().into_owned())
             .collect();
+        let exposed_roots = local_roots.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -1358,6 +1460,20 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 )?))
             },
         )?);
+        if let Some(target) = &expose_target {
+            let target = target.clone();
+            rows.push(register_part(
+                &mut builtins,
+                builder.catalog(),
+                move |names| {
+                    Ok(Box::new(environment::ExposedEnvironmentPlugin::new(
+                        names,
+                        target.clone(),
+                        exposed_roots.clone(),
+                    )?))
+                },
+            )?);
+        }
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(exec_shell_settings::ExecShellSettingsPlugin::new(
                 names,
@@ -1661,7 +1777,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         let rows: Vec<_> = parts.runtimes().map(|foreign| foreign.row).collect();
         (sessions, snapshots, rows)
     });
-    let mut resolver = rutis_loader::Chain::new().with(builtins);
+    let mut resolver = rutis_loader::Chain::new()
+        .with(builtins)
+        .with_shared(go_resolver);
     if let Some((_, snapshots, _)) = &sessions {
         resolver = resolver
             .with(session_typescript::IsolatedNodeResolver)
@@ -1679,6 +1797,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         sessions.attach(&loader);
     }
     let loader_view = root.plugin(plugin);
+    let go_runtimes_view = root.plugin(go_runtimes);
     let processes = Processes {
         loader,
         view: loader_view,
@@ -1701,7 +1820,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             async {
                 wait_active(
                     &root,
-                    std::slice::from_ref(&processes.view),
+                    &[
+                        sessions_service_view.clone(),
+                        processes.view.clone(),
+                        go_runtimes_view.clone(),
+                    ],
                     config.startup_timeout,
                     &CancellationToken::new(),
                 )
@@ -1713,6 +1836,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 }
                 let layers = std::iter::once(assembly.clone())
                     .chain(plugin_layer.clone())
+                    .chain(std::iter::once(links::links_layer(&initial_link_rows)))
                     .collect();
                 let report = processes
                     .loader
@@ -1860,6 +1984,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         "sessionFiles",
         "settings",
         "ocrHelper",
+        links::RUTIS_SESSIONS_SERVICE,
     ] {
         catalog.register_shared(name);
     }

@@ -1,0 +1,1095 @@
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
+use dim_agent_capabilities::{
+    defaults,
+    environment::{MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM},
+    file_storage::ReadReply,
+    history::HistoryRenderer,
+    host::{HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream},
+    model_provider::ModelProviderPlugin,
+    workspace_tools::{FileToolBoundary, WorkspaceToolsConfig},
+};
+use dim_agent_runtime::{AgentBuilder, AgentConfig};
+use dim_agent_types::{ModelRequest, ToolMode};
+use dim_app_server::endpoint::{
+    EndpointConfig, EndpointLinksConfig, mount_endpoint_plugins, start_links,
+};
+use dim_app_server::environment::{EnvironmentError, ExecutionEnvironments};
+use dim_app_server::links::{LinkRow, read_links_file};
+use dim_app_server::{RunningServer, ServerConfig, serve};
+use rutis::Ctx;
+use rutis::host::{CtxHost, FiberState, FiberView};
+use rutis_bridge::channel::PeerId;
+use rutis_bridge::session::{Value as SessionValue, settle};
+use rutis_bridge::{LocalId, Session, memory};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+};
+use tokio_util::sync::CancellationToken;
+
+const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(label: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = PathBuf::from("/tmp").join(format!("dim-links-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self(dir.canonicalize().expect("canonicalize scratch dir"))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct IdleModel;
+
+impl ModelDriver for IdleModel {
+    fn invoke(
+        &self,
+        _: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let message_id = format!("done-{}", uuid::Uuid::new_v4());
+        let chunks = vec![
+            Ok(ModelChunk::MessageStart {
+                message_id: message_id.clone(),
+            }),
+            Ok(ModelChunk::Text("done".into())),
+            Ok(ModelChunk::TextEnd),
+            Ok(ModelChunk::MessageStop {
+                message_id,
+                reason: ModelStopReason::EndTurn,
+            }),
+        ];
+        Box::pin(async move { Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream) })
+    }
+}
+
+struct Client {
+    stream: BufReader<UnixStream>,
+    id: u64,
+}
+
+impl Client {
+    async fn connect(server: &RunningServer) -> Self {
+        let stream = UnixStream::connect(server.unix_path.as_ref().unwrap())
+            .await
+            .expect("connect unix socket");
+        let mut client = Self {
+            stream: BufReader::new(stream),
+            id: 0,
+        };
+        let hello = client
+            .rpc(
+                "hello",
+                json!({"protocolVersion": 4, "clientKind": "other"}),
+            )
+            .await;
+        assert!(hello.get("error").is_none(), "hello failed: {hello}");
+        client
+    }
+
+    async fn rpc(&mut self, method: &str, params: Value) -> Value {
+        self.id += 1;
+        let target_id = self.id;
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": target_id,
+            "method": method,
+            "params": params
+        });
+        self.stream
+            .get_mut()
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .expect("write rpc request");
+        let stream = &mut self.stream;
+        tokio::time::timeout(WAIT_TIMEOUT, async move {
+            loop {
+                let mut line = String::new();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                let message: Value = serde_json::from_str(&line).unwrap();
+                if message.get("id") == Some(&json!(target_id)) {
+                    return message;
+                }
+            }
+        })
+        .await
+        .expect("rpc timed out")
+    }
+}
+
+async fn wait_fiber_active(view: &FiberView) {
+    let mut states = view.watch();
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let snapshot = states.borrow_and_update().clone();
+        match snapshot.state {
+            FiberState::Active => return,
+            FiberState::Failed => panic!("fiber failed: {:?}", snapshot.error),
+            FiberState::Disposed => panic!("fiber disposed unexpectedly"),
+            _ => {}
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for fiber");
+        tokio::select! {
+            changed = states.changed() => {
+                changed.expect("watch closed");
+            }
+            _ = tokio::time::sleep(remaining) => panic!("timed out waiting for fiber"),
+        }
+    }
+}
+
+fn test_models() -> Arc<AimuxModels> {
+    Arc::new(
+        AimuxModels::from_config(
+            serde_json::from_value::<ModelConfigFile>(json!({
+                "defaultModel": {"providerId": "local", "modelId": "scripted"},
+                "providers": [{
+                    "id": "local",
+                    "kind": "openai-compatible",
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "models": [{
+                        "id": "scripted",
+                        "contextWindow": 128000,
+                        "maxOutputTokens": 4096,
+                        "config": {"maxTokens": 64}
+                    }]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+}
+
+async fn start_server(
+    base: &Path,
+    workspace: &Path,
+    customize: impl FnOnce(&mut ServerConfig),
+) -> RunningServer {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(base).unwrap();
+    std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(workspace).unwrap();
+    let user_home = base.join("user");
+    std::fs::create_dir_all(&user_home).unwrap();
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        ModelProviderPlugin::new,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: base.join("outputs"),
+        },
+        Default::default(),
+    );
+    defaults::mock_model_hosts_with_model(
+        &mut builder,
+        HistoryRenderer::default(),
+        Arc::new(IdleModel),
+    );
+    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::session_grants::install(&mut builder);
+    dim_agent_capabilities::file_access::install(&mut builder);
+    let mut config = ServerConfig {
+        unix_path: Some(base.join("server.sock")),
+        websocket_address: None,
+        target_home: Some(base.join("native")),
+        platform_home: Some(user_home),
+        file_roots: vec![workspace.to_path_buf()],
+        model_catalog: Some(test_models()),
+        session_defaults: dim_agent_runtime::SessionConfig {
+            tools: None,
+            ..Default::default()
+        },
+        tool_modes: vec![ToolMode::Normal],
+        startup_timeout: Duration::from_secs(30),
+        ..Default::default()
+    };
+    customize(&mut config);
+    serve(builder, config).await.expect("start app server")
+}
+
+fn process_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only probes process existence without delivering a signal.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+async fn wait_for_pid_file(path: &Path) -> i32 {
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<i32>()
+            && pid > 0
+        {
+            return pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pid file {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn wait_process_exited(pid: i32) {
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    while process_alive(pid) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for process {pid} to exit"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn never_cancel_callback() -> SessionValue {
+    let pending = SessionValue::future(std::future::pending::<
+        Result<SessionValue, rutis_bridge::session::Error>,
+    >());
+    SessionValue::callback(move |_| Ok(pending.clone()))
+}
+
+fn free_loopback_port() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+    listener.local_addr().expect("local addr").port()
+}
+
+#[tokio::test]
+async fn remote_app_server_expose_env_mounts_without_colliding_local() {
+    let scratch = ScratchDir::new("expose-env");
+    let a_base = scratch.path().join("app-a");
+    let b_base = scratch.path().join("app-b");
+    let a_work = a_base.join("workspace");
+    let b_work = b_base.join("workspace");
+    std::fs::create_dir_all(&a_work).unwrap();
+    std::fs::create_dir_all(&b_work).unwrap();
+    std::fs::write(a_work.join("marker.txt"), "from-app-a").unwrap();
+    std::fs::write(b_work.join("marker.txt"), "from-app-b").unwrap();
+
+    let server_a = start_server(&a_base, &a_work, |cfg| {
+        cfg.peer_id = Some("app-a".into());
+    })
+    .await;
+    let b_user_home = b_base.join("user");
+    std::fs::create_dir_all(&b_user_home).unwrap();
+    let b_work_canonical = b_work.canonicalize().unwrap();
+    let b_home_canonical = b_user_home.canonicalize().unwrap();
+    let server_b = start_server(&b_base, &b_work, |cfg| {
+        cfg.expose_env = Some("vps-b".into());
+        cfg.workspace_boundary = Some(FileToolBoundary {
+            workspace: b_work_canonical.clone(),
+            home: b_home_canonical.clone(),
+            write_roots: Vec::new(),
+            read_only_roots: Vec::new(),
+        });
+    })
+    .await;
+
+    let (ch_a, ch_b) = memory::pair();
+    let session_b = server_b.root().plugin(Session::new(ch_b));
+    let session_a = server_a.root().plugin(Session::new(ch_a));
+    wait_fiber_active(&session_a).await;
+    wait_fiber_active(&session_b).await;
+
+    let envs_a = server_a
+        .service::<ExecutionEnvironments>()
+        .expect("server A ExecutionEnvironments");
+    let envs_b = server_b
+        .service::<ExecutionEnvironments>()
+        .expect("server B ExecutionEnvironments");
+    let target_b = MountTarget::remote("vps-b").unwrap();
+    let snap_b = envs_a
+        .wait_target(
+            &target_b,
+            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            WAIT_TIMEOUT,
+        )
+        .await
+        .expect("vps-b mounted on server A");
+    assert_eq!(snap_b.manifest.as_ref().unwrap().target, "vps-b");
+
+    let mut client_a = Client::connect(&server_a).await;
+    let list_a = client_a.rpc("environments.list", json!({})).await;
+    assert!(list_a.get("error").is_none(), "{list_a}");
+    let targets_a: Vec<&str> = list_a["result"]["environments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["target"].as_str())
+        .collect();
+    assert!(
+        targets_a.contains(&"local") && targets_a.contains(&"vps-b"),
+        "server A environments: {list_a}"
+    );
+
+    let read_a_local: ReadReply = envs_a
+        .call(
+            &MountTarget::Local,
+            SERVICE_FS_HOST,
+            "read",
+            (json!({ "path": a_work.join("marker.txt").to_string_lossy() }),),
+        )
+        .await
+        .expect("read server A local marker");
+    assert_eq!(
+        String::from_utf8(read_a_local.data.unwrap().decode().unwrap()).unwrap(),
+        "from-app-a"
+    );
+
+    let read_a_remote: ReadReply = envs_a
+        .call(
+            &target_b,
+            SERVICE_FS_HOST,
+            "read",
+            (json!({ "path": b_work.join("marker.txt").to_string_lossy() }),),
+        )
+        .await
+        .expect("read server B exposed marker from A");
+    assert_eq!(
+        String::from_utf8(read_a_remote.data.unwrap().decode().unwrap()).unwrap(),
+        "from-app-b"
+    );
+
+    let read_b_local: ReadReply = envs_b
+        .call(
+            &MountTarget::Local,
+            SERVICE_FS_HOST,
+            "read",
+            (json!({ "path": b_work.join("marker.txt").to_string_lossy() }),),
+        )
+        .await
+        .expect("server B own local env stays intact");
+    assert_eq!(
+        String::from_utf8(read_b_local.data.unwrap().decode().unwrap()).unwrap(),
+        "from-app-b"
+    );
+
+    let staged_dir = b_home_canonical.join(".dim").join("exec");
+    std::fs::create_dir_all(&staged_dir).unwrap();
+    let staged_file = staged_dir.join("out.txt");
+    std::fs::write(&staged_file, "exec-output-from-b").unwrap();
+    let staged_read: Value = envs_a
+        .call(
+            &target_b,
+            SERVICE_FS_HOST,
+            "workspaceRead",
+            (json!({
+                "cwd": b_work_canonical.to_string_lossy(),
+                "input": { "path": staged_file.to_string_lossy() },
+                "boundary": null
+            }),),
+        )
+        .await
+        .expect("exposed app-server boundary must allow reading .dim/exec");
+    assert!(
+        staged_read.to_string().contains("exec-output-from-b"),
+        "{staged_read}"
+    );
+
+    let _ = session_a.dispose().await;
+    let _ = session_b.dispose().await;
+    envs_a
+        .wait_removed(&target_b, WAIT_TIMEOUT)
+        .await
+        .expect("vps-b removed after disconnect");
+    assert!(envs_a.is_online(&MountTarget::Local));
+    assert!(envs_b.is_online(&MountTarget::Local));
+
+    server_a.shutdown();
+    server_b.shutdown();
+    server_a.join().await.unwrap();
+    server_b.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_preserves_remote_process_and_reconnect_can_stop_it_while_shutdown_kills_it() {
+    let scratch = ScratchDir::new("disconnect-proc");
+    let a_base = scratch.path().join("app-a");
+    let a_work = a_base.join("workspace");
+    let ep_a_dir = scratch.path().join("ep-a");
+    let ep_b_dir = scratch.path().join("ep-b");
+    std::fs::create_dir_all(&ep_a_dir).unwrap();
+    std::fs::create_dir_all(&ep_b_dir).unwrap();
+    std::fs::write(ep_b_dir.join("marker.txt"), "healthy-b").unwrap();
+
+    let server_a = start_server(&a_base, &a_work, |cfg| {
+        cfg.peer_id = Some("app-a".into());
+    })
+    .await;
+    let envs = server_a
+        .service::<ExecutionEnvironments>()
+        .expect("ExecutionEnvironments");
+
+    let ep_a_root = Ctx::root().unwrap();
+    ep_a_root
+        .provide(LocalId(PeerId::new("worker-a").unwrap()))
+        .unwrap();
+    let mounted_a = mount_endpoint_plugins(
+        &ep_a_root,
+        &EndpointConfig::remote("worker-a", vec![ep_a_dir.clone()], Some(ep_a_dir.clone()))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let ep_b_root = Ctx::root().unwrap();
+    ep_b_root
+        .provide(LocalId(PeerId::new("worker-b").unwrap()))
+        .unwrap();
+    let mounted_b = mount_endpoint_plugins(
+        &ep_b_root,
+        &EndpointConfig::remote("worker-b", vec![ep_b_dir.clone()], Some(ep_b_dir.clone()))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let (ch_a_server, ch_a_ep) = memory::pair();
+    let ep_a_session = ep_a_root.plugin(Session::new(ch_a_ep));
+    let server_a_session_a = server_a.root().plugin(Session::new(ch_a_server));
+    wait_fiber_active(&server_a_session_a).await;
+    wait_fiber_active(&ep_a_session).await;
+
+    let (ch_b_server, ch_b_ep) = memory::pair();
+    let ep_b_session = ep_b_root.plugin(Session::new(ch_b_ep));
+    let server_a_session_b = server_a.root().plugin(Session::new(ch_b_server));
+    wait_fiber_active(&server_a_session_b).await;
+    wait_fiber_active(&ep_b_session).await;
+
+    let target_a = MountTarget::remote("worker-a").unwrap();
+    let target_b = MountTarget::remote("worker-b").unwrap();
+    envs.wait_target(
+        &target_a,
+        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    envs.wait_target(
+        &target_b,
+        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    let out_dir = ep_a_dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let pid1_file = ep_a_dir.join("pid1.txt");
+    let platform_a = envs.resolve(&target_a, SERVICE_HOST_PLATFORM).unwrap();
+    let spawn1 = settle(
+        platform_a
+            .invoke(
+                "spawn",
+                SessionValue::List(vec![
+                    json!({
+                        "taskId": "survive-disconnect",
+                        "command": format!("echo $$ > {} && exec sleep 30", pid1_file.display()),
+                        "cwd": ep_a_dir.to_string_lossy(),
+                        "workspace": ep_a_dir.to_string_lossy(),
+                        "roots": [],
+                        "outputDir": out_dir.to_string_lossy(),
+                        "timeoutMs": 30000
+                    })
+                    .into(),
+                    never_cancel_callback(),
+                ]),
+            )
+            .expect("spawn task 1"),
+    )
+    .await
+    .expect("spawn task 1 reply");
+    assert_eq!(spawn1.json().unwrap()["taskId"], "survive-disconnect");
+    let pid1 = wait_for_pid_file(&pid1_file).await;
+    assert!(process_alive(pid1), "task 1 pid {pid1} must be running");
+
+    let _ = server_a_session_a.dispose().await;
+    let _ = ep_a_session.dispose().await;
+    envs.wait_removed(&target_a, WAIT_TIMEOUT)
+        .await
+        .expect("worker-a removed on disconnect");
+
+    let offline = envs
+        .call::<Value>(&target_a, SERVICE_HOST_PLATFORM, "info", ())
+        .await;
+    assert!(
+        matches!(offline, Err(EnvironmentError::TargetNotMounted { .. })),
+        "offline call must fail cleanly: {offline:?}"
+    );
+
+    let read_b: ReadReply = envs
+        .call(
+            &target_b,
+            SERVICE_FS_HOST,
+            "read",
+            (json!({ "path": ep_b_dir.join("marker.txt").to_string_lossy() }),),
+        )
+        .await
+        .expect("worker-b must remain healthy when worker-a disconnects");
+    assert_eq!(
+        String::from_utf8(read_b.data.unwrap().decode().unwrap()).unwrap(),
+        "healthy-b"
+    );
+    assert!(
+        process_alive(pid1),
+        "disconnect must preserve remote process pid {pid1}"
+    );
+
+    let (ch_a_server2, ch_a_ep2) = memory::pair();
+    let ep_a_session2 = ep_a_root.plugin(Session::new(ch_a_ep2));
+    let server_a_session_a2 = server_a.root().plugin(Session::new(ch_a_server2));
+    wait_fiber_active(&server_a_session_a2).await;
+    wait_fiber_active(&ep_a_session2).await;
+    envs.wait_target(
+        &target_a,
+        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        WAIT_TIMEOUT,
+    )
+    .await
+    .expect("worker-a reconnected");
+
+    envs.call::<()>(
+        &target_a,
+        SERVICE_HOST_PLATFORM,
+        "kill",
+        (json!({ "taskId": "survive-disconnect" }),),
+    )
+    .await
+    .expect("kill preserved task after reconnect");
+    wait_process_exited(pid1).await;
+
+    let pid2_file = ep_a_dir.join("pid2.txt");
+    let platform_a2 = envs.resolve(&target_a, SERVICE_HOST_PLATFORM).unwrap();
+    let _ = settle(
+        platform_a2
+            .invoke(
+                "spawn",
+                SessionValue::List(vec![
+                    json!({
+                        "taskId": "killed-on-shutdown",
+                        "command": format!("echo $$ > {} && exec sleep 30", pid2_file.display()),
+                        "cwd": ep_a_dir.to_string_lossy(),
+                        "workspace": ep_a_dir.to_string_lossy(),
+                        "roots": [],
+                        "outputDir": out_dir.to_string_lossy(),
+                        "timeoutMs": 30000
+                    })
+                    .into(),
+                    never_cancel_callback(),
+                ]),
+            )
+            .expect("spawn task 2"),
+    )
+    .await
+    .expect("spawn task 2 reply");
+    let pid2 = wait_for_pid_file(&pid2_file).await;
+    assert!(process_alive(pid2), "task 2 pid {pid2} must be running");
+
+    let _ = server_a_session_a2.dispose().await;
+    let _ = ep_a_session2.dispose().await;
+    mounted_a.dispose().await;
+    let _ = ep_a_root.shutdown().await;
+    wait_process_exited(pid2).await;
+
+    let _ = server_a_session_b.dispose().await;
+    let _ = ep_b_session.dispose().await;
+    mounted_b.dispose().await;
+    let _ = ep_b_root.shutdown().await;
+    server_a.shutdown();
+    server_a.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn links_management_rpc_persists_validates_and_survives_restart() {
+    let scratch = ScratchDir::new("links-rpc");
+    let base = scratch.path().join("app");
+    let work = base.join("workspace");
+    let links_path = scratch.path().join("links.json");
+    let go_dir = scratch.path().join("go-plugins");
+    std::fs::create_dir_all(&go_dir).unwrap();
+
+    let server = start_server(&base, &work, |cfg| {
+        cfg.links_file = Some(links_path.clone());
+        cfg.go_plugin_dirs = vec![go_dir.clone()];
+    })
+    .await;
+    let mut client = Client::connect(&server).await;
+
+    let initial = client.rpc("environments.links.list", json!({})).await;
+    assert!(initial.get("error").is_none(), "{initial}");
+    assert_eq!(initial["result"]["links"], json!([]));
+
+    let invalid = client
+        .rpc(
+            "environments.links.set",
+            json!({
+                "id": "../escape",
+                "name": "go:link-websocket-dial",
+                "config": {},
+                "enabled": false
+            }),
+        )
+        .await;
+    assert!(
+        invalid.get("error").is_some(),
+        "invalid link id must be rejected: {invalid}"
+    );
+    assert!(!links_path.exists());
+
+    let disabled = client
+        .rpc(
+            "environments.links.set",
+            json!({
+                "id": "vps-ws",
+                "name": "go:link-websocket-dial",
+                "config": { "address": "wss://127.0.0.1:9443/rutis", "tokenFile": "/tmp/tok" },
+                "enabled": false
+            }),
+        )
+        .await;
+    assert!(disabled.get("error").is_none(), "{disabled}");
+    assert_eq!(disabled["result"]["state"], "disabled");
+
+    let unresolved = client
+        .rpc(
+            "environments.links.set",
+            json!({
+                "id": "vps-ws",
+                "name": "go:link-websocket-dial",
+                "config": { "address": "wss://127.0.0.1:9443/rutis", "tokenFile": "/tmp/tok" },
+                "enabled": true
+            }),
+        )
+        .await;
+    assert!(unresolved.get("error").is_none(), "{unresolved}");
+    assert_eq!(unresolved["result"]["state"], "unresolved");
+    assert!(unresolved["result"]["error"].is_string());
+
+    let persisted = read_links_file(&links_path).unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].id, "vps-ws");
+    assert!(persisted[0].enabled);
+
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&links_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "links.json must be written with mode 0600");
+    }
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let restarted = start_server(&base, &work, |cfg| {
+        cfg.links_file = Some(links_path.clone());
+        cfg.go_plugin_dirs = vec![go_dir.clone()];
+    })
+    .await;
+    let mut client2 = Client::connect(&restarted).await;
+    let after_restart = client2.rpc("environments.links.list", json!({})).await;
+    assert!(after_restart.get("error").is_none(), "{after_restart}");
+    assert_eq!(
+        after_restart["result"]["links"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(after_restart["result"]["links"][0]["id"], "vps-ws");
+    assert_eq!(after_restart["result"]["links"][0]["state"], "unresolved");
+
+    let removed = client2
+        .rpc("environments.links.remove", json!({ "id": "vps-ws" }))
+        .await;
+    assert!(removed.get("error").is_none(), "{removed}");
+    assert_eq!(removed["result"]["removed"], true);
+    assert!(read_links_file(&links_path).unwrap().is_empty());
+
+    let missing = client2
+        .rpc("environments.links.remove", json!({ "id": "vps-ws" }))
+        .await;
+    assert!(missing.get("error").is_some(), "{missing}");
+
+    drop(client2);
+    restarted.shutdown();
+    restarted.join().await.unwrap();
+}
+
+fn prepare_link_websocket_binary(dest: &Path) -> Option<PathBuf> {
+    if let Ok(existing) = std::env::var("DIM_TEST_LINK_WEBSOCKET_BIN") {
+        let path = PathBuf::from(existing);
+        if path.is_file() {
+            std::fs::copy(&path, dest).expect("copy DIM_TEST_LINK_WEBSOCKET_BIN");
+            return Some(dest.to_path_buf());
+        }
+    }
+    let go_ok = std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !go_ok {
+        return None;
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.parent()?.parent()?;
+    let rutis_network = workspace_root.parent()?.join("rutis-network");
+    if !rutis_network.join(".git").exists() {
+        return None;
+    }
+    let has_origin_main = std::process::Command::new("git")
+        .args([
+            "-C",
+            rutis_network.to_str()?,
+            "rev-parse",
+            "--verify",
+            "origin/main",
+        ])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    let git_ref = if has_origin_main {
+        "origin/main"
+    } else {
+        "HEAD"
+    };
+
+    let build_root = dest.parent()?.join("rutis-network-src");
+    std::fs::create_dir_all(&build_root).ok()?;
+    let archive = std::process::Command::new("git")
+        .args([
+            "-C",
+            rutis_network.to_str()?,
+            "archive",
+            "--format=tar",
+            git_ref,
+        ])
+        .output()
+        .ok()?;
+    if !archive.status.success() {
+        return None;
+    }
+    let mut tar = std::process::Command::new("tar")
+        .args(["-xf", "-", "-C", build_root.to_str()?])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    {
+        use std::io::Write;
+        tar.stdin.as_mut()?.write_all(&archive.stdout).ok()?;
+    }
+    if !tar.wait().ok()?.success() {
+        return None;
+    }
+    let ws_dir = build_root.join("link").join("websocket");
+    if !ws_dir.join("go.mod").is_file() {
+        return None;
+    }
+    let built = std::process::Command::new("go")
+        .current_dir(&ws_dir)
+        .args(["build", "-o", dest.to_str()?, "./cmd/link-websocket"])
+        .output()
+        .ok()?;
+    if !built.status.success() {
+        panic!(
+            "failed to build rutis-network link-websocket: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+    }
+    Some(dest.to_path_buf())
+}
+
+#[tokio::test]
+async fn real_rutis_network_link_websocket_connects_endpoint_and_remote_app_server() {
+    let scratch = ScratchDir::new("real-ws-link");
+    let go_plugins = scratch.path().join("go-plugins");
+    std::fs::create_dir_all(&go_plugins).unwrap();
+    let binary_path = go_plugins.join("link-websocket");
+    if prepare_link_websocket_binary(&binary_path).is_none() {
+        eprintln!(
+            "skipping real_rutis_network_link_websocket_connects_endpoint_and_remote_app_server: \
+             set DIM_TEST_LINK_WEBSOCKET_BIN or provide Go + sibling ../rutis-network"
+        );
+        return;
+    }
+
+    let tls_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("websocket_link_tls");
+    let ca_pem = tls_dir.join("ca.pem").canonicalize().unwrap();
+    let server_pem = tls_dir.join("server.pem").canonicalize().unwrap();
+    let server_key = tls_dir.join("server-key.pem").canonicalize().unwrap();
+    let token_file = scratch.path().join("shared.token");
+    std::fs::write(&token_file, "dim-rutis-network-test-token-123456\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let ep_port = free_loopback_port();
+    let app_b_port = free_loopback_port();
+    let ep_addr = format!("wss://127.0.0.1:{ep_port}/rutis");
+    let app_b_addr = format!("wss://127.0.0.1:{app_b_port}/rutis");
+
+    let ep_dir = scratch.path().join("edge-ep");
+    std::fs::create_dir_all(&ep_dir).unwrap();
+    std::fs::write(ep_dir.join("marker.txt"), "from-real-ws-endpoint").unwrap();
+    let endpoint = start_links(EndpointLinksConfig {
+        endpoint: EndpointConfig::remote("edge-ep", vec![ep_dir.clone()], Some(ep_dir.clone()))
+            .unwrap(),
+        peer_id: Some("edge-ep".into()),
+        go_plugin_dirs: vec![go_plugins.clone()],
+        link_rows: vec![LinkRow {
+            id: "listen-a".into(),
+            name: "go:link-websocket-listen".into(),
+            config: json!({
+                "address": ep_addr,
+                "cert": server_pem.to_string_lossy(),
+                "key": server_key.to_string_lossy(),
+                "tokenFile": token_file.to_string_lossy(),
+            }),
+            enabled: true,
+        }],
+        project_dir: ep_dir.clone(),
+    })
+    .await
+    .expect("start dim-endpoint with real link-websocket-listen");
+
+    let b_base = scratch.path().join("app-b");
+    let b_work = b_base.join("workspace");
+    std::fs::create_dir_all(&b_work).unwrap();
+    std::fs::write(b_work.join("marker.txt"), "from-real-ws-app-b").unwrap();
+    let server_b = start_server(&b_base, &b_work, |cfg| {
+        cfg.expose_env = Some("app-b".into());
+        cfg.go_plugin_dirs = vec![go_plugins.clone()];
+        cfg.link_rows = vec![LinkRow {
+            id: "listen-a".into(),
+            name: "go:link-websocket-listen".into(),
+            config: json!({
+                "address": app_b_addr,
+                "cert": server_pem.to_string_lossy(),
+                "key": server_key.to_string_lossy(),
+                "tokenFile": token_file.to_string_lossy(),
+            }),
+            enabled: true,
+        }];
+    })
+    .await;
+
+    let a_base = scratch.path().join("app-a");
+    let a_work = a_base.join("workspace");
+    std::fs::create_dir_all(&a_work).unwrap();
+    std::fs::write(a_work.join("marker.txt"), "from-real-ws-app-a").unwrap();
+    let server_a = start_server(&a_base, &a_work, |cfg| {
+        cfg.peer_id = Some("app-a".into());
+        cfg.go_plugin_dirs = vec![go_plugins.clone()];
+    })
+    .await;
+
+    let mut client_a = Client::connect(&server_a).await;
+    for (id, address) in [("to-edge-ep", &ep_addr), ("to-app-b", &app_b_addr)] {
+        let added = client_a
+            .rpc(
+                "environments.links.set",
+                json!({
+                    "id": id,
+                    "name": "go:link-websocket-dial",
+                    "config": {
+                        "address": address,
+                        "ca": ca_pem.to_string_lossy(),
+                        "tokenFile": token_file.to_string_lossy(),
+                    },
+                    "enabled": true
+                }),
+            )
+            .await;
+        assert!(added.get("error").is_none(), "add link {id}: {added}");
+    }
+
+    let envs_a = server_a
+        .service::<ExecutionEnvironments>()
+        .expect("server A ExecutionEnvironments");
+    let target_ep = MountTarget::remote("edge-ep").unwrap();
+    let target_b = MountTarget::remote("app-b").unwrap();
+
+    envs_a
+        .wait_target(
+            &target_ep,
+            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            WAIT_TIMEOUT,
+        )
+        .await
+        .expect("edge-ep mounted over real link-websocket");
+    envs_a
+        .wait_target(
+            &target_b,
+            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            WAIT_TIMEOUT,
+        )
+        .await
+        .expect("app-b mounted over real link-websocket");
+
+    let links_status = client_a.rpc("environments.links.list", json!({})).await;
+    assert!(links_status.get("error").is_none(), "{links_status}");
+    assert!(
+        links_status["result"]["goRuntimes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rt| rt["name"] == "go-link-websocket" && rt["state"] == "running"),
+        "expected go-link-websocket running: {links_status}"
+    );
+
+    for (target, file, expected) in [
+        (
+            &MountTarget::Local,
+            a_work.join("marker.txt"),
+            "from-real-ws-app-a",
+        ),
+        (
+            &target_ep,
+            ep_dir.join("marker.txt"),
+            "from-real-ws-endpoint",
+        ),
+        (&target_b, b_work.join("marker.txt"), "from-real-ws-app-b"),
+    ] {
+        let read: ReadReply = envs_a
+            .call(
+                target,
+                SERVICE_FS_HOST,
+                "read",
+                (json!({ "path": file.to_string_lossy() }),),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("read on {target}: {error}"));
+        assert_eq!(
+            String::from_utf8(read.data.unwrap().decode().unwrap()).unwrap(),
+            expected
+        );
+    }
+
+    let out_dir = ep_dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let pid_file = ep_dir.join("ws-proc.pid");
+    let platform_ep = envs_a.resolve(&target_ep, SERVICE_HOST_PLATFORM).unwrap();
+    let _ = settle(
+        platform_ep
+            .invoke(
+                "spawn",
+                SessionValue::List(vec![
+                    json!({
+                        "taskId": "ws-survive",
+                        "command": format!("echo $$ > {} && exec sleep 30", pid_file.display()),
+                        "cwd": ep_dir.to_string_lossy(),
+                        "workspace": ep_dir.to_string_lossy(),
+                        "roots": [],
+                        "outputDir": out_dir.to_string_lossy(),
+                        "timeoutMs": 30000
+                    })
+                    .into(),
+                    never_cancel_callback(),
+                ]),
+            )
+            .expect("spawn over real ws"),
+    )
+    .await
+    .expect("spawn over real ws reply");
+    let pid = wait_for_pid_file(&pid_file).await;
+    assert!(process_alive(pid));
+
+    let removed = client_a
+        .rpc("environments.links.remove", json!({ "id": "to-edge-ep" }))
+        .await;
+    assert!(removed.get("error").is_none(), "{removed}");
+    envs_a
+        .wait_removed(&target_ep, WAIT_TIMEOUT)
+        .await
+        .expect("edge-ep offline after link removal");
+    assert!(envs_a.is_online(&target_b), "app-b must stay online");
+    assert!(
+        process_alive(pid),
+        "process {pid} on edge-ep must survive WSS link removal"
+    );
+
+    let readded = client_a
+        .rpc(
+            "environments.links.set",
+            json!({
+                "id": "to-edge-ep",
+                "name": "go:link-websocket-dial",
+                "config": {
+                    "address": ep_addr,
+                    "ca": ca_pem.to_string_lossy(),
+                    "tokenFile": token_file.to_string_lossy(),
+                },
+                "enabled": true
+            }),
+        )
+        .await;
+    assert!(readded.get("error").is_none(), "{readded}");
+    if let Err(error) = envs_a
+        .wait_target(
+            &target_ep,
+            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            WAIT_TIMEOUT,
+        )
+        .await
+    {
+        let links_after = client_a.rpc("environments.links.list", json!({})).await;
+        let envs_list = envs_a.list().await;
+        let ep_plugins: Vec<_> = endpoint
+            .root()
+            .diagnostics()
+            .plugins
+            .into_iter()
+            .map(|p| format!("{}:{:?}({:?})", p.name, p.state, p.error))
+            .collect();
+        let a_plugins: Vec<_> = server_a
+            .diagnostics()
+            .plugins
+            .into_iter()
+            .filter(|p| {
+                p.name.contains("edge-ep") || p.name.contains("link") || p.name.contains("session")
+            })
+            .map(|p| format!("{}:{:?}({:?})", p.name, p.state, p.error))
+            .collect();
+        panic!(
+            "edge-ep reconnected over real link-websocket: {error:?}\nlinks_after={links_after}\nenvs_list={envs_list:?}\nep_plugins={ep_plugins:?}\na_plugins={a_plugins:?}"
+        );
+    }
+
+    envs_a
+        .call::<()>(
+            &target_ep,
+            SERVICE_HOST_PLATFORM,
+            "kill",
+            (json!({ "taskId": "ws-survive" }),),
+        )
+        .await
+        .expect("kill surviving task over reconnected WSS");
+    wait_process_exited(pid).await;
+
+    drop(client_a);
+    server_a.shutdown();
+    server_b.shutdown();
+    server_a.join().await.unwrap();
+    server_b.join().await.unwrap();
+    endpoint.shutdown().await;
+}

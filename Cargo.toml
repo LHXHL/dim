@@ -15,7 +15,7 @@ allow_attributes_without_reason = "warn"
 
 [workspace.dependencies]
 rutis = "0.25.0"
-rutis-loader = { version = "0.25.0", features = ["node"] }
+rutis-loader = { version = "0.25.0", features = ["node", "go"] }
 rutis-bridge = "0.25.0"
 rutis-link-e2b = "0.1.0"
 schemars = "1"

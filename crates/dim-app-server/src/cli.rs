@@ -448,9 +448,24 @@ pub fn run_with(
                     args.next().ok_or("--python requires a path")?,
                 ))
             }
+            "--peer-id" => {
+                config.peer_id = Some(args.next().ok_or("--peer-id requires an id")?);
+            }
+            "--expose-env" => {
+                config.expose_env = Some(args.next().ok_or("--expose-env requires a target name")?);
+            }
+            "--go-plugins" => {
+                config.go_plugin_dirs.push(PathBuf::from(
+                    args.next().ok_or("--go-plugins requires a directory")?,
+                ));
+            }
+            "--links" => {
+                config.links_file =
+                    Some(PathBuf::from(args.next().ok_or("--links requires a path")?));
+            }
             "--help" => {
                 println!(
-                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
+                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--peer-id ID] [--expose-env NAME] [--go-plugins DIR] [--links FILE] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
                      dim-app-server --import-postgres --database PATH\n\
                      dim-app-server --export-timeline SESSION_ID --database PATH\n\
                      dim-app-server --vacuum --database PATH\n\

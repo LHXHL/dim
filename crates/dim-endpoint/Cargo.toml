@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Lightweight Dim execution endpoint exposing fsHost, hostPlatform, and envManifest over Rutis stdio"
+description = "Lightweight Dim execution endpoint exposing fsHost, hostPlatform, and envManifest over Rutis transports"
 
 [[bin]]
 name = "dim-endpoint"
@@ -15,10 +15,12 @@ path = "src/main.rs"
 dim-agent-capabilities.workspace = true
 rutis.workspace = true
 rutis-bridge.workspace = true
+rutis-loader.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
