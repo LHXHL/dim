@@ -92,31 +92,17 @@ async fn read(
             None => None,
         };
         let config = session.config();
-        let system = &config.system_prompt;
-        let record = fingerprint
+        if let Some(record) = fingerprint
             .as_deref()
             .and_then(|value| serde_json::from_str::<Fingerprint>(value).ok())
-            .filter(|record| record.entry == "session.create");
-        match record {
-            Some(record) if record.append_system_prompt_sha256.is_none() => {
+            .filter(|record| record.entry == "session.create")
+        {
+            if record.append_system_prompt_sha256.is_none() {
                 state.verify_creation(config, None).map_err(runtime_error)?;
-            }
-            Some(record) => {
-                if let Some(append) = verified_suffix(system, &record, previous) {
-                    state
-                        .verify_creation(config, Some(append))
-                        .map_err(runtime_error)?;
-                }
-            }
-            None if system.is_empty() => {
-                state.verify_creation(config, None).map_err(runtime_error)?
-            }
-            None => {
-                if let Some(append) = previous.filter(|value| !value.is_empty()) {
-                    state
-                        .verify_creation(config, Some(append))
-                        .map_err(runtime_error)?;
-                }
+            } else if let Some(append) = verified_suffix(&config.system_prompt, &record, previous) {
+                state
+                    .verify_creation(config, Some(append))
+                    .map_err(runtime_error)?;
             }
         }
     }

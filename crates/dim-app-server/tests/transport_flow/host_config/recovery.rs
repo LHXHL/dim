@@ -274,6 +274,78 @@ pub(super) async fn old_creation(
     }
 }
 
+async fn reject_unverified_prompt(
+    client: &mut Client,
+    model: &Recorder,
+    id: &str,
+    system: &str,
+    candidates: &[&str],
+) {
+    let params = json!({"sessionId":id});
+    let initial = client.rpc(GET, params.clone()).await;
+    assert_eq!(initial["result"], json!({"version":0,"tools":["glob"]}));
+    let turn = async |client: &mut Client, text: &str| {
+        let count = model.requests.lock().unwrap().len();
+        deletion::turn(client, id, text).await;
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), count + 1);
+        requests[count].clone()
+    };
+    let original = turn(client, "before the rejected change").await;
+    assert!(matches!(
+        original.system.as_deref(),
+        Some(dim_agent_types::SystemPrompt::Text(text)) if text.contains(system)
+    ));
+    for previous in candidates {
+        for replacement in ["NEW_HOST", ""] {
+            let result = client
+                .rpc(
+                    UPDATE,
+                    json!({
+                        "sessionId":id,"expectedVersion":0,"tools":["read"],
+                        "previousAppendSystemPrompt":previous,"appendSystemPrompt":replacement
+                    }),
+                )
+                .await;
+            assert_eq!(
+                result["error"]["code"], -32602,
+                "previous={previous:?}, replacement={replacement:?}, {result}"
+            );
+            assert_eq!(
+                client.rpc(GET, params.clone()).await["result"],
+                initial["result"]
+            );
+            let request = turn(client, "after the rejected change").await;
+            assert_eq!(request.system, original.system);
+            assert_eq!(request.tools, original.tools);
+        }
+    }
+    let tools = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"tools":["read"]}),
+        )
+        .await;
+    assert_ok(&tools);
+    assert!(tools["result"]["version"].as_u64().unwrap() > 0);
+    assert_eq!(tools["result"]["tools"], json!(["read"]));
+    assert!(tools["result"].get("appendSystemPrompt").is_none());
+    let rejected = client
+        .rpc(
+            UPDATE,
+            json!({
+                "sessionId":id,"expectedVersion":tools["result"]["version"],
+                "previousAppendSystemPrompt":candidates.last().unwrap(),"appendSystemPrompt":""
+            }),
+        )
+        .await;
+    assert_eq!(rejected["error"]["code"], -32602);
+    assert_eq!(client.rpc(GET, params).await["result"], tools["result"]);
+    let request = turn(client, "after changing only tools").await;
+    assert_eq!(request.system, original.system);
+    assert_eq!(request.tools.as_ref().unwrap()[0].name, "read");
+}
+
 async fn legacy_sessions(postgres: Option<PathBuf>) {
     let home = private_temp_dir("dh-");
     let (server, mut client, _) = product(home.path(), postgres.clone()).await;
@@ -287,6 +359,7 @@ async fn legacy_sessions(postgres: Option<PathBuf>) {
         ("BASE_HOST", Some(original), true, false),
         ("BASE_HOST", Some(original), true, true),
         ("BASE_HOST", None, true, false),
+        ("BASE_HOST\n\nBASE_TAIL", None, false, false),
         ("", None, false, false),
         ("", Some(original), true, false),
         (&long, Some("end"), true, false),
@@ -318,7 +391,7 @@ async fn legacy_sessions(postgres: Option<PathBuf>) {
                 .keys()
                 .any(|(source, _)| source == "dim/host-append")
         );
-        if append.is_some() {
+        if !system.is_empty() {
             assert!(
                 snapshot
                     .entries
@@ -326,12 +399,12 @@ async fn legacy_sessions(postgres: Option<PathBuf>) {
                     .any(|entry| entry.source == "dim/session" && entry.body == system)
             );
         }
-        sessions.push(id);
+        sessions.push((id, system));
     }
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
-    for (id, (base, append, _, missing)) in sessions.iter().zip(cases) {
+    for ((id, _), (base, append, _, missing)) in sessions.iter().zip(cases) {
         old_creation(
             home.path(),
             postgres.as_deref(),
@@ -343,39 +416,30 @@ async fn legacy_sessions(postgres: Option<PathBuf>) {
         .await;
     }
     let (server, mut client, model) = product(home.path(), postgres.clone()).await;
-    for (id, (base, append, keyed, missing)) in sessions.iter().zip(cases) {
-        let params = json!({"sessionId":id});
-        let initial = client.rpc(GET, params.clone()).await;
-        assert_ok(&initial);
+    for ((id, system), (base, append, keyed, missing)) in sessions.iter().zip(cases) {
         let mut patch = json!({"sessionId":id,"expectedVersion":0,"tools":["read"],
             "appendSystemPrompt":"NEW_HOST"});
-        if (!keyed && !base.is_empty()) || missing {
-            assert!(initial["result"].get("appendSystemPrompt").is_none());
+        if !keyed || missing {
             assert_eq!(
                 client.rpc(UPDATE, patch.clone()).await["error"]["code"],
                 -32602
             );
             patch["previousAppendSystemPrompt"] = json!("bad");
-            assert_eq!(
-                client.rpc(UPDATE, patch.clone()).await["error"]["code"],
-                -32602
-            );
-            assert_eq!(client.rpc(GET, params).await["result"], initial["result"]);
-            let tools = client
-                .rpc(
-                    UPDATE,
-                    json!({"sessionId":id,"expectedVersion":0,"tools":["read"]}),
-                )
-                .await;
-            assert_ok(&tools);
-            patch["expectedVersion"] = tools["result"]["version"].clone();
-            patch["previousAppendSystemPrompt"] = json!(original);
-        } else {
-            assert_eq!(
-                initial["result"]["appendSystemPrompt"],
-                append.unwrap_or_default()
-            );
+            assert_eq!(client.rpc(UPDATE, patch).await["error"]["code"], -32602);
+            let candidates: &[&str] = match append {
+                Some(text) => &["OLD_HOST", text],
+                None if base.is_empty() => &[""],
+                None => &["BASE_TAIL"],
+            };
+            reject_unverified_prompt(&mut client, &model, id, system, candidates).await;
+            continue;
         }
+        let initial = client.rpc(GET, json!({"sessionId":id})).await;
+        assert_ok(&initial);
+        assert_eq!(
+            initial["result"]["appendSystemPrompt"],
+            append.unwrap_or_default()
+        );
         let change = client.rpc(UPDATE, patch).await;
         assert_ok(&change);
         if base == long {
@@ -389,7 +453,7 @@ async fn legacy_sessions(postgres: Option<PathBuf>) {
         );
         assert_eq!(request.tools.as_ref().unwrap()[0].name, "read");
     }
-    let id = &sessions[1];
+    let id = &sessions[1].0;
     let state = client.rpc(GET, json!({"sessionId":id})).await;
     let clear = client
         .rpc(
