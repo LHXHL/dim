@@ -166,6 +166,16 @@ pub trait ToolProvider: Send + Sync + 'static {
     fn sets(&self) -> Vec<Arc<ToolSourceSet>>;
 }
 
+struct Provider {
+    source: Arc<dyn ToolProvider>,
+    activation: Option<Activation>,
+}
+
+struct Activation {
+    tool: String,
+    start: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
+}
+
 pub struct ToolSourceSet {
     pub key: String,
     pub version: String,
@@ -517,11 +527,12 @@ enum RunDispatch {
 }
 
 pub struct ToolRegistry {
+    host_config: Mutex<host_config::Shared>,
     host: Vec<Arc<ToolContribution>>,
     configured: Option<Vec<String>>,
     excluded: HashSet<String>,
     tools: Arc<Registrations<Arc<ToolContribution>>>,
-    providers: Arc<Registrations<Arc<dyn ToolProvider>>>,
+    providers: Arc<Registrations<Provider>>,
     offered: Mutex<HashMap<String, Offered>>,
     missing: Mutex<HashSet<String>>,
     mode: Mutex<ToolMode>,
@@ -541,6 +552,7 @@ impl ToolRegistry {
     pub(crate) fn empty_for_test() -> Self {
         Self {
             host: Vec::new(),
+            host_config: Mutex::default(),
             configured: None,
             excluded: HashSet::new(),
             tools: Arc::default(),
@@ -604,8 +616,16 @@ impl ToolRegistry {
         )
     }
 
+    fn with_configured<T>(&self, select: impl FnOnce(Option<&[String]>) -> T) -> T {
+        let snapshot = self.host_config.lock().unwrap().current();
+        match snapshot {
+            Some(snapshot) => select(snapshot.effective_tools(&self.config).as_deref()),
+            None => select(self.configured.as_deref()),
+        }
+    }
+
     pub fn declarations(&self) -> Declarations {
-        self.declarations_for(self.configured.as_deref())
+        self.with_configured(|names| self.declarations_for(names))
     }
 
     pub fn sources(&self) -> ToolSourcesState {
@@ -627,7 +647,7 @@ impl ToolRegistry {
     }
 
     pub fn effective_mode(&self) -> ToolMode {
-        self.effective_mode_for(self.configured.as_deref())
+        self.with_configured(|names| self.effective_mode_for(names))
     }
 
     pub fn set_mode(&self, mode: ToolMode) -> Result<(), ToolError> {
@@ -646,7 +666,7 @@ impl ToolRegistry {
         tools: Vec<ToolDefinition>,
         sources: Vec<ToolSourceVersion>,
     ) -> Result<Adoption, ToolError> {
-        self.adopt_for(ctx, tools, sources, self.configured.as_deref())
+        self.with_configured(|names| self.adopt_for(ctx, tools, sources, names))
     }
 
     pub fn release(&self, adoption: AdoptionId) -> Released {
@@ -746,10 +766,41 @@ impl ToolRegistry {
         name: impl Into<String>,
         source: Arc<dyn ToolProvider>,
     ) -> Result<(), Error> {
+        Self::insert_source(
+            registry,
+            ctx,
+            name.into(),
+            Provider {
+                source,
+                activation: None,
+            },
+        )
+    }
+
+    pub fn register_lazy_source(
+        registry: &Self,
+        ctx: &Ctx,
+        name: &str,
+        source: Arc<dyn ToolProvider>,
+        tool: &str,
+        start: impl Fn() -> BoxFuture<'static, ()> + Send + Sync + 'static,
+    ) -> Result<(), Error> {
+        let activation = Some(Activation {
+            tool: tool.into(),
+            start: Arc::new(start),
+        });
+        Self::insert_source(registry, ctx, name.into(), Provider { source, activation })
+    }
+
+    fn insert_source(
+        registry: &Self,
+        ctx: &Ctx,
+        name: String,
+        source: Provider,
+    ) -> Result<(), Error> {
         if registry.closed.is_cancelled() {
             return Err(AgentError::Closed("toolRegistry".into()).into());
         }
-        let name = name.into();
         if !valid_tool_name(&name) {
             return Err(invalid(format!(
                 "tool source name {name} must match [A-Za-z0-9_-]{{1,64}}"
@@ -764,7 +815,7 @@ impl ToolRegistry {
     ) -> Option<(ToolDefinition, Vec<(String, String)>)> {
         registry.refresh();
         let sources = registry.sources.lock().unwrap();
-        let declared = registry.declared(&sources, registry.configured.as_deref());
+        let declared = registry.with_configured(|names| registry.declared(&sources, names));
         let definition = declared.iter().find(|tool| tool.name == name)?.clone();
         let owners = crate::mcp_names::identity(&definition)
             .map(|(server, original)| {
@@ -1327,7 +1378,7 @@ impl ToolRegistry {
                 .chain(
                     providers
                         .iter()
-                        .map(|provider| (provider.name.as_str(), provider.value.sets())),
+                        .map(|provider| (provider.name.as_str(), provider.value.source.sets())),
                 )
                 .map(|(name, sets)| {
                     let sets = sets.into_iter().map(|set| (set.key.clone(), set));
@@ -1722,6 +1773,7 @@ impl DynPlugin for ToolRegistryPlugin {
             let generation = ctx.cancellation_token();
             let registry = Arc::new(ToolRegistry {
                 host: host_tools,
+                host_config: Mutex::default(),
                 configured: config.tools.clone(),
                 excluded: config.excluded_tools.iter().cloned().collect(),
                 tools: Arc::default(),
@@ -1821,6 +1873,7 @@ mod tests {
                 definition: definition("codemode", "code", json!({"type": "object"})),
                 handler: Arc::new(Noop),
             })],
+            host_config: Mutex::default(),
             configured: config.tools.clone(),
             excluded: config.excluded_tools.iter().cloned().collect(),
             tools: Arc::default(),
@@ -1855,6 +1908,7 @@ mod tests {
                     })
                 })
                 .collect(),
+            host_config: Mutex::default(),
             configured: config.tools.clone(),
             excluded: HashSet::new(),
             tools: Arc::default(),

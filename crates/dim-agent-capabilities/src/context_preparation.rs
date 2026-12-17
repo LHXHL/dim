@@ -65,8 +65,7 @@ impl ConfigurationPublisher {
                 })
             });
             if same_model && same_tools {
-                write(Vec::new())?;
-                return Ok(None);
+                return Ok(write(Vec::new())?.last().map(|event| event.sequence));
             }
         }
 
@@ -198,11 +197,15 @@ impl ConfigurationPublisher {
                             timeline: self.lifecycle.identity().branch_id,
                             revision,
                         }),
+                        system: Some(GuideEntries::compose_for_tools(
+                            &self.guide,
+                            GuideComposeRequest {
+                                branch: self.lifecycle.identity().branch_id,
+                                base: Some(SystemPrompt::Text(system.clone())),
+                            },
+                            settings.tools.as_deref(),
+                        )),
                         settings: Box::new(settings),
-                        system: Some(self.guide.compose(GuideComposeRequest {
-                            branch: self.lifecycle.identity().branch_id,
-                            base: Some(SystemPrompt::Text(system.clone())),
-                        })),
                         system_source: Some(system),
                     })
                     .into(),
@@ -269,7 +272,7 @@ impl ConfigurationPublisher {
         previous: Option<&ContextConfiguredData>,
         settings: ModelConfiguration,
     ) -> ContextConfiguredData {
-        let (system, system_source) = self.rerendered(before, previous);
+        let (system, system_source) = self.rerendered(before, previous, settings.tools.as_deref());
         ContextConfiguredData {
             timeline: self.lifecycle.identity().branch_id,
             revision: Uuid::new_v4().to_string(),
@@ -296,6 +299,7 @@ impl ConfigurationPublisher {
         &self,
         before: &PromptSnapshot,
         previous: Option<&ContextConfiguredData>,
+        tools: Option<&[ToolDefinition]>,
     ) -> (Option<SystemPrompt>, Option<String>) {
         let source = match previous {
             Some(previous) => match (&previous.system_source, &previous.system) {
@@ -305,10 +309,14 @@ impl ConfigurationPublisher {
             },
             None => before.system.clone(),
         };
-        let system = Some(self.guide.compose(GuideComposeRequest {
-            branch: self.lifecycle.identity().branch_id,
-            base: Some(SystemPrompt::Text(source.clone())),
-        }));
+        let system = Some(GuideEntries::compose_for_tools(
+            &self.guide,
+            GuideComposeRequest {
+                branch: self.lifecycle.identity().branch_id,
+                base: Some(SystemPrompt::Text(source.clone())),
+            },
+            tools,
+        ));
         (system, Some(source))
     }
 }

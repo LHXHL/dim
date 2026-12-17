@@ -1,6 +1,7 @@
 use crate::{
     context_preparation::ToolSetAdoption,
     host::{ModelSettings, ToolExecutionContext},
+    host_config::{HostAdoption, Mount},
     prompt::{Prompt, ToolAdoptOutcome},
     tool_registry::{
         AdoptionId, ClaimCalls, ReleaseClaims, ToolCallPublication, ToolRegistry, ToolSourcesView,
@@ -34,6 +35,7 @@ struct Snapshot {
 
 #[derive(Default)]
 struct State {
+    mount: Arc<Mount>,
     pins: Vec<(u64, AdoptionId)>,
     adopted: Option<ToolSetAdoption>,
     declares_tools: bool,
@@ -71,6 +73,7 @@ pub struct ToolBinding {
     branch_id: String,
     origins: Arc<crate::mcp_names::LegacyOrigins>,
     state: Mutex<State>,
+    adoption: tokio::sync::Mutex<()>,
     changed: tokio::sync::Notify,
 }
 
@@ -138,15 +141,32 @@ fn unknown_tool(name: &str, candidates: &HashSet<String>) -> String {
 }
 
 impl ToolBinding {
-    fn current(&self) -> dim_agent_runtime::Result<(ToolSetAdoption, PinGuard<'_>)> {
-        let declared = self.registry.declarations();
-        let adoption = self
-            .registry
-            .adopt(&self.ctx, declared.tools.clone(), declared.sources.clone())
-            .map_err(|error| match error {
-                crate::tool_registry::ToolError::Closed { message } => AgentError::Closed(message),
-                other => AgentError::InvalidInput(other.to_string()),
-            })?;
+    pub(crate) fn start_turn<T>(
+        &self,
+        write: impl FnOnce() -> dim_agent_runtime::Result<T>,
+    ) -> dim_agent_runtime::Result<(T, Option<HostAdoption>)> {
+        crate::host_config::at_turn_start(
+            &self.registry,
+            self.branch_id == dim_agent_types::ROOT_BRANCH_ID,
+            &self.mount(),
+            write,
+        )
+    }
+
+    fn mount(&self) -> Arc<Mount> {
+        self.state.lock().unwrap().mount.clone()
+    }
+
+    fn current(&self, mount: &Mount) -> dim_agent_runtime::Result<(ToolSetAdoption, PinGuard<'_>)> {
+        let (declared, adoption) =
+            mount
+                .pin(&self.registry, &self.ctx)
+                .map_err(|error| match error {
+                    crate::tool_registry::ToolError::Closed { message } => {
+                        AgentError::Closed(message)
+                    }
+                    other => AgentError::InvalidInput(other.to_string()),
+                })?;
         Ok((
             ToolSetAdoption {
                 tools: declared.tools,
@@ -160,7 +180,7 @@ impl ToolBinding {
     }
 
     pub fn effective_mode(&self) -> ToolMode {
-        self.registry.effective_mode()
+        self.mount().effective_mode(&self.registry)
     }
 
     pub fn bind(
@@ -211,16 +231,9 @@ impl ToolBinding {
         mode: ToolMode,
         declared: Option<&[ToolDefinition]>,
     ) -> Result<Vec<ToolDefinition>, String> {
-        let current = self.registry.declarations();
-        let pin = PinGuard {
-            registry: &self.registry,
-            id: Some(
-                self.registry
-                    .adopt(&self.ctx, current.tools.clone(), current.sources.clone())
-                    .map_err(|error| error.to_string())?
-                    .adoption,
-            ),
-        };
+        let (current, pin) = self
+            .current(&self.mount())
+            .map_err(|error| error.to_string())?;
         let effective = match mode.entry_tool() {
             Some(entry) if current.tools.iter().any(|tool| tool.name == entry) => mode,
             _ => ToolMode::Normal,
@@ -237,16 +250,7 @@ impl ToolBinding {
         mode: ToolMode,
         prepare: impl FnOnce(&[ToolDefinition]) -> dim_agent_runtime::Result<ModelSettings>,
     ) -> dim_agent_runtime::Result<ModelSettings> {
-        let current = self.registry.declarations();
-        let pin = PinGuard {
-            registry: &self.registry,
-            id: Some(
-                self.registry
-                    .adopt(&self.ctx, current.tools.clone(), current.sources.clone())
-                    .map_err(|error| AgentError::InvalidInput(error.to_string()))?
-                    .adoption,
-            ),
-        };
+        let (current, pin) = self.current(&self.mount())?;
         let (available, delegated) = project(mode, &current.tools);
         let settings = prepare(&available)?;
         let visible = settings.tools.as_deref().unwrap_or_default();
@@ -270,8 +274,8 @@ impl ToolBinding {
             }
         }
         let adoption = self
-            .registry
-            .adopt(&self.ctx, bound, sources.to_vec())
+            .mount()
+            .adopt(&self.registry, &self.ctx, bound, sources.to_vec())
             .map_err(|error| error.to_string())?
             .adoption;
         let pin = PinGuard {
@@ -682,7 +686,9 @@ impl ToolBinding {
         cancel: &CancellationToken,
     ) -> dim_agent_runtime::Result<()> {
         self.restore_origins(timeline).await?;
-        let (adoption, pin) = self.current()?;
+        let mount = self.mount();
+        mount.activate(&self.registry).await;
+        let (adoption, pin) = self.current(&mount)?;
         let reply = timeline
             .query(TimelineQuery {
                 scope: TimelineQueryScope::Chain,
@@ -740,8 +746,21 @@ impl ToolBinding {
             Ok(())
         } else {
             drop(pin);
-            self.adopt(prompt, timeline, cancel).await
+            self.adopt(prompt, timeline, cancel, None).await
         }
+    }
+
+    pub(crate) async fn adopt_host(
+        &self,
+        prompt: &Prompt,
+        timeline: &Timeline,
+        snapshot: HostAdoption,
+        cancel: &CancellationToken,
+    ) -> dim_agent_runtime::Result<()> {
+        if self.mount().version == snapshot.mount.version {
+            return Ok(());
+        }
+        self.adopt(prompt, timeline, cancel, Some(snapshot)).await
     }
 
     async fn adopt(
@@ -749,9 +768,16 @@ impl ToolBinding {
         prompt: &Prompt,
         timeline: &Timeline,
         cancel: &CancellationToken,
+        host: Option<HostAdoption>,
     ) -> dim_agent_runtime::Result<()> {
-        let (adoption, pin) = self.current()?;
-        {
+        let _admission = self.adoption.lock().await;
+        let mount = match &host {
+            Some(host) => host.mount.clone(),
+            None => self.mount(),
+        };
+        mount.activate(&self.registry).await;
+        let (adoption, pin) = self.current(&mount)?;
+        if host.is_none() {
             let mut state = self.state.lock().unwrap();
             if state.adopted.as_ref() == Some(&adoption) {
                 return Ok(());
@@ -761,10 +787,11 @@ impl ToolBinding {
                 return Ok(());
             }
         }
-        match crate::prompt::adopt_tools(prompt, adoption.clone(), cancel.clone()).await? {
+        match crate::prompt::adopt_tools(prompt, adoption.clone(), host, cancel.clone()).await? {
             ToolAdoptOutcome::Adopted { sequence } => {
                 {
                     let mut state = self.state.lock().unwrap();
+                    state.mount = mount;
                     state.pins.push((sequence, pin.keep()));
                     state.declares_tools = true;
                     state.adopted = None;
@@ -779,6 +806,9 @@ impl ToolBinding {
                 }
                 self.restore_origins(timeline).await?;
                 self.state.lock().unwrap().adopted = Some(adoption);
+            }
+            ToolAdoptOutcome::Superseded if cancel.is_cancelled() => {
+                return Err(AgentError::Cancelled("tool adoption cancelled".into()));
             }
             ToolAdoptOutcome::Superseded => {}
         }
@@ -875,12 +905,17 @@ impl DynPlugin for ToolBindingPlugin {
             let phase = ctx.require_at(&self.phase)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let opening = ctx.require_at(&self.opening)?;
+            let mount = crate::host_config::restore(ctx, &registry, &timeline, &dispatcher).await?;
             let binding = Arc::new(ToolBinding {
                 registry: registry.clone(),
                 ctx: ctx.clone(),
                 branch_id: phase.identity().branch_id,
                 origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
-                state: Mutex::default(),
+                state: Mutex::new(State {
+                    mount: Arc::new(mount),
+                    ..Default::default()
+                }),
+                adoption: tokio::sync::Mutex::default(),
                 changed: tokio::sync::Notify::new(),
             });
             let lifecycle = ctx.cancellation_token();
@@ -967,7 +1002,10 @@ impl DynPlugin for ToolBindingPlugin {
                         _ = phase.closing() => return,
                         _ = watcher.changed.notified() => {},
                     }
-                    if let Err(error) = watcher.adopt(&prompt, &watcher_timeline, &cancel).await {
+                    if let Err(error) = watcher
+                        .adopt(&prompt, &watcher_timeline, &cancel, None)
+                        .await
+                    {
                         if matches!(error, AgentError::Closed(_)) {
                             return;
                         }
@@ -1169,6 +1207,7 @@ mod tests {
             branch_id: ROOT_BRANCH_ID.into(),
             origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
             state: Mutex::default(),
+            adoption: tokio::sync::Mutex::default(),
             changed: tokio::sync::Notify::new(),
         }
     }

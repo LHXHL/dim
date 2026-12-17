@@ -2,16 +2,28 @@ use crate::{
     prompt::{Prompt, PromptConfigure, PromptSourceAdoption},
     prompt_sources::{self, SESSION, sha256_version},
     prompt_state::PromptSnapshot,
+    tool_registry::{Adoption, Declarations, ToolError, ToolRegistry},
 };
-use dim_agent_runtime::{AgentError, ConfigureOutcome, Result, Session};
+use dim_agent_runtime::{
+    AgentError, ConfigureOutcome, Dispatcher, QueryFilter, QueryOperand, QueryOrder, QueryOrderKey,
+    QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Result, Session,
+    SessionConfig, Timeline, TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
+};
 use dim_agent_types::{
-    EventKind, ExtensionEvent, PromptDelivery, PromptEntry, PromptScope, ROOT_BRANCH_ID,
+    EventDraft, EventKind, ExtensionEvent, PromptChange, PromptDelivery, PromptEntry, PromptScope,
+    ROOT_BRANCH_ID, ToolDefinition, ToolMode, ToolSourceVersion,
 };
+use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
+use std::{
+    num::NonZeroU64,
+    sync::{Arc, Mutex},
+};
+use tokio_util::sync::CancellationToken;
 
 const APPEND: &str = "dim/host-append";
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Creation {
     append_bytes: Option<usize>,
@@ -98,14 +110,570 @@ impl Creation {
                 ));
             }
         }
-        let event = ExtensionEvent::new(
-            "host-config",
-            "created",
-            serde_json::to_value(self).expect("serializable host prompt boundary"),
-        )
-        .expect("host configuration extension");
-        let written = root.timeline().append(EventKind::Extension(event).into())?;
+        let written = root.timeline().append(draft("created", self))?;
         root.reached(written.sequence).await?;
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub append_system_prompt: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Snapshot {
+    #[serde(skip)]
+    pub version: u64,
+    pub settings: Settings,
+    creation: Option<Creation>,
+}
+
+impl Snapshot {
+    fn initial(config: &SessionConfig, creation: Option<Creation>) -> Result<Self> {
+        let append = creation
+            .map(|boundary| boundary.split(&config.system_prompt))
+            .transpose()?
+            .map(|(_, append)| append.to_owned());
+        Ok(Self {
+            version: 0,
+            settings: Settings {
+                tools: config.tools.clone(),
+                append_system_prompt: append,
+            },
+            creation,
+        })
+    }
+
+    pub fn verify_creation(
+        &mut self,
+        config: &SessionConfig,
+        previous: Option<&str>,
+    ) -> Result<()> {
+        let creation = Creation {
+            append_bytes: previous.map(str::len),
+        };
+        let invalid =
+            || AgentError::InvalidInput("previousAppendSystemPrompt does not match".into());
+        let (_, append) = creation
+            .split(&config.system_prompt)
+            .map_err(|_| invalid())?;
+        if append != previous.unwrap_or_default() {
+            return Err(invalid());
+        }
+        self.settings.append_system_prompt = Some(append.into());
+        self.creation = Some(creation);
+        Ok(())
+    }
+
+    pub(super) fn effective_tools(&self, config: &SessionConfig) -> Option<Vec<String>> {
+        let mut tools = self.settings.tools.clone()?;
+        if self.version != 0 {
+            let leader = config.collaboration_role == dim_agent_runtime::CollaborationRole::Leader;
+            tools.retain(|name| match name.as_str() {
+                "ask_user"
+                | "schedule"
+                | "loop"
+                | "member_approval_allow"
+                | "member_approval_reject" => leader && config.interactive,
+                "events" | "goal_update" => leader,
+                _ => true,
+            });
+        }
+        Some(tools)
+    }
+
+    pub(crate) fn changes(
+        &self,
+        config: &SessionConfig,
+        before: &PromptSnapshot,
+        split_root: bool,
+    ) -> Result<Vec<PromptChange>> {
+        let scope = PromptScope::Branch {
+            timeline: ROOT_BRANCH_ID.into(),
+        };
+        let mut changes = Vec::new();
+        let role = before.entries.get(&(SESSION.into(), scope.clone()));
+        let set_role = (before.configuration.is_none() && role.is_none())
+            || (split_root
+                && role.is_some_and(|entry| entry.body == config.system_prompt)
+                && !before.entries.contains_key(&(APPEND.into(), scope.clone())));
+        let mut change = |source: &str, entry: Option<PromptEntry>| {
+            let previous = before.entries.get(&(source.into(), scope.clone()));
+            if previous != entry.as_ref() {
+                changes.push(match entry {
+                    Some(entry) => PromptChange::Set { entry },
+                    None => PromptChange::Revoke {
+                        source: source.into(),
+                        scope: scope.clone(),
+                    },
+                });
+            }
+        };
+        if set_role {
+            let base = match self.creation {
+                Some(boundary) => boundary.split(&config.system_prompt)?.0,
+                None => &config.system_prompt,
+            };
+            change(
+                SESSION,
+                prompt_sources::session_entry(base.into(), scope.clone()),
+            );
+        }
+        if let Some(text) = &self.settings.append_system_prompt {
+            change(APPEND, appended(text, scope.clone()));
+        }
+        Ok(changes)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Shared {
+    last_generation: Option<CancellationToken>,
+    published: Option<Arc<Snapshot>>,
+    pending: Option<(Timeline, Arc<Snapshot>)>,
+}
+
+fn reloading() -> AgentError {
+    AgentError::Reloading("host configuration".into())
+}
+
+impl Shared {
+    fn active_generation(&self) -> Result<CancellationToken> {
+        self.last_generation
+            .as_ref()
+            .filter(|token| !token.is_cancelled())
+            .cloned()
+            .ok_or_else(reloading)
+    }
+
+    pub(crate) fn current(&self) -> Option<Arc<Snapshot>> {
+        if let Some((root, pending)) = &self.pending
+            && root.sequence() >= pending.version
+        {
+            return Some(pending.clone());
+        }
+        self.published.clone()
+    }
+
+    fn consume(
+        &mut self,
+        config: &SessionConfig,
+        key: &str,
+        sequence: u64,
+        data: serde_json::Value,
+    ) -> Result<()> {
+        let snapshot = match key {
+            "host-config/created" => Snapshot::initial(config, Some(decode(key, data)?))?,
+            "host-config/updated" => {
+                let mut snapshot: Snapshot = decode(key, data)?;
+                snapshot.version = sequence;
+                snapshot
+            }
+            _ => unreachable!(),
+        };
+        if self
+            .published
+            .as_ref()
+            .is_some_and(|previous| previous.version > snapshot.version)
+        {
+            return Ok(());
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(_, next)| next.version <= snapshot.version)
+        {
+            self.pending = None;
+        }
+        self.published = Some(Arc::new(snapshot));
+        Ok(())
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(key: &str, data: serde_json::Value) -> Result<T> {
+    serde_json::from_value(data).map_err(|error| AgentError::Storage(format!("{key}: {error}")))
+}
+
+fn draft(name: &str, data: &impl Serialize) -> EventDraft {
+    EventKind::Extension(
+        ExtensionEvent::new(
+            "host-config",
+            name,
+            serde_json::to_value(data).expect("host configuration is data"),
+        )
+        .expect("host configuration extension"),
+    )
+    .into()
+}
+
+#[derive(Clone)]
+pub(crate) struct HostAdoption {
+    pub snapshot: Arc<Snapshot>,
+    pub config: Arc<SessionConfig>,
+    pub mount: Arc<Mount>,
+    pub split_creation: bool,
+}
+
+pub(crate) fn at_turn_start<T>(
+    registry: &ToolRegistry,
+    root: bool,
+    previous: &Mount,
+    write: impl FnOnce() -> Result<T>,
+) -> Result<(T, Option<HostAdoption>)> {
+    let state = registry.host_config.lock().unwrap();
+    if root {
+        state.active_generation()?;
+    } else if state.last_generation.is_none() {
+        return Err(reloading());
+    }
+    let adoption = match &state.pending {
+        Some((_, next)) if root => Some(next.clone()),
+        _ => state.current(),
+    }
+    .filter(|snapshot| snapshot.version > 0 && snapshot.version != previous.version)
+    .map(|snapshot| HostAdoption {
+        mount: Arc::new(Mount {
+            version: snapshot.version,
+            tools: snapshot.effective_tools(&registry.config),
+            separated: previous.separated || snapshot.creation.is_some(),
+        }),
+        split_creation: !previous.separated
+            && snapshot
+                .creation
+                .is_some_and(|creation| creation.append_bytes.is_some()),
+        snapshot,
+        config: registry.config.clone(),
+    });
+    Ok((write()?, adoption))
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub(crate) struct Mount {
+    pub separated: bool,
+    pub version: u64,
+    pub tools: Option<Vec<String>>,
+}
+
+impl Mount {
+    pub(crate) async fn activate(&self, registry: &ToolRegistry) {
+        if self.version == 0 {
+            return;
+        }
+        for provider in registry.providers.all() {
+            if let Some(activation) = &provider.value.activation
+                && registry.mounted(&activation.tool, self.tools.as_deref())
+            {
+                (activation.start)().await;
+            }
+        }
+    }
+
+    pub(crate) fn effective_mode(&self, registry: &ToolRegistry) -> ToolMode {
+        registry.effective_mode_for(self.tools.as_deref())
+    }
+
+    pub(crate) fn pin(
+        &self,
+        registry: &ToolRegistry,
+        ctx: &rutis::Ctx,
+    ) -> std::result::Result<(Declarations, Adoption), ToolError> {
+        let declared = registry.declarations_for(self.tools.as_deref());
+        let adopted = self.adopt(
+            registry,
+            ctx,
+            declared.tools.clone(),
+            declared.sources.clone(),
+        )?;
+        Ok((declared, adopted))
+    }
+
+    pub(crate) fn adopt(
+        &self,
+        registry: &ToolRegistry,
+        ctx: &rutis::Ctx,
+        tools: Vec<ToolDefinition>,
+        sources: Vec<ToolSourceVersion>,
+    ) -> std::result::Result<Adoption, ToolError> {
+        registry.adopt_for(ctx, tools, sources, self.tools.as_deref())
+    }
+
+    pub(crate) fn draft(&self) -> EventDraft {
+        draft("adopted", self)
+    }
+}
+
+async fn rebuild(registry: &ToolRegistry, timeline: &Timeline, through: u64) -> Result<Mount> {
+    let root = timeline.branch_id() == ROOT_BRANCH_ID;
+    let mut keys = vec!["host-config/adopted".into(), "host-config/created".into()];
+    if root {
+        keys.push("host-config/updated".into());
+    }
+    let mut mount = Mount {
+        version: 0,
+        separated: false,
+        tools: registry.config.tools.clone(),
+    };
+    if through != 0 || !timeline.ancestors().is_empty() {
+        let reply = timeline
+            .query(TimelineQuery {
+                scope: TimelineQueryScope::Chain,
+                from: None,
+                through: Some(through),
+                include_publishing: root,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::In {
+                        value: QueryOperand::Field {
+                            path: "kind".into(),
+                        },
+                        values: keys.iter().map(|key: &String| key.clone().into()).collect(),
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: vec!["position.sequence".into(), "data".into()],
+                    },
+                    group_by: vec!["kind".into()],
+                    pick: Some(QueryPick::Last),
+                    order_by: vec![QueryOrder {
+                        key: QueryOrderKey::Position,
+                        direction: TimelineQueryDirection::Ascending,
+                    }],
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::new(3).unwrap(),
+                    after: None,
+                }),
+            })
+            .await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!()
+        };
+        for row in rows {
+            let [QueryValue::Value { value: key }] = row.group.as_slice() else {
+                unreachable!()
+            };
+            let [
+                QueryValue::Value { value: sequence },
+                QueryValue::Value { value: data },
+            ]: [QueryValue; 2] = row.values.try_into().expect("host configuration fields")
+            else {
+                unreachable!()
+            };
+            let key = key.as_str().expect("event kind");
+            let sequence = sequence.as_u64().expect("event sequence");
+            if root && sequence > timeline.sequence() {
+                timeline
+                    .published(sequence)
+                    .await
+                    .map_err(AgentError::from)?;
+            }
+            if key == "host-config/adopted" {
+                mount = decode(key, data)?;
+            } else {
+                if key == "host-config/created" {
+                    mount.separated = true;
+                }
+                if !root {
+                    continue;
+                }
+                registry.host_config.lock().unwrap().consume(
+                    &registry.config,
+                    key,
+                    sequence,
+                    data,
+                )?;
+            }
+        }
+    }
+    Ok(mount)
+}
+
+pub(crate) async fn restore(
+    ctx: &rutis::Ctx,
+    registry: &Arc<ToolRegistry>,
+    timeline: &Timeline,
+    dispatcher: &Dispatcher,
+) -> Result<Mount> {
+    if timeline.branch_id() != ROOT_BRANCH_ID {
+        return rebuild(registry, timeline, timeline.sequence()).await;
+    }
+    let generation = ctx.cancellation_token();
+    let mount = Arc::new(Mutex::new(None));
+    let initial = mount.clone();
+    let restore = registry.clone();
+    let timeline = timeline.clone();
+    let live = registry.clone();
+    dispatcher
+        .consume(
+            ctx,
+            "HostConfig".into(),
+            ["host-config/created", "host-config/updated"]
+                .map(String::from)
+                .to_vec(),
+            Arc::new(move || {
+                let registry = restore.clone();
+                let initial = initial.clone();
+                let timeline = timeline.clone();
+                Box::pin(async move {
+                    let through = timeline.committed();
+                    let restored = rebuild(&registry, &timeline, through).await?;
+                    #[cfg(feature = "testing")]
+                    crate::prompt::testing::host_restore(
+                        &registry.session_id,
+                        &timeline.branch_id(),
+                    )
+                    .await;
+                    *initial.lock().unwrap() = Some(restored);
+                    Ok(through)
+                })
+            }),
+            Arc::new(move |event| {
+                let EventKind::Extension(extension) = &event.kind else {
+                    unreachable!()
+                };
+                let result = live.host_config.lock().unwrap().consume(
+                    &live.config,
+                    extension.key(),
+                    event.sequence,
+                    extension.data().clone(),
+                );
+                Box::pin(async move { result })
+            }),
+        )
+        .await?;
+    registry.host_config.lock().unwrap().last_generation = Some(generation);
+    Ok(mount
+        .lock()
+        .unwrap()
+        .take()
+        .expect("host configuration rebuilt"))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UpdateError {
+    #[error("host configuration version conflict, current version is {current}")]
+    Conflict { current: u64 },
+    #[error(transparent)]
+    Runtime(#[from] AgentError),
+}
+
+pub fn get(session: &Session) -> Result<Snapshot> {
+    let registry = session.session_service::<ToolRegistry>()?;
+    if let Some(error) = session.failure() {
+        return Err(error);
+    }
+    if session.is_closing() || session.is_unloading() || registry.closed.is_cancelled() {
+        return Err(AgentError::Closed(session.id().into()));
+    }
+    let state = registry.host_config.lock().unwrap();
+    state.active_generation()?;
+    match state.current() {
+        Some(state) => Ok((*state).clone()),
+        None => Snapshot::initial(session.config(), None),
+    }
+}
+
+pub async fn update(
+    session: &Session,
+    mut current: Snapshot,
+    expected: u64,
+    tools: Option<Vec<String>>,
+    append: Option<String>,
+) -> std::result::Result<Snapshot, UpdateError> {
+    let root = session.line(ROOT_BRANCH_ID)?;
+    let registry = session.session_service::<ToolRegistry>()?;
+    let ensure_open = || {
+        if let Some(error) = session.failure() {
+            return Err(error);
+        }
+        if root.is_closing()
+            || session.is_closing()
+            || session.is_unloading()
+            || registry.closed.is_cancelled()
+        {
+            return Err(AgentError::Closed(session.id().into()));
+        }
+        Ok(())
+    };
+    ensure_open()?;
+    if let Some(tools) = &tools {
+        let mut seen = std::collections::HashSet::new();
+        for name in tools {
+            if name.trim().is_empty() || !seen.insert(name) {
+                return Err(AgentError::InvalidInput(
+                    "tool names must be nonempty and distinct".into(),
+                )
+                .into());
+            }
+        }
+    }
+    let original = current.settings.clone();
+    if let Some(names) = tools {
+        current.settings.tools = Some(names);
+    }
+    if let Some(text) = append {
+        if current.creation.is_none() {
+            return Err(AgentError::InvalidInput(
+                "cannot verify the original appended prompt, update tools separately".into(),
+            )
+            .into());
+        }
+        current.settings.append_system_prompt = Some(text);
+    }
+    let generation = registry.host_config.lock().unwrap().active_generation()?;
+    let consumed = |sequence| {
+        let generation = &generation;
+        let root = &root;
+        let registry = &registry;
+        async move {
+            tokio::select! {
+                biased;
+                _ = generation.cancelled() => return Err(reloading()),
+                result = root.reached(sequence) => result.map_err(AgentError::from)?,
+            };
+            if generation.is_cancelled()
+                || registry
+                    .host_config
+                    .lock()
+                    .unwrap()
+                    .published
+                    .as_ref()
+                    .is_none_or(|snapshot| snapshot.version < sequence)
+            {
+                return Err(reloading());
+            }
+            Ok(())
+        }
+    };
+    let committed = loop {
+        let wait = {
+            let mut state = registry.host_config.lock().unwrap();
+            ensure_open()?;
+            if generation.is_cancelled() {
+                return Err(reloading().into());
+            }
+            if let Some((_, pending)) = &state.pending {
+                pending.version
+            } else {
+                let version = state.published.as_ref().map_or(0, |v| v.version);
+                if version != expected || current.version != version {
+                    return Err(UpdateError::Conflict { current: version });
+                }
+                if current.settings == original {
+                    return Ok(current);
+                }
+                let event = root.timeline().append(draft("updated", &current))?;
+                current.version = event.sequence;
+                state.pending = Some((root.timeline().clone(), Arc::new(current.clone())));
+                break event.sequence;
+            }
+        };
+        consumed(wait).await?;
+    };
+    consumed(committed).await?;
+    ensure_open()?;
+    Ok(current)
 }

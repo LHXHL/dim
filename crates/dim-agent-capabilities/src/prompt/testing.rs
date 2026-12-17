@@ -6,6 +6,8 @@ enum Stage {
     Captured,
     Checked,
     Rebuild,
+    HostRestore,
+    Preparation,
 }
 
 type Hold = (
@@ -84,7 +86,27 @@ impl Drop for HeldRebuild {
 }
 
 pub fn hold_rebuild(session_id: &str, branch_id: &str) -> HeldRebuild {
-    let (arrived, waiting, publishing, release) = hold(session_id, branch_id, Stage::Rebuild);
+    hold_stage(session_id, branch_id, Stage::Rebuild)
+}
+
+pub fn hold_host_restore(session_id: &str, branch_id: &str) -> HeldRebuild {
+    hold_stage(session_id, branch_id, Stage::HostRestore)
+}
+
+pub fn hold_first_preparation(session_id: &str, branch_id: &str) -> HeldRebuild {
+    hold_stage(session_id, branch_id, Stage::Preparation)
+}
+
+pub(crate) async fn host_restore(session_id: &str, branch_id: &str) {
+    stop(session_id, branch_id, Stage::HostRestore).await;
+}
+
+pub(crate) async fn preparing(session_id: &str, branch_id: &str) {
+    stop(session_id, branch_id, Stage::Preparation).await;
+}
+
+fn hold_stage(session_id: &str, branch_id: &str, stage: Stage) -> HeldRebuild {
+    let (arrived, waiting, publishing, release) = hold(session_id, branch_id, stage);
     drop(waiting);
     drop(publishing);
     HeldRebuild {
