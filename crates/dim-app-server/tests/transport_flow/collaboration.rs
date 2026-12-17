@@ -2504,6 +2504,17 @@ async fn leader_delegates_and_team_members_communicate() {
             && guidance.contains("open any line by its id"),
         "{guidance}"
     );
+    for tool in member_tools.iter().chain(leader_tools.iter()) {
+        let input = serde_json::to_value(&tool.input_schema).unwrap();
+        assert_eq!(input["type"], "object", "{}", tool.name);
+        for keyword in ["oneOf", "anyOf", "allOf", "enum", "const", "not"] {
+            assert!(
+                input.get(keyword).is_none(),
+                "{}: strict providers reject a top-level `{keyword}`",
+                tool.name
+            );
+        }
+    }
     let schema = serde_json::to_value(
         &leader_tools
             .iter()
@@ -2512,53 +2523,32 @@ async fn leader_delegates_and_team_members_communicate() {
             .input_schema,
     )
     .unwrap();
-    for (action, required) in [
-        ("request", json!(["action", "prompt", "title", "agentId"])),
-        ("cancel", json!(["action", "agentId", "sessionId"])),
-        ("close", json!(["action", "agentId", "sessionId"])),
-        (
-            "message",
-            json!(["action", "agentId", "sessionId", "content"]),
-        ),
-        ("read", json!(["action", "agentId", "sessionId"])),
-        ("inspect", json!(["action", "agentId"])),
-        ("result", json!(["action", "resultId"])),
-        ("list", json!(["action"])),
+    assert_eq!(schema["required"], json!(["action"]));
+    assert_eq!(schema["additionalProperties"], json!(false));
+    for field in [
+        "agentId",
+        "sessionId",
+        "content",
+        "mode",
+        "prompt",
+        "title",
+        "profile",
+        "resultId",
+        "about",
+        "tool",
+        "before",
+        "open",
+        "offset",
     ] {
-        let variant = schema["anyOf"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|variant| variant["properties"]["action"]["enum"][0] == action)
-            .unwrap();
-        assert_eq!(variant["required"], required, "{action}");
-        for field in required.as_array().unwrap() {
-            assert!(
-                variant["properties"].get(field.as_str().unwrap()).is_some(),
-                "{variant}"
-            );
-        }
+        assert!(
+            schema["properties"].get(field).is_some(),
+            "{field}: {schema}"
+        );
     }
-    assert!(
-        schema["anyOf"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|variant| variant["required"] == json!(["action", "prompt", "title", "profile"]))
-    );
-    for variant in schema["anyOf"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|variant| variant["properties"]["action"]["enum"][0] == "request")
-    {
-        assert_eq!(variant["properties"]["title"]["minLength"], 1);
-        assert!(variant["properties"]["title"].get("pattern").is_none());
-    }
+    assert_eq!(schema["properties"]["title"]["minLength"], 1);
+    assert!(schema["properties"]["title"].get("pattern").is_none());
     let validator = jsonschema::validator_for(&schema).unwrap();
-    assert!(!validator.is_valid(&json!({"action":"cancel","agentId":"exec-unknown"})));
-    assert!(!validator.is_valid(&json!({"action":"list","agentId":"unexpected"})));
-    assert!(!validator.is_valid(&json!({"action":"request","prompt":"work","agentId":default_agent,"profile":{"name":"worker","description":"","systemPrompt":"work","tools":[]}})));
+    assert!(!validator.is_valid(&json!({"action":"list","undeclared":"field"})));
     assert!(validator.is_valid(
         &json!({"action":"request","prompt":"work","title":"Review change","agentId":default_agent,"sessionId":member})
     ));
@@ -2577,9 +2567,6 @@ async fn leader_delegates_and_team_members_communicate() {
     assert!(
         validator.is_valid(&json!({"action":"request","prompt":"work","title":"Review change","profile":{"name":"worker","description":""}})),
         "a profile may omit systemPrompt and tools"
-    );
-    assert!(
-        !validator.is_valid(&json!({"action":"request","prompt":"work","agentId":default_agent}))
     );
     for (title, schema_valid) in [
         (json!(""), false),
